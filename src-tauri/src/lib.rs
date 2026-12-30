@@ -149,13 +149,13 @@ mod net_watch;
 #[cfg(desktop)]
 mod night;
 mod nudges;
-#[cfg(desktop)]
-mod situational;
 pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
 mod route_mode;
+#[cfg(desktop)]
+mod situational;
 pub use nyx_agent::xai_keychain as oauth;
 pub mod cfs_tray;
 pub mod chatgpt_sign_in;
@@ -3257,7 +3257,16 @@ fn hub_slash(
         .filter(|_| !remote)
         .and_then(|app| app.try_state::<Arc<hub_share::HubShare>>())
         .ok_or_else(|| "That works on your computer.".to_string())?;
-    hub_send::check(config_dir, &share, send)
+    match send {
+        slash::HubSend::Sync => {
+            let local_id = share.fleet().0;
+            let report = hub_join::sync_all_peers(config_dir, &local_id);
+            Ok(slash::Effect::Notice {
+                text: report.message,
+            })
+        }
+        slash::HubSend::Inhabit { .. } => hub_send::check(config_dir, &share, send),
+    }
 }
 
 #[cfg(not(desktop))]
@@ -5548,6 +5557,11 @@ pub fn run() {
                     &shell_update::version(),
                 ));
                 app.manage(Arc::new(hub_share::HubShare::open(&config, door)));
+                let _ = hub_send::retire_legacy_sync_grants(&config);
+                let docs_handle = app.handle().clone();
+                nyx_agent::set_memory_docs_change_hook(Arc::new(move || {
+                    let _ = docs_handle.emit("memory-docs-changed", ());
+                }));
                 fleet_service::start_shell_lease(config.clone());
                 let share_for_resume = Arc::clone(&app.state::<Arc<hub_share::HubShare>>());
                 std::thread::spawn(move || {
@@ -6341,6 +6355,8 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
             #[cfg(desktop)]
+            fleet_service::retry_snapshot_cleanup,
+            #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]
             fleet_remote::set_away_from_home,
@@ -6350,12 +6366,6 @@ pub fn run() {
             commands::fleet::get_fleet_rows,
             #[cfg(desktop)]
             commands::fleet::set_fleet_row,
-            #[cfg(desktop)]
-            commands::fleet::get_hub_send_grant,
-            #[cfg(desktop)]
-            commands::fleet::allow_hub_send_every_time,
-            #[cfg(desktop)]
-            commands::fleet::ask_hub_send_each_time,
             commands::updates::get_update_status,
             commands::updates::set_update_channel,
             commands::updates::check_shell_update,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  retrySnapshotCleanup,
   setFleetService,
   syncFleetPeer,
   unpairFleetPeer,
@@ -208,6 +209,22 @@ export function FleetLinksCard({
     }
   }
 
+  async function handleRetryCleanup() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const next = await retrySnapshotCleanup();
+      setService(next);
+      clear();
+    } catch (err) {
+      fail(err);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
   if ((links === null || links.length === 0) && service === null) {
     return null;
   }
@@ -319,6 +336,19 @@ export function FleetLinksCard({
             {BACKGROUND_SERVICE_LABEL}
           </Toggle>
           <p className="note">{BACKGROUND_SERVICE_HELP}</p>
+          {service.snapshotCleanupError && (
+            <div className="card-detail-line" role="alert">
+              <span>{service.snapshotCleanupError}</span>{" "}
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => void handleRetryCleanup()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {links && links.length > 0 && <StatusLine note={note} />}
         </div>
       )}

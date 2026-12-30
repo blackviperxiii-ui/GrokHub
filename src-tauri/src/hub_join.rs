@@ -164,6 +164,16 @@ struct PeerSyncMeta {
     /// Saved items cursor to restore after a resume replay finishes.
     #[serde(default)]
     replay_saved_items_cursor: u64,
+    /// True when the user paused sync for this peer (distinct from locked memory).
+    #[serde(default)]
+    paused: bool,
+    /// Capabilities advertised by this peer on its most recent sync pull.
+    #[serde(default)]
+    peer_capabilities: Vec<String>,
+    /// True once a baseline of `SOUL.md`/`USER.md` has been sent to this peer
+    /// after it advertised `memory_docs`.
+    #[serde(default)]
+    memory_docs_baseline_sent: bool,
 }
 
 fn sync_cursors_path(config_dir: &Path) -> PathBuf {
@@ -1213,13 +1223,16 @@ pub fn reconnect_pass_with(
                     if !rec.mesh_link {
                         sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     }
-                    if sync_due {
+                    let peer_paused = load_sync_cursors(config_dir)
+                        .get(&rec.hub_id)
+                        .is_some_and(|m| m.paused);
+                    if sync_due && !peer_paused {
                         match sync_peer_at_endpoint(
                             config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
                         ) {
                             Ok(SyncOutcome::Synced(meta)) => {
                                 update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
-                                    *m = meta.clone();
+                                    *m = (*meta).clone();
                                 });
                             }
                             Ok(SyncOutcome::Unavailable) => {}
@@ -1325,18 +1338,186 @@ impl nyx_core::amr::Sealer for TestSyncSealer {
 fn open_local_sync_store(config_dir: &Path) -> Result<nyx_core::amr::AmrStore, String> {
     let amr_dir = config_dir.join("amr");
     #[cfg(test)]
-    let store = nyx_core::amr::AmrStore::at(amr_dir).with_sealer(Arc::new(TestSyncSealer));
+    let mut store = nyx_core::amr::AmrStore::at(amr_dir).with_sealer(Arc::new(TestSyncSealer));
     #[cfg(not(test))]
-    let store = nyx_core::amr::AmrStore::at(amr_dir)
+    let mut store = nyx_core::amr::AmrStore::at(amr_dir)
         .with_sealer(Arc::new(nyx_agent::harness::LearnedVault::new(config_dir)));
     store.init().map_err(|e| e.to_string())?;
+    store.set_memory_writes(nyx_core::mesh_docs::memory_writes_enabled_in(config_dir));
     Ok(store)
 }
 
 enum SyncOutcome {
-    Synced(PeerSyncMeta),
+    Synced(Box<PeerSyncMeta>),
     Unavailable,
     Locked(String),
+}
+
+/// Per-peer coalescing coordinator: overlapping sync requests for the same
+/// `hub_id` join the active pass and trigger at most one follow-up pass,
+/// instead of running duplicate parallel HTTP sync loops.
+#[derive(Default)]
+struct PeerSyncSlot {
+    running: bool,
+    followup: bool,
+    generation: u64,
+    last_result: Option<Result<Vec<FleetLinkView>, String>>,
+}
+
+type PeerSyncSlotHandle = Arc<(Mutex<PeerSyncSlot>, Condvar)>;
+
+#[derive(Default)]
+struct PeerSyncCoordinator {
+    slots: Mutex<HashMap<String, PeerSyncSlotHandle>>,
+}
+
+impl PeerSyncCoordinator {
+    fn slot(&self, hub_id: &str) -> PeerSyncSlotHandle {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(hub_id.to_string())
+                .or_insert_with(|| Arc::new((Mutex::new(PeerSyncSlot::default()), Condvar::new()))),
+        )
+    }
+
+    fn run<F>(&self, hub_id: &str, mut f: F) -> Result<Vec<FleetLinkView>, String>
+    where
+        F: FnMut() -> Result<Vec<FleetLinkView>, String>,
+    {
+        let pair = self.slot(hub_id);
+        let (lock, cvar) = &*pair;
+        {
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.running {
+                slot.followup = true;
+                let wait_after = slot.generation;
+                while slot.running || slot.generation == wait_after {
+                    slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+                }
+                return slot
+                    .last_result
+                    .clone()
+                    .unwrap_or_else(|| Err("Sync finished without a result.".into()));
+            }
+            slot.running = true;
+            slot.followup = false;
+        }
+        let result = f();
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.last_result = Some(result.clone());
+        if slot.followup {
+            slot.followup = false;
+            // Run at most one coalesced follow-up pass.
+            drop(slot);
+            let followup_result = f();
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            slot.last_result = Some(followup_result.clone());
+            slot.running = false;
+            slot.followup = false;
+            slot.generation = slot.generation.saturating_add(1);
+            cvar.notify_all();
+            return followup_result;
+        }
+        slot.running = false;
+        slot.generation = slot.generation.saturating_add(1);
+        cvar.notify_all();
+        result
+    }
+}
+
+static SYNC_COORDINATOR: LazyLock<PeerSyncCoordinator> =
+    LazyLock::new(PeerSyncCoordinator::default);
+
+/// State of a manual `/sync` run across paired peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ManualSyncState {
+    Started,
+    Syncing,
+    Completed,
+    Partial,
+    Offline,
+    NoPairedDevices,
+}
+
+/// Result of running `/sync` over the E2EE mesh across all paired devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualSyncReport {
+    pub state: ManualSyncState,
+    pub synced: usize,
+    pub offline: usize,
+    pub failed: usize,
+    pub paused: usize,
+    pub message: String,
+}
+
+fn is_offline_error(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    lower.starts_with("couldn't reach ")
+        || lower.contains("offline only is on")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("unavailable")
+}
+
+fn format_manual_sync_message(
+    synced: usize,
+    offline: usize,
+    failed: usize,
+    paused: usize,
+) -> (ManualSyncState, String) {
+    if synced == 0 && offline == 0 && failed == 0 && paused == 0 {
+        return (
+            ManualSyncState::NoPairedDevices,
+            "No paired devices yet. Pair a computer on Devices first.".into(),
+        );
+    }
+    let mut parts = Vec::new();
+    if synced > 0 {
+        parts.push(format!("{synced} synced"));
+    }
+    if offline > 0 {
+        parts.push(format!("{offline} offline"));
+    }
+    if paused > 0 {
+        parts.push(format!("{paused} paused"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if failed > 0 {
+        (
+            ManualSyncState::Partial,
+            format!("Encrypted sync finished with issues: {}.", parts.join(", ")),
+        )
+    } else if synced == 0 && offline > 0 {
+        let noun = if offline == 1 { "device" } else { "devices" };
+        let extra = if paused > 0 {
+            format!(", {paused} paused")
+        } else {
+            String::new()
+        };
+        (
+            ManualSyncState::Offline,
+            format!(
+                "Encrypted sync: {offline} {noun} offline{extra} (changes will sync when reachable)."
+            ),
+        )
+    } else if synced == 0 && paused > 0 {
+        let noun = if paused == 1 { "device" } else { "devices" };
+        (
+            ManualSyncState::Completed,
+            format!("Encrypted sync paused for {paused} paired {noun}."),
+        )
+    } else {
+        (
+            ManualSyncState::Completed,
+            format!("Encrypted sync complete: {}.", parts.join(", ")),
+        )
+    }
 }
 
 /// The bearer token for `rec`: the one its hub issued at join, or for a mesh
@@ -1378,7 +1559,7 @@ fn sync_peer_at_endpoint(
     cf_access: Option<(&str, &str)>,
     now_ms: u64,
 ) -> Result<SyncOutcome, String> {
-    use nyx_core::mesh_sync::{MeshError, PeerCursors, Replica, SyncCursor};
+    use nyx_core::mesh_sync::{MeshError, PeerCapabilities, PeerCursors, Replica, SyncCursor};
     let Some(root_key) = load_sync_root_key(&record.hub_id) else {
         return Ok(SyncOutcome::Unavailable);
     };
@@ -1427,6 +1608,7 @@ fn sync_peer_at_endpoint(
         headers: &headers,
         min_epoch: meta.sync_epoch,
         epoch: meta.sync_epoch.max(1),
+        peer_caps: PeerCapabilities::from_list(&meta.peer_capabilities),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1437,6 +1619,7 @@ fn sync_peer_at_endpoint(
             amr: meta.local_pushed_cursor,
             items: meta.local_pushed_items_cursor,
         },
+        memory_docs_baseline_sent: meta.memory_docs_baseline_sent,
     };
     let replay_active = meta.replay_in_progress;
     let replica = Replica {
@@ -1448,6 +1631,7 @@ fn sync_peer_at_endpoint(
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
     let mut chats_touched = false;
+    let mut memory_docs_touched = false;
     let result = nyx_core::mesh_sync::sync_with_peer(
         &replica,
         &mut link,
@@ -1459,6 +1643,9 @@ fn sync_peer_at_endpoint(
                 || report.skills_archived > 0
                 || !report.quarantined_skills.is_empty();
             chats_touched |= report.chats_applied > 0 || report.chats_deleted > 0;
+            memory_docs_touched |= report.memory_docs_applied > 0
+                || report.memory_docs_deleted > 0
+                || report.memory_docs_conflicts > 0;
             for name in &report.quarantined_skills {
                 if !quarantined.contains(name) {
                     quarantined.push(name.clone());
@@ -1469,6 +1656,7 @@ fn sync_peer_at_endpoint(
                 m.remote_items_cursor = c.pulled.items;
                 m.local_pushed_cursor = c.pushed.amr;
                 m.local_pushed_items_cursor = c.pushed.items;
+                m.memory_docs_baseline_sent = c.memory_docs_baseline_sent;
                 m.quarantined_skills = quarantined.clone();
                 if m.local_device_id.is_empty() {
                     m.local_device_id = device_id.clone();
@@ -1482,11 +1670,23 @@ fn sync_peer_at_endpoint(
     if chats_touched {
         nyx_agent::notify_history_changed();
     }
+    if memory_docs_touched {
+        nyx_agent::notify_memory_docs_changed();
+    }
     quarantined
         .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
     let epoch = link.epoch;
+    let peer_caps_list: Vec<String> = link
+        .peer_caps
+        .to_list()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let baseline_sent = cursors.memory_docs_baseline_sent;
     update_peer_sync_meta(config_dir, &record.hub_id, |m| {
         m.sync_epoch = m.sync_epoch.max(epoch);
+        m.peer_capabilities = peer_caps_list.clone();
+        m.memory_docs_baseline_sent = baseline_sent;
         m.quarantined_skills = quarantined.clone();
     });
     match result {
@@ -1498,6 +1698,8 @@ fn sync_peer_at_endpoint(
             meta.last_sync_at = Some(now_ms);
             meta.last_sync_error = None;
             meta.sync_state = "synced".to_string();
+            meta.peer_capabilities = peer_caps_list;
+            meta.memory_docs_baseline_sent = baseline_sent;
             if replay_active && !run.more_pending {
                 // Replay finished: mark generation complete. Keep the advanced
                 // items cursor (it already covers everything seen during replay).
@@ -1510,7 +1712,7 @@ fn sync_peer_at_endpoint(
                     m.replay_target_generation = 0;
                 });
             }
-            Ok(SyncOutcome::Synced(meta))
+            Ok(SyncOutcome::Synced(Box::new(meta)))
         }
         Err(MeshError::Unavailable(_)) => Ok(SyncOutcome::Unavailable),
         Err(MeshError::Locked(why)) => Ok(SyncOutcome::Locked(why)),
@@ -1519,8 +1721,19 @@ fn sync_peer_at_endpoint(
 }
 
 /// Trigger immediate encrypted mesh sync with paired peer `hub_id`: memory,
-/// verified skills, supported settings, chats and eligible attachments.
+/// `SOUL.md`/`USER.md`, verified skills, supported settings, chats and eligible
+/// attachments. Overlapping calls for the same `hub_id` coalesce.
 pub fn sync_now(
+    config_dir: &Path,
+    hub_id: &str,
+    local_device_id: &str,
+) -> Result<Vec<FleetLinkView>, String> {
+    SYNC_COORDINATOR.run(hub_id, || {
+        sync_now_inner(config_dir, hub_id, local_device_id)
+    })
+}
+
+fn sync_now_inner(
     config_dir: &Path,
     hub_id: &str,
     local_device_id: &str,
@@ -1576,7 +1789,7 @@ pub fn sync_now(
             now,
         ) {
             Ok(SyncOutcome::Synced(meta)) => {
-                outcome_ok = Some((cand.address, cand.transport, meta));
+                outcome_ok = Some((cand.address, cand.transport, *meta));
                 break;
             }
             Ok(SyncOutcome::Unavailable) => {
@@ -1630,6 +1843,63 @@ pub fn sync_now(
     st.on_failure(now, jitter_byte(), last_err.clone());
     s.last_error = Some(last_err.clone());
     Err(last_err)
+}
+
+/// Trigger encrypted E2EE mesh sync across every paired peer (used by `/sync`).
+/// Offline peers and paused peers are not errors; overlapping syncs coalesce.
+pub fn sync_all_peers(config_dir: &Path, local_device_id: &str) -> ManualSyncReport {
+    sync_all_peers_with(config_dir, |hub_id| {
+        sync_now(config_dir, hub_id, local_device_id)
+    })
+}
+
+fn sync_all_peers_with(
+    config_dir: &Path,
+    mut run_peer: impl FnMut(&str) -> Result<Vec<FleetLinkView>, String>,
+) -> ManualSyncReport {
+    let records = load_all_records(config_dir);
+    if records.is_empty() {
+        return ManualSyncReport {
+            state: ManualSyncState::NoPairedDevices,
+            synced: 0,
+            offline: 0,
+            failed: 0,
+            paused: 0,
+            message: "No paired devices yet. Pair a computer on Devices first.".into(),
+        };
+    }
+    let cursors = load_sync_cursors(config_dir);
+    let mut synced = 0usize;
+    let mut offline = 0usize;
+    let mut failed = 0usize;
+    let mut paused = 0usize;
+    for rec in records {
+        if cursors.get(&rec.hub_id).is_some_and(|m| m.paused) {
+            paused += 1;
+            continue;
+        }
+        match run_peer(&rec.hub_id) {
+            Ok(_) => synced += 1,
+            Err(why) if is_offline_error(&why) => offline += 1,
+            Err(why)
+                if why
+                    .to_ascii_lowercase()
+                    .contains("private memory is locked") =>
+            {
+                paused += 1;
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    let (state, message) = format_manual_sync_message(synced, offline, failed, paused);
+    ManualSyncReport {
+        state,
+        synced,
+        offline,
+        failed,
+        paused,
+        message,
+    }
 }
 
 /// Starts the persistent Fleet reconnect, heartbeat, wake, and network-change
@@ -3322,5 +3592,213 @@ mod tests {
         // Sharing is off on loopback, so nothing new is opened or offered.
         assert_eq!(share.mesh_endpoint(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_command_runs_e2ee_mesh_across_online_peers() {
+        let base = temp("sync-cmd-e2ee");
+        let hub_cfg = base.join("hub");
+        let peer_cfg = base.join("peer");
+        std::fs::create_dir_all(hub_cfg.join("memory")).unwrap();
+        std::fs::create_dir_all(peer_cfg.join("memory")).unwrap();
+        std::fs::write(hub_cfg.join("memory/SOUL.md"), "Hub soul via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/USER.md"), "Hub user via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/MEMORY.md"), "Local-only memory.").unwrap();
+        let hub_store = open_local_sync_store(&hub_cfg).unwrap();
+        let _peer_store = open_local_sync_store(&peer_cfg).unwrap();
+        hub_store
+            .remember(&nyx_core::amr::NodeDraft {
+                id: "sync-cmd-fact".into(),
+                node_type: nyx_core::amr::NodeType::Fact,
+                created: "2026-12-20T00:00:00Z".into(),
+                updated: "2026-12-20T00:00:00Z".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec!["mesh".into()],
+                body: "Synced via /sync command.".into(),
+                sensitivity: nyx_core::amr::Sensitivity::Plain,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+
+        let hub_keys = Arc::new(HubKeyStore::default());
+        let mut st = HubState::empty();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let hub_id = st.device_id.clone();
+        let state = Arc::new(Mutex::new(st));
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync(
+            state,
+            0,
+            None,
+            cert,
+            hub_keys,
+            Some(hub_store),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        join(
+            &peer_cfg,
+            &addr,
+            &code,
+            ("d-peer-cmd", "PeerCmd"),
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+
+        let report = sync_all_peers(&peer_cfg, "d-peer-cmd");
+        assert_eq!(report.state, ManualSyncState::Completed);
+        assert_eq!(report.synced, 1);
+        assert_eq!(report.offline, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.message, "Encrypted sync complete: 1 synced.");
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/SOUL.md")).unwrap(),
+            "Hub soul via /sync."
+        );
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/USER.md")).unwrap(),
+            "Hub user via /sync."
+        );
+        assert!(!peer_cfg.join("memory/MEMORY.md").exists());
+        assert!(load_sync_cursors(&peer_cfg).contains_key(&hub_id));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_command_offline_and_no_peers() {
+        let dir = temp("sync-cmd-offline");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let none = sync_all_peers(&dir, "d-me");
+        assert_eq!(none.state, ManualSyncState::NoPairedDevices);
+        assert_eq!(none.synced, 0);
+        assert_eq!(none.failed, 0);
+        assert!(none.message.contains("Devices"));
+
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-offline".into(),
+                hub_name: "Away".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19999".into(),
+                lan_addresses: vec!["127.0.0.1:19999".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-paused".into(),
+                hub_name: "Paused".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19998".into(),
+                lan_addresses: vec!["127.0.0.1:19998".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        update_peer_sync_meta(&dir, "d-paused", |m| {
+            m.paused = true;
+        });
+
+        let report = sync_all_peers_with(&dir, |id| {
+            if id == "d-offline" {
+                Err("Couldn't reach Away.".into())
+            } else {
+                panic!("paused peer must be skipped");
+            }
+        });
+        assert_eq!(report.state, ManualSyncState::Offline);
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.offline, 1);
+        assert_eq!(report.paused, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.message.contains("offline"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_command_coalesces_with_running_sync() {
+        use std::sync::atomic::AtomicUsize;
+        let coord = Arc::new(PeerSyncCoordinator::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut handles = Vec::new();
+        for i in 0..3 {
+            let coord = Arc::clone(&coord);
+            let runs = Arc::clone(&runs);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            handles.push(std::thread::spawn(move || {
+                if i > 0 {
+                    let (lk, cv) = &*started;
+                    let mut g = lk.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                coord.run("peer-coalesce", || {
+                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(n, Ordering::SeqCst);
+                    let run_idx = runs.fetch_add(1, Ordering::SeqCst);
+                    if run_idx == 0 {
+                        let (lk, cv) = &*started;
+                        *lk.lock().unwrap() = true;
+                        cv.notify_all();
+                        let (rlk, rcv) = &*release;
+                        let mut rg = rlk.lock().unwrap();
+                        while !*rg {
+                            rg = rcv.wait(rg).unwrap();
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                })
+            }));
+        }
+
+        // Wait until first run starts, give followers a moment to coalesce, then release.
+        {
+            let (lk, cv) = &*started;
+            let mut g = lk.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let (rlk, rcv) = &*release;
+            *rlk.lock().unwrap() = true;
+            rcv.notify_all();
+        }
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(
+            runs.load(Ordering::SeqCst) <= 2,
+            "runs={}",
+            runs.load(Ordering::SeqCst)
+        );
     }
 }

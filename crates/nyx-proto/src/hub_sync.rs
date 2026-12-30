@@ -1,9 +1,10 @@
-//! Hub snapshot build / merge. No secrets. Last-write-wins per record.
+//! Encrypted mesh sync wire types. No secrets.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::HUB_KIND;
+/// Capability flag advertised by peers that support E2EE `SOUL.md` / `USER.md` sync.
+pub const CAP_MEMORY_DOCS: &str = "memory_docs";
 
 /// Wire version for incremental encrypted AMR delta sync payloads.
 pub const AMR_DELTA_VERSION: u8 = 1;
@@ -143,6 +144,37 @@ pub struct BlobChunk {
     pub data_b64: String,
 }
 
+/// Hybrid Logical Clock timestamp for deterministic conflict ordering across devices.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHlc {
+    pub wall_ms: u64,
+    pub logical: u32,
+    pub device_id: String,
+}
+
+/// Synced memory document record (`SOUL.md` or `USER.md`) or explicit deletion tombstone.
+/// `MEMORY.md` is intentionally excluded because structured facts sync via AMR CRDT
+/// and project `MEMORY.md` files are workspace-local.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDocSyncRecord {
+    pub name: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub content_hash: String,
+    pub hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_rev: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+}
+
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +195,8 @@ pub struct AmrDelta {
     pub chats: Vec<ChatSyncRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSyncRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_docs: Vec<MemoryDocSyncRecord>,
 }
 
 impl AmrDelta {
@@ -173,6 +207,7 @@ impl AmrDelta {
             && self.prefs.is_empty()
             && self.chats.is_empty()
             && self.attachments.is_empty()
+            && self.memory_docs.is_empty()
     }
 }
 
@@ -202,179 +237,18 @@ pub struct AmrMergeSummary {
     pub attachments_synced: usize,
     #[serde(default)]
     pub attachments_deleted: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HubMemoryFile {
-    pub name: String,
-    pub content: String,
-    pub updated_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubSnapshot {
-    pub kind: String,
-    pub from_device_id: String,
-    pub from_device_name: String,
-    pub exported_at: u64,
-    pub threads: Vec<Value>,
-    pub workboard: Value,
-    pub skills: Vec<Value>,
-    pub automations: Vec<Value>,
-    pub memory_files: Vec<HubMemoryFile>,
-}
-
-pub fn is_hub_snapshot(v: &Value) -> bool {
-    v.get("kind").and_then(|k| k.as_str()) == Some(HUB_KIND)
-}
-
-pub fn build_hub_snapshot(
-    device_id: &str,
-    device_name: &str,
-    exported_at: u64,
-    threads: Vec<Value>,
-    workboard: Value,
-    skills: Vec<Value>,
-    automations: Vec<Value>,
-    memory_files: Vec<HubMemoryFile>,
-) -> HubSnapshot {
-    let threads = threads
-        .into_iter()
-        .take(40)
-        .map(|mut t| {
-            if let Some(msgs) = t.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                let n = msgs.len();
-                if n > 80 {
-                    *msgs = msgs.split_off(n - 80);
-                }
-            }
-            t
-        })
-        .collect();
-    HubSnapshot {
-        kind: HUB_KIND.into(),
-        from_device_id: device_id.into(),
-        from_device_name: device_name.into(),
-        exported_at,
-        threads,
-        workboard,
-        skills: skills.into_iter().take(80).collect(),
-        automations: automations.into_iter().take(80).collect(),
-        memory_files: memory_files
-            .into_iter()
-            .map(|f| HubMemoryFile {
-                name: f.name.chars().take(80).collect(),
-                content: f.content.chars().take(200_000).collect(),
-                updated_at: f.updated_at,
-            })
-            .collect(),
-    }
-}
-
-pub fn merge_hub_snapshots(local: &HubSnapshot, remote: &HubSnapshot) -> HubSnapshot {
-    let mut files = std::collections::BTreeMap::new();
-    for f in local.memory_files.iter().chain(remote.memory_files.iter()) {
-        if f.name.is_empty() {
-            continue;
-        }
-        let prev = files.get(&f.name);
-        if prev
-            .map(|p: &HubMemoryFile| f.updated_at >= p.updated_at)
-            .unwrap_or(true)
-        {
-            files.insert(f.name.clone(), f.clone());
-        }
-    }
-    HubSnapshot {
-        kind: HUB_KIND.into(),
-        from_device_id: local.from_device_id.clone(),
-        from_device_name: local.from_device_name.clone(),
-        exported_at: local.exported_at.max(remote.exported_at),
-        threads: merge_by_id(&local.threads, &remote.threads),
-        workboard: merge_workboard(&local.workboard, &remote.workboard),
-        skills: merge_by_id(&local.skills, &remote.skills),
-        automations: merge_by_id(&local.automations, &remote.automations),
-        memory_files: files.into_values().collect(),
-    }
-}
-
-fn merge_workboard(local: &Value, remote: &Value) -> Value {
-    let local_items = local
-        .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let remote_items = remote
-        .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    json!({ "items": merge_by_id(&local_items, &remote_items) })
-}
-
-fn merge_by_id(local: &[Value], remote: &[Value]) -> Vec<Value> {
-    let mut map = std::collections::BTreeMap::new();
-    for row in local.iter().chain(remote.iter()) {
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let t = row
-            .get("updatedAt")
-            .or_else(|| row.get("createdAt"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        match map.get(id) {
-            Some((_, prev_t)) if *prev_t > t => {}
-            _ => {
-                map.insert(id.to_string(), (row.clone(), t));
-            }
-        }
-    }
-    map.into_values().map(|(v, _)| v).collect()
+    #[serde(default)]
+    pub memory_docs_synced: usize,
+    #[serde(default)]
+    pub memory_docs_deleted: usize,
+    #[serde(default)]
+    pub memory_docs_conflicts: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn build_and_merge_last_write() {
-        let local = build_hub_snapshot(
-            "d1",
-            "cabin",
-            10,
-            vec![json!({"id":"t1","updatedAt":1,"messages":[{"role":"user"}]})],
-            json!({"items":[{"id":"w1","updatedAt":1}]}),
-            vec![],
-            vec![],
-            vec![HubMemoryFile {
-                name: "MEMORY.md".into(),
-                content: "old".into(),
-                updated_at: 1,
-            }],
-        );
-        let remote = build_hub_snapshot(
-            "d2",
-            "pi",
-            20,
-            vec![json!({"id":"t1","updatedAt":9,"messages":[{"role":"assistant"}]})],
-            json!({"items":[{"id":"w1","updatedAt":9}]}),
-            vec![],
-            vec![],
-            vec![HubMemoryFile {
-                name: "MEMORY.md".into(),
-                content: "new".into(),
-                updated_at: 9,
-            }],
-        );
-        let m = merge_hub_snapshots(&local, &remote);
-        assert_eq!(m.kind, HUB_KIND);
-        assert_eq!(m.threads[0]["updatedAt"], 9);
-        assert_eq!(m.memory_files[0].content, "new");
-        assert!(is_hub_snapshot(&json!({"kind": HUB_KIND})));
-    }
+    use serde_json::json;
 
     #[test]
     fn amr_delta_roundtrips_with_tombstone_and_edges() {
@@ -405,12 +279,53 @@ mod tests {
             prefs: vec![],
             chats: vec![],
             attachments: vec![],
+            memory_docs: vec![],
+        };
+        assert!(!delta.is_empty());
+        let raw = serde_json::to_string(&delta).unwrap();
+        assert!(!raw.contains("memoryDocs"));
+        let decoded: AmrDelta = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, delta);
+        assert!(AmrDelta::default().is_empty());
+    }
+
+    #[test]
+    fn memory_doc_record_roundtrips_and_keeps_legacy_compat() {
+        let delta = AmrDelta {
+            version: AMR_DELTA_VERSION,
+            source_device_id: "hub-a".into(),
+            since_cursor: 0,
+            next_cursor: 1,
+            memory_docs: vec![MemoryDocSyncRecord {
+                name: "SOUL.md".into(),
+                content: "# Soul\n\nBe concise.\n".into(),
+                content_hash: "a".repeat(64),
+                hlc: SyncHlc {
+                    wall_ms: 1_700_000_000_000,
+                    logical: 2,
+                    device_id: "hub-a".into(),
+                },
+                parent_rev: Some("b".repeat(64)),
+                is_default: false,
+                deleted: false,
+                deleted_at_ms: 0,
+            }],
+            ..AmrDelta::default()
         };
         assert!(!delta.is_empty());
         let raw = serde_json::to_string(&delta).unwrap();
         let decoded: AmrDelta = serde_json::from_str(&raw).unwrap();
         assert_eq!(decoded, delta);
-        assert!(AmrDelta::default().is_empty());
+
+        let legacy = json!({
+            "version": 1,
+            "sourceDeviceId": "hub-old",
+            "sinceCursor": 0,
+            "nextCursor": 1
+        });
+        let legacy_decoded: AmrDelta = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_decoded.is_empty());
+        assert!(legacy_decoded.memory_docs.is_empty());
     }
 
     #[test]

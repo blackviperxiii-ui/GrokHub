@@ -2298,35 +2298,70 @@ describe("Chat", () => {
     expect(screen.queryByRole("group", { name: "/sh asks first" })).toBeNull();
   });
 
-  it("/sync with the grant shares at once with no card, and nothing reaches the model", async () => {
+  it("/sync runs over encrypted mesh with real counts, no consent card, and nothing reaches the model", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     api.runSlash.mockReset().mockResolvedValue({
       kind: "notice",
-      text: "Shared chats and memory with your paired computer.",
+      text: "Encrypted sync complete: 1 synced, 1 offline.",
     });
     await userEvent.type(screen.getByLabelText("Message"), "/sync{Enter}");
     expect(await screen.findByRole("status", { name: "/sync result" })).toHaveTextContent(
-      "Shared chats and memory with your paired computer.",
+      "Encrypted sync complete: 1 synced, 1 offline.",
     );
     expect(screen.queryByRole("group", { name: "/sync asks first" })).toBeNull();
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
-  it("/sync with no grant sends nothing and names the switch", async () => {
-    render(<Chat onOpenSettings={() => {}} />);
-    api.runSlash
-      .mockReset()
-      .mockRejectedValue(
-        "Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.",
-      );
+  it("/sync with no paired devices links to Devices inside the transient notice", async () => {
+    const onOpenView = vi.fn();
+    render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
+    api.runSlash.mockReset().mockResolvedValue({
+      kind: "notice",
+      text: "No paired devices yet. Pair a computer on Devices first.",
+    });
     await userEvent.type(screen.getByLabelText("Message"), "/sync{Enter}");
-    expect(
-      await screen.findByText(
-        "Nothing was sent. /sync and /inhabit send only while Settings → Permissions → Paired computers is on Allow every time.",
-      ),
-    ).toBeInTheDocument();
+    const status = await screen.findByRole("status", { name: "/sync result" });
+    expect(status).toHaveTextContent("No paired devices yet. Pair a computer on Devices first.");
+    await userEvent.click(within(status).getByRole("button", { name: "Open Devices" }));
+    expect(onOpenView).toHaveBeenCalledWith("devices");
     expect(screen.queryByRole("group", { name: "/sync asks first" })).toBeNull();
     expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("/sync completing after switching to another chat does not disrupt the new chat", async () => {
+    let resolveSync!: (value: { kind: "notice"; text: string }) => void;
+    api.runSlash.mockReset().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "/sync{Enter}");
+    expect(api.runSlash).toHaveBeenCalledTimes(1);
+
+    // Switch to another chat before /sync finishes.
+    api.loadChat.mockResolvedValue({
+      id: "shell-chat-b",
+      title: "Chat B",
+      lines: [{ role: "user", text: "Chat B prompt" }],
+      earlier: 0,
+    });
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
+        open={{ id: "shell-chat-b", n: 1 }}
+      />,
+    );
+    expect(await screen.findByText("Chat B prompt")).toBeInTheDocument();
+
+    // Now /sync finishes for the earlier chat: Chat B must stay untouched.
+    await act(async () => {
+      resolveSync({ kind: "notice", text: "Encrypted sync complete: 2 synced." });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Chat B prompt")).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "/sync result" })).toBeNull();
   });
 
   it("/inhabit hands off at once with no card, and a refused one says why", async () => {

@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::hub_sync::{build_hub_snapshot, HubMemoryFile};
 
 const NOW: u64 = 1_791_374_400_000;
 
@@ -274,13 +273,6 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
     assert_eq!(index.search("keel").unwrap(), vec![gone.clone()]);
     drop(index);
     let user_md = "# You\n- My boat is called Keel\n- I like dark roast coffee\n";
-    let files = || {
-        vec![HubMemoryFile {
-            name: "USER.md".into(),
-            content: user_md.into(),
-            updated_at: 1,
-        }]
-    };
 
     forget_node(&store, &gone, UserForget::from_click(), NOW).unwrap();
 
@@ -288,22 +280,9 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
     let index = AmrIndex::open(&store.index_path()).unwrap();
     assert_eq!(index.ids().unwrap(), vec![keep.id().unwrap().to_string()]);
     assert_eq!(index.search("keel").unwrap(), Vec::<String>::new());
-    let snap = build_hub_snapshot(
-        "d1",
-        "cabin",
-        9,
-        vec![],
-        serde_json::json!({}),
-        vec![],
-        vec![],
-        strip_forgotten(&store, files()),
-    );
-    assert_eq!(
-        snap.memory_files[0].content,
-        "# You\n- I like dark roast coffee\n"
-    );
-    let json = serde_json::to_string(&snap).unwrap();
-    assert!(!json.contains("Keel"), "{json}");
+    let stripped = strip_forgotten(&store, user_md);
+    assert_eq!(stripped, "# You\n- I like dark roast coffee\n");
+    assert!(!stripped.contains("Keel"), "{stripped}");
     let note =
         fs::read_to_string(store.root().join("dreams").join("forget-2026-10-07.md")).unwrap();
     assert_eq!(note, format!("- forgot {gone} (you asked)\n"));
@@ -805,21 +784,11 @@ fn a_line_a_live_node_still_holds_is_not_stripped_or_proposed_for_removal() {
     store.remember(&line("mem-bbbbbbbbbbbb")).unwrap();
     store.forget("import-aaaaaaaaaaaa").unwrap();
     let user_md = "# You\n- Prefers short commit titles\n";
-    let files = vec![HubMemoryFile {
-        name: "USER.md".into(),
-        content: user_md.into(),
-        updated_at: 1,
-    }];
-    assert_eq!(strip_forgotten(&store, files)[0].content, user_md);
+    assert_eq!(strip_forgotten(&store, user_md), user_md);
     assert!(reflect_diff(&store, user_md).remove.is_empty());
     // Once the live copy is forgotten too, the line goes.
     store.forget("mem-bbbbbbbbbbbb").unwrap();
-    let files = vec![HubMemoryFile {
-        name: "USER.md".into(),
-        content: user_md.into(),
-        updated_at: 1,
-    }];
-    assert_eq!(strip_forgotten(&store, files)[0].content, "# You\n");
+    assert_eq!(strip_forgotten(&store, user_md), "# You\n");
     assert_eq!(
         reflect_diff(&store, user_md).remove,
         vec!["- Prefers short commit titles".to_string()]

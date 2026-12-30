@@ -147,6 +147,7 @@ pub use nyx_proto::inhabit;
 pub mod area_taste;
 pub mod ask_offers;
 pub mod board_watch;
+pub mod chat_sync_policy;
 /// The conversation core under every personality.
 pub mod conversation;
 pub mod day_brief;
@@ -178,8 +179,8 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
-pub mod chat_sync_policy;
 pub mod mesh_chat;
+pub mod mesh_docs;
 pub mod mesh_sync;
 pub mod mission;
 pub mod model_download;
@@ -579,9 +580,7 @@ pub use host_plan::{
     retain_held_plan, step_from_cmd, strip_host_cmd_line, HostPlanStep, HostRisk,
 };
 pub use host_safety::{mint_host_halt, recall_hits};
-pub use hub_sync::{
-    build_hub_snapshot, is_hub_snapshot, merge_hub_snapshots, HubMemoryFile, HubSnapshot,
-};
+pub use hub_sync::{MemoryDocSyncRecord, SyncHlc, CAP_MEMORY_DOCS};
 pub use hygiene::{lockish, should_send_screenshot};
 pub use ideas::{
     idea_from_one_off, idea_has_reason, idea_topic_text, is_one_off_ask, is_template_idea_title,
@@ -813,8 +812,8 @@ pub use ssrf::{
     guard_mcp_registry_url, host_name_blocked, ip_blocked, public_only_resolve, MCP_REGISTRY_HOST,
 };
 pub use state::{
-    clear_pending_after_complete, is_phone_name, load_hub_state, merge_put_snapshot,
-    save_hub_state, state_for_disk, swap_hub_snapshot, CompleteError, HubState, PairError,
+    clear_pending_after_complete, is_phone_name, load_hub_state, purge_legacy_hub_snapshots,
+    save_hub_state, state_for_disk, CompleteError, HubSnapshotPurgeReport, HubState, PairError,
     DEFAULT_PORT, HUB_KIND,
 };
 pub use store_catalog::{

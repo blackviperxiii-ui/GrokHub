@@ -55,6 +55,7 @@ const api = vi.hoisted(() => ({
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
   wipePersonal:
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
+  onMemoryDocsChanged: vi.fn<(handler: () => void) => Promise<() => void>>(),
 }));
 
 vi.mock("./features/personal-locations/api", () => ({
@@ -206,6 +207,7 @@ describe("Memory", () => {
     closeHandler = null;
     for (const fn of Object.values(api)) fn.mockReset();
     api.getMemoryFiles.mockResolvedValue(memFiles());
+    api.onMemoryDocsChanged.mockResolvedValue(vi.fn());
     win.close.mockReset().mockResolvedValue(undefined);
     win.onCloseRequested.mockReset().mockImplementation(async (handler) => {
       closeHandler = handler;
@@ -1415,5 +1417,70 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(screen.getByText("Has a dog called Biscuit")).toBeInTheDocument();
     expect(searchInput).toHaveValue("");
+  });
+
+  it("shows Synced across devices on SOUL.md and USER.md only", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.getMemoryFiles.mockResolvedValue(memFiles({ soul: "Be brief.", user: "Likes tea." }));
+    render(<Memory />);
+    await screen.findByLabelText("MEMORY.md");
+    expect(screen.queryByText("Synced across devices")).toBeNull();
+
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByText("Synced across devices")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "About you (USER.md)" }));
+    expect(screen.getByText("Synced across devices")).toBeInTheDocument();
+  });
+
+  it("silently updates a clean SOUL.md when memory-docs-changed fires", async () => {
+    let fireSync: (() => void) | null = null;
+    api.onMemoryDocsChanged.mockImplementation(async (handler) => {
+      fireSync = handler;
+      return () => {};
+    });
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.getMemoryFiles
+      .mockResolvedValueOnce(memFiles({ soul: "Original soul." }))
+      .mockResolvedValueOnce(memFiles({ soul: "Remote updated soul." }));
+
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Original soul.");
+
+    await act(async () => {
+      fireSync?.();
+    });
+    await waitFor(() => expect(screen.getByLabelText("SOUL.md")).toHaveValue("Remote updated soul."));
+    expect(screen.queryByRole("group", { name: "Remote update for SOUL.md" })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("preserves dirty SOUL.md draft and shows inline remote version preview on sync conflict", async () => {
+    let fireSync: (() => void) | null = null;
+    api.onMemoryDocsChanged.mockImplementation(async (handler) => {
+      fireSync = handler;
+      return () => {};
+    });
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.getMemoryFiles
+      .mockResolvedValueOnce(memFiles({ soul: "Base soul." }))
+      .mockResolvedValueOnce(memFiles({ soul: "Incoming remote soul." }));
+
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    const soul = screen.getByLabelText("SOUL.md");
+    await userEvent.clear(soul);
+    await userEvent.type(soul, "My unsaved draft.");
+
+    await act(async () => {
+      fireSync?.();
+    });
+    const banner = await screen.findByRole("group", { name: "Remote update for SOUL.md" });
+    expect(soul).toHaveValue("My unsaved draft.");
+    expect(banner).toHaveTextContent("Incoming remote soul.");
+    expect(within(banner).getByRole("button", { name: "Keep mine" })).toBeInTheDocument();
+    expect(within(banner).getByRole("button", { name: "Load the file" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

@@ -1104,6 +1104,7 @@ function LogItem({
   nyxUrl,
   routeView,
   onRetryFrontier,
+  onOpenDevices,
 }: {
   item: Item;
   msgId?: string;
@@ -1137,6 +1138,7 @@ function LogItem({
   ) => void;
   routeView: RouteModeView;
   onRetryFrontier: () => void;
+  onOpenDevices?: () => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -1256,7 +1258,17 @@ function LogItem({
       return (
         <div className="card notice slash-notice" role="status" aria-label={`${item.command} result`}>
           <span className="card-title">{item.command}</span>
-          <p className="card-detail-line plain">{item.text}</p>
+          <p className="card-detail-line plain">
+            {item.text}
+            {item.command === "/sync" && item.text.includes("Devices") && onOpenDevices && (
+              <>
+                {" "}
+                <button type="button" className="quiet" onClick={onOpenDevices}>
+                  Open Devices
+                </button>
+              </>
+            )}
+          </p>
         </div>
       );
     case "chatAction":
@@ -1374,6 +1386,7 @@ type VirtualRowHandlers = {
   copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
   retryFrontier: () => void;
+  openDevices?: () => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1535,6 +1548,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onAnswerHeavySkill={handlers.answerHeavySkill}
         routeView={routeView}
         onRetryFrontier={handlers.retryFrontier}
+        onOpenDevices={handlers.openDevices}
       />
     </>
   );
@@ -4218,6 +4232,9 @@ function ChatInner({
     retryFrontier: () => {
       void retryFrontier();
     },
+    openDevices: () => {
+      onOpenView?.("devices");
+    },
     answerCard,
     settleConfirm,
     applyFix,
@@ -4256,6 +4273,9 @@ function ChatInner({
     },
     retryFrontier: () => {
       void retryFrontier();
+    },
+    openDevices: () => {
+      onOpenView?.("devices");
     },
     answerCard,
     settleConfirm,
@@ -4309,6 +4329,10 @@ function ChatInner({
   const stableRetryFrontier = useCallback(() => {
     rawRowHandlersRef.current.retryFrontier();
   }, []);
+  const stableOpenDevices = useCallback(() => {
+    rawRowHandlersRef.current.openDevices?.();
+  }, []);
+  const hasOpenView = Boolean(onOpenView);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -4359,6 +4383,7 @@ function ChatInner({
       copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
       retryFrontier: stableRetryFrontier,
+      openDevices: hasOpenView ? stableOpenDevices : undefined,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4379,6 +4404,8 @@ function ChatInner({
       stableCopyWithThoughts,
       stableRegenerateReply,
       stableRetryFrontier,
+      hasOpenView,
+      stableOpenDevices,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,

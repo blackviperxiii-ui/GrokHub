@@ -565,7 +565,7 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
     },
     SlashDef {
         cmd: "/sync",
-        hint: "Sync chats & memory with paired computers",
+        hint: "Sync with paired devices over encrypted mesh",
         insert: "/sync",
         run_on_pick: true,
     },

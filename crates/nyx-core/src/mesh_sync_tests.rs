@@ -252,10 +252,7 @@ impl Device {
     fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
         let mut tabs = serde_json::Map::new();
         for id in opted_out {
-            tabs.insert(
-                (*id).into(),
-                serde_json::json!({ "syncDisabled": true }),
-            );
+            tabs.insert((*id).into(), serde_json::json!({ "syncDisabled": true }));
         }
         let body = serde_json::json!({
             "mainId": main_id,
@@ -641,8 +638,8 @@ fn item_log_survives_a_restart_and_only_bumps_on_change() {
     let now = crate::now_ms();
     let a = Device::new("a");
     a.write_skill("alpha", "Say alpha.");
-    let (first, _) = refresh_items(&a.dir, now).unwrap();
-    let (again, _) = refresh_items(&a.dir, now).unwrap();
+    let (first, _) = refresh_items(&a.dir, &a.id, now).unwrap();
+    let (again, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(first, again);
     assert_eq!(first.cursor, 1);
     let page = export_page(
@@ -677,7 +674,7 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         "---\nname: My Helper\ndescription: helper\n---\nSay hi.\n",
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(
         live.skills.contains_key("skill:my-helper"),
         "{:?}",
@@ -694,14 +691,14 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         ),
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(!live.skills.contains_key("skill:my-helper"));
     let meta = &log.items["skill:my-helper"];
     assert_eq!(meta.gone_at_ms, None);
     assert_eq!(meta.rev, rev);
     // Only a missing folder is a tombstone.
     fs::remove_dir_all(&dir).unwrap();
-    let (log, _) = refresh_items(&a.dir, now).unwrap();
+    let (log, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(log.items["skill:my-helper"].gone_at_ms, Some(now));
 }
 
@@ -712,7 +709,7 @@ fn an_older_peer_gets_the_newest_item_changes_that_fit_one_legacy_page() {
     let body = "Step. ".repeat(1200);
     for i in 0..12 {
         a.write_skill(&format!("bulk-{i:02}"), &body);
-        refresh_items(&a.dir, now).unwrap();
+        refresh_items(&a.dir, &a.id, now).unwrap();
     }
     a.write_skill("fresh-edit", "Say fresh.");
     let page = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
@@ -1171,8 +1168,15 @@ fn main_chats_never_sync_in_either_direction() {
     assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
 
     // Old-peer payload delivered directly to apply_page is still filtered.
-    let mut page = export_page(&a.store, &a.dir, SyncCursor::default(), &a.id, now, PAGE_BYTES)
-        .unwrap();
+    let mut page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
     page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
         id: "shell-main-oldpeer".into(),
         header: Some(crate::hub_sync::ChatSyncHeader {
@@ -1227,7 +1231,10 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
     assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
     assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
     assert!(b.read_attach("shell-paused", "secret.bin").is_none());
-    assert_eq!(b.read_attach("shell-live", "ok.txt").unwrap(), b"live-bytes");
+    assert_eq!(
+        b.read_attach("shell-live", "ok.txt").unwrap(),
+        b"live-bytes"
+    );
 
     // Three-device relay: B must not forward the excluded chat to C.
     let mut bc = Cursors::default();
@@ -1255,6 +1262,7 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
             deleted_at_ms: now + 50,
         }],
         attachments: vec![],
+        memory_docs: vec![],
     };
     apply_page(&a.store, &a.dir, &tomb, now + 50).unwrap();
     assert!(mesh_chat::session_path(&a.dir, "shell-paused").exists());
@@ -1315,9 +1323,9 @@ fn excluding_previously_synced_chat_creates_no_tombstones() {
     let wire = serde_json::to_string(&after.pulled).unwrap();
     assert!(
         !after.pulled.iter().any(|d| {
-            d.chats.iter().any(|c| {
-                (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted
-            })
+            d.chats
+                .iter()
+                .any(|c| (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted)
         }),
         "exclusion must not emit deletion tombstones: {wire}"
     );
@@ -1391,7 +1399,7 @@ fn reenabled_chat_syncs_missed_changes_both_ways() {
     assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
 
     let before = read_item_log(&a.dir).unwrap().cursor;
-    refresh_items(&a.dir, now + 30).unwrap();
+    refresh_items(&a.dir, &a.id, now + 30).unwrap();
     let after = read_item_log(&a.dir).unwrap().cursor;
     assert_eq!(before, after, "quiet refresh must not re-bump resume");
 }
@@ -1427,12 +1435,16 @@ fn excluded_attachment_blobs_are_not_served_or_written() {
     let unique_sha = mesh_chat::sha256_bytes(unique);
     let shared_sha = mesh_chat::sha256_bytes(shared);
 
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
-        .unwrap()
-        .is_none());
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
-        .unwrap()
-        .is_some());
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+            .unwrap()
+            .is_some()
+    );
 
     mesh_chat::add_pending_attachment(
         &a.dir,
@@ -1487,5 +1499,533 @@ fn regular_chat_titled_main_and_legacy_store_still_sync() {
     assert_eq!(
         b.read_chat_texts("shell-named-main")[0],
         "titled main still syncs"
+    );
+}
+
+#[derive(Clone)]
+struct TestDocSealer;
+
+impl crate::amr::Sealer for TestDocSealer {
+    fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        Ok(format!(
+            "enc:{}:{}",
+            base64::engine::general_purpose::STANDARD.encode(aad.as_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(plain.as_bytes()),
+        ))
+    }
+
+    fn open(&self, aad: &str, sealed: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        let rest = sealed.strip_prefix("enc:").ok_or("bad tag")?;
+        let (a, p) = rest.split_once(':').ok_or("bad fmt")?;
+        let got_aad = base64::engine::general_purpose::STANDARD
+            .decode(a)
+            .map_err(|e| e.to_string())?;
+        if got_aad.as_slice() != aad.as_bytes() {
+            return Err("aad mismatch".into());
+        }
+        let plain = base64::engine::general_purpose::STANDARD
+            .decode(p)
+            .map_err(|e| e.to_string())?;
+        String::from_utf8(plain).map_err(|e| e.to_string())
+    }
+}
+
+fn doc_device(id: &str) -> Device {
+    static N: AtomicU64 = AtomicU64::new(1000);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("grokhub-meshdoc-{id}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("memory")).unwrap();
+    let store = AmrStore::at(dir.join("amr")).with_sealer(std::sync::Arc::new(TestDocSealer));
+    store.init().unwrap();
+    Device {
+        dir,
+        store,
+        id: id.to_string(),
+    }
+}
+
+fn write_mem_doc(d: &Device, name: &str, body: &str) {
+    let p = d.dir.join("memory").join(name);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, body).unwrap();
+}
+
+fn read_mem_doc(d: &Device, name: &str) -> Option<String> {
+    fs::read_to_string(d.dir.join("memory").join(name)).ok()
+}
+
+#[test]
+fn sync_soul_and_user_docs_roundtrip_encrypted() {
+    use crate::fleet_sync_crypto::{SyncChunkAad, SyncRootKey};
+    use nyx_proto::hub_sync::AMR_DELTA_CHUNK_ID;
+
+    let now = crate::now_ms();
+    let (a, b, c) = (doc_device("a"), doc_device("b"), doc_device("c"));
+    write_mem_doc(&a, "SOUL.md", "Be concise and cite exact files.");
+    write_mem_doc(&a, "USER.md", "Prefers Rust and calm prose.");
+    write_mem_doc(&a, "MEMORY.md", "LOCAL_ONLY_MEMORY_MARKER");
+
+    let root = SyncRootKey::from_bytes([42u8; 32]);
+    let mut captured_wire = Vec::<Vec<u8>>::new();
+
+    struct SealedDirect<'a> {
+        peer: &'a Device,
+        me_id: &'a str,
+        root: &'a SyncRootKey,
+        now: u64,
+        wire: &'a mut Vec<Vec<u8>>,
+        caps: PeerCapabilities,
+    }
+
+    impl PeerLink for SealedDirect<'_> {
+        fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+            let page = export_page_with_caps(
+                &self.peer.store,
+                &self.peer.dir,
+                since,
+                &self.peer.id,
+                self.now,
+                max_bytes,
+                PeerCapabilities::local(),
+                false,
+            )?;
+            let env = self
+                .peer
+                .store
+                .seal_delta(
+                    &page.delta,
+                    self.root,
+                    1,
+                    &self.peer.id,
+                    &self.peer.id,
+                    self.me_id,
+                )
+                .map_err(|e| MeshError::Failed(e.to_string()))?;
+            let wire_bytes = serde_json::to_vec(&env).unwrap();
+            self.wire.push(wire_bytes.clone());
+            let decoded_env: crate::fleet_sync_crypto::SyncEnvelope =
+                serde_json::from_slice(&wire_bytes).unwrap();
+            let aad = SyncChunkAad {
+                hub_id: self.peer.id.clone(),
+                sender_id: self.peer.id.clone(),
+                recipient_id: self.me_id.to_string(),
+                chunk_id: AMR_DELTA_CHUNK_ID.to_string(),
+                seq: page.delta.next_cursor,
+            };
+            let delta = self
+                .peer
+                .store
+                .open_sealed_delta(&decoded_env, self.root, 1, &aad)
+                .map_err(|e| MeshError::Failed(e.to_string()))?;
+            Ok(PulledPage {
+                delta,
+                next: page.next,
+                more: page.more,
+            })
+        }
+
+        fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
+            let env = self
+                .peer
+                .store
+                .seal_delta(
+                    &page.delta,
+                    self.root,
+                    1,
+                    &self.peer.id,
+                    self.me_id,
+                    &self.peer.id,
+                )
+                .map_err(|e| MeshError::Failed(e.to_string()))?;
+            self.wire.push(serde_json::to_vec(&env).unwrap());
+            let report = apply_page_for_device(
+                &self.peer.store,
+                &self.peer.dir,
+                &page.delta,
+                &self.peer.id,
+                self.now,
+            )?;
+            Ok(PushReceipt {
+                missing_blobs: report.missing_blobs,
+            })
+        }
+
+        fn peer_capabilities(&self) -> PeerCapabilities {
+            self.caps
+        }
+    }
+
+    let mut cur_ba = PeerCursors::default();
+    let mut link_ba = SealedDirect {
+        peer: &a,
+        me_id: &b.id,
+        root: &root,
+        now,
+        wire: &mut captured_wire,
+        caps: PeerCapabilities::local(),
+    };
+    let run_ba = sync_with_peer(
+        &b.replica(),
+        &mut link_ba,
+        &mut cur_ba,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(run_ba.applied.memory_docs_applied, 2);
+
+    // Relay from B to C.
+    let mut cur_cb = PeerCursors::default();
+    let mut link_cb = SealedDirect {
+        peer: &b,
+        me_id: &c.id,
+        root: &root,
+        now: now + 10,
+        wire: &mut captured_wire,
+        caps: PeerCapabilities::local(),
+    };
+    let run_cb = sync_with_peer(
+        &c.replica(),
+        &mut link_cb,
+        &mut cur_cb,
+        now + 10,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(run_cb.applied.memory_docs_applied, 2);
+
+    for d in [&b, &c] {
+        assert_eq!(
+            read_mem_doc(d, "SOUL.md").as_deref(),
+            Some("Be concise and cite exact files.")
+        );
+        assert_eq!(
+            read_mem_doc(d, "USER.md").as_deref(),
+            Some("Prefers Rust and calm prose.")
+        );
+        assert_eq!(read_mem_doc(d, "MEMORY.md"), None);
+    }
+    assert!(!captured_wire.is_empty());
+    for bytes in &captured_wire {
+        let s = String::from_utf8_lossy(bytes);
+        assert!(
+            !s.contains("Be concise and cite exact files."),
+            "plaintext leaked"
+        );
+        assert!(
+            !s.contains("Prefers Rust and calm prose."),
+            "plaintext leaked"
+        );
+        assert!(!s.contains("LOCAL_ONLY_MEMORY_MARKER"), "MEMORY.md leaked");
+    }
+}
+
+#[test]
+fn sync_memory_docs_concurrent_edit_preserves_both() {
+    let now = crate::now_ms();
+    let (a, b) = (doc_device("a"), doc_device("b"));
+    write_mem_doc(&a, "SOUL.md", "Initial shared soul.");
+    let mut cur_ba = PeerCursors::default();
+    let mut cur_ab = PeerCursors::default();
+    let mut link = Direct::to(&a, now);
+    sync_with_peer(
+        &b.replica(),
+        &mut link,
+        &mut cur_ba,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        read_mem_doc(&b, "SOUL.md").as_deref(),
+        Some("Initial shared soul.")
+    );
+
+    // Concurrent edits while offline at the same logical time.
+    write_mem_doc(&a, "SOUL.md", "Device A concurrent edit.");
+    write_mem_doc(&b, "SOUL.md", "Device B concurrent edit.");
+    let mut link_ab = Direct::to(&b, now + 100);
+    sync_with_peer(
+        &a.replica(),
+        &mut link_ab,
+        &mut cur_ab,
+        now + 100,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let mut link_ba = Direct::to(&a, now + 100);
+    sync_with_peer(
+        &b.replica(),
+        &mut link_ba,
+        &mut cur_ba,
+        now + 100,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+
+    let a_active = read_mem_doc(&a, "SOUL.md").unwrap();
+    let b_active = read_mem_doc(&b, "SOUL.md").unwrap();
+    assert_eq!(a_active, b_active, "both devices must converge on winner");
+
+    let mut all_versions = vec![a_active.clone()];
+    for d in [&a, &b] {
+        for c in mesh_docs::list_conflict_copies(&d.dir, Some("SOUL.md")) {
+            let body = mesh_docs::read_conflict_copy(&d.store, &d.dir, &c).unwrap();
+            if !all_versions.contains(&body) {
+                all_versions.push(body);
+            }
+        }
+    }
+    assert!(all_versions.contains(&"Device A concurrent edit.".to_string()));
+    assert!(all_versions.contains(&"Device B concurrent edit.".to_string()));
+}
+
+#[test]
+fn sync_memory_docs_fresh_install_does_not_overwrite() {
+    let now = crate::now_ms();
+    let (a, b) = (doc_device("a"), doc_device("b"));
+    write_mem_doc(&a, "SOUL.md", "Custom persona written by user.");
+    write_mem_doc(&a, "USER.md", "Custom user profile.");
+    // Fresh install B has untouched starter template content (even newer timestamp).
+    write_mem_doc(&b, "SOUL.md", "");
+    write_mem_doc(&b, "USER.md", "");
+
+    let mut cur_ba = PeerCursors::default();
+    let mut link_ba = Direct::to(&a, now + 50_000);
+    sync_with_peer(
+        &b.replica(),
+        &mut link_ba,
+        &mut cur_ba,
+        now + 50_000,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_mem_doc(&a, "SOUL.md").as_deref(),
+        Some("Custom persona written by user.")
+    );
+    assert_eq!(
+        read_mem_doc(&b, "SOUL.md").as_deref(),
+        Some("Custom persona written by user.")
+    );
+    assert_eq!(
+        read_mem_doc(&a, "USER.md").as_deref(),
+        Some("Custom user profile.")
+    );
+    assert_eq!(
+        read_mem_doc(&b, "USER.md").as_deref(),
+        Some("Custom user profile.")
+    );
+}
+
+#[test]
+fn sync_memory_docs_tombstone() {
+    let now = crate::now_ms();
+    let (a, b, fresh) = (doc_device("a"), doc_device("b"), doc_device("fresh"));
+    write_mem_doc(&a, "SOUL.md", "To be deleted explicitly.");
+    let mut cur_ba = PeerCursors::default();
+    let mut link_ba = Direct::to(&a, now);
+    sync_with_peer(
+        &b.replica(),
+        &mut link_ba,
+        &mut cur_ba,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        read_mem_doc(&b, "SOUL.md").as_deref(),
+        Some("To be deleted explicitly.")
+    );
+
+    // Missing file on a fresh device startup must NEVER delete peer's SOUL.md.
+    let mut cur_af = PeerCursors::default();
+    let mut link_af = Direct::to(&fresh, now + 10);
+    sync_with_peer(
+        &a.replica(),
+        &mut link_af,
+        &mut cur_af,
+        now + 10,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        read_mem_doc(&a, "SOUL.md").as_deref(),
+        Some("To be deleted explicitly.")
+    );
+
+    // Explicit tombstone deletes it across peers.
+    tombstone_memory_doc_and_log(&a.dir, "SOUL.md", &a.id, now + 100).unwrap();
+    assert_eq!(read_mem_doc(&a, "SOUL.md"), None);
+    let mut link_ba2 = Direct::to(&a, now + 100);
+    let run = sync_with_peer(
+        &b.replica(),
+        &mut link_ba2,
+        &mut cur_ba,
+        now + 100,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(run.applied.memory_docs_deleted, 1);
+    assert_eq!(read_mem_doc(&b, "SOUL.md"), None);
+}
+
+#[test]
+fn sync_memory_docs_respect_memory_writes_off() {
+    let now = crate::now_ms();
+    let (a, mut b) = (doc_device("a"), doc_device("b"));
+    write_mem_doc(&a, "SOUL.md", "Base soul.");
+
+    let mut cur_ba = PeerCursors::default();
+    let mut link_ba = Direct::to(&a, now);
+    sync_with_peer(
+        &b.replica(),
+        &mut link_ba,
+        &mut cur_ba,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(read_mem_doc(&b, "SOUL.md").as_deref(), Some("Base soul."));
+
+    // Disable writes on B, then edit A and sync.
+    b.store.set_memory_writes(false);
+    write_mem_doc(&a, "SOUL.md", "Remote soul while writes disabled.");
+    let mut link_ba2 = Direct::to(&a, now + 10);
+    sync_with_peer(
+        &b.replica(),
+        &mut link_ba2,
+        &mut cur_ba,
+        now + 10,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(read_mem_doc(&b, "SOUL.md").as_deref(), Some("Base soul."));
+    assert!(mesh_docs::has_deferred_memory_doc(&b.dir, "SOUL.md"));
+
+    // Turning memory_writes back on applies deferred updates on the next sync/apply.
+    b.store.set_memory_writes(true);
+    let empty_delta = crate::hub_sync::AmrDelta::default();
+    apply_page_for_device(&b.store, &b.dir, &empty_delta, &b.id, now + 50).unwrap();
+    assert_eq!(
+        read_mem_doc(&b, "SOUL.md").as_deref(),
+        Some("Remote soul while writes disabled.")
+    );
+    assert!(!mesh_docs::has_deferred_memory_doc(&b.dir, "SOUL.md"));
+}
+
+#[test]
+fn sync_memory_docs_redact_tokens_and_paths_on_wire_only() {
+    let now = crate::now_ms();
+    let (a, b) = (doc_device("a"), doc_device("b"));
+    let home_path = "/home/example_acct/secret-project";
+    let cfg_path = a.dir.display().to_string();
+    let mesh_tok = "mesh_0123456789abcdef0123456789abcdef";
+    let api_key = "sk-abcdefghijklmnopqrstuv";
+    let original = format!(
+        "Repo: {home_path}\nCfg: {cfg_path}\nMesh: {mesh_tok}\nKey: {api_key}\n"
+    );
+    write_mem_doc(&a, "SOUL.md", &original);
+
+    let page = export_page_with_caps(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+        PeerCapabilities::local(),
+        false,
+    )
+    .unwrap();
+    let wire_json = serde_json::to_string(&page.delta.memory_docs).unwrap();
+    assert!(!wire_json.contains(home_path), "{wire_json}");
+    assert!(!wire_json.contains(&cfg_path), "{wire_json}");
+    assert!(!wire_json.contains(mesh_tok), "{wire_json}");
+    assert!(!wire_json.contains(api_key), "{wire_json}");
+
+    apply_page_for_device(&b.store, &b.dir, &page.delta, &b.id, now).unwrap();
+    let b_doc = read_mem_doc(&b, "SOUL.md").unwrap();
+    assert!(!b_doc.contains(home_path), "{b_doc}");
+    assert!(!b_doc.contains(&cfg_path), "{b_doc}");
+    assert!(!b_doc.contains(mesh_tok), "{b_doc}");
+    assert!(!b_doc.contains(api_key), "{b_doc}");
+
+    // Original local file stays untouched byte-for-byte.
+    assert_eq!(read_mem_doc(&a, "SOUL.md").as_deref(), Some(original.as_str()));
+}
+
+#[test]
+fn sync_legacy_peer_skips_unknown_memory_doc_kind() {
+    let now = crate::now_ms();
+    let (a, legacy) = (doc_device("a"), doc_device("legacy"));
+    a.remember("fact-1", "shared fact", "2026-12-20T00:00:00Z");
+    write_mem_doc(&a, "SOUL.md", "Baseline soul for upgraded peers.");
+
+    // Export for a peer without `memory_docs` capability.
+    let legacy_page = export_page_with_caps(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+        PeerCapabilities::default(),
+        false,
+    )
+    .unwrap();
+    assert!(legacy_page.delta.memory_docs.is_empty());
+    assert!(!legacy_page.delta.nodes.is_empty());
+    apply_page_for_device(
+        &legacy.store,
+        &legacy.dir,
+        &legacy_page.delta,
+        &legacy.id,
+        now,
+    )
+    .unwrap();
+    assert_eq!(legacy.node_ids(), vec!["fact-1"]);
+    assert_eq!(read_mem_doc(&legacy, "SOUL.md"), None);
+
+    // Once the peer upgrades and advertises `memory_docs`, baseline sends the doc
+    // even though the item-log revision is already <= cursor.
+    let upgraded_page = export_page_with_caps(
+        &a.store,
+        &a.dir,
+        legacy_page.next,
+        &a.id,
+        now + 10,
+        PAGE_BYTES,
+        PeerCapabilities::local(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(upgraded_page.delta.memory_docs.len(), 1);
+    apply_page_for_device(
+        &legacy.store,
+        &legacy.dir,
+        &upgraded_page.delta,
+        &legacy.id,
+        now + 10,
+    )
+    .unwrap();
+    assert_eq!(
+        read_mem_doc(&legacy, "SOUL.md").as_deref(),
+        Some("Baseline soul for upgraded peers.")
     );
 }

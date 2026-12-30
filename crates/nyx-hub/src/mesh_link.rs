@@ -15,7 +15,9 @@ use nyx_core::fleet_reconnect::{key_fingerprint, load_peers, upsert_peer, PeerId
 use nyx_core::fleet_sync_crypto::{SyncChunkAad, SyncEnvelope, SyncRootKey};
 use nyx_core::hub_sync::{BlobChunk, AMR_DELTA_CHUNK_ID};
 use nyx_core::mesh_chat::{blob_chunk_id, open_sealed_blob_chunk, seal_blob_chunk};
-use nyx_core::mesh_sync::{MeshError, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage};
+use nyx_core::mesh_sync::{
+    MeshError, PeerCapabilities, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage,
+};
 use nyx_core::state::Peer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,6 +69,8 @@ pub struct HttpPeerLink<'a> {
     pub min_epoch: u64,
     /// Epoch the hub last named; pushes are sealed under it.
     pub epoch: u64,
+    /// Capabilities advertised by the peer (discovered from pull/push responses).
+    pub peer_caps: PeerCapabilities,
 }
 
 fn read_capped(resp: nyx_core::http::Response) -> Result<(u16, Option<String>, String), String> {
@@ -92,6 +96,18 @@ fn refusal(status: u16, raw: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| format!("The other computer answered {status}."))
+}
+
+fn parse_capabilities(body: &Value) -> PeerCapabilities {
+    let Some(arr) = body.get("capabilities").and_then(Value::as_array) else {
+        return PeerCapabilities::default();
+    };
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    PeerCapabilities::from_list(&list)
 }
 
 impl HttpPeerLink<'_> {
@@ -126,9 +142,14 @@ impl HttpPeerLink<'_> {
 }
 
 impl PeerLink for HttpPeerLink<'_> {
+    fn peer_capabilities(&self) -> PeerCapabilities {
+        self.peer_caps
+    }
+
     fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+        let caps_csv = PeerCapabilities::local().to_csv();
         let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}",
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&caps={caps_csv}",
             self.base_url, since.amr, since.items
         );
         let resp = self
@@ -141,6 +162,8 @@ impl PeerLink for HttpPeerLink<'_> {
         }
         let body: Value = serde_json::from_str(&raw)
             .map_err(|_| MeshError::Failed("Malformed sync reply from peer.".into()))?;
+        let caps = parse_capabilities(&body);
+        self.peer_caps.memory_docs |= caps.memory_docs;
         let min_epoch = self.min_epoch.max(1);
         let claimed = body["syncEpoch"].as_u64();
         if let Some(epoch) = claimed
@@ -197,8 +220,13 @@ impl PeerLink for HttpPeerLink<'_> {
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
-        let missing_blobs = serde_json::from_str::<Value>(&raw)
-            .ok()
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        if let Some(ref v) = parsed {
+            let caps = parse_capabilities(v);
+            self.peer_caps.memory_docs |= caps.memory_docs;
+        }
+        let missing_blobs = parsed
+            .as_ref()
             .and_then(|v| {
                 v.get("missingBlobs").and_then(Value::as_array).map(|arr| {
                     arr.iter()

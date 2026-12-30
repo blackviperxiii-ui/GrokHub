@@ -428,6 +428,40 @@ fn bump_history() {
     history_gen().fetch_add(1, Ordering::Relaxed);
 }
 
+fn memory_docs_gen() -> &'static AtomicU64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    &GEN
+}
+
+type MemoryDocsChangeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn memory_docs_hook() -> &'static Mutex<Option<MemoryDocsChangeHook>> {
+    static HOOK: OnceLock<Mutex<Option<MemoryDocsChangeHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Bumps when `SOUL.md` or `USER.md` changes via mesh sync.
+pub fn memory_docs_generation() -> u64 {
+    memory_docs_gen().load(Ordering::Relaxed)
+}
+
+/// Register a callback fired when synced memory docs change on disk.
+pub fn set_memory_docs_change_hook(cb: MemoryDocsChangeHook) {
+    *memory_docs_hook().lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Notify UI views and caches that `SOUL.md` or `USER.md` changed via mesh sync.
+pub fn notify_memory_docs_changed() {
+    memory_docs_gen().fetch_add(1, Ordering::Relaxed);
+    let cb = memory_docs_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn tombstoned(id: &str) -> bool {
     tombs()
         .lock()
@@ -1887,7 +1921,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
         .rposition(|r| matches!(r, Record::Usage { .. }))
         .map_or(0, |u| u + 1);
     let mut map = HashMap::new();
-    let pair_region = |kept_js: &[usize], range: std::ops::Range<usize>, map: &mut HashMap<usize, usize>| {
+    let pair_region = |kept_js: &[usize],
+                       range: std::ops::Range<usize>,
+                       map: &mut HashMap<usize, usize>| {
         let tops: Vec<usize> = records[range.clone()]
             .iter()
             .enumerate()
@@ -1898,9 +1934,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
             let Some(target) = items.get(j) else {
                 continue;
             };
-            if let Some(pos) = tops[..left].iter().rposition(|&ti| {
-                matches!(&records[ti], Record::Item(item) if shows_same(item, target))
-            }) {
+            if let Some(pos) = tops[..left].iter().rposition(
+                |&ti| matches!(&records[ti], Record::Item(item) if shows_same(item, target)),
+            ) {
                 map.insert(j, tops[pos]);
                 left = pos;
             }
@@ -3601,9 +3637,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
             ]
         );
         // Forget the earlier "continue" (later=1 from the end of model asks).
@@ -3622,7 +3660,8 @@ mod tests {
         assert_eq!(
             asks,
             ["continue
-[image]".to_string()],
+[image]"
+                .to_string()],
             "later continue must survive: {asks:?}"
         );
         assert!(

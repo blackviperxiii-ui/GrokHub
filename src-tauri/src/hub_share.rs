@@ -26,11 +26,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyx_core::{
     hub_pair_url, load_hub_state, now_ms, pair::pair_code_is_live, pair::start_hub_rotates_pair,
-    save_hub_state, state::Peer, HubSnapshot, HubState, InhabitBundle, DEFAULT_PORT,
+    save_hub_state, state::Peer, HubState, InhabitBundle, DEFAULT_PORT,
 };
 use nyx_hub::A2aDoor;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
 /// One computer paired with this hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,17 +85,16 @@ fn peer_keys(st: &HubState) -> Vec<PeerKey> {
         .collect()
 }
 
-/// The share and the hand-off the file held at launch. This app never writes
-/// either, so a copy in the file is another app's when it differs from this.
+/// The hand-off the file held at launch. This app never writes it, so a copy
+/// in the file is another app's when it differs from this.
 #[derive(Default)]
 struct Ours {
-    snapshot: Option<Arc<Value>>,
     inhabit: Option<InhabitBundle>,
 }
 
 /// What another app saved to the file since this one read it stays: its
-/// paired computers, its inbox where this app holds none, and its snapshot
-/// and inhabit bundle where they aren't the copy dropped at launch.
+/// paired computers, its inbox where this app holds none, and its inhabit
+/// bundle where it isn't the copy dropped at launch.
 fn keep_theirs(
     mine: &mut HubState,
     theirs: HubState,
@@ -107,9 +105,6 @@ fn keep_theirs(
         if !saved_ids.contains(&peer.id) && !mine.peers.iter().any(|p| p.id == peer.id) {
             mine.peers.push(peer);
         }
-    }
-    if mine.snapshot.is_none() && theirs.snapshot.as_deref() != ours.snapshot.as_deref() {
-        mine.snapshot = theirs.snapshot;
     }
     if mine.inbox.is_empty() {
         mine.inbox = theirs.inbox;
@@ -157,6 +152,8 @@ pub struct HubShare {
     door: Option<Arc<A2aDoor>>,
     /// Keychain backend used to delete a revoked peer's E2EE sync root key.
     sync_keys: Option<nyx_hub::SyncKeyBackend>,
+    /// Last startup legacy snapshot cleanup error, cleared once retry succeeds.
+    snapshot_cleanup_error: Mutex<Option<String>>,
 }
 
 type Bind = fn(Arc<Mutex<HubState>>, u16, Option<Arc<A2aDoor>>) -> Result<u16, String>;
@@ -243,13 +240,17 @@ impl HubShare {
 
     fn with(config_dir: &Path, bind: Bind, lan: fn() -> Option<IpAddr>) -> Self {
         let path = config_dir.join("hub-state.json");
+        let purge = nyx_core::state::purge_legacy_hub_snapshots(&path);
+        let cleanup_err = purge.failed.into_iter().next();
+        if let Some(ref err) = cleanup_err {
+            eprintln!("hub: {err}");
+        }
         let mut state = load_hub_state(&path).unwrap_or_else(HubState::empty);
         state.sharing = false;
         state.pair = None;
-        // A share or hand-off from an earlier launch is old news: chats and
-        // memory have moved on, and nobody asked to send them again.
+        // A hand-off from an earlier launch is old news and nobody asked to
+        // send it again.
         let ours = Ours {
-            snapshot: state.snapshot.take(),
             inhabit: state.inhabit.take(),
         };
         let peers = peer_keys(&state);
@@ -267,6 +268,7 @@ impl HubShare {
             lan,
             door: None,
             sync_keys: None,
+            snapshot_cleanup_error: Mutex::new(cleanup_err),
         }
     }
 
@@ -675,40 +677,21 @@ impl HubShare {
         )
     }
 
-    /// `/sync`: the share paired computers fetch, merged record by record
-    /// with what is already there (a paired computer's own upload keeps its
-    /// newer rows). Memory only; the merge is slow, so call it off the main
-    /// thread.
-    pub fn publish(&self, snap: HubSnapshot) -> Result<(), String> {
-        let policy = nyx_core::chat_sync_policy::load_policy(self.config_dir());
-        let snap = filter_snapshot_threads(&policy, snap);
-        nyx_core::swap_hub_snapshot(&self.hub, |held| {
-            let merged = match held.and_then(|v| HubSnapshot::deserialize(v).ok()) {
-                Some(held) => {
-                    let held = filter_snapshot_threads(&policy, held);
-                    nyx_core::merge_hub_snapshots(&snap, &held)
-                }
-                None => snap.clone(),
-            };
-            let merged = filter_snapshot_threads(&policy, merged);
-            serde_json::to_value(&merged).map_err(|e| e.to_string())
-        })
+    /// Last startup legacy snapshot cleanup error, if any.
+    pub fn snapshot_cleanup_error(&self) -> Option<String> {
+        lock(&self.snapshot_cleanup_error).clone()
     }
 
-    /// Drop excluded chats from an already-published `/sync` snapshot without
-    /// touching memory, skills, or the `/inhabit` bundle.
-    pub fn prune_excluded_threads(&self) -> Result<(), String> {
-        if lock(&self.hub).snapshot.is_none() {
-            return Ok(());
+    /// Retry purging legacy plaintext snapshots from `hub-state.json` and
+    /// app-managed backup/temp copies.
+    pub fn retry_snapshot_cleanup(&self) -> Result<(), String> {
+        let purge = nyx_core::state::purge_legacy_hub_snapshots(&self.path);
+        let err = purge.failed.into_iter().next();
+        *lock(&self.snapshot_cleanup_error) = err.clone();
+        match err {
+            Some(why) => Err(why),
+            None => Ok(()),
         }
-        let policy = nyx_core::chat_sync_policy::load_policy(self.config_dir());
-        nyx_core::swap_hub_snapshot(&self.hub, |held| {
-            let Some(held) = held.and_then(|v| HubSnapshot::deserialize(v).ok()) else {
-                return Ok(held.cloned().unwrap_or(Value::Null));
-            };
-            let pruned = filter_snapshot_threads(&policy, held);
-            serde_json::to_value(&pruned).map_err(|e| e.to_string())
-        })
     }
 
     /// `/inhabit`: the hand-off one paired computer claims once. Memory only.
@@ -716,13 +699,10 @@ impl HubShare {
         lock(&self.hub).inhabit = Some(bundle);
     }
 
-    /// Drop what `/sync` and `/inhabit` already published this launch.
-    /// Sharing and pairing stay as they are; a paired computer then gets
-    /// nothing until something is shared or handed off again.
+    /// Drop any staged `/inhabit` hand-off from this launch. Sharing and
+    /// pairing stay as they are.
     pub fn drop_published(&self) {
-        let mut st = lock(&self.hub);
-        st.snapshot = None;
-        st.inhabit = None;
+        lock(&self.hub).inhabit = None;
     }
 
     /// Writes the file when a computer paired since the last write, and
@@ -735,14 +715,19 @@ impl HubShare {
         }
     }
 
-    /// Writes the hub's file without the pairing code, the sharing flag, the
-    /// `/sync` share or the `/inhabit` hand-off.
+    /// Writes the hub's file without the pairing code, the sharing flag, or
+    /// the `/inhabit` hand-off.
     fn persist(&self) {
         let _persist = lock(&self.persist_lock);
+        if lock(&self.snapshot_cleanup_error).is_some() {
+            let purge = nyx_core::state::purge_legacy_hub_snapshots(&self.path);
+            if purge.failed.is_empty() {
+                *lock(&self.snapshot_cleanup_error) = None;
+            }
+        }
         let mut disk = lock(&self.hub).clone();
         disk.pair = None;
         disk.sharing = false;
-        disk.snapshot = None;
         disk.inhabit = None;
         let mine = peer_keys(&disk);
         let saved_ids: std::collections::HashSet<String> =
@@ -765,14 +750,6 @@ pub struct DeviceGlance {
     /// The newest frame as a `data:image/...;base64,` URL, checked by
     /// [`nyx_core::store_frame`]; `None` when there is none.
     pub frame: Option<String>,
-}
-
-fn filter_snapshot_threads(
-    policy: &nyx_core::chat_sync_policy::ChatSyncPolicy,
-    mut snap: HubSnapshot,
-) -> HubSnapshot {
-    snap.threads = nyx_core::chat_sync_policy::filter_hub_snapshot_threads(policy, snap.threads);
-    snap
 }
 
 /// None when sharing is off and no frame is held: the glance stays hidden.
@@ -798,54 +775,37 @@ mod tests {
     use super::*;
     use nyx_core::a2a::Outcome;
     use nyx_core::agent_team::{Kind, Profile, TeamFile, VERSION};
-    use nyx_core::build_hub_snapshot;
+    use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn hub_snapshot_drops_excluded_chats_from_held_uploaded_and_served_data() {
+    fn startup_purges_persisted_legacy_snapshot_and_preserves_peers() {
         let dir = std::env::temp_dir().join(format!(
-            "grokhub-hub-share-prune-{}-{}",
+            "grokhub-hub-share-purge-{}-{}",
             std::process::id(),
             now_ms()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("shell-chat-tabs.json"),
-            r#"{"mainId":"shell-main-aaaa","tabs":{"shell-opt":{"syncDisabled":true}}}"#,
-        )
-        .unwrap();
+        let path = dir.join("hub-state.json");
+        let mut st = HubState::empty();
+        st.peers
+            .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
+        let mut raw = serde_json::to_value(nyx_core::state::state_for_disk(&st)).unwrap();
+        raw["snapshot"] = serde_json::json!({ "threads": [{ "id": "old-secret-thread" }] });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
         let share = HubShare::on_loopback(&dir);
-        let snap = build_hub_snapshot(
-            "d1",
-            "Desk",
-            now_ms(),
-            vec![
-                serde_json::json!({"id":"shell-main-aaaa","title":"Main","updatedAt":1,"messages":[]}),
-                serde_json::json!({"id":"shell-opt","title":"Opted","updatedAt":2,"messages":[]}),
-                serde_json::json!({"id":"shell-ok","title":"Ok","updatedAt":3,"messages":[]}),
-            ],
-            serde_json::json!({"items":[]}),
-            vec![],
-            vec![],
-            vec![],
-        );
-        share.publish(snap).unwrap();
-        share.prune_excluded_threads().unwrap();
-        let held = {
-            let st = lock(&share.hub);
-            st.snapshot.clone()
-        };
-        let body = held.expect("held");
-        let threads = body["threads"].as_array().expect("threads");
-        let ids: Vec<&str> = threads
-            .iter()
-            .filter_map(|t| t.get("id").and_then(|v| v.as_str()))
-            .collect();
-        assert_eq!(ids, vec!["shell-ok"]);
+        assert!(share.snapshot_cleanup_error().is_none());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("old-secret-thread"));
+        assert!(!after.contains("\"snapshot\""));
+        let peers = share.view().peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, "desk-2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1105,12 +1065,11 @@ mod tests {
         let dir = temp("meanwhile");
         let path = dir.join("hub-state.json");
         let share = HubShare::with(&dir, loopback, no_lan);
-        // The cabin pairs a computer and syncs after this app launched.
+        // Another process pairs a computer after this app launched.
         let mut theirs = HubState::empty();
         theirs
             .peers
             .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
-        theirs.snapshot = Some(Arc::new(serde_json::json!({ "chats": 3 })));
         save_hub_state(&path, &theirs).unwrap();
 
         let on = share.start().unwrap();
@@ -1119,10 +1078,6 @@ mod tests {
         assert_eq!(disk.peers[0].id, "desk-2");
         assert!(disk.peers[0].token.is_empty());
         assert!(disk.peers[0].matches_token("t-desk"));
-        assert_eq!(
-            disk.snapshot.as_deref(),
-            Some(&serde_json::json!({ "chats": 3 }))
-        );
 
         assert_eq!(pair(on.port, &on.code, "Laptop").0, 200);
         share.view();
@@ -1131,14 +1086,20 @@ mod tests {
         assert_eq!(ids, ["laptop-1", "desk-2"]);
     }
 
-    fn get(port: u16, path: &str, token: &str) -> serde_json::Value {
+    fn get_status(port: u16, path: &str, token: &str) -> (u16, serde_json::Value) {
         let out = tls_raw(
             port,
             &format!(
                 "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+        let status = out.split(' ').nth(1).unwrap().parse().unwrap();
+        let body = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        (status, body)
+    }
+
+    fn get(port: u16, path: &str, token: &str) -> serde_json::Value {
+        get_status(port, path, token).1
     }
 
     fn bundle(soul: &str) -> InhabitBundle {
@@ -1157,24 +1118,23 @@ mod tests {
         before
             .peers
             .push(nyx_core::state::Peer::new("desk-2", "Desk", "t-desk", 5));
-        before.snapshot = Some(Arc::new(serde_json::json!({ "threads": ["old chat"] })));
         before.inhabit = Some(bundle("old soul"));
-        save_hub_state(&path, &before).unwrap();
+        let mut raw = serde_json::to_value(nyx_core::state::state_for_disk(&before)).unwrap();
+        raw["snapshot"] = serde_json::json!({ "threads": ["old chat"] });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
 
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        assert_eq!(
-            get(on.port, "/v1/snapshot", "t-desk"),
-            serde_json::json!({ "ok": true, "snapshot": null })
-        );
+        assert_eq!(get_status(on.port, "/v1/snapshot", "t-desk").0, 410);
         assert_eq!(
             get(on.port, "/v1/inhabit", "t-desk"),
             serde_json::json!({ "ok": true, "bundle": null })
         );
-        // Start share wrote the file: the old copies are gone from it too,
-        // and the paired computer stays.
+        let disk_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk_raw.contains("old chat"));
+        assert!(!disk_raw.contains("\"snapshot\""));
         let disk = load_hub_state(&path).unwrap();
-        assert!(disk.snapshot.is_none() && disk.inhabit.is_none());
+        assert!(disk.inhabit.is_none());
         assert_eq!(disk.peers[0].id, "desk-2");
     }
 
@@ -1186,38 +1146,14 @@ mod tests {
         save_hub_state(path, &before).unwrap();
     }
 
-    fn snap(thread: &str, at: u64) -> HubSnapshot {
-        nyx_core::build_hub_snapshot(
-            "home-1",
-            "Home",
-            at,
-            vec![serde_json::json!({ "id": thread, "title": thread, "updatedAt": at })],
-            serde_json::json!({ "items": [] }),
-            vec![],
-            vec![],
-            vec![],
-        )
-    }
-
-    fn thread_ids(port: u16) -> Vec<String> {
-        get(port, "/v1/snapshot", "t-desk")["snapshot"]["threads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["id"].as_str().unwrap().to_string())
-            .collect()
-    }
-
     #[test]
-    fn a_share_and_hand_off_never_reach_the_file() {
+    fn a_hand_off_never_reaches_the_file() {
         let dir = temp("memory-only");
         let path = dir.join("hub-state.json");
         desk_saved(&path);
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        share.publish(snap("harbor-chat", 10)).unwrap();
         share.stage(bundle("stay kind"));
-        assert_eq!(thread_ids(on.port), ["harbor-chat"]);
         // Claimed once, then one left unclaimed.
         assert_eq!(
             get(on.port, "/v1/inhabit", "t-desk")["bundle"]["soul"],
@@ -1230,20 +1166,17 @@ mod tests {
         share.stop();
         share.save();
         let raw = std::fs::read_to_string(&path).unwrap();
-        for sent in ["harbor-chat", "stay kind", "left for later"] {
+        for sent in ["stay kind", "left for later"] {
             assert!(!raw.contains(sent), "{sent} is in the file: {raw}");
         }
         let disk = load_hub_state(&path).unwrap();
-        assert!(disk.snapshot.is_none() && disk.inhabit.is_none());
+        assert!(disk.inhabit.is_none());
         let ids: Vec<&str> = disk.peers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["desk-2", "laptop-1"]);
         // So a hub started from the file later has nothing to serve.
         let next = HubShare::with(&dir, loopback, no_lan);
         let on = next.start().unwrap();
-        assert_eq!(
-            get(on.port, "/v1/snapshot", "t-desk"),
-            serde_json::json!({ "ok": true, "snapshot": null })
-        );
+        assert_eq!(get_status(on.port, "/v1/snapshot", "t-desk").0, 410);
         assert_eq!(
             get(on.port, "/v1/inhabit", "t-desk")["bundle"],
             serde_json::Value::Null
@@ -1251,12 +1184,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_keeps_what_a_paired_computer_uploaded() {
+    fn legacy_snapshot_put_is_gone() {
         let dir = temp("merge");
         desk_saved(&dir.join("hub-state.json"));
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        let body = serde_json::json!({ "snapshot": snap("desk-chat", 20) }).to_string();
+        let body = serde_json::json!({ "snapshot": { "threads": [] } }).to_string();
         let out = tls_raw(
             on.port,
             &format!(
@@ -1264,11 +1197,7 @@ mod tests {
                 body.len()
             ),
         );
-        assert_eq!(out.split(' ').nth(1), Some("200"), "{out}");
-        share.publish(snap("harbor-chat", 30)).unwrap();
-        let mut ids = thread_ids(on.port);
-        ids.sort();
-        assert_eq!(ids, ["desk-chat", "harbor-chat"]);
+        assert_eq!(out.split(' ').nth(1), Some("410"), "{out}");
     }
 
     #[test]
@@ -1316,15 +1245,13 @@ mod tests {
     }
 
     #[test]
-    fn drop_published_clears_the_share_and_hand_off_while_sharing_stays_on() {
+    fn drop_published_clears_the_hand_off_while_sharing_stays_on() {
         let dir = temp("drop-published");
         let path = dir.join("hub-state.json");
         desk_saved(&path);
         let share = HubShare::with(&dir, loopback, no_lan);
         let on = share.start().unwrap();
-        share.publish(snap("harbor-chat", 10)).unwrap();
         share.stage(bundle("stay kind"));
-        assert_eq!(thread_ids(on.port), ["harbor-chat"]);
         assert_eq!(
             get(on.port, "/v1/inhabit", "t-desk")["bundle"]["soul"],
             "stay kind"
@@ -1334,10 +1261,7 @@ mod tests {
         let view = share.view();
         assert!(view.on, "sharing stays on after a drop");
         assert_eq!(view.peers.len(), 1);
-        assert_eq!(
-            get(on.port, "/v1/snapshot", "t-desk"),
-            serde_json::json!({ "ok": true, "snapshot": null })
-        );
+        assert_eq!(get_status(on.port, "/v1/snapshot", "t-desk").0, 410);
         assert_eq!(
             get(on.port, "/v1/inhabit", "t-desk"),
             serde_json::json!({ "ok": true, "bundle": null })

@@ -61,11 +61,14 @@ struct SyncBlobPushRequest {
     envelope: SyncEnvelope,
 }
 
+const SNAPSHOT_GONE: &str =
+    "Legacy /v1/snapshot is retired. Update Nyx Agent to sync over the encrypted mesh.";
+
 fn os_amr_store(config_dir: &Path) -> Arc<Mutex<AmrStore>> {
     let vault = nyx_agent::harness::LearnedVault::new(config_dir);
-    Arc::new(Mutex::new(
-        AmrStore::at(config_dir.join("amr")).with_sealer(Arc::new(vault)),
-    ))
+    let mut store = AmrStore::at(config_dir.join("amr")).with_sealer(Arc::new(vault));
+    store.set_memory_writes(nyx_core::mesh_docs::memory_writes_enabled_in(config_dir));
+    Arc::new(Mutex::new(store))
 }
 
 #[derive(Default)]
@@ -742,68 +745,9 @@ fn handle(
         return send_json(req, 200, body);
     }
 
-    if method == Method::Get && path == "/v1/snapshot" {
-        let snapshot = st.snapshot.clone();
+    if matches!(method, Method::Get | Method::Put) && path == "/v1/snapshot" {
         drop(st);
-        let filtered: Option<std::sync::Arc<Value>> = snapshot.as_ref().map(|snap| {
-            if let Some(dir) = config_dir {
-                let policy = nyx_core::chat_sync_policy::load_policy(dir);
-                std::sync::Arc::new(
-                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, snap)
-                        .unwrap_or_else(|| (**snap).clone()),
-                )
-            } else {
-                std::sync::Arc::clone(snap)
-            }
-        });
-        #[derive(Serialize)]
-        struct Body<'a> {
-            ok: bool,
-            snapshot: Option<&'a Value>,
-        }
-        return send_json(
-            req,
-            200,
-            Body {
-                ok: true,
-                snapshot: filtered.as_deref(),
-            },
-        );
-    }
-    if method == Method::Put && path == "/v1/snapshot" {
-        drop(st);
-        let body = match read_json(&mut req) {
-            Ok(body) => body,
-            Err(e) => return reject_body(req, e),
-        };
-        let mut snap = body.get("snapshot").cloned().unwrap_or(body);
-        if let Some(dir) = config_dir {
-            let policy = nyx_core::chat_sync_policy::load_policy(dir);
-            if let Some(pruned) =
-                nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, &snap)
-            {
-                snap = pruned;
-            }
-        }
-        // A /sync from this computer landing meanwhile is merged, not lost.
-        match nyx_core::swap_hub_snapshot(state, |local| {
-            let local = local.and_then(|v| {
-                if let Some(dir) = config_dir {
-                    let policy = nyx_core::chat_sync_policy::load_policy(dir);
-                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, v)
-                        .or_else(|| Some(v.clone()))
-                } else {
-                    Some(v.clone())
-                }
-            });
-            nyx_core::merge_put_snapshot(local.as_ref(), snap.clone())
-        }) {
-            Ok(()) => {
-                lock(state).last_incoming_at = nyx_core::now_ms();
-                return send_json(req, 200, json!({ "ok": true }));
-            }
-            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e })),
-        }
+        return send_json(req, 410, json!({ "ok": false, "error": SNAPSHOT_GONE }));
     }
 
     if method == Method::Post && path == "/v1/inhabit" {
@@ -981,7 +925,7 @@ fn handle(
         let hub_id = st.device_id.clone();
         let sync_epoch = st.sync_epoch.max(1);
         drop(st);
-        let (since, page_bytes) = match parse_sync_query(&url) {
+        let (since, page_bytes, peer_caps) = match parse_sync_query(&url) {
             Ok(query) => query,
             Err(msg) => return reject_body(req, msg),
         };
@@ -1007,7 +951,7 @@ fn handle(
             Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let page = match export_sync_page(&store, since, &hub_id, page_bytes) {
+        let page = match export_sync_page(&store, since, &hub_id, page_bytes, peer_caps) {
             Ok(page) => page,
             Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
         };
@@ -1034,6 +978,7 @@ fn handle(
                 "nextItemsCursor": page.next.items,
                 "more": page.more,
                 "syncEpoch": sync_epoch,
+                "capabilities": nyx_core::mesh_sync::PeerCapabilities::local().to_list(),
                 "envelope": envelope,
             }),
         );
@@ -1090,7 +1035,7 @@ fn handle(
             chunk_id: AMR_DELTA_CHUNK_ID.to_string(),
             seq: push.envelope.seq,
         };
-        let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = nyx_core::now_ms();
         let incoming =
             match store.open_sealed_delta(&push.envelope, &root_key, sync_epoch, &expected_aad) {
@@ -1106,7 +1051,10 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
-        let report = match nyx_core::mesh_sync::apply_page(&store, &cfg, &incoming, now_ms) {
+        store.set_memory_writes(nyx_core::mesh_docs::memory_writes_enabled_in(&cfg));
+        let report = match nyx_core::mesh_sync::apply_page_for_device(
+            &store, &cfg, &incoming, &hub_id, now_ms,
+        ) {
             Ok(report) => report,
             Err(nyx_core::mesh_sync::MeshError::Locked(why)) => {
                 return send_json(req, 423, json!({ "ok": false, "error": why }));
@@ -1126,14 +1074,24 @@ fn handle(
         merged.chats_deleted = report.chats_deleted;
         merged.attachments_synced = report.attachments_applied;
         merged.attachments_deleted = report.attachments_deleted;
+        merged.memory_docs_synced = report.memory_docs_applied;
+        merged.memory_docs_deleted = report.memory_docs_deleted;
+        merged.memory_docs_conflicts = report.memory_docs_conflicts;
         if report.chats_applied > 0 || report.chats_deleted > 0 {
             nyx_agent::notify_history_changed();
+        }
+        if report.memory_docs_applied > 0
+            || report.memory_docs_deleted > 0
+            || report.memory_docs_conflicts > 0
+        {
+            nyx_agent::notify_memory_docs_changed();
         }
         let cursor = store.sync_cursor();
         let mut resp = json!({
             "ok": true,
             "syncEpoch": sync_epoch,
             "cursor": cursor,
+            "capabilities": nyx_core::mesh_sync::PeerCapabilities::local().to_list(),
             "merged": merged,
             "missingBlobs": report.missing_blobs,
         });
@@ -1145,7 +1103,13 @@ fn handle(
             let bytes = push
                 .items_since
                 .map(|_| nyx_core::mesh_sync::LEGACY_PAGE_BYTES);
-            let page = match export_sync_page(&store, since, &hub_id, bytes) {
+            let page = match export_sync_page(
+                &store,
+                since,
+                &hub_id,
+                bytes,
+                nyx_core::mesh_sync::PeerCapabilities::default(),
+            ) {
                 Ok(page) => page,
                 Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
             };
@@ -1384,17 +1348,25 @@ pub(crate) fn url_path(url: &str) -> String {
     }
 }
 
-/// `since`, `itemsSince` and `maxBytes` from a `/v1/sync/delta` query. No
-/// `maxBytes` (`None`) means an older build that reads at most 64 KiB of a
+/// `since`, `itemsSince`, `maxBytes`, and `caps` from a `/v1/sync/delta` query.
+/// No `maxBytes` (`None`) means an older build that reads at most 64 KiB of a
 /// reply and keeps no items cursor (see `export_legacy_page`).
 fn parse_sync_query(
     url: &str,
-) -> Result<(nyx_core::mesh_sync::SyncCursor, Option<usize>), &'static str> {
+) -> Result<
+    (
+        nyx_core::mesh_sync::SyncCursor,
+        Option<usize>,
+        nyx_core::mesh_sync::PeerCapabilities,
+    ),
+    &'static str,
+> {
     let mut since = nyx_core::mesh_sync::SyncCursor::default();
     let mut page_bytes = None;
+    let mut caps = nyx_core::mesh_sync::PeerCapabilities::default();
     let raw = url.split('#').next().unwrap_or(url);
     let Some((_, query)) = raw.split_once('?') else {
-        return Ok((since, page_bytes));
+        return Ok((since, page_bytes, caps));
     };
     let number = |v: &str| -> Result<u64, &'static str> {
         let trimmed = v.trim();
@@ -1418,10 +1390,13 @@ fn parse_sync_query(
                     nyx_core::mesh_sync::MAX_PAGE_BYTES,
                 ));
             }
+            "caps" => {
+                caps = nyx_core::mesh_sync::PeerCapabilities::from_csv(v);
+            }
             _ => {}
         }
     }
-    Ok((since, page_bytes))
+    Ok((since, page_bytes, caps))
 }
 
 /// `sha256`, `offset` and `maxBytes` from a `/v1/sync/blob` query.
@@ -1464,21 +1439,25 @@ fn parse_blob_query(url: &str) -> Result<(String, u64, usize), &'static str> {
     Ok((sha256, offset, max_bytes))
 }
 
-/// One page of this peer's memory, skills, supported settings, chats and
-/// attachment records after `since`. Older peers omit the page-byte budget
-/// and receive legacy pages without chats or attachments.
+/// One page of this peer's memory, skills, supported settings, chats,
+/// attachment records, and capability-negotiated memory docs after `since`.
+/// Older peers omit the page-byte budget and receive legacy pages without
+/// chats, attachments, or memory docs.
 fn export_sync_page(
     store: &AmrStore,
     since: nyx_core::mesh_sync::SyncCursor,
     hub_id: &str,
     page_bytes: Option<usize>,
+    peer_caps: nyx_core::mesh_sync::PeerCapabilities,
 ) -> Result<nyx_core::mesh_sync::SyncPage, (u16, String)> {
     let Some(cfg) = store.root().parent() else {
         return Err((500, "AMR store has no config dir.".into()));
     };
     let now = nyx_core::now_ms();
     match page_bytes {
-        Some(bytes) => nyx_core::mesh_sync::export_page(store, cfg, since, hub_id, now, bytes),
+        Some(bytes) => nyx_core::mesh_sync::export_page_with_caps(
+            store, cfg, since, hub_id, now, bytes, peer_caps, false,
+        ),
         None => nyx_core::mesh_sync::export_legacy_page(store, cfg, since.amr, hub_id, now),
     }
     .map_err(|e| match e {
@@ -2095,11 +2074,7 @@ mod tests {
         let (state, port) = hub();
         let (_, token) = pair_as(&state, port, "d-desk", "desk");
         let token = token.expect("paired");
-        {
-            let mut st = lock(&state);
-            st.snapshot = Some(Arc::new(serde_json::json!({ "threads": ["old chat"] })));
-            st.sharing = false;
-        }
+        lock(&state).sharing = false;
         stage(&state, Some("d-desk"), Some("desk"));
         let seen = lock(&state).peers[0].last_seen;
         let off = serde_json::json!({ "ok": false, "error": "Sharing is off on this computer." });
@@ -2138,14 +2113,104 @@ mod tests {
             "nothing claimed"
         );
         assert!(st.last_frame.is_none(), "no frame stored");
-        assert_eq!(
-            st.snapshot.as_deref(),
-            Some(&serde_json::json!({ "threads": ["old chat"] })),
-            "nothing merged in"
-        );
         drop(st);
         lock(&state).sharing = true;
         assert_eq!(claim(port, &token).1["bundle"]["soul"], "stay kind");
+    }
+
+    #[test]
+    fn sync_legacy_snapshot_get_and_put_return_410() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-snapshot-410-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(Mutex::new(sharing()));
+        let amr_store = AmrStore::at(dir.join("amr"));
+        amr_store.init().unwrap();
+        let sync_keys = test_sync_backend();
+        let cert = crate::tls::Cert::ephemeral().unwrap();
+        let (port, _fp) = serve_background_tls_with_sync(
+            state.clone(),
+            0,
+            None,
+            cert,
+            sync_keys.clone(),
+            Some(amr_store),
+        )
+        .expect("bind");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        // Unauthenticated GET and PUT keep 401 rejection.
+        let (st_unauth_get, _) = http_json(port, "GET", "/v1/snapshot", None, None);
+        let (st_unauth_put, _) = http_json(
+            port,
+            "PUT",
+            "/v1/snapshot",
+            None,
+            Some(r#"{"snapshot":{"secret":"x"}}"#),
+        );
+        assert_eq!(st_unauth_get, 401);
+        assert_eq!(st_unauth_put, 401);
+
+        // Wrong bearer token also gets 401.
+        let (st_bad_get, _) = http_json(port, "GET", "/v1/snapshot", Some("bad-tok"), None);
+        let (st_bad_put, _) = http_json(
+            port,
+            "PUT",
+            "/v1/snapshot",
+            Some("bad-tok"),
+            Some("{not json"),
+        );
+        assert_eq!(st_bad_get, 401);
+        assert_eq!(st_bad_put, 401);
+
+        // Authenticated GET and PUT return 410 Gone with constant upgrade message
+        // and never read, store, or return snapshot content.
+        let token = pair_as(&state, port, "d-old-peer", "OldPeer")
+            .1
+            .expect("paired");
+        let root_key = nyx_core::fleet_sync_crypto::SyncRootKey::from_bytes([7u8; 32]);
+        nyx_agent::fleet_keys::store_sync_root_key(&*sync_keys, "d-old-peer", Some(&root_key))
+            .unwrap();
+        let (st_get, body_get) = http_json(port, "GET", "/v1/snapshot", Some(&token), None);
+        assert_eq!(st_get, 410);
+        assert_eq!(body_get, json!({ "ok": false, "error": SNAPSHOT_GONE }));
+
+        let (st_put, body_put) = http_json(
+            port,
+            "PUT",
+            "/v1/snapshot",
+            Some(&token),
+            Some(r#"{"snapshot":{"threads":["leak-check"]}}"#),
+        );
+        assert_eq!(st_put, 410);
+        assert_eq!(body_put, json!({ "ok": false, "error": SNAPSHOT_GONE }));
+        assert!(!body_put.to_string().contains("leak-check"));
+
+        // Even malformed bodies on PUT /v1/snapshot return 410 without reading JSON.
+        let (st_bad_body, body_bad) =
+            http_json(port, "PUT", "/v1/snapshot", Some(&token), Some("{not json"));
+        assert_eq!(st_bad_body, 410);
+        assert_eq!(body_bad, json!({ "ok": false, "error": SNAPSHOT_GONE }));
+
+        // The same peer can still use encrypted mesh sync and see advertised capabilities.
+        let (st_delta, delta_body) = http_json(
+            port,
+            "GET",
+            "/v1/sync/delta?since=0&itemsSince=0&maxBytes=65536&caps=memory_docs",
+            Some(&token),
+            None,
+        );
+        assert_eq!(st_delta, 200, "{delta_body}");
+        assert_eq!(
+            delta_body["capabilities"],
+            json!([nyx_core::CAP_MEMORY_DOCS])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Pair `name` under `id` on a fresh code; the status and the token, if any.
@@ -2283,50 +2348,17 @@ mod tests {
     #[test]
     fn snapshot_and_frame_drop_hub_lock_before_io() {
         let src = include_str!("server.rs");
-        let get_snap = src
-            .split("Method::Get && path == \"/v1/snapshot\"")
-            .nth(1)
-            .and_then(|s| s.split("Method::Put && path == \"/v1/snapshot\"").next())
-            .expect("GET /v1/snapshot");
-        assert!(
-            get_snap.contains("drop(st)"),
-            "GET snapshot must release the hub lock before send_json or persist freezes: {get_snap}"
-        );
-        assert!(
-            get_snap.contains("snapshot.clone()"),
-            "GET snapshot must clone before drop: {get_snap}"
-        );
-        assert!(
-            get_snap.contains("as_deref()"),
-            "GET snapshot must serialize the Arc after drop, not deep-clone Value under hub.lock(): {get_snap}"
-        );
-        let put_snap = src
-            .split("Method::Put && path == \"/v1/snapshot\"")
+        let snap_gone = src
+            .split("matches!(method, Method::Get | Method::Put) && path == \"/v1/snapshot\"")
             .nth(1)
             .and_then(|s| s.split("Method::Post && path == \"/v1/inhabit\"").next())
-            .expect("PUT /v1/snapshot");
-        let drop_at = put_snap
-            .find("drop(st)")
-            .expect("PUT snapshot must drop before read_json");
-        let read_at = put_snap
-            .find("read_json")
-            .expect("PUT snapshot reads a body");
+            .expect("/v1/snapshot 410 handler");
         assert!(
-            drop_at < read_at,
-            "PUT snapshot must not read the body while holding the hub lock: {put_snap}"
-        );
-        // swap_hub_snapshot clones the Arc and merges off the lock; its own
-        // tests lock the hub from inside the merge, which would deadlock
-        // under it.
-        let swap_at = put_snap
-            .find("swap_hub_snapshot")
-            .expect("PUT merges off lock");
-        let merge_at = put_snap
-            .find("merge_put_snapshot")
-            .expect("PUT merges a hub snapshot");
-        assert!(
-            read_at < swap_at && swap_at < merge_at && !put_snap.contains(".put_snapshot("),
-            "PUT snapshot must not from_value 8MB under hub.lock(): {put_snap}"
+            snap_gone.contains("drop(st)")
+                && snap_gone.contains("410")
+                && !snap_gone.contains("read_json")
+                && !snap_gone.contains("st.snapshot"),
+            "retired /v1/snapshot must drop lock and immediately return 410 without reading body: {snap_gone}"
         );
         let get_frame = src
             .split("Method::Get && path == \"/v1/frame\"")
@@ -2452,14 +2484,13 @@ mod tests {
     }
 
     /// Garbage from the LAN gets a 4xx and a JSON error, never a panic or a dropped
-    /// connection, and a bad snapshot PUT leaves the stored snapshot alone.
+    /// connection.
     #[test]
     fn malformed_requests_get_a_4xx_not_a_panic() {
         let (state, port) = hub();
         let token = pair_as(&state, port, "d-cabin", "cabin-2")
             .1
             .expect("pairs");
-        state.lock().unwrap().snapshot = Some(Arc::new(json!({ "kept": true })));
         let bodies: [&[u8]; 6] = [
             b"{",
             b"not json at all",
@@ -2470,7 +2501,6 @@ mod tests {
         ];
         for (method, path) in [
             ("POST", "/v1/pair"),
-            ("PUT", "/v1/snapshot"),
             ("POST", "/v1/inhabit"),
             ("POST", "/v1/frame"),
         ] {
@@ -2497,11 +2527,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            state.lock().unwrap().snapshot.as_deref(),
-            Some(&json!({ "kept": true })),
-            "a bad PUT must not replace the snapshot"
-        );
         assert_eq!(
             state.lock().unwrap().peers.len(),
             1,
