@@ -222,12 +222,38 @@ static CONTEXT: RwLock<SituationalContext> = RwLock::new(SituationalContext {
     stalled: false,
 });
 
+/// Monotonic seq for [`set_context_at`]; a lower seq never overwrites a higher one.
+static CONTEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest seq that successfully wrote [`CONTEXT`].
+static CONTEXT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Next publish sequence number for [`set_context_at`].
+pub fn next_context_seq() -> u64 {
+    CONTEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
 /// Publish the live context. Learning-paused still accepts updates so quiet
 /// hours and Halt continue to hold automatic actions.
 pub fn set_context(ctx: SituationalContext) {
-    if let Ok(mut slot) = CONTEXT.write() {
-        *slot = ctx;
+    set_context_at(ctx, next_context_seq());
+}
+
+/// Publish the live context only when `seq` is at least as new as the last
+/// accepted write. Used by the desktop situational publisher so a stale
+/// snapshot cannot clobber a fresher Halt or turn state.
+pub fn set_context_at(ctx: SituationalContext, seq: u64) {
+    use std::sync::atomic::Ordering;
+    let mut slot = match CONTEXT.write() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    // Strictly newer than the last accepted write. Equal seq is a stale twin
+    // of an already-applied publish and must not clobber.
+    if seq <= CONTEXT_WRITTEN.load(Ordering::Acquire) {
+        return;
     }
+    *slot = ctx;
+    CONTEXT_WRITTEN.fetch_max(seq, Ordering::AcqRel);
 }
 
 /// Copy of the live context. Defaults until the shell publishes one.
@@ -672,5 +698,31 @@ mod pause_tests {
         );
         let current = pause.recording_generation().unwrap();
         assert_eq!(pause.record_if_current(current, || 42), Some(42));
+    }
+}
+
+#[cfg(test)]
+mod context_seq_tests {
+    use super::*;
+
+    #[test]
+    fn stale_context_seq_cannot_clobber_a_newer_halt() {
+        let fresh_seq = next_context_seq();
+        let mut fresh = SituationalContext::default();
+        fresh.halted = true;
+        set_context_at(fresh, fresh_seq);
+        assert!(context().halted);
+
+        let mut stale = SituationalContext::default();
+        stale.halted = false;
+        set_context_at(stale, 1);
+        assert!(
+            context().halted,
+            "a lower seq must not clear a fresher Halt"
+        );
+
+        let clear_seq = next_context_seq();
+        set_context_at(SituationalContext::default(), clear_seq);
+        assert!(!context().halted);
     }
 }

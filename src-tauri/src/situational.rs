@@ -5,6 +5,10 @@
 //! model, quiet hours) and publishes an immutable copy through
 //! [`nyx_core::learn::hub::set_context`]. No per-learner polling loop: hooks
 //! and the existing contention watch drive updates.
+//!
+//! Hot-path hooks (chat turn begin/end, printer status) only touch in-memory
+//! state. Disk-backed quiet / Halt / quota values are refreshed off that path
+//! (startup and the contention sample).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -22,17 +26,15 @@ use crate::proactive;
 use crate::scheduler;
 use crate::settings;
 
-/// Injectable reads for tests. Production fills these from live caches.
+/// Injectable memory-only reads for tests and production probes that never
+/// touch the filesystem. Disk-backed quiet / Halt / quota live in [`DiskCache`].
 #[derive(Clone)]
 pub struct Sources {
     pub gaming: fn() -> Tri,
     pub reading: fn() -> Option<CachedReading>,
     pub contended: fn() -> bool,
-    pub quiet: fn(&Path, u64) -> bool,
-    pub halted: fn(&Path, u64) -> bool,
     pub local_model: fn() -> LocalModel,
     pub net: fn() -> Net,
-    pub cloud_limited: fn(&Path, u64) -> bool,
     pub offset_min: fn() -> i32,
     pub offset_known: fn() -> bool,
 }
@@ -46,6 +48,15 @@ pub struct CachedReading {
     pub game: bool,
 }
 
+/// Cached values that would otherwise require reading settings / Halt / quota
+/// files. Refreshed off the chat and printer hot paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DiskCache {
+    quiet: bool,
+    halted: bool,
+    cloud_limited: bool,
+}
+
 #[derive(Default)]
 struct Fragments {
     active_turns: u32,
@@ -53,9 +64,13 @@ struct Fragments {
     shell_busy: bool,
     error_streak: CountBucket,
     stalled: bool,
-    /// Sticky Halt published immediately; cleared only when [`Sources::halted`]
-    /// says the hold has ended.
+    /// Sticky Halt published immediately on [`note_halt`]. Cleared when the
+    /// live Halt cache says the hold has ended (expiry or resume), but only
+    /// after it has been observed live at least once — so a publish between
+    /// latch and stamp write cannot drop Halt early.
     halt_latched: bool,
+    /// Live Halt was seen true while latched.
+    halt_confirmed: bool,
     print: PrintPhase,
     /// Printer configured; when false and print is None, stays None.
     printers_configured: bool,
@@ -68,13 +83,26 @@ struct State {
     config_dir: PathBuf,
     sources: Sources,
     fragments: Fragments,
+    disk: DiskCache,
+    /// Test-only: quiet/halted/cloud come from these fns instead of disk.
+    #[cfg(test)]
+    test_disk: Option<TestDiskSources>,
+    /// Counts disk refresh calls (tests assert hot paths skip this).
+    disk_refresh_count: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestDiskSources {
+    quiet: fn() -> bool,
+    halted: fn() -> bool,
+    cloud_limited: fn() -> bool,
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LOCK: Mutex<Option<State>> = Mutex::new(None);
 /// Generation bumped on Forget / reset so queued work can drop stale updates.
 static GENERATION: AtomicU32 = AtomicU32::new(1);
-
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
 fn production_sources() -> Sources {
@@ -82,15 +110,10 @@ fn production_sources() -> Sources {
         gaming: read_gaming,
         reading: read_cached_reading,
         contended: || nyx_agent::route::contention::is_contended(),
-        quiet: quiet_hours,
-        halted: |dir, now| crate::night::halted(dir, now),
         local_model: read_local_model,
         net: read_net,
-        cloud_limited: read_cloud_limited,
         offset_min: || {
-            scheduler::utc_offset().unwrap_or(
-                chrono::Local::now().offset().local_minus_utc() / 60,
-            )
+            scheduler::utc_offset().unwrap_or(chrono::Local::now().offset().local_minus_utc() / 60)
         },
         offset_known: || hub::offset_known() || scheduler::utc_offset().is_some(),
     }
@@ -118,7 +141,7 @@ fn read_cached_reading() -> Option<CachedReading> {
     })
 }
 
-fn quiet_hours(config_dir: &Path, now_ms: u64) -> bool {
+fn quiet_hours_from_disk(config_dir: &Path, now_ms: u64) -> bool {
     let offset =
         scheduler::utc_offset().unwrap_or(chrono::Local::now().offset().local_minus_utc() / 60);
     let clock = scheduler::local_clock(now_ms, offset);
@@ -149,7 +172,7 @@ fn read_net() -> Net {
     }
 }
 
-fn read_cloud_limited(config_dir: &Path, now_ms: u64) -> bool {
+fn cloud_limited_from_disk(config_dir: &Path, now_ms: u64) -> bool {
     let ledger = load_quota(config_dir);
     ledger.openrouter.limited_until_ms > now_ms || ledger.xai.blocked()
 }
@@ -207,45 +230,106 @@ pub fn start(config_dir: PathBuf) {
     if let Ok(fleet) = crate::print_lab::fleet_view(&config_dir) {
         printers_configured = !fleet.printers.is_empty();
     }
-    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
+    let mut state = State {
         config_dir,
         sources,
         fragments: Fragments {
             printers_configured,
             ..Fragments::default()
         },
-    });
+        disk: DiskCache::default(),
+        #[cfg(test)]
+        test_disk: None,
+        disk_refresh_count: 0,
+    };
+    refresh_disk_cache(&mut state);
+    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
     nyx_agent::route::contention::on_sample(on_contention_sample);
     publish();
 }
 
 /// Test helper: start with fake sources. Replaces production sources.
 #[cfg(test)]
-pub fn start_with(config_dir: PathBuf, sources: Sources) {
+pub fn start_with(config_dir: PathBuf, sources: Sources, disk: TestDiskSources) {
     STARTED.store(true, Ordering::SeqCst);
-    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
+    let mut state = State {
         config_dir,
         sources,
         fragments: Fragments::default(),
-    });
+        disk: DiskCache::default(),
+        test_disk: Some(disk),
+        disk_refresh_count: 0,
+    };
+    refresh_disk_cache(&mut state);
+    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
     publish();
 }
 
 fn on_contention_sample() {
-    publish();
+    // Off the chat/printer hot path: refresh disk-backed caches, then publish.
+    refresh_and_publish();
 }
 
-/// Rebuild and publish the context. Never blocks the caller on learning I/O.
-pub fn publish() {
-    let Some(built) = build() else {
+/// Refresh quiet / Halt / quota from disk (or test injectors), then publish.
+pub fn refresh_and_publish() {
+    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else {
         return;
     };
-    hub::set_context(built);
+    refresh_disk_cache(state);
+    publish_locked(state);
 }
 
-fn build() -> Option<SituationalContext> {
+fn refresh_disk_cache(state: &mut State) {
+    state.disk_refresh_count = state.disk_refresh_count.saturating_add(1);
+    let now_ms = nyx_core::now_ms();
+    #[cfg(test)]
+    if let Some(disk) = state.test_disk {
+        state.disk.quiet = (disk.quiet)();
+        state.disk.halted = (disk.halted)();
+        state.disk.cloud_limited = (disk.cloud_limited)();
+        apply_halt_from_cache(&mut state.fragments, state.disk.halted);
+        return;
+    }
+    state.disk.quiet = quiet_hours_from_disk(&state.config_dir, now_ms);
+    state.disk.halted = crate::night::halted(&state.config_dir, now_ms);
+    state.disk.cloud_limited = cloud_limited_from_disk(&state.config_dir, now_ms);
+    apply_halt_from_cache(&mut state.fragments, state.disk.halted);
+}
+
+/// Apply Halt latch rules from a (cached) live Halt bit.
+fn apply_halt_from_cache(fragments: &mut Fragments, live_halted: bool) {
+    if live_halted {
+        fragments.halt_latched = true;
+        fragments.halt_confirmed = true;
+    } else if fragments.halt_confirmed {
+        // Expiry or resume: live Halt ended after we had confirmed it.
+        fragments.halt_latched = false;
+        fragments.halt_confirmed = false;
+    }
+    // else: latched but not yet confirmed — keep the sticky Halt until the
+    // stamp is readable or note_halt_cleared runs.
+}
+
+/// Rebuild and publish the context from in-memory state only.
+/// Never reads settings, Halt stamp, or quota files.
+pub fn publish() {
     let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.as_mut()?;
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    publish_locked(state);
+}
+
+/// Build + hub write while holding [`LOCK`], with a monotonic seq so a stale
+/// snapshot cannot clobber a newer one even if set_context races.
+fn publish_locked(state: &mut State) {
+    let built = build_from_state(state);
+    let seq = hub::next_context_seq();
+    hub::set_context_at(built, seq);
+}
+
+fn build_from_state(state: &mut State) -> SituationalContext {
     let now_ms = nyx_core::now_ms();
     let src = state.sources.clone();
     let reading = (src.reading)();
@@ -265,14 +349,8 @@ fn build() -> Option<SituationalContext> {
     }
     let dismissals = CountBucket::from_count(state.fragments.dismissals.len() as u32);
 
-    // Latch Halt immediately on note_halt; never clear it from a stale
-    // source read alone. Resume clears via note_halt_cleared under the
-    // existing send/resume rules.
-    let halted_live = (src.halted)(&state.config_dir, now_ms);
-    if halted_live {
-        state.fragments.halt_latched = true;
-    }
-    let halted = state.fragments.halt_latched || halted_live;
+    // Halt from the in-memory latch + cached live bit only (no disk here).
+    let halted = state.fragments.halt_latched || state.disk.halted;
 
     let turn_busy = state.fragments.active_turns > 0 || state.fragments.shell_busy;
     let offset = (src.offset_min)();
@@ -283,12 +361,12 @@ fn build() -> Option<SituationalContext> {
         state.fragments.print
     };
 
-    Some(SituationalContext {
+    SituationalContext {
         at_ms: now_ms,
         local_hour: hour.min(23) as u8,
         weekday,
         offset_known: (src.offset_known)(),
-        quiet_hours: (src.quiet)(&state.config_dir, now_ms),
+        quiet_hours: state.disk.quiet,
         gaming: (src.gaming)(),
         fullscreen: reading.is_some_and(|r| r.fullscreen),
         gpu_busy,
@@ -297,85 +375,98 @@ fn build() -> Option<SituationalContext> {
         print,
         local_model: (src.local_model)(),
         net: (src.net)(),
-        cloud_limited: (src.cloud_limited)(&state.config_dir, now_ms),
+        cloud_limited: state.disk.cloud_limited,
         turn_busy,
         halted,
         recent_dismissals: dismissals,
         error_streak: state.fragments.error_streak,
         stalled: state.fragments.stalled,
-    })
+    }
+}
+
+/// Mutate fragments and publish under one lock (no release between).
+fn mutate_and_publish(f: impl FnOnce(&mut Fragments, &mut DiskCache)) {
+    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    f(&mut state.fragments, &mut state.disk);
+    publish_locked(state);
 }
 
 /// Publish Halt immediately so a decision cannot act on a stale pre-Halt value.
+/// Updates the in-memory Halt cache; does not read the stamp file.
 pub fn note_halt() {
-    with_fragments(|f| f.halt_latched = true);
-    publish();
+    mutate_and_publish(|frag, disk| {
+        frag.halt_latched = true;
+        // Stamp may not be on disk yet; leave halt_confirmed false until a
+        // refresh sees live Halt (or clear via note_halt_cleared / expiry).
+        disk.halted = true;
+    });
 }
 
-/// Clear the Halt latch when resume rules say so (re-checked on publish).
+/// Clear the Halt latch when resume rules say so.
 pub fn note_halt_cleared() {
-    with_fragments(|f| f.halt_latched = false);
-    publish();
+    mutate_and_publish(|frag, disk| {
+        frag.halt_latched = false;
+        frag.halt_confirmed = false;
+        disk.halted = false;
+    });
 }
 
 /// A turn started. Overlapping turns keep busy until the last ends.
 pub fn note_turn_begin() {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.active_turns = f.active_turns.saturating_add(1);
         f.error_streak = CountBucket::Zero;
         f.stalled = false;
     });
-    publish();
 }
 
 /// A turn ended on every exit path (ok, error, cancel, panic).
 pub fn note_turn_end() {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.active_turns = f.active_turns.saturating_sub(1);
         if f.active_turns == 0 {
             f.error_streak = CountBucket::Zero;
             f.stalled = false;
         }
     });
-    publish();
 }
 
 /// Update the per-turn error / stall buckets while a turn is active.
 pub fn note_turn_errors(streak: u32, stalled: bool) {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.error_streak = CountBucket::from_count(streak);
         f.stalled = stalled;
     });
-    publish();
 }
 
 /// Shell-side busy (typing, decision waiting) without a running turn.
 pub fn note_shell_busy(on: bool) {
-    let mut changed = false;
-    with_fragments(|f| {
-        if f.shell_busy != on {
-            f.shell_busy = on;
-            changed = true;
-        }
-    });
-    if changed {
-        publish();
+    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    if state.fragments.shell_busy == on {
+        return;
     }
+    state.fragments.shell_busy = on;
+    publish_locked(state);
 }
 
 /// Printer phase from an existing telemetry update. No names stored.
 pub fn note_print(phase: PrintPhase) {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.printers_configured = true;
         f.print = phase;
     });
-    publish();
 }
 
 /// Several printers: aggregate then publish.
 pub fn note_prints(phases: &[PrintPhase]) {
     let aggregated = aggregate_print(phases);
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.printers_configured = !phases.is_empty();
         f.print = if phases.is_empty() {
             PrintPhase::None
@@ -383,7 +474,6 @@ pub fn note_prints(phases: &[PrintPhase]) {
             aggregated
         };
     });
-    publish();
 }
 
 /// No printers configured.
@@ -393,30 +483,30 @@ pub fn note_no_printers() {
 
 /// Fleet membership changed: keep the last phase when still configured.
 pub fn note_printers_configured(configured: bool) {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.printers_configured = configured;
         if !configured {
             f.print = PrintPhase::None;
         }
     });
-    publish();
 }
 
 /// Record a dismissal for the 24 h bucket (in-memory only).
 pub fn note_dismissal(at_ms: u64) {
-    with_fragments(|f| {
+    mutate_and_publish(|f, _| {
         f.dismissals.push_back(at_ms);
         let cut = at_ms.saturating_sub(DAY_MS);
         while f.dismissals.front().is_some_and(|t| *t < cut) {
             f.dismissals.pop_front();
         }
     });
-    publish();
 }
 
 /// UTC offset changed (window clock, resume, DST). Newest window wins.
 pub fn note_clock(offset_min: i32) {
     hub::set_utc_offset_min(offset_min);
+    // Offset is memory/atomic; refresh quiet hours off hot path would need
+    // settings — callers that change the clock also hit contention refresh.
     publish();
 }
 
@@ -428,13 +518,6 @@ pub fn bump_generation() {
 /// Current recording generation (Forget bumps this; PR 2 context log reads it).
 pub fn generation() -> u32 {
     GENERATION.load(Ordering::Relaxed)
-}
-
-fn with_fragments(f: impl FnOnce(&mut Fragments)) {
-    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(state) = guard.as_mut() {
-        f(&mut state.fragments);
-    }
 }
 
 /// Whether the publisher has been started in this process.
@@ -460,6 +543,28 @@ pub fn note_turn_error(stalled: bool) {
         }
     };
     note_turn_errors(streak, already_stalled || stalled);
+}
+
+#[cfg(test)]
+pub fn disk_refresh_count() -> u64 {
+    LOCK.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.disk_refresh_count)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub fn test_disk_sources(
+    quiet: fn() -> bool,
+    halted: fn() -> bool,
+    cloud_limited: fn() -> bool,
+) -> TestDiskSources {
+    TestDiskSources {
+        quiet,
+        halted,
+        cloud_limited,
+    }
 }
 
 #[cfg(test)]
