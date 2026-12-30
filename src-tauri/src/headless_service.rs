@@ -1,13 +1,15 @@
 //! A login service for `nyx-agent --automations`, so scheduled
 //! automations keep firing after the app is closed: a systemd user unit on
-//! Linux, a launchd agent on macOS, and a logon task on Windows. Each runs
-//! as the signed-in user, never as root, and restarts the run if it stops.
+//! Linux, a launchd agent on macOS, and a per-user `HKCU\...\Run` entry on
+//! Windows (no elevation). Each runs as the signed-in user, never as root,
+//! and restarts the run if it stops.
 //!
 //! `nyx-agent --install-automations` sets it up and starts it now;
 //! `--remove-automations` stops and removes it. The open app still takes the
 //! jobs over while it runs ([`nyx_core::scheduler_lease`]).
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use crate::AUTOMATIONS_ARG;
 
@@ -15,10 +17,13 @@ use crate::AUTOMATIONS_ARG;
 pub const UNIT: &str = "nyx-automations.service";
 /// The launchd agent's label (and file name, with `.plist`).
 pub const LABEL: &str = "dev.nyxagent.shell.automations";
-/// The Windows logon task's name.
+/// The Windows Run-key / legacy Task Scheduler name.
 pub fn task() -> &'static str {
     nyx_core::brand::filled("{product} automations")
 }
+
+/// Per-user startup key (no Administrator rights required).
+pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// The systemd user unit that runs `exe --automations`.
 pub fn systemd_unit(exe: &Path) -> String {
@@ -81,24 +86,35 @@ fn xml_escaped(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `schtasks` arguments that create the logon task for `exe`, run as the
-/// signed-in user with limited rights, replacing an older one.
-pub fn schtasks_create(exe: &Path) -> Vec<String> {
+/// Registry Run value for `exe --automations`, quoted so paths with spaces work.
+pub fn run_value(exe: &Path) -> String {
+    format!("\"{}\" {AUTOMATIONS_ARG}", exe.to_string_lossy())
+}
+
+/// `reg add` argv that registers the per-user Run entry for `exe`.
+pub fn reg_add_args(exe: &Path) -> Vec<String> {
     [
-        "/Create",
-        "/TN",
+        "add",
+        RUN_KEY,
+        "/v",
         task(),
-        "/TR",
-        &format!("\"{}\" {AUTOMATIONS_ARG}", exe.to_string_lossy()),
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "LIMITED",
-        "/F",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &run_value(exe),
+        "/f",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
+}
+
+/// `reg delete` argv that removes the per-user Run entry.
+pub fn reg_delete_args() -> Vec<String> {
+    ["delete", RUN_KEY, "/v", task(), "/f"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 /// Where the unit or agent file goes under `home` (Windows keeps its task
@@ -130,7 +146,7 @@ pub fn installed() -> Result<bool, String> {
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => Ok(file.is_file()),
-        None => Ok(run("schtasks", &["/Query", "/TN", task()]).is_ok()),
+        None => Ok(windows_run_registered() || windows_legacy_task_registered()),
     }
 }
 
@@ -167,14 +183,9 @@ pub fn install() -> Result<String, String> {
             ))
         }
         None => {
-            let args = schtasks_create(&exe);
-            run(
-                "schtasks",
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            )?;
-            run("schtasks", &["/Run", "/TN", task()])?;
+            install_windows_run(&exe)?;
             Ok(format!(
-                "Automations now run with the app closed (task \"{}\").\n",
+                "Automations now run with the app closed (startup \"{}\").\n",
                 task()
             ))
         }
@@ -201,8 +212,7 @@ pub fn remove() -> Result<String, String> {
             }
         }
         None => {
-            let _ = run("schtasks", &["/End", "/TN", task()]);
-            let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+            remove_windows_run();
         }
     }
     Ok("Automations run only while the app is open now.\n".into())
@@ -210,6 +220,88 @@ pub fn remove() -> Result<String, String> {
 
 /// Past the 90 seconds systemd gives a service to stop.
 const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn windows_run_registered() -> bool {
+    run("reg", &["query", RUN_KEY, "/v", task()]).is_ok()
+}
+
+fn windows_legacy_task_registered() -> bool {
+    run("schtasks", &["/Query", "/TN", task()]).is_ok()
+}
+
+fn install_windows_run(exe: &Path) -> Result<(), String> {
+    let args = reg_add_args(exe);
+    run(
+        "reg",
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    // Drop any elevated-era Task Scheduler entry so login doesn't start twice.
+    let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+    stop_headless_instances();
+    spawn_detached_headless(exe)?;
+    Ok(())
+}
+
+fn remove_windows_run() {
+    let args = reg_delete_args();
+    let _ = run(
+        "reg",
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    stop_headless_instances();
+    let _ = run("schtasks", &["/End", "/TN", task()]);
+    let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+}
+
+/// Start `exe --automations` now (hidden / detached) so the toggle works
+/// without waiting for the next login.
+fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(AUTOMATIONS_ARG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        nyx_core::proc_util::silence_windows_hard_errors();
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't start the automations background service: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, Stdio::null());
+        Err("Background login service isn't available on this OS.".into())
+    }
+}
+
+/// Stop running `--automations` processes only — never the GUI shell.
+fn stop_headless_instances() {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Name -eq 'nyx-agent.exe' -and $_.CommandLine -like '*{arg}*' }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            arg = AUTOMATIONS_ARG
+        );
+        let _ = run(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ],
+        );
+    }
+}
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = nyx_core::proc_util::command(program);
@@ -219,8 +311,12 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        let why = String::from_utf8_lossy(&out.stderr);
-        Err(format!("{program} {}: {}", args.join(" "), why.trim()))
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let why = stderr.trim();
+        let why = if why.is_empty() { stdout.trim() } else { why };
+        let why = if why.is_empty() { "failed." } else { why };
+        Err(format!("{program} {}: {why}", args.join(" ")))
     }
 }
 
@@ -261,22 +357,45 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_task_runs_at_logon_with_limited_rights() {
+    fn windows_run_value_quotes_paths_with_spaces() {
+        let exe = Path::new(r"C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe");
         assert_eq!(
-            schtasks_create(Path::new(r"C:\Program Files\My App\nyx-agent.exe")),
+            run_value(exe),
+            r#""C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe" --automations"#
+        );
+        assert_eq!(
+            reg_add_args(exe),
             [
-                "/Create",
-                "/TN",
+                "add",
+                RUN_KEY,
+                "/v",
                 format!("{} automations", nyx_core::brand::product_name()).as_str(),
-                "/TR",
-                r#""C:\Program Files\My App\nyx-agent.exe" --automations"#,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r#""C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe" --automations"#,
+                "/f",
             ]
         );
+        assert_eq!(
+            reg_delete_args(),
+            [
+                "delete",
+                RUN_KEY,
+                "/v",
+                format!("{} automations", nyx_core::brand::product_name()).as_str(),
+                "/f",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_run_key_is_per_user_hkcu() {
+        assert_eq!(
+            RUN_KEY,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert!(task().ends_with(" automations"));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

@@ -1058,3 +1058,22 @@ button.setting-revert {
 .studio-foot > [data-running] .studio-promise {
   display: none;
 }
+
+/* Keep the selected model visible while comparing placements on laptops.
+   Only the page scrolls. The inspector remains in the normal grid flow. */
+@media (min-width: 1080px) {
+  .print-lab[data-studio="stacked"] .studio:has(.studio-scroll:not([hidden]) [role="tabpanel"]:not([hidden]) .orientation[data-open="true"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
+    align-items: start;
+    & .studio-head, & .studio-foot { grid-column: 1 / -1; }
+    & .studio-canvas {
+      grid-row: 2 / span 2;
+      position: sticky;
+      top: 7rem;
+    }
+    & .studio-tabs, & .studio-scroll { grid-column: 2; min-width: 0; }
+    & .studio-scroll .slice-form { display: flex; flex-direction: column; }
+  }
+}
+.print-lab[data-studio="stacked"] .studio-scroll select { max-width: min(100%, 540px); }

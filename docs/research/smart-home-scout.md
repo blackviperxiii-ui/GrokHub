@@ -275,7 +275,7 @@ Reuse `src-tauri/src/headless_service.rs`. It already installs a login service t
 |---|---|---|
 | Linux | systemd user unit (`headless_service.rs:24 systemd_unit`) | Starts the Matter sidecar. OTBR, if any, is its own system unit |
 | macOS | launchd agent in `~/Library/LaunchAgents` (`headless_service.rs:51 launchd_plist`) | Same. OTBR, if any, is a system LaunchDaemon |
-| Windows | logon task (`headless_service.rs:86 schtasks_create`) | Same. No OTBR |
+| Windows | per-user Run key (`headless_service.rs` `run_value` / `reg_add_args`) | Same. No OTBR |
 
 These are user-level services. They stop at logout. They do not run before login. Whether that is enough for hub mode is an open question.
 

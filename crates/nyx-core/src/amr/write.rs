@@ -256,15 +256,36 @@ pub fn remember_context(
             if draft.node_type.is_user_model() {
                 super::user_model::supersede_same_topic(store, &id)?;
             }
+            teach_context(store, &id, now_ms);
             Ok(Remembered::New(id))
         }
         Err(AmrError::DuplicateId(id)) => {
             if card.revive {
                 store.revive(&id)?;
             }
-            let _ = store.touch_context(&id, &meta, sensitivity, now_ms);
+            if store
+                .touch_context(&id, &meta, sensitivity, now_ms)
+                .unwrap_or(false)
+            {
+                teach_context(store, &id, now_ms);
+            }
             Ok(Remembered::Known(id))
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Tells the running learning engine about the card just written, as it
+/// reads back from disk. No store lock is held here, and the node is loaded
+/// before the engine's lock is taken. Best effort: with no engine, learning
+/// paused, or a store that is not the engine's own, the write stands and
+/// nothing is learned.
+fn teach_context(store: &AmrStore, id: &str, now_ms: u64) {
+    use crate::learn::hub;
+    if hub::paused() || store.is_scratch() || !hub::owns_amr(store.root()) {
+        return;
+    }
+    if let Some(node) = store.live_node(id) {
+        hub::note_context_nodes(&[node], now_ms);
     }
 }

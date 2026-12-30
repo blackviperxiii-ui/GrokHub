@@ -22,6 +22,9 @@
 //!    is unlikely to be picked is not shown at all.
 //! 5. **Propensity**: how often each chip would land in its slot over many
 //!    draws, logged with the row so offline evaluation can correct for it.
+//!    A due habit chip (`learn::habit`) is not in the draw: the decision engine
+//!    already weighed it, so it takes one of the row's last slots, never the
+//!    first one or a pinned chip's. Steps 3 to 5 see the row it leaves.
 //! 6. **Holdout**: one boundary in twenty shows no row, logged, so
 //!    `chip_health` can tell whether chips make the next step faster.
 //!
@@ -32,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chip_store::{chip_log_key, ChipClient, ChipOutcome};
 use crate::chips::{chip_memory_key, quick_chip_intent, ChipKind, ChipMemory, QuickChip};
-use crate::learn::{Beliefs, Standing, Subject};
+use crate::learn::{habit, Beliefs, Standing, Subject};
 
 /// Chips a row shows at most, on every surface.
 pub const CHIP_ROW_MAX: usize = 3;
@@ -179,6 +182,8 @@ struct Heard {
     turned_down: f32,
     /// The person marked it wrong: it is never shown.
     wrong: bool,
+    /// The person's own rule: a habit chip never takes its slot.
+    pinned: bool,
 }
 
 fn heard(beliefs: &Beliefs, chip: &QuickChip, now_ms: u64) -> Heard {
@@ -186,9 +191,11 @@ fn heard(beliefs: &Beliefs, chip: &QuickChip, now_ms: u64) -> Heard {
     else {
         return Heard::default();
     };
+    let pinned = belief.standing == Standing::Pinned;
     let Some(rate) = belief.rate() else {
         return Heard {
             wrong: belief.standing == Standing::Wrong,
+            pinned,
             ..Heard::default()
         };
     };
@@ -197,6 +204,7 @@ fn heard(beliefs: &Beliefs, chip: &QuickChip, now_ms: u64) -> Heard {
         picked: rate * sure,
         turned_down: (1.0 - rate) * sure,
         wrong: false,
+        pinned,
     }
 }
 
@@ -209,13 +217,97 @@ pub fn rank_quick_chips(
     ctx: RankCtx<'_>,
 ) -> Vec<QuickChip> {
     // Read and let go of the engine before ranking, which may log to it.
-    let known = crate::learn::hub::read(|e| {
-        pool.iter()
-            .map(|c| heard(e.beliefs(), c, ctx.now_ms))
-            .collect()
-    })
-    .unwrap_or_else(|| vec![Heard::default(); pool.len()]);
+    let known = heard_all(&pool, ctx.now_ms);
     rank(mem, pool, known, ctx)
+}
+
+fn heard_all(pool: &[QuickChip], now_ms: u64) -> Vec<Heard> {
+    crate::learn::hub::read(|e| pool.iter().map(|c| heard(e.beliefs(), c, now_ms)).collect())
+        .unwrap_or_else(|| vec![Heard::default(); pool.len()])
+}
+
+/// Whether `pool`, which has no habit chips yet, gets a row on this boundary:
+/// the gate is open and it is not held back. Asked before the habits are, so
+/// a row nobody sees never spends the day's try. Logs nothing.
+pub fn row_shows(mem: &ChipMemory, pool: &[QuickChip], ctx: RankCtx<'_>) -> bool {
+    let mut ranker = mem.ranker.clone();
+    ranker.fit();
+    let field = Field::new(mem, pool.to_vec(), heard_all(pool, ctx.now_ms), ctx);
+    let row = field.draw(&ranker, ctx.seed);
+    !gate_closed(&ranker, &field.xs, &row) && !held_back(&field.pool, ctx.seed)
+}
+
+/// The chips of `pool` the person made a rule of ("Always").
+pub fn pinned_chips(pool: &[QuickChip], now_ms: u64) -> Vec<&QuickChip> {
+    pool.iter()
+        .zip(heard_all(pool, now_ms))
+        .filter_map(|(c, h)| h.pinned.then_some(c))
+        .collect()
+}
+
+fn held_back(pool: &[QuickChip], seed: u64) -> bool {
+    crate::chip_health::in_holdout(seed) && crate::chip_health::holdout_allowed(pool)
+}
+
+/// The chips one boundary ranks: `base` competes in the draw, `habits` have
+/// their slots kept. Both index `pool`.
+struct Field {
+    pool: Vec<QuickChip>,
+    known: Vec<Heard>,
+    xs: Vec<Vec<f32>>,
+    base: Vec<usize>,
+    habits: Vec<usize>,
+    max: usize,
+}
+
+impl Field {
+    fn new(mem: &ChipMemory, pool: Vec<QuickChip>, known: Vec<Heard>, ctx: RankCtx<'_>) -> Self {
+        let (pool, known): (Vec<QuickChip>, Vec<Heard>) = pool
+            .into_iter()
+            .zip(known)
+            .filter(|(c, h)| !h.wrong && !fatigued(mem, c, ctx.now_ms))
+            .unzip();
+        let (mut habits, base): (Vec<usize>, Vec<usize>) =
+            (0..pool.len()).partition(|&i| pool[i].id.starts_with(habit::CHIP_PREFIX));
+        habits.truncate(habit::CHIPS_MAX);
+        let top = base.iter().map(|&i| pool[i].score).fold(f32::MIN, f32::max);
+        let xs = pool
+            .iter()
+            .zip(&known)
+            .map(|(c, h)| features(mem, c, *h, top, ctx))
+            .collect();
+        Self {
+            pool,
+            known,
+            xs,
+            base,
+            habits,
+            max: ctx.max.clamp(1, CHIP_ROW_MAX),
+        }
+    }
+
+    /// The drawn row, before the habits take their slots.
+    fn draw(&self, ranker: &ChipRanker, seed: u64) -> Vec<usize> {
+        select(ranker, &self.pool, &self.xs, &self.base, seed, self.max)
+    }
+
+    /// `row` with the habits at its end. They take the places of its last
+    /// chips, but never the first chip's or a pinned one's.
+    fn with_habits(&self, mut row: Vec<usize>) -> Vec<usize> {
+        for &habit in &self.habits {
+            if row.len() >= self.max {
+                let Some(slot) = (1..row.len())
+                    .rev()
+                    .find(|&s| !self.known[row[s]].pinned && !self.habits.contains(&row[s]))
+                else {
+                    break;
+                };
+                row.remove(slot);
+            }
+            row.push(habit);
+        }
+        row
+    }
 }
 
 /// [`rank_quick_chips`] over `beliefs` in place of the running engine's.
@@ -240,35 +332,26 @@ fn rank(
     mem.ranker
         .last
         .retain(|r| !(r.surface == ctx.surface && r.client == ctx.client));
-    let max = ctx.max.clamp(1, CHIP_ROW_MAX);
-    let (pool, known): (Vec<QuickChip>, Vec<Heard>) = pool
-        .into_iter()
-        .zip(known)
-        .filter(|(c, h)| !h.wrong && !fatigued(mem, c, ctx.now_ms))
-        .unzip();
-    if pool.is_empty() {
-        return pool;
-    }
-    let top = pool.iter().map(|c| c.score).fold(f32::MIN, f32::max);
-    let xs: Vec<Vec<f32>> = pool
-        .iter()
-        .zip(&known)
-        .map(|(c, h)| features(mem, c, *h, top, ctx))
-        .collect();
-    let pick = |seed: u64| select(&mem.ranker, &pool, &xs, seed, max);
-    let row = pick(ctx.seed);
-    if gate_closed(&mem.ranker, &pool, &xs, &row) {
+    let field = Field::new(mem, pool, known, ctx);
+    if field.pool.is_empty() {
         return Vec::new();
     }
-    if crate::chip_health::in_holdout(ctx.seed) && crate::chip_health::holdout_allowed(&pool) {
+    let drawn = field.draw(&mem.ranker, ctx.seed);
+    if gate_closed(&mem.ranker, &field.xs, &drawn) {
+        return Vec::new();
+    }
+    if held_back(&field.pool, ctx.seed) {
         crate::chip_health::log_holdout(mem, ctx.surface, ctx.client, ctx.now_ms);
         return Vec::new();
     }
+    let row = field.with_habits(drawn);
+    let Field { pool, xs, .. } = &field;
     // Propensity: share of draws that put the same chip in the same slot.
     let mut hits = vec![0u32; row.len()];
     if mem.ranker.spread() > 0.0 {
         for d in 1..=PROPENSITY_DRAWS {
-            let other = pick(ctx.seed ^ d.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let seed = ctx.seed ^ d.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let other = field.with_habits(field.draw(&mem.ranker, seed));
             for (slot, &i) in row.iter().enumerate() {
                 if other.get(slot) == Some(&i) {
                     hits[slot] += 1;
@@ -298,11 +381,12 @@ fn rank(
     out
 }
 
-/// One draw: sampled scores, then MMR with one chip per intent.
+/// One draw over `among`: sampled scores, then MMR with one chip per intent.
 fn select(
     ranker: &ChipRanker,
     pool: &[QuickChip],
     xs: &[Vec<f32>],
+    among: &[usize],
     seed: u64,
     max: usize,
 ) -> Vec<usize> {
@@ -315,14 +399,14 @@ fn select(
         })
         .collect();
     let scores: Vec<f32> = xs.iter().map(|x| dot(&w, x)).collect();
-    let lo = scores.iter().copied().fold(f32::MAX, f32::min);
-    let hi = scores.iter().copied().fold(f32::MIN, f32::max);
+    let lo = among.iter().map(|&i| scores[i]).fold(f32::MAX, f32::min);
+    let hi = among.iter().map(|&i| scores[i]).fold(f32::MIN, f32::max);
     let norm = |s: f32| if hi > lo { (s - lo) / (hi - lo) } else { 1.0 };
     let intents: Vec<Option<&'static str>> = pool.iter().map(quick_chip_intent).collect();
     let mut picked: Vec<usize> = Vec::new();
     while picked.len() < max {
         let mut best: Option<(usize, f32)> = None;
-        for i in 0..pool.len() {
+        for &i in among {
             if picked.contains(&i) {
                 continue;
             }
@@ -369,8 +453,8 @@ fn label_overlap(a: &str, b: &str) -> f32 {
 
 /// The gate: with enough rows behind it, hide a row whose best chip is
 /// clearly less likely to be picked than this person's usual pick rate.
-fn gate_closed(ranker: &ChipRanker, pool: &[QuickChip], xs: &[Vec<f32>], row: &[usize]) -> bool {
-    if ranker.rows < GATE_MIN_SHOWS || row.is_empty() || pool.is_empty() {
+fn gate_closed(ranker: &ChipRanker, xs: &[Vec<f32>], row: &[usize]) -> bool {
+    if ranker.rows < GATE_MIN_SHOWS || row.is_empty() {
         return false;
     }
     let rate = ranker.picks as f32 / ranker.rows.max(1) as f32;
@@ -446,7 +530,11 @@ fn features(
         flag(chip.kind == ChipKind::Shell),
         at_hour,
         flag(chip.id.starts_with("pred-")),
-        flag(chip.id.starts_with("learn-") || chip.id.starts_with("pred-habit")),
+        flag(
+            ["learn-", "pred-habit", habit::CHIP_PREFIX]
+                .iter()
+                .any(|p| chip.id.starts_with(p)),
+        ),
         flag(chip.id.starts_with(crate::chip_trailer::REPLY_CHIP_PREFIX)),
     ]
 }
@@ -670,6 +758,107 @@ mod tests {
         assert!(mem.ranker.learned >= 40);
         let row = rank_quick_chips(&mut mem, vec![engine, habit], ctx(12345));
         assert_eq!(row[0].id, "learn-brief", "{:?}", mem.ranker.weights());
+    }
+
+    fn four_and(habits: &[&str]) -> Vec<QuickChip> {
+        let mut pool = vec![
+            chip("a", "Brief me", 9.0),
+            chip("b", "Plan the week", 8.0),
+            chip("c", "Show my photos", 7.0),
+            chip("d", "Tidy downloads", 6.0),
+        ];
+        // Scored under all of them: their slots are kept, not won.
+        pool.extend(habits.iter().map(|h| chip(h, h, 1.0)));
+        pool
+    }
+
+    #[test]
+    fn due_habits_take_the_last_slots_and_never_the_first() {
+        let mut mem = ChipMemory::default();
+        let row = rank_quick_chips(&mut mem, four_and(&["habit-1"]), ctx(1));
+        assert_eq!(ids(&row), ["a", "b", "habit-1"]);
+        assert!(row[0].primary && !row[2].primary);
+        let row = rank_quick_chips(&mut mem, four_and(&["habit-1", "habit-2"]), ctx(1));
+        assert_eq!(ids(&row), ["a", "habit-1", "habit-2"]);
+        // Two at most, and each one's odds go in the log.
+        let pool = four_and(&["habit-1", "habit-2", "habit-3"]);
+        let row = rank_quick_chips(&mut mem, pool, ctx(1));
+        assert_eq!(ids(&row), ["a", "habit-1", "habit-2"]);
+        log_chips_shown(&mut mem, "composer", ChipClient::App, &row, 1);
+        let shown = &mem.events[0].shown;
+        assert_eq!(
+            shown.iter().map(|s| (s.slot, s.p)).collect::<Vec<_>>(),
+            [(0, 1.0), (1, 1.0), (2, 1.0)]
+        );
+        // Room to spare: nothing gives way.
+        let pool = vec![chip("a", "Brief me", 9.0), chip("habit-1", "Tidy up", 1.0)];
+        let row = rank_quick_chips(&mut mem, pool, ctx(1));
+        assert_eq!(ids(&row), ["a", "habit-1"]);
+    }
+
+    #[test]
+    fn a_habit_shifts_no_odds_but_the_chips_it_moves() {
+        let mut mem = ChipMemory::default();
+        mem.ranker.learned = 500;
+        // Equal scores and different kinds: the drawn weights decide the order.
+        let kinds = [ChipKind::Chat, ChipKind::Nav, ChipKind::Shell];
+        let mixed = |habits: &[&str]| -> Vec<QuickChip> {
+            four_and(habits)
+                .into_iter()
+                .zip(kinds.into_iter().cycle())
+                .map(|(c, kind)| QuickChip {
+                    score: 5.0,
+                    kind,
+                    ..c
+                })
+                .collect()
+        };
+        // No history of its own, whatever else ran in this process.
+        let none = Beliefs::default();
+        let plain = rank_quick_chips_from(&none, &mut mem, mixed(&[]), ctx(3));
+        let before = mem.ranker.last.clone();
+        assert!(before[0].p < 1.0, "{before:?}");
+        let row = rank_quick_chips_from(&none, &mut mem, mixed(&["habit-1"]), ctx(3));
+        assert_eq!(ids(&row)[..2], ids(&plain)[..2]);
+        let after = &mem.ranker.last;
+        assert_eq!((after[0].p, after[1].p), (before[0].p, before[1].p));
+        // The habit is there in every draw.
+        assert_eq!((row[2].id.as_str(), after[2].p), ("habit-1", 1.0));
+    }
+
+    #[test]
+    fn a_habit_never_takes_a_pinned_chips_slot() {
+        let mut beliefs = Beliefs::default();
+        let mut mem = ChipMemory::default();
+        let pool = four_and(&["habit-1", "habit-2"]);
+        beliefs.vote(&about(&pool[2]), true, 1_000_000, "signals");
+        assert!(beliefs.pin(&about(&pool[2]), 1_000_000));
+        // Pinned "c" leads or follows; either way it stays, beside the lead.
+        let row = rank_quick_chips_from(&beliefs, &mut mem, pool, ctx(1));
+        assert_eq!(ids(&row), ["a", "c", "habit-1"]);
+    }
+
+    #[test]
+    fn a_held_back_or_gated_row_shows_no_habit_either() {
+        let mut mem = ChipMemory::default();
+        let seed = (0..).find(|s| crate::chip_health::in_holdout(*s)).unwrap();
+        assert!(!row_shows(&mem, &four_and(&[]), ctx(seed)));
+        assert_eq!(
+            rank_quick_chips(&mut mem, four_and(&["habit-1"]), ctx(seed)),
+            Vec::new()
+        );
+        assert!(mem.events[0].holdout);
+
+        let mut mem = ChipMemory::default();
+        assert!(row_shows(&mem, &four_and(&[]), ctx(1)));
+        // Fifty rows seen and a model sure that nothing here gets picked.
+        (mem.ranker.rows, mem.ranker.picks) = (50, 25);
+        mem.ranker.mean[0] = -20.0;
+        assert!(!row_shows(&mem, &four_and(&[]), ctx(1)));
+        assert_eq!(
+            rank_quick_chips(&mut mem, four_and(&["habit-1"]), ctx(1)),
+            Vec::new()
+        );
     }
 
     fn about(c: &QuickChip) -> Subject {
