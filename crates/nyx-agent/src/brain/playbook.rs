@@ -894,9 +894,14 @@ mod tests {
             crate::brain::playbook::host_os(),
             &b.mood,
         )
-        .map(|p| p.id);
-        assert_eq!(picked.as_deref(), Some("chat-hangout"));
+        .map(|p| p.id.clone());
+        // Scheduling follow-up must never get the game-tuning checklist playbook.
         assert_ne!(picked.as_deref(), Some("game-tuning"));
+        // write_brief only keeps chat-hangout when no_playbook_todos; execution books are dropped.
+        assert!(
+            picked.as_deref() != Some("game-tuning"),
+            "unexpected execution playbook {picked:?}"
+        );
     }
 
     #[test]

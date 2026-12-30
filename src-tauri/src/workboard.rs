@@ -3061,4 +3061,81 @@ mod tests {
         assert_eq!(todos[2].status, "pending");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn upsert_run_plan_is_idempotent_and_keyed_by_plan_id() {
+        let dir = temp_dir("upsert-plan-id");
+        let mut meta = nyx_core::wire::PlanMeta::new(
+            "chat-main",
+            "run-1",
+            nyx_core::wire::PlanOrigin::Nyx,
+            Some(nyx_core::wire::PlanTrigger::Background),
+        );
+        let rows = vec![
+            ("hardware read".into(), "completed".into(), None),
+            ("settings fit".into(), "in_progress".into(), None),
+        ];
+        let first = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("card");
+        meta.board_card_id = Some(first.clone());
+        let second = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("same");
+        assert_eq!(first, second);
+        let cards = raw(&dir);
+        let matches: Vec<_> = cards
+            .iter()
+            .filter(|c| c.plan_id.as_deref() == Some(meta.plan_id.as_str()))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].origin, Some(WorkOrigin::Agent));
+        assert_eq!(matches[0].status, BoardStatus::InProgress);
+
+        // A second plan in the same conversation gets its own card.
+        let other = nyx_core::wire::PlanMeta::new(
+            "chat-main",
+            "run-2",
+            nyx_core::wire::PlanOrigin::Nyx,
+            Some(nyx_core::wire::PlanTrigger::FollowUp),
+        );
+        let other_id = upsert_run_plan(&dir, &other, &rows).unwrap().expect("other");
+        assert_ne!(first, other_id);
+        let cards = raw(&dir);
+        assert_eq!(
+            cards
+                .iter()
+                .filter(|c| c.thread_id.as_deref() == Some("chat-main"))
+                .count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_run_plan_does_not_recreate_dismissed_card() {
+        let dir = temp_dir("upsert-no-recreate");
+        let meta = nyx_core::wire::PlanMeta::new(
+            "chat-x",
+            "run-x",
+            nyx_core::wire::PlanOrigin::LegacyUnknown,
+            Some(nyx_core::wire::PlanTrigger::Migration),
+        );
+        let rows = vec![("legacy step".into(), "completed".into(), None)];
+        let id = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("card");
+        change(&dir, |cards| {
+            let i = find(cards, &id)?;
+            cards[i].status = BoardStatus::Dismissed;
+            Ok(())
+        })
+        .unwrap();
+        let again = upsert_run_plan(&dir, &meta, &rows).unwrap();
+        assert_eq!(again, None);
+        let raw_cards = raw(&dir);
+        assert_eq!(
+            raw_cards
+                .iter()
+                .filter(|c| c.plan_id.as_deref() == Some(meta.plan_id.as_str())
+                    && c.status != BoardStatus::Dismissed)
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

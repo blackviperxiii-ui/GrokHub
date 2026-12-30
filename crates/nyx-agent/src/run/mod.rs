@@ -933,6 +933,13 @@ pub(crate) fn run_loop_from(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let _memory_turn = crate::temporal_memory::TurnScope::begin(input.conversation_id, user_text);
+    // Bind plan provenance for root runs (tests and engines that skip NativeEngine).
+    // Subagents inherit via plan_run::inherit_for_child before they enter.
+    if input.depth == 0 && !input.conversation_id.is_empty() {
+        let mut plan = input.plan.clone();
+        plan.ensure_run_id();
+        crate::plan_run::begin_run(input.conversation_id, plan);
+    }
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats
     // saved like that, and on the way out, so no provider ever sees a call

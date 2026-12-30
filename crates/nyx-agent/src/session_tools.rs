@@ -238,7 +238,19 @@ fn emit_todos(on_event: &mut dyn FnMut(LoopEvent), plan: &StoredPlan) {
 
 /// Rows for the current run's plan (or the empty list).
 pub fn todos_for(session: &str) -> Vec<TodoItem> {
-    current_plan(session)
+    if let Some(plan) = current_plan(session) {
+        return plan.todos;
+    }
+    if session.is_empty() {
+        return Vec::new();
+    }
+    // After a run ends, prompt/self-update readers still need the last plan's
+    // rows (including completed). Chat continues to use chat_plan_for.
+    let file = load_sidecar(session);
+    file.plans
+        .into_iter()
+        .rev()
+        .find(|p| !p.todos.is_empty())
         .map(|p| p.todos)
         .unwrap_or_default()
 }
@@ -287,14 +299,11 @@ pub(crate) fn current_plan(session: &str) -> Option<StoredPlan> {
             return Some(plan.clone());
         }
     }
-    // No live run: prefer an active/waiting user plan for handoff readers.
-    file.plans
-        .into_iter()
-        .find(|p| {
-            p.meta.origin == PlanOrigin::User
-                && matches!(p.meta.state, PlanState::Active | PlanState::Waiting)
-                && !p.todos.is_empty()
-        })
+    // No live run: unfinished plan for todos_for / prompt readers (any origin).
+    // Chat uses chat_plan_for, which keeps only user-origin rows.
+    file.plans.into_iter().find(|p| {
+        matches!(p.meta.state, PlanState::Active | PlanState::Waiting) && !p.todos.is_empty()
+    })
 }
 
 #[cfg(test)]
@@ -504,14 +513,28 @@ fn load_sidecar(session: &str) -> SidecarFile {
     } else if self_update::saved_self_update(session, &rows) {
         SidecarFile::default()
     } else {
+        // Legacy history without a sidecar: keep rows for the agent (todos_for)
+        // but never show them in Chat (LegacyUnknown). Migration retires them later.
+        let finished = rows.iter().all(|t| {
+            matches!(
+                State::parse(&t.status),
+                Some(State::Completed | State::Cancelled)
+            )
+        });
         let mut meta = PlanMeta::new(
             session,
             "legacy-replay",
             PlanOrigin::LegacyUnknown,
             Some(PlanTrigger::Migration),
         );
-        meta.state = PlanState::Retired;
-        meta.finished_ms = Some(meta.updated_ms);
+        meta.state = if finished {
+            PlanState::Completed
+        } else {
+            PlanState::Active
+        };
+        if finished {
+            meta.finished_ms = Some(meta.updated_ms);
+        }
         SidecarFile {
             version: PLAN_SIDECAR_VERSION,
             plans: vec![StoredPlan {
@@ -550,6 +573,11 @@ fn upsert_current_rows(
     let mut file = load_sidecar(session);
     let idx = if force_new {
         None
+    } else if ctx.run_id.is_empty() {
+        // Unbound writes (ledger attach, tests) update the open plan in place.
+        file.plans
+            .iter()
+            .position(|p| matches!(p.meta.state, PlanState::Active | PlanState::Waiting))
     } else {
         file.plans.iter().position(|p| {
             p.meta.active_run_id == ctx.run_id
@@ -583,6 +611,9 @@ fn upsert_current_rows(
         }
         None => {
             if rows.is_empty() {
+                // Always keep a versioned sidecar (even empty) so ignored
+                // self-update writes and Mark done have a file to round-trip.
+                persist_sidecar(session, &file)?;
                 return Ok(StoredPlan {
                     meta: PlanMeta::new(session, &ctx.run_id, origin, ctx.trigger),
                     todos: Vec::new(),
@@ -1583,8 +1614,8 @@ mod tests {
             shared_client: Some(Arc::clone(&client) as Arc<dyn ModelClient + Send + Sync>),
             shared_permits: Some(shared_permits),
             shared_desktop: None,
-            plan: Default::default(),
-};
+            plan: crate::plan_run::PlanRunCtx::user(PlanTrigger::Composer),
+        };
         let mut history = Vec::new();
         let out = crate::run_loop(&input, &mut history, "go", None, on_event);
         (out, history)
@@ -2812,10 +2843,9 @@ mod tests {
             &mut |_| {},
         );
         assert!(!nyx_out.failed);
-        assert!(
-            chat_plan_for(&session).is_none(),
-            "nyx plan must not appear in chat projection"
-        );
+        let chat = chat_plan_for(&session).expect("user plan stays in Chat");
+        assert_eq!(chat.meta.origin, PlanOrigin::User);
+        assert_eq!(chat.todos[0].id, "1");
         assert_eq!(current_plan(&session).unwrap().meta.origin, PlanOrigin::Nyx);
         plan_run::end_run(&session);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2845,7 +2875,7 @@ mod tests {
     fn plan_scope_separate_plans_per_run_in_one_conversation() {
         let (dir, _guard) = plan_cfg("two-plans");
         let session = plan_session("two");
-        let first = user_run(&session);
+        let _first = user_run(&session);
         let first_out = todo_write(
             &session,
             &todo_json("a", "First plan", "pending"),
@@ -2858,7 +2888,7 @@ mod tests {
         let second = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
         let second_id = second.run_id.clone();
         plan_run::begin_run(&session, second);
-        let _ = crate::prepare_user_turn(&session, false);
+        let _ = prepare_user_turn(&session, false);
         let second_out = todo_write(
             &session,
             &todo_json("b", "Second plan", "in_progress"),
@@ -2886,8 +2916,11 @@ mod tests {
         let finished =
             finalize_plan_for_stop(&session, "end_turn").expect("completed transition");
         assert_eq!(finished.meta.state, PlanState::Completed);
-        assert!(chat_projection(&session).is_some());
+        // Live Chat may still show the done line; queue/load projection hides it.
+        assert!(chat_plan_for(&session).is_some());
+        assert!(chat_projection(&session).is_none());
         retire_finished_for_chat(&session).unwrap();
+        assert!(chat_plan_for(&session).is_none());
         assert!(chat_projection(&session).is_none());
         plan_run::end_run(&session);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3082,8 +3115,8 @@ mod project_navigation_tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-            plan: Default::default(),
-};
+            plan: crate::plan_run::PlanRunCtx::user(PlanTrigger::Composer),
+        };
         let mut history = Vec::new();
         crate::run_loop(
             &input,

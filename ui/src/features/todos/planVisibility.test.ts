@@ -50,7 +50,11 @@ describe("planVisibility", () => {
 
   it("labels done and stopped summaries with counts", () => {
     expect(planDoneLabel(TODOS)).toBe("✓ Plan done · 1/2");
-    const stopped = TODOS.map((t) => ({ ...t, status: "cancelled" }));
-    expect(planStoppedLabel(stopped)).toBe("Plan stopped · 0/2");
+    // Plain plans hide cancelled rows in the summary; keep one open + one done.
+    const stopped = [
+      { ...TODOS[0], status: "completed" },
+      { ...TODOS[1], status: "pending" },
+    ];
+    expect(planStoppedLabel(stopped)).toBe("Plan stopped · 1/2");
   });
 });

@@ -3026,13 +3026,13 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply
+      stop = await (activeReply || planCtx
         ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
         : untyped.length
-          ? sendChat(from, text, runs, paths, untyped, undefined, planCtx)
+          ? sendChat(from, text, runs, paths, untyped)
           : paths.length
-            ? sendChat(from, text, runs, paths, [], undefined, planCtx)
-            : sendChat(from, text, runs, [], [], undefined, planCtx));
+            ? sendChat(from, text, runs, paths)
+            : sendChat(from, text, runs));
     } catch (err) {
       if (openNow.current === from) setError(errorText(err));
       else {
@@ -4343,7 +4343,7 @@ function ChatInner({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
-      {!remote && showChatPlan && planInSummary && todoSummary.total > 0 && (
+      {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (
         <ChatPlanSummary
           label={planSummaryLabel ?? "Agent plan"}
           expanded={pillOpen}
