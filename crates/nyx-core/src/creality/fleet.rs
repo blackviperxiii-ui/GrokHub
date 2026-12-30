@@ -104,23 +104,34 @@ impl Fleet {
             .ok()
             .and_then(|t| serde_json::from_str::<PrintAlertsLedger>(&t).ok())?;
         let ip_of = |saved: &SavedPrinter| Some(saved.endpoint.parse::<SocketAddr>().ok()?.ip());
-        let ip = ip_of(ledger.printers.get(alert_key)?)?;
+        let alert = ledger.printers.get(alert_key)?;
+        let at = alert.endpoint.parse::<SocketAddr>().ok()?;
         // Two servers on one address share one fleet entry.
         if ledger
             .printers
             .values()
-            .filter(|p| ip_of(p) == Some(ip))
+            .filter(|p| ip_of(p) == Some(at.ip()))
             .count()
             > 1
         {
             return None;
         }
         let known = self.with_alert_printers(&ledger);
-        let at_ip = |t: &Target| matches!(&t.link, Link::Lan { ip: at, .. } if *at == ip);
-        let (name, _) = known.iter().find(|(_, t)| at_ip(t))?;
+        // The address alone isn't enough: one computer can serve several printers.
+        let same = |t: &Target| match &t.link {
+            Link::Lan { ip, ports } => {
+                let port = match alert.kind {
+                    PrinterKind::Moonraker => ports.moonraker,
+                    PrinterKind::OctoPrint => ports.octoprint,
+                };
+                *ip == at.ip() && port == at.port()
+            }
+            Link::Usb { .. } => false,
+        };
+        let (name, _) = known.iter().find(|(_, t)| same(t))?;
         // Controls look a printer up by name, and the first match wins.
         let (_, first) = known.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
-        at_ip(first).then(|| name.clone())
+        same(first).then(|| name.clone())
     }
 
     fn with_alert_printers(&self, ledger: &PrintAlertsLedger) -> Vec<(String, Target)> {
@@ -282,6 +293,8 @@ mod tests {
                 // Two servers on one computer.
                 saved("192.168.1.70:5000", "Left"),
                 saved("192.168.1.70:5001", "Right"),
+                // Another server on the computer of the fleet's "Rack".
+                saved("192.168.1.80:7126", "Rack two"),
             ]
             .into_iter()
             .collect(),
@@ -299,11 +312,18 @@ mod tests {
             key: None,
         });
 
+        fleet.put(FleetPrinter {
+            name: "Rack".into(),
+            link: lan("192.168.1.80"),
+            key: None,
+        });
+
         let name = |key: &str| fleet.alert_printer(&dir, key);
         assert_eq!(name("192.168.1.40:7125").as_deref(), Some("Big one"));
         assert_eq!(name("192.168.1.50:7125").as_deref(), Some("Bench"));
         assert_eq!(name("192.168.1.60:7125"), None);
         assert_eq!(name("192.168.1.70:5000"), None);
+        assert_eq!(name("192.168.1.80:7126"), None);
         assert_eq!(name("192.168.1.99:7125"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
