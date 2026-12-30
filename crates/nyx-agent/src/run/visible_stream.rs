@@ -124,7 +124,18 @@ impl VisibleStep {
         }
 
         let target = parts.answer.clone();
-        if self.streamed_answer != target {
+        if role == StepRole::PreTool && target.is_empty() && !self.streamed_answer.is_empty() {
+            // Keep clean narration already shown before the tool call; do not
+            // wipe it with an empty TextReplace. History scrub still omits it.
+            return parts;
+        }
+        if self.streamed_answer.is_empty() {
+            // Short replies held during push still need a normal Text event.
+            if !target.is_empty() {
+                on_event(LoopEvent::Text(target.clone()));
+                self.streamed_answer = target;
+            }
+        } else if self.streamed_answer != target {
             on_event(LoopEvent::TextReplace {
                 step_id: self.step_id.clone(),
                 text: target.clone(),
@@ -139,6 +150,18 @@ impl VisibleStep {
 pub(crate) fn assistant_history_text(raw: &str, meta: &StepMeta) -> Option<String> {
     let answer = classify_piped(raw, meta).answer;
     (!answer.trim().is_empty()).then_some(answer)
+}
+
+fn assistant_message_text(item: &crate::InputItem) -> Option<&str> {
+    match item {
+        crate::InputItem::Message { role, content } if role == "assistant" => {
+            content.iter().find_map(|part| match part {
+                crate::ContentPart::InputText(text) => Some(text.as_str()),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn scrub_pretool_assistant(
@@ -159,11 +182,18 @@ pub(crate) fn scrub_pretool_assistant(
         requested_writing,
         ..StepMeta::default()
     };
+    let raw = last_assistant.clone();
     let parts = classify_piped(last_assistant, &meta);
     *last_assistant = parts.answer.clone();
-    let Some(idx) = history.iter().rposition(|item| {
-        matches!(item, crate::InputItem::Message { role, .. } if role == "assistant")
-    }) else {
+    // Only remove/replace an assistant row this step actually created.
+    // A tool-only step that never saved prose must not delete a prior turn.
+    if raw.trim().is_empty() {
+        return;
+    }
+    let Some(idx) = history
+        .iter()
+        .rposition(|item| assistant_message_text(item) == Some(raw.as_str()))
+    else {
         return;
     };
     if parts.answer.trim().is_empty() {
@@ -198,6 +228,7 @@ pub(crate) fn polish_final_assistant(
         *already_recovered = true;
         return;
     }
+    let raw = last_assistant.clone();
     let parts = classify_piped(last_assistant, &meta);
     if parts.leaked && parts.answer.trim().is_empty() && !*already_recovered {
         *already_recovered = true;
@@ -208,36 +239,45 @@ pub(crate) fn polish_final_assistant(
         };
         on_event(LoopEvent::Text(status.to_string()));
         *last_assistant = status.to_string();
-        patch_last_assistant_history(history, last_assistant);
+        replace_or_push_this_step_assistant(history, &raw, last_assistant);
         return;
     }
-    if parts.answer != *last_assistant {
+    if parts.answer != raw {
         on_event(LoopEvent::TextReplace {
             step_id: meta.step_id.clone(),
             text: parts.answer.clone(),
         });
         *last_assistant = parts.answer.clone();
-        patch_last_assistant_history(history, last_assistant);
+        replace_or_push_this_step_assistant(history, &raw, last_assistant);
     }
 }
 
-fn patch_last_assistant_history(history: &mut Vec<crate::InputItem>, text: &str) {
+/// Update the history row created from `raw`, or push when this step had none.
+/// Never mutates a prior turn's assistant message.
+fn replace_or_push_this_step_assistant(
+    history: &mut Vec<crate::InputItem>,
+    raw: &str,
+    text: &str,
+) {
     use crate::ContentPart;
 
-    let Some(idx) = history.iter().rposition(|item| {
-        matches!(item, crate::InputItem::Message { role, .. } if role == "assistant")
-    }) else {
-        if !text.trim().is_empty() {
-            history.push(crate::InputItem::Message {
-                role: "assistant".into(),
-                content: vec![ContentPart::InputText(text.to_string())],
-            });
+    if !raw.trim().is_empty() {
+        if let Some(idx) = history
+            .iter()
+            .rposition(|item| assistant_message_text(item) == Some(raw))
+        {
+            if text.trim().is_empty() {
+                history.remove(idx);
+            } else if let crate::InputItem::Message { content, .. } = &mut history[idx] {
+                *content = vec![ContentPart::InputText(text.to_string())];
+            }
+            return;
         }
-        return;
-    };
-    if text.trim().is_empty() {
-        history.remove(idx);
-    } else if let crate::InputItem::Message { content, .. } = &mut history[idx] {
-        *content = vec![ContentPart::InputText(text.to_string())];
+    }
+    if !text.trim().is_empty() {
+        history.push(crate::InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(text.to_string())],
+        });
     }
 }

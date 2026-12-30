@@ -1,6 +1,5 @@
 import type { Item } from "../../Chat";
 import type { ActivityDensity } from "../activity-density/density";
-import { hasLeakSignal, isLeakedAssistantText, visibleReplyText } from "./visibleReply";
 import {
   foldAt,
   isTraceItem,
@@ -8,7 +7,23 @@ import {
   type Fold,
   type TraceEntry,
 } from "../trace-tree/trace";
+import {
+  hasLeakSignal,
+  isLeakedAssistantText,
+  userRequestedWriting,
+  visibleReplyText,
+} from "./visibleReply";
 import type { VirtualLogRow } from "./VirtualizedTranscript";
+
+function writingMeta(items: readonly Item[], before: number): { requestedWriting: boolean } {
+  for (let i = before - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item?.kind === "user") {
+      return { requestedWriting: userRequestedWriting(item.text) };
+    }
+  }
+  return { requestedWriting: false };
+}
 
 export type ProjectRunRowsInput = {
   items: readonly Item[];
@@ -98,8 +113,8 @@ function emitUngroupedSegment(
     const item = items[i];
     if (!isTraceItem(item)) {
       if (!hidden.has(i)) {
-        if (item.kind === "assistant" && isLeakedAssistantText(item.text)) {
-          const shown = visibleReplyText(item.text).trim();
+        if (item.kind === "assistant" && isLeakedAssistantText(item.text, writingMeta(items, i))) {
+          const shown = visibleReplyText(item.text, writingMeta(items, i)).trim();
           if (!shown) {
             i += 1;
             continue;
@@ -247,8 +262,8 @@ export function projectRunRows({
       for (let k = segStart; k <= segEnd; k++) {
         if (hidden.has(k)) continue;
         const part = items[k];
-        if (part.kind === "assistant" && isLeakedAssistantText(part.text)) {
-          const shown = visibleReplyText(part.text).trim();
+        if (part.kind === "assistant" && isLeakedAssistantText(part.text, writingMeta(items, k))) {
+          const shown = visibleReplyText(part.text, writingMeta(items, k)).trim();
           if (!shown) continue;
           emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, { ...part, text: shown }, rowMsgIds[k]);
           continue;
@@ -269,9 +284,12 @@ export function projectRunRows({
     for (let k = segStart; k <= segEnd; k++) {
       const part = items[k];
       if (part.kind === "assistant") {
-        const leaked = isLeakedAssistantText(part.text);
+        const meta = writingMeta(items, k);
+        const leaked = isLeakedAssistantText(part.text, meta);
         const liveLeak =
-          segmentIsLive && (leaked || (part.streaming && hasLeakSignal(part.text) && !visibleReplyText(part.text).trim()));
+          segmentIsLive &&
+          (leaked ||
+            (part.streaming && hasLeakSignal(part.text, meta) && !visibleReplyText(part.text, meta).trim()));
         if (leaked || liveLeak || segmentIsLive || k < lastToolIdx) commentaryCandidates.push(k);
         else finalAssistants.push(k);
       } else if (part.kind === "retry") {
@@ -289,7 +307,7 @@ export function projectRunRows({
         const lastCommentary = commentaryCandidates.pop();
         if (lastCommentary === undefined) break;
         const line = items[lastCommentary];
-        if (line.kind === "assistant" && !isLeakedAssistantText(line.text)) {
+        if (line.kind === "assistant" && !isLeakedAssistantText(line.text, writingMeta(items, lastCommentary))) {
           finalAssistants.push(lastCommentary);
           break;
         }
@@ -316,9 +334,10 @@ export function projectRunRows({
         traceIndices.push(k);
       } else if (part.kind === "assistant" && commentarySet.has(k)) {
         if (hidden.has(k)) continue;
-        const commentaryText = visibleReplyText(part.text);
+        const meta = writingMeta(items, k);
+        const commentaryText = visibleReplyText(part.text, meta);
         if (!commentaryText.trim() && !part.unverified?.length) continue;
-        if (isLeakedAssistantText(part.text) && !commentaryText.trim()) continue;
+        if (isLeakedAssistantText(part.text, meta) && !commentaryText.trim()) continue;
         const msgId = rowMsgIds[k];
         shownEntries.push({
           kind: "commentary",

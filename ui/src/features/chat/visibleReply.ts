@@ -597,7 +597,8 @@ function mergeSealed(parts: VisibleParts, meta: StepMeta): VisibleParts {
   }
   return {
     ...parts,
-    answer: parts.answer.trim(),
+    // Keep answer boundary whitespace so stream deltas like "Let me " survive.
+    answer: parts.answer,
     thought: thought.trim(),
     commentary: parts.commentary.trim(),
   };
@@ -620,9 +621,10 @@ export function classifyVisibleReply(text: string, opts?: StepMeta): VisiblePart
   const stripped = stripTurnLabelsKeepBlank(text);
   const { shielded, fences } = shieldCode(stripped);
   const [taggedThought, rawBody] = splitThought(shielded);
-  const body = restoreCode(rawBody, fences);
+  // Chip scrub while still shielded so `<parameter>` inside code survives.
+  const cleanedShielded = stripChipLeakNoise(rawBody);
+  const cleanedBody = restoreCode(cleanedShielded, fences);
   const thoughtTagged = restoreCode(taggedThought, fences);
-  const cleanedBody = stripChipLeakNoise(body);
   const parts: VisibleParts = { answer: "", thought: thoughtTagged, commentary: "", leaked: false };
 
   if (meta.requestedWriting) {

@@ -2006,6 +2006,7 @@ fn squash(text: &str) -> String {
 pub fn export_markdown(id: &str) -> Result<String, String> {
     let info = load_session(id)?;
     let mut out = format!("# {}\n", info.title);
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, .. }) if role == "system" => {}
@@ -2020,8 +2021,12 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
                     continue;
                 }
                 let text = if shown_role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
+                    nyx_core::scrub_visible_assistant_text_for(
+                        &text,
+                        nyx_core::user_requested_writing(&last_user_ask),
+                    )
                 } else {
+                    last_user_ask = text.clone();
                     text
                 };
                 if text.trim().is_empty() {
@@ -2353,6 +2358,7 @@ pub enum ShownRow {
 /// call and result where it ran.
 pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
     let mut rows = Vec::new();
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
@@ -2367,7 +2373,8 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     continue;
                 }
                 if role == "assistant" {
-                    let parts = nyx_core::scrub_leaked_assistant(&text);
+                    let writing = nyx_core::user_requested_writing(&last_user_ask);
+                    let parts = nyx_core::scrub_leaked_assistant_for(&text, writing);
                     if parts.leaked && parts.answer.trim().is_empty() {
                         if !parts.thought.trim().is_empty() {
                             rows.push(ShownRow::Thought(parts.thought.into()));
@@ -2377,7 +2384,7 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     let text = if parts.leaked {
                         parts.answer
                     } else {
-                        nyx_core::scrub_visible_assistant_text(&text)
+                        nyx_core::scrub_visible_assistant_text_for(&text, writing)
                     };
                     if !text.trim().is_empty() {
                         rows.push(ShownRow::Message { role, text });
@@ -2385,6 +2392,7 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     continue;
                 }
                 if !text.trim().is_empty() {
+                    last_user_ask = text.clone();
                     rows.push(ShownRow::Message { role, text });
                 }
             }

@@ -1927,6 +1927,8 @@ function ChatInner({
   const nextAs = useRef<SessionMode | undefined>(undefined);
   /** Questions answered beside the running reply. */
   const [sides, setSides] = useState<Side[]>([]);
+  const sidesRef = useRef(sides);
+  sidesRef.current = sides;
   const sideN = useRef(0);
   /** Slash lines sent and not yet answered: Enter again starts no second run. */
   const slashing = useRef(new Set<string>());
@@ -2961,6 +2963,8 @@ function ChatInner({
       if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
         if (!id.startsWith(sidePrefix)) return;
         const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
+        const sideAsk = sidesRef.current.find((s) => s.id === id)?.question ?? "";
+        const sideWriting = { requestedWriting: userRequestedWriting(sideAsk) };
         if (event.kind === "text") {
           if (fold.afterTool) {
             fold.mark = (fold.raw ?? fold.text).length;
@@ -2968,7 +2972,13 @@ function ChatInner({
           }
           const raw = `${fold.raw ?? fold.text}${event.text}`;
           fold.raw = raw;
-          fold.text = visibleReplyText(raw);
+          fold.text = visibleReplyText(raw, sideWriting);
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "textReplace") {
+          fold.raw = event.text;
+          fold.text = visibleReplyText(event.text, sideWriting);
+          fold.afterTool = false;
           sideFold.current.set(id, fold);
           setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
         } else if (event.kind === "tool") {
@@ -2977,7 +2987,7 @@ function ChatInner({
         } else if (event.kind === "draftDropped") {
           const raw = (fold.raw ?? fold.text).slice(0, fold.mark);
           fold.raw = raw;
-          fold.text = visibleReplyText(raw);
+          fold.text = visibleReplyText(raw, sideWriting);
           fold.afterTool = false;
           sideFold.current.set(id, fold);
           setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));

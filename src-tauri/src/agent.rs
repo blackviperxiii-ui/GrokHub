@@ -1790,6 +1790,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
+        // Later filter passes (desktop deltas / Done / copy) must keep drafts
+        // the user explicitly asked for — same flag as the agent stream.
+        let requested_writing = nyx_core::user_requested_writing(&text);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
@@ -2008,7 +2011,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
-                    *text = nyx_core::scrub_visible_assistant_text(text);
+                    // Keep requested_writing so a draft ask survives this pass.
+                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     if text.is_empty() {
                         return;
                     }
@@ -2022,8 +2026,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 UiEvent::TextReplace { text, .. } => {
                     // Defense in depth: replaces come from VisibleStep, but
                     // still scrub so a host never paints a leaked monologue.
-                    let scrubbed = nyx_core::scrub_visible_assistant_text(text);
-                    reply_fold.replace(scrubbed);
+                    // `correct` keeps the draft mark so DraftDropped can discard.
+                    let scrubbed =
+                        nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
@@ -2094,15 +2100,16 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text(&tail);
+                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::scrub_visible_assistant_text(
+                    reply = nyx_core::scrub_visible_assistant_text_for(
                         &nyx_core::collapse_exact_repeat(&reply),
+                        requested_writing,
                     );
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:

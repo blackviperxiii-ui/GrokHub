@@ -1001,6 +1001,15 @@ impl ReplyAccum {
         self.mark = self.reply.len();
         self.after_tool = false;
     }
+
+    /// Correct the current attempt's visible text without advancing [`Self::mark`].
+    /// Used for stream `TextReplace` so [`Self::drop_draft`] can still discard it.
+    /// Replaces only the slice after `mark` (kept words from earlier steps stay).
+    pub fn correct(&mut self, text: impl Into<String>) {
+        self.reply.truncate(self.mark);
+        self.reply.push_str(&text.into());
+        self.after_tool = false;
+    }
 }
 
 /// A reply that is the same sentence twice (`Hey there.Hey there.`) keeps one.
@@ -1776,6 +1785,17 @@ mod tests {
         assert_eq!(collapse_exact_repeat("Hey there.Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("haha"), "haha");
+    }
+
+    #[test]
+    fn reply_accum_correct_keeps_draft_mark_for_drop() {
+        let mut fold = ReplyAccum::new();
+        fold.push_text("Kept.");
+        fold.saw_tool();
+        fold.push_text("Draft.");
+        fold.correct("Draft fixed.");
+        fold.drop_draft();
+        assert_eq!(fold.text(), "Kept.");
     }
 
     #[test]

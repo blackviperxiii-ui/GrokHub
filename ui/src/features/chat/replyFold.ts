@@ -86,13 +86,16 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
       };
     }
     case "textReplace": {
-      const visible = visibleReplyText(event.text);
+      // Correct the current attempt without advancing `mark`, so draftDropped
+      // can still discard it (mirrors ReplyAccum::correct).
+      const keptRaw = (fold.raw ?? fold.text).slice(0, fold.mark);
+      const raw = `${keptRaw}${event.text}`;
       return {
         ...fold,
-        raw: event.text,
-        text: visible,
-        mark: visible.length,
+        raw,
+        text: visibleReplyText(raw),
         thinking: false,
+        afterTool: false,
       };
     }
     case "thought":

@@ -13983,7 +13983,7 @@ fn visible_reply(events: &[LoopEvent]) -> String {
     for event in events {
         match event {
             LoopEvent::Text(text) => fold.push_text(text),
-            LoopEvent::TextReplace { text, .. } => fold.replace(text),
+            LoopEvent::TextReplace { text, .. } => fold.correct(text),
             LoopEvent::Tool { .. } => fold.saw_tool(),
             LoopEvent::DraftDropped => fold.drop_draft(),
             _ => {}
@@ -14249,6 +14249,88 @@ impl ModelClient for ProviderShaped {
             ..Default::default()
         })
     }
+}
+
+#[test]
+fn tool_only_step_preserves_previous_turn_assistant_reply() {
+    let dir = workspace("visible-reply-preserve-prev");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    std::fs::write(dir.join("note.txt"), "hello native").unwrap();
+
+    let first = said(&["Previous answer stays."]);
+    let (out1, mut history, _) = run_prompt(
+        &first,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "first ask",
+    );
+    assert_eq!(out1.stop, StopReason::EndTurn);
+    assert!(
+        input_text(&history).contains("Previous answer stays."),
+        "{}",
+        input_text(&history)
+    );
+
+    // Second user prompt: a tool step with pre-tool monologue that PreTool
+    // empties — must not delete the prior turn's assistant reply.
+    let second = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: "I'll draft the reply. Count: ~60 words. Let me call report_findings."
+                    .into(),
+                calls: vec![call(
+                    "r1",
+                    "read_file",
+                    r#"{"target_file":"note.txt"}"#,
+                )],
+                usage: Usage::default(),
+                truncated: false,
+            },
+            ScriptTurn::text("Done reading."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let input = LoopIn {
+        client: &second,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: "conv",
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let mut events = Vec::new();
+    let out2 = run_loop(&input, &mut history, "second ask", None, &mut |ev| {
+        events.push(ev)
+    });
+    assert_eq!(out2.stop, StopReason::EndTurn);
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Previous answer stays."),
+        "tool-only step deleted previous turn reply: {stored}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

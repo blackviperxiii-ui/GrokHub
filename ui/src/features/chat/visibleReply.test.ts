@@ -82,7 +82,7 @@ describe("visibleReply fixture", () => {
     expect(visibleReplyText(closed)).toContain("<chips>");
 
     const open = classifyVisibleReply("Hello.\n<chips>\nstatus unfinished");
-    expect(open.answer).toBe("Hello.");
+    expect(open.answer.trimEnd()).toBe("Hello.");
     expect(open.answer.includes("<chips>")).toBe(false);
   });
 
@@ -98,5 +98,21 @@ describe("visibleReply fixture", () => {
     });
     expect(parts.answer).toBe("Disk is fine.");
     expect(parts.leaked).toBe(false);
+  });
+
+  it("keeps requested drafts across a second filter pass", () => {
+    const draft =
+      "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    const once = visibleReplyText(draft, { requestedWriting: true });
+    expect(once).toContain("Dear team");
+    expect(visibleReplyText(once, { requestedWriting: true })).toContain("Dear team");
+    expect(visibleReplyText(once, { requestedWriting: false }).includes("Dear team")).toBe(false);
+  });
+
+  it("preserves stream boundary spaces and parameters in code", () => {
+    expect(visibleReplyText("Let me ")).toBe("Let me ");
+    expect(`${visibleReplyText("Let me ")}${visibleReplyText("check.")}`).toBe("Let me check.");
+    const coded = classifyVisibleReply("Example:\n```\n<parameter>name</parameter>\n```\nDone.");
+    expect(coded.answer).toContain("<parameter>name</parameter>");
   });
 });

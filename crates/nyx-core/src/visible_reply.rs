@@ -103,10 +103,17 @@ impl VisibleReplyFilter {
                     return VisibleParts::default();
                 }
                 let (release, _keep) = turn_timeline::split_at_last_sentence(&self.raw);
-                if release.trim().len() < 12 {
+                // Prefer completed sentences; otherwise stream the unfinished
+                // buffer live so cut-offs and short replies still emit Text.
+                let show = if !release.trim().is_empty() {
+                    release
+                } else {
+                    self.raw.clone()
+                };
+                if show.trim().is_empty() {
                     return VisibleParts::default();
                 }
-                let classified = classify_visible_reply(&release, &self.meta);
+                let classified = classify_visible_reply(&show, &self.meta);
                 if classified.leaked || classified.answer.is_empty() {
                     return VisibleParts {
                         thought: classified.thought,
@@ -159,12 +166,13 @@ pub fn classify_visible_reply(text: &str, meta: &StepMeta) -> VisibleParts {
         return VisibleParts::default();
     }
     let stripped = turn_timeline::strip_turn_labels_keep_blank(text);
-    // Protect fenced and inline code so think-tag folding cannot eat examples.
+    // Protect fenced and inline code so think-tag folding and chip scrubbing
+    // cannot eat examples (including `<parameter>` inside code).
     let (shielded, fences) = shield_code(&stripped);
     let (tagged_thought, body) = split_thought(&shielded);
+    let body = strip_chip_leak_noise(&body);
     let body = restore_code(&body, &fences);
     let tagged_thought = restore_code(&tagged_thought, &fences);
-    let body = strip_chip_leak_noise(&body);
     let mut parts = VisibleParts {
         thought: tagged_thought,
         ..VisibleParts::default()
@@ -228,12 +236,35 @@ pub fn classify_visible_reply(text: &str, meta: &StepMeta) -> VisibleParts {
 
 /// Convenience: visible answer only (for scrub / history / copy).
 pub fn visible_reply_text(text: &str) -> String {
-    classify_visible_reply(text, &StepMeta::default()).answer
+    visible_reply_text_for(text, false)
+}
+
+/// Like [`visible_reply_text`], with `requested_writing` for later filter passes.
+pub fn visible_reply_text_for(text: &str, requested_writing: bool) -> String {
+    classify_visible_reply(
+        text,
+        &StepMeta {
+            requested_writing,
+            ..StepMeta::default()
+        },
+    )
+    .answer
 }
 
 /// Visible answer plus whether the text looked like a leak (for read-path remap).
 pub fn scrub_leaked_assistant(text: &str) -> VisibleParts {
-    classify_visible_reply(text, &StepMeta::default())
+    scrub_leaked_assistant_for(text, false)
+}
+
+/// Like [`scrub_leaked_assistant`], with `requested_writing` for later passes.
+pub fn scrub_leaked_assistant_for(text: &str, requested_writing: bool) -> VisibleParts {
+    classify_visible_reply(
+        text,
+        &StepMeta {
+            requested_writing,
+            ..StepMeta::default()
+        },
+    )
 }
 
 /// Whether the user's ask explicitly wants a draft, email, message, post,
@@ -267,7 +298,8 @@ fn merge_sealed(mut parts: VisibleParts, meta: &StepMeta) -> VisibleParts {
             parts.thought.push_str(seal);
         }
     }
-    parts.answer = parts.answer.trim().to_string();
+    // Do not trim `answer`: stream deltas may end with a boundary space
+    // ("Let me "), and per-chunk scrubbing must not glue words together.
     parts.thought = parts.thought.trim().to_string();
     parts.commentary = parts.commentary.trim().to_string();
     parts
@@ -822,10 +854,50 @@ mod tests {
     }
 
     #[test]
+    fn stream_deltas_keep_boundary_whitespace() {
+        assert_eq!(visible_reply_text("Let me "), "Let me ");
+        assert_eq!(visible_reply_text("check."), "check.");
+        assert_eq!(
+            format!("{}{}", visible_reply_text("Let me "), visible_reply_text("check.")),
+            "Let me check."
+        );
+    }
+
+    #[test]
+    fn parameter_inside_fenced_code_is_preserved() {
+        let text = "Example:\n```\n<parameter>name</parameter>\n```\nDone.";
+        let parts = classify_visible_reply(text, &StepMeta::default());
+        assert!(
+            parts.answer.contains("<parameter>name</parameter>"),
+            "{:?}",
+            parts.answer
+        );
+    }
+
+    #[test]
+    fn requested_writing_survives_a_second_scrub_pass() {
+        // Three draft signals so a writing-blind pass would strip the body.
+        let draft =
+            "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+        let once = visible_reply_text_for(draft, true);
+        assert!(once.contains("Dear team"), "{once}");
+        let twice = crate::scrub_visible_assistant_text_for(&once, true);
+        assert!(
+            twice.contains("Dear team") && twice.contains("Count: ~60 words"),
+            "second pass stripped draft: {twice:?}"
+        );
+        let stripped = crate::scrub_visible_assistant_text_for(&once, false);
+        assert!(
+            !stripped.contains("Dear team"),
+            "without requested_writing the draft should be stripped: {stripped:?}"
+        );
+    }
+
+    #[test]
     fn unclosed_chips_are_dropped_from_answers() {
         let text = "Hello.\n<chips>\nstatus unfinished";
         let parts = classify_visible_reply(text, &StepMeta::default());
-        assert_eq!(parts.answer, "Hello.");
+        assert_eq!(parts.answer.trim_end(), "Hello.");
         assert!(!parts.answer.contains("<chips>"));
     }
 
