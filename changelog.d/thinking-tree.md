@@ -1,1 +1,0 @@
-- Chat, Workboard and Print Lab show each reply's thinking and tool steps as one tree: a live timer and preview while it streams, folded to "Thought for 8s · 2 tools" when the answer starts. Behavior has Keep thinking open, a paired browser has its own Show thinking, and a reply can be copied with its thoughts.

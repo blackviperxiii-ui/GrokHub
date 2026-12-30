@@ -1,1 +1,0 @@
-- Print Lab: add Save (writes a timestamped JPEG into the Print Lab folder and offers Show in folder) and Copy picture buttons under chamber camera snapshots with cross-platform clipboard support, and mark snapshot errors with `role="alert"`.

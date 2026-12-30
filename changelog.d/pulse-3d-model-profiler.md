@@ -1,1 +1,0 @@
-- Pulse: index local 3D models persistently by content, group multi-part folders into Model Packs, and extract 3MF metadata and geometry cues.

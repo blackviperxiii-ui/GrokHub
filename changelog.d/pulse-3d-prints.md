@@ -1,1 +1,0 @@
-- Pulse: added a 3D Prints tab with model previews, price and printer-fit badges, taste controls, search links, and Open in Print Lab.

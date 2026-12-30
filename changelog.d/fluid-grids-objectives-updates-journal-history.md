@@ -1,1 +1,0 @@
-- Objectives, Updates & Drivers, Journal and History lay their cards out in columns that follow the window's width, with buttons lined up along the bottom of each row. Goal progress bars fill again, and an open older chat in History gets the full row.

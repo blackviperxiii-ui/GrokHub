@@ -1,1 +1,0 @@
-- Auto-Route: routing telemetry now stores the completed route target when a frontier stage falls back to the device, and ordinary unstaged cloud calls are not marked auto-escalated.
