@@ -1528,7 +1528,7 @@ mod tests {
 
     #[test]
     fn the_coding_slot_names_its_model_and_joins_the_download_only_when_asked_for() {
-        const CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+        const CODER: &str = "qwen2.5-coder-14b-instruct-q4_k_m";
         let page = |here: &[&'static str], coding: bool| {
             build_with(
                 &rows(here),
@@ -1547,7 +1547,7 @@ mod tests {
         assert!(!slot.on);
         let shown = slot.row.as_ref().unwrap();
         assert_eq!((shown.id.as_str(), shown.state), (CODER, "download"));
-        assert_eq!(slot.size.as_deref(), Some("4.7 GB"));
+        assert_eq!(slot.size.as_deref(), Some("9.0 GB"));
         assert_eq!(slot.note, None);
         let l = off.lineup.unwrap();
         assert!(!l.ids.iter().any(|id| id == CODER));

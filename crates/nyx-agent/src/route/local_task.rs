@@ -225,7 +225,7 @@ pub fn dynamic_row(on: bool) -> (&'static str, &'static str) {
 struct Routing {
     dynamic: bool,
     /// The lineup includes a dedicated coding model. Off until asked for.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     coding: bool,
 }
 
