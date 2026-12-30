@@ -1,1 +1,0 @@
-- Print Lab: Stop pressed right after sending now stops the message, and Chat waits while the drawer's reply runs.

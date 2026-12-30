@@ -2,6 +2,220 @@
 
 ## Unreleased
 
+## 3.17.0 — 2026-12-30
+
+- Agent loop: a dropped small-talk draft no longer stays in the chat, repeated failures in parallel reads now trigger stall recovery, calls after a second malformed one are skipped, a refused repeat says what to do next, and a missing folder no longer counts as a denied step.
+- File edits and `/rewind` restores now replace a file whole or not at all, so a crash mid-write can't leave a cut file.
+- An edit is refused when its undo copy can't be saved, or when the file or its new text is over 16 MB.
+- `/rewind step` says when a checkpoint is partial and names what it could not save.
+- Auto routing: a free computer with a loaded model takes the turns it can handle, by its hardware tier, context size, prompt speed and pictures. A tool loop stays on the model that started it. A model on this computer that fails the same way twice in a row (bad tool calls, edits that don't apply, the same test errors) hands the rest of the turn to a cloud model with a short summary of what it tried. With no cloud model signed in, turns stay on this computer.
+- Chat: 3-mode routing dial (Auto, Always Local, Prefer Cloud) over the staged local-first router, per-message Local/Cloud pill with an overlay why, subtle Retry on Frontier / Keep Local beside the pill, and a Route composer toggle. Always Local and Private never send a turn to the cloud, including Retry on Frontier.
+- Local models: cleaner tool schemas, task-relevant tool lists, a stable prompt prefix, earlier compaction, line-labeled edits, and an optional small helper model on Tier 2 and 3 machines.
+- Auto-Route: routing telemetry now records Auto-Route 3 stage verdicts and two-strike handoffs, plus Auto-Route 4 Retry on Frontier and Keep Local overrides, with no remaining adapter seams.
+- Auto-Route: routing telemetry now stores the completed route target when a frontier stage falls back to the device, and ordinary unstaged cloud calls are not marked auto-escalated.
+- Auto routing now picks the cheapest model that can handle each task: a warm model on this computer, then a free OpenRouter model, then a paid one. Hard and high-stakes work still goes straight to the strongest model you have. Replies from a free model show a `Free · <model>` pill that says why it was used and how many frontier tokens it saved, with Retry on Frontier and Keep Local beside it.
+- Settings → AI models has one switch for it, "Use free cloud models to save cost", on by default. The app asks about it once.
+- Chats that hold a key, a contact or card number, or your own health or money details go only to free models that don't train on what they are sent.
+- An OpenRouter account without credit is no longer sent a paid request when every other model is down.
+- Auto-Route: added private, local-only SQLite routing telemetry (async off-hot-path writes, 90-day / 50k-row retention pruning) and a local threshold auto-tuner with hard per-tier anti-collapse clamps, hardware-change reset, and >30% throughput-drop micro-bench re-probing.
+- A check run in the background no longer counts as a repeat failure when its errors changed between runs.
+- CI: clear the test-portability and feature-folder guard findings in the edit-verify, Creative Moments and page-scroll tests.
+- App tests now check that a hard desktop action with no backup runs only when the person asked for it.
+- Tests: shorten the 3D print pipeline compass and document the offline behavior of two agent files.
+- Local AI steps aside when the computer is busy: a game, a fullscreen app, a slicer or renderer at work, high GPU or memory use, heat, or a low battery moves turns to the cloud and unloads the on-device model within about two seconds. It comes back after 45 calm seconds.
+- Game tuning now needs a performance or settings ask, so planning a game night gets no hardware checklist, and cancelled checklist items no longer start a loop of retried replies.
+- Chat Changes: accept, reject or skip one change at a time, undo a whole reply with one confirm (a copy of every undone file is kept), compare the branch with its base, switch diffs between one column and side by side, and restore a saved `/rewind` step.
+- Chat Changes: accepting, rejecting, keeping or undoing a change no longer prints a line saying so, and Undo all leaves alone a file whose name isn't valid text.
+- Chat reads attached PDFs, page by page. A scanned or locked PDF says so instead of failing as a binary file.
+- Chat takes STL, 3MF, OBJ and GLB files up to 32 MiB, and Print Lab can open them from the Library.
+- Chat: add alt text to sent pictures and plain-language wording to the unconfirmed-files banner.
+- Added Chat-to-Code `@symbol:Name` definition snippets (via LSP `workspace/symbol`, `ctags`, or local code graph), a composer project file picker inserting `@file:rel/path`, an inline `@file` hint when no project is attached, `/diff` and `/commit` slash aliases with disabled tooltips without a project, project-chat session resume chips (distinct from repo status), renamed the palette item to "Attach project in Chat", and documented external editor + Changes as the review surface.
+- Chat: always-available tools to remember and forget facts, read Pulse, and set local follow-ups, backed by time-aware SQLite memory and private background drafts.
+- Retire superseded cloud model profiles and exclude floating OpenRouter aliases from catalog updates and Auto discovery.
+- Code graph and repo map: detect edits even when file size and modification time stay the same, update only affected graph edges, and select files by focus, recent changes, and Git history when a workspace exceeds the file limit.
+- Nyx can now patch several files at once, make several edits to one file, and delete or rename files with its own tools. A patch or a set of edits lands whole or not at all, and `/rewind step` brings back what was deleted or renamed.
+- Chat with a project: the Ship card can revert a commit after a confirm, keeping the branch as it was in a backup branch. Files in conflict show as a badge on Ship and settle with Ours, Theirs or Manual, then Mark resolved. Commit, Push and Open PR now say what blocks them before you click.
+- Agent loop: tighten tool schema validation to a grammar-enforced subset, record stripped `--jinja` capability flags with forced `schema_check` and minimal tool-call GBNF fallback, honor capped `retry_after_secs` on rate-limited stream resumes, set `parallel_tool_calls: true` for documented providers, warn in Settings when `prefix_cache.toml` uses `every_turn`, enable `tool_output_compact` and `age_out` by default for coding sessions, and default unbound tool output budgets to `MIN_CHARS`.
+- Creative Moments: cloud pictures no longer stop at a hidden daily or monthly spending limit.
+- Chat: optional Creative Moments shares a safety-checked picture inspired by recent chats, games and interests while the computer is idle. A one-time Yes/No notification asks first, and Settings → Behavior turns it and its cloud fallback on or off.
+- Cua desktop control can again click Send, Pay or Delete and press session keys when you ask for it; it had refused them even when asked.
+- A coding turn now runs the tests that cover the files it changed, and the whole suite when that can't be told. It also type-checks TypeScript projects, opens a page with Playwright or Cypress when a UI file changed, and gives lint two tries of its own. Set time limits per check in `.nyxagent/verify.json`. Click a `path:line` in test or tool output to see the code or open it in your editor.
+- Settings → Playbooks: New playbook asks what the playbook should help with, and Nyx Agent writes a draft that opens in the editor. Nothing is saved until you click Save, and drafting can be cancelled.
+- Chat: save `/bg` and `/send` runs across restarts, post their results into the originating chat, and list them in the Agent Inbox.
+- File tools preserve UTF-8 byte order marks and existing line endings, reject edits copied from truncated lines, and keep recently seen files tracked. Glob excludes Git metadata and reports truncated results, and repository maps report parser failures.
+- Fixed: a desktop task that reads a long file sees how the file ends again, not only its start.
+- Routing: share built-in model profiles across lookups to reduce routing latency.
+- Tests: make the SearXNG persistence test independent of DNS and cancel the rate-limit test only after the wait starts.
+- Objectives, Updates & Drivers, Journal and History lay their cards out in columns that follow the window's width, with buttons lined up along the bottom of each row. Goal progress bars fill again, and an open older chat in History gets the full row.
+- Home and every other page now use the whole window on 1080p, 1440p and ultrawide screens, with the page scrollbar on the window's right edge. Home adds tile columns as the window widens and puts its zones beside the tiles on ultrawide. Settings groups sit side by side; a short section keeps its reading width.
+- Marketplace and Print Lab scroll again when their content is taller than the window.
+- Print Lab uses the full width beside its chat. A printer shows its status, controls, camera and CFS slots side by side instead of in one thin column, and Viewport, Slicer, Filament Ledger and Halot Resin spread into columns too.
+- Local AI: a hardware profiler on Windows, macOS and Linux places this PC on one of four tiers and sets the local model, KV cache, context ceiling and the point where harder turns go to a frontier model.
+- Print Lab: OrcaSlicer is the default slicing engine, and every slicer start runs headless inside the app.
+- Add the 4-zone Home Command Center UI (Needs attention, auto-hiding Live/in-motion strip, What's new digest, and quick shortcuts) with Undo-toast inline triage, consequence-labeled confirmation sheets, and HomeDeepLink routing.
+- Add frecency-ranked Home shortcuts and `Ctrl+K` Command Palette ranking (`shortcut_frecency`) with Pin and Reset ranking controls, scoped `J`/`K`/`1`–`3` Home triage hotkeys, `<section aria-labelledby>` zone landmarks, and a WAI-ARIA `role="grid"` tile layout with 2D roving `tabindex`.
+- Home tiles show the running game and its session time, pick another game on request, draft Daily Drop ideas in Chat, and open the right settings, objectives and Pulse posts.
+- Replace Edit Home with a redesigned Tiles Hub (category tabs, `match-sorter` fuzzy search, grouped multi-size cards with live/realistic previews, header size pills, 1-click Add/Remove, safe slot swaps, preset Undo, unsaved-changes guard, and `@dnd-kit/sortable` drag-and-drop) and elevate every Home tile with Lucide header icons, stepped dark/light surfaces, concentric radii, semantic status pills, tabular numerals, CSS container queries, subgrid, stretched-link click-through, 5 tile states, and a centered 1520px ultrawide max-width.
+- Home and Agent Inbox: rows with nowhere to go are plain text instead of dead buttons and J/K skips them, a paused background task says in plain words that the AI model isn't reachable, and an error stays visible after the last task is gone.
+- Home: add read-only Command Center backend aggregator and instant snapshot persistence for cold-start first paint.
+- The app opens on Home in a visible window, including after an update restart, and Home tiles open more pages and the specific item they show.
+- Home: Command Center is the default layout, with one-click reset, drag-to-reorder tiles, and contextual tiles for prints, runs that need attention, and new Pulse ideas.
+- Home: Open in chat, Pause print, Resume print and Resume run in Needs attention act on one click. Pause, Resume and Cancel print now go straight to the printer and show its real answer, with Try again when something fails; Cancel print still asks once. Resume run now continues the run in its chat.
+- Home: **Mark all seen** and **Dismiss** in What's new clear items from Home only; the cards stay in Pulse. Undo toasts for Home actions no longer pile up in Notifications.
+- Local models: pin HIP and Vulkan launches, fallback starts, and draft models to the discrete GPU on hybrid AMD systems, resolving the device again at each launch.
+- Local AI on Linux: on an AMD card with ROCm installed, the app can time the model on Vulkan and on ROCm and use the faster engine. It compares once by itself when the computer is quiet, or when you click Compare Vulkan and ROCm in Settings → Local AI. Vulkan stays in use until ROCm wins on your computer, and again if ROCm fails.
+- Local AI: an AMD card is matched to the ROCm engine by its architecture when that is known, not only by its name. The local model self-check lists each AMD card's architecture and PCI id.
+- Chat shows the model's thinking while it streams, from every provider: local models, Claude (key or plan), OpenAI (key or plan), OpenRouter, Gemini, Grok and any OpenAI-compatible host. Show thinking is now on by default, and an older off moves to on once.
+- Claude, Gemini and OpenAI get their own thinking back between tool steps, so a long tool run keeps its reasoning.
+- A reopened chat keeps each tool step's arguments, result and status in order with the thoughts.
+- The notes about which tools and playbooks a small-talk reply used now show with its thoughts instead of being filtered out.
+- Local AI: add hardware-agnostic VRAM/RAM preflight and secondary-model admission checks, default idle unload to 20 minutes with clean reload, scale health timeouts by model size and first-load backend with live load progress percentages, and queue local chats cleanly during engine installs or upgrades.
+- Added closed-form GGUF Fit math (`nyx_core::local_fit`) using parsed `n_layer`, `n_expert`, `expert_used_count`, `n_embd`, `n_head_kv`, RoPE, and sliding-window metadata, planned `-ctk`/`-ctv` KV quantization sizing, calibrated RX 9070 XT Vulkan vs ROCm graph overhead, refreshed presets (`Qwen4-35B-A3B`, `Qwen3-Coder-Next`, `Qwen3.8-27B`, `Gemma 4 26B-A4B`, `gpt-oss-20b`, `Qwen3.6-35B-A3B`), and a Quant Advisor targeting `ctx >= 16k` on 16 GB cards with honest partial-offload reporting.
+- Added `±256 MiB` tolerance for `min_budget >= 16_384 MiB` on discrete GPUs (`local_picker::meets_min_budget`) so 16 GB cards reporting `~16_304 MiB` pass `16_384 MiB` budgets, added `Pick.partial_offload`, and recalibrated `qwen3.6-35b-a3b-cad-ud-iq3_s` to `ctx_default = 16384` (catalog version 25).
+- Added hardware- and OS-agnostic Vulkan loader/ICD manifest probing (naming missing distro packages such as `vulkan-radeon`, `vulkan-intel`, `mesa-vulkan-drivers`, or Windows `vulkan-1.dll`) and ROCm/HIP Tensile + target `gfx` arch kernel readiness checks in `nyx_core::runtime_download` (falling back to Vulkan when missing).
+- Extended Local Doctor (`local_doctor`) with installed vs selected variant, build pin, GPU driver, Vulkan loader/ICDs, HIP path, `gfx` arch, ROCm readiness, and non-Ready `Verdict::Degraded` when CPU-loaded on a GPU plan.
+- Added actionable crash classification (`local_crash`) mapping OOM, TDR/device-lost, backend-load, and port-conflict errors to specific recovery buttons (`CrashAdviceCard`), plus Tensile/shader `"Compiling kernels…"` detection during startup.
+- On-device draft models (speculative decoding and MTP heads) now run only when they help: a model starts alone until the speed test measures a gain on this computer, a pair that measures 17% slower turns itself off for a week, and at least 512 MB of GPU memory must stay free.
+- Requests that use tools or need JSON replies always run without a draft model.
+- When an on-device model runs out of memory, Local AI settings offers one-click fixes: a shorter context, more of the model in RAM, no draft model, or a smaller model.
+- Local AI: update outdated engines, switch to the backend that matches this computer, and restore the previous engine if replacement fails.
+- On-device models: thinking and tool calls are now read in each family's own format (gpt-oss, Qwen, Hermes, Nemotron, Gemma, Mistral, Llama and Muse Glimmer), including nested, unclosed and half-open thinking blocks.
+- On-device models: a tool call that can't be read is retried once with the reason, and is then reported instead of vanishing.
+- On-device models: a tool step gets the model's own earlier thinking back, so it keeps its working and reuses the prompt cache.
+- Chat: the open thinking tree has Thinking, Commentary and Tools tabs once a turn has more than one of them.
+- Auto keeps casual chat on your computer: it starts an installed local model instead of using the cloud, judges a long chat by its trimmed size, and comes back after a cloud turn. Keep Local now holds for the rest of the chat, and the footer names the real reason when a reply uses the cloud.
+- Local AI stops a GPU start that silently loads on the CPU, retries Vulkan, and shows a notice with Get engine when it runs on the CPU; tuning results are saved under the backend that actually loaded the model.
+- Local AI: speed history per model, an A/B comparison helper, a redacted diagnostics zip, and a benchmark CSV export.
+- Local models: set prompt batch sizes from available GPU memory, keep batch threads on physical cores, and remove GPU settings when falling back to the CPU.
+- Local models: `manual.threadsBatch` and `manual.nCpuMoe` in `local_ai.json` set advanced prompt-processing threads and MoE expert placement.
+- The local model's file is loaded the way that suits the computer: locked in RAM only when there is clear room, mapped when it is bigger than the free RAM, and read unmapped when it goes wholly to a GPU on Windows or ROCm. Older engines get the flags they know.
+- On a computer with several NUMA nodes, Settings → Local AI → Advanced can spread the engine's threads over them or keep them on one.
+- Local Doctor shows the Linux transparent huge page setting, and says when it can pause a model load.
+- Local AI: live prefill and decode speed, time to first token, and a chart of VRAM, RAM and GPU use while a local model runs.
+- Local mixture-of-experts models bigger than the GPU now fill its free memory down to part of one layer's experts (`-ot`), and weigh context, cache type, drafter and experts together for the memory this computer has. When a start runs out of memory, Nyx reads from the engine's log how much was missing, moves that many more experts to RAM and tries again. If nothing else fits, it runs part of the model on the CPU and says so.
+- Local AI: a PC with several graphics cards now lists all of them, NVIDIA and AMD together, and a model that needs more than one card is shared across cards of the same maker by their free memory. Settings → Local AI → Advanced has a switch to keep a model on the biggest card instead.
+- Local AI: when a model runs out of memory, one click loads its next smaller quant or tries smaller models in turn until one fits.
+- Local AI: bench a model in one click, compare backends, and tune it for this computer's hardware, with saved history, per-device calibration and recent crash counts.
+- Local models answer sooner after a restart and in a new chat tab: chats with the same model and system prompt share one prompt cache, the app saves it when it closes, and a changed model, template or engine starts clean. The cache's memory limit now follows the RAM this computer has free once the model is loaded.
+- Local models: detect native tool support, reuse cached tool schemas, fall back to model-family templates, stop excessive thinking, and preserve cached prompt prefixes across tool turns.
+- On-device models: a tool call the model only thought about, turned down, or showed as an example no longer runs, and thinking tags inside a call's own text no longer change or lose it.
+- On-device models: a code example that mentions a thinking tag no longer runs the call it shows, and an answer that follows unclosed thinking is shown again.
+- A tool call written right after inline code is run again instead of showing as markup.
+- A tool call shown between double backticks is an example again and doesn't run.
+- On-device models: a call or answer the model only considered inside closed thinking stays there.
+- Local models: remove orphaned llama-server processes, refuse foreign servers on a conflicting port, verify that cancelled generation stops, and stop both paired servers when either one dies.
+- Pressing Stop on a local model that won't stop generating now waits for its server to exit.
+- Local AI: a vision model only loads the vision projector made for it. A wrong or damaged projector file is refused with a message that says to download it again, and a projector never goes on a graphics card without room for it.
+- Local AI: an embeddings model beside the chat model gets its own share of memory, kept free while the chat model runs. When the chat model leaves too little, embeddings are turned off with the reason instead of running the computer out of memory.
+- LSP: attach capped new post-edit diagnostics (within 3 s) after write batches when a server is available, send `textDocument/didSave` after changes, evict LRU documents with `textDocument/didClose` past 32 open files, harden server lifecycle (`try_wait` liveness, hard restart after 3 consecutive timeouts, capped response map), and add `gopls --stdio` PATH discovery for Go files.
+- Marketplace: Plugins, Skills and Connectors scroll to the last card, with room below it. Print Lab, the Library's creations and artifacts, and its game details scroll too when they don't fit.
+- Chat: the quick chips moved from the strip above the conversation into the middle of the composer's button row, and match its buttons. They center when there is room, chips that don't fit open from **+N**, and the conversation gets the strip's height back.
+- **Connect OpenRouter** in Settings → AI models and first-run setup signs you in with a free OpenRouter account in your browser and turns its free models on, with no key to paste and no Allow step. "Free — automatic" is picked when no other online AI is set up, and Auto then never uses a paid OpenRouter model.
+- The OpenRouter section shows today's free requests, a short pause, a used-up day or a refused key, and has one-click Reconnect and Disconnect. A reconnect that fails or is cancelled keeps the key that worked. When the browser can't come back, use a code or an API key instead.
+- OpenRouter sign-in waits 10 minutes, and keeps waiting when you leave the page.
+- OpenRouter Free: free models get only the tools and history a message needs, sized to the smallest model that may answer, so long chats fit and each request does more. A reply that breaks off keeps its words and goes on with the next free model, or with one click on Continue. Repeated background tasks reuse a saved answer kept on this computer instead of a free request, with a Yes / No switch, a Clear button and the week's savings under Settings → AI models.
+- OpenRouter's free models share one request budget across every window: at most 20 requests a minute, with a fifth of the day kept for your own messages. Rate limits wait with a countdown, a used-up day or an account that owes credit keeps your message with one click to send it again, and a free chat never moves to a paid model. Settings shows how many of today's free requests are left ("Free requests today: 37 / 50 left"), and the composer shows the same count (37/50) while a free model answers.
+- OpenRouter Free: pick "Free — automatic" or one free model in the chat box. The list of free models comes from OpenRouter itself, and a turn moves to the next free model when one is gone, down or busy. Free mode never uses a paid model or paid add-on.
+- OpenRouter Free: Settings → AI models shows the free models in the order they are tried, with a Refresh button and a Yes / No switch for models that keep prompts but don't train on them. Models that train on prompts stay out when your OpenRouter account says so.
+- Chat: OpenRouter requests carry only the fields a model supports, and when no provider can take one, another model answers the same turn.
+- File edits & checkpoints: strengthen stale-read detection with length + SHA-256, shrink idle file-lock map capacity, validate and apply text edits under one lock, preserve missing trailing newlines on whole-file edits, harden SEARCH/REPLACE parsing, deduplicate checkpoint paths canonically, note skipped closest-line scans, record debug diagnostics on missing sessions, and reject no-op search/replace after secrets redaction.
+- Navigation & agent loop: parallelize `grep` workspace walks with deterministic sorted output, clarify and enforce read-only navigation tools for project-attached Chat, cap workspace file watching and wire it into `code_graph` dirty tracking, make ranker-parked tools discoverable via `tool_search`/`load_tool_schema`, escalate early on repeated same-alternative redirects, and reject stale background compactions on model switch or same-role message edits.
+- Shell, Changes, UX & verification: unify Unix `setsid()` kill-tree semantics across Linux and macOS, let background task kills work without a direct `TaskHub` handle, add retry and deferred garbage collection for locked spool files on Windows, show Changes from saved `file_checkpoint` steps without git, link Changes rows and Undo directly to `/rewind` steps, move `CloseDirtyPrompt`/`editorDirty` out of `features/code` into `features/unsaved`, align project-attached Chat with the `code` chip surface, and keep highest-severity defects with `+N more` when the defect ledger caps out.
+- Print Lab and other pages now have a bounded, scrollable workspace with room below the last control. Split-pane views retain independent scrolling at wide sizes and stack under a single scroll owner at narrow sizes; Print Lab surfaces use the shared theme and spacing tokens.
+- The app's clocks and elapsed-time counters stop while the window is hidden and catch up when it returns, so a minimized window uses less CPU and battery.
+- Settings → Personality keeps Nyx's picture, details and buttons inside their own card beside Tone, and centers the pair on wide screens.
+- Errors in Chat, chat tabs, Workflows, Playbooks, the inboxes, Push and PR, and the related Settings cards now read as plain sentences, without technical prefixes. If taking a Pulse idea from Home fails, a toast says why.
+- Settings: replace Network details, Thread USB adapter, and Bot Desktop jargon with plain wording.
+- Chat no longer shows a plan card over the message box. The plan notice now arrives once in Notifications with Details and Not now, and Settings → Account shows the details under Your plan.
+- Right rail: show the active Plan below Nyx's picture and above Objectives, and hide plans for updating Nyx Agent itself.
+- Print Lab: the Slicer tab is now a studio. The build plate stays in view beside a panel with Tune & Slice and Send to Printer, and Slice or Upload & print never scrolls away. Auto-Tune for Best Print sets up a model in one click and says what it measured. Every advanced setting shows whether the AI or you chose it, and goes back in one click. The header shows whether a file is unsliced, ready or stale, and what the printer is doing. CFS controls appear only for printers that have one.
+- Print Lab: the 3D views draw only while something changes, so an open or hidden Print Lab no longer keeps the graphics card busy.
+- Print Lab: big models are read in the background, so opening a 50 MB or larger `.stl`, `.3mf` or `.gcode.3mf` no longer freezes the window. A file can be up to 128 MiB, up from 32 MiB.
+- Print Lab: files reach the preview as raw bytes, and what the Send panel and the chat work out about a file is kept until the file changes.
+- Print Lab: a printer that doesn't answer is checked less and less often, up to once a minute. Retry and Refresh check it at once.
+- Print Lab: one click on "Auto-Tune, Slice & Prepare to Print" measures the model, tunes it, slices it and checks the printer, then stops at the start card for your OK. Settings you changed yourself stay as you left them.
+- Print Lab: color changes by height now show on the 3D plate in the colors loaded in your CFS, before you slice. Bands the AI makes add the filaments they need.
+- Print Lab: Print History asks how a print turned out. The next Auto-Tune for that filament allows for stringing, poor adhesion, support marks or warping.
+- Print Lab: Nyx can list and inspect models, choose slicing profiles, and repair or slice copies that Print Lab opens automatically.
+- Print Lab: add Save (writes a timestamped JPEG into the Print Lab folder and offers Show in folder) and Copy picture buttons under chamber camera snapshots with cross-platform clipboard support, and mark snapshot errors with `role="alert"`.
+- **Print Lab:** Read painted-3MF `paint_color` and `Metadata/slice_info.config` filaments, map them to CFS slots A1–A4 with Auto Mapping, manual overrides, and multicolor waste-reduction toggles, verify Moonraker `box.map` after `:9999` `colorMatch` before every `multiColorPrint`, and support Upload Only vs. one-tap Tier-2 Upload & Print approval without auto-retry.
+- Print Lab: visual A1–A4 CFS tray with a rescan hint for unread spools and approval-gated editing of non-RFID filament.
+- Print Lab: a chat drawer beside the tabs keeps one conversation, with quick asks for the picked model and print approval cards you can answer in place.
+- Print Lab chat: progress updates show as separate steps, thinking stays in one closed line, messages look like Chat, questions are easier to read, and the conversation scrolls in one place above a pinned composer.
+- Print Lab: Stop pressed right after sending now stops the message, and Chat waits while the drawer's reply runs.
+- Print Lab: every chat message now includes the current model, printer, filament, slice, resin and camera state.
+- Print Lab: the Filament Ledger is now yours to edit. Add, change and remove spools and resin, see when an RFID tag disagrees with the ledger, and have each finished print take its grams off the right spool. Print history shows how each print ended and why, and **Clone Known-Good Slice** saves the exact file a good print ran. Chat can read and update the same ledger.
+- Print Lab: preview sliced `.gcode` and `.gcode.3mf` files in the Slicer tab by layer and move, with color modes and per-filament usage.
+- Print Lab: the Halot Resin tab uploads .cxdlp, .cxdlpv4 and .ctb files with progress, and starts, pauses or stops a resin print after confirmation.
+- Print Lab: watch the K2 Plus chamber camera over WebRTC and take a JPEG snapshot, with the job thumbnail shown when the camera is unavailable.
+- Print Lab: add live visibility-paused K2 Plus monitoring, thermals chart, Moonraker/CFS telemetry, and fleet Add/Find/Remove.
+- Print Lab: the AI measures your model and puts settings straight into the Slicer tab, each with its reason and a one-click undo. What you set yourself stays yours. Unsafe setups, such as TPU in a CFS slot or a hot chamber for PLA, are caught before slicing. More than 40 settings and any printer preset you add work the same way.
+- Print Lab now checks saved model mesh health and selected printer fit, shows overhangs and preview edge problems, and repairs to a new STL copy without replacing the original.
+- Print Lab: collapse the model library into a compact bar to show the 3D viewport; the choice is remembered across reloads.
+- Print Lab: searchable model library with thumbnails, drag-and-drop import, rename and delete, including split parts.
+- Print Lab: the light, pause, resume, temperatures, homing, spool edits and moving a model to Recently deleted now run on the click, with no approval card. Starting or canceling a print and excluding an object still ask first.
+- Print Lab: leaving the page while a printer control was being sent no longer leaves its card stuck on screen with every control locked, and an open card no longer locks the other controls.
+- Print Lab: move, rotate, scale and lay models on a face, check their fit against the selected printer, and use OrcaSlicer to orient, arrange or convert units, saving every result as a separate copy.
+- Print Lab: Printers & CFS has approval-gated controls to pause, resume and cancel prints, set temperatures, switch the light, home the axes and exclude objects.
+- Print Lab: The Slicer tab has a Ready to print picker with every sliced file, and a raw 3MF is never offered to a printer.
+- Print Lab: A slice made in the chat, or by any other tool, is picked up even when Print Lab was hidden while it was written.
+- Print Lab: A sliced file from this computer joins the library when you drop or open it, so it can be sent at once.
+- Print Lab: Changing the plate, the model or a setting marks the last slice as out of date, and Slice, Upload only and Upload & print say why they are off.
+- Print Lab: The model you pick stays the same in Viewport, Slicer and the Print Lab chat, and the plate and settings stay when you open another tab.
+- Print Lab: The plate tools use the OrcaSlicer you chose in Settings instead of asking to download another.
+- Print Lab: Printers, the filament ledger and the Send panel refresh when the chat changes them.
+- Print Lab: K2 prints always say whether to run the self-test, start only when the CFS match was read back, and refuse slots marked ? (unread), -- (not matched) or / (empty).
+- Print Lab: OrcaSlicer runs count as done only with exit code 0 and a saved file, and its error codes read the same on Windows.
+- Print Lab: Turning waste reduction off clears it from a preset that had it on.
+- Print Lab: a Recently deleted list in the model library, with Restore and Delete forever.
+- Print Lab: the one-time mesh repair tool download now shows in the network log.
+- Tests: check that the Print Lab Send panel creates a printer approval only after consuming its pending card.
+- Print Lab: when no printers are saved yet, the Send panel lets you scan your local network, add a found printer, and keep sending without leaving the slicer. A link to Printers & CFS stays for manual setup.
+- Print Lab: the Send panel uses plain words instead of printer codes, addresses and byte counts, says when it is loading, and offers Retry when your printers can't be loaded. Not now puts you back on Upload & print.
+- Print Lab: lay out several models on the Slicer tab plate, map each filament to a slot, apply presets and overrides, scrub the sliced layers with live time and filament use, and send the job to the printer.
+- Print Lab: the Slicer tab and the agent now slice with the engine you choose in Settings (Creality Print by default, or PrusaSlicer, Bambu Studio, CuraEngine or OrcaSlicer), with live progress, a Stop that ends every process the slicer started, and layers, filament length and cost in the result.
+- Print Lab: the agent can print each model on a plate with its own filament.
+- Print Lab now slices saved models in the Slicer tab: pick any bundled Creality printer, nozzle and presets, watch progress, stop at any time, then see print time and grams per filament.
+- Print Lab: add out-of-process UVtoolsCmd (v7.2.4) resin inspection (properties, islands, suction cups), layer PNG preview scrubber, format conversion, and `print_lab_context` resin enrichment in Halot Resin.
+- Print Lab: the 3D view is much bigger, sits above the plate tools, and can expand to fill the window. The bed now stays flat while you orbit, and the view opens on your model with Fit, Iso, Top, Front and Side buttons.
+- Print Lab: optional local vision failure guard for K2 Plus cameras, using a separate Obico detector and an optional local vision model; pausing still requires confirmation.
+- The desktop app can start helpful conversations when you are available, with a four-level setting, presence and quiet-hour checks, dismissal backoff, and at most two proactive notifications a day.
+- Docs: add the non-negotiable Product & UX Guardrails (Allowed / Not Allowed) to AGENTS.md and CLAUDE.md.
+- Docs and labels now describe coding in Chat with a project attached (Changes, Review, Test, Ship and helpers) instead of the Code tab that was removed.
+- Local and frontier project-bound chats offer repository map, code exploration, and language server tools up front.
+- Pulse: detected 3D models show rendered previews, and a vision model stores descriptive tags for each model by its content.
+- Pulse: discover printable 3D models based on identified local models, using GitHub and optional Thingiverse, MyMiniFactory and Cults3D APIs, with free models only by default.
+- Pulse: index local 3D models persistently by content, group multi-part folders into Model Packs, and extract 3MF metadata and geometry cues.
+- Pulse: added a 3D Prints tab with model previews, price and printer-fit badges, taste controls, search links, and Open in Print Lab.
+- Docs: keep the 3D printing compass maps within the documentation test limits.
+- Model index: skip rereading unchanged files, limit mesh parsing, and resolve 3MF filaments per object.
+- Local AI: Qwen4-35B-A3B Uncensored downloads again. Its publisher replaced the single file with two parts, so the app now fetches the same weights in two parts.
+- Settings → Web access and the Devices page now say that remembered phones reconnect without pairing until you forget them.
+- Chat: removed the `Keep Local` button under replies and the `Route` button in the message box. Reply badges, their reasons and `Retry on Frontier` stay, and the routing mode is still in Settings under Local AI.
+- Chat replies no longer show a Listen button. Voice mode and push to talk work as before.
+- Fixed: a run that keeps making the same refused call gets the early nudge to change approach, but is no longer stopped after about a dozen of them.
+- Settings: add an inline confirmation before forgetting Auto setup history, lock Auto setup buttons while a request runs, show results beside Start over with status/alert roles, and add loading, retry, distinct switch label, and plain wording to PC health while gaming.
+- Settings fills the window: the section list sits on the left beside the page, and every section's options sit in matching cards that form two or three columns on wide screens and one on narrow ones.
+- Long shell output is saved in full, destructive PowerShell commands are classified as dangerous, and hard-class actions without backup coverage run only with the user's explicit consent.
+- Print Lab: Settings > Your PC > Slicer engines installs, updates, removes and checks Creality Print (the default), PrusaSlicer, Bambu Studio, CuraEngine and OrcaSlicer with one click, finds copies already on the computer, and accepts a path of your own.
+- Print Lab: checking OrcaSlicer and Creality Print on Windows no longer opens a console window, and Creality Print older than 7.3.0 is no longer started, so its window can't appear; an inline note says what to install instead.
+- Local models: split GGUF downloads resume each part, fetch every part of a series, show which part is running, and install only once all parts pass their SHA-256 check. A file that fails its checksum is quarantined.
+- Chat shows a command's output while it runs, in the step's own row.
+- The agent can run a command in a terminal (`pty`) for programs that act differently without one, and in a folder it names (`working_directory`). The safety checks read that folder like a typed `cd`.
+- Stopping a command asks it to end first and forces it after 2 seconds, and the result says which it took. On Linux, and in a terminal on macOS, this now reaches the jobs an interactive shell started.
+- Code graph & repo map: extract JS/TS arrow functions, `export const`, and `export default`; add Java, C, C++, C#, Ruby, PHP, and Bash tree-sitter grammars with unsupported languages noted in tool blurbs; add same-directory soft resolution and `[unresolved]` caller markers; add exact -> OR -> longest-token prefix FTS fallback ranked by callers; require `path` for `mode=outline`; skip and count unparseable files during sync.
+- Tests no longer save fake error reports in your Documents folder, and a test that would write to your real files now fails. Fake reports that older test runs left in Settings → Error reports are removed at startup.
+- The thinking tree says "Summary of thinking" when a provider sent a summary instead of the model's own words, and "Some thinking was hidden" when it hid some. Reopened chats keep both marks.
+- Chat, Workboard and Print Lab show each reply's thinking and tool steps as one tree: a live timer and preview while it streams, folded to "Thought for 8s · 2 tools" when the answer starts. Behavior has Keep thinking open, a paired browser has its own Show thinking, and a reply can be copied with its thoughts.
+- Polished Library, Mods, and Print Lab secondary tabs (Filament Ledger, Print History, Halot Resin, and Model Library) with cohesive card surfaces, aligned toolbars, refined active/hover states, responsive split panes, and framed empty/loading states without nested scroll traps.
+- Coding turns now show NOT VERIFIED when no check exists for edited files, recognize more test commands, share one test planner with Chat Test, and include raw output and pytest, Jest, and Go failures in verification retries.
+- A paired browser no longer saves a copy of Home, recent chat titles included, in its storage, and removes one an earlier version left there.
+- A tool call written as text no longer runs when the model only thought about it or showed it in a code block, with any provider.
+- A real call after a stray backtick runs again.
+
+- Shell (Tauri): `nyx-agent-v3.17.0-linux-amd64.deb`, `nyx-agent-v3.17.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.17.0.exe` and `nyx-agent-v3.17.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.17.0`.
+
 ## 3.16.0 — 2026-12-27
 
 - Show active LAN print progress, layers, temperatures and remaining time in Chat; request Pause or Cancel through the existing receipt-bound safety gate. Preview chat 3D model artifacts locally and display the native print pre-flight as a one-tap approval card.

@@ -1,1 +1,0 @@
-- Cua desktop control can again click Send, Pay or Delete and press session keys when you ask for it; it had refused them even when asked.

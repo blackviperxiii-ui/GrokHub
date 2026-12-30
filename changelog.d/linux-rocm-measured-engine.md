@@ -1,2 +1,0 @@
-- Local AI on Linux: on an AMD card with ROCm installed, the app can time the model on Vulkan and on ROCm and use the faster engine. It compares once by itself when the computer is quiet, or when you click Compare Vulkan and ROCm in Settings → Local AI. Vulkan stays in use until ROCm wins on your computer, and again if ROCm fails.
-- Local AI: an AMD card is matched to the ROCm engine by its architecture when that is known, not only by its name. The local model self-check lists each AMD card's architecture and PCI id.
