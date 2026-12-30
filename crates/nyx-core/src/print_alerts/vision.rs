@@ -17,35 +17,43 @@ pub const WARMUP_FRAMES: u32 = 30;
 const FAILURE_SCORE: f64 = 0.78;
 const RESPONSE_CAP: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VisionModel {
-    #[serde(rename = "Qwen3-VL-8B-Instruct-GGUF")]
-    Qwen3Vl8b,
-    #[serde(rename = "Qwen3.6-35B-A3B-GGUF")]
-    Qwen36,
+/// `id` in lower case, without its folder and `.gguf`. A local server names a
+/// model by its path, its file, or a shorter alias.
+fn model_key(id: &str) -> String {
+    let id = id.trim().to_ascii_lowercase();
+    let name = id.rsplit(['/', '\\']).next().unwrap_or("");
+    name.trim_end_matches(".gguf").to_string()
 }
 
-impl VisionModel {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Qwen3Vl8b => "Qwen3-VL-8B-Instruct-GGUF",
-            Self::Qwen36 => "Qwen3.6-35B-A3B-GGUF",
-        }
-    }
+/// `long` is `short`, or `short` followed by more of the name, such as a
+/// quantization.
+fn extends(long: &str, short: &str) -> bool {
+    !short.is_empty()
+        && long
+            .strip_prefix(short)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
 
-    fn matches(self, id: &str) -> bool {
-        let id = id.to_ascii_lowercase();
-        match self {
-            Self::Qwen3Vl8b => id.contains("qwen3-vl-8b"),
-            Self::Qwen36 => id.contains("qwen3.6-35b-a3b"),
-        }
-    }
+/// The id under which a server serves `model`: the same name, else a longer or
+/// shorter form of it.
+fn served<'a>(ids: &[&'a str], model: &str) -> Option<&'a str> {
+    let want = model_key(model);
+    ids.iter()
+        .find(|id| model_key(id) == want)
+        .or_else(|| {
+            ids.iter().find(|id| {
+                let id = model_key(id);
+                extends(&id, &want) || extends(&want, &id)
+            })
+        })
+        .copied()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VisionModelConfig {
-    pub model: VisionModel,
+    /// An installed model's name, or the name its server gives it.
+    pub model: String,
     pub port: u16,
 }
 
@@ -73,6 +81,13 @@ impl VisionConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.obico_port == 0 || self.vlm.as_ref().is_some_and(|v| v.port == 0) {
             return Err("Enter a local port between 1 and 65535.".into());
+        }
+        if self.vlm.as_ref().is_some_and(|v| {
+            model_key(&v.model).is_empty()
+                || v.model.len() > 512
+                || v.model.chars().any(char::is_control)
+        }) {
+            return Err("Choose the vision model again.".into());
         }
         Ok(())
     }
@@ -353,19 +368,18 @@ fn second_opinion(config: &VisionModelConfig, jpeg: &str) -> Result<VisionVerdic
         .call()
         .map_err(|e| format!("Couldn't reach the local vision model: {e}"))?;
     let models = read_json(models, "The local vision model")?;
-    let model = models["data"]
+    let ids: Vec<&str> = models["data"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| m["id"].as_str())
-        .find(|id| config.model.matches(id))
-        .ok_or_else(|| {
-            format!(
-                "The local server on port {} isn't serving {}.",
-                config.port,
-                config.model.name()
-            )
-        })?;
+        .collect();
+    let model = served(&ids, &config.model).ok_or_else(|| {
+        format!(
+            "The local server on port {} isn't serving {}.",
+            config.port, config.model
+        )
+    })?;
     let body = json!({
         "model": model,
         "messages": [{
