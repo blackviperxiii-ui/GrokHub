@@ -11,7 +11,10 @@ fn turn<'a>(class: &'a str, text: &'a str) -> Turn<'a> {
     Turn {
         class,
         text,
-        ..Turn::default()
+        ctx_tokens: 0,
+        coding: false,
+        picture: false,
+        prior_user: &[],
     }
 }
 
@@ -796,5 +799,29 @@ fn triage_changes_the_class_only_with_an_answer() {
         after_triage(sure, Some(TaskClass::Coding)),
         sure,
         "a sure turn is never re-placed"
+    );
+}
+
+#[test]
+fn action_classify_runs_before_casual_small_talk_rules() {
+    let card = "Please pick up the Ready card on the board and implement the fix.";
+    assert_eq!(
+        classify(&turn("chat:default", card)).class,
+        TaskClass::Agentic
+    );
+    let prior = ["Run cargo test on nyx-agent and fix failures."];
+    let go = Turn {
+        class: "chat:default",
+        text: "go ahead",
+        prior_user: &prior,
+        ctx_tokens: 0,
+        coding: false,
+        picture: false,
+    };
+    assert_eq!(classify(&go).class, TaskClass::Coding);
+    assert_eq!(
+        classify(&turn("chat:default", "ok")).class,
+        TaskClass::Casual,
+        "casual ok without pending action stays casual"
     );
 }

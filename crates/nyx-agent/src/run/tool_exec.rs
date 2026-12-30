@@ -34,6 +34,10 @@ pub(super) enum BatchStepResult {
     Stop(StopReason),
 }
 
+fn workspace_for<'a>(input: &'a LoopIn<'_>, live: &'a Option<std::path::PathBuf>) -> &'a Path {
+    live.as_deref().unwrap_or(input.workspace)
+}
+
 /// Executes a non-empty batch of tool calls from a model reply, handling
 /// schema checks, parallel read-only batching, replay cache, pre-gate
 /// policies, approval gating, auto-backup, send-once, and post-call state.
@@ -356,7 +360,7 @@ pub(super) fn execute_tool_batch(
                     continue;
                 }
                 prepare_code_panel_backup(input, call, &mut state.edited_files_in_turn, on_event);
-                note_tool(
+                let done = note_tool(
                     input,
                     &mut state.gate,
                     call,
@@ -364,7 +368,14 @@ pub(super) fn execute_tool_batch(
                     on_event,
                     &gated.pre_context,
                     &mut state.nested_agents,
-                )
+                );
+                if call.name == tools::project_folder::NAME {
+                    if let Some(path) = tools::project_folder::take_bound() {
+                        crate::mcp::set_workspace(&path);
+                        state.workspace_live = Some(path);
+                    }
+                }
+                done
             }
         };
         if usage_pending(&extra_usage) {
@@ -405,6 +416,14 @@ pub(super) fn execute_tool_batch(
             }
         }
         crate::post_check::note_ran(&mut kept.ran, call, &output);
+        if matches!(
+            state.zero_tool_guard,
+            super::ZeroToolGuard::Initial
+                | super::ZeroToolGuard::Retried
+                | super::ZeroToolGuard::Escalating
+        ) {
+            state.zero_tool_guard = super::ZeroToolGuard::ToolStarted;
+        }
         if !refused && call.name == "run_terminal_command" {
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
@@ -722,6 +741,8 @@ fn gate_tool_call(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<GatedCall, StopReason> {
     let gate_lap = crate::timing::lap("loop:tool_gate");
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     let desk = tools::desk_flags(&call.name, gate, input.desktop);
     let base = gate::decide_with(
         gate,
@@ -729,16 +750,16 @@ fn gate_tool_call(
         gate_args,
         always,
         desk,
-        input.workspace,
+        workspace,
         input.perms,
     );
-    let base = refuse_without_workspace(&call.name, input.workspace, base);
+    let base = refuse_without_workspace(&call.name, workspace, base);
     // A project chat's own guard (its push guard) after the gate.
     let base = crate::code_guard::apply(
         input.conversation_id,
         &call.name,
         &call.arguments,
-        input.workspace,
+        workspace,
         input.perms,
         base,
     );
@@ -750,7 +771,7 @@ fn gate_tool_call(
         gate,
         name: &call.name,
         arguments: &call.arguments,
-        workspace: input.workspace,
+        workspace,
         policy: input.perms,
         latched_always: always,
         desk,
@@ -776,7 +797,7 @@ fn gate_tool_call(
     let reviewed_kind = safety_events::Kind::of(&reviewed.decision);
     let constrained = crate::hooks::constrain_tool(crate::hooks::ToolHook {
         session: input.conversation_id,
-        workspace: input.workspace,
+        workspace,
         decision: reviewed.decision,
         name: &call.name,
         arguments: &call.arguments,
@@ -1805,6 +1826,16 @@ fn dispatch_tool_call(
             Usage::default(),
         );
     }
+    if call.name == tools::project_folder::NAME {
+        let args: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
+        let (output, _) = tools::project_folder::run(
+            input.conversation_id,
+            &args,
+            gate.readonly_session,
+        );
+        return (output, Usage::default());
+    }
     if let Some(done) = crate::session_tools::try_run(crate::session_tools::SessionCall {
         name: &call.name,
         arguments: &call.arguments,
@@ -1849,8 +1880,12 @@ fn dispatch_tool_call(
             chunk,
         });
     };
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = live_ws
+        .as_deref()
+        .unwrap_or(input.workspace);
     let ctx = ToolCtx {
-        workspace: input.workspace,
+        workspace,
         desktop: input.desktop,
         stop: &|| stop_for_halt(input) || input.cancel.is_cancelled(),
         tasks: input.tasks.clone(),

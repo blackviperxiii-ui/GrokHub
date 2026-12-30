@@ -54,9 +54,46 @@ pub fn clean_project_name(name: &str) -> Option<String> {
     }
 }
 
+/// Max slug length after sanitizing (Windows path segment + readability).
+const SLUG_MAX: usize = 64;
+
+/// Windows reserved device names (case-insensitive), including COM# / LPT#.
+fn is_windows_reserved_slug(slug: &str) -> bool {
+    let base = slug.split_once('.').map(|(b, _)| b).unwrap_or(slug);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Safe folder slug for a new project: ASCII alnum → lower, everything else
+/// → `-`, no `..`, no trailing dots/spaces, Windows reserved names remapped,
+/// length capped, empty → `new-project`.
 pub fn project_slug(name: &str) -> String {
     let s: String = name
         .trim()
+        .trim_end_matches(['.', ' '])
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -66,9 +103,19 @@ pub fn project_slug(name: &str) -> String {
             }
         })
         .collect();
-    let s = s.trim_matches('-').to_string();
-    if s.is_empty() {
-        "project".into()
+    let mut s = s.trim_matches('-').to_string();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    if s.contains("..") {
+        s = s.replace("..", "-");
+    }
+    if s.len() > SLUG_MAX {
+        s.truncate(SLUG_MAX);
+        s = s.trim_end_matches('-').to_string();
+    }
+    if s.is_empty() || is_windows_reserved_slug(&s) {
+        "new-project".into()
     } else {
         s
     }
@@ -80,6 +127,36 @@ pub fn project_work_path(work_root: &str, name: &str) -> String {
         .trim_end_matches('/')
         .to_string();
     format!("{root}/{}", project_slug(name))
+}
+
+/// Next free path under `work_root` for `name`: base slug, then `-2`, `-3`, …
+/// Never returns a path that already exists on disk or in `taken`.
+pub fn unique_project_path(work_root: &str, name: &str, taken: &[String]) -> String {
+    let base = project_work_path(work_root, name);
+    let home = crate::user_home().and_then(|p| p.into_os_string().into_string().ok());
+    let clash = |path: &str| {
+        taken
+            .iter()
+            .any(|t| bound_paths_match(t, path, home.as_deref()))
+            || std::path::Path::new(path).exists()
+    };
+    if !clash(&base) {
+        return base;
+    }
+    for n in 2u32..10_000 {
+        let candidate = format!("{base}-{n}");
+        if !clash(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", nyx_core_uid_fallback())
+}
+
+fn nyx_core_uid_fallback() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(2)
 }
 
 pub fn seed_from_bound(bound_path: &str) -> Vec<ProjectNode> {
@@ -125,14 +202,8 @@ pub fn create_project(
     if nodes.iter().any(|n| n.id == id) {
         return Err("id taken");
     }
-    let mut path = project_work_path(work_root, &name);
-    let home = crate::user_home().and_then(|p| p.into_os_string().into_string().ok());
-    if nodes
-        .iter()
-        .any(|n| bound_paths_match(&n.path, &path, home.as_deref()))
-    {
-        path = format!("{path}-{}", nodes.len());
-    }
+    let taken: Vec<String> = nodes.iter().map(|n| n.path.clone()).collect();
+    let path = unique_project_path(work_root, &name, &taken);
     nodes.push(ProjectNode {
         id: id.to_string(),
         name: name.clone(),
@@ -183,14 +254,12 @@ pub fn settle_project_path(
         return Ok(node.path.clone());
     }
     let name = node.name.clone();
-    let mut path = project_work_path(work_root, &name);
-    let home = crate::user_home().and_then(|p| p.into_os_string().into_string().ok());
-    if nodes
+    let taken: Vec<String> = nodes
         .iter()
-        .any(|n| n.id != id && bound_paths_match(&n.path, &path, home.as_deref()))
-    {
-        path = format!("{path}-{}", nodes.len());
-    }
+        .filter(|n| n.id != id)
+        .map(|n| n.path.clone())
+        .collect();
+    let path = unique_project_path(work_root, &name, &taken);
     let node = nodes.iter_mut().find(|n| n.id == id).ok_or("not found")?;
     node.path = path.clone();
     Ok(path)
@@ -965,8 +1034,30 @@ mod tests {
         upsert_bound(&mut nodes, "/home/j/other").unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(project_slug("Night watch"), "night-watch");
+        assert_eq!(project_slug("CON"), "new-project");
+        assert_eq!(project_slug("..."), "new-project");
+        assert_eq!(project_slug(""), "new-project");
         assert_eq!(clean_project_name("  Dawn  ").as_deref(), Some("Dawn"));
         assert!(clean_project_name("   ").is_none());
+    }
+
+    #[test]
+    fn unique_project_path_uses_dash_suffix() {
+        let root = std::env::temp_dir().join(format!(
+            "nyx-slug-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let root_s = root.to_string_lossy().into_owned();
+        let first = unique_project_path(&root_s, "Demo", &[]);
+        std::fs::create_dir_all(&first).expect("mkdir");
+        let second = unique_project_path(&root_s, "Demo", std::slice::from_ref(&first));
+        assert_eq!(second, format!("{first}-2"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

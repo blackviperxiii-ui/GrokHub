@@ -685,7 +685,7 @@ pub use pair::{
 };
 pub use paths::{
     cabin_session_cwd, cabin_work_root, canonical_session_cwd, chat_appears_in_history,
-    history_list_refresh_due, session_home, user_home,
+    default_new_project_root, history_list_refresh_due, projects_root, session_home, user_home,
 };
 pub use pc_health::{
     game_running, is_pc_health_card, observe, summary_card, BoundGuess, GameSession, ObserveOut,
@@ -712,7 +712,8 @@ pub use project::{
     project_menu_label, project_name_from_path, project_slug, project_work_path,
     refund_host_reserved, rename_node, resolve_acp_cwd, resolve_bind_path, restore_bound_path,
     seed_from_bound, settle_project_path, should_seed_sidebar, stage_project, toggle_folder,
-    upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct, ProjectNode,
+    unique_project_path, upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct,
+    ProjectNode,
 };
 pub use recipe::{
     act_window_search_bin, bin_on_path, computer_cmd_line, computer_drive, computer_drive_for,

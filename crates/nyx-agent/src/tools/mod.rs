@@ -34,6 +34,7 @@ mod patch;
 mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
+pub(crate) mod project_folder;
 pub(crate) mod print3d;
 pub(crate) mod ptc;
 pub mod rank;
@@ -420,7 +421,9 @@ pub fn dispatch_for_job(
     // this run, so they take its origin (`crate::web_origin`).
     let _run = crate::web_origin::RunScope::enter(ctx.session);
     if let Some(session) = ctx.session {
-        if crate::code_guard::is_chat_only(session) && set::is_code_only_tool(name) {
+        if crate::code_guard::is_chat_only(session)
+            && set::chat_code_tool_blocked(name, ctx.workspace)
+        {
             return ToolOutput::err(set::chat_code_tool_refusal(name));
         }
     }
@@ -656,7 +659,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     {
         return ToolOutput::err(refused);
     }
-    if ctx.session.is_some_and(crate::code_guard::is_chat_only) && set::is_code_only_tool(name) {
+    if ctx.session.is_some_and(crate::code_guard::is_chat_only)
+        && set::chat_code_tool_blocked(name, ctx.workspace)
+    {
         return ToolOutput::err(set::chat_code_tool_refusal(name));
     }
     if name == show_panel::SHOW_PANEL {

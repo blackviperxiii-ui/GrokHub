@@ -7,8 +7,8 @@ use crate::gate::Gate;
 use super::{
     apply_patch, blender, cad, code_explore, connections, control, desktop, file_ops, glob, grep,
     home_assistant, list_dir, local_ai, lsp, media, models_check, mods, multi_edit, preference,
-    print3d, ptc, read_file, repo_map, run_routine, save_routine, search_replace, session_search,
-    shell, show_panel, web_fetch, web_search, write,
+    print3d, project_folder, ptc, read_file, repo_map, run_routine, save_routine, search_replace,
+    session_search, shell, show_panel, web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -375,12 +375,19 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 56] = [
+    static DEFS: [ToolDef; 57] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
             defer: true,
             schema: || crate::subagent::send_schema(),
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: project_folder::NAME,
+            blurb: "Attach or create this chat's project folder",
+            defer: true,
+            schema: project_folder::schema,
             visible: not_readonly,
         },
         ToolDef {

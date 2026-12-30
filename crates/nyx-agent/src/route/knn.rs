@@ -142,7 +142,7 @@ pub fn blend<'a>(
     mut read: AskRead,
     v: &[f32],
     bank: impl IntoIterator<Item = &'a Entry>,
-    cx: &AskContext,
+    cx: &AskContext<'_>,
 ) -> AskRead {
     let stakes = read.stakes != Stakes::None;
     let near = neighbours(v, bank, stakes);
@@ -450,7 +450,7 @@ pub fn blend_turn(
     key: &str,
     text: &str,
     turn: u64,
-    cx: &AskContext,
+    cx: &AskContext<'_>,
     read: AskRead,
     now_ms: u64,
 ) -> AskRead {

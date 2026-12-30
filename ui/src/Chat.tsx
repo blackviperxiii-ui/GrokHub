@@ -92,7 +92,13 @@ import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachC
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
 import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
 import { chatProjectFiles } from "./features/projects/api";
-import { openProjectPicker, ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import {
+  noteProjectBound,
+  openProjectPicker,
+  ProjectChip,
+  ProjectHeader,
+  useChatProject,
+} from "./features/projects/ProjectChip";
 import { ProjectResumeChip } from "./features/projects/ProjectResumeChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
@@ -447,6 +453,7 @@ function hideHarnessLine(role: string, text: string): boolean {
     t.startsWith("This session is being continued from a previous conversation") ||
     t.startsWith("<harness_ledger>") ||
     t.startsWith("<standing_rules>") ||
+    t.startsWith("<dangerous_actions>") ||
     t.startsWith("<conversation_summary>") ||
     t.startsWith("<prior_conversation_summary>")
   ) {
@@ -465,8 +472,11 @@ const FRIENDLY_BLOCKED =
 /** Strip compaction artifact blocks that leaked into assistant prose. */
 function stripCompactionArtifacts(text: string): string {
   const tags: Array<[string, string]> = [
+    ["<cabin-note>", "</cabin-note>"],
+    ["<background-notice>", "</background-notice>"],
     ["<harness_ledger>", "</harness_ledger>"],
     ["<standing_rules>", "</standing_rules>"],
+    ["<dangerous_actions>", "</dangerous_actions>"],
     ["<conversation_summary>", "</conversation_summary>"],
     ["<prior_conversation_summary>", "</prior_conversation_summary>"],
   ];
@@ -566,7 +576,15 @@ export function itemsFrom(transcript: Transcript): Item[] {
         },
       ];
     }
-    if (line.role === "tools" || line.role === "thought") return savedTraceItems(line);
+    if (line.role === "tools") return savedTraceItems(line);
+    if (line.role === "thought") {
+      const scrubbed = {
+        ...line,
+        text: scrubAssistantText(line.text),
+      };
+      if (!scrubbed.text.trim()) return [];
+      return savedTraceItems(scrubbed);
+    }
     const text = scrubAssistantText(line.text);
     if (!text.trim()) return [];
     return [
@@ -2909,6 +2927,13 @@ function ChatInner({
         setTodosSettledChat(id);
         publishLiveTodos(id, event.todos, plan ?? null);
         return;
+      }
+      if (
+        event.kind === "tool" &&
+        (event.status === "completed" || event.status === "done") &&
+        (event.title === "project_folder" || event.title.startsWith("project_folder "))
+      ) {
+        noteProjectBound(id);
       }
       // An event that lands after the turn ended must not reopen it.
       if (!runningChats.current.has(id)) return;
