@@ -102,17 +102,7 @@ fn shell_auth() -> bool {
 
 /// Skill folders with a `SKILL.md` that aren't switched off.
 pub fn skill_count(dir: &Path) -> usize {
-    let skills = dir.join("skills");
-    let Ok(rd) = std::fs::read_dir(&skills) else {
-        return 0;
-    };
-    rd.flatten()
-        .filter(|e| e.path().join("SKILL.md").is_file())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            !nyx_agent::skill_is_off_in(&skills, &name)
-        })
-        .count()
+    nyx_agent::skills_on_in(&dir.join("skills"))
 }
 
 /// `GET /v1/health` on this computer's hub, 400 ms in all. Loopback only,

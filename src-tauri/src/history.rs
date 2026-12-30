@@ -254,6 +254,14 @@ pub fn list(config_dir: &Path) -> Vec<ChatRow> {
     marked(found).into_iter().map(|(row, _)| row).collect()
 }
 
+/// The project of the chat used last among `rows`, by name. Pins don't count.
+pub fn last_project(rows: Vec<ChatRow>) -> Option<String> {
+    rows.into_iter()
+        .filter(|row| row.project.is_some())
+        .max_by_key(|row| row.updated)
+        .and_then(|row| row.project)
+}
+
 /// Every chat as saved, newest activity first, pins left out of the order.
 pub fn all_saved(config_dir: &Path) -> Vec<SessionInfo> {
     let _config = ConfigGuard::set(config_dir);
@@ -1627,6 +1635,101 @@ mod tests {
         let saved = crate::chips::follow_ups(&config, id, 1).expect("saved");
         assert_eq!((saved.chips.len(), saved.mode.as_str()), (2, "chat"));
         assert_eq!(crate::chips::follow_ups(&config, id, 2), None);
+    }
+
+    /// A model whose every reply is cut at the output limit, or fails.
+    struct Broken {
+        cut: bool,
+    }
+
+    impl ModelClient for Broken {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            if !self.cut {
+                return Err(ClientError::Auth {
+                    status: 401,
+                    message: "bad key".into(),
+                });
+            }
+            Ok(TurnOutput {
+                text: "Step one, then".into(),
+                truncated: true,
+                truncate_reason: Some("max_output_tokens".into()),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_off_or_failed_is_saved_for_the_chats_row() {
+        use crate::chips::LastTurn;
+        let ended = |id: &str, client: Arc<dyn ModelClient + Send + Sync>| {
+            let (config, workspace) = (temp_dir("last-cfg"), temp_dir("last-ws"));
+            let route = Route {
+                client,
+                auth_kind: AuthKind::ApiKey,
+                workspace,
+                mode: PermMode::Auto,
+                desktop: false,
+                session: SessionMode::Chat,
+                voice: String::new(),
+                voice_session: None,
+                suggestions: true,
+                lead: false,
+            };
+            let session = Session::spawn_with(id, config.clone(), no_desktop);
+            let _ = session.prompt(
+                "write the backup drive setup guide",
+                Vec::new(),
+                route,
+                Box::new(|_| {}),
+            );
+            crate::chips::follow_ups(&config, id, 1)
+                .map(|ups| ups.last)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            ended("shell-last-cut", Arc::new(Broken { cut: true })),
+            LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            }
+        );
+        assert_eq!(
+            ended("shell-last-failed", Arc::new(Broken { cut: false })),
+            LastTurn {
+                failed: true,
+                ..LastTurn::default()
+            }
+        );
+        assert_eq!(
+            ended("shell-last-fine", Model::new("Plug it in.", false)),
+            LastTurn::default()
+        );
+    }
+
+    #[test]
+    fn the_last_project_is_the_newest_chats_and_a_pin_does_not_count() {
+        let chat = |updated, project: Option<&str>, pinned| ChatRow {
+            id: format!("shell-{updated}"),
+            title: String::new(),
+            created: 0,
+            updated,
+            pinned,
+            project: project.map(str::to_string),
+            main: false,
+        };
+        let rows = vec![
+            chat(1, Some("old-app"), true),
+            chat(3, None, false),
+            chat(2, Some("my-app"), false),
+        ];
+        assert_eq!(last_project(rows).as_deref(), Some("my-app"));
+        assert_eq!(last_project(Vec::new()), None);
     }
 
     #[test]

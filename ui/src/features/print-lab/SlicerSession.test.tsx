@@ -136,6 +136,19 @@ describe("the setup shared with Print Lab Chat", () => {
     await waitFor(() => expect(screen.queryByText("A 50 °C chamber is too warm for PLA.")).not.toBeInTheDocument());
   });
 
+  it("shows the first-layer gap warning inline, with no dialog", async () => {
+    await open();
+    const warning: sessionApi.SafetyFinding = {
+      rule: "layer1Gaps", severity: "warn", settings: ["elephantFoot"],
+      message: "The smallest first-layer gap is 0.2 mm. The first-layer line width is 0.5 mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it.",
+      fix: { label: "Set elephant-foot compensation to 0.2 mm", settings: { elephantFoot: 0.2 } },
+    };
+    act(() => announce(next({ warnings: [warning] })));
+    expect(screen.getByText(warning.message)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Set elephant-foot compensation to 0.2 mm" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("routes TPU to the side spool and tells what a picked slot holds", async () => {
     const user = userEvent.setup();
     const { slice, onSlice } = await open();

@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+import { editorCloseHandlers, editorDirtyPath, isEditorDirty, resetEditorDirtyForTests } from "./features/unsaved/editorDirty";
 import { EDITOR_NOTE, NEW_DRAFT_NOTE, Playbooks, PLAYBOOKS_NOTE } from "./Playbooks";
 
 const FILES: PlaybookRow = {
@@ -57,6 +58,57 @@ describe("Playbooks", () => {
     await screen.findByRole("list", { name: "All playbooks" });
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(screen.queryByText("playbooks folder unreadable")).toBeNull();
+  });
+
+  describe("unsaved edits", () => {
+    beforeEach(() => resetEditorDirtyForTests());
+
+    async function edit() {
+      api.getPlaybooks.mockResolvedValue(page([FILES]));
+      const view = render(<Playbooks />);
+      await screen.findByRole("list", { name: "All playbooks" });
+      await userEvent.click(card("Files").getByRole("button", { name: "View / Edit" }));
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(screen.getByLabelText("Playbook TOML"), "# mine");
+      expect(editorDirtyPath()).toBe("Playbook Files");
+      return view;
+    }
+
+    it("the close prompt saves them, and says why when it can't", async () => {
+      await edit();
+      api.savePlaybook
+        .mockRejectedValueOnce(new Error("Not saved: bad step"))
+        .mockResolvedValueOnce(["Files", page([FILES])]);
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("Not saved: bad step"));
+      expect(isEditorDirty()).toBe(true);
+      expect(screen.getByRole("alert")).toHaveTextContent("Not saved: bad step");
+      await act(() => editorCloseHandlers()!.save());
+      expect(api.savePlaybook).toHaveBeenLastCalledWith(`${FILES.text}# mine`);
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.queryByLabelText("Playbook TOML")).toBeNull();
+    });
+
+    it("Discard closes the editor, and leaving the page clears the mark", async () => {
+      const view = await edit();
+      act(() => editorCloseHandlers()!.discard());
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.queryByLabelText("Playbook TOML")).toBeNull();
+      view.unmount();
+      const again = await edit();
+      again.unmount();
+      await act(async () => {});
+      expect(isEditorDirty()).toBe(false);
+    });
+
+    it("a written draft counts before any edit, since it is saved nowhere", async () => {
+      api.getPlaybooks.mockResolvedValue(page([FILES]));
+      api.draftPlaybook.mockResolvedValue({ name: "Tidy", text: 'id = "tidy"', problem: null });
+      render(<Playbooks />);
+      await userEvent.click(await screen.findByRole("button", { name: "New playbook" }));
+      await userEvent.type(screen.getByRole("textbox"), "tidy up{Enter}");
+      await screen.findByLabelText("Playbook TOML");
+      expect(editorDirtyPath()).toBe("Playbook Tidy");
+    });
   });
 
   it("lists a built-in with what it fits and offers no Reset for it", async () => {

@@ -582,6 +582,19 @@ pub fn skill_is_off_in(skills_dir: &Path, name: &str) -> bool {
     skills_off_in(skills_dir).contains(&normalize_name(name))
 }
 
+/// How many skill folders in `skills_dir` hold a `SKILL.md` and aren't
+/// switched off.
+pub fn skills_on_in(skills_dir: &Path) -> usize {
+    let Ok(dirs) = fs::read_dir(skills_dir) else {
+        return 0;
+    };
+    let off = skills_off_in(skills_dir);
+    dirs.flatten()
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .filter(|e| !off.contains(&normalize_name(&e.file_name().to_string_lossy())))
+        .count()
+}
+
 /// Switch a skill off (or back on). An off skill stays on disk and on the
 /// Skills tab, but chat never loads or matches it.
 pub fn set_skill_off_in(skills_dir: &Path, name: &str, off: bool) -> std::io::Result<()> {

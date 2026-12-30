@@ -9,11 +9,13 @@ use crate::local_picker::{meets_min_budget, CpuSimd, Memory, SYSTEM_RESERVE_MB, 
 use crate::local_profile::{Backend, Gpu, GpuVendor, LocalProfile, WINDOWS_DEDICATED_PCT};
 use crate::local_setup::{is_official_build, use_case, LocalModel, UseCase};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 
 /// Where the cached profile lives under the config directory.
 pub const CACHE_FILE: &str = "local/hardware_tier.json";
-/// Raised when the meaning of a cached field changes.
-pub const CACHE_VERSION: u32 = 1;
+/// Raised when the meaning of a cached field changes. 2: the headroom and
+/// bench may have come from a smaller card than the one now picked.
+pub const CACHE_VERSION: u32 = 2;
 
 const GB: u64 = 1_024;
 /// Installed memory below a round size still counts as it within 8%: an
@@ -109,54 +111,86 @@ pub struct Detected {
     pub free_mb: Option<u64>,
 }
 
-/// Picks the accelerator in priority order: Metal, CUDA, ROCm or Vulkan
-/// (AMD), Intel Vulkan or SYCL, then CPU only. `engine` is what the
-/// installed llama.cpp carries; empty assumes every backend. iGPUs are
-/// treated as CPU-only because they share system RAM.
+/// The backends that drive a vendor's GPUs outside macOS, best first.
+fn backends_for(vendor: GpuVendor) -> &'static [Backend] {
+    match vendor {
+        // Engines without CUDA still drive an NVIDIA card through Vulkan.
+        GpuVendor::Nvidia => &[Backend::Cuda, Backend::Vulkan],
+        GpuVendor::Amd => &[Backend::Rocm, Backend::Vulkan],
+        GpuVendor::Intel => &[Backend::Vulkan, Backend::Sycl],
+        GpuVendor::Apple | GpuVendor::Other => &[Backend::Vulkan],
+    }
+}
+
+/// Picks the accelerator: Metal on a Mac, then the discrete cards of the
+/// vendor with the most VRAM, then a unified-memory APU with 16 GB of RAM or
+/// more, then CPU only. A launch also prefers discrete cards to an APU
+/// ([`LocalProfile::device_plan`]). `engine` is what the installed llama.cpp
+/// carries; empty assumes every backend. iGPUs are treated as CPU-only
+/// because they share system RAM.
 pub fn detect(p: &LocalProfile, engine: &[Backend]) -> Detected {
     let has = |b: Backend| engine.is_empty() || engine.contains(&b);
-    let pick = |choices: &[Backend]| choices.iter().copied().find(|b| has(*b));
-    if let Some(g) = p
-        .gpus
-        .iter()
-        .find(|g| g.unified || (g.vendor == GpuVendor::Apple && p.os == "macos"))
+    let pick = |vendor| backends_for(vendor).iter().copied().find(|b| has(*b));
+    let mac = p.os == "macos";
+    if mac
+        && has(Backend::Metal)
+        && let Some(g) = p
+            .gpus
+            .iter()
+            .find(|g| g.unified || g.vendor == GpuVendor::Apple)
     {
-        if let Some(backend) = pick(&[Backend::Metal]) {
-            return Detected {
-                backend,
-                pool: Pool::Unified,
-                installed_mb: p.ram_mb,
-                free_mb: g.free_vram_mb.or(p.free_ram_mb),
-            };
-        }
+        return Detected {
+            backend: Backend::Metal,
+            pool: Pool::Unified,
+            installed_mb: p.ram_mb,
+            free_mb: g.free_vram_mb.or(p.free_ram_mb),
+        };
     }
-    let order: [(GpuVendor, &[Backend]); 5] = [
-        (GpuVendor::Nvidia, &[Backend::Cuda]),
-        (GpuVendor::Amd, &[Backend::Rocm, Backend::Vulkan]),
-        (GpuVendor::Intel, &[Backend::Vulkan, Backend::Sycl]),
-        // Engines without CUDA still drive an NVIDIA card through Vulkan.
-        (GpuVendor::Nvidia, &[Backend::Vulkan]),
-        (GpuVendor::Other, &[Backend::Vulkan]),
-    ];
-    for (vendor, choices) in order {
+    // Ties go to the earlier vendor, as in `gpu_list::plan_discrete`.
+    let discrete = [
+        GpuVendor::Nvidia,
+        GpuVendor::Amd,
+        GpuVendor::Intel,
+        GpuVendor::Other,
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(rank, vendor)| {
         let cards: Vec<&Gpu> = p
             .gpus
             .iter()
             .filter(|g| g.discrete() && g.vendor == vendor && at_least(g.vram_mb, 4))
             .collect();
         if cards.is_empty() {
-            continue;
+            return None;
         }
-        if let Some(backend) = pick(choices) {
-            let installed_mb = cards.iter().map(|g| g.vram_mb).sum();
-            let free_mb = cards.iter().map(|g| g.free_vram_mb).sum::<Option<u64>>();
-            return Detected {
-                backend,
-                pool: Pool::Vram,
-                installed_mb,
-                free_mb,
-            };
-        }
+        let found = Detected {
+            backend: pick(vendor)?,
+            pool: Pool::Vram,
+            installed_mb: cards.iter().map(|g| g.vram_mb).sum(),
+            free_mb: cards.iter().map(|g| g.free_vram_mb).sum::<Option<u64>>(),
+        };
+        Some((rank, found))
+    })
+    .max_by_key(|(rank, d)| (d.installed_mb, Reverse(*rank)));
+    if let Some((_, found)) = discrete {
+        return found;
+    }
+    if !mac
+        && at_least(p.ram_mb, 16)
+        && let Some(backend) = p
+            .gpus
+            .iter()
+            .filter(|g| g.unified)
+            .find_map(|g| pick(g.vendor))
+    {
+        return Detected {
+            backend,
+            pool: Pool::Unified,
+            installed_mb: p.ram_mb,
+            // An APU's own free VRAM is only the part the firmware set aside.
+            free_mb: p.free_ram_mb,
+        };
     }
     Detected {
         backend: Backend::Cpu,

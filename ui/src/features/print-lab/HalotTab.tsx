@@ -47,16 +47,20 @@ function etaText(seconds: number): string {
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
 }
 
-function title(card: HalotCard): string {
+/** The actions that wait for a second click: they start or end a physical print. */
+type ConfirmedAction = Exclude<HalotAction, "upload" | "pause">;
+type ConfirmCard = HalotCard & { action: ConfirmedAction };
+
+function needsConfirm(card: HalotCard): card is ConfirmCard {
+  return card.action !== "upload" && card.action !== "pause";
+}
+
+function title(card: ConfirmCard): string {
   switch (card.action) {
-    case "upload":
-      return `Upload ${card.file ?? "file"} to ${card.printer}?`;
     case "upload_and_start":
       return `Upload and start ${card.file ?? "file"} on ${card.printer}?`;
     case "start":
       return `Start ${card.file ?? "file"} on ${card.printer}?`;
-    case "pause":
-      return `Pause the print on ${card.printer}?`;
     case "stop":
       return `Stop the print on ${card.printer}?`;
     default: {
@@ -66,16 +70,12 @@ function title(card: HalotCard): string {
   }
 }
 
-function confirmLabel(action: HalotAction): string {
+function confirmLabel(action: ConfirmedAction): string {
   switch (action) {
-    case "upload":
-      return "Confirm upload";
     case "upload_and_start":
       return "Confirm upload and start";
     case "start":
       return "Confirm start";
-    case "pause":
-      return "Confirm pause";
     case "stop":
       return "Confirm stop";
     default: {
@@ -85,8 +85,8 @@ function confirmLabel(action: HalotAction): string {
   }
 }
 
-function isPhysicalPrint(action: HalotAction): boolean {
-  return action === "upload" || action === "upload_and_start" || action === "start";
+function startsPrint(action: ConfirmedAction): boolean {
+  return action === "upload_and_start" || action === "start";
 }
 
 function hidden(): boolean {
@@ -128,7 +128,7 @@ function HalotWorkspace({
   const [status, setStatus] = useState<HalotStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [file, setFile] = useState<HalotFile | null>(null);
-  const [card, setCard] = useState<HalotCard | null>(null);
+  const [card, setCard] = useState<ConfirmCard | null>(null);
   const [vat, setVat] = useState(false);
   const [overwrite, setOverwrite] = useState(false);
   const [working, setWorking] = useState(false);
@@ -347,7 +347,8 @@ function HalotWorkspace({
     void run(async () => {
       const uploads = action === "upload" || action === "upload_and_start";
       const next = await prepareHalot(printer.id, action, uploads ? file?.id : undefined);
-      if (next.action === "pause") {
+      if (!needsConfirm(next)) {
+        if (uploads) setProgress(null);
         await submit(next, { vatFilmPlate: false, overwrite: false });
         return;
       }
@@ -382,11 +383,11 @@ function HalotWorkspace({
   function approve() {
     if (!card || busy.current) return;
     const approved = card;
-    if (isPhysicalPrint(approved.action) && !vat) return;
+    if (startsPrint(approved.action) && !vat) return;
     if (approved.warning && !overwrite) return;
     cardId.current = null;
     setCard(null);
-    if (approved.action === "upload" || approved.action === "upload_and_start") setProgress(null);
+    if (approved.action === "upload_and_start") setProgress(null);
     void run(() => submit(approved, { vatFilmPlate: vat, overwrite }));
   }
 
@@ -557,6 +558,10 @@ function HalotWorkspace({
             Upload and start
           </button>
         </div>
+        <p className="halot-muted">
+          An upload can replace files on the printer. A Halot One (CL-60) deletes the resin files already in
+          its transfer folder.
+        </p>
         {file && (
           <div className="halot-row halot-uvtools-bar">
             <button type="button" className="quiet" disabled={working} onClick={inspectCurrent}>
@@ -835,7 +840,7 @@ function HalotWorkspace({
               </label>
             </>
           )}
-          {isPhysicalPrint(card.action) && (
+          {startsPrint(card.action) && (
             <label className="halot-check">
               <input type="checkbox" checked={vat} onChange={(e) => setVat(e.target.checked)} />
               The vat has resin, the film is intact, and the last print is off the plate.
@@ -846,7 +851,7 @@ function HalotWorkspace({
               type="button"
               disabled={
                 working ||
-                (isPhysicalPrint(card.action) && !vat) ||
+                (startsPrint(card.action) && !vat) ||
                 (card.warning !== null && !overwrite)
               }
               onClick={approve}

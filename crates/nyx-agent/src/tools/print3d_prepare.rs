@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use nyx_core::creality::ToolNeed;
 use nyx_core::print3d::engines::{self, detect::Host, EngineId};
 use nyx_core::print3d::estimates::PlateEstimate;
-use nyx_core::print3d::pipeline::{self, JobModel, SliceJob};
+use nyx_core::print3d::pipeline::{self, JobModel, SettingRepair, SliceJob};
 use nyx_core::print3d::plate::{PlateMatrix, Scratch};
 use nyx_core::print3d::{
     mesh_worker, safety, session, MeshWorkerClient, ProfileRegistry, ResolvedProfiles,
@@ -882,6 +882,35 @@ pub struct SliceReport {
     /// Totals per filament over all plates.
     pub filaments: Vec<FilamentTotal>,
     pub plates: Vec<PlateEstimate>,
+    /// Slicer-compatibility adjustments applied to profiles or working 3MF copies.
+    pub repairs: Vec<SettingRepair>,
+    /// Inline summary of `repairs`, if any.
+    pub repair_note: Option<String>,
+}
+
+/// Readable slice failure together with any raw slicer stdout/stderr.
+#[derive(Debug, Clone)]
+pub struct SliceProblem {
+    pub message: String,
+    pub details: Option<String>,
+}
+
+impl From<String> for SliceProblem {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            details: None,
+        }
+    }
+}
+
+impl From<&str> for SliceProblem {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            details: None,
+        }
+    }
 }
 
 /// One filament's use over all plates.
@@ -941,12 +970,12 @@ pub fn slice_library_models(
     slice: &LibrarySlice<'_>,
     stop: &dyn Fn() -> bool,
     on: &mut dyn FnMut(SliceProgress),
-) -> Result<SliceReport, String> {
+) -> Result<SliceReport, SliceProblem> {
     let _in_use = engines::keep_in_place(slice.engine);
     let engine = engines::engine(slice.engine).name;
     // An update may have replaced it since it was looked up.
     if !slice.program.is_file() {
-        return Err(format!("{engine} just changed. Slice again."));
+        return Err(format!("{engine} just changed. Slice again.").into());
     }
     if !slice.transforms.is_empty() && slice.transforms.len() != slice.models.len() {
         return Err("Give each model on the plate its own place.".into());
@@ -976,7 +1005,7 @@ pub fn slice_library_models(
         timeout: slice.timeout,
     };
     let output = staging.0.join("sliced.gcode.3mf");
-    let plates = pipeline::slice(
+    let outcome = pipeline::slice_detailed(
         slice.engine,
         slice.program,
         &job,
@@ -985,7 +1014,11 @@ pub fn slice_library_models(
         stop,
         on,
     )
-    .map_err(|e| e.from_engine(engine))?;
+    .map_err(|failure| SliceProblem {
+        message: failure.readable(engine),
+        details: failure.raw_output,
+    })?;
+    let plates = outcome.plates;
     let prediction_s = total(plates.iter().map(|p| p.prediction_s));
     let filaments = filament_totals(&plates);
     let grams = |f: &FilamentTotal| f.need.grams.map(f64::from);
@@ -1006,6 +1039,8 @@ pub fn slice_library_models(
         cost: total(plates.iter().map(|p| p.cost)),
         filaments,
         plates,
+        repairs: outcome.repairs,
+        repair_note: outcome.repair_note,
     })
 }
 
@@ -1075,8 +1110,16 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         orient,
         timeout: SliceRequest::default().timeout,
     };
-    let report = slice_library_models(config, &job, ctx.stop, &mut |_| {})?;
-    Ok(json!({
+    let report =
+        slice_library_models(config, &job, ctx.stop, &mut |_| {}).map_err(
+            |problem| match problem.details {
+                Some(details) if !problem.message.contains(&details) => {
+                    format!("{}\n\nDetails:\n{details}", problem.message)
+                }
+                _ => problem.message,
+            },
+        )?;
+    let mut out = json!({
         "sources": report.sources,
         "output_path": report.path,
         "saved": report.saved,
@@ -1090,7 +1133,14 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         "filaments": report.filaments,
         "plates": report.plates,
         "printing_started": false,
-    }))
+    });
+    if let Some(note) = report.repair_note {
+        out["repair_note"] = json!(note);
+    }
+    if !report.repairs.is_empty() {
+        out["repairs"] = json!(report.repairs);
+    }
+    Ok(out)
 }
 
 pub fn run(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {

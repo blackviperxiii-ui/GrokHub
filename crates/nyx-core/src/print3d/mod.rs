@@ -69,6 +69,9 @@ pub use mesh_worker::{
     BrepCompileRequest, BrepCompileResult, CadCapabilities, MeshCheck, MeshCheckItem, MeshInspect,
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
+pub use model_analysis::{
+    analyze_with, layer1_clearance_mm, layer1_expand_fuse_mm, layer1_fuse_mm,
+};
 pub use painted::{extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament};
 pub use profiles::{ProfileRegistry, ResolvedProfiles, WasteReduction};
 pub use slice_progress::SliceProgress;

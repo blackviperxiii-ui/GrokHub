@@ -132,9 +132,11 @@ pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
         nyx_core::catalog_update::forget(config_dir);
         nyx_core::store_catalog::forget(config_dir);
     }
-    std::fs::create_dir_all(config_dir).map_err(|e| format!("channel receipt: {e}"))?;
-    std::fs::write(config_dir.join(CHANNEL_RECEIPT), channel.receipt())
-        .map_err(|e| format!("channel receipt: {e}"))?;
+    nyx_core::work_file::write_private_atomic(
+        &config_dir.join(CHANNEL_RECEIPT),
+        channel.receipt().as_bytes(),
+    )
+    .map_err(|e| format!("channel receipt: {e}"))?;
     let _ = std::fs::remove_file(config_dir.join(CHANNEL_BETA_SINCE));
     #[cfg(desktop)]
     if changed {

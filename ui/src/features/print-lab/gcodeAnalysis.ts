@@ -1,4 +1,4 @@
-import type { DialectMetadata, PlateSummary, ToolpathIR } from "@chestnutlabs/toolpath-core";
+import { FeatureRole, MoveKind, type DialectMetadata, type PlateSummary, type ToolpathIR } from "@chestnutlabs/toolpath-core";
 
 export type ScalarMode = "flow" | "fan" | "temp" | "layerTime";
 
@@ -37,6 +37,23 @@ export interface GcodeAnalysis {
   channels: Record<ScalarMode, Float32Array>;
   /** Grams of each filament, in `filaments` order, used up to the end of each layer. */
   usedByLayer: Float32Array;
+  /** Read-only first-layer gap check for articulated prints. */
+  layer1Gaps: Layer1GapReport;
+}
+
+export interface GapMark {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  kind: "brim" | "closed";
+}
+
+export interface Layer1GapReport {
+  brimBetweenIslands: number;
+  closedGaps: number;
+  marks: GapMark[];
+  summary: string;
 }
 
 type Category = "model" | "support" | "flushed" | "other";
@@ -480,5 +497,298 @@ export function analyzeGcode(
       layerTime: rangeOf(layerTime),
     },
     channels: { flow, fan, temp, layerTime },
+    layer1Gaps: layer1Gaps(ir),
   };
+}
+
+const HOUSEKEEPING = new Set<number>([
+  FeatureRole.Support,
+  FeatureRole.Skirt,
+  FeatureRole.Brim,
+  FeatureRole.Travel,
+  FeatureRole.PrimeTower,
+  FeatureRole.WipeTower,
+  FeatureRole.Raft,
+  FeatureRole.Purge,
+]);
+
+interface Island {
+  segs: number[];
+}
+
+function extruded(ir: ToolpathIR, i: number): boolean {
+  return ((ir.segments.kind[i] ?? 0) & MoveKind.Extrude) !== 0 && (ir.segments.e[i] ?? 0) > 0;
+}
+
+function midpoint(ir: ToolpathIR, i: number): [number, number] {
+  const s = ir.segments;
+  return [((s.x0[i] ?? 0) + (s.x1[i] ?? 0)) / 2, ((s.y0[i] ?? 0) + (s.y1[i] ?? 0)) / 2];
+}
+
+function distToSeg(ir: ToolpathIR, i: number, x: number, y: number): number {
+  const s = ir.segments;
+  const x0 = s.x0[i] ?? 0;
+  const y0 = s.y0[i] ?? 0;
+  const x1 = s.x1[i] ?? 0;
+  const y1 = s.y1[i] ?? 0;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = dx * dx + dy * dy;
+  const t = len === 0 ? 0 : Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len));
+  return Math.hypot(x - (x0 + t * dx), y - (y0 + t * dy));
+}
+
+/** Endpoints this close belong to the same extrusion path. */
+const JOIN_MM = 0.05;
+/** Walls of one body can sit about a line width apart. Wider than this is a gap. */
+const WALL_MM = 0.8;
+
+function cellKey(x: number, y: number, cell: number): string {
+  return `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
+}
+
+function islandsOn(ir: ToolpathIR, layer: number): Island[] {
+  const s = ir.segments;
+  const segs: number[] = [];
+  for (let i = 0; i < s.count; i++) {
+    if ((s.layer[i] ?? 0) !== layer || !extruded(ir, i)) continue;
+    if (HOUSEKEEPING.has(s.feature[i] ?? 0)) continue;
+    segs.push(i);
+  }
+  const parent = segs.map((_, n) => n);
+  const find = (n: number): number => {
+    let at = n;
+    while (parent[at] !== at) at = parent[at] ?? at;
+    parent[n] = at;
+    return at;
+  };
+  const join = (a: number, b: number) => {
+    const pa = find(a);
+    const pb = find(b);
+    if (pa !== pb) parent[pa] = pb;
+  };
+  const buckets = new Map<string, number[]>();
+  segs.forEach((seg, n) => {
+    for (const [x, y] of [[s.x0[seg] ?? 0, s.y0[seg] ?? 0], [s.x1[seg] ?? 0, s.y1[seg] ?? 0]] as const) {
+      const key = cellKey(x, y, JOIN_MM);
+      const list = buckets.get(key) ?? [];
+      list.push(n);
+      buckets.set(key, list);
+    }
+  });
+  segs.forEach((seg, n) => {
+    const object = s.object[seg] ?? 0;
+    for (const [x, y] of [[s.x0[seg] ?? 0, s.y0[seg] ?? 0], [s.x1[seg] ?? 0, s.y1[seg] ?? 0]] as const) {
+      const cx = Math.floor(x / JOIN_MM);
+      const cy = Math.floor(y / JOIN_MM);
+      for (let ix = cx - 1; ix <= cx + 1; ix++) {
+        for (let iy = cy - 1; iy <= cy + 1; iy++) {
+          for (const other of buckets.get(`${ix},${iy}`) ?? []) {
+            if (other <= n) continue;
+            const ib = segs[other] ?? 0;
+            const otherObject = s.object[ib] ?? 0;
+            if (object !== 0 && otherObject !== 0 && object !== otherObject) continue;
+            const near = [[s.x0[ib] ?? 0, s.y0[ib] ?? 0], [s.x1[ib] ?? 0, s.y1[ib] ?? 0]].some(
+              ([u, v]) => Math.hypot(x - (u ?? 0), y - (v ?? 0)) < JOIN_MM,
+            );
+            if (near) join(n, other);
+          }
+        }
+      }
+    }
+  });
+  const byObject = new Map<number, number>();
+  segs.forEach((seg, n) => {
+    const object = s.object[seg] ?? 0;
+    if (object === 0) return;
+    const first = byObject.get(object);
+    if (first === undefined) byObject.set(object, n);
+    else join(first, n);
+  });
+  const groups = new Map<number, Island>();
+  segs.forEach((seg, n) => {
+    const id = find(n);
+    const island = groups.get(id) ?? { segs: [] };
+    island.segs.push(seg);
+    groups.set(id, island);
+  });
+  return mergeWalls(ir, [...groups.values()], layer);
+}
+
+function closestOn(ir: ToolpathIR, seg: number, x: number, y: number): [number, number] {
+  const s = ir.segments;
+  const x0 = s.x0[seg] ?? 0;
+  const y0 = s.y0[seg] ?? 0;
+  const x1 = s.x1[seg] ?? 0;
+  const y1 = s.y1[seg] ?? 0;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = dx * dx + dy * dy;
+  const t = len === 0 ? 0 : Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len));
+  return [x0 + t * dx, y0 + t * dy];
+}
+
+function groupDistance(ir: ToolpathIR, a: Island, b: Island): { gap: number; x: number; y: number } | null {
+  let best = Infinity;
+  let hitX = 0;
+  let hitY = 0;
+  let hit = false;
+  const consider = (x: number, y: number, other: number) => {
+    const [cx, cy] = closestOn(ir, other, x, y);
+    const gap = Math.hypot(x - cx, y - cy);
+    if (gap < best) {
+      best = gap;
+      hitX = (x + cx) / 2;
+      hitY = (y + cy) / 2;
+      hit = true;
+    }
+  };
+  for (const seg of a.segs) {
+    const s = ir.segments;
+    const samples: [number, number][] = [
+      [s.x0[seg] ?? 0, s.y0[seg] ?? 0],
+      [s.x1[seg] ?? 0, s.y1[seg] ?? 0],
+      midpoint(ir, seg),
+    ];
+    for (const [x, y] of samples) {
+      for (const other of b.segs) consider(x, y, other);
+    }
+  }
+  for (const seg of b.segs) {
+    const s = ir.segments;
+    for (const [x, y] of [[s.x0[seg] ?? 0, s.y0[seg] ?? 0], [s.x1[seg] ?? 0, s.y1[seg] ?? 0], midpoint(ir, seg)] as [number, number][]) {
+      for (const other of a.segs) consider(x, y, other);
+    }
+  }
+  if (!hit || !Number.isFinite(best)) return null;
+  return { gap: best, x: hitX, y: hitY };
+}
+
+function modelFilled(ir: ToolpathIR, layer: number, x: number, y: number, reach: number): boolean {
+  const s = ir.segments;
+  for (let i = 0; i < s.count; i++) {
+    if ((s.layer[i] ?? 0) !== layer || !extruded(ir, i)) continue;
+    if (HOUSEKEEPING.has(s.feature[i] ?? 0)) continue;
+    if (distToSeg(ir, i, x, y) <= reach) return true;
+  }
+  return false;
+}
+
+/** Join walls of one body. A gap that is open on the next layer stays two bodies. */
+function mergeWalls(ir: ToolpathIR, islands: Island[], layer: number): Island[] {
+  if (islands.length < 2) return islands;
+  const parent = islands.map((_, n) => n);
+  const find = (n: number): number => {
+    let at = n;
+    while (parent[at] !== at) at = parent[at] ?? at;
+    parent[n] = at;
+    return at;
+  };
+  const probe = ir.layers.length > layer + 1 ? layer + 1 : layer;
+  for (let a = 0; a < islands.length; a++) {
+    for (let b = a + 1; b < islands.length; b++) {
+      const left = islands[a];
+      const right = islands[b];
+      if (!left || !right) continue;
+      const near = groupDistance(ir, left, right);
+      if (!near || near.gap >= WALL_MM) continue;
+      if (!modelFilled(ir, probe, near.x, near.y, 0.28)) continue;
+      const pa = find(a);
+      const pb = find(b);
+      if (pa !== pb) parent[pa] = pb;
+    }
+  }
+  const merged = new Map<number, Island>();
+  islands.forEach((island, n) => {
+    const id = find(n);
+    const into = merged.get(id) ?? { segs: [] };
+    into.segs.push(...island.segs);
+    merged.set(id, into);
+  });
+  return [...merged.values()];
+}
+
+function nearest(ir: ToolpathIR, island: Island, x: number, y: number): number {
+  let best = Infinity;
+  for (const seg of island.segs) best = Math.min(best, distToSeg(ir, seg, x, y));
+  return best;
+}
+
+function betweenIslands(ir: ToolpathIR, islands: Island[], x: number, y: number): boolean {
+  const hits = islands.filter((island) => nearest(ir, island, x, y) < 6);
+  if (hits.length < 2) return false;
+  return hits.every((island) => nearest(ir, island, x, y) > 0.25);
+}
+
+function occupied(ir: ToolpathIR, layer: number, x: number, y: number, reach: number): boolean {
+  const s = ir.segments;
+  for (let i = 0; i < s.count; i++) {
+    if ((s.layer[i] ?? 0) !== layer || !extruded(ir, i)) continue;
+    const role = s.feature[i] ?? 0;
+    if (HOUSEKEEPING.has(role) && role !== FeatureRole.Brim) continue;
+    if (distToSeg(ir, i, x, y) <= reach) return true;
+  }
+  return false;
+}
+
+function closestGap(ir: ToolpathIR, a: Island, b: Island): [number, number] | null {
+  let best = Infinity;
+  let at: [number, number] | null = null;
+  for (const seg of a.segs) {
+    const [x, y] = midpoint(ir, seg);
+    for (const other of b.segs) {
+      const d = distToSeg(ir, other, x, y);
+      if (d < best) {
+        best = d;
+        const s = ir.segments;
+        const x0 = s.x0[other] ?? 0;
+        const y0 = s.y0[other] ?? 0;
+        const x1 = s.x1[other] ?? 0;
+        const y1 = s.y1[other] ?? 0;
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const len = dx * dx + dy * dy;
+        const t = len === 0 ? 0 : Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len));
+        at = [(x + x0 + t * dx) / 2, (y + y0 + t * dy) / 2];
+      }
+    }
+  }
+  return best < 8 ? at : null;
+}
+
+/** Brim or skirt between first-layer islands, and gaps closed on layer 1 but open on layer 2. */
+export function layer1Gaps(ir: ToolpathIR): Layer1GapReport {
+  const islands = islandsOn(ir, 0);
+  const marks: GapMark[] = [];
+  const s = ir.segments;
+  if (islands.length >= 2) {
+    for (let i = 0; i < s.count; i++) {
+      if ((s.layer[i] ?? 0) !== 0 || !extruded(ir, i)) continue;
+      const role = s.feature[i] ?? 0;
+      if (role !== FeatureRole.Brim && role !== FeatureRole.Skirt) continue;
+      const [x, y] = midpoint(ir, i);
+      if (!betweenIslands(ir, islands, x, y)) continue;
+      marks.push({ x0: s.x0[i] ?? 0, y0: s.y0[i] ?? 0, x1: s.x1[i] ?? 0, y1: s.y1[i] ?? 0, kind: "brim" });
+    }
+    for (let a = 0; a < islands.length; a++) {
+      for (let b = a + 1; b < islands.length; b++) {
+        const left = islands[a];
+        const right = islands[b];
+        if (!left || !right) continue;
+        const gap = closestGap(ir, left, right);
+        if (!gap) continue;
+        if (occupied(ir, 0, gap[0], gap[1], 0.45) && !occupied(ir, 1, gap[0], gap[1], 0.6)) {
+          marks.push({ x0: gap[0], y0: gap[1], x1: gap[0], y1: gap[1], kind: "closed" });
+        }
+      }
+    }
+  }
+  const brimBetweenIslands = marks.filter((m) => m.kind === "brim").length;
+  const closedGaps = marks.filter((m) => m.kind === "closed").length;
+  const summary = islands.length < 2
+    ? "Layer 1 has one piece on the bed, so there are no gaps between moving parts."
+    : brimBetweenIslands + closedGaps === 0
+      ? "Layer 1 gaps stay open. No brim or skirt sits between the moving parts."
+      : `${brimBetweenIslands} brim or skirt ${brimBetweenIslands === 1 ? "line sits" : "lines sit"} between moving parts, and ${closedGaps} ${closedGaps === 1 ? "gap is" : "gaps are"} closed on layer 1 but open on layer 2.`;
+  return { brimBetweenIslands, closedGaps, marks, summary };
 }
