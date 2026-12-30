@@ -1,1 +1,0 @@
-- Local AI: a hardware profiler on Windows, macOS and Linux places this PC on one of four tiers and sets the local model, KV cache, context ceiling and the point where harder turns go to a frontier model.

@@ -1,1 +1,0 @@
-- Chat: removed the `Keep Local` button under replies and the `Route` button in the message box. Reply badges, their reasons and `Retry on Frontier` stay, and the routing mode is still in Settings under Local AI.

@@ -1,2 +1,0 @@
-- A tool call shown between double backticks is an example again and doesn't run.
-- On-device models: a call or answer the model only considered inside closed thinking stays there.

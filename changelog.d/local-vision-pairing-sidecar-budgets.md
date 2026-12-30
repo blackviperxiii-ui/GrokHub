@@ -1,2 +1,0 @@
-- Local AI: a vision model only loads the vision projector made for it. A wrong or damaged projector file is refused with a message that says to download it again, and a projector never goes on a graphics card without room for it.
-- Local AI: an embeddings model beside the chat model gets its own share of memory, kept free while the chat model runs. When the chat model leaves too little, embeddings are turned off with the reason instead of running the computer out of memory.

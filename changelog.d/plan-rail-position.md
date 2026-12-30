@@ -1,1 +1,0 @@
-- Right rail: show the active Plan below Nyx's picture and above Objectives, and hide plans for updating Nyx Agent itself.
