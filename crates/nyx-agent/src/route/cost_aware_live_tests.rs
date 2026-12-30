@@ -834,15 +834,9 @@ fn private_text_anywhere_in_a_chat_never_reaches_a_model_that_trains() {
         }
         let grok = Paid::default();
         let t = try_turn(&grok, &format!("cost-private-{label}"), input);
-        if label == "key" {
-            // A debug ask with a secret still leaves; it never uses a model that trains.
-            assert_eq!(t.out.unwrap().text, "paid", "{label}");
-            assert_eq!(grok.calls(), 1, "{label}");
-        } else {
-            // Casual chat with private text never leaves this computer.
-            assert!(t.out.is_err(), "{label}: {:?}", t.out);
-            assert_eq!(grok.calls(), 0, "{label}");
-        }
+        // With no local model, private chat still answers online and never
+        // uses a model that trains.
+        assert_eq!(t.out.unwrap().text, "paid", "{label}");
         assert_eq!(wire.asked().len(), 0, "{label}: {:?}", wire.asked());
         // The same models take a chat with nothing private in it.
         let t = try_turn(&grok, &format!("cost-open-{label}"), vec![said(ASK)]);

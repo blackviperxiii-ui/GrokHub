@@ -156,7 +156,6 @@ pub(super) struct Picked {
     pub(super) model: String,
     effort: Option<String>,
     pub(super) rules: Vec<String>,
-    pub(super) no_route: bool,
 }
 
 impl Picked {
@@ -196,7 +195,6 @@ pub(super) fn pick(
         model: d.route.model,
         effort: d.route.effort,
         rules: d.route.rule_ids,
-        no_route: d.route.no_route,
     }
 }
 
@@ -250,8 +248,7 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
         assert_eq!(p.effort.as_deref(), Some("high"));
     }
     let hi = pick(&dir, false, "m-claude-hi", "hi", 800, false);
-    assert!(hi.no_route, "{:?}", hi.rules);
-    assert!(hi.has("casual:needs_local"), "{:?}", hi.rules);
+    assert_eq!(hi.model, "anthropic/claude-haiku-5.5", "{:?}", hi.rules);
     let story = pick(
         &dir,
         false,
@@ -260,8 +257,11 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
         900,
         false,
     );
-    assert!(story.no_route, "{:?}", story.rules);
-    assert!(story.has("casual:needs_local"), "{:?}", story.rules);
+    assert_eq!(
+        story.model, "anthropic/claude-haiku-5.5",
+        "{:?}",
+        story.rules
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -391,11 +391,10 @@ fn without_a_loaded_device_model_light_chat_stays_on_the_plan() {
     let dir = setup("m-cold", true, false, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let p = pick(&dir, true, "m-cold-hi", "hi", 800, false);
-    // Casual chat never leaves. Listing a local model is not enough when the
-    // runtime is off, so the turn pauses instead of going to the plan.
-    assert!(p.no_route, "{:?}", p.rules);
-    assert!(p.has("casual:needs_local"), "{:?}", p.rules);
+    assert!(p.model.starts_with("grok-"), "{:?}", p.rules);
     assert!(!p.has("size:warm_local"), "{:?}", p.rules);
+    // With no device model installed, light chat records that it went online.
+    assert!(p.has("route:light_chat_online"), "{:?}", p.rules);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -1,6 +1,7 @@
-//! Auto keeps casual chat on this computer: cold or warm, whatever kind of
-//! model is installed, however long the chat is and wherever its last turn
-//! went. Hard work still leaves, and every casual turn that leaves says why.
+//! Auto keeps casual chat on this computer when a local model is installed:
+//! cold or warm, whatever kind of model, however long the chat is and wherever
+//! its last turn went. With none installed the turn goes online. Hard work
+//! still leaves, and every casual turn that leaves says why.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -151,6 +152,19 @@ fn here(route: &Route, model: &str) {
     assert_eq!(
         (route.provider.as_str(), route.model.as_str()),
         ("local", model),
+        "{:?}",
+        route.rule_ids
+    );
+}
+
+/// The reply came from the cloud, and its footer names `reason`.
+#[track_caller]
+fn away(route: &Route, reason: &str) {
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert_ne!(route.provider, "local", "{:?}", route.rule_ids);
+    assert_eq!(
+        route_mode::reason_code(&route.rule_ids, false),
+        reason,
         "{:?}",
         route.rule_ids
     );
@@ -338,9 +352,9 @@ fn any_installed_model_takes_casual_chat() {
 fn with_no_local_model_the_footer_says_so() {
     let chat = Chat::new("lf-none", &[]);
     let _off = ForceOn::with(None);
-    held(
+    away(
         &chat.route(&chat.say(1, HOWS_YOUR_DAY)),
-        live::CASUAL_NEEDS_LOCAL,
+        "local:none_installed",
     );
 }
 

@@ -1,0 +1,1 @@
+- Auto Router: casual chat still stays on a local model when one is installed, and falls back to the usual cloud models when none is.

@@ -538,7 +538,8 @@ pub struct Input<'a> {
     pub free_on: bool,
     /// A paid model is signed in and up.
     pub paid: bool,
-    /// Casual chat from the original message: stay on this computer.
+    /// Casual chat from the original message. Stays on this computer when a
+    /// local model can take it; otherwise the usual free and paid lanes apply.
     pub casual: bool,
 }
 
@@ -666,10 +667,11 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
         }
         strongest_here(&local)
     };
-    // Casual chat never leaves, even when a pin or a busy machine would.
-    // A hard ask is not casual: money, health, stakes and the like still leave.
-    if i.casual && !task.hard {
-        return (local.model != LocalModel::Unavailable).then_some(Choice {
+    // Casual chat stays here when a local model can take it, even when a pin
+    // or a busy machine would leave. With no local model, fall through to the
+    // usual free and paid lanes. A hard ask is not casual.
+    if i.casual && !task.hard && local.model != LocalModel::Unavailable {
+        return Some(Choice {
             lane: Lane::Local,
             reason: Some(Reason::LocalWarm),
         });
