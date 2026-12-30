@@ -709,9 +709,15 @@ pub fn note_ask(config_dir: &Path, text: &str, now_ms: u64) {
     if !sw.ask_offers.enabled {
         return;
     }
-    let offset = crate::pulse_feed::state(config_dir)
-        .utc_offset_min
-        .unwrap_or(0);
+    // Prefer the live window/OS offset (learning hub) over a stale Pulse
+    // file, so ask offers use local time before Pulse is ever opened.
+    let offset = if nyx_core::learn::hub::offset_known() {
+        nyx_core::learn::hub::utc_offset_min()
+    } else {
+        crate::pulse_feed::state(config_dir)
+            .utc_offset_min
+            .unwrap_or(chrono::Local::now().offset().local_minus_utc() / 60)
+    };
     let clock = nyx_core::LocalClock::at_offset(now_ms, offset);
     let mut ledger = load_ask_ledger(config_dir);
     ao::append_ask(&mut ledger, text, clock.hour, clock.weekday, now_ms);
