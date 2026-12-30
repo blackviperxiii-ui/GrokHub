@@ -41,10 +41,28 @@ export type NoticePriority = "critical" | "high" | "normal" | "low";
 /** Where a notice shows: the bell only, a toast and the bell, or a toast alone. */
 export type NoticeDelivery = "bell" | "toast+bell" | "toastOnly";
 
+/** The part of the app an entry is about, shown as a small label on its row. */
+export type NoticeCategory = "chat" | "printLab" | "automations" | "workboard" | "system";
+
+const CATEGORY_LABELS: Record<NoticeCategory, string> = {
+  chat: "Chat",
+  printLab: "Print Lab",
+  automations: "Automations",
+  workboard: "Workboard",
+  system: "System",
+};
+
+/** The bell's three views of its entries. */
+export type NoticeFilter = "all" | "unread" | "attention";
+
 export interface Notice {
   id: number;
   kind: NoticeKind;
+  /** A headline for the words in `text`: "voron print failed". */
+  title?: string;
   text: string;
+  /** An entry saved before categories existed has none and shows as System. */
+  category?: NoticeCategory;
   /** When it last happened (ms). */
   at: number;
   /** Repeats fold into one entry, shown "(x2)". */
@@ -60,9 +78,9 @@ export interface Notice {
   durationMs?: number;
   /** Echoes the user's own click (with its Undo): a toast, never kept in the menu. */
   toastOnly?: boolean;
-  /** Clicked, or marked by Mark all read. Until then the entry is styled unread. */
+  /** Clicked, used, or marked read. Until then the entry shows an unread dot. */
   read: boolean;
-  /** The bell was opened with this entry listed, so it is off the badge. */
+  /** The open bell has shown this entry on screen, so it is off the badge. */
   seen: boolean;
   /** Notices with the same key are one entry, updated in place. */
   dedupKey?: string;
@@ -72,6 +90,8 @@ export interface Notice {
 
 /** What a caller may say about a notice beyond its kind and words. */
 export interface NoticeOptions {
+  title?: string;
+  category?: NoticeCategory;
   action?: NoticeAction;
   decline?: NoticeAction;
   secondary?: NoticeAction;
@@ -88,9 +108,18 @@ export interface Notices {
   items: Notice[];
   /** The next id. Ids only go up, so a toast can tell new from already shown. */
   next: number;
-  /** The newest update version the user has seen or cleared: it and anything
-   * older never notify again. */
+  /** The newest update version the user has dismissed or cleared: it and
+   * anything older never notify again. */
   skippedUpdate?: string;
+  /** The update entry's marks when the bell was last saved. The entry itself is
+   * not saved, so these wait for the shell to announce that version again. */
+  savedUpdate?: SavedUpdate;
+}
+
+interface SavedUpdate {
+  version: string;
+  seen: boolean;
+  read: boolean;
 }
 
 /** The bell keeps this many; the oldest drop. */
@@ -124,12 +153,17 @@ function isOneTime(action?: NoticeAction): boolean {
   return action?.kind === "undoSweep" || action?.kind === "undoForget" || action?.kind === "undoHomeTriage";
 }
 
-/** Remembers the newest update version among entries the user has now dealt with. */
-function skipping(notices: Notices, handled: Notice[]): Notices {
+/** The version an update entry announces; undefined for any other entry. */
+function updateVersion(notice: Notice): string | undefined {
+  return notice.dedupKey?.startsWith(UPDATE_KEY) ? notice.dedupKey.slice(UPDATE_KEY.length) : undefined;
+}
+
+/** Remembers the newest update version among entries the user has removed. */
+function skipping(notices: Notices, removed: Notice[]): Notices {
   let skipped = notices.skippedUpdate;
-  for (const n of handled) {
-    if (!n.dedupKey?.startsWith(UPDATE_KEY)) continue;
-    const version = n.dedupKey.slice(UPDATE_KEY.length);
+  for (const n of removed) {
+    const version = updateVersion(n);
+    if (version === undefined) continue;
     if (!skipped || compareReleases(version, skipped) > 0) skipped = version;
   }
   return skipped === notices.skippedUpdate ? notices : { ...notices, skippedUpdate: skipped };
@@ -140,7 +174,7 @@ function skipping(notices: Notices, handled: Notice[]): Notices {
  * A repeat updates its entry instead of stacking: the same `dedupKey`, or with
  * no key the same kind, words, place and buttons within FOLD_WINDOW_MS. The
  * update is silent (same id, same place, count + 1) when it follows within
- * COALESCE_MS, or when a keyed entry was already seen at this priority or a
+ * COALESCE_MS, or when the entry was already seen at this priority or a
  * higher one. Otherwise the entry alerts again: it takes a new id, moves to
  * the top and is unread. */
 export function pushNotice(
@@ -158,7 +192,9 @@ export function pushNotice(
   const fresh: Notice = {
     id: notices.next,
     kind,
+    ...(opts.title !== undefined ? { title: opts.title } : {}),
     text,
+    ...(opts.category !== undefined ? { category: opts.category } : {}),
     at: now,
     count: 1,
     ...(opts.action ? { action: opts.action } : {}),
@@ -181,6 +217,7 @@ export function pushNotice(
           now - n.at <= FOLD_WINDOW_MS &&
           n.kind === kind &&
           n.text === text &&
+          n.title === fresh.title &&
           n.from === fresh.from &&
           sameAction(n.action, fresh.action) &&
           sameAction(n.decline, fresh.decline) &&
@@ -190,7 +227,7 @@ export function pushNotice(
   if (opts.once) return notices;
   const escalated = RANK[priority] > RANK[old.priority];
   const repeat: Notice = { ...fresh, count: old.count + 1, priority: escalated ? priority : old.priority };
-  if (!escalated && (now - old.at <= COALESCE_MS || (old.dedupKey !== undefined && old.seen))) {
+  if (!escalated && (now - old.at <= COALESCE_MS || old.seen)) {
     const kept: Notice = { ...repeat, id: old.id, read: old.read, seen: old.seen };
     return { ...notices, items: notices.items.map((n) => (n === old ? kept : n)) };
   }
@@ -224,32 +261,38 @@ export function pushToastOnly(
 }
 
 /** A new version is ready. One entry per version, quiet in the bell; a newer
- * version replaces an older one's entry. A version the user has already seen
- * or cleared, and anything older, is not announced again. */
+ * version replaces an older one's entry. A version the user has dismissed or
+ * cleared, and anything older, is not announced again. One they had only seen
+ * or read comes back after a restart with those marks. */
 export function pushUpdateNotice(notices: Notices, version: string, now: number): Notices {
   if (notices.skippedUpdate && compareReleases(version, notices.skippedUpdate) <= 0) return notices;
   const dedupKey = UPDATE_KEY + version;
   if (notices.items.some((n) => n.dedupKey === dedupKey)) return notices;
-  const items = notices.items.filter((n) => !n.dedupKey?.startsWith(UPDATE_KEY));
-  return pushNotice({ ...notices, items }, "info", `Version ${version} is ready to install.`, now, {
+  const items = notices.items.filter((n) => updateVersion(n) === undefined);
+  const added = pushNotice({ ...notices, items }, "info", `Version ${version} is ready to install.`, now, {
     action: { kind: "settings", label: "Open About", section: "about" },
     from: "Settings › About",
     dedupKey,
     priority: "low",
+    category: "system",
   });
+  const saved = notices.savedUpdate;
+  if (saved?.version !== version) return added;
+  const { seen, read } = saved;
+  return { ...added, items: added.items.map((n) => (n.dedupKey === dedupKey ? { ...n, seen, read } : n)) };
 }
 
-/** How many entries the bell's number counts: unread and not yet seen in the open menu. */
+/** How many entries the bell's number counts: unread and not yet shown in the open menu. */
 export function unreadCount(notices: Notices): number {
   return notices.items.filter((n) => !n.toastOnly && !n.read && !n.seen).length;
 }
 
-/** Opening the menu clears the number. Each entry stays styled unread until
- * it is clicked or Mark all read is pressed. */
-export function markSeen(notices: Notices): Notices {
-  const fresh = notices.items.filter((n) => !n.seen);
-  if (fresh.length === 0) return notices;
-  return skipping({ ...notices, items: notices.items.map((n) => (n.seen ? n : { ...n, seen: true })) }, fresh);
+/** The open menu showed these entries on screen: they leave the number. Each
+ * keeps its unread dot until it is read. */
+export function markSeen(notices: Notices, ids: readonly number[]): Notices {
+  const shown = new Set(ids);
+  if (!notices.items.some((n) => !n.seen && shown.has(n.id))) return notices;
+  return { ...notices, items: notices.items.map((n) => (!n.seen && shown.has(n.id) ? { ...n, seen: true } : n)) };
 }
 
 /** Clicking an entry reads it. */
@@ -257,14 +300,19 @@ export function markNoticeRead(notices: Notices, id: number): Notices {
   const picked = notices.items.find((n) => n.id === id);
   if (!picked || picked.read) return notices;
   const items = notices.items.map((n) => (n === picked ? { ...n, read: true, seen: true } : n));
-  return skipping({ ...notices, items }, [picked]);
+  return { ...notices, items };
+}
+
+/** Marking an entry unread puts its dot back and counts it again. */
+export function markNoticeUnread(notices: Notices, id: number): Notices {
+  const picked = notices.items.find((n) => n.id === id && !n.toastOnly);
+  if (!picked?.read) return notices;
+  return { ...notices, items: notices.items.map((n) => (n === picked ? { ...n, read: false, seen: false } : n)) };
 }
 
 export function markAllRead(notices: Notices): Notices {
-  const unread = notices.items.filter((n) => !n.read);
-  if (unread.length === 0) return notices;
-  const items = notices.items.map((n) => (n.read ? n : { ...n, read: true, seen: true }));
-  return skipping({ ...notices, items }, unread);
+  if (notices.items.every((n) => n.read)) return notices;
+  return { ...notices, items: notices.items.map((n) => (n.read ? n : { ...n, read: true, seen: true })) };
 }
 
 export function clearNotices(notices: Notices): Notices {
@@ -281,7 +329,7 @@ export function spendAction(notices: Notices, id: number): Notices {
   };
 }
 
-/** An answered Yes / No notice leaves the menu, and the unread count with it. */
+/** A dismissed entry, or an answered Yes / No notice, leaves the menu and the unread count. */
 export function removeNotice(notices: Notices, id: number): Notices {
   const gone = notices.items.find((n) => n.id === id && !n.toastOnly);
   if (!gone) return notices;
@@ -318,9 +366,18 @@ function parseAction(raw: unknown): NoticeAction | undefined {
   }
 }
 
+function isCategory(raw: unknown): raw is NoticeCategory {
+  return typeof raw === "string" && Object.hasOwn(CATEGORY_LABELS, raw);
+}
+
+function parseSavedUpdate(raw: unknown): SavedUpdate | undefined {
+  if (!isRecord(raw) || typeof raw.version !== "string") return undefined;
+  return { version: raw.version, seen: raw.seen === true || raw.read === true, read: raw.read === true };
+}
+
 function parseNotice(raw: unknown): Notice | null {
   if (!isRecord(raw)) return null;
-  const { id, kind, text, at, count, priority } = raw;
+  const { id, kind, text, at, count, priority, category } = raw;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id >= MAX_SAVED_ID) return null;
   if (kind !== "info" && kind !== "success" && kind !== "error") return null;
   if (typeof text !== "string" || typeof at !== "number" || !Number.isFinite(at)) return null;
@@ -333,7 +390,9 @@ function parseNotice(raw: unknown): Notice | null {
   return {
     id,
     kind,
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
     text,
+    ...(isCategory(category) ? { category } : {}),
     at,
     count: typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 1,
     ...(action ? { action } : {}),
@@ -381,20 +440,29 @@ export function loadNotices(store: NoticeStore | undefined = browserStore()): No
     typeof saved.next === "number" && Number.isSafeInteger(saved.next) && saved.next <= MAX_SAVED_ID ? saved.next : 1,
     ...items.map((n) => n.id + 1),
   );
+  const savedUpdate = parseSavedUpdate(saved.savedUpdate);
   return {
     items,
     next,
     ...(typeof saved.skippedUpdate === "string" ? { skippedUpdate: saved.skippedUpdate } : {}),
+    ...(savedUpdate ? { savedUpdate } : {}),
   };
 }
 
 /** Saves the bell's entries. Toast-only echoes are never kept, and neither is
  * an update entry: after a restart the shell says again whether one is still
- * waiting, so an installed version can't linger as "ready to install". A full
- * or blocked store loses nothing but the reload. */
+ * waiting, so an installed version can't linger as "ready to install". Its
+ * seen and read marks are saved for then. A full or blocked store loses
+ * nothing but the reload. */
 export function saveNotices(notices: Notices, store: NoticeStore | undefined = browserStore()): void {
-  const items = notices.items.filter((n) => !n.toastOnly && !n.dedupKey?.startsWith(UPDATE_KEY)).slice(0, NOTICE_CAP);
-  const kept: Notices = { ...notices, items };
+  const items = notices.items.filter((n) => !n.toastOnly && updateVersion(n) === undefined).slice(0, NOTICE_CAP);
+  const update = notices.items.find((n) => updateVersion(n) !== undefined);
+  const version = update && updateVersion(update);
+  const kept: Notices = {
+    ...notices,
+    items,
+    ...(update && version !== undefined ? { savedUpdate: { version, seen: update.seen, read: update.read } } : {}),
+  };
   try {
     store?.setItem(NOTICES_STORAGE_KEY, JSON.stringify(kept));
   } catch {
@@ -408,9 +476,31 @@ export function unreadBadge(unread: number): string {
   return unread > 99 ? "99+" : String(unread);
 }
 
-/** The entry's words, with how many times it happened. */
+/** The entry's words in one line, with how many times it happened. */
 export function shownText(notice: Notice): string {
-  return notice.count > 1 ? `${notice.text} (x${notice.count})` : notice.text;
+  const words = notice.title ? `${notice.title}. ${notice.text}` : notice.text;
+  return notice.count > 1 ? `${words} (x${notice.count})` : words;
+}
+
+/** The part of the app the entry is about: "Print Lab". */
+export function categoryLabel(notice: Notice): string {
+  return CATEGORY_LABELS[notice.category ?? "system"];
+}
+
+/** Where it came from, without repeating its label: "Trip plans" beside "Chat". */
+export function noticePlace(notice: Notice): string | undefined {
+  const label = categoryLabel(notice);
+  if (!notice.from || notice.from === label) return undefined;
+  return notice.from.startsWith(`${label}: `) ? notice.from.slice(label.length + 2) : notice.from;
+}
+
+/** The entries one of the bell's tabs lists, newest first. */
+export function filterNotices(notices: Notices, filter: NoticeFilter): Notice[] {
+  return notices.items.filter((n) => {
+    if (n.toastOnly) return false;
+    if (filter === "all") return true;
+    return !n.read && (filter === "unread" || RANK[n.priority] >= RANK.high);
+  });
 }
 
 /** "Chat: Trip plans", or "Chat" when the chat has no name yet. */

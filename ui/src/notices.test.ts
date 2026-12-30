@@ -1,16 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+  categoryLabel,
   clearNotices,
   COALESCE_MS,
+  filterNotices,
   FOLD_WINDOW_MS,
   loadNotices,
   markAllRead,
   markNoticeRead,
+  markNoticeUnread,
   markSeen,
   NO_NOTICES,
   NOTICE_CAP,
   NOTICES_STORAGE_KEY,
   noticeAge,
+  noticePlace,
   pushNotice,
   pushToastOnly,
   pushUpdateNotice,
@@ -21,6 +25,8 @@ import {
   unreadBadge,
   unreadCount,
   chatFrom,
+  type NoticeCategory,
+  type NoticeFilter,
   type Notices,
 } from "./notices";
 
@@ -36,14 +42,17 @@ function memoryStore(initial?: string) {
   };
 }
 
+/** Every entry was on screen in the open bell. */
+const seeAll = (n: Notices) => markSeen(n, n.items.map((i) => i.id));
+
 describe("the Notifications menu's model", () => {
   it("keeps the newest first and counts what is unread", () => {
     let n = pushNotice(NO_NOTICES, "success", "Digest finished", 1);
     n = pushNotice(n, "error", "board failed", 2);
     expect(n.items.map((i) => i.text)).toEqual(["board failed", "Digest finished"]);
     expect(unreadCount(n)).toBe(2);
-    expect(unreadCount(markSeen(n))).toBe(0);
-    expect(markSeen(n).items).toHaveLength(2);
+    expect(unreadCount(seeAll(n))).toBe(0);
+    expect(seeAll(n).items).toHaveLength(2);
   });
 
   it("a toast-only notice is neither unread nor able to push history out", () => {
@@ -79,14 +88,18 @@ describe("the Notifications menu's model", () => {
     expect(delivery(asked)).toBe("bell");
   });
 
-  it("folds the same words into one entry, and a repeat after it was seen is unread again", () => {
+  it("folds the same words into one entry, and an identical repeat after it was seen stays off the number", () => {
     let n = pushNotice(NO_NOTICES, "info", "Reply finished", 1);
-    n = markSeen(n);
+    n = seeAll(n);
     n = pushNotice(n, "info", "Reply finished", 1 + COALESCE_MS + 1);
     expect(n.items).toHaveLength(1);
     expect(shownText(n.items[0])).toBe("Reply finished (x2)");
     expect(n.items[0].at).toBe(1 + COALESCE_MS + 1);
-    expect(unreadCount(n)).toBe(1);
+    expect(unreadCount(n)).toBe(0);
+    // The same words at a higher priority are news again.
+    const worse = pushNotice(n, "info", "Reply finished", 1 + COALESCE_MS + 2, { priority: "critical" });
+    expect(worse.items.map((i) => Boolean(i.seen))).toEqual([false]);
+    expect(unreadCount(worse)).toBe(1);
     // Other words, or another button, start a new entry.
     n = pushNotice(n, "info", "Reply finished", 6, { action: { kind: "chat", label: "Open chat" } });
     expect(n.items).toHaveLength(2);
@@ -111,7 +124,7 @@ describe("the Notifications menu's model", () => {
     let n = pushNotice(NO_NOTICES, "error", "Printer offline", 0, { dedupKey: "printer:offline" });
     n = pushNotice(n, "info", "Something else", 5);
     const before = n.items.map((i) => i.id);
-    n = markSeen(n);
+    n = seeAll(n);
     n = pushNotice(n, "error", "Printer offline", 1_000, { dedupKey: "printer:offline" });
     n = pushNotice(n, "error", "Printer still offline", 2_000, { dedupKey: "printer:offline" });
     expect(n.items.map((i) => i.id)).toEqual(before);
@@ -123,7 +136,7 @@ describe("the Notifications menu's model", () => {
 
   it("a keyed notice that was seen stays quiet however often it repeats, until it gets more serious", () => {
     let n = pushNotice(NO_NOTICES, "info", "Disk is filling up", 0, { dedupKey: "disk" });
-    n = markSeen(n);
+    n = seeAll(n);
     for (const hour of [2, 4, 6]) n = pushNotice(n, "info", "Disk is filling up", hour * 3_600_000, { dedupKey: "disk" });
     expect(n.items).toHaveLength(1);
     expect(n.items[0]).toMatchObject({ id: 1, count: 4, seen: true });
@@ -134,7 +147,7 @@ describe("the Notifications menu's model", () => {
     expect(n.items[0]).toMatchObject({ id: 2, count: 5, text: "Disk is full", priority: "critical", seen: false, read: false });
     expect(unreadCount(n)).toBe(1);
     // Once that was seen, a lower-priority repeat stays quiet and keeps the higher priority.
-    n = pushNotice(markSeen(n), "info", "Disk is filling up", 9 * 3_600_000, { dedupKey: "disk" });
+    n = pushNotice(seeAll(n), "info", "Disk is filling up", 9 * 3_600_000, { dedupKey: "disk" });
     expect(n.items[0]).toMatchObject({ id: 2, count: 6, priority: "critical", seen: true });
   });
 
@@ -149,7 +162,7 @@ describe("the Notifications menu's model", () => {
   it("opening the menu clears the number; an entry stays unread until clicked or Mark all read", () => {
     let n = pushNotice(NO_NOTICES, "info", "older", 1);
     n = pushNotice(n, "info", "newer", 2);
-    n = markSeen(n);
+    n = seeAll(n);
     expect(unreadCount(n)).toBe(0);
     expect(n.items.map((i) => i.read)).toEqual([false, false]);
     n = markNoticeRead(n, n.items[0].id);
@@ -194,9 +207,61 @@ describe("the Notifications menu's model", () => {
     expect(spendAction(open, open.items[0].id).items[0].action).toEqual({ kind: "chat", label: "Open chat", id: "c1" });
   });
 
+  it("only the entries shown on screen leave the number", () => {
+    let n = NO_NOTICES;
+    for (let i = 0; i < 12; i++) n = pushNotice(n, "info", `note ${i}`, i);
+    const four = n.items.slice(0, 4).map((i) => i.id);
+    n = markSeen(n, four);
+    expect(unreadCount(n)).toBe(8);
+    expect(n.items.every((i) => !i.read)).toBe(true);
+    expect(markSeen(n, four)).toBe(n);
+    n = markAllRead(n);
+    expect(unreadCount(n)).toBe(0);
+    expect(n.items).toHaveLength(12);
+  });
+
+  it("marking an entry unread puts it back on the number, and only that entry", () => {
+    let n = pushNotice(NO_NOTICES, "info", "older", 1);
+    n = markAllRead(pushNotice(n, "info", "newer", 2));
+    n = markNoticeUnread(n, 1);
+    expect(n.items.map((i) => [i.text, i.read, i.seen])).toEqual([["newer", true, true], ["older", false, false]]);
+    expect(unreadCount(n)).toBe(1);
+    expect(markNoticeUnread(n, 1)).toBe(n);
+  });
+
+  it("each tab lists its own entries, and a toast-only echo is in none", () => {
+    let n = pushNotice(NO_NOTICES, "info", "news", 1);
+    n = pushNotice(n, "error", "failed", 2);
+    n = pushNotice(n, "info", "needs you", 3, { priority: "high" });
+    n = pushNotice(n, "error", "died", 4, { priority: "critical" });
+    n = pushNotice(n, "error", "failed and read", 5);
+    n = markNoticeRead(n, n.items[0].id);
+    n = pushToastOnly(n, "error", "clicked", 6);
+    const texts = (filter: NoticeFilter) => filterNotices(n, filter).map((i) => i.text);
+    expect(texts("all")).toEqual(["failed and read", "died", "needs you", "failed", "news"]);
+    expect(texts("unread")).toEqual(["died", "needs you", "failed", "news"]);
+    expect(texts("attention")).toEqual(["died", "needs you", "failed"]);
+  });
+
+  it("names the part of the app once, and says a title before its words", () => {
+    const place = (from: string | undefined, category?: NoticeCategory) => {
+      const [n] = pushNotice(NO_NOTICES, "info", "x", 1, { from, category }).items;
+      return [categoryLabel(n), noticePlace(n)];
+    };
+    expect(place("Chat: Trip plans", "chat")).toEqual(["Chat", "Trip plans"]);
+    expect(place("Workboard", "workboard")).toEqual(["Workboard", undefined]);
+    expect(place("Print Lab", "printLab")).toEqual(["Print Lab", undefined]);
+    expect(place("Automations", "automations")).toEqual(["Automations", undefined]);
+    expect(place("Devices")).toEqual(["System", "Devices"]);
+    const titled = pushNotice(NO_NOTICES, "error", "42%", 1, { title: "voron print failed" });
+    expect(shownText(titled.items[0])).toBe("voron print failed. 42%");
+    // Another headline over the same words is another event.
+    expect(pushNotice(titled, "error", "42%", 2, { title: "ender print failed" }).items).toHaveLength(2);
+  });
+
   it("removing an answered notice only lowers the unread count when it was unread", () => {
     let n = pushNotice(NO_NOTICES, "info", "older", 1);
-    n = markSeen(n);
+    n = seeAll(n);
     n = pushNotice(n, "info", "newer", 2);
     n = pushToastOnly(n, "info", "clicked", 3);
     const [older, newer] = ["older", "newer"].map((t) => n.items.find((i) => i.text === t)!.id);
@@ -248,7 +313,7 @@ describe("a key that names one event", () => {
     const tidy = { action: { kind: "undoSweep", label: "Undo" }, from: "Workboard", dedupKey: "sweep:7", once: true } as const;
     const first = pushNotice(NO_NOTICES, "info", "Archived 2 finished cards", 0, tidy);
     expect(pushNotice(first, "info", "Archived 2 finished cards", 10 * 60_000, tidy)).toBe(first);
-    const seen = markSeen(first);
+    const seen = seeAll(first);
     expect(pushNotice(seen, "info", "Archived 2 finished cards", 20 * 60_000, tidy)).toBe(seen);
     // A later tidy is another event, with its own key.
     const next = pushNotice(seen, "info", "Archived 1 finished card", 30 * 60_000, { ...tidy, dedupKey: "sweep:8" });
@@ -290,20 +355,24 @@ describe("the update notice", () => {
     });
   });
 
-  it("once seen, the same version and older ones never come back, even after Clear all", () => {
-    let n = markSeen(pushUpdateNotice(NO_NOTICES, "3.18.0", 0));
-    expect(n.skippedUpdate).toBe("3.18.0");
+  it("once dismissed, the same version and older ones never come back", () => {
+    let n = seeAll(pushUpdateNotice(NO_NOTICES, "3.18.0", 0));
+    // Seeing or reading it is not dismissing it.
+    expect(n.skippedUpdate).toBeUndefined();
+    expect(markAllRead(n).skippedUpdate).toBeUndefined();
+    expect(markNoticeRead(n, n.items[0].id).skippedUpdate).toBeUndefined();
     const seen = n;
     n = pushUpdateNotice(n, "3.18.0", 2 * HOUR);
     expect(n).toBe(seen);
     expect(unreadCount(n)).toBe(0);
-    n = clearNotices(n);
+    n = removeNotice(n, n.items[0].id);
+    expect(n.skippedUpdate).toBe("3.18.0");
     expect(pushUpdateNotice(n, "3.18.0", 4 * HOUR).items).toEqual([]);
     expect(pushUpdateNotice(n, "3.17.9", 4 * HOUR).items).toEqual([]);
   });
 
-  it("a seen beta build does not hide the release that follows it, only the same build and older ones", () => {
-    const n = markSeen(pushUpdateNotice(NO_NOTICES, "3.18.0-beta.50", 0));
+  it("a dismissed beta build does not hide the release that follows it, only the same build and older ones", () => {
+    const n = clearNotices(pushUpdateNotice(NO_NOTICES, "3.18.0-beta.50", 0));
     expect(n.skippedUpdate).toBe("3.18.0-beta.50");
     expect(pushUpdateNotice(n, "3.18.0-beta.50", HOUR)).toBe(n);
     expect(pushUpdateNotice(n, "3.18.0-beta.9", HOUR)).toBe(n);
@@ -321,12 +390,11 @@ describe("the update notice", () => {
   });
 
   it("a newer version is announced, unread, in place of the older entry", () => {
-    let n = markSeen(pushUpdateNotice(NO_NOTICES, "3.18.0", 0));
+    let n = seeAll(pushUpdateNotice(NO_NOTICES, "3.18.0", 0));
     n = pushUpdateNotice(n, "3.19.0", HOUR);
     expect(n.items.map((i) => i.text)).toEqual(["Version 3.19.0 is ready to install."]);
     expect(unreadCount(n)).toBe(1);
-    expect(n.skippedUpdate).toBe("3.18.0");
-    expect(markNoticeRead(n, n.items[0].id).skippedUpdate).toBe("3.19.0");
+    expect(removeNotice(n, n.items[0].id).skippedUpdate).toBe("3.19.0");
   });
 });
 
@@ -338,7 +406,7 @@ describe("the saved bell", () => {
       from: "Automations",
       delivery: "toast+bell",
     });
-    n = markSeen(n);
+    n = seeAll(n);
     n = pushNotice(n, "error", "board failed", 2);
     n = pushToastOnly(n, "success", "Theme saved", 3);
     saveNotices(n, store);
@@ -365,11 +433,60 @@ describe("the saved bell", () => {
     const back = loadNotices(store);
     expect(back.items.map((i) => i.text)).toEqual(["board failed"]);
     expect(unreadCount(back)).toBe(1);
-    // Not seen, so not skipped: the next check announces it again.
+    // Not dismissed, so the next check announces it again.
     expect(pushUpdateNotice(back, "3.18.0", 3).items.map((i) => i.text)).toEqual([
       "Version 3.18.0 is ready to install.",
       "board failed",
     ]);
+  });
+
+  it("an update that was seen or read comes back after a restart with those marks, and a newer one is new", () => {
+    const store = memoryStore();
+    saveNotices(seeAll(pushUpdateNotice(NO_NOTICES, "3.18.0", 1)), store);
+    const seen = pushUpdateNotice(loadNotices(store), "3.18.0", 2);
+    expect(seen.items.map((i) => [i.seen, i.read])).toEqual([[true, false]]);
+    expect(unreadCount(seen)).toBe(0);
+    saveNotices(markAllRead(seen), store);
+    // Saved again before the shell has spoken: the marks are kept.
+    saveNotices(loadNotices(store), store);
+    const back = loadNotices(store);
+    expect(pushUpdateNotice(back, "3.18.0", 3).items.map((i) => [i.seen, i.read])).toEqual([[true, true]]);
+    const newer = pushUpdateNotice(back, "3.19.0", 3);
+    expect(newer.items.map((i) => i.text)).toEqual(["Version 3.19.0 is ready to install."]);
+    expect(unreadCount(newer)).toBe(1);
+  });
+
+  it("a dismissed update stays away after a restart, with anything older; a newer one appears", () => {
+    const store = memoryStore();
+    const n = pushUpdateNotice(NO_NOTICES, "3.18.0", 1);
+    saveNotices(removeNotice(n, n.items[0].id), store);
+    const back = loadNotices(store);
+    expect(pushUpdateNotice(back, "3.18.0", 2).items).toEqual([]);
+    expect(pushUpdateNotice(back, "3.17.9", 2).items).toEqual([]);
+    expect(pushUpdateNotice(back, "3.18.1", 2).items.map((i) => i.text)).toEqual(["Version 3.18.1 is ready to install."]);
+  });
+
+  it("keeps every link, the second button, the title and the category; an unknown category is dropped", () => {
+    const store = memoryStore();
+    const log = { kind: "automations", label: "Open Automations" } as const;
+    const actions = [
+      { kind: "printLab", label: "Open Print Lab", printer: "voron" },
+      { kind: "printLab", label: "Open Print Lab" },
+      { kind: "workboard", label: "Open Workboard" },
+      { kind: "pulse", label: "Open Pulse" },
+    ] as const;
+    let n = NO_NOTICES;
+    for (const [i, action] of actions.entries()) {
+      n = pushNotice(n, "info", `note ${i}`, i, { action, secondary: log, title: "Head", category: "printLab" });
+    }
+    saveNotices(n, store);
+    const back = loadNotices(store).items;
+    expect(back.map((i) => i.action)).toEqual([...actions].reverse());
+    expect(back[0]).toMatchObject({ title: "Head", category: "printLab", secondary: log });
+    const odd = { ...n.items[0], category: "toString" };
+    const [kept] = loadNotices(memoryStore(JSON.stringify({ items: [odd], next: 9 }))).items;
+    expect(kept.category).toBeUndefined();
+    expect(categoryLabel(kept)).toBe("System");
   });
 
   it("drops a saved id too large to count on from, so new notices still get their own", () => {

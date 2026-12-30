@@ -43,19 +43,23 @@ export function printNoticeEntry(notice: PrintLabNotice): {
   kind: NoticeKind;
   text: string;
   action: NoticeAction;
-  extras: Pick<NoticeOptions, "priority">;
+  extras: Pick<NoticeOptions, "priority" | "category" | "title">;
 } {
   const kind: NoticeKind =
     notice.priority === "critical" ? "error" : notice.alert === "finished" ? "success" : "info";
   return {
     kind,
-    text: notice.body ? `${notice.title}. ${notice.body}` : notice.title,
+    text: notice.body || notice.title,
     action: {
       kind: "printLab",
       label: "Open Print Lab",
       ...(notice.printer ? { printer: notice.printer } : {}),
     },
-    extras: { priority: notice.priority },
+    extras: {
+      priority: notice.priority,
+      category: "printLab",
+      ...(notice.body ? { title: notice.title } : {}),
+    },
   };
 }
 

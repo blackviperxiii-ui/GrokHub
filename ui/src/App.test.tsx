@@ -1411,10 +1411,10 @@ describe("App", () => {
       expect(calls("answer_budget_card")).toHaveLength(1);
     });
 
-    it("Clear all counts as Not now", async () => {
+    it.each(["Clear all", `Dismiss: ${TITLE}`])("%s counts as Not now", async (name) => {
       render(<App />);
       const menu = await openBell();
-      await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+      await userEvent.click(within(menu).getByRole("button", { name }));
       expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
       expect(screen.queryByText(TITLE)).toBeNull();
     });
@@ -1456,10 +1456,10 @@ describe("App", () => {
       expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
     });
 
-    it("clearing the bell answers nothing", async () => {
+    it.each(["Clear all", `Dismiss: ${TEXT}`])("%s answers nothing", async (name) => {
       render(<App />);
       await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
-      await userEvent.click(within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+      await userEvent.click(within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name }));
       expect(screen.queryByText(TEXT)).toBeNull();
       expect(api.setFreeCloud).not.toHaveBeenCalled();
     });
@@ -1549,8 +1549,10 @@ describe("App", () => {
           expect(toast.closest("li")).toHaveClass("critical");
           await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
           const menu = screen.getByRole("dialog", { name: "Notifications" });
-          expect(menu).toHaveTextContent("voron print failed. 42% · benchy.gcode");
-          expect(menu).toHaveTextContent("Print Lab · just now");
+          const row = within(menu).getByRole("listitem");
+          expect(within(row).getByText("Print Lab")).toBeVisible();
+          expect(within(row).getByText("voron print failed")).toBeVisible();
+          expect(within(row).getByText("42% · benchy.gcode")).toBeVisible();
           await userEvent.click(within(menu).getByRole("button", { name: "Open Print Lab" }));
           expect(await screen.findByText("Print Lab page on printers at voron")).toBeVisible();
           expect(BrowserNotification).not.toHaveBeenCalled();
@@ -1706,7 +1708,8 @@ describe("App", () => {
     const menu = screen.getByRole("dialog", { name: "Notifications" });
     // Each entry says what happened, to what, and where it came from.
     expect(menu).toHaveTextContent('Reply finished in "Trip plans"');
-    expect(menu).toHaveTextContent("Chat: Trip plans");
+    expect(within(menu).getByText("Chat")).toBeVisible();
+    expect(within(menu).getByText("Trip plans · just now")).toBeVisible();
     expect(menu).toHaveTextContent("Archived 2 finished cards");
     expect(menu).toHaveTextContent("Workboard");
     await userEvent.click(within(menu).getByRole("button", { name: "Undo" }));
@@ -1935,6 +1938,39 @@ describe("App", () => {
       const menu = screen.getByRole("dialog", { name: "Notifications" });
       expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
       expect(menu).toHaveTextContent("Version 1.0.2 is ready to install.");
+    });
+
+    it("an update dismissed with × stays away after a restart, until a newer one is found", async () => {
+      const first = await shown();
+      act(() => updateHandlers[0](update));
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      await userEvent.click(screen.getByRole("button", { name: `Dismiss: Version ${update.available} is ready to install.` }));
+      first.unmount();
+
+      await shown();
+      act(() => updateHandlers.at(-1)!(update));
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      act(() => updateHandlers.at(-1)!({ ...update, available: "1.0.2" }));
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("Version 1.0.2 is ready to install.");
+    });
+
+    it("seen, read and dismissed entries are still so after a restart", async () => {
+      const first = await shown();
+      for (const name of ["one", "two", "three"]) act(() => ranHandlers[0](failed(name)));
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 3 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      await userEvent.click(within(menu).getByRole("button", { name: /^Dismiss: three failed/ }));
+      await userEvent.click(within(menu).getByRole("button", { name: /^Mark read: two failed/ }));
+      first.unmount();
+
+      await shown();
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      const back = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+      expect(back.map((item) => [/(one|two) failed/.exec(item.textContent ?? "")?.[1], item.classList.contains("unread")])).toEqual([
+        ["two", false],
+        ["one", true],
+      ]);
     });
 
     it("the unread number and the entries survive a reload", async () => {

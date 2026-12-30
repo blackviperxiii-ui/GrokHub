@@ -1,3 +1,3 @@
 - Notifications: toasts sit bottom-right, clear of the bell and the message box, and step aside while the bell or the Activity list is open. At most three show at once; anything they miss is still in the bell.
-- Notifications: saving a setting, forgetting a memory, Undo and installing a skill show a short toast and no longer add bell entries. Repeats fold into one entry with a count, and an update you have already seen is not announced again until a newer one arrives.
+- Notifications: saving a setting, forgetting a memory, Undo and installing a skill show a short toast and no longer add bell entries. Repeats fold into one entry with a count, and the same update is listed once however often it is found.
 - Notifications: the bell keeps its entries and unread number across a restart, gains Mark all read, and the tray tooltip shows the same number. A failed reply or automation stays on screen until dismissed.

@@ -93,7 +93,7 @@ describe("toast model", () => {
   it("a keyed notice the user has seen never raises its toast again", () => {
     let notices = pushNotice(NO_NOTICES, "error", "Printer offline", 0, { dedupKey: "printer:offline" });
     let state = dismissToast(syncToasts(NO_TOASTS, notices), 1);
-    notices = markSeen(notices);
+    notices = markSeen(notices, notices.items.map((n) => n.id));
     for (const hour of [2, 4]) {
       notices = pushNotice(notices, "error", "Printer offline", hour * 3_600_000, { dedupKey: "printer:offline" });
       state = syncToasts(state, notices);
