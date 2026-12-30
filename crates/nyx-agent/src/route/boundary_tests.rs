@@ -124,7 +124,7 @@ fn the_router_climbs_at_the_next_boundary_not_mid_run() {
         model: "grok-4.3",
         episode: ep,
         session: s,
-        text: "explain how the config loader works",
+        text: "fix the bug in src/queue.rs",
         needs_tools: true,
         ..RouteCall::default()
     };

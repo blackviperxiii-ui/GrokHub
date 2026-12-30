@@ -156,6 +156,7 @@ pub(super) struct Picked {
     pub(super) model: String,
     effort: Option<String>,
     pub(super) rules: Vec<String>,
+    pub(super) no_route: bool,
 }
 
 impl Picked {
@@ -195,6 +196,7 @@ pub(super) fn pick(
         model: d.route.model,
         effort: d.route.effort,
         rules: d.route.rule_ids,
+        no_route: d.route.no_route,
     }
 }
 
@@ -248,7 +250,8 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
         assert_eq!(p.effort.as_deref(), Some("high"));
     }
     let hi = pick(&dir, false, "m-claude-hi", "hi", 800, false);
-    assert_eq!(hi.model, "anthropic/claude-haiku-5.5", "{:?}", hi.rules);
+    assert!(hi.no_route, "{:?}", hi.rules);
+    assert!(hi.has("casual:needs_local"), "{:?}", hi.rules);
     let story = pick(
         &dir,
         false,
@@ -257,16 +260,13 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
         900,
         false,
     );
-    assert_eq!(
-        story.model, "anthropic/claude-haiku-5.5",
-        "{:?}",
-        story.rules
-    );
+    assert!(story.no_route, "{:?}", story.rules);
+    assert!(story.has("casual:needs_local"), "{:?}", story.rules);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
+fn a_loaded_device_model_takes_fitting_work_and_hard_asks_still_leave() {
     let dir = setup("m-warm", true, false, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _on = ForceOn::with(Some(Arc::new(Rt)));
@@ -300,29 +300,37 @@ fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
         story.model,
         story.rules
     );
-    // Research and code investigation never take the device model, even
-    // while it is loaded, and each records why it went online.
-    for (label, text, rule) in [
+    // Fitting research, debug, multi-file code and plans stay on the loaded
+    // device model. Design is hard and still leaves.
+    for (label, text) in [
         (
             "m-warm-research",
             "What are the patch notes for today's update?",
-            "route:research_online",
         ),
         (
             "m-warm-debug",
             "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable",
-            "route:code_online",
         ),
         (
             "m-warm-multi",
             "Rename the Config struct across every file in the crate and update all the call sites",
-            "route:code_online",
         ),
         (
             "m-warm-plan",
             "Make me a plan to get to Diamond in ranked this season, step by step",
-            "route:code_online",
         ),
+        ("m-warm-typo", "fix the typo on line 3 of README.md"),
+    ] {
+        let p = pick(&dir, true, label, text, 2_000, false);
+        assert!(
+            local::is_local(&p.model),
+            "{text}: {} {:?}",
+            p.model,
+            p.rules
+        );
+    }
+    for (label, text, rule) in [
+        ("m-warm-design", DESIGN, "route:code_online"),
         ("m-warm-design-rule", DESIGN, "route:code_online"),
     ] {
         let p = pick(&dir, true, label, text, 2_000, false);
@@ -333,27 +341,29 @@ fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
             p.rules
         );
         assert!(p.has(rule), "{text}: {:?}", p.rules);
-        assert!(!p.has("size:warm_local"), "{text}: {:?}", p.rules);
     }
-    for (label, text) in [
-        ("m-warm-design", DESIGN),
-        ("m-warm-proof", PROOF),
-        (
-            "m-warm-hard",
-            "think hard: which sorting algorithm should I use for nearly sorted data?",
-        ),
-        ("m-warm-typo", "fix the typo on line 3 of README.md"),
-    ] {
-        let p = pick(&dir, true, label, text, 2_000, false);
-        assert!(
-            p.model.starts_with("grok-"),
-            "{text}: {} {:?}",
-            p.model,
-            p.rules
-        );
-    }
-    // The device can't see the picture, so the warm default doesn't apply
-    // and nothing says the picture moved the turn.
+    let hard = pick(
+        &dir,
+        true,
+        "m-warm-hard",
+        "Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool",
+        2_000,
+        false,
+    );
+    assert!(
+        hard.model.starts_with("grok-"),
+        "{} {:?}",
+        hard.model,
+        hard.rules
+    );
+    let proof = pick(&dir, true, "m-warm-proof", PROOF, 2_000, false);
+    assert!(
+        local::is_local(&proof.model),
+        "a fitting proof stays on the warm device model: {} {:?}",
+        proof.model,
+        proof.rules
+    );
+    // Casual chat stays here even when the device can't see the picture.
     let pic = pick(
         &dir,
         true,
@@ -362,9 +372,8 @@ fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
         2_000,
         true,
     );
-    assert!(pic.model.starts_with("grok-"), "{:?}", pic.rules);
-    assert!(!pic.has("local:no_vision"), "{:?}", pic.rules);
-    // A long paste stays on the plan.
+    assert!(local::is_local(&pic.model), "{:?}", pic.rules);
+    // Casual chat stays here even when the paste is long.
     let long = pick(
         &dir,
         true,
@@ -373,7 +382,7 @@ fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
         70_000,
         false,
     );
-    assert!(long.model.starts_with("grok-"), "{:?}", long.rules);
+    assert!(local::is_local(&long.model), "{:?}", long.rules);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -382,11 +391,11 @@ fn without_a_loaded_device_model_light_chat_stays_on_the_plan() {
     let dir = setup("m-cold", true, false, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let p = pick(&dir, true, "m-cold-hi", "hi", 800, false);
-    assert!(p.model.starts_with("grok-"), "{:?}", p.rules);
+    // Casual chat never leaves. Listing a local model is not enough when the
+    // runtime is off, so the turn pauses instead of going to the plan.
+    assert!(p.no_route, "{:?}", p.rules);
+    assert!(p.has("casual:needs_local"), "{:?}", p.rules);
     assert!(!p.has("size:warm_local"), "{:?}", p.rules);
-    // Router 5/9: with no device model loaded, light chat records that it
-    // went online.
-    assert!(p.has("route:light_chat_online"), "{:?}", p.rules);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -156,14 +156,12 @@ fn here(route: &Route, model: &str) {
     );
 }
 
-/// The reply came from the cloud, and its footer names `reason`.
+/// Casual chat paused instead of leaving this computer.
 #[track_caller]
-fn away(route: &Route, reason: &str) {
-    assert!(!route.no_route, "{:?}", route.rule_ids);
-    assert_ne!(route.provider, "local", "{:?}", route.rule_ids);
-    assert_eq!(
-        route_mode::reason_code(&route.rule_ids, false),
-        reason,
+fn held(route: &Route, rule: &str) {
+    assert!(route.no_route, "{:?}", route.rule_ids);
+    assert!(
+        route.rule_ids.iter().any(|r| r == rule),
         "{:?}",
         route.rule_ids
     );
@@ -226,6 +224,7 @@ fn both_reported_messages_stay_here_cold_and_warm() {
 fn a_computer_that_was_never_profiled_still_answers_casual_chat() {
     let chat = Chat::new("lf-unprofiled", &[GENERAL]);
     drop(PlanForTests::set(plan(HardwareTier::Tier1)));
+    super::hardware_profiler::forget_live_for_tests();
     assert!(super::hardware_profiler::current().is_none());
     let _cold = cold_device();
     here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), GENERAL);
@@ -247,10 +246,9 @@ fn keep_local_on_a_coder_keeps_the_next_casual_turn_here_too() {
         // Code has the model, so this turn went to the cloud.
         let _code = CodeSessionGuard::set("lf-keep-code");
         local_sidecar::set_holder(SidecarHolder::Code);
-        away(&chat.route(&long(1, POKING)), "local:busy_code");
+        held(&chat.route(&long(1, POKING)), "chat:code_holds_local");
         local_sidecar::clear_holder();
     }
-    assert!(live::session_model(&chat.session).is_some());
     route_mode::note_override(&chat.dir, &chat.session, TurnOverride::KeepLocal).unwrap();
     assert_eq!(live::session_model(&chat.session), None);
 
@@ -296,7 +294,7 @@ fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
 }
 
 #[test]
-fn an_ask_that_needs_more_than_the_window_leaves_and_says_so() {
+fn an_ask_that_needs_more_than_the_window_stays_on_this_computer() {
     let chat = Chat::new("lf-needs-all", &[GENERAL]);
     let _cold = cold_device();
     for (turn, ask) in [
@@ -312,7 +310,7 @@ fn an_ask_that_needs_more_than_the_window_leaves_and_says_so() {
             request: Some(&sent),
             ..chat.say(turn, &ask)
         };
-        away(&chat.route(&call), "stage2:context");
+        here(&chat.route(&call), GENERAL);
     }
 }
 
@@ -340,9 +338,9 @@ fn any_installed_model_takes_casual_chat() {
 fn with_no_local_model_the_footer_says_so() {
     let chat = Chat::new("lf-none", &[]);
     let _off = ForceOn::with(None);
-    away(
+    held(
         &chat.route(&chat.say(1, HOWS_YOUR_DAY)),
-        "local:none_installed",
+        live::CASUAL_NEEDS_LOCAL,
     );
 }
 
