@@ -38,7 +38,8 @@ async function findPrinter(model: string): Promise<PrinterLink> {
 }
 
 /** Follows the printer that matches `model` while the page is shown. One that
- * doesn't answer is asked less and less often. */
+ * doesn't answer is asked less and less often. Hidden windows pause the timer
+ * and check at once when the page is shown again. */
 export function usePrinterLink(model: string): PrinterLink {
   const [link, setLink] = useState<{ model: string; link: PrinterLink } | null>(null);
   const changes = usePrintLabChanges("printers", "prints");
@@ -47,22 +48,49 @@ export function usePrinterLink(model: string): PrinterLink {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let known: string | null = null;
     let failures = 0;
+    let pausedByHide = document.hidden;
+    let generation = 0;
+    const clearTimer = () => {
+      clearTimeout(timer);
+      timer = undefined;
+    };
     const poll = async () => {
-      if (!document.hidden) {
-        const next = await (known === null ? findPrinter(model) : answers(known).then((t) => linkTo(known!, t)))
-          .catch((): PrinterLink => ({ kind: "unmatched" }));
-        if (!live) return;
-        failures = next.kind === "online" ? 0 : failures + 1;
-        // One that was off may come back as another model, so look at all again.
-        known = next.kind === "online" ? next.name : null;
-        setLink({ model, link: next });
+      if (!live || document.hidden) return;
+      const mine = ++generation;
+      clearTimer();
+      const next = await (known === null ? findPrinter(model) : answers(known).then((t) => linkTo(known!, t)))
+        .catch((): PrinterLink => ({ kind: "unmatched" }));
+      if (!live || mine !== generation) return;
+      failures = next.kind === "online" ? 0 : failures + 1;
+      // One that was off may come back as another model, so look at all again.
+      known = next.kind === "online" ? next.name : null;
+      setLink({ model, link: next });
+      if (document.hidden) {
+        pausedByHide = true;
+        return;
       }
       timer = setTimeout(() => void poll(), nextPollMs(LINK_POLL_MS, failures));
     };
-    void poll();
+    function onVisibility() {
+      if (!live) return;
+      if (document.hidden) {
+        pausedByHide = true;
+        clearTimer();
+        return;
+      }
+      if (pausedByHide) {
+        pausedByHide = false;
+        failures = 0;
+        void poll();
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    if (document.hidden) pausedByHide = true;
+    else void poll();
     return () => {
       live = false;
-      clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [model, changes]);
   return link?.model === model ? link.link : CHECKING;

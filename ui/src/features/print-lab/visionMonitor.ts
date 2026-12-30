@@ -6,13 +6,64 @@ import { captureVisionSnapshot } from "./CameraFeed";
 
 export const VISION_INTERVAL_MS = 10_000;
 
-export type VisionModel = "Qwen3-VL-8B-Instruct-GGUF" | "Qwen3.6-35B-A3B-GGUF";
-
 export interface VisionConfig {
   enabled: boolean;
   obicoPort: number;
   dockerBridge: boolean;
-  vlm: { model: VisionModel; port: number } | null;
+  vlm: { model: string; port: number } | null;
+}
+
+/** What the user last chose for one printer. */
+export interface VisionSettings {
+  obicoPort: number;
+  dockerBridge: boolean;
+  /** An installed model's name, or "" for no second opinion. */
+  model: string;
+  modelPort: number;
+}
+
+const SETTINGS_KEY = "print-lab-vision-guard";
+const DEFAULT_SETTINGS: VisionSettings = { obicoPort: 3333, dockerBridge: false, model: "", modelPort: 8080 };
+
+export function validPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/** Every printer's saved entry. A bad or missing value reads as none saved. */
+function savedSettings(): Record<string, unknown> {
+  try {
+    const all: unknown = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
+    return typeof all === "object" && all !== null && !Array.isArray(all) ? { ...all } : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadVisionSettings(printer: string): VisionSettings {
+  const all = savedSettings();
+  const entry = Object.hasOwn(all, printer) ? all[printer] : null;
+  if (typeof entry !== "object" || entry === null) return { ...DEFAULT_SETTINGS };
+  const saved: Partial<Record<keyof VisionSettings, unknown>> = entry;
+  return {
+    obicoPort: validPort(saved.obicoPort) ? saved.obicoPort : DEFAULT_SETTINGS.obicoPort,
+    dockerBridge: saved.dockerBridge === true,
+    model: typeof saved.model === "string" ? saved.model : "",
+    modelPort: validPort(saved.modelPort) ? saved.modelPort : DEFAULT_SETTINGS.modelPort,
+  };
+}
+
+export function saveVisionSettings(printer: string, change: Partial<VisionSettings>) {
+  const next = { ...loadVisionSettings(printer), ...change };
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...savedSettings(), [printer]: next }));
+  } catch {
+    // Without storage the choice still holds until this page closes.
+  }
+}
+
+/** The names of the vision models installed on this computer. */
+export function visionModels(): Promise<string[]> {
+  return call("print_lab_vision_models");
 }
 
 export interface VisionVerdict {

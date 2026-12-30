@@ -2138,7 +2138,8 @@ fn halot_workspace_uploads_each_resin_format_with_progress() {
         .unwrap();
         assert_eq!(fake.count("START_FILE"), 0);
         let mut progress = Vec::new();
-        let outcome = draft.run(halot_confirmed(), &mut |sent, total| {
+        // The click is the approval: nothing is ticked for an upload on its own.
+        let outcome = draft.run(HalotConfirmation::default(), &mut |sent, total| {
             progress.push((sent, total))
         });
         assert!(outcome.uploaded, "{name}: {:?}", outcome.error);

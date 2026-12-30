@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use nyx_agent::route::{local_sidecar, local_vision};
 use nyx_core::creality::Target;
+use nyx_core::gguf::split_shard_paths;
+use nyx_core::local_discover::{self, FoundModel, Source};
 use nyx_core::print_alerts::vision::{VisionConfig, VisionGuard, VisionJob, VisionStatus};
 use tauri::State;
 
@@ -111,6 +114,64 @@ fn frame(
         return Err(ENDED.into());
     }
     result
+}
+
+/// The name a model goes by: its Ollama tag, or its file name without `.gguf`
+/// and the part number of a split model.
+fn model_name(source: Source, name: &str) -> String {
+    if source == Source::Ollama {
+        return name.to_string();
+    }
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = match file.char_indices().rev().nth(4) {
+        Some((dot, _)) if file[dot..].eq_ignore_ascii_case(".gguf") => &file[..dot],
+        _ => file,
+    };
+    if split_shard_paths(Path::new(file)).is_some() {
+        // `-00001-of-00003`
+        return stem[..stem.len() - 15].to_string();
+    }
+    stem.to_string()
+}
+
+/// The names of the models in `found` that can read pictures.
+fn vision_names(found: &[FoundModel]) -> Vec<String> {
+    let mut names: Vec<String> = found
+        .iter()
+        .filter(|f| f.blocked.is_none() && !local_sidecar::helper_gguf(&f.path))
+        .filter(|f| {
+            // A split model counts once, by its first part.
+            split_shard_paths(&f.path).is_none_or(|all| all.first() == Some(&f.path))
+        })
+        .filter(|f| f.vision || local_vision::projector_for(&f.path).is_ok())
+        .map(|f| model_name(f.source, &f.name))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
+}
+
+/// The vision models installed on this computer: this app's downloads, files
+/// added in Settings, LM Studio's and Ollama's. Reads the disk only.
+fn installed_models(dir: &Path) -> Vec<String> {
+    let dirs = crate::local_ai::model_dirs(dir);
+    let ollama = std::env::var("OLLAMA_MODELS").ok();
+    let mut found = match nyx_core::paths::user_home() {
+        Some(home) => local_discover::discover(&home, ollama.as_deref(), &dirs),
+        None => local_discover::scan_folders(&dirs, Source::Folder),
+    };
+    let own = local_sidecar::own_files(dir);
+    found.extend(own.iter().filter_map(|p| local_discover::added_file(p)));
+    vision_names(&found)
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_vision_models(
+    state: State<'_, ShellState>,
+) -> Result<Vec<String>, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    crate::off_main(move || installed_models(&dir)).await
 }
 
 #[tauri::command]
