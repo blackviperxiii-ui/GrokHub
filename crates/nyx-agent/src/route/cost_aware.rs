@@ -690,8 +690,6 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
                 go(Lane::Local, Some(Reason::LocalWarm))
             } else if free(true) {
                 go(Lane::FreeCloud, Some(Reason::FreeLocalCold))
-            } else if i.paid {
-                beyond()
             } else {
                 go(Lane::Local, Some(Reason::LocalWarm))
             }

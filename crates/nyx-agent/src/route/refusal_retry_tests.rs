@@ -332,6 +332,120 @@ fn a_failed_local_retry_ends_on_the_refusal_logged_against_the_online_model() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A local model that streams `says` a piece at a time, then ends or, with
+/// `fails`, breaks.
+struct StreamingRt {
+    says: &'static [&'static str],
+    fails: bool,
+}
+
+impl LocalRuntime for StreamingRt {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.3 }))
+    }
+    fn chat_tools_stream(
+        &self,
+        _: &ResponsesRequest,
+        _: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, String> {
+        for piece in self.says {
+            on_event(StreamEvent::TextDelta((*piece).into()));
+        }
+        if self.fails {
+            return Err("the sidecar stopped".into());
+        }
+        Ok(TurnOutput {
+            text: self.says.concat(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// One refused turn answered by `rt`: the result, what the chat ended up
+/// with, and its text after each event that changed it.
+fn refused_then(
+    label: &str,
+    rt: StreamingRt,
+) -> (Result<TurnOutput, ClientError>, Seen, Vec<String>) {
+    let dir = crate::harness::test_dir(label);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    nyx_core::model_registry::store::save_registry(&dir, &registry()).unwrap();
+    let _local = ForceOn::with(Some(Arc::new(rt)));
+    let _on = Switch::set(true);
+    let _turn = super::escalate::TurnScope::begin(label);
+    let mut seen = Seen::default();
+    let mut steps = Vec::new();
+    let out = super::live::stream_routed(
+        &refuses(REFUSAL_TEXT),
+        &request(label),
+        &CancelToken::new(),
+        &mut |ev| {
+            match ev {
+                StreamEvent::TextDelta(t) => seen.text.push_str(&t),
+                StreamEvent::DraftDropped => {
+                    seen.dropped += 1;
+                    seen.text.clear();
+                }
+                _ => return,
+            }
+            steps.push(seen.text.clone());
+        },
+        "chat:default",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    (out, seen, steps)
+}
+
+#[test]
+fn a_streamed_local_answer_replaces_the_refusal_as_it_starts() {
+    let (out, seen, steps) = refused_then(
+        "refusal-local-retry-streams",
+        StreamingRt {
+            says: &["Here is ", "the story ", "you asked for."],
+            fails: false,
+        },
+    );
+    assert_eq!(out.expect("the local model answers").text, LOCAL_ANSWER);
+    assert_eq!(seen.text, LOCAL_ANSWER);
+    assert_eq!(seen.dropped, 1);
+    assert_eq!(
+        steps,
+        [
+            REFUSAL_TEXT,
+            "",
+            "Here is ",
+            "Here is the story ",
+            LOCAL_ANSWER
+        ]
+    );
+}
+
+#[test]
+fn a_local_answer_that_breaks_off_puts_the_refusal_back() {
+    let (out, seen, steps) = refused_then(
+        "refusal-local-retry-breaks",
+        StreamingRt {
+            says: &["Here is "],
+            fails: true,
+        },
+    );
+    assert_eq!(
+        out.unwrap_err(),
+        ClientError::Refused {
+            message: "it gave its safety rules as the reason".into()
+        }
+    );
+    assert_eq!(seen.text, REFUSAL_TEXT);
+    assert_eq!(steps, [REFUSAL_TEXT, "", "Here is ", "", REFUSAL_TEXT]);
+}
+
 #[test]
 fn a_refusal_outside_a_running_task_keeps_no_hold_or_no_local_note() {
     let dir = crate::harness::test_dir("refusal-local-retry-unscoped");

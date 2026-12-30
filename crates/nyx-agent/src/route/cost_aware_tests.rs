@@ -149,10 +149,10 @@ fn every_kind_of_task_takes_the_cheapest_lane_on_every_tier() {
                                 Some((Lane::FreeCloud, "cost:free_local_cold"))
                             }
                             (_, false, true, _) => Some((Lane::FreeCloud, "cost:free_local_limit")),
-                            (_, _, false, true) => Some((Lane::Frontier, "")),
-                            (LocalModel::Cold, true, false, false) => {
+                            (LocalModel::Cold, true, false, _) => {
                                 Some((Lane::Local, "cost:local_warm"))
                             }
+                            (_, _, false, true) => Some((Lane::Frontier, "")),
                             (LocalModel::Unavailable, _, false, false) => None,
                             (_, false, false, false) => Some((Lane::Local, "cost:strongest_local")),
                         };
@@ -347,18 +347,73 @@ fn a_spent_day_a_full_minute_and_a_402_fall_through_to_the_next_lane() {
     for day in [day(50, 50), day(1_000, 1_000), full_minute, owes] {
         let quota = Quota::of(&day, 1_000);
         let bar = task.bar(GLM, |_| 0);
-        let i = Input {
-            local: local(&task, HardwareTier::Tier2, LocalModel::Cold),
+        let away = Input {
             free: Some(Free { bar, quota }),
             ..input(&task)
         };
         assert_eq!(
-            went(i),
+            went(away),
             Some((Lane::Frontier, "cost:frontier_free_quota")),
             "{day:?}"
         );
-        let unpaid = went(Input { paid: false, ..i });
-        assert_eq!(unpaid, Some((Lane::Local, "cost:local_warm")), "{day:?}");
+        for paid in [true, false] {
+            let cold = went(Input {
+                local: local(&task, HardwareTier::Tier2, LocalModel::Cold),
+                paid,
+                ..away
+            });
+            assert_eq!(cold, Some((Lane::Local, "cost:local_warm")), "{day:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cold_local_model_that_fits_goes_before_a_paid_one() {
+    let task = task(TaskClass::Chat);
+    let cold = Input {
+        local: local(&task, HardwareTier::Tier2, LocalModel::Cold),
+        ..input(&task)
+    };
+    // The free lane is still first while it is open.
+    assert_eq!(went(cold), Some((Lane::FreeCloud, "cost:free_local_cold")));
+    let off = Input {
+        free_on: false,
+        ..cold
+    };
+    let no_key = Input { free: None, ..cold };
+    let too_steep_for_free = Input {
+        free: Some(Free {
+            bar: 10,
+            quota: quota(0, 50),
+        }),
+        ..cold
+    };
+    for i in [off, no_key, too_steep_for_free] {
+        assert_eq!(went(i), Some((Lane::Local, "cost:local_warm")));
+    }
+    // A high-stakes task, a busy computer and one too small still go to paid.
+    let hard = Task {
+        hard: true,
+        ..task.clone()
+    };
+    assert_eq!(
+        went(Input { task: &hard, ..off }),
+        Some((Lane::Frontier, "cost:frontier_hard"))
+    );
+    for local in [
+        Local {
+            busy: true,
+            ..off.local
+        },
+        Local {
+            fits: false,
+            ..off.local
+        },
+    ] {
+        assert_eq!(
+            went(Input { local, ..off }),
+            Some((Lane::Frontier, "cost:free_disabled"))
+        );
     }
 }
 

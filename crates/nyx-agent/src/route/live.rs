@@ -2058,9 +2058,12 @@ fn decide_inspect_inner(
             .filter(|m| task.bar(m, shift) >= task.score)
             .cloned()
             .collect();
+        // A model of its own, or a paired computer's GPU standing in for one.
+        let has_model =
+            super::local::installed() || super::fleet_compute::client_should_use_fleet_gpu();
         let local = Local::read(
             stage,
-            input.local.enabled,
+            input.local.enabled && has_model,
             warm,
             off_device || (code_holds_local && chat_online_first),
         );
@@ -2144,11 +2147,7 @@ fn decide_inspect_inner(
                     routed = true;
                 }
             }
-            Some(c)
-                if c.lane == Lane::Local
-                    && !is_local(&route)
-                    && (free_on || matches!(pin, Pin::LeftFree(_))) =>
-            {
+            Some(c) if c.lane == Lane::Local && !is_local(&route) => {
                 // Nothing is loaded yet, so the router looks at this computer
                 // alone: its pick of the installed models, started for this.
                 let mut here = (*reg).clone();
@@ -2172,7 +2171,7 @@ fn decide_inspect_inner(
                 }
             }
             Some(c) if c.lane == Lane::Frontier => {
-                let free_or_here = is_free(&route) || (is_local(&route) && free_on);
+                let free_or_here = is_free(&route) || is_local(&route);
                 if let Some(paid_route) = paid_route.filter(|_| free_or_here || route.no_route) {
                     route = paid_route;
                     if stage.is_some_and(|v| v.side == Side::Local) {
@@ -4113,6 +4112,9 @@ pub(crate) fn stream_routed_for_turn(
             }
             let mut fleet_streamed = false;
             let mut thought_streamed = false;
+            // The refusal still on screen: it leaves as this computer's first
+            // words show, so they neither follow it nor go with it.
+            let mut drop_refusal = refused.as_ref().is_some_and(|r| r.streamed);
             // Light chat on a loaded heavy home must still be free to step
             // down to the small warm model (start-light-work-up).
             let step_out =
@@ -4127,13 +4129,25 @@ pub(crate) fn stream_routed_for_turn(
                     Some(ev) => {
                         fleet_streamed |= matches!(ev, StreamEvent::TextDelta(_));
                         thought_streamed |= matches!(ev, StreamEvent::ReasoningDelta(_));
-                        super::adult::guard(&mut reply, &mut *sink, ev);
+                        super::adult::guard(
+                            &mut reply,
+                            &mut |ev| {
+                                if matches!(ev, StreamEvent::TextDelta(_))
+                                    && std::mem::take(&mut drop_refusal)
+                                {
+                                    sink(StreamEvent::DraftDropped);
+                                }
+                                sink(ev);
+                            },
+                            ev,
+                        );
                     }
                 });
             let step_out = match (step_out, refused.take()) {
-                // The local model answered: the refusal's text leaves the chat.
-                (Ok(turn), Some(r)) => {
-                    if r.streamed {
+                // The local model answered without showing a word yet: the
+                // refusal's text leaves the chat now.
+                (Ok(turn), Some(_)) => {
+                    if drop_refusal {
                         sink(StreamEvent::DraftDropped);
                     }
                     Ok(turn)
@@ -4143,7 +4157,16 @@ pub(crate) fn stream_routed_for_turn(
                 // error is logged against the local model.
                 (Err(e), Some(r)) if !matches!(e, ClientError::Cancelled) => {
                     failed_hops.push((active_model.clone(), e, started.elapsed()));
-                    reply = r.guard;
+                    if r.streamed && !drop_refusal {
+                        // It broke off after its first words: they make way
+                        // for the refusal again.
+                        sink(StreamEvent::DraftDropped);
+                        reply = nyx_core::adult_guard::ReplyGuard::default();
+                        let text = StreamEvent::TextDelta(r.guard.shown());
+                        super::adult::guard(&mut reply, &mut *sink, text);
+                    } else {
+                        reply = r.guard;
+                    }
                     active_model = r.model;
                     active_on_device = false;
                     active_on_provider = r.on_provider;
