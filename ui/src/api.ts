@@ -2149,6 +2149,9 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** A weather alert still in force: it stays on top even when it was posted
+   * on an earlier day. Absent from an older backend, which reads as false. */
+  weatherAlertActive?: boolean;
   /** Details for a card in the 3D Prints section. */
   print3d?: PulsePrint;
 }
@@ -2315,7 +2318,10 @@ export interface FixView {
 
 export interface PulsePage {
   feed: PulsePost[];
-  /** How many of `feed` are today's set; "That's all for today" follows them. */
+  /** How many of `feed` are the backend's curated selection, the posts that
+   * ranking put first. Not a calendar day: the Pulse view and the Chat
+   * sidebar group by each post's `createdAt` in the viewer's time zone
+   * (`groupPulseByLocalDay`) and place "That's all for today" from that. */
   today: number;
   /** What the feed writer's last run did, shown on an empty feed. */
   note: string;
