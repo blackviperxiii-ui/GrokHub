@@ -775,9 +775,9 @@ mod tests {
             model: "grok-4.7",
             episode: "ep-ub-1",
             session: "s-ub-1",
-            // A coding ask: light chat would go to the warm device by
-            // default, and this test is about the bench, not that rule.
-            text: "rename the routing helper in route.rs",
+            // Debugging stays online even with a device model, so this test
+            // is about the bench and not the local-first rule.
+            text: "fix the bug in src/queue.rs",
             ..super::super::live::RouteCall::default()
         };
 

@@ -206,8 +206,8 @@ impl AskRead {
 }
 
 impl AskKind {
-    /// Research needs the web, and code investigation and orchestration
-    /// need the stronger model: these never go to a device model.
+    /// Research, debugging, multi-file code, plans and designs. The live
+    /// router still keeps a fitting local model first; hard work leaves.
     pub fn online_only(self) -> bool {
         matches!(
             self,

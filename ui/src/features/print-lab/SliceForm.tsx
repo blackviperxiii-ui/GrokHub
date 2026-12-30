@@ -611,7 +611,11 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
             Snap-off brim, for tall or narrow parts
           </label>
           <SettingSource setting={stateOf("brimType")} onRevert={live.revert} />
-          <p className="slice-note" id={`${hintId}-brim`}>A thin edge on the bed that keeps corners from lifting.</p>
+          <p className="slice-note" id={`${hintId}-brim`}>
+            {live.session?.analysis?.joints.articulated && useBrim
+              ? "A brim can fuse the moving parts of this model. The gaps stay open without it."
+              : "A thin edge on the bed that keeps corners from lifting."}
+          </p>
         </div>
         {live.session?.capabilities?.hasCalibrationToggle !== false && (
           <div className="simple-check">

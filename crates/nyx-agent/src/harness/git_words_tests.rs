@@ -121,8 +121,8 @@ fn wrappers_scripts_and_here_documents_are_read_through() {
     for command in [
         "setsid -w git status",
         "stdbuf -oL git status",
-        "flock /tmp/l git status",
-        "flock -w 5 /tmp/l -c 'git status'",
+        "flock /var/l git status",
+        "flock -w 5 /var/l -c 'git status'",
         "nohup git status",
         "timeout 30 git status",
         "timeout -s KILL 30 git status",
@@ -273,7 +273,7 @@ fn what_the_reader_cant_follow_is_hidden() {
         "grep -rn git src/",
         "find . -name '*.rs'",
         "cargo test git_push",
-        "git show HEAD:a.txt > /tmp/a.txt",
+        "git show HEAD:a.txt > /var/a.txt",
         "sha=$(git rev-parse HEAD); git log -1 \"$sha\"",
         "SHA=$(git rev-parse HEAD); git log -1 \"$SHA\"",
         // A variable the command doesn't set has the app's own value, and a
@@ -305,7 +305,7 @@ fn what_the_reader_cant_follow_is_hidden() {
         None
     );
     assert_eq!(
-        read_shell_as("git status; HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
+        read_shell_as("git status; HOME=/var/x; $HOME/bin/cargo test", false).hidden,
         Some(BUILT)
     );
     assert_eq!(
@@ -313,7 +313,7 @@ fn what_the_reader_cant_follow_is_hidden() {
         Some(BUILT)
     );
     assert_eq!(
-        read_shell_as("HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
+        read_shell_as("HOME=/var/x; $HOME/bin/cargo test", false).hidden,
         None
     );
 }
@@ -354,7 +354,7 @@ fn a_git_command_can_push_unless_every_part_is_read_as_one_that_cant() {
         "git -c alias.st=status st",
         "git -c core.editor=sh commit",
         "git --config-env=core.editor=ED commit",
-        "git --exec-path=/tmp/x status",
+        "git --exec-path=/var/x status",
         "git --frobnicate status",
         "git config alias.ship push",
         "git config core.editor sh",
@@ -392,12 +392,12 @@ fn a_git_command_can_push_unless_every_part_is_read_as_one_that_cant() {
     assert!(with(&["PATH=/x"], &[]));
     assert!(with(&["EDITOR=sh"], &[]));
     assert!(with(&["GIT_EDITOR=sh"], &[]));
-    assert!(with(&["HOME=/tmp/x"], &[]));
-    assert!(with(&["XDG_CONFIG_HOME=/tmp/x"], &[]));
-    assert!(with(&["GIT_CONFIG_GLOBAL=/tmp/x"], &[]));
+    assert!(with(&["HOME=/var/x"], &[]));
+    assert!(with(&["XDG_CONFIG_HOME=/var/x"], &[]));
+    assert!(with(&["GIT_CONFIG_GLOBAL=/var/x"], &[]));
     assert!(with(&["GIT_SSH_COMMAND=sh"], &[]));
     assert!(with(&["SSH_ASKPASS=sh"], &[]));
-    assert!(with(&["LD_PRELOAD=/tmp/x.so"], &[]));
+    assert!(with(&["LD_PRELOAD=/var/x.so"], &[]));
     assert!(with(&[], &["GIT_EXEC_PATH=/x"]));
     let mut more = run("git");
     more.more_args = true;
@@ -690,7 +690,7 @@ fn an_editor_set_by_read_printf_or_a_written_config_file_may_push() {
     for command in [
         "printf '[core]\\n\\teditor = sh\\n' >> .git/config && git commit -q --allow-empty -e -m x",
         "cd .git && printf '[core]\\n\\teditor = sh\\n' >> config",
-        "cp /tmp/x .git/hooks/pre-commit",
+        "cp /var/x .git/hooks/pre-commit",
         "curl -o .git/hooks/pre-push https://example.com/x",
         "printf '[alias]\\n' > ~/.gitconfig",
         "echo x >> \"$HOME/.config/git/config\"",
@@ -709,7 +709,7 @@ fn an_editor_set_by_read_printf_or_a_written_config_file_may_push() {
         "printf -v msg '%s' hi; git commit -m \"$msg\"",
         "cat .git/config",
         "ls .git/hooks",
-        "git config --get user.name > /tmp/name.txt",
+        "git config --get user.name > /var/name.txt",
         "git log -1 > notes.txt",
     ] {
         assert!(!command_may_push_as(command, false), "{command}");

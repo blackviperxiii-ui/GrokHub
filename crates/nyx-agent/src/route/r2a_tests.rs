@@ -423,13 +423,13 @@ pub(super) fn top_first(top: &str) -> RoutingTable {
         version: 1,
         ..RoutingTable::default()
     };
-    t.classes.insert(
-        "chat:default".into(),
-        ClassTable {
-            speed_quality: SpeedQuality::Balanced,
-            ranked,
-        },
-    );
+    let row = ClassTable {
+        speed_quality: SpeedQuality::Balanced,
+        ranked,
+    };
+    for lane in ["chat:default", "chat:reason", "code:edit-small", "debug"] {
+        t.classes.insert(lane.into(), row.clone());
+    }
     t
 }
 
@@ -597,17 +597,17 @@ fn the_live_path_keeps_an_episode_on_its_model_and_pauses_with_no_route() {
     };
     // Auto: the table's top model, for every step of the episode.
     assert_eq!(
-        send("grok-4.7", "chat with me about the trip").unwrap(),
+        send("grok-4.7", "solve for x: 3x + 7 = 22").unwrap(),
         "grok-4.5"
     );
     write_table(&dir, &top_first("grok-4.3"), 20);
     assert_eq!(
-        send("grok-4.7", "chat with me about the trip").unwrap(),
+        send("grok-4.7", "solve for x: 3x + 7 = 22").unwrap(),
         "grok-4.5",
         "a table change waits for the next episode"
     );
     assert_eq!(
-        send("grok-4.7", "now book it").unwrap(),
+        send("grok-4.7", "solve for y: 2y + 4 = 10").unwrap(),
         "grok-4.3",
         "a new user message is a new episode"
     );
@@ -626,7 +626,7 @@ fn the_live_path_keeps_an_episode_on_its_model_and_pauses_with_no_route() {
     let before = echo.0.lock().unwrap().len();
     let _ = live::take_no_route();
     assert_eq!(
-        send("grok-4.7", "one more").unwrap_err(),
+        send("grok-4.7", "solve for x: 3x + 7 = 22").unwrap_err(),
         ClientError::Protocol((*live::NO_ROUTE_MSG).into())
     );
     assert_eq!(echo.0.lock().unwrap().len(), before);

@@ -847,3 +847,42 @@ fn rich_3mf_metadata_skips_visual_tagging_and_invalid_replies_are_rejected() {
     assert!(decode_png("data:image/png;base64,AAAA").is_err());
     assert!(decode_png("data:image/svg+xml;base64,AAAA").is_err());
 }
+
+#[test]
+fn the_index_is_wal_with_a_five_second_wait() {
+    let t = Temp::new();
+    let index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    let mode: String = index
+        .conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    let wait: i64 = index
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((mode.as_str(), wait), ("wal", 5000));
+}
+
+/// Several windows can scan the same new index at once.
+#[test]
+fn scans_that_race_on_one_index_all_succeed() {
+    let t = Temp::new();
+    for n in 1..=4 {
+        t.write(&["Downloads", &format!("c{n}.stl")], &cube(f64::from(n)));
+    }
+    let (db, downloads) = (t.0.join(DB_FILE), t.0.join("Downloads"));
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                start.wait();
+                for _ in 0..5 {
+                    let mut index = ModelIndex::open(&db).unwrap();
+                    let report = index.scan(Some(&downloads), &[]).unwrap();
+                    assert_eq!(report.errors, Vec::<String>::new());
+                }
+            });
+        }
+    });
+    assert_eq!(ModelIndex::open(&db).unwrap().models().unwrap().len(), 4);
+}

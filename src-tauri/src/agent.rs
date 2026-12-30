@@ -17,6 +17,29 @@ use nyx_agent::{
 use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
+/// Casual chat in a Claude-plan conversation uses the native engine this turn.
+fn casual_plan_turn(text: &str) -> bool {
+    let ask = nyx_agent::route::ask::read(
+        text,
+        &nyx_agent::route::ask::AskContext {
+            ctx_tokens: 0,
+            needs_image: false,
+            planned_tools: 0,
+            plan_mode: false,
+            prior: None,
+        },
+    );
+    // A money or health decision can read as everyday chat. It is not casual.
+    ask.light_chat()
+        && !nyx_agent::route::cost_aware::classify(&nyx_agent::route::cost_aware::Signals {
+            text,
+            ask: Some(&ask),
+            class: "chat:default",
+            ..nyx_agent::route::cost_aware::Signals::default()
+        })
+        .hard
+}
+
 /// The cabin's attended chat gate in the mode Settings picked. A soft step
 /// runs in Auto and Always alike; a hard-class step (delete, send, money,
 /// credentials) runs on its rail or is refused with the reason in every mode.
@@ -1667,7 +1690,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 continue;
             }
         }
-        let plan_cli =
+        // Casual chat in a Claude-plan conversation answers on this computer.
+        // The saved plan choice stays for the next non-casual turn.
+        let plan_cli = if casual_plan_turn(&text) {
+            None
+        } else {
             match crate::claude_chat::turn_cli(&config_dir, &conversation_id, &route.workspace) {
                 Some(Err(why)) => {
                     let _ = done.send(Err(why));
@@ -1675,7 +1702,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 Some(Ok(cli)) => Some(cli),
                 None => None,
-            };
+            }
+        };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
         // Project chats never ask for reply chips (and strip any that leak).
@@ -2165,6 +2193,18 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn casual_chat_in_a_claude_plan_stays_on_the_native_engine() {
+        assert!(casual_plan_turn("hi"));
+        assert!(casual_plan_turn("what is a monad?"));
+        assert!(!casual_plan_turn(
+            "should I sell my stocks to pay off the mortgage?"
+        ));
+        assert!(!casual_plan_turn(
+            "Refactor the payment service and the ledger across every crate in the repo"
+        ));
+    }
 
     #[test]
     fn a_refused_turn_with_no_local_model_gets_the_install_card_only_with_the_switch_on() {

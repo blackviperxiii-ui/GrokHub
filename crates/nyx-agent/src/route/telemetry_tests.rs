@@ -52,6 +52,7 @@ fn dummy_decision(provider: &str, model: &str) -> Decision {
         goal: None,
         comparison: None,
         placed: None,
+        casual: false,
     }
 }
 
