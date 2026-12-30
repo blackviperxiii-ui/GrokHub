@@ -2107,26 +2107,42 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
-/// desktop control and every running prompt (`agent::halt`), then tells the
-/// window, which shows it.
+/// desktop control, every running prompt and all background work
+/// ([`halt_work`]), then tells the window, which shows it.
 #[cfg(desktop)]
 fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
-    let (busy, open) = {
-        let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
+    let (busy, open) = halt_work(&state.config_dir, &state.chats);
+    let _ = app.emit(HALT_EVENT, &busy);
+    emit_ended(app, open, "halt");
+    busy
+}
+
+/// Stops every chat (`agent::halt`), then every background run: `/bg` and
+/// `/send` runs going or queued, resumed Workboard runs and jobs such as
+/// slicing. Returns the chats that were mid-reply and the desktop sessions
+/// that were open.
+#[cfg(desktop)]
+fn halt_work(
+    config_dir: &Path,
+    chats: &Mutex<HashMap<String, Arc<agent::Session>>>,
+) -> (Vec<String>, Vec<OpenEpisode>) {
+    let halted = {
+        let chats = chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        let stopped = agent::halt(&state.config_dir, chats.values());
+        let stopped = agent::halt(config_dir, chats.values());
         for chat in chats.keys() {
             helper_asks::user_cancelled(chat);
         }
         (stopped, open)
     };
-    let _ = app.emit(HALT_EVENT, &busy);
-    emit_ended(app, open, "halt");
-    busy
+    // After the halt stamp: this waits on the run list and the saved runs'
+    // file, and desktop control must not.
+    bg_runs::stop_all();
+    halted
 }
 
 /// A chat's open desktop session, with the chat it is on.
