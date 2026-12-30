@@ -668,6 +668,9 @@ export function LocalAi({
       case "switchToVulkan":
         void getEngine();
         break;
+      case "updateEngine":
+        void updateEngine();
+        break;
       case "runOnCpu": {
         const cur = viewRef.current?.config;
         if (!cur) return;
@@ -741,6 +744,19 @@ export function LocalAi({
         setEngine(started);
       } catch (err) {
         fail(cleanBlockedText(err), "engine");
+      }
+    });
+  }
+
+  /** Get engine for the crash card: never cancels a download, and says when there is nothing newer. */
+  function updateEngine() {
+    return runAction("engine", async () => {
+      try {
+        const started = await startLocalEngineDownload();
+        setEngine(started);
+        if (started.state === "ready" && !started.progress) tell("The engine is already up to date.");
+      } catch (err) {
+        fail(cleanBlockedText(err));
       }
     });
   }
