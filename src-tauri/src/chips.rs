@@ -75,6 +75,8 @@ pub fn shell_view(nav: &str) -> Option<&'static str> {
         "night" => "automations",
         "agents" => "agents",
         "chat" => "chat",
+        // The page's own id (`viewRegistry.ts`) has a dash.
+        "printlab" => "print-lab",
         _ => return None,
     })
 }
@@ -142,6 +144,21 @@ pub struct FollowUps {
     pub mode: String,
     #[serde(default)]
     pub saved_ms: u64,
+    /// How that turn ended.
+    #[serde(default)]
+    pub last: LastTurn,
+}
+
+/// How a chat's last turn ended, for its row's chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LastTurn {
+    /// It ended in an error.
+    pub failed: bool,
+    /// The reply was cut off at the output limit.
+    pub truncated: bool,
+    /// Its final tool step failed.
+    pub tool_failed: bool,
 }
 
 /// Follow-ups go through one lock, so two chats ending at once keep both.
@@ -178,6 +195,14 @@ pub fn save_follow_ups(dir: &Path, chat: &str, ups: Option<FollowUps>) -> Result
     }
     let raw = serde_json::to_string(&all).map_err(|e| e.to_string())?;
     nyx_core::pulse_writer::write_atomic(&dir.join(FOLLOW_UPS_FILE), &raw)
+}
+
+/// Saves how a turn ended and its chips, or clears what the chat had when
+/// there is nothing to say: a message asked again keeps the same turn count,
+/// so an earlier try's error would otherwise still show.
+pub fn keep_turn(dir: &Path, chat: &str, ups: FollowUps) {
+    let empty = ups.chips.is_empty() && ups.last == LastTurn::default();
+    let _ = save_follow_ups(dir, chat, (!empty).then_some(ups));
 }
 
 /// The chat's follow-ups while they still belong to its last reply.
@@ -239,6 +264,15 @@ pub fn follow_ups_wanted(btw: bool, stop: &str) -> bool {
     !btw && stop != "cancelled" && stop != crate::agent::HALTED
 }
 
+/// Whether the page that asked can act on a chip. A browser has no Print Lab.
+fn can_show(chip: &QuickChip) -> bool {
+    wire(chip, "").is_some()
+}
+
+fn can_show_remote(chip: &QuickChip) -> bool {
+    wire(chip, "").is_some_and(|c| c.view != Some("print-lab"))
+}
+
 /// What the page asks a row for.
 pub struct RowAsk<'a> {
     pub surface: &'a str,
@@ -246,6 +280,12 @@ pub struct RowAsk<'a> {
     pub chat: &'a [(String, String)],
     pub draft: &'a str,
     pub follow_ups: &'a [QuickChip],
+    /// How the open chat's last turn ended.
+    pub last: LastTurn,
+    /// The person's own saved skills that are on.
+    pub skill_count: u32,
+    /// The project folder last worked in, by name; empty for none.
+    pub last_project: &'a str,
     pub mode: &'a str,
     /// Some AI source can answer ([`crate::ai_ready`]).
     pub ai_ready: bool,
@@ -306,7 +346,9 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
         (ask.surface, ask.chat.len(), ask.hour, ask.follow_ups.len()).hash(&mut h);
         h.finish()
     };
-    let ranked = nyx_core::rank_quick_chips(
+    // The pool holds only chips this page can do (`can_show`), so the row,
+    // the log and the tap all see the same ones.
+    let shown = nyx_core::rank_quick_chips(
         &mut mem,
         pool,
         RankCtx {
@@ -318,11 +360,6 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
             max: nyx_core::CHIP_ROW_MAX,
         },
     );
-    // Only chips the page can do are shown, logged and kept for the tap.
-    let shown: Vec<QuickChip> = ranked
-        .into_iter()
-        .filter(|c| wire(c, ask.mode).is_some())
-        .collect();
     nyx_core::log_chips_shown(
         &mut mem,
         ask.surface,
@@ -353,7 +390,9 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         memory: mem,
         dismissed: &[],
         reply_chips: ask.follow_ups,
-        last_failed: false,
+        last_failed: ask.last.failed,
+        last_truncated: ask.last.truncated,
+        last_tool_failed: ask.last.tool_failed,
         hour: ask.hour,
         now_ms: ask.now_ms,
         max: nyx_core::CHIP_HARD_MAX,
@@ -361,8 +400,8 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         first_run: ask.first_run,
         last_slash: &last_slash,
         last_surface: &last_surface,
-        last_project: "",
-        skill_count: 0,
+        last_project: ask.last_project,
+        skill_count: ask.skill_count,
         session_mode: ask.mode,
         signals: ChipSignals {
             weekday: ask.weekday,
@@ -371,6 +410,11 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
             ..ChipSignals::default()
         },
         extra: ask.extra,
+        can_show: if ask.remote {
+            can_show_remote
+        } else {
+            can_show
+        },
     })
 }
 
@@ -647,6 +691,9 @@ mod tests {
                     chat,
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -716,6 +763,9 @@ mod tests {
                     chat,
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -774,6 +824,9 @@ mod tests {
                     chat: &[],
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -840,6 +893,9 @@ mod tests {
                     chat: &[],
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -924,6 +980,9 @@ mod tests {
                 chat: &[],
                 draft: "",
                 follow_ups: &[],
+                last: LastTurn::default(),
+                skill_count: 0,
+                last_project: "",
                 mode: "chat",
                 ai_ready: true,
                 first_run: false,
@@ -988,6 +1047,8 @@ mod tests {
         );
         let go = wire(&chip("nav-1", "__nav:night", ChipKind::Nav), "chat").unwrap();
         assert_eq!((go.action, go.view), (Tap::Go, Some("automations")));
+        let lab = wire(&chip("reply-0", "__nav:printlab", ChipKind::Nav), "chat").unwrap();
+        assert_eq!((lab.action, lab.view), (Tap::Go, Some("print-lab")));
         // A page the shell doesn't have, a review chip, a one-tap and a
         // retired model chip never reach the page.
         assert_eq!(
@@ -1029,6 +1090,10 @@ mod tests {
             at: 2,
             mode: "plan".into(),
             saved_ms: 1,
+            last: LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            },
         };
         save_follow_ups(&dir, "shell-a", Some(ups.clone())).unwrap();
         assert_eq!(follow_ups(&dir, "shell-a", 2), Some(ups));
@@ -1129,6 +1194,9 @@ mod tests {
             chat: &chat,
             draft: "",
             follow_ups: &follow,
+            last: LastTurn::default(),
+            skill_count: 0,
+            last_project: "",
             mode: "chat",
             ai_ready: true,
             first_run: false,
@@ -1372,6 +1440,9 @@ mod tests {
                     chat: &chat,
                     draft: "",
                     follow_ups: &follow,
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -1397,5 +1468,127 @@ mod tests {
         let home = order(HOME, Lane::Life);
         assert_eq!(home.len(), 2, "{home:?}");
         assert_eq!(order(HOME, Lane::Coding), home);
+    }
+
+    /// A row for a chat of `turns`, as the desktop or a browser asks for it.
+    fn row_for(
+        turns: &[(&str, &str)],
+        last: LastTurn,
+        follow_ups: &[QuickChip],
+        extra: &[QuickChip],
+        remote: bool,
+    ) -> Vec<Chip> {
+        let chat: Vec<_> = turns
+            .iter()
+            .map(|(role, text)| (role.to_string(), text.to_string()))
+            .collect();
+        let dir = temp_dir("row-for");
+        let shown = row(
+            &dir,
+            &Mutex::new(Rows::default()),
+            RowAsk {
+                surface: COMPOSER,
+                chat: &chat,
+                draft: "",
+                follow_ups,
+                last,
+                skill_count: 2,
+                last_project: "my-app",
+                mode: "chat",
+                ai_ready: true,
+                first_run: false,
+                hour: 10,
+                weekday: 2,
+                quiet_hours: false,
+                now_ms: 1_000,
+                extra,
+                lane: Lane::default(),
+                remote,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        shown
+    }
+
+    #[test]
+    fn how_the_last_turn_ended_leads_the_row() {
+        let turns = [("user", "write the guide"), ("assistant", "Step one, then")];
+        let first = |last| row_for(&turns, last, &[], &[], false)[0].label.clone();
+        assert_eq!(
+            first(LastTurn {
+                failed: true,
+                ..LastTurn::default()
+            }),
+            "Root cause + fix"
+        );
+        assert_eq!(
+            first(LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            }),
+            "Continue"
+        );
+        let calm = row_for(&turns, LastTurn::default(), &[], &[], false);
+        assert!(
+            calm.iter()
+                .all(|c| c.id != "last-truncated" && c.id != "err-diagnose"),
+            "{calm:?}"
+        );
+    }
+
+    #[test]
+    fn chips_the_page_cannot_do_leave_no_gap_in_the_row() {
+        let top = |id: &str, value: &str, kind| QuickChip {
+            label: id.into(),
+            score: 200.0,
+            ..chip(id, value, kind)
+        };
+        let cabin_only = [
+            top("cabin-shell", "$ ls", ChipKind::Shell),
+            top("cabin-palette", "__nav:command", ChipKind::Nav),
+            top("cabin-ideas", "__nav:ideas", ChipKind::Nav),
+        ];
+        let turns = [("user", "hi there"), ("assistant", "Hello.")];
+        for turns in [&[][..], &turns[..]] {
+            let shown = row_for(turns, LastTurn::default(), &[], &cabin_only, false);
+            assert_eq!(shown.len(), 3, "{shown:?}");
+            assert!(shown.iter().all(|c| !c.id.starts_with("cabin-")));
+        }
+    }
+
+    #[test]
+    fn print_lab_shows_on_the_desktop_and_never_in_a_browser() {
+        let open = nyx_core::parse_chip_trailer("open|printlab|Open Print Lab");
+        let turns = [
+            ("user", "slice this part"),
+            ("assistant", "Ready to slice."),
+        ];
+        let has = |remote| {
+            row_for(&turns, LastTurn::default(), &open, &[], remote)
+                .iter()
+                .any(|c| c.view == Some("print-lab"))
+        };
+        assert!(has(false));
+        assert!(!has(true));
+    }
+
+    #[test]
+    fn a_plain_reply_clears_what_an_earlier_try_saved() {
+        let dir = temp_dir("last-turn");
+        let last = LastTurn {
+            failed: true,
+            ..LastTurn::default()
+        };
+        let ups = |last| FollowUps {
+            at: 1,
+            last,
+            ..FollowUps::default()
+        };
+        keep_turn(&dir, "shell-a", ups(last));
+        assert_eq!(follow_ups(&dir, "shell-a", 1).map(|u| u.last), Some(last));
+        // The same message asked again, and it worked.
+        keep_turn(&dir, "shell-a", ups(LastTurn::default()));
+        assert_eq!(follow_ups(&dir, "shell-a", 1), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
