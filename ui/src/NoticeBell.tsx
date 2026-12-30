@@ -41,6 +41,14 @@ const FILTERS: readonly { id: NoticeFilter; label: string; empty: string }[] = [
 const CLOCK_MS = 30_000;
 /** How much of a row must be inside the list to count as shown. */
 const SHOWN_RATIO = 0.5;
+/** Reported in small steps, so a row taller than the list is measured too. */
+const SHOWN_STEPS = Array.from({ length: 101 }, (_, step) => step / 100);
+
+/** Half the row is on screen, or the row fills half the list: a long message
+ * can be too tall to ever show half of itself. */
+function isShown({ intersectionRatio, intersectionRect, rootBounds }: IntersectionObserverEntry): boolean {
+  return intersectionRatio >= SHOWN_RATIO || (rootBounds !== null && intersectionRect.height >= rootBounds.height * SHOWN_RATIO);
+}
 /** Rows are found in the page by this attribute. */
 const ROW = "[data-notice-id]";
 
@@ -48,14 +56,15 @@ interface PanelProps {
   notices: Notices;
   /** The open panel is showing these entries on screen: they leave the number. */
   onSeen: (ids: number[]) => void;
-  /** An entry was clicked, used, or marked read. */
+  /** An entry was clicked or marked read. */
   onRead: (id: number) => void;
   onUnread: (id: number) => void;
   onMarkAllRead: () => void;
   /** × on one entry. */
   onDismiss: (notice: Notice) => void;
   onClear: () => void;
-  /** `action` is the button pressed: the notice's `action`, `secondary` or `decline`. */
+  /** `action` is the button pressed: the notice's `action`, `secondary` or
+   * `decline`. The app marks the entry read, as it does for a toast's button. */
   onAction: (notice: Notice, action: NoticeAction) => void;
   /** Tests pin the clock. */
   now?: number;
@@ -203,8 +212,8 @@ function NoticePanel({
       return;
     }
     const watcher = new IntersectionObserver(
-      (entries) => show(entries.filter((e) => e.intersectionRatio >= SHOWN_RATIO).map((e) => idOf(e.target))),
-      { root: listRef.current, threshold: SHOWN_RATIO },
+      (entries) => show(entries.filter(isShown).map((e) => idOf(e.target))),
+      { root: listRef.current, threshold: SHOWN_STEPS },
     );
     for (const row of drawn) watcher.observe(row);
     return () => watcher.disconnect();
@@ -331,7 +340,6 @@ function NoticePanel({
                 onToggleRead={() => toggleRead(n)}
                 onDismiss={() => onDismiss(n)}
                 onAction={(action) => {
-                  onRead(n.id);
                   onClose();
                   onAction(n, action);
                 }}

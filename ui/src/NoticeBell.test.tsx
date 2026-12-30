@@ -84,7 +84,9 @@ const openBell = () => userEvent.click(screen.getByRole("button", { name: /^Noti
 class Viewport {
   static live: Viewport | undefined;
   readonly rows = new Set<Element>();
-  readonly report: (entries: { target: Element; intersectionRatio: number }[]) => void;
+  readonly report: (
+    entries: { target: Element; intersectionRatio: number; intersectionRect: { height: number }; rootBounds: { height: number } }[],
+  ) => void;
   constructor(report: Viewport["report"]) {
     this.report = report;
     Viewport.live = this;
@@ -95,10 +97,13 @@ class Viewport {
   disconnect() {
     this.rows.clear();
   }
-  static show(rows: HTMLElement[], intersectionRatio = 1) {
+  /** `height` is how many of the 500px list's pixels each row covers. */
+  static show(rows: HTMLElement[], intersectionRatio = 1, height = 100) {
     const { live } = Viewport;
     const watched = rows.filter((r) => live?.rows.has(r));
-    act(() => live?.report(watched.map((target) => ({ target, intersectionRatio }))));
+    act(() => live?.report(
+        watched.map((target) => ({ target, intersectionRatio, intersectionRect: { height }, rootBounds: { height: 500 } })),
+      ));
   }
 }
 
@@ -370,13 +375,14 @@ describe("seen and read", () => {
     expect(rowsNow()).toHaveLength(4);
   });
 
-  it("using an entry's button reads that entry", async () => {
-    render(<LiveBell start={notices} />);
+  it("a row too tall for the list is seen once it fills half of it", async () => {
+    vi.stubGlobal("IntersectionObserver", Viewport);
+    render(<LiveBell start={numbered(1)} />);
     await openBell();
-    await userEvent.click(screen.getByRole("button", { name: "Ask about it" }));
-    expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
-    await openBell();
-    expect(rowsNow().map((r) => r.classList.contains("unread"))).toEqual([true, false]);
+    Viewport.show(rowsNow(), 0.1, 150);
+    expect(screen.getByRole("button", { name: "Notifications, 1 new" })).toBeVisible();
+    Viewport.show(rowsNow(), 0.2, 300);
+    expect(screen.getByRole("button", { name: "Notifications" })).not.toHaveTextContent(/\d/);
   });
 });
 

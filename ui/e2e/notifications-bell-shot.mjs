@@ -202,6 +202,17 @@ async function fullBell(browser, size, theme, check) {
   const attention = await bellRows(page);
   check(at, "Needs attention lists the unread failures", attention.length === 3 && attention.every((row) => row.unread));
   await page.screenshot({ path: join(OUT, `${size.name}-${theme}-5-needs-attention.png`) });
+  // A message several lists tall is seen as soon as it fills the panel.
+  await page.getByRole("tab", { name: "All" }).click();
+  await page.keyboard.press("Escape");
+  await emit(page, "automations://ran", { id: "long", name: "Long report", result: { error: "the disk is full again ".repeat(400) } });
+  await sleep(200);
+  const before = await badgeCount(page);
+  await page.getByRole("button", { name: /^Notifications/ }).click();
+  await sleep(400);
+  const tall = await page.locator("[data-notice-id]").first().evaluate((row) => row.offsetHeight / row.parentElement.clientHeight);
+  check(at, `a row ${tall.toFixed(1)} lists tall leaves the number (${before} to ${await badgeCount(page)})`, before === 1 && (await badgeCount(page)) === 0);
+  await page.getByRole("tab", { name: "Needs attention" }).click();
   await page.getByRole("button", { name: "Mark all read" }).click();
   check(at, "Mark all read empties the tab", (await page.locator(".notice-empty").count()) === 1);
   await page.screenshot({ path: join(OUT, `${size.name}-${theme}-6-empty-tab.png`) });

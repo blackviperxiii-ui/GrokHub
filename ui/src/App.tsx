@@ -404,7 +404,10 @@ export function App() {
   const toast = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
     setNotices((now) => pushToastOnly(now, kind, text, Date.now(), { action, from, durationMs }));
   }, []);
-  useEffect(() => saveNotices(notices), [notices]);
+  // A paired browser keeps nothing in its storage: the bell there lasts the visit.
+  useEffect(() => {
+    if (!caps.remote) saveNotices(notices);
+  }, [notices, caps.remote]);
   // The tray's tooltip shows the same number as the bell.
   const unread = unreadCount(notices);
   const hasTray = inShell() && caps.tray && !caps.remote;
@@ -1086,7 +1089,8 @@ export function App() {
     followTarget.current = openTarget;
   });
   function noticeAction(picked: Notice, action: NoticeAction) {
-    setNotices((now) => spendAction(now, picked.id));
+    // Used from the bell or from its toast, an entry is read.
+    setNotices((now) => markNoticeRead(spendAction(now, picked.id), picked.id));
     if (action.kind === "draft") ask(action.text);
     else if (
       action.kind === "chat" ||

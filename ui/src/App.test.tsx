@@ -1940,6 +1940,33 @@ describe("App", () => {
       expect(menu).toHaveTextContent("Version 1.0.2 is ready to install.");
     });
 
+    it.each(["toast", "bell"])("using an entry's button from the %s reads that entry only", async (from) => {
+      const first = await shown();
+      act(() => ranHandlers[0](failed("board")));
+      act(() => ranHandlers[0](failed("mail")));
+      if (from === "bell") await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      const list = from === "bell" ? screen.getByRole("dialog", { name: "Notifications" }) : toasts()!;
+      const mail = within(list).getAllByRole("listitem").find((item) => item.textContent?.includes("mail failed"))!;
+      await userEvent.click(within(mail).getByRole("button", { name: "Find the cause" }));
+      expect(screen.getByRole("button", { name: from === "bell" ? "Notifications" : "Notifications, 1 new" })).toBeVisible();
+      first.unmount();
+
+      await shown();
+      await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+      const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+      expect(rows.map((row) => row.classList.contains("unread"))).toEqual([false, true]);
+    });
+
+    it("a paired browser keeps no notices in its storage", async () => {
+      api.getCapabilities.mockResolvedValue({ ...DESKTOP, remote: true });
+      ranHandlers.length = 0;
+      render(<App />);
+      await waitFor(() => expect(ranHandlers.length).toBe(1));
+      act(() => ranHandlers[0](failed("board")));
+      expect(await screen.findByRole("button", { name: /^Notifications, 1 new/ })).toBeVisible();
+      expect(localStorage.getItem(NOTICES_STORAGE_KEY)).toBeNull();
+    });
+
     it("an update dismissed with × stays away after a restart, until a newer one is found", async () => {
       const first = await shown();
       act(() => updateHandlers[0](update));
