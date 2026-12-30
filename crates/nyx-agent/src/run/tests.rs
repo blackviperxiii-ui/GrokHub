@@ -811,6 +811,58 @@ fn resumed_stream_keeps_genuine_continuation() {
     );
 }
 
+/// First stream cuts after a whitespace-ended partial; the retry continues
+/// with the next word only (no leading space) — handoff forbids repeating.
+struct ResumeWordAfterWhitespace {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeWordAfterWhitespace {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            sink(StreamEvent::TextDelta("Updated ".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        sink(StreamEvent::TextDelta("src/app.toml.".into()));
+        Ok(crate::TurnOutput {
+            text: "src/app.toml.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_keeps_word_continuation_after_whitespace_partial() {
+    let dir = workspace("resume-ws-word");
+    let client = ResumeWordAfterWhitespace {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    let drops = events
+        .iter()
+        .filter(|e| matches!(e, LoopEvent::DraftDropped))
+        .count();
+    assert_eq!(drops, 0, "must not drop the whitespace-ended partial: {events:?}");
+    assert_eq!(shown_after_drops(&events), "Updated src/app.toml.");
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["Updated src/app.toml.".to_string()]
+    );
+}
+
 #[test]
 fn truncated_retry_repeating_answer_is_saved_once() {
     let dir = workspace("trunc-repeat");

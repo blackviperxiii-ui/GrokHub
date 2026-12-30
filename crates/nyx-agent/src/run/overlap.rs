@@ -109,9 +109,10 @@ impl OverlapSuppressor {
         // Neither side is a prefix of the other.
         self.diverged = true;
         match self.mode {
-            Mode::Resume if looks_like_continuation(&self.attempt) => {
+            Mode::Resume if looks_like_continuation(&self.prefix, &self.attempt) => {
                 // Handoff continuation: model omitted the kept prefix and
-                // sent only the next characters (usually starting with space).
+                // sent only the next characters (leading space/punct, or a
+                // word after a whitespace-ended partial already on screen).
                 self.continuing = true;
                 let emit = slice_chars(&self.attempt, self.emitted_cont_chars);
                 self.emitted_cont_chars = self.attempt.chars().count();
@@ -156,12 +157,26 @@ impl OverlapSuppressor {
 
 /// Genuine handoff continuations omit the kept prefix and start with the next
 /// characters — typically a leading space/newline or connecting punctuation.
-/// A fresh answer that starts a new word is a rewrite (free-lane failover).
-fn looks_like_continuation(attempt: &str) -> bool {
+/// When the partial already ends in whitespace (e.g. `"Updated "`), the model
+/// may continue with the next word and no leading space; that is still a
+/// continuation. A fresh answer that starts a new word after a non-whitespace
+/// partial is a rewrite (free-lane failover: `"Half an"` → `"hello for free"`).
+fn looks_like_continuation(prefix: &str, attempt: &str) -> bool {
     let Some(first) = attempt.chars().next() else {
         return false;
     };
-    first.is_whitespace() || matches!(first, ',' | ';' | ':' | '.' | '!' | '?' | ')' | ']' | '}' | '…')
+    if first.is_whitespace()
+        || matches!(
+            first,
+            ',' | ';' | ':' | '.' | '!' | '?' | ')' | ']' | '}' | '…'
+        )
+    {
+        return true;
+    }
+    prefix
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
 }
 
 fn starts_with_chars(text: &str, prefix: &str) -> bool {
@@ -230,6 +245,21 @@ mod tests {
         let next = s.feed(".");
         assert!(!next.drop_draft);
         assert_eq!(next.emit, ".");
+    }
+
+    #[test]
+    fn whitespace_ended_partial_continues_with_a_word() {
+        // Handoff: do not repeat. Partial ended on a word break; resume starts
+        // the next word with no leading space — keep the partial, append.
+        let mut s = OverlapSuppressor::resume("Updated ".into());
+        let out = s.feed("src/app.toml.");
+        assert!(!out.drop_draft, "must not DraftDropped a word continuation");
+        assert_eq!(out.emit, "src/app.toml.");
+        assert_eq!(s.shown(), "Updated src/app.toml.");
+        let more = s.feed(" Done.");
+        assert!(!more.drop_draft);
+        assert_eq!(more.emit, " Done.");
+        assert_eq!(s.shown(), "Updated src/app.toml. Done.");
     }
 
     #[test]

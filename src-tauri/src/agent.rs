@@ -2896,15 +2896,30 @@ mod tests {
             })
         );
         let events = run.events.lock().expect("events");
+        // OneTool claimed "All done." without verifying; drive stalls and
+        // replaces that false completion with the honest Not done note.
         assert!(events.contains(&UiEvent::Text {
             text: "All done.".into()
         }));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DraftDropped)),
+            "expected DraftDropped before the blocked note: {events:?}"
+        );
+        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Text { text } if text == blocked)),
+            "expected blocked Text: {events:?}"
+        );
         assert_eq!(
             events.last(),
             Some(&UiEvent::Done {
                 stop: "end_turn".into(),
                 worked: true,
-                reply: Some(vec!["All done.".into()]),
+                reply: Some(vec![blocked.into()]),
             })
         );
     }
