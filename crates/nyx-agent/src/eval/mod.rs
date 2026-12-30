@@ -364,7 +364,7 @@ fn live_reply_item(capped: Arc<live::Capped>, budget_ticks: i64) -> ItemResult {
     let mut stop = String::new();
     let _ = engine.prompt(LIVE_REPLY_PROMPT, None, &mut |ev| match ev {
         AcpEvent::Text(chunk) => reply.push_str(&chunk),
-        AcpEvent::Done { stop_reason } => stop = stop_reason,
+        AcpEvent::Done { stop_reason, .. } => stop = stop_reason,
         AcpEvent::Err(msg) if stop.is_empty() => stop = format!("error:{msg}"),
         _ => {}
     });

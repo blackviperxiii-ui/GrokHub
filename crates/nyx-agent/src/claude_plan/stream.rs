@@ -288,6 +288,7 @@ impl Stream {
             let cut = str_at(msg, "stop_reason") == "max_tokens";
             out.push(AcpEvent::Done {
                 stop_reason: if cut { "max_tokens" } else { "end_turn" }.into(),
+                reply: None,
             });
             Outcome::Done
         };
@@ -531,7 +532,8 @@ mod tests {
                 AcpEvent::Text("Two files.".into()),
                 AcpEvent::Usage(done_usage()),
                 AcpEvent::Done {
-                    stop_reason: "end_turn".into()
+                    stop_reason: "end_turn".into(),
+                    reply: None,
                 },
             ]
         );
@@ -628,7 +630,8 @@ mod tests {
                     ..GrokUsage::default()
                 }),
                 AcpEvent::Done {
-                    stop_reason: "end_turn".into()
+                    stop_reason: "end_turn".into(),
+                    reply: None,
                 },
             ]
         );
@@ -678,7 +681,8 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&AcpEvent::Done {
-                stop_reason: "max_tokens".into()
+                stop_reason: "max_tokens".into(),
+                reply: None,
             })
         );
         assert_eq!(s.finish(), Ok(()));

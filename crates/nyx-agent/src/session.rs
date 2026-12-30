@@ -902,8 +902,9 @@ pub(crate) fn record_turn_with(
     touch(&id, cwd, model)?;
     // The turn's lines go out in one write and one sync: a sync per item cost
     // a 10-tool turn about two dozen fsyncs before Done.
+    let items = dedupe_assistant_progress(items);
     let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    for value in with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .chain([usage_json(usage, meter, Some(nyx_core::now_ms()))])
@@ -962,8 +963,9 @@ pub(crate) fn append_turn_progress(
         return Ok(());
     }
     touch(&id, cwd, model)?;
+    let items = dedupe_assistant_progress(items);
     let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    for value in with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .chain(open.then(|| {
@@ -1062,6 +1064,30 @@ pub(crate) fn with_typed_ask(id: &str, items: &[InputItem]) -> Vec<InputItem> {
         .cloned()
     {
         crate::route::cleanup::restore_typed(&mut out, &sent, &typed);
+    }
+    out
+}
+
+/// Drop a second assistant message whose trimmed text matches the previous
+/// assistant in the same batch, so a mid-run flush cannot save the same copy twice.
+fn dedupe_assistant_progress(items: &[InputItem]) -> Vec<InputItem> {
+    let mut out: Vec<InputItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if let InputItem::Message { role, content } = item {
+            if role == "assistant" {
+                let text = message_text(content);
+                if let Some(InputItem::Message {
+                    role: prev_role,
+                    content: prev,
+                }) = out.last()
+                {
+                    if prev_role == "assistant" && message_text(prev).trim() == text.trim() {
+                        out.pop();
+                    }
+                }
+            }
+        }
+        out.push(item.clone());
     }
     out
 }
@@ -2362,11 +2388,24 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     continue;
                 }
                 let text = if role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
+                    nyx_core::collapse_exact_repeat(&nyx_core::scrub_visible_assistant_text(&text))
                 } else {
                     text
                 };
                 if !text.trim().is_empty() {
+                    if role == "assistant"
+                        && rows.last().is_some_and(|row| {
+                            matches!(
+                                row,
+                                ShownRow::Message {
+                                    role: "assistant",
+                                    text: prev
+                                } if prev.trim() == text.trim()
+                            )
+                        })
+                    {
+                        continue;
+                    }
                     rows.push(ShownRow::Message { role, text });
                 }
             }

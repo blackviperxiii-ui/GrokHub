@@ -106,7 +106,7 @@ pub fn run_unattended(spec: UnattendedRun) -> UnattendedDone {
         AcpEvent::Elicit(_) => done.elicit_cards = done.elicit_cards.saturating_add(1),
         AcpEvent::Err(err) => done.error = err,
         AcpEvent::Usage(usage) => take_usage(&mut done, &usage),
-        AcpEvent::Done { stop_reason } => done.stop_reason = stop_reason,
+        AcpEvent::Done { stop_reason, .. } => done.stop_reason = stop_reason,
         _ => {}
     });
     if done.stop_reason == "halted" || done.stop_reason == "cancelled" {

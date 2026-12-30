@@ -4279,6 +4279,8 @@ pub(crate) fn stream_routed_for_turn(
                             effort: active_effort.clone(),
                             decision: active_decision.clone(),
                         });
+                    }
+                    if fleet_streamed || !reply.shown().trim().is_empty() {
                         sink(StreamEvent::DraftDropped);
                         reply = nyx_core::adult_guard::ReplyGuard::default();
                     }
@@ -4765,7 +4767,7 @@ pub(crate) fn stream_routed_for_turn(
                         });
                     }
                 }
-                if left.is_some() && streamed {
+                if streamed {
                     sink(StreamEvent::DraftDropped);
                     reply = nyx_core::adult_guard::ReplyGuard::default();
                 }
@@ -4819,11 +4821,11 @@ pub(crate) fn stream_routed_for_turn(
             }
         }
     }
-    // Nobody else answered: what the free model said comes back.
+    // Nobody else answered: what the free model said comes back (at most once).
     if out.is_err()
         && !cancel.is_cancelled()
         && reply.shown().trim().is_empty()
-        && let Some(spare) = spare
+        && let Some(spare) = spare.take()
     {
         let text = spare.turn.as_ref().map_or(&spare.shown, |t| &t.text);
         let text = StreamEvent::TextDelta(text.clone());

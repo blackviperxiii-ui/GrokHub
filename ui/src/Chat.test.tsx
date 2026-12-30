@@ -233,6 +233,7 @@ vi.mock("./api", () => ({
 import {
   AGENT_EMPTY,
   AGENT_PLACEHOLDER,
+  applyDoneReply,
   applyEvent,
   Chat,
   CHAT_EMPTY,
@@ -339,8 +340,8 @@ async function startTurn(text: string) {
   return api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
 }
 
-function emit(conversationId: string, event: ChatEvent) {
-  act(() => api.handler?.({ conversationId, event }));
+function emit(conversationId: string, event: ChatEvent, meta?: ChatEnvelope["meta"]) {
+  act(() => api.handler?.({ conversationId, event, meta }));
 }
 
 /** A question card; with `labels` it offers them as buttons. */
@@ -3378,6 +3379,32 @@ describe("applyEvent", () => {
     expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
   });
 
+  it("folds a substantial blank-line duplicate in one streaming bubble", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    let items: Item[] = [{ kind: "user", text: "what are you wearing" }];
+    items = applyEvent(items, { kind: "text", text: unit });
+    items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
+    expect(items.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: unit, streaming: true },
+    ]);
+  });
+
+  it("Done replaces duplicated live text with the canonical reply, twice the same", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const live: Item[] = [
+      { kind: "user", text: "what are you wearing" },
+      { kind: "assistant", text: `${unit}\n\n${unit}`, streaming: true },
+    ];
+    const once = applyDoneReply(live, [unit]);
+    expect(once).toEqual([
+      { kind: "user", text: "what are you wearing" },
+      { kind: "assistant", text: unit, streaming: false },
+    ]);
+    expect(applyDoneReply(once, [unit])).toEqual(once);
+  });
+
   it("folds a failed draft into a thought so one bubble shows only the final attempt", () => {
     let items: Item[] = [{ kind: "user", text: "what is the card?" }];
     items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });
@@ -5479,5 +5506,23 @@ describe("Chat mid-run UX", () => {
     expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
     expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
     await act(async () => finish());
+  });
+
+  it("ignores a duplicate event identity and Done replaces the live duplicate", async () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("what are you wearing");
+    emit(id, { kind: "text", text: unit }, { runId: "run-1", seq: 0 });
+    emit(id, { kind: "text", text: unit }, { runId: "run-1", seq: 0 });
+    expect(await screen.findByText(unit)).toBeVisible();
+    expect(screen.queryByText(`${unit}${unit}`)).toBeNull();
+    emit(id, { kind: "text", text: `\n\n${unit}` }, { runId: "run-1", seq: 1 });
+    emit(id, { kind: "done", stop: "end_turn", reply: [unit] }, { runId: "run-1", seq: 2 });
+    emit(id, { kind: "done", stop: "end_turn", reply: [unit] }, { runId: "run-1", seq: 2 });
+    expect(await screen.findByText(unit)).toBeVisible();
+    expect(screen.queryByText(`${unit}\n\n${unit}`)).toBeNull();
+    finish();
   });
 });

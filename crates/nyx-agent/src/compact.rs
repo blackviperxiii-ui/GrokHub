@@ -1679,7 +1679,6 @@ pub(crate) fn cabin_note_text(text: &str) -> String {
 }
 
 /// The words inside a note from [`cabin_note_text`]; `None` for anything else.
-#[cfg(test)]
 pub(crate) fn cabin_note_body(text: &str) -> Option<&str> {
     text.strip_prefix(CABIN_NOTE_OPEN)?
         .strip_suffix(CABIN_NOTE_CLOSE)

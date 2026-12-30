@@ -60,6 +60,8 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type ChatEnvelope,
+  type EventMeta,
   type PlanMeta,
   type SendChatPlanCtx,
   type ThoughtSource,
@@ -624,13 +626,63 @@ function isUnsentChat(conversationId: string, items: Item[]): boolean {
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
 function sameTurnReply(items: Item[], text: string): boolean {
-  if (!endsForCollapse(text)) return false;
+  const folded = collapseExactRepeat(text);
+  if (folded === text && !endsForCollapse(text)) return false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === "user") return false;
-    if (item.kind === "assistant" && item.text === text) return true;
+    if (item.kind === "assistant" && (item.text === text || item.text === folded)) return true;
   }
   return false;
+}
+
+/** Replace this turn's assistant bubbles with the canonical Done reply. */
+export function applyDoneReply(items: Item[], reply: string[]): Item[] {
+  const segs = reply.filter((part) => part.length > 0);
+  if (segs.length === 0) return items;
+  let lastUser = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  const prefix = items.slice(0, lastUser + 1);
+  const rest = items.slice(lastUser + 1);
+  const assistantAt: number[] = [];
+  rest.forEach((item, i) => {
+    if (item.kind === "assistant") assistantAt.push(i);
+  });
+  if (assistantAt.length === 0) {
+    return [
+      ...prefix,
+      ...rest,
+      ...segs.map((text) => ({ kind: "assistant" as const, text, streaming: false })),
+    ];
+  }
+  const extras = new Set(assistantAt.slice(segs.length));
+  let seg = 0;
+  const next: Item[] = [];
+  rest.forEach((item, i) => {
+    if (item.kind !== "assistant") {
+      next.push(item);
+      return;
+    }
+    if (extras.has(i)) return;
+    const text = segs[seg] ?? item.text;
+    seg += 1;
+    next.push({ ...item, text, streaming: false });
+  });
+  while (seg < segs.length) {
+    next.push({ kind: "assistant", text: segs[seg], streaming: false });
+    seg += 1;
+  }
+  return [...prefix, ...next];
+}
+
+function eventIdentity(meta: EventMeta | undefined): string | null {
+  if (meta?.runId == null || meta.seq == null) return null;
+  return `${meta.runId}:${meta.seq}`;
 }
 
 /** Every reply shows its Local / Cloud pill. */
@@ -2798,6 +2850,7 @@ function ChatInner({
     let pendingFor = "";
     let textFrame: number | null = null;
     let textScheduled = false;
+    const seenEvents = new Set<string>();
 
     /** Adds an event as it streams, timed so the thinking tree can say how long it ran. */
     const applyLive = (id: string, event: ChatEvent) => {
@@ -2842,10 +2895,15 @@ function ChatInner({
       });
     };
 
-    void onChatEvent((envelope) => {
+    void onChatEvent((envelope: ChatEnvelope) => {
       publishRunEvent(envelope);
-      const { conversationId: id, event, helper } = envelope;
+      const { conversationId: id, event, helper, meta } = envelope;
       if (dropped) return;
+      const identity = eventIdentity(meta);
+      if (identity) {
+        if (seenEvents.has(identity)) return;
+        seenEvents.add(identity);
+      }
       const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
@@ -2930,7 +2988,11 @@ function ChatInner({
           run.error = stillBusy(run.error);
           parkedRuns.current.set(id, run);
         }
-        applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        applyToChat(id, (now) => {
+          const replaced =
+            event.reply && event.reply.length > 0 ? applyDoneReply(now, event.reply) : now;
+          return event.stop === HALTED_STOP ? settleHalted(replaced) : settle(replaced);
+        });
         setTurnSettledEvent(id, true);
         finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {

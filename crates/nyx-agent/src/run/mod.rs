@@ -7,6 +7,7 @@ mod compact;
 mod events;
 mod finalize;
 mod job_tools;
+mod overlap;
 mod prepare;
 mod repeats;
 mod stream;
@@ -609,6 +610,11 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    /// Partial reply already shown on a prior attempt of this step. The next
+    /// stream reconciles against it instead of appending a second copy.
+    resume_prefix: Option<String>,
+    /// When true, collapse must keep deliberate repeats the user asked for.
+    keep_repeat: bool,
 }
 
 impl TurnState {
@@ -631,10 +637,8 @@ impl TurnState {
         let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
         let topic_switch = crate::checkpoint::topic_switch(input.conversation_id);
         // A topic switch must not revive the previous task's checklist.
-        let drive = (input.depth == 0
-            && !input.conversation_id.is_empty()
-            && !topic_switch)
-            .then(|| {
+        let drive =
+            (input.depth == 0 && !input.conversation_id.is_empty() && !topic_switch).then(|| {
                 let todos = crate::session_tools::todos_for(input.conversation_id);
                 if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
                     crate::drive::Drive::resumed(&todos)
@@ -759,6 +763,8 @@ impl TurnState {
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            resume_prefix: None,
+            keep_repeat: nyx_core::user_asked_to_repeat(user_text),
         }
     }
 }

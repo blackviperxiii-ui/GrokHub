@@ -261,6 +261,9 @@ pub enum UiEvent {
         stop: String,
         /// True for tool-using or multi-step work, not a plain chat reply.
         worked: bool,
+        /// Canonical assistant reply segments for this run (authoritative).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<Vec<String>>,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
     /// names a real action (nyx_core::chips::reply_suggestions).
@@ -647,9 +650,10 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error {
             message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
-        AcpEvent::Done { stop_reason } => UiEvent::Done {
+        AcpEvent::Done { stop_reason, reply } => UiEvent::Done {
             stop: stop_reason,
             worked: false,
+            reply,
         },
         AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
@@ -1976,7 +1980,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             {
                 multi_step_work = true;
             }
-            if let UiEvent::Done { stop: s, worked } = &mut ui {
+            if let UiEvent::Done { stop: s, worked, .. } = &mut ui {
                 *worked = !tool_rows.is_empty() || multi_step_work;
                 // Halt cancels a waiting tool too; the turn reads as halted.
                 if halted.load(Ordering::SeqCst) {
@@ -2059,7 +2063,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     reply_fold.saw_tool();
                 }
-                UiEvent::Done { stop: s, .. } => {
+                UiEvent::Done { stop: s, reply: canon, .. } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
@@ -2087,9 +2091,15 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         }
                     }
                     reply = nyx_core::scrub_visible_assistant_text(
-                        &nyx_core::collapse_exact_repeat(&reply),
+                        &nyx_core::collapse_exact_repeat_with(
+                            &reply,
+                            nyx_core::user_asked_to_repeat(&text),
+                        ),
                     );
                     reply_fold.replace(reply.clone());
+                    if !reply.trim().is_empty() {
+                        *canon = Some(vec![reply.clone()]);
+                    }
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // line naming the on-device model that answered. The
@@ -2298,12 +2308,44 @@ mod tests {
     fn bare_done_event_is_not_a_work_completion() {
         assert_eq!(
             ui_event(AcpEvent::Done {
-                stop_reason: "end_turn".into()
+                stop_reason: "end_turn".into(),
+                reply: None,
             }),
             Some(UiEvent::Done {
                 stop: "end_turn".into(),
-                worked: false
+                worked: false,
+                reply: None,
             })
+        );
+    }
+
+    #[test]
+    fn done_delivers_canonical_reply_when_live_text_was_duplicated() {
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text(unit);
+        fold.push_text("\n\n");
+        fold.push_text(unit);
+        let raw = fold.text().to_string();
+        assert_eq!(raw, format!("{unit}\n\n{unit}"));
+        let collapsed = nyx_core::scrub_visible_assistant_text(&nyx_core::collapse_exact_repeat_with(
+            &raw,
+            nyx_core::user_asked_to_repeat("what color would you pick"),
+        ));
+        assert_eq!(collapsed, unit);
+        assert_ne!(collapsed, raw);
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: false,
+            reply: Some(vec![collapsed]),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: false,
+                reply: Some(vec![unit.into()]),
+            }
         );
     }
 
@@ -2797,6 +2839,7 @@ mod tests {
             Some(&UiEvent::Done {
                 stop: "end_turn".into(),
                 worked: true,
+                reply: Some(vec!["All done.".into()]),
             })
         );
     }

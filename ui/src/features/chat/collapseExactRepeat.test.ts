@@ -4,11 +4,18 @@ vi.mock("./collapseExactRepeat", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./collapseExactRepeat")>();
   return {
     ...actual,
-    collapseExactRepeat: vi.fn((text: string) => actual.collapseExactRepeat(text)),
+    collapseExactRepeat: vi.fn((text: string, keepRepeat?: boolean) =>
+      actual.collapseExactRepeat(text, keepRepeat),
+    ),
   };
 });
 
-import { collapseExactRepeat, endsForCollapse } from "./collapseExactRepeat";
+import {
+  collapseExactRepeat,
+  endsForCollapse,
+  REPEAT_MIN_CHARS,
+  userAskedToRepeat,
+} from "./collapseExactRepeat";
 import { applyEvent, type Item } from "../../Chat";
 
 describe("collapseExactRepeat", () => {
@@ -33,13 +40,40 @@ describe("collapseExactRepeat", () => {
     expect(items).toEqual([{ kind: "assistant", text: "Hey there.", streaming: true }]);
   });
 
-  it("endsForCollapse only matches . ! ?", () => {
+  it("endsForCollapse only matches . ! ? or trailing whitespace", () => {
     expect(endsForCollapse("done.")).toBe(true);
     expect(endsForCollapse("done!")).toBe(true);
     expect(endsForCollapse("done?")).toBe(true);
     expect(endsForCollapse("done. ")).toBe(true);
+    expect(endsForCollapse("done\n")).toBe(true);
     expect(endsForCollapse("haha")).toBe(false);
     expect(collapseExactRepeat("hahahaha")).toBe("hahahaha");
     expect(collapseExactRepeat("Hi.Hi.")).toBe("Hi.");
+  });
+
+  it("folds substantial whitespace-separated copies", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    expect([...unit].length).toBeGreaterThanOrEqual(REPEAT_MIN_CHARS);
+    for (const sep of ["\n\n", "\n", "\r\n", " ", "\t"] as const) {
+      expect(collapseExactRepeat(`${unit}${sep}${unit}`)).toBe(unit);
+    }
+    expect(collapseExactRepeat(`${unit}${unit}`)).toBe(unit);
+    expect(collapseExactRepeat("No.\n\nNo.")).toBe("No.\n\nNo.");
+    expect(collapseExactRepeat("haha\n\nhaha")).toBe("haha\n\nhaha");
+    const mixed = `Intro.\n\n${unit}\n\n${unit}\n\nOutro that differs.`;
+    expect(collapseExactRepeat(mixed)).toBe(mixed);
+    expect(collapseExactRepeat(`Intro note.\n\n${unit}\n\n${unit}`)).toBe(`Intro note.\n\n${unit}`);
+  });
+
+  it("preserves code, tables, and requested repeats", () => {
+    const code = "```\nline\nline\n```";
+    expect(collapseExactRepeat(code)).toBe(code);
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const doubled = `${unit}\n\n${unit}`;
+    expect(collapseExactRepeat(doubled, true)).toBe(doubled);
+    expect(userAskedToRepeat("please say it twice")).toBe(true);
+    expect(userAskedToRepeat("what color would you pick")).toBe(false);
   });
 });

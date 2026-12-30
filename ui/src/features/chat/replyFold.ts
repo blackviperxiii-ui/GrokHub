@@ -59,8 +59,10 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
       let next = cuts;
       const fresh = fold.afterTool;
       if (text && event.text && (fresh || glued(text, event.text))) {
-        text = joinPart(text, event.text);
-        next = [...cuts, fold.text.length];
+        const joined = joinPart(text, event.text);
+        const folded = collapseExactRepeat(joined);
+        text = folded;
+        next = folded === joined ? [...cuts, fold.text.length] : cuts.filter((cut) => cut < folded.length);
       } else {
         const from = cuts.length > 0 ? cuts[cuts.length - 1] + STEP_BREAK.length : 0;
         const part = text.slice(from);

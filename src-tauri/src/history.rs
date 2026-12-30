@@ -382,11 +382,11 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 let (text, picture) = match creative {
                     Some((caption, picture)) => (caption, Some(picture)),
                     None => (
-                        nyx_core::scrub_visible_assistant_text(
+                        nyx_core::collapse_exact_repeat(&nyx_core::scrub_visible_assistant_text(
                             &nyx_core::objectives::without_markers(
                                 &nyx_core::split_chip_trailer(&text).0,
                             ),
-                        ),
+                        )),
                         None,
                     ),
                 };

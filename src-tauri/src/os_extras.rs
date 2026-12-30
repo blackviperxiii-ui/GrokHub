@@ -548,13 +548,13 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
     if let Some(ask) = answered {
         let _ = app.emit(
             CHAT_EVENT,
-            ChatEvent {
-                conversation_id: &ask.conversation_id,
-                event: &UiEvent::Answered {
+            ChatEvent::new(
+                &ask.conversation_id,
+                &UiEvent::Answered {
                     id: ask.call_id,
                     answer: crate::agent::answer_word(answer).to_string(),
                 },
-            },
+            ),
         );
     }
 }
@@ -709,7 +709,7 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
                 },
             );
         }
-        UiEvent::Done { stop, worked } => {
+        UiEvent::Done { stop, worked, .. } => {
             let retired = state.notified.end(conversation_id);
             if !retired.is_empty() {
                 let _ = app.notification().remove_active(retired);

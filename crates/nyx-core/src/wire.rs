@@ -503,6 +503,8 @@ pub enum AcpEvent {
     },
     Done {
         stop_reason: String,
+        /// Canonical assistant reply segments when the engine knows them.
+        reply: Option<Vec<String>>,
     },
     Err(String),
 }
