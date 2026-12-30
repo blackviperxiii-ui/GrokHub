@@ -173,7 +173,7 @@ describe("CameraFeed", () => {
   it("falls back to the job thumbnail and reconnects on request", async () => {
     vi.mocked(call).mockRejectedValueOnce(new Error("Camera offline"));
     render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Chamber camera unavailable"));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/Chamber camera/));
     expect(screen.getByAltText("K2 Plus print preview")).toHaveAttribute("src", THUMB);
     expect(peer(0).close).toHaveBeenCalledTimes(1);
 
@@ -188,6 +188,140 @@ describe("CameraFeed", () => {
     });
     expect(screen.getByAltText("K2 Plus print preview")).toHaveAttribute("src", THUMB);
     expect(peer(1).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a dropped camera with backoff and recovers without a click", async () => {
+    vi.useFakeTimers();
+    vi.mocked(call).mockRejectedValueOnce(new Error("Camera offline"));
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Chamber camera reconnecting");
+    expect(screen.getByAltText("K2 Plus print preview")).toHaveAttribute("src", THUMB);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_999);
+    });
+    expect(FakePeer.all).toHaveLength(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(peer(1).remoteDescription).toEqual({ type: "answer", sdp: "v=0\r\nanswer" });
+    act(() => peer(1).frame());
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
+
+    act(() => {
+      peer(1).connectionState = "failed";
+      peer(1).onconnectionstatechange?.();
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Chamber camera reconnecting");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_999);
+    });
+    expect(FakePeer.all).toHaveLength(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(peer(2).remoteDescription).toEqual({ type: "answer", sdp: "v=0\r\nanswer" });
+    act(() => peer(2).frame());
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
+  });
+
+  it("pauses camera reconnects while the window is hidden", async () => {
+    vi.useFakeTimers();
+    vi.mocked(call).mockRejectedValue(new Error("Camera offline"));
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Chamber camera reconnecting");
+
+    act(() => setVisibility("hidden"));
+    expect(screen.getByRole("status")).toHaveTextContent("Camera paused while the window is hidden");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(FakePeer.all).toHaveLength(1);
+
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      throw new Error(`Unexpected command ${command}`);
+    });
+    act(() => setVisibility("visible"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(peer(1).remoteDescription).toEqual({ type: "answer", sdp: "v=0\r\nanswer" });
+    act(() => peer(1).frame());
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
+  });
+
+  it("stops automatic reconnects after five retries and resets on a live frame", async () => {
+    vi.useFakeTimers();
+    vi.mocked(call).mockRejectedValue(new Error("Camera offline"));
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    for (const delay of [5_000, 10_000, 20_000, 30_000, 30_000]) {
+      const before = FakePeer.all.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(delay);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(FakePeer.all).toHaveLength(before + 1);
+    }
+    expect(screen.getByRole("status")).toHaveTextContent("Chamber camera unavailable");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(FakePeer.all).toHaveLength(6);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect K2 Plus camera" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(FakePeer.all).toHaveLength(7);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(FakePeer.all).toHaveLength(8);
+  });
+
+  it("does not auto-reconnect while the printer is offline, and reconnects when it comes back", async () => {
+    vi.useFakeTimers();
+    vi.mocked(call).mockRejectedValue(new Error("Camera offline"));
+    const view = render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} online enabled />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Chamber camera reconnecting");
+
+    view.rerender(<CameraFeed printer="K2 Plus" thumbnail={THUMB} online={false} enabled={false} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(FakePeer.all).toHaveLength(1);
+    expect(screen.getByRole("status")).toHaveTextContent("The printer is offline.");
+
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      throw new Error(`Unexpected command ${command}`);
+    });
+    view.rerender(<CameraFeed printer="K2 Plus" thumbnail={THUMB} online enabled />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(peer(1).remoteDescription).toEqual({ type: "answer", sdp: "v=0\r\nanswer" });
+    act(() => peer(1).frame());
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
   });
 
   it("shows the thumbnail when WebRTC is unsupported", async () => {

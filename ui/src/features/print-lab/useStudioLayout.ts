@@ -7,8 +7,11 @@ export type StudioLayout = "wide" | "rail" | "stacked";
 
 const WIDE = 1900;
 const RAIL = 1240;
+const SHORT = 680;
 
-export function studioLayout(width: number): StudioLayout {
+export function studioLayout(width: number, height = Number.POSITIVE_INFINITY): StudioLayout {
+  // A short window cannot hold two scrolling panes, so the page itself scrolls.
+  if (height > 0 && height < SHORT) return "stacked";
   // Not laid out yet.
   if (width === 0 || width >= WIDE) return "wide";
   return width >= RAIL ? "rail" : "stacked";
@@ -20,7 +23,7 @@ export function useStudioLayout(inside: RefObject<HTMLElement | null>): StudioLa
   useLayoutEffect(() => {
     const page = inside.current?.closest<HTMLElement>(".page-shell");
     if (!page) return;
-    const measure = () => setLayout(studioLayout(page.clientWidth));
+    const measure = () => setLayout(studioLayout(page.clientWidth, page.clientHeight));
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const watch = new ResizeObserver(measure);

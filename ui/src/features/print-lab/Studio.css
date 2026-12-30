@@ -583,7 +583,7 @@ button.setting-revert {
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .print-lab-body {
   flex: 1 1 0;
   grid-template-rows: minmax(0, 1fr);
-  min-height: 560px;
+  min-height: 0;
   align-items: stretch;
 }
 
