@@ -2,7 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NO_NOTICES, pushNotice, spendAction, type Notices } from "../../notices";
+import { NO_NOTICES, pushNotice, pushToastOnly, spendAction, type Notice, type Notices } from "../../notices";
+import { composerClearance } from "./composerClearance";
 import rawToastCss from "./Toasts.css?raw";
 const toastCss = rawToastCss.replace(/\r\n/g, "\n");
 import { ToastStack } from "./ToastStack";
@@ -10,11 +11,12 @@ import { ToastStack } from "./ToastStack";
 beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
 afterEach(() => vi.useRealTimers());
 
-const undoAction = { kind: "undoSweep", label: "Undo" } as const;
+const undoAction = { kind: "undoHomeTriage", label: "Undo", id: "home:1" } as const;
+const TOAST = { delivery: "toast+bell" } as const;
 
 describe("ToastStack", () => {
   it("shows a toast for a success notice and drops it after four seconds", () => {
-    const notices = pushNotice(NO_NOTICES, "success", "Put the archived cards back in Todo.", 0, undefined, "Workboard");
+    const notices = pushToastOnly(NO_NOTICES, "success", "Put the archived cards back in Todo.", 0, { from: "Workboard" });
     render(<ToastStack notices={notices} onAction={() => {}} />);
     expect(screen.getByRole("status")).toHaveTextContent("Put the archived cards back in Todo.");
     act(() => vi.advanceTimersByTime(3_999));
@@ -23,20 +25,84 @@ describe("ToastStack", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("announces an error as an alert and an info notice as a status", () => {
-    let notices = pushNotice(NO_NOTICES, "error", "Undo didn't go through: boom", 0);
+  it("announces only a critical failure as an alert, and it stays until dismissed", async () => {
+    let notices = pushNotice(NO_NOTICES, "error", "Reply failed in your chat: boom", 0, { priority: "critical" });
+    notices = pushNotice(notices, "error", "Undo didn't go through: boom", 1);
+    render(<ToastStack notices={notices} onAction={() => {}} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Reply failed in your chat: boom");
+    expect(screen.getByRole("status")).toHaveTextContent("Undo didn't go through: boom");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("Reply failed in your chat: boom");
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("leaves bell-only news off the screen", () => {
+    const notices = pushNotice(NO_NOTICES, "info", "Devices woke this app.", 0, { from: "Devices" });
+    const { container } = render(<ToastStack notices={notices} onAction={() => {}} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows both toasts when two notices land in one render", () => {
+    let notices = pushNotice(NO_NOTICES, "success", "Reply finished", 0, TOAST);
+    notices = pushNotice(notices, "error", "board failed", 0);
+    render(<ToastStack notices={notices} onAction={() => {}} />);
+    expect(screen.getAllByRole("status").map((el) => el.textContent)).toEqual(["Reply finished", "board failed"]);
+  });
+
+  it("drops every toast when the bell opens, and only a later notice shows after it closes", () => {
+    let notices = pushNotice(NO_NOTICES, "error", "before", 0);
     const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} />);
-    expect(screen.getByRole("alert")).toHaveTextContent("Undo didn't go through: boom");
-    notices = pushNotice(notices, "info", "Devices woke this app.", 1);
+    expect(screen.getByRole("status")).toHaveTextContent("before");
+    rerender(<ToastStack notices={notices} onAction={() => {}} bellOpen />);
+    expect(screen.queryByRole("status")).toBeNull();
+    notices = pushNotice(notices, "error", "during", 1_000);
+    rerender(<ToastStack notices={notices} onAction={() => {}} bellOpen />);
     rerender(<ToastStack notices={notices} onAction={() => {}} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Devices woke this app.");
+    expect(screen.queryByRole("status")).toBeNull();
+    notices = pushNotice(notices, "error", "after", 2_000);
+    rerender(<ToastStack notices={notices} onAction={() => {}} />);
+    expect(screen.getAllByRole("status").map((el) => el.textContent)).toEqual(["after"]);
+  });
+
+  it("reports a toast that timed out, was closed, or was dropped by the bell", async () => {
+    const gone: Notice[] = [];
+    const onDismiss = (notice: Notice) => gone.push(notice);
+    let notices = pushToastOnly(NO_NOTICES, "info", "Dismissed one item", 0, { action: undoAction, durationMs: 6_000 });
+    const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} />);
+    act(() => vi.advanceTimersByTime(5_999));
+    expect(gone).toEqual([]);
+    act(() => vi.advanceTimersByTime(1));
+    expect(gone.map((n) => [n.text, n.action])).toEqual([["Dismissed one item", undoAction]]);
+
+    notices = pushToastOnly(notices, "success", "Theme saved", 7_000);
+    rerender(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} />);
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(gone.map((n) => n.text)).toEqual(["Dismissed one item", "Theme saved"]);
+
+    notices = pushToastOnly(notices, "success", "Quiet hours saved", 9_000);
+    rerender(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} />);
+    rerender(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} bellOpen />);
+    expect(gone.map((n) => n.text)).toEqual(["Dismissed one item", "Theme saved", "Quiet hours saved"]);
+  });
+
+  it("does not report a toast that is only hidden behind a dialog", () => {
+    const onDismiss = vi.fn();
+    const notices = pushToastOnly(NO_NOTICES, "success", "Theme saved", 0);
+    const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} />);
+    rerender(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} suppressed />);
+    expect(screen.queryByRole("status")).toBeNull();
+    rerender(<ToastStack notices={notices} onAction={() => {}} onDismiss={onDismiss} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Theme saved");
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 
   it("folds a repeat into the visible toast as (x2) and restarts its time", () => {
-    let notices = pushNotice(NO_NOTICES, "info", "Synced", 0, undefined, "Devices");
+    let notices = pushNotice(NO_NOTICES, "info", "Synced", 0, { from: "Devices", ...TOAST });
     const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} />);
     act(() => vi.advanceTimersByTime(3_000));
-    notices = pushNotice(notices, "info", "Synced", 3_000, undefined, "Devices");
+    notices = pushNotice(notices, "info", "Synced", 3_000, { from: "Devices", ...TOAST });
     rerender(<ToastStack notices={notices} onAction={() => {}} />);
     expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("status")).toHaveTextContent("Synced (x2)");
@@ -50,19 +116,17 @@ describe("ToastStack", () => {
     const onAction = vi.fn();
     const cause = { kind: "draft", label: "Find the cause", text: "Why?" } as const;
     const log = { kind: "automations", label: "Open Automations" } as const;
-    const notices = pushNotice(NO_NOTICES, "error", "board failed", 0, cause, "Automations", undefined, undefined, {
-      secondary: log,
-    });
+    const notices = pushNotice(NO_NOTICES, "error", "board failed", 0, { action: cause, from: "Automations", secondary: log });
     render(<ToastStack notices={notices} onAction={onAction} />);
     expect(screen.getByRole("button", { name: "Find the cause" })).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Open Automations" }));
     expect(onAction.mock.calls.map(([, action]) => action)).toEqual([log]);
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("board failed")).toBeNull();
   });
 
-  it("runs Undo from the toast, dismisses it, and the bell entry is spent", async () => {
+  it("runs Undo from the toast, dismisses it, and the action is spent", async () => {
     const onAction = vi.fn();
-    let notices: Notices = pushNotice(NO_NOTICES, "info", "Tidied 3 cards.", 0, undoAction, "Workboard");
+    let notices: Notices = pushToastOnly(NO_NOTICES, "info", "Tidied 3 cards.", 0, { action: undoAction, from: "Home" });
     const { rerender } = render(<ToastStack notices={notices} onAction={onAction} />);
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onAction).toHaveBeenCalledTimes(1);
@@ -75,7 +139,7 @@ describe("ToastStack", () => {
   });
 
   it("keeps an Undo toast for ten seconds", () => {
-    const notices = pushNotice(NO_NOTICES, "info", "Tidied 3 cards.", 0, undoAction, "Workboard");
+    const notices = pushToastOnly(NO_NOTICES, "info", "Tidied 3 cards.", 0, { action: undoAction, from: "Home" });
     render(<ToastStack notices={notices} onAction={() => {}} />);
     act(() => vi.advanceTimersByTime(9_999));
     expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
@@ -85,7 +149,7 @@ describe("ToastStack", () => {
 
   it("the close button dismisses without running an action", async () => {
     const onAction = vi.fn();
-    const notices = pushNotice(NO_NOTICES, "success", "Saved", 0);
+    const notices = pushToastOnly(NO_NOTICES, "success", "Saved", 0);
     render(<ToastStack notices={notices} onAction={onAction} />);
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("status")).toBeNull();
@@ -98,7 +162,7 @@ describe("ToastStack", () => {
   });
 
   it("pauses auto-dismiss on pointer hover and keyboard focus, then resumes", () => {
-    const notices = pushNotice(NO_NOTICES, "success", "Saved", 0);
+    const notices = pushToastOnly(NO_NOTICES, "success", "Saved", 0);
     render(<ToastStack notices={notices} onAction={() => {}} />);
     const toast = screen.getByRole("status");
     act(() => vi.advanceTimersByTime(2_000));
@@ -126,9 +190,9 @@ describe("ToastStack", () => {
   });
 
   it("advances focus to the next toast on Dismiss, and hides when suppressed", async () => {
-    let notices = pushNotice(NO_NOTICES, "success", "First", 0);
+    let notices = pushToastOnly(NO_NOTICES, "success", "First", 0);
     const { rerender } = render(<ToastStack notices={notices} onAction={() => {}} />);
-    notices = pushNotice(notices, "info", "Second", 10);
+    notices = pushToastOnly(notices, "info", "Second", 10);
     rerender(<ToastStack notices={notices} onAction={() => {}} />);
     const dismissButtons = screen.getAllByRole("button", { name: "Dismiss" });
     expect(dismissButtons).toHaveLength(2);
@@ -161,10 +225,52 @@ describe("toast chrome", () => {
     expect(toastCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  it("anchors top-right below the topbar so toasts never cover the composer Send button", () => {
-    expect(toastCss).toContain("top: max(60px, 3.75rem);");
-    expect(toastCss).toContain("bottom: auto;");
-    expect(toastCss).not.toContain("bottom: 16px;");
+  it("anchors bottom-right on the desktop, away from the bell, and rises to clear the message box", () => {
+    const desktop = toastCss.slice(toastCss.indexOf(".toast-stack {"), toastCss.indexOf("}", toastCss.indexOf(".toast-stack {")));
+    expect(desktop).toContain("top: auto;");
+    expect(desktop).toContain("right: 16px;");
+    expect(desktop).toContain("bottom: max(16px, var(--toast-clearance, 0px));");
+    expect(desktop).toContain("width: min(360px, calc(100vw - 32px));");
+    expect(desktop).toContain("max-height: min(40vh, 320px);");
+    expect(desktop).toContain("overscroll-behavior: contain;");
     expect(toastCss).not.toContain("bottom: calc(var(--tabbar)");
+  });
+
+  it("keeps the phone stack under the top bar, scrolling inside itself", () => {
+    const phone = toastCss.slice(toastCss.indexOf("@media (max-width: 600px)"));
+    const rule = phone.slice(0, phone.indexOf("}"));
+    expect(rule).toContain("top: max(112px, 6.75rem);");
+    expect(rule).toContain("bottom: auto;");
+    expect(rule).toContain("overscroll-behavior: contain;");
+  });
+});
+
+describe("clearing the message box", () => {
+  const win = { innerWidth: 1280, innerHeight: 720 };
+  const box = (left: number, top: number, right: number, bottom: number) => ({
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+  });
+
+  it("keeps the corner when no message box is on the page", () => {
+    expect(composerClearance(360, [], win)).toBe(0);
+  });
+
+  it("rises 8px above a message box that reaches the stack's corner", () => {
+    // The stack spans x 904 to 1264; this box ends at 928, under it.
+    expect(composerClearance(360, [box(220, 595, 928, 703)], win)).toBe(133);
+  });
+
+  it("ignores a box on a hidden page, one left of the stack, and one higher up the page", () => {
+    expect(composerClearance(360, [box(0, 0, 0, 0)], win)).toBe(0);
+    expect(composerClearance(360, [box(220, 595, 900, 703)], win)).toBe(0);
+    expect(composerClearance(360, [box(220, 200, 928, 300)], win)).toBe(0);
+  });
+
+  it("clears the tallest of several", () => {
+    expect(composerClearance(360, [box(220, 640, 928, 703), box(940, 500, 1256, 703)], win)).toBe(228);
   });
 });

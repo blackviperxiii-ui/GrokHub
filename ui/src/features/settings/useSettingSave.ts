@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { errorText } from "../../errorText";
-import { NO_NOTICES, pushNotice, type NoticeAction, type NoticeKind, type Notices } from "../../notices";
+import { NO_NOTICES, pushToastOnly, type NoticeAction, type NoticeKind, type Notices } from "../../notices";
 
 export type SettingToast = (kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => void;
 
@@ -23,7 +23,7 @@ export function useSettingSave<S extends string = string>(onToast?: SettingToast
       if (onToast) {
         onToast("success", label, undefined, "Settings");
       } else {
-        setLocalNotices((now) => pushNotice(now, "success", label, Date.now(), undefined, "Settings"));
+        setLocalNotices((now) => pushToastOnly(now, "success", label, Date.now(), { from: "Settings" }));
       }
     },
     [onToast],

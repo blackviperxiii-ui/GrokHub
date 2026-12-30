@@ -6177,11 +6177,13 @@ a.feed-title:focus-visible {
   pointer-events: none;
 }
 
+/* Over the page and anything floating on it (toasts, banners: 24-25), under
+   every dialog (50 and up). */
 .activity-list {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
+  z-index: 30;
   width: min(340px, calc(100vw - 32px));
   list-style: none;
   margin: 0;
@@ -6189,7 +6191,7 @@ a.feed-title:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 60vh;
+  max-height: min(60vh, calc(100dvh - 80px));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -6339,10 +6341,10 @@ a.feed-title:focus-visible {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
+  z-index: 30;
   width: min(340px, calc(100vw - 32px));
   padding: 12px 12px 12px;
-  max-height: 60vh;
+  max-height: min(60vh, calc(100dvh - 80px));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -6375,8 +6377,35 @@ a.feed-title:focus-visible {
   padding: 8px 0;
 }
 
+/* A failed entry is a row like the rest, with red words: it takes none of the
+   shared .error box (its border, fill and centred wrap). */
+.notice-item.error {
+  flex-wrap: nowrap;
+  align-items: stretch;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
 .notice-item + .notice-item {
   border-top: 1px solid var(--border);
+}
+
+.notice-menu-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+}
+
+/* Unread until clicked: an amber edge and heavier words. */
+.notice-item.unread {
+  padding-left: 8px;
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+
+.notice-item.unread .notice-text {
+  font-weight: 600;
 }
 
 .notice-actions {

@@ -2,7 +2,7 @@
 // src-tauri/src/print_lab/notice.rs): a printer poll's finished, failed,
 // paused or out-of-filament, or the vision failure guard's alert. App puts
 // each one in the bell and the toasts; the desktop sends the OS notification.
-import type { NoticeAction, NoticeExtras, NoticeKind } from "../../notices";
+import type { NoticeAction, NoticeKind, NoticeOptions } from "../../notices";
 import { subscribe, type UnlistenFn } from "../../transport";
 
 export const PRINT_NOTICE_EVENT = "print-lab://notice";
@@ -43,7 +43,7 @@ export function printNoticeEntry(notice: PrintLabNotice): {
   kind: NoticeKind;
   text: string;
   action: NoticeAction;
-  extras: NoticeExtras;
+  extras: Pick<NoticeOptions, "priority">;
 } {
   const kind: NoticeKind =
     notice.priority === "critical" ? "error" : notice.alert === "finished" ? "success" : "info";

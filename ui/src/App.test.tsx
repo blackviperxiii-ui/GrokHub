@@ -15,6 +15,7 @@ const ranHandlers = vi.hoisted(() => [] as ((run: unknown) => void)[]);
 const gameNotices = vi.hoisted(() => [] as ((line: string) => void)[]);
 const updateHandlers = vi.hoisted(() => [] as ((update: unknown) => void)[]);
 const companionHandlers = vi.hoisted(() => [] as ((event: unknown) => void)[]);
+const skillOffers = vi.hoisted(() => [] as ((preview: unknown) => void)[]);
 const api = vi.hoisted(() => ({
   CORE_ONLY: { desktopControl: false, pulse: false, localAi: false, tray: false, webAccess: false, plugins: false, library: false },
   WEB: { desktopControl: false, pulse: true, localAi: false, tray: false, webAccess: false, plugins: false, library: false, remote: true },
@@ -57,12 +58,18 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   setViewedChat: vi.fn(() => Promise.resolve()),
+  setTrayUnread: vi.fn<(count: number) => Promise<void>>(() => Promise.resolve()),
   onCompanionEvent: vi.fn((handler: (event: unknown) => void) => {
     companionHandlers.push(handler);
     return Promise.resolve(() => {});
   }),
   takeSkillInstallOffer: vi.fn(() => Promise.resolve(null)),
-  onSkillInstallOffer: vi.fn(() => Promise.resolve(() => {})),
+  onSkillInstallOffer: vi.fn((handler: (preview: unknown) => void) => {
+    skillOffers.push(handler);
+    return Promise.resolve(() => {});
+  }),
+  confirmSkillInstall: vi.fn(() => Promise.resolve({ note: "Installed Tidy Desk." })),
+  undoForgetMemoryRow: vi.fn(() => Promise.resolve({})),
   setFreeCloud: vi.fn(() => Promise.resolve({})),
   workboardSweepUndo: vi.fn(() => Promise.resolve({})),
   listChats: vi.fn((): Promise<ChatRow[]> => Promise.resolve([{ id: "shell-c9", title: "Trip plans", created: 1, updated: 2 }])),
@@ -209,9 +216,15 @@ vi.mock("./Automations", () => ({
 }));
 const memoryThrows = vi.hoisted(() => ({ current: false }));
 vi.mock("./Memory", () => ({
-  Memory: ({ soulFocus }: { soulFocus?: { n: number } }) => {
+  Memory: ({ soulFocus, onForget }: { soulFocus?: { n: number }; onForget?: (id: string, text: string) => void }) => {
     if (memoryThrows.current) throw new Error("Corrupt vector index");
-    return <><p>Memory page</p>{soulFocus && <p>SOUL.md request {soulFocus.n}</p>}</>;
+    return (
+      <>
+        <p>Memory page</p>
+        {soulFocus && <p>SOUL.md request {soulFocus.n}</p>}
+        <button type="button" onClick={() => onForget?.("mem-1", "Drinks green tea")}>Forget a memory</button>
+      </>
+    );
   },
 }));
 vi.mock("./Agents", () => ({
@@ -293,8 +306,9 @@ vi.mock("./features/print-lab/PrintLab", () => ({
 }));
 vi.mock("./Library", () => ({ Library: () => <p>Library page</p> }));
 vi.mock("./Settings", () => ({
-  Settings: ({ caps, goTo, onOpenSoul, onOpenGrowth }: { caps: Capabilities; goTo?: { section: string; model?: string; targetText?: string }; onOpenSoul?: () => void; onOpenGrowth?: () => void }) => (
+  Settings: ({ caps, goTo, onOpenSoul, onOpenGrowth, onToast }: { caps: Capabilities; goTo?: { section: string; model?: string; targetText?: string }; onOpenSoul?: () => void; onOpenGrowth?: () => void; onToast?: (kind: "success", text: string, action: undefined, from: string) => void }) => (
     <>
+      <button type="button" onClick={() => onToast?.("success", "Quiet hours saved", undefined, "Settings")}>Save a setting</button>
       <p>
         Settings for {caps.desktopControl ? "a desktop" : "a phone"}
         {goTo && ` at ${goTo.section}`}
@@ -308,6 +322,7 @@ vi.mock("./Settings", () => ({
 }));
 
 import { App } from "./App";
+import { NOTICES_STORAGE_KEY } from "./notices";
 import { resetDeveloperSettingsFlags } from "./features/fleet/detectedTools";
 import { dispatch } from "./transport";
 import { HALT_DONE } from "./Halt";
@@ -358,6 +373,8 @@ async function openPage(name: string) {
 
 describe("App", () => {
   beforeEach(() => {
+    // The bell is saved between reloads; each test starts with an empty one.
+    localStorage.removeItem(NOTICES_STORAGE_KEY);
     resetDeveloperSettingsFlags();
     paneThrows.chat = false;
     paneThrows.automations = false;
@@ -1258,7 +1275,7 @@ describe("App", () => {
     await waitFor(() => expect(gameNotices.length).toBe(1));
     act(() => gameNotices[0]("Back to Hades · What changed since you last played: Patch 1.1."));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     expect(menu).toHaveTextContent("Back to Hades · What changed since you last played: Patch 1.1.");
   });
 
@@ -1304,6 +1321,25 @@ describe("App", () => {
       expect(invoke).toHaveBeenCalledWith("creative_moments_action", { action }, undefined);
     });
 
+    it("steps aside while the bell or the Activity list is open", async () => {
+      ranHandlers.length = 0;
+      render(<App />);
+      const question = () => screen.queryByRole("complementary", { name: "Creative Moments" });
+      await screen.findByRole("complementary", { name: "Creative Moments" });
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      expect(question()).toBeNull();
+      await userEvent.keyboard("{Escape}");
+      expect(question()).toBeVisible();
+
+      await waitFor(() => expect(ranHandlers.length).toBe(1));
+      act(() => ranHandlers[0]({ id: "auto-1", name: "board", result: { text: "Done.", error: "", stop: "end_turn" } }));
+      const dock = screen.getByRole("complementary", { name: "Activity" });
+      await userEvent.click(within(dock).getByRole("button", { name: /Activity/ }));
+      expect(question()).toBeNull();
+      await userEvent.click(within(dock).getByRole("button", { name: /Activity/ }));
+      expect(question()).toBeVisible();
+    });
+
     it("puts a picture shared in another chat in the bell, which opens that chat", async () => {
       answered = true;
       render(<App />);
@@ -1322,7 +1358,7 @@ describe("App", () => {
 
       share("shell-other");
       await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-      const menu = screen.getByRole("region", { name: "Notifications" });
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
       expect(menu).toHaveTextContent("shared a new picture with you.");
       await userEvent.click(within(menu).getByRole("button", { name: "Open picture" }));
       expect(await screen.findByText("Opened shell-other")).toBeInTheDocument();
@@ -1355,7 +1391,7 @@ describe("App", () => {
 
     async function openBell() {
       await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
-      return screen.getByRole("region", { name: "Notifications" });
+      return screen.getByRole("dialog", { name: "Notifications" });
     }
 
     it.each([
@@ -1412,7 +1448,7 @@ describe("App", () => {
     ])("waits in the bell, and %s saves the answer without another notice", async (name, on) => {
       render(<App />);
       await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
-      const menu = screen.getByRole("region", { name: "Notifications" });
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
       expect(menu).toHaveTextContent(TEXT);
       await userEvent.click(within(menu).getByRole("button", { name }));
       expect(api.setFreeCloud.mock.calls).toEqual([[on]]);
@@ -1423,7 +1459,7 @@ describe("App", () => {
     it("clearing the bell answers nothing", async () => {
       render(<App />);
       await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
-      await userEvent.click(within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+      await userEvent.click(within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
       expect(screen.queryByText(TEXT)).toBeNull();
       expect(api.setFreeCloud).not.toHaveBeenCalled();
     });
@@ -1445,10 +1481,10 @@ describe("App", () => {
     const bell = screen.getByRole("button", { name: "Notifications, 1 new" });
     await userEvent.click(bell);
     expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     expect(menu).toHaveTextContent("board failed");
     await userEvent.click(within(menu).getByRole("button", { name: "Find the cause" }));
-    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
     expect(screen.getByText(/^Chat page: The "board" automation failed: API key rejected/)).toBeVisible();
   });
 
@@ -1466,10 +1502,10 @@ describe("App", () => {
       ranHandlers[0]({ id: "auto-2", name: "board", result: { text: "", error: "API key rejected", stop: "error" } });
     });
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     expect(within(menu).getByRole("button", { name: "Find the cause" })).toBeVisible();
     await userEvent.click(within(menu).getByRole("button", { name: "Open Automations" }));
-    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
     expect(view("Automations")).toHaveAttribute("aria-current", "page");
   });
 
@@ -1482,7 +1518,7 @@ describe("App", () => {
       ranHandlers[0]({ id: "auto-1", name: "digest", result: { text: "3 new mails.", error: "", stop: "end_turn" } });
     });
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     expect(within(menu).getByRole("button", { name: "Ask about it" })).toBeVisible();
     expect(within(menu).queryByRole("button", { name: "Open Automations" })).toBeNull();
   });
@@ -1512,7 +1548,7 @@ describe("App", () => {
           expect(toast).toHaveTextContent("voron print failed. 42% · benchy.gcode");
           expect(toast.closest("li")).toHaveClass("critical");
           await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-          const menu = screen.getByRole("region", { name: "Notifications" });
+          const menu = screen.getByRole("dialog", { name: "Notifications" });
           expect(menu).toHaveTextContent("voron print failed. 42% · benchy.gcode");
           expect(menu).toHaveTextContent("Print Lab · just now");
           await userEvent.click(within(menu).getByRole("button", { name: "Open Print Lab" }));
@@ -1599,7 +1635,7 @@ describe("App", () => {
     desktopEvent("workboard://auto-resume", { cardId: "w-1", text: "Auto-resume stopped: Morning digest." });
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
     await userEvent.click(
-      within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open Workboard" }),
+      within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Open Workboard" }),
     );
     expect(await screen.findByText("Workboard page")).toBeVisible();
   });
@@ -1612,7 +1648,7 @@ describe("App", () => {
     act(() => gameNotices[0]("Back to Hades · Patch 1.1."));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
     await userEvent.click(
-      within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open Pulse" }),
+      within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Open Pulse" }),
     );
     expect(await screen.findByText("Pulse page")).toBeVisible();
   });
@@ -1624,7 +1660,7 @@ describe("App", () => {
     const text = "Auto-resume stopped: Morning digest. Resume it from the Workboard.";
     act(() => dispatch(`data: ${JSON.stringify({ event: "workboard://auto-resume", payload: { cardId: "w-1", text } })}`));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent(text);
+    expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent(text);
   });
 
   it("a companion's wake opens Chat and lands in the bell", async () => {
@@ -1634,7 +1670,7 @@ describe("App", () => {
     await waitFor(() => expect(companionHandlers.length).toBe(1));
     act(() => companionHandlers[0]({ companion: "pixel", name: "Pixel", kind: "wake", text: "" }));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent("Pixel woke this app.");
+    expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("Pixel woke this app.");
   });
 
   it("an update found in the background lands in the bell", async () => {
@@ -1644,7 +1680,7 @@ describe("App", () => {
     await waitFor(() => expect(updateHandlers.length).toBe(1));
     act(() => updateHandlers[0]({ version: "1.0.0", channel: "beta", updatable: true, note: null, available: "1.0.1" }));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
-    expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent(
+    expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent(
       "Version 1.0.1 is ready to install.",
     );
   });
@@ -1667,7 +1703,7 @@ describe("App", () => {
     });
     focus.mockRestore();
     await userEvent.click(await screen.findByRole("button", { name: "Notifications, 2 new" }));
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     // Each entry says what happened, to what, and where it came from.
     expect(menu).toHaveTextContent('Reply finished in "Trip plans"');
     expect(menu).toHaveTextContent("Chat: Trip plans");
@@ -1678,7 +1714,7 @@ describe("App", () => {
     // Open chat opens that very chat, not just the Chat page.
     await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
     await userEvent.click(
-      within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open chat" }),
+      within(screen.getByRole("dialog", { name: "Notifications" })).getByRole("button", { name: "Open chat" }),
     );
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
   });
@@ -1708,7 +1744,7 @@ describe("App", () => {
       finish("shell-c9", true);
       await screen.findByRole("button", { name: "Notifications, 2 new" });
       await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
-      expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent('Reply finished in "Trip plans"');
+      expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent('Reply finished in "Trip plans"');
     } finally {
       focus.mockRestore();
       hidden.mockRestore();
@@ -1785,7 +1821,226 @@ describe("App", () => {
     expect(screen.getByText("Backup finished.").closest(".toast")).toHaveClass("success");
   });
 
-  it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
+  describe("the bell and what floats over the page", () => {
+    const failed = (name: string) => ({ id: name, name, result: { text: "", error: "API key rejected", stop: "error" } });
+    const update = { version: "1.0.0", channel: "beta", updatable: true, note: null, available: "1.0.1" };
+    const toasts = () => screen.queryByRole("list", { name: "Recent notifications" });
+
+    async function shown() {
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      ranHandlers.length = 0;
+      updateHandlers.length = 0;
+      skillOffers.length = 0;
+      const page = render(<App />);
+      await waitFor(() => expect(ranHandlers.length).toBe(1));
+      await waitFor(() => expect(updateHandlers.length).toBe(1));
+      return page;
+    }
+
+    it("a saved setting, a forgotten memory and its Undo toast once and never reach the bell", async () => {
+      await shown();
+      await openPage("Settings");
+      await userEvent.click(await screen.findByRole("button", { name: "Save a setting" }));
+      expect(within(toasts()!).getByRole("status")).toHaveTextContent("Quiet hours saved");
+
+      await openPage("Personal");
+      await userEvent.click(await screen.findByRole("button", { name: "Forget a memory" }));
+      const forgot = within(toasts()!).getByText('Forgot "Drinks green tea"').closest("li")!;
+      await userEvent.click(within(forgot).getByRole("button", { name: "Undo" }));
+      expect(api.undoForgetMemoryRow.mock.calls).toEqual([["mem-1"]]);
+      expect(await within(toasts()!).findByText("Restored to Personal.")).toBeVisible();
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(menu).toHaveTextContent("Nothing new.");
+      expect(within(menu).queryAllByRole("listitem")).toHaveLength(0);
+    });
+
+    it("opening the bell drops the toasts for good; one that arrives after it closes shows", async () => {
+      await shown();
+      act(() => ranHandlers[0](failed("board")));
+      expect(within(toasts()!).getByRole("alert")).toHaveTextContent("board failed");
+
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      expect(toasts()).toBeNull();
+      act(() => ranHandlers[0](failed("mail")));
+      expect(toasts()).toBeNull();
+      expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("mail failed");
+
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
+      expect(toasts()).toBeNull();
+      act(() => ranHandlers[0](failed("notes")));
+      expect(within(toasts()!).getAllByRole("alert").map((toast) => toast.textContent)).toEqual([
+        expect.stringContaining("notes failed"),
+      ]);
+    });
+
+    it("an open Activity list hides the toasts, and closing it brings them back", async () => {
+      await shown();
+      act(() => ranHandlers[0](failed("board")));
+      const dock = screen.getByRole("complementary", { name: "Activity" });
+      await userEvent.click(within(dock).getByRole("button", { name: /Activity/ }));
+      expect(within(dock).getByRole("listitem", { name: "board" })).toBeVisible();
+      expect(toasts()).toBeNull();
+      await userEvent.click(within(dock).getByRole("button", { name: /Activity/ }));
+      expect(within(toasts()!).getByRole("alert")).toHaveTextContent("board failed");
+    });
+
+    it("two failures in one batch both show as toasts", async () => {
+      await shown();
+      act(() => {
+        ranHandlers[0](failed("board"));
+        ranHandlers[0](failed("mail"));
+      });
+      expect(within(toasts()!).getAllByRole("alert").map((toast) => toast.textContent)).toEqual([
+        expect.stringContaining("board failed"),
+        expect.stringContaining("mail failed"),
+      ]);
+    });
+
+    it("the same update, found again and again, stays one quiet bell entry and never relights a read badge", async () => {
+      await shown();
+      act(() => updateHandlers[0](update));
+      act(() => ranHandlers[0](failed("board")));
+      act(() => updateHandlers[0](update));
+      expect(within(toasts()!).queryByText("Version 1.0.1 is ready to install.")).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(menu).getAllByText("Version 1.0.1 is ready to install.")).toHaveLength(1);
+      await userEvent.keyboard("{Escape}");
+
+      await openPage("Settings");
+      await userEvent.click(await screen.findByRole("button", { name: "Save a setting" }));
+      act(() => updateHandlers[0](update));
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      expect(within(toasts()!).queryByText("Version 1.0.1 is ready to install.")).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+      expect(
+        within(screen.getByRole("dialog", { name: "Notifications" })).getAllByText("Version 1.0.1 is ready to install."),
+      ).toHaveLength(1);
+    });
+
+    it("an update cleared from the bell stays away until a newer one is found", async () => {
+      await shown();
+      act(() => updateHandlers[0](update));
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      await userEvent.click(screen.getByRole("button", { name: "Clear all" }));
+      await userEvent.keyboard("{Escape}");
+
+      act(() => updateHandlers[0](update));
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      act(() => updateHandlers[0]({ ...update, available: "1.0.2" }));
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+      expect(menu).toHaveTextContent("Version 1.0.2 is ready to install.");
+    });
+
+    it("the unread number and the entries survive a reload", async () => {
+      const first = await shown();
+      act(() => ranHandlers[0]({ id: "digest", name: "digest", result: { text: "3 new posts.", error: "", stop: "end_turn" } }));
+      act(() => ranHandlers[0](failed("board")));
+      expect(screen.getByRole("button", { name: "Notifications, 2 new" })).toBeVisible();
+      first.unmount();
+
+      await shown();
+      expect(toasts()).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(menu).getAllByRole("listitem").map((item) => item.className)).toEqual([
+        "notice-item error unread",
+        "notice-item success unread",
+      ]);
+      expect(menu).toHaveTextContent("board failed");
+      expect(menu).toHaveTextContent("3 new posts.");
+    });
+
+    it("a reload does not list the same Workboard tidy twice", async () => {
+      const tidied = { columns: [], archived: [], stamp: 1, swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 } };
+      api.getWorkboard.mockResolvedValueOnce(tidied as never);
+      const first = await shown();
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      first.unmount();
+
+      api.getWorkboard.mockClear().mockResolvedValueOnce(tidied as never);
+      await shown();
+      await waitFor(() => expect(api.getWorkboard).toHaveBeenCalled());
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+      expect(menu).toHaveTextContent(/Archived 2 finished cards(?! \(x)/);
+    });
+
+    describe("in the desktop shell", () => {
+      const desktop = window as unknown as Record<string, unknown>;
+
+      beforeEach(() => {
+        api.setTrayUnread.mockClear();
+        desktop.__TAURI_INTERNALS__ = {
+          invoke: async (command: string) => {
+            if (command === "plugin:event|listen") return 1;
+            if (command === "plugin:event|unlisten") return null;
+            if (command.startsWith("creative_moments")) return { enabled: false, cloud: false, answered: true, cloudImageCents: 2 };
+            throw new Error(`not mocked: ${command}`);
+          },
+          transformCallback: (fn: unknown) => fn,
+        };
+        desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+        return () => {
+          delete desktop.__TAURI_INTERNALS__;
+          delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+        };
+      });
+
+      it("tells the tray the bell's number, and again when it changes", async () => {
+        await shown();
+        await waitFor(() => expect(api.setTrayUnread.mock.calls).toEqual([[0]]));
+        act(() => ranHandlers[0](failed("board")));
+        act(() => updateHandlers[0](update));
+        await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+        expect(api.setTrayUnread.mock.calls).toEqual([[0], [1], [2], [0]]);
+      });
+
+      it("a skill install toasts its result and leaves the bell and the tray number alone", async () => {
+        await shown();
+        await waitFor(() => expect(skillOffers.length).toBe(1));
+        act(() =>
+          skillOffers[0]({
+            identifier: "tidy-desk",
+            name: "Tidy Desk",
+            source: "example.com/tidy-desk",
+            destination: "/home/user/.nyx/skills/tidy-desk",
+            description: "",
+            skills: [],
+          }),
+        );
+        await userEvent.click(
+          within(await screen.findByRole("alertdialog", { name: "Install “Tidy Desk”?" })).getByRole("button", { name: /^Install/ }),
+        );
+        expect(await within(toasts()!).findByText("Installed Tidy Desk.")).toBeVisible();
+        expect(api.confirmSkillInstall.mock.calls).toEqual([["tidy-desk"]]);
+        expect(api.setTrayUnread.mock.calls).toEqual([[0]]);
+        await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+        expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("Nothing new.");
+      });
+    });
+
+    it("a remote alert is for a paired browser; the desktop window ignores it", async () => {
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      remoteHandlers.length = 0;
+      ranHandlers.length = 0;
+      render(<App />);
+      await waitFor(() => expect(ranHandlers.length).toBe(1));
+      for (const handler of remoteHandlers) {
+        act(() => handler({ id: "sched:job-1:1", kind: "run_error", title: "Nightly backup", body: "disk is full" }));
+      }
+      expect(screen.queryByText("disk is full")).toBeNull();
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+    });
+  });
+
+  it("a Workboard tidy waits in the bell with Undo; pressing it undoes once and only toasts the result", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     api.getWorkboard.mockResolvedValueOnce({
       columns: [],
@@ -1794,18 +2049,20 @@ describe("App", () => {
       swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 },
     } as never);
     render(<App />);
-    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
-    expect(within(toasts).getByRole("status")).toHaveTextContent("Archived 2 finished cards");
-    await userEvent.click(within(toasts).getByRole("button", { name: "Undo" }));
-    expect(api.workboardSweepUndo).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText("Put the archived cards back in Todo.")).toBeInTheDocument();
-    const after = screen.getByRole("list", { name: "Recent notifications" });
-    expect(within(after).getAllByRole("status")).toHaveLength(1);
-    expect(within(after).queryByRole("button", { name: "Undo" })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
-    const menu = screen.getByRole("region", { name: "Notifications" });
+    await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
     expect(menu).toHaveTextContent("Archived 2 finished cards");
-    expect(within(menu).queryByRole("button", { name: "Undo" })).toBeNull();
+    await userEvent.click(within(menu).getByRole("button", { name: "Undo" }));
+    expect(api.workboardSweepUndo).toHaveBeenCalledTimes(1);
+
+    const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+    expect(within(toasts).getByRole("status")).toHaveTextContent("Put the archived cards back in Todo.");
+    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    const after = screen.getByRole("dialog", { name: "Notifications" });
+    expect(within(after).getAllByRole("listitem")).toHaveLength(1);
+    expect(after).toHaveTextContent("Archived 2 finished cards");
+    expect(within(after).queryByRole("button", { name: "Undo" })).toBeNull();
   });
 
   it("a running reply shows in Activity as running, with no queued rows", async () => {
