@@ -36,7 +36,8 @@ listing = subprocess.run(
     stdout=subprocess.PIPE,
 ).stdout
 
-OUTPUT_RE = re.compile(r"\.output\(\)")
+# An indexed `.output()[..]` is a byte buffer, never a child process.
+OUTPUT_RE = re.compile(r"\.output\(\)(?!\[)")
 STATUS_RE = re.compile(r"\.status\(\)")
 CMD_HINT_RE = re.compile(
     r"Command::new\b|\bCommand\b|\.creation_flags\b|\.args?\(|\b(?:cmd|child)\s*\.\s*status\(\)"

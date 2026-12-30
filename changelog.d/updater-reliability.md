@@ -1,0 +1,1 @@
+- Shell updates: a channel switch mid-download discards the old package, progress IPC fires only when the percent changes, ARM64 builds look up aarch64 manifest keys, and prebuilt Linux user installs keep a rollback copy.

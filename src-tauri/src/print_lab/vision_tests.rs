@@ -83,3 +83,36 @@ fn sessions_require_opt_in_and_end_when_stopped_or_printer_changes() {
         ENDED
     );
 }
+
+#[test]
+fn the_model_list_names_each_installed_vision_model_once() {
+    let model = |name: &str, source, vision, blocked: Option<&str>| FoundModel {
+        name: name.into(),
+        path: PathBuf::from("/m").join(name),
+        bytes: 1,
+        source,
+        sha256: None,
+        blocked: blocked.map(str::to_string),
+        vision,
+    };
+    let found = [
+        model(
+            "maker/Look-GGUF/Look-8B-Q4_K_M.gguf",
+            Source::LmStudio,
+            true,
+            None,
+        ),
+        model("Look-8B-Q4_K_M.gguf", Source::Folder, true, None),
+        model("eyes:8b", Source::Ollama, true, None),
+        model("Big-VL-00001-of-00002.gguf", Source::Folder, true, None),
+        model("Big-VL-00002-of-00002.gguf", Source::Folder, true, None),
+        model("Text-7B.gguf", Source::Folder, false, None),
+        model("Bad-VL.gguf", Source::Folder, true, Some("Blocked")),
+        model("Look-8B-mmproj-F16.gguf", Source::Folder, true, None),
+    ];
+    assert_eq!(
+        vision_names(&found),
+        ["Big-VL", "eyes:8b", "Look-8B-Q4_K_M"]
+    );
+    assert_eq!(vision_names(&[]), Vec::<String>::new());
+}

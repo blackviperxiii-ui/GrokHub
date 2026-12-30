@@ -492,6 +492,7 @@ function PrinterCard({
               printer={card.name}
               thumbnail={telemetry.reachable ? thumb : (lastCameraJob?.thumbnail ?? null)}
               enabled={telemetry.reachable && !pollError}
+              online={telemetry.reachable}
             />
           ) : (
             thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />

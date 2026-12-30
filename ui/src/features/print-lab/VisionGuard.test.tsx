@@ -1,10 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
 import type { TelemetryView } from "./api";
 import { captureVisionSnapshot } from "./CameraFeed";
 import { VisionAlertsBanner, VisionGuard } from "./VisionGuard";
-import { stopVisionMonitor, VISION_INTERVAL_MS, type VisionStatus } from "./visionMonitor";
+import { loadVisionSettings, saveVisionSettings, stopVisionMonitor, VISION_INTERVAL_MS, type VisionStatus } from "./visionMonitor";
 
 vi.mock("../../transport", () => ({ call: vi.fn() }));
 vi.mock("./CameraFeed", () => ({ captureVisionSnapshot: vi.fn() }));
@@ -32,6 +32,7 @@ const telemetry: TelemetryView = {
 
 let current: TelemetryView;
 let status: VisionStatus;
+let installed: string[];
 
 function baseStatus(): VisionStatus {
   return {
@@ -66,8 +67,19 @@ function commands(): string[] {
   return vi.mocked(call).mock.calls.map(([command]) => command);
 }
 
-function guard() {
-  return <VisionGuard printer="K2 Plus" link="192.168.1.40" telemetry={current} disabled={false} onChanged={() => {}} />;
+function guard(printer = "K2 Plus") {
+  return <VisionGuard printer={printer} link="192.168.1.40" telemetry={current} disabled={false} onChanged={() => {}} />;
+}
+
+/** Opens the settings and waits for the list of installed models. */
+async function openSettings() {
+  fireEvent.click(screen.getByText("Detector settings"));
+  await waitFor(() => expect(commands()).toContain("print_lab_vision_models"));
+  await waitFor(() => expect(screen.queryByText(/Looking for vision models/)).not.toBeInTheDocument());
+}
+
+function options(): (string | null)[] {
+  return within(screen.getByLabelText("Second opinion")).getAllByRole("option").map((item) => item.textContent);
 }
 
 async function enable() {
@@ -77,6 +89,8 @@ async function enable() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  localStorage.clear();
+  installed = ["Look-8B-Q4_K_M", "eyes:8b"];
   current = { ...telemetry };
   status = baseStatus();
   vi.mocked(captureVisionSnapshot).mockResolvedValue({
@@ -86,6 +100,8 @@ beforeEach(() => {
   });
   vi.mocked(call).mockImplementation(async (command: string) => {
     switch (command) {
+      case "print_lab_vision_models":
+        return installed;
       case "print_lab_vision_start":
         return "vision-1";
       case "print_lab_telemetry":
@@ -129,7 +145,9 @@ describe("VisionGuard", () => {
     expect(call).not.toHaveBeenCalled();
     expect(captureVisionSnapshot).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText("Second opinion"), { target: { value: "Qwen3-VL-8B-Instruct-GGUF" } });
+    await openSettings();
+    expect(options()).toEqual(["None", "Look-8B-Q4_K_M", "eyes:8b"]);
+    fireEvent.change(screen.getByLabelText("Second opinion"), { target: { value: "eyes:8b" } });
     await enable();
     expect(call).toHaveBeenCalledWith("print_lab_vision_start", {
       name: "K2 Plus",
@@ -137,7 +155,7 @@ describe("VisionGuard", () => {
         enabled: true,
         obicoPort: 3333,
         dockerBridge: false,
-        vlm: { model: "Qwen3-VL-8B-Instruct-GGUF", port: 8080 },
+        vlm: { model: "eyes:8b", port: 8080 },
       },
     });
     expect(call).toHaveBeenCalledWith("print_lab_vision_frame", {
@@ -151,6 +169,62 @@ describe("VisionGuard", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Enable vision failure guard for K2 Plus" }));
     expect(call).toHaveBeenCalledWith("print_lab_vision_stop", { session: "vision-1" });
     expect(screen.queryByText("Warming up: 1 of 30 frames")).not.toBeInTheDocument();
+  });
+
+  it("restores each printer's settings after a remount, ignoring a half-typed port", async () => {
+    const first = render(guard());
+    await openSettings();
+    fireEvent.change(screen.getByLabelText("Obico port"), { target: { value: "4444" } });
+    fireEvent.click(screen.getByLabelText("Use Docker bridge networking"));
+    fireEvent.change(screen.getByLabelText("Second opinion"), { target: { value: "eyes:8b" } });
+    fireEvent.change(screen.getByLabelText("Vision model port"), { target: { value: "11434" } });
+    fireEvent.change(screen.getByLabelText("Obico port"), { target: { value: "" } });
+    first.unmount();
+
+    const other = render(guard("Other"));
+    expect(screen.getByLabelText("Obico port")).toHaveValue(3333);
+    expect(screen.getByLabelText("Use Docker bridge networking")).not.toBeChecked();
+    expect(screen.getByLabelText("Second opinion")).toHaveValue("");
+    other.unmount();
+
+    render(guard());
+    expect(screen.getByLabelText("Obico port")).toHaveValue(4444);
+    expect(screen.getByLabelText("Use Docker bridge networking")).toBeChecked();
+    expect(screen.getByLabelText("Second opinion")).toHaveValue("eyes:8b");
+    expect(screen.getByLabelText("Vision model port")).toHaveValue(11434);
+    await enable();
+    expect(call).toHaveBeenCalledWith("print_lab_vision_start", {
+      name: "K2 Plus",
+      config: { enabled: true, obicoPort: 4444, dockerBridge: true, vlm: { model: "eyes:8b", port: 11434 } },
+    });
+  });
+
+  it("reads damaged saved settings as the defaults", () => {
+    localStorage.setItem(
+      "print-lab-vision-guard",
+      JSON.stringify({ "K2 Plus": { obicoPort: 99999, dockerBridge: "yes", model: 5, modelPort: 9001 } }),
+    );
+    expect(loadVisionSettings("K2 Plus")).toEqual({ obicoPort: 3333, dockerBridge: false, model: "", modelPort: 9001 });
+    localStorage.setItem("print-lab-vision-guard", "{not json");
+    expect(loadVisionSettings("K2 Plus")).toEqual({ obicoPort: 3333, dockerBridge: false, model: "", modelPort: 8080 });
+  });
+
+  it("says when no vision model is installed and keeps a saved one that is gone", async () => {
+    installed = [];
+    saveVisionSettings("K2 Plus", { model: "eyes:8b" });
+    render(guard());
+    await openSettings();
+    expect(screen.getByText(/No vision model is installed on this computer/)).toBeInTheDocument();
+    expect(options()).toEqual(["None", "eyes:8b (not found)"]);
+    expect(screen.getByLabelText("Second opinion")).toHaveValue("eyes:8b");
+  });
+
+  it("shows why the vision models couldn't be listed", async () => {
+    vi.mocked(call).mockRejectedValue(new Error("No access"));
+    render(guard());
+    await openSettings();
+    expect(await screen.findByText("Couldn't list the vision models: No access")).toBeInTheDocument();
+    expect(options()).toEqual(["None"]);
   });
 
   it("keeps monitoring across unmounts and pauses on one click", async () => {

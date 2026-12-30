@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
-    code, code_activity, code_conflict, code_keep, code_locate, code_range, code_rollback,
-    code_runs, code_ship, current, lead, off_main, projects, settings, ship_gate, turns,
-    vstack_sync, workspace, workspace_of, ShellState,
+    change_settings, code, code_activity, code_conflict, code_keep, code_locate, code_range,
+    code_rollback, code_runs, code_ship, current, lead, off_main, off_main_in_turn, projects,
+    ship_gate, turns, vstack_sync, workspace, workspace_of, ShellSettings, ShellState,
 };
 
 /// Project chat: the project list and which project is open.
@@ -22,33 +22,41 @@ pub(crate) async fn code_projects(
 /// Project chat: the session's saved plan, as last shown or as the person
 /// edited it. `None` for a session with no plan.
 #[tauri::command]
-pub(crate) fn code_session_plan(
+pub(crate) async fn code_session_plan(
     state: State<'_, ShellState>,
     conversation_id: String,
-) -> Option<String> {
-    lead::read_plan(&state.config_dir, &conversation_id)
+) -> Result<Option<String>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || lead::read_plan(&dir, &conversation_id)).await
 }
 
 /// Project chat: where this session left off (`checkpoint.json`), or `None`
 /// when no checkpoint exists or the chat has no project attached.
 #[tauri::command]
-pub(crate) fn code_session_left(
+pub(crate) async fn code_session_left(
     state: State<'_, ShellState>,
     conversation_id: String,
-) -> Option<code_keep::LeftOff> {
-    projects::chat::folder(&state.config_dir, &conversation_id)?;
-    code_keep::read(&state.config_dir, &conversation_id)
+) -> Result<Option<code_keep::LeftOff>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        projects::chat::folder(&dir, &conversation_id)?;
+        code_keep::read(&dir, &conversation_id)
+    })
+    .await
 }
 
 /// Project chat: builds and notes the resume prompt for `conversation_id` as
 /// untyped text so saved plan/todo references never expand `@` mentions.
 #[tauri::command]
-pub(crate) fn code_session_resume(
-    state: State<'_, ShellState>,
+pub(crate) async fn code_session_resume(
+    app: AppHandle,
     conversation_id: String,
 ) -> Result<String, String> {
-    let (config, _) = chat_project(&state, &conversation_id)?;
-    code_resume_noted(&config, &conversation_id)
+    off_main_in_turn(move || {
+        let (config, _) = chat_project(&app.state::<ShellState>(), &conversation_id)?;
+        code_resume_noted(&config, &conversation_id)
+    })
+    .await?
 }
 
 /// Project chat's resume prompt for `conversation_id`, noted with the chat
@@ -570,26 +578,31 @@ pub(crate) fn get_code_ship(state: State<'_, ShellState>) -> code_ship::CodeShip
 }
 
 #[tauri::command]
-pub(crate) fn save_code_ship(
-    state: State<'_, ShellState>,
+pub(crate) async fn save_code_ship(
+    app: AppHandle,
     ship: code_ship::CodeShip,
 ) -> Result<code_ship::CodeShip, String> {
     let ship = code_ship::checked(ship)?;
-    let mut settings_guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = settings_guard.clone();
-    next.code_ship = ship.clone();
-    settings::save(&state.config_dir, &next)?;
-    *settings_guard = next;
-    Ok(ship)
+    off_main_in_turn(move || {
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                code_ship: ship,
+                ..now
+            })
+        })?;
+        Ok(next.code_ship)
+    })
+    .await?
 }
 
 /// Settings → Code → vstack skills: active version/commit, last sync time,
 /// and manual Sync now trigger.
 #[tauri::command]
-pub(crate) fn vstack_sync_status(
+pub(crate) async fn vstack_sync_status(
     state: State<'_, ShellState>,
-) -> nyx_core::vstack_sync::VstackStatus {
-    vstack_sync::status(&state.config_dir)
+) -> Result<nyx_core::vstack_sync::VstackStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || vstack_sync::status(&dir)).await
 }
 
 #[tauri::command]

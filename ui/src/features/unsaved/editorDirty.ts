@@ -121,9 +121,13 @@ export function discardAllDirty(): void {
 /** The editor that registered `handlers` is gone for good: its handlers and
  * its unsaved mark go with it. A newer editor's registration is left alone. */
 export function releaseEditorSource(handlers: EditorCloseHandlers): void {
-  if (handlersById.get(CODE_DIRTY_SOURCE) !== handlers) return;
-  handlersById.delete(CODE_DIRTY_SOURCE);
-  setDirtySource(CODE_DIRTY_SOURCE, null);
+  releaseDirtySource(CODE_DIRTY_SOURCE, handlers);
+}
+
+/** The same for any source. */
+export function releaseDirtySource(id: string, handlers: EditorCloseHandlers): void {
+  if (handlersById.get(id) !== handlers) return;
+  setDirtySource(id, null, null);
 }
 
 export function editorCloseHandlers(): EditorCloseHandlers | null {

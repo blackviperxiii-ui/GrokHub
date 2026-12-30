@@ -4,6 +4,10 @@
   padding-bottom: var(--space-24);
 }
 
+.print-lab.page-shell:is([data-studio="wide"], [data-studio="rail"]) {
+  overflow-y: hidden;
+}
+
 .print-lab-bar {
   display: flex;
   flex-wrap: wrap;

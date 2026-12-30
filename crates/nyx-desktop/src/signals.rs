@@ -12,9 +12,6 @@
 //!   `gpu_busy_percent`. Fullscreen isn't read.
 //! - macOS: `ioreg` idle time. Games, fullscreen and GPU aren't read.
 
-#[cfg(unix)]
-use std::process::Stdio;
-
 /// Fresh presence reading for proactive conversations.
 pub fn outreach_presence() -> nyx_core::proactive::outreach::Presence {
     let gaming = crate::game_guard::current().gaming;
@@ -344,12 +341,12 @@ pub fn sleep_pc() -> Result<(), String> {
 
 #[cfg(unix)]
 fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
-    match nyx_core::proc_util::command(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .status()
-    {
-        Ok(s) if s.success() => Ok(()),
+    match nyx_core::proc_util::output_whole(
+        nyx_core::proc_util::command(cmd).args(args),
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+    ) {
+        Ok(out) if out.status.success() => Ok(()),
         Ok(_) => Err(format!("{cmd} refused to sleep the PC.")),
         Err(e) => Err(format!("Couldn't run {cmd}: {e}")),
     }
@@ -357,15 +354,11 @@ fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = nyx_core::proc_util::command(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    nyx_core::proc_util::output_within(
+        nyx_core::proc_util::command(cmd).args(args),
+        std::time::Duration::from_secs(5),
+        1024 * 1024,
+    )
 }
 
 /// The milliseconds in `(uint64 4200,)` (gdbus) or `4200` (xprintidle).

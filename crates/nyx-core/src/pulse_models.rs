@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::model_drop::{self, ModelEntry};
@@ -95,9 +95,7 @@ impl ModelIndex {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let conn = Connection::open(path).map_err(db)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(db)?;
+        let mut conn = crate::sqlite_wal::open_wal(path).map_err(db)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS pulse_model_profiles (
                  hash TEXT NOT NULL,
@@ -145,9 +143,7 @@ impl ModelIndex {
              );",
         )
         .map_err(db)?;
-        let mut conn = conn;
-        let tx = conn.transaction().map_err(db)?;
-        let version: Option<i64> = tx
+        let version: Option<i64> = conn
             .query_row(
                 "SELECT version FROM pulse_model_version WHERE id = 1",
                 [],
@@ -156,6 +152,9 @@ impl ModelIndex {
             .optional()
             .map_err(db)?;
         if version != Some(PROFILE_VERSION) {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db)?;
             tx.execute(
                 "INSERT OR IGNORE INTO pulse_model_stale (hash, format)
                  SELECT hash, format FROM pulse_model_profiles",
@@ -169,8 +168,8 @@ impl ModelIndex {
                 params![PROFILE_VERSION],
             )
             .map_err(db)?;
+            tx.commit().map_err(db)?;
         }
-        tx.commit().map_err(db)?;
         Ok(Self { conn })
     }
 
@@ -215,7 +214,12 @@ impl ModelIndex {
         let mut errors: Vec<String> = scan_errors.iter().map(ToString::to_string).collect();
         let mut report = ScanReport::default();
         let mut present = BTreeSet::new();
-        let tx = self.conn.transaction().map_err(db)?;
+        // This reads before it writes, so it takes the write lock up front
+        // (see `open_wal`).
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
         for scanned in files {
             let path = scanned.file.path;
             let Some(path_text) = path.to_str() else {

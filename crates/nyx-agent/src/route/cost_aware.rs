@@ -442,8 +442,10 @@ impl Local {
                 (true, false) => LocalModel::Cold,
                 (true, true) => LocalModel::Warm,
             },
-            fits: matches!(said, Some(Stage::Fits | Stage::Cold | Stage::ColdLoad)),
-            start: said == Some(Stage::ColdLoad),
+            // No hardware plan still leaves an installed model able to try.
+            fits: matches!(said, Some(Stage::Fits | Stage::Cold | Stage::ColdLoad))
+                || (said.is_none() && ready),
+            start: said == Some(Stage::ColdLoad) || (said.is_none() && ready && !warm),
             busy: busy || said == Some(Stage::Contended),
         }
     }
@@ -536,6 +538,9 @@ pub struct Input<'a> {
     pub free_on: bool,
     /// A paid model is signed in and up.
     pub paid: bool,
+    /// Casual chat from the original message. Stays on this computer when a
+    /// local model can take it; otherwise the usual free and paid lanes apply.
+    pub casual: bool,
 }
 
 /// Why a step went where it went. The chat's pill has a line for each code.
@@ -662,6 +667,15 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
         }
         strongest_here(&local)
     };
+    // Casual chat stays here when a local model can take it, even when a pin
+    // or a busy machine would leave. With no local model, fall through to the
+    // usual free and paid lanes. A hard ask is not casual.
+    if i.casual && !task.hard && local.model != LocalModel::Unavailable {
+        return Some(Choice {
+            lane: Lane::Local,
+            reason: Some(Reason::LocalWarm),
+        });
+    }
     match i.pin {
         Pin::Here { private } => go(Lane::Local, private.then_some(Reason::PrivacyLocal)),
         Pin::Paid => i.paid.then_some(Choice {
@@ -677,25 +691,8 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
         Pin::PreferCloud if free(false) => go(Lane::FreeCloud, None),
         Pin::LeftLocal | Pin::PreferCloud => beyond(),
         Pin::Auto if task.hard => beyond(),
-        Pin::Auto if here => {
-            let low = i.free.is_some_and(|f| {
-                matches!(f.quota.band, QuotaBand::Limited | QuotaBand::Reserve)
-                    && task.worth() < MID_WORTH_TOKENS
-            });
-            if i.local.model == LocalModel::Warm
-                || i.local.start
-                || task.trivial
-                || (i.free_on && low)
-            {
-                go(Lane::Local, Some(Reason::LocalWarm))
-            } else if free(true) {
-                go(Lane::FreeCloud, Some(Reason::FreeLocalCold))
-            } else if i.paid {
-                beyond()
-            } else {
-                go(Lane::Local, Some(Reason::LocalWarm))
-            }
-        }
+        // Installed, fits, not busy: local whether warm or cold.
+        Pin::Auto if here => go(Lane::Local, Some(Reason::LocalWarm)),
         Pin::Auto if free(false) => go(
             Lane::FreeCloud,
             Some(match i.local.model {

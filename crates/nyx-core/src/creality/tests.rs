@@ -1564,6 +1564,12 @@ fn a_lost_color_match_is_not_retried_and_never_starts_the_print() {
 fn two_materials_are_matched_together_before_one_start() {
     let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
     let checks = receipt(&fake, ask());
+    let tools: Vec<(u8, i64)> = checks
+        .tool_slots()
+        .iter()
+        .map(|(tool, slot)| (*tool, slot.at.slot_id))
+        .collect();
+    assert_eq!(tools, [(0, 0), (1, 1)]);
     let slots = checks.slot_plan().unwrap().slots;
     assert_eq!(
         slots.iter().map(|s| s.at.slot_id).collect::<Vec<_>>(),
@@ -2138,7 +2144,8 @@ fn halot_workspace_uploads_each_resin_format_with_progress() {
         .unwrap();
         assert_eq!(fake.count("START_FILE"), 0);
         let mut progress = Vec::new();
-        let outcome = draft.run(halot_confirmed(), &mut |sent, total| {
+        // The click is the approval: nothing is ticked for an upload on its own.
+        let outcome = draft.run(HalotConfirmation::default(), &mut |sent, total| {
             progress.push((sent, total))
         });
         assert!(outcome.uploaded, "{name}: {:?}", outcome.error);

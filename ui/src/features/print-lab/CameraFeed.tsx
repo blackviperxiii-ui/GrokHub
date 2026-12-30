@@ -11,6 +11,28 @@ const ICE_WAIT_MS = 2_000;
 const FRAME_CHECK_MS = 100;
 const COPIED_RESET_MS = 2_000;
 const JPEG_DATA_URL_PREFIX = "data:image/jpeg;base64,";
+const CAMERA_RECONNECT_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
+const MAX_CAMERA_RECONNECTS = 5;
+const CAMERA_CLEANUP_MS = 3_000;
+const CAMERA_JITTER_RATIO = 0.2;
+const CAMERA_GAVE_UP = "Camera unavailable. If it stays down, restart the printer.";
+
+function cameraReconnectDelayMs(retries: number): number {
+  const base = CAMERA_RECONNECT_DELAYS_MS[Math.min(retries, CAMERA_RECONNECT_DELAYS_MS.length - 1)];
+  const jitter = Math.round(base * CAMERA_JITTER_RATIO * Math.random());
+  return Math.max(CAMERA_CLEANUP_MS, base + jitter);
+}
+
+function cameraOfferHttpStatus(reason: string): number | null {
+  const match = /HTTP (\d{3})\b/.exec(reason);
+  return match ? Number(match[1]) : null;
+}
+
+function cameraFailureStopsRetry(reason: string): boolean {
+  if (reason.includes("doesn't support WebRTC")) return true;
+  const status = cameraOfferHttpStatus(reason);
+  return status !== null && status >= 400 && status < 500;
+}
 
 export interface CameraSnapshot {
   dataUrl: string;
@@ -46,6 +68,9 @@ function asError(error: unknown): Error {
 
 /** Open a receive-only connection. The returned function closes it once. */
 function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHandlers): () => void {
+  const previous = cameraPeers.get(printer);
+  cameraPeers.delete(printer);
+  previous?.();
   let closed = false;
   let peer: RTCPeerConnection | null = null;
   let stream: MediaStream | null = null;
@@ -73,6 +98,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
     stream?.getTracks().forEach((track) => track.stop());
     video.pause();
     video.srcObject = null;
+    if (cameraPeers.get(printer) === close) cameraPeers.delete(printer);
   }
 
   function fail(error: unknown) {
@@ -165,6 +191,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
   }
 
   // Start after the caller has stored the close function.
+  cameraPeers.set(printer, close);
   void Promise.resolve()
     .then(() => {
       if (!closed) return connect();
@@ -216,6 +243,7 @@ interface SharedCamera {
 const sharedCameras = new Map<string, SharedCamera>();
 const sharedCaptures = new Map<string, Promise<CameraSnapshot>>();
 const suspendedCameras = new Set<string>();
+const cameraPeers = new Map<string, () => void>();
 
 /** Reuse the live WebRTC view, or briefly release it to capture a separate frame. */
 export async function captureVisionSnapshot(printer: string, signal: AbortSignal): Promise<CameraSnapshot> {
@@ -307,6 +335,7 @@ type FeedState =
   | { kind: "connecting" }
   | { kind: "live" }
   | { kind: "paused" }
+  | { kind: "reconnecting" }
   | { kind: "unavailable"; reason: string };
 
 function documentHidden(): boolean {
@@ -317,10 +346,12 @@ export function CameraFeed({
   printer,
   thumbnail,
   enabled = true,
+  online,
 }: {
   printer: string;
   thumbnail: string | null;
   enabled?: boolean;
+  online?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const liveCloseRef = useRef<(() => void) | null>(null);
@@ -328,6 +359,9 @@ export function CameraFeed({
   const sharedCaptureRef = useRef(false);
   const liveReadyRef = useRef(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retriesRef = useRef(0);
+  const wasOnlineRef = useRef(online);
   const snapshotVersionRef = useRef(0);
   const mountedRef = useRef(true);
   const [feed, setFeed] = useState<FeedState>(() =>
@@ -354,6 +388,13 @@ export function CameraFeed({
     if (!video || !enabled) return;
     let active = true;
 
+    function clearReconnectTimer() {
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    }
+
     function start() {
       if (
         !active ||
@@ -367,17 +408,40 @@ export function CameraFeed({
       liveCloseRef.current = openCamera(printer, video, {
         onFrame: () => {
           liveReadyRef.current = true;
+          retriesRef.current = 0;
+          clearReconnectTimer();
           if (active) setFeed({ kind: "live" });
         },
         onError: (error) => {
           liveCloseRef.current = null;
           liveReadyRef.current = false;
-          if (active) setFeed({ kind: "unavailable", reason: errorText(error) });
+          if (!active) return;
+          const reason = errorText(error);
+          if (documentHidden()) {
+            setFeed({ kind: "unavailable", reason });
+            return;
+          }
+          if (cameraFailureStopsRetry(reason)) {
+            setFeed({ kind: "unavailable", reason });
+            return;
+          }
+          if (retriesRef.current >= MAX_CAMERA_RECONNECTS) {
+            setFeed({ kind: "unavailable", reason: CAMERA_GAVE_UP });
+            return;
+          }
+          setFeed({ kind: "reconnecting" });
+          clearReconnectTimer();
+          reconnectTimerRef.current = setTimeout(() => {
+            reconnectTimerRef.current = null;
+            retriesRef.current += 1;
+            if (active && !documentHidden()) setAttempt((n) => n + 1);
+          }, cameraReconnectDelayMs(retriesRef.current));
         },
       });
     }
 
     function stop() {
+      clearReconnectTimer();
       liveCloseRef.current?.();
       liveCloseRef.current = null;
       liveReadyRef.current = false;
@@ -425,6 +489,14 @@ export function CameraFeed({
   }, [printer, enabled, attempt]);
 
   useEffect(() => {
+    if (online === true && wasOnlineRef.current === false) {
+      retriesRef.current = 0;
+      setAttempt((n) => n + 1);
+    }
+    wasOnlineRef.current = online;
+  }, [online]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -449,6 +521,11 @@ export function CameraFeed({
   }
 
   function reconnect() {
+    retriesRef.current = 0;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     setFeed({ kind: "connecting" });
     setAttempt((n) => n + 1);
   }
@@ -457,20 +534,32 @@ export function CameraFeed({
     if (snapshotRef.current || !enabled) return;
     const controller = new AbortController();
     snapshotRef.current = controller;
-    // The printer may allow only one camera viewer, so release the live feed
-    // while the snapshot connection captures its frame.
-    liveCloseRef.current?.();
-    liveCloseRef.current = null;
-    liveReadyRef.current = false;
     setCapturing(true);
     setSnapshotError(null);
     setActionError(null);
-    setFeed({ kind: "connecting" });
+    const live = videoRef.current;
+    const fromLive = Boolean(
+      liveCloseRef.current &&
+        liveReadyRef.current &&
+        live &&
+        live.readyState >= 2 &&
+        live.videoWidth > 0 &&
+        live.videoHeight > 0,
+    );
+    if (!fromLive) {
+      // The live view has no picture yet, so a short capture session is allowed.
+      liveCloseRef.current?.();
+      liveCloseRef.current = null;
+      liveReadyRef.current = false;
+      setFeed({ kind: "connecting" });
+    }
     try {
       const pending = suspendedCameras.has(printer) ? sharedCaptures.get(printer) : undefined;
       if (pending) await pending.catch(() => undefined);
       if (controller.signal.aborted) return;
-      const captured = await captureCameraSnapshot(printer, controller.signal);
+      const captured = fromLive && live
+        ? encodeFrame(live)
+        : await captureCameraSnapshot(printer, controller.signal);
       if (controller.signal.aborted) return;
       const jpeg = captured.dataUrl.slice(JPEG_DATA_URL_PREFIX.length);
       await call("print_lab_camera_snapshot", { name: printer, jpeg });
@@ -490,8 +579,10 @@ export function CameraFeed({
     } finally {
       snapshotRef.current = null;
       setCapturing(false);
-      setFeed(documentHidden() ? { kind: "paused" } : { kind: "connecting" });
-      setAttempt((n) => n + 1);
+      if (!fromLive) {
+        setFeed(documentHidden() ? { kind: "paused" } : { kind: "connecting" });
+        setAttempt((n) => n + 1);
+      }
     }
   }
 
@@ -570,8 +661,13 @@ export function CameraFeed({
     case "paused":
       status = "Camera paused while the window is hidden";
       break;
+    case "reconnecting":
+      status = "Chamber camera reconnecting…";
+      break;
     case "unavailable":
-      status = `Chamber camera unavailable. ${shown.reason}`;
+      status = shown.reason === CAMERA_GAVE_UP
+        ? CAMERA_GAVE_UP
+        : `Chamber camera unavailable. ${shown.reason}`;
       break;
     default: {
       const exhaustive: never = shown;
@@ -605,7 +701,7 @@ export function CameraFeed({
               onError={() => setBrokenThumbnail(fallback)}
             />
           ) : (
-            shown.kind === "unavailable" && <p>No print preview available.</p>
+            (shown.kind === "unavailable" || shown.kind === "reconnecting") && <p>No print preview available.</p>
           ))}
       </div>
       <div className="print-lab-camera-actions">
@@ -617,7 +713,7 @@ export function CameraFeed({
         >
           {capturing ? "Capturing…" : "Take snapshot"}
         </button>
-        {enabled && shown.kind === "unavailable" && (
+        {enabled && (shown.kind === "unavailable" || shown.kind === "reconnecting") && (
           <button type="button" className="quiet" onClick={reconnect} aria-label={`Reconnect ${printer} camera`}>
             Reconnect camera
           </button>

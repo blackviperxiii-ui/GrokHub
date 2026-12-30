@@ -466,7 +466,7 @@ fn call_tool(reader: &mut impl BufRead, params: Option<&Value>) -> Value {
                 {"type": "text", "text": "weather ok"},
                 {
                     "type": "resource_link",
-                    "uri": "file:///tmp/forecast.json",
+                    "uri": "file:///var/forecast.json",
                     "name": "forecast.json",
                     "title": "Forecast",
                     "mimeType": "application/json",

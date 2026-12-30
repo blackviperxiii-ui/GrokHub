@@ -47,6 +47,7 @@ impl SliceEngine for PrusaSlicer {
             ],
             pipe_at: None,
             output: Output::Gcode { dir: out, project },
+            repairs: Vec::new(),
         })
     }
 

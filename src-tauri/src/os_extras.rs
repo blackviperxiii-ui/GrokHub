@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyx_agent::PermAnswer;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 use tauri_plugin_notification::{Action, ActionPerformed, ActionType, NotificationExt as _};
@@ -21,7 +21,10 @@ use tauri_plugin_window_state::StateFlags;
 use crate::agent::UiEvent;
 use crate::print_lab::notice::{PrintNotice, PRINT_NOTICE_EVENT};
 use crate::settings::ShellSettings;
-use crate::{capabilities, settings, ChatEvent, SettingsView, ShellState, CHAT_EVENT};
+use crate::{
+    capabilities, change_settings, off_main, off_main_in_turn, save_and_view, settings, ChatEvent,
+    SettingsView, ShellState, CHAT_EVENT,
+};
 
 /// Shows the window from anywhere. The egui cabin holds Super+G and
 /// Super+Shift+Esc, so this one stays clear of both.
@@ -366,8 +369,8 @@ impl Pending {
         }
     }
 
-    /// Where a click on notification `id` leads. The target stays, since the
-    /// same notification can be clicked again from the notification center,
+    /// Where a click on notification `id` leads. The target stays, since a
+    /// notification center may report a click on the same notification again,
     /// and a clicked one is the last to drop.
     pub fn link(&self, id: i32) -> Option<DeepLink> {
         let mut links = self.links();
@@ -1012,12 +1015,6 @@ fn hotkey(app: &AppHandle, on: bool) -> Result<(), String> {
     }
 }
 
-fn store(state: &ShellState, next: ShellSettings) -> Result<SettingsView, String> {
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(crate::view(&next))
-}
-
 const LEGACY_WIN_OLD_AUTOSTART_NAME: &str = "GrokHub Shell";
 
 fn autostart_entry_owned(contents: &str) -> bool {
@@ -1252,89 +1249,85 @@ fn cleanup_legacy_autostart() {
 
 /// Settings → General → start at login, as the OS has it.
 #[tauri::command]
-pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
+pub async fn get_autostart(app: AppHandle) -> Result<bool, String> {
     capabilities::needs(capabilities::current().autostart, "Start at login")?;
-    app.autolaunch().is_enabled().map_err(|err| err.to_string())
+    off_main(move || app.autolaunch().is_enabled().map_err(|err| err.to_string())).await?
 }
 
 #[tauri::command]
-pub fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
+pub async fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
     capabilities::needs(capabilities::current().autostart, "Start at login")?;
-    let login = app.autolaunch();
-    if on {
-        login.enable().map_err(|err| err.to_string())?;
-        let active = login.is_enabled().map_err(|err| err.to_string())?;
-        if active {
+    off_main_in_turn(move || {
+        let login = app.autolaunch();
+        if on {
+            login.enable().map_err(|err| err.to_string())?;
+            let active = login.is_enabled().map_err(|err| err.to_string())?;
+            if active {
+                cleanup_legacy_autostart();
+            }
+            Ok(active)
+        } else {
+            login.disable().map_err(|err| err.to_string())?;
             cleanup_legacy_autostart();
+            login.is_enabled().map_err(|err| err.to_string())
         }
-        Ok(active)
-    } else {
-        login.disable().map_err(|err| err.to_string())?;
-        cleanup_legacy_autostart();
-        login.is_enabled().map_err(|err| err.to_string())
-    }
+    })
+    .await?
 }
 
 /// Settings → General → the summon hotkey. Saved only once it is set.
 #[tauri::command]
-pub fn set_summon_hotkey(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
+pub async fn set_summon_hotkey(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().summon_hotkey, "The summon hotkey")?;
-    hotkey(&app, on)?;
-    store(
-        &state,
-        ShellSettings {
-            summon_hotkey: on,
-            ..crate::current(&state)
-        },
-    )
+    off_main_in_turn(move || {
+        hotkey(&app, on)?;
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                summon_hotkey: on,
+                ..now
+            })
+        })?;
+        Ok(crate::view(&next))
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn set_notifications(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
+pub async fn set_notifications(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().notifications, "Notifications")?;
-    store(
-        &state,
-        ShellSettings {
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
             notifications: on,
-            ..crate::current(&state)
-        },
-    )
+            ..now
+        })
+    })
+    .await
 }
 
 /// Settings → General: a failing print alerts in quiet hours and mid-game.
 #[tauri::command]
-pub async fn set_print_critical_alerts(
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
+pub async fn set_print_critical_alerts(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().notifications, "Notifications")?;
-    store(
-        &state,
-        ShellSettings {
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
             print_critical_alerts: on,
-            ..crate::current(&state)
-        },
-    )
+            ..now
+        })
+    })
+    .await
 }
 
 /// Settings → General: Print Lab alerts play the chime.
 #[tauri::command]
-pub async fn set_alert_chime(
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
+pub async fn set_alert_chime(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().notifications, "Notifications")?;
-    store(
-        &state,
-        ShellSettings {
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
             alert_chime: on,
-            ..crate::current(&state)
-        },
-    )
+            ..now
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
