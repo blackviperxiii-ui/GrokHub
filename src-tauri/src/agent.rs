@@ -1249,24 +1249,21 @@ struct FollowUpTurn<'a> {
     said: &'a str,
     reply: &'a str,
     block: &'a str,
-    failed: bool,
+    last: crate::chips::LastTurn,
     mode: SessionMode,
 }
 
-/// The reply's chips, saved with the chat (the turn was recorded before
-/// Done, so its count is the chat's now), and the chips block reviewed
+/// The reply's chips and how the turn ended, saved with the chat (the turn was
+/// recorded before Done, so its count is the chat's now), and the chips block reviewed
 /// against how its chips did.
 fn follow_ups(
     config_dir: &std::path::Path,
     conversation_id: &str,
     turn: FollowUpTurn<'_>,
-) -> Option<crate::chips::FollowUps> {
+) -> crate::chips::FollowUps {
     let now = nyx_core::now_ms();
     crate::chips::review_trailer(config_dir, now);
-    let chips = crate::chips::reply_chips(turn.said, turn.reply, turn.block, turn.failed);
-    if chips.is_empty() {
-        return None;
-    }
+    let chips = crate::chips::reply_chips(turn.said, turn.reply, turn.block, turn.last.failed);
     let at = nyx_agent::load_session(conversation_id)
         .map(|info| crate::chips::user_turns(&crate::chips::chat_pairs(&info)))
         .ok();
@@ -1275,12 +1272,13 @@ fn follow_ups(
         at: at.unwrap_or(0),
         mode: turn.mode.as_str().to_string(),
         saved_ms: now,
+        last: turn.last,
     };
     // A chat with no saved file (scratch) still shows them, but keeps none.
     if at.is_some() {
-        let _ = crate::chips::save_follow_ups(config_dir, conversation_id, Some(ups.clone()));
+        crate::chips::keep_turn(config_dir, conversation_id, ups.clone());
     }
-    Some(ups)
+    ups
 }
 
 /// What a chat's worker thread owns besides its queues.
@@ -2040,7 +2038,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     let btw = route.session == SessionMode::Btw;
                     if route.suggestions && crate::chips::follow_ups_wanted(btw, s) {
-                        let failed = s == "error" || error.is_some();
+                        let last = crate::chips::LastTurn {
+                            failed: s == "error" || error.is_some(),
+                            truncated: nyx_core::stream_was_truncated(Some(s)),
+                            tool_failed: tool_rows.last().is_some_and(|(_, row)| {
+                                nyx_core::turn_timeline::tool_status_failed(&row.status)
+                            }),
+                        };
                         let ups = follow_ups(
                             &config_dir,
                             &conversation_id,
@@ -2048,11 +2052,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                                 said: &text,
                                 reply: &reply,
                                 block: &block,
-                                failed,
+                                last,
                                 mode: route.session,
                             },
                         );
-                        if let Some(card) = ups.as_ref().and_then(suggestions_for) {
+                        if let Some(card) = suggestions_for(&ups) {
                             emit(card);
                         }
                     }

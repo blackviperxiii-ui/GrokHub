@@ -284,8 +284,10 @@ impl Stream {
         self.outcome = if failed {
             Outcome::Failed(result_error(msg))
         } else {
+            // A reply cut at the output limit still ends as a success.
+            let cut = str_at(msg, "stop_reason") == "max_tokens";
             out.push(AcpEvent::Done {
-                stop_reason: "end_turn".into(),
+                stop_reason: if cut { "max_tokens" } else { "end_turn" }.into(),
             });
             Outcome::Done
         };
@@ -666,6 +668,20 @@ mod tests {
             s.finish(),
             Err("Claude Code reached this chat's step limit.".into())
         );
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_output_limit_says_so_when_done() {
+        let (events, mut s) = run(&[
+            r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"max_tokens"}"#,
+        ]);
+        assert_eq!(
+            events.last(),
+            Some(&AcpEvent::Done {
+                stop_reason: "max_tokens".into()
+            })
+        );
+        assert_eq!(s.finish(), Ok(()));
     }
 
     #[test]
