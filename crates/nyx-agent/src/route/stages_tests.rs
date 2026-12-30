@@ -480,7 +480,8 @@ fn run_turn(cabin: &Cabin, client: &Frontier, history: &mut Vec<InputItem>) -> L
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     run_loop(
         &input,
         history,

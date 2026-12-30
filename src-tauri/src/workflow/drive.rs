@@ -162,6 +162,7 @@ fn dispatch(app: &AppHandle, state: &ShellState, id: &str, now: u64) -> Result<(
             attachments: Vec::new(),
             clock: None,
             print_lab_view: None,
+            plan: nyx_agent::PlanRunCtx::nyx(nyx_core::wire::PlanTrigger::Workflow),
         };
         let settings = current(&state);
         let stop = chat_turn(app.clone(), &state, say.chat.clone(), turn, settings).await;

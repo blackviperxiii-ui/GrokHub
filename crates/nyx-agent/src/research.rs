@@ -136,7 +136,8 @@ pub(crate) mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         for ask in asks {
             crate::run_loop(&input, &mut history, ask, None, &mut |_| {});

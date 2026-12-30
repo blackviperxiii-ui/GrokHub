@@ -44,7 +44,7 @@ describe("Goals", () => {
     expect(await screen.findByText("Want to pick a night for your next Elden Ring session?")).toBeInTheDocument();
     expect(screen.queryByText(TODAY_EMPTY)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: PLAN_IT }));
-    expect(onAsk).toHaveBeenCalledWith(ask);
+    expect(onAsk).toHaveBeenCalledWith(ask, { planOrigin: "nyx", planTrigger: "follow_up" });
     expect(api.goalAct).not.toHaveBeenCalled();
   });
 

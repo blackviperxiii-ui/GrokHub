@@ -273,7 +273,8 @@ fn agent_task(workspace: &Path, stub: &Stub, i: usize) {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(
         &input,
