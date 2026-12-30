@@ -343,7 +343,11 @@ fn finding_line(name: &str, failed: bool, output: &str) -> String {
 /// Record one finished tool on the row that is `in_progress` right now, so a
 /// later `todo_write` merge can keep those lines as the step's review notes.
 pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, output: &str) {
-    if session.is_empty() || is_session_tool(name) || self_update::active(session) {
+    if session.is_empty()
+        || is_session_tool(name)
+        || self_update::active(session)
+        || crate::checkpoint::topic_switch(session)
+    {
         return;
     }
     let mut rows = todos_for(session);
@@ -407,7 +411,10 @@ pub(crate) fn begin_step_work(session: &str) {
 /// step `in_progress`. Findings already on the row stay. Returns whether the
 /// list changed.
 pub(crate) fn check_off_finished_steps(session: &str, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
-    if session.is_empty() || self_update::active(session) {
+    if session.is_empty()
+        || self_update::active(session)
+        || crate::checkpoint::topic_switch(session)
+    {
         return false;
     }
     let work = step_work()

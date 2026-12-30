@@ -79,8 +79,29 @@ pub fn tool_set_for_session(session: &str) -> ToolSet {
     }
 }
 
+/// Domains that are never lean-coding turns, even in a project-bound chat.
+fn non_coding_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "gaming" | "game-help" | "loadout" | "library" | "planning" | "media" | "web"
+    )
+}
+
+/// True when the current turn's Brief is a coding/repo (or project-bound change)
+/// Task/Repair — never solely because a folder is bound or Intent::Task alone.
+fn coding_turn(session: &str, brief: &Brief) -> bool {
+    if !matches!(brief.intent, Intent::Task | Intent::Repair) {
+        return false;
+    }
+    if non_coding_domain(&brief.domain) {
+        return false;
+    }
+    matches!(brief.domain.as_str(), "code" | "files") || crate::code_guard::is_set(session)
+}
+
 /// True when this turn should use the lean coding profile: a local model on
-/// a project-bound Chat or a Task / Repair Brief.
+/// a coding/repo Task or Repair (or an explicit continuation of one in a
+/// project-bound chat). A bound project folder alone is not enough.
 pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
@@ -91,10 +112,7 @@ pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
     if !crate::route::local::is_local(model) && !crate::route::live::step_on_device() {
         return false;
     }
-    if crate::code_guard::is_set(session) {
-        return true;
-    }
-    brief.is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+    brief.is_some_and(|b| coding_turn(session, b))
 }
 
 /// Drop every tool outside [`CODING_TOOLS`] (Order 27 local path).
@@ -187,16 +205,12 @@ pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
     prefer_connector_mcp_first(tools, ask, Some("notion"));
 }
 
-/// True when this on-device request is a coding turn (project-bound Chat or Task/Repair).
+/// True when this on-device request is a coding turn (current-turn coding Brief).
 pub fn wants_on_device(session: &str) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
     }
-    if crate::code_guard::is_set(session) {
-        return true;
-    }
-    crate::checkpoint::turn_brief(session)
-        .is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+    crate::checkpoint::turn_brief(session).is_some_and(|b| coding_turn(session, &b))
 }
 
 /// Replace the full fixed template in the first system message with the lean
@@ -317,17 +331,57 @@ mod tests {
         assert!(CODING_TOOLS.contains(&"code_explore"));
     }
 
+    fn brief_domain(intent: Intent, domain: &str) -> Brief {
+        Brief {
+            intent,
+            domain: domain.into(),
+            confidence: 100,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn local_task_and_project_chat_want_lean_chat_does_not() {
-        assert!(wants("s", "local:qwen", Some(&brief(Intent::Task))));
-        assert!(wants("s", "local:qwen", Some(&brief(Intent::Repair))));
+    fn local_coding_turns_want_lean_project_alone_or_chat_does_not() {
+        // Generic Task/Repair without a code/files domain: not lean coding.
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Task))));
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Repair))));
+        assert!(wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Task, "code"))
+        ));
+        assert!(wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Repair, "code"))
+        ));
         assert!(!wants("s", "local:qwen", Some(&brief(Intent::Chat))));
         assert!(!wants("s", "local:qwen", Some(&brief(Intent::Research))));
-        assert!(!wants("s", "grok-4.7", Some(&brief(Intent::Task))));
+        assert!(!wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Task, "gaming"))
+        ));
+        assert!(!wants(
+            "s",
+            "grok-4.7",
+            Some(&brief_domain(Intent::Task, "code"))
+        ));
         assert!(!wants("s", "local:qwen", None));
         crate::code_guard::set("code-lean", Some(std::sync::Arc::new(|_, _, _| None)));
-        assert!(wants("code-lean", "local:devstral", None));
-        assert!(!wants("code-lean", "grok-4.7", None));
+        // Project-bound alone is not enough; need a coding/change Brief.
+        assert!(!wants("code-lean", "local:devstral", None));
+        assert!(!wants(
+            "code-lean",
+            "local:devstral",
+            Some(&brief(Intent::Chat))
+        ));
+        assert!(wants(
+            "code-lean",
+            "local:devstral",
+            Some(&brief(Intent::Task))
+        ));
+        assert!(!wants("code-lean", "grok-4.7", Some(&brief(Intent::Task))));
         crate::code_guard::set("code-lean", None);
     }
 

@@ -271,12 +271,15 @@ pub(super) fn prepare_turn_context(
     // Care-first is the router's setting, read from the app's folder as the
     // router reads it, also in an agent's turn.
     let soft_caps = crate::brain::care_first_enabled(&crate::perm::app_config_dir());
-    let intention_block = (input.depth == 0)
+    // A topic switch answers the new ask; do not re-inject unfinished prior
+    // work, plan skills, or ledger resume pressure for the old task.
+    let topic_switch = input.depth == 0 && crate::checkpoint::topic_switch(input.conversation_id);
+    let intention_block = (input.depth == 0 && !topic_switch)
         .then(|| crate::close_check::prompt_block(input.conversation_id))
         .filter(|block| !block.is_empty());
     // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through (Code sessions only).
     let chat_only_turn = crate::code_guard::is_chat_only(input.conversation_id);
-    let plan_skill_block = (input.depth == 0 && !chat_only_turn)
+    let plan_skill_block = (input.depth == 0 && !chat_only_turn && !topic_switch)
         .then(|| {
             let todos = crate::session_tools::todos_for(input.conversation_id);
             let plan_text: String = todos
@@ -356,8 +359,8 @@ pub(super) fn prepare_turn_context(
     };
     // A run that stopped mid-turn resumes from its work ledger. This runs
     // before the turn marks itself open, so an open turn on disk is the
-    // last run's.
-    let resume = (input.depth == 0)
+    // last run's. A topic switch leaves that ledger alone.
+    let resume = (input.depth == 0 && !topic_switch)
         .then(|| crate::ledger::resume_note(input.conversation_id))
         .flatten();
     let volatile_intentions = match (volatile_intentions, resume) {
@@ -705,4 +708,80 @@ pub(super) fn build_step_request(
         hybrid_text,
         _require_tool,
     })
+}
+
+/// Whether this turn re-injects prior unfinished intentions / plan skills /
+/// ledger resume. False on a topic switch (prior work stays saved).
+#[cfg(test)]
+pub(crate) fn injects_prior_work(conversation_id: &str) -> bool {
+    !crate::checkpoint::topic_switch(conversation_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::{Brief, BriefInput, Intent};
+    use crate::tools::coding::{self, ForceGuard};
+
+    #[test]
+    fn topic_switch_suppresses_prior_work_injection_and_coding_tools() {
+        let conv = format!("topic-switch-prep-{}", std::process::id());
+        let unfinished = vec![
+            "the asked change is made".into(),
+            "result checked".into(),
+            "wire nyx-coding-gate-test-repo".into(),
+        ];
+        assert!(crate::brain::is_topic_switch(
+            &BriefInput {
+                text: "Find a duo tonight",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        crate::checkpoint::set_topic_switch(&conv, true);
+        assert!(!injects_prior_work(&conv));
+
+        let duo = Brief {
+            intent: Intent::Question,
+            domain: "general".into(),
+            done: vec!["answered first".into(), "no task offered".into()],
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        };
+        crate::checkpoint::set_turn_brief(&conv, duo);
+        crate::code_guard::set(&conv, Some(std::sync::Arc::new(|_, _, _| None)));
+        let _lean = ForceGuard::set(None);
+        assert!(!coding::wants(
+            &conv,
+            "local:qwen2.5-coder:7b",
+            crate::checkpoint::turn_brief(&conv).as_ref()
+        ));
+
+        // Explicit continuation still resumes coding work.
+        crate::checkpoint::set_topic_switch(&conv, false);
+        assert!(injects_prior_work(&conv));
+        assert!(!crate::brain::is_topic_switch(
+            &BriefInput {
+                text: "continue working on the repo",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        let coding_brief = Brief {
+            intent: Intent::Task,
+            domain: "code".into(),
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        };
+        crate::checkpoint::set_turn_brief(&conv, coding_brief);
+        assert!(coding::wants(
+            &conv,
+            "local:qwen2.5-coder:7b",
+            crate::checkpoint::turn_brief(&conv).as_ref()
+        ));
+        crate::code_guard::set(&conv, None);
+        crate::checkpoint::set_topic_switch(&conv, false);
+    }
 }

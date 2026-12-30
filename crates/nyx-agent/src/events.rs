@@ -331,6 +331,30 @@ impl NativeEngine {
         crate::route::goal::set_goal(&self.conversation_id, goal);
         // Brain 2: the run's checkpoints read the done list and care.
         crate::checkpoint::set_turn_brief(&self.conversation_id, brief.clone());
+        // Topic switch: stand down prior unfinished intentions/todos for this
+        // turn only (they stay saved for an explicit continuation later).
+        let unfinished = {
+            let mut texts = Vec::new();
+            if !self.conversation_id.is_empty() {
+                for item in nyx_core::load_intentions(&dir, &self.conversation_id).items {
+                    if matches!(
+                        item.status,
+                        nyx_core::IntentionStatus::Open | nyx_core::IntentionStatus::Waiting
+                    ) {
+                        texts.push(item.text);
+                    }
+                }
+                for todo in crate::session_tools::todos_for(&self.conversation_id) {
+                    if matches!(todo.status.as_str(), "pending" | "in_progress") {
+                        texts.push(todo.content);
+                    }
+                }
+            }
+            texts
+        };
+        let switched = !background
+            && crate::brain::is_topic_switch(&input, &unfinished);
+        crate::checkpoint::set_topic_switch(&self.conversation_id, switched);
         // The chat's voice for this turn (dynamic chat, quips, heat): a note
         // for the turn's volatile block, never the cached prefix.
         crate::voice_session::step(

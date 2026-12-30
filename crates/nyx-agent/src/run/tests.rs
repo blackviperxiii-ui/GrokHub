@@ -8308,6 +8308,87 @@ fn a_truly_stuck_run_ends_naming_what_is_blocked() {
 }
 
 #[test]
+fn blocked_drops_false_completion_draft_after_tools_ran() {
+    let dir = workspace("drive-fake-done-blocked");
+    let conv = format!("drive-fake-done-blocked-{}", std::process::id());
+    let todos = r#"{"todos":[{"id":"chg","content":"the asked change is made","status":"pending"},{"id":"chk","content":"result checked","status":"pending"}]}"#;
+    let fake_done = "The task is done! The local test repo \"nyx-coding-gate-test-repo\" has been found on your desktop. No further action is needed at this time.";
+    let mut turns = vec![
+        turn("", vec![call("t1", "todo_write", todos)]),
+        turn(
+            "",
+            vec![call(
+                "r1",
+                "read_file",
+                r#"{"target_file":"README.md"}"#,
+            )],
+        ),
+    ];
+    turns.extend(
+        (0..=crate::drive::STALL_LIMIT).map(|_| turn(fake_done, Vec::new())),
+    );
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run_drive(&script, &dir, &conv);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let said = "Not done: \"the asked change is made\", \"result checked\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+    // Dropped the false-completion draft; the visible/saved reply is only the blocked note.
+    assert!(
+        events.iter().any(|ev| matches!(ev, LoopEvent::DraftDropped)),
+        "expected DraftDropped before the blocked note: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::Text(t) if t == said)),
+        "expected a standalone blocked Text (not stacked under the fake done): {events:?}"
+    );
+    assert!(
+        !events.iter().any(|ev| matches!(ev, LoopEvent::Text(t) if t.contains("The task is done!") && t.contains("Not done:"))),
+        "must not emit a contradictory done+not-done bubble: {events:?}"
+    );
+    assert!(
+        matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into()))),
+        "saved history last message should be the blocked note alone: {:?}",
+        history.last()
+    );
+    crate::session_tools::invalidate_todos(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn blocked_keeps_partial_findings_without_false_completion() {
+    let dir = workspace("drive-partial-blocked");
+    let conv = format!("drive-partial-blocked-{}", std::process::id());
+    let todos = r#"{"todos":[{"id":"bt","content":"bluetooth errors","status":"pending"}]}"#;
+    let findings = "Found bluetoothd restarting in the journal. Still tracing the crash path.";
+    let mut turns = vec![turn("", vec![call("t1", "todo_write", todos)])];
+    turns.extend((0..=crate::drive::STALL_LIMIT).map(|_| turn(findings, Vec::new())));
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run_drive(&script, &dir, &conv);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let said = "Not done: \"bluetooth errors\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+    // Partial findings are kept; blocked note is appended (no DraftDropped for the final block).
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &format!("\n\n{said}"))));
+    assert!(
+        matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
+    );
+    crate::session_tools::invalidate_todos(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_open_checklist_from_an_earlier_run_does_not_take_over_the_next_ask() {
     let dir = workspace("drive-bleed");
     let conv = format!("drive-bleed-{}", std::process::id());

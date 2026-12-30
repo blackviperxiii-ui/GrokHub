@@ -622,14 +622,19 @@ impl TurnState {
             .filter(|(_, _, s)| s.local_only_nonstop)
             .map(|_| crate::code_panel::NonstopGuard::new(nyx_core::now_ms()));
         let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
-        let drive = (input.depth == 0 && !input.conversation_id.is_empty()).then(|| {
-            let todos = crate::session_tools::todos_for(input.conversation_id);
-            if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
-                crate::drive::Drive::resumed(&todos)
-            } else {
-                crate::drive::Drive::new(&todos)
-            }
-        });
+        let topic_switch = crate::checkpoint::topic_switch(input.conversation_id);
+        // A topic switch must not revive the previous task's checklist.
+        let drive = (input.depth == 0
+            && !input.conversation_id.is_empty()
+            && !topic_switch)
+            .then(|| {
+                let todos = crate::session_tools::todos_for(input.conversation_id);
+                if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
+                    crate::drive::Drive::resumed(&todos)
+                } else {
+                    crate::drive::Drive::new(&todos)
+                }
+            });
         let mut brief = drive
             .as_ref()
             .and_then(|_| crate::checkpoint::turn_brief(input.conversation_id));
@@ -1150,7 +1155,7 @@ fn run_turn(
         if let Some(t) = state.step_ended {
             crate::timing::record("loop:step_gap", t.elapsed());
         }
-        let (turn, last_assistant, turn_request) = match stream::stream_and_decode_step(
+        let (turn, mut last_assistant, turn_request) = match stream::stream_and_decode_step(
             input,
             history,
             user_text,
@@ -1195,7 +1200,7 @@ fn run_turn(
                 input,
                 history,
                 user_text,
-                &last_assistant,
+                &mut last_assistant,
                 kept,
                 &mut state,
                 on_event,
