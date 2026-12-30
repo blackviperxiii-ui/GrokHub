@@ -692,7 +692,11 @@ fn abrasive_on_small_nozzle_blocks() {
 }
 
 #[test]
-fn soft_tpu_warns_on_k2_plus_only() {
+fn soft_tpu_warns_when_profile_defines_a_limit() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let k2_caps = registry.capabilities(K2).unwrap();
+    assert_eq!(k2_caps.soft_tpu_min_shore_a, Some(90));
+
     let profiles = job(&[TPU], json!({}));
     let warn_90 = check(
         &profiles,
@@ -725,10 +729,13 @@ fn soft_tpu_warns_on_k2_plus_only() {
     );
     assert!(!ok_95.iter().any(|f| f.rule == Rule::SoftTpuPrinter), "{ok_95:?}");
 
-    // Soft TPU on a non-K2 Plus printer must not raise SoftTpuPrinter.
-    let registry = ProfileRegistry::bundled().unwrap();
+    // Printers whose profile does not define a soft-TPU Shore A limit must not warn.
     let other = registry.machines().find(|p| {
-        !is_k2_plus(p) && registry.compatible_filaments(p).any(|f| family_name(f) == Some("TPU"))
+        registry
+            .capabilities(p)
+            .ok()
+            .is_some_and(|c| c.soft_tpu_min_shore_a.is_none())
+            && registry.compatible_filaments(p).any(|f| family_name(f) == Some("TPU"))
     });
     if let Some(other) = other {
         let filament = registry
@@ -736,6 +743,7 @@ fn soft_tpu_warns_on_k2_plus_only() {
             .find(|f| family_name(f) == Some("TPU"))
             .expect("TPU filament");
         let caps = registry.capabilities(other).unwrap();
+        assert!(caps.soft_tpu_min_shore_a.is_none());
         let mut resolved = registry.resolve(other, None, &[filament]).unwrap();
         resolved.tune(Tuning::default(), &[]).unwrap();
         correct_presets(&mut resolved);
@@ -800,6 +808,4 @@ fn shore_and_abrasive_helpers() {
     assert!(needs_hardened_nozzle("PLA", Some(40.0), None));
     assert!(needs_hardened_nozzle("Mystery", None, Some(true)));
     assert!(!needs_hardened_nozzle("Hyper PLA", Some(0.0), Some(false)));
-    assert!(is_k2_plus("Creality K2 Plus 0.4 nozzle"));
-    assert!(!is_k2_plus("Bambu Lab X1C"));
 }

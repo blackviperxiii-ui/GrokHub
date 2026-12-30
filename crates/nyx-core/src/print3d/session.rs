@@ -54,6 +54,10 @@ pub struct SessionFilament {
 pub struct Selection {
     pub model: Option<String>,
     pub plate: Vec<PlacedModel>,
+    /// Which plate of a multi-plate 3MF Auto-Tune measures as the top-level summary (0-based).
+    /// `None` keeps the first plate so unrelated plates are not conflated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_plate: Option<usize>,
     pub machine: String,
     /// The saved printer that will print it, when one matches.
     pub printer: Option<String>,
@@ -184,10 +188,11 @@ pub enum RevertTo {
     Preset,
 }
 
-/// The files and bed a measurement was made of.
+/// The files, bed, and selected multi-plate index a measurement was made of.
 type ModelKey = (
     Vec<(PathBuf, Option<SystemTime>, Option<PlateMatrix>)>,
     Option<[f64; 3]>,
+    Option<usize>,
 );
 
 /// What a measurement was made of, including the clearance that classifies gaps.
@@ -883,12 +888,12 @@ impl Session {
             .map(|s| (s.path.clone(), saved(&s.path), s.transform))
             .collect();
         let bed = registry.build_volume(&s.machine).map(|v| v.size);
-        Ok((sources, (files, bed)))
+        Ok((sources, (files, bed, s.selected_plate)))
     }
 
     #[cfg(test)]
     pub(crate) fn see_shape(&mut self, analysis: ModelAnalysis) {
-        self.measured = Some((((Vec::new(), None), 0), Ok(analysis)));
+        self.measured = Some((((Vec::new(), None, None), 0), Ok(analysis)));
     }
 }
 
@@ -1099,7 +1104,9 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance, None));
+    let result = (!sources.is_empty()).then(|| {
+        analyze_with(&sources, key.0 .1, clearance, key.0 .2)
+    });
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
         let same_files = session.to_measure(registry, find)?.1 == base_key;

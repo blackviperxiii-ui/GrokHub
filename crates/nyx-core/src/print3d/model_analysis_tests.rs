@@ -453,7 +453,7 @@ fn helper_parts_are_left_out_and_plates_count_one_by_one() {
         path,
         transform: None,
     };
-    let found = analyze(&[source], Some([350.0; 3])).unwrap();
+    let found = analyze(std::slice::from_ref(&source), Some([350.0; 3])).unwrap();
     assert_eq!(found.size_mm, [20.0; 3]);
     // Multi-plate 3MFs keep the selected (first) plate as the top-level summary.
     assert_eq!((found.fits_bed, found.bodies), (Some(true), 1));
@@ -464,6 +464,75 @@ fn helper_parts_are_left_out_and_plates_count_one_by_one() {
     assert_eq!(found.per_plate[1].bodies, 1);
     assert_eq!(found.per_plate[0].stance.contact_area_mm2, 400.0);
     assert_eq!(found.per_plate[1].stance.contact_area_mm2, 400.0);
+}
+
+#[test]
+fn selected_plate_becomes_the_top_level_summary() {
+    use std::io::Write;
+    let dir = crate::print3d::plate::Scratch::new().unwrap();
+    let path = dir.0.join("plates.3mf");
+    let solid = |id: u32, size: [f64; 3]| {
+        let faces = slab(size, [0.0; 3]);
+        let mut xml = format!(r#"<object id="{id}" type="model"><mesh><vertices>"#);
+        for [x, y, z] in faces.iter().flatten() {
+            xml.push_str(&format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#));
+        }
+        xml.push_str("</vertices><triangles>");
+        for n in (0..faces.len()).map(|n| n * 3) {
+            xml.push_str(&format!(
+                r#"<triangle v1="{n}" v2="{}" v3="{}"/>"#,
+                n + 1,
+                n + 2
+            ));
+        }
+        xml + "</triangles></mesh></object>"
+    };
+    let model = format!(
+        r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}</resources><build><item objectid="1"/><item objectid="2"/></build></model>"#,
+        solid(1, [20.0; 3]),
+        solid(2, [360.0, 30.0, 10.0]),
+    );
+    let plate = |id: u32| {
+        format!(
+            r#"<plate><model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/></model_instance></plate>"#
+        )
+    };
+    let settings = format!(
+        r#"<config><object id="1"><part id="1" subtype="normal_part"/></object><object id="2"><part id="2" subtype="normal_part"/></object>{}{}</config>"#,
+        plate(1),
+        plate(2),
+    );
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, text) in [
+        ("3D/3dmodel.model", &model),
+        ("Metadata/model_settings.config", &settings),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let source = AnalysisSource {
+        path,
+        transform: None,
+    };
+    let first = analyze(std::slice::from_ref(&source), Some([350.0; 3])).unwrap();
+    assert_eq!(first.per_plate.len(), 2);
+    assert_eq!(first.size_mm, [20.0; 3]);
+    assert_eq!(first.fits_bed, Some(true));
+    let second = analyze_with(
+        std::slice::from_ref(&source),
+        Some([350.0; 3]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(second.per_plate.len(), 2);
+    assert_eq!(second.size_mm, second.per_plate[1].size_mm);
+    assert_eq!(second.size_mm, [360.0, 30.0, 10.0]);
+    assert_eq!(second.fits_bed, Some(false));
+    assert_eq!(second.fits_bed_rotated, Some(true));
+    assert_ne!(second.size_mm, first.size_mm);
 }
 
 #[test]

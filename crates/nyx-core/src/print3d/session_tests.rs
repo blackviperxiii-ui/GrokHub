@@ -1022,6 +1022,84 @@ fn print_in_place_model_skips_learned_brim_and_emits_note() {
 }
 
 #[test]
+fn selected_plate_is_what_measure_analyzes() {
+    use std::io::Write;
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let path = config.join("plates.3mf");
+    let solid = |id: u32, size: [f64; 3]| {
+        let [sx, sy, sz] = size;
+        let faces = [
+            [[0.0, 0.0, 0.0], [sx, 0.0, 0.0], [sx, sy, 0.0]],
+            [[0.0, 0.0, 0.0], [sx, sy, 0.0], [0.0, sy, 0.0]],
+            [[0.0, 0.0, sz], [sx, sy, sz], [sx, 0.0, sz]],
+            [[0.0, 0.0, sz], [0.0, sy, sz], [sx, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, sz], [sx, 0.0, sz]],
+            [[0.0, 0.0, 0.0], [sx, 0.0, sz], [sx, 0.0, 0.0]],
+            [[sx, 0.0, 0.0], [sx, 0.0, sz], [sx, sy, sz]],
+            [[sx, 0.0, 0.0], [sx, sy, sz], [sx, sy, 0.0]],
+            [[0.0, sy, 0.0], [sx, sy, 0.0], [sx, sy, sz]],
+            [[0.0, sy, 0.0], [sx, sy, sz], [0.0, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, sy, 0.0], [0.0, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, sy, sz], [0.0, 0.0, sz]],
+        ];
+        let mut xml = format!(r#"<object id="{id}" type="model"><mesh><vertices>"#);
+        for [x, y, z] in faces.iter().flatten() {
+            xml.push_str(&format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#));
+        }
+        xml.push_str("</vertices><triangles>");
+        for n in (0..faces.len()).map(|n| n * 3) {
+            xml.push_str(&format!(
+                r#"<triangle v1="{n}" v2="{}" v3="{}"/>"#,
+                n + 1,
+                n + 2
+            ));
+        }
+        xml + "</triangles></mesh></object>"
+    };
+    let model = format!(
+        r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}</resources><build><item objectid="1"/><item objectid="2"/></build></model>"#,
+        solid(1, [20.0; 3]),
+        solid(2, [360.0, 30.0, 10.0]),
+    );
+    let plate = |id: u32| {
+        format!(
+            r#"<plate><model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/></model_instance></plate>"#
+        )
+    };
+    let settings = format!(
+        r#"<config><object id="1"><part id="1" subtype="normal_part"/></object><object id="2"><part id="2" subtype="normal_part"/></object>{}{}</config>"#,
+        plate(1),
+        plate(2),
+    );
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, text) in [
+        ("3D/3dmodel.model", &model),
+        ("Metadata/model_settings.config", &settings),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let find = |_: &str| Ok(path.clone());
+    with(config, |session, registry| {
+        let mut next = Session::new(registry, K2).selection;
+        next.model = Some("plates.3mf".into());
+        next.selected_plate = Some(1);
+        session.select(registry, next)
+    })
+    .unwrap();
+    let state = measure(config, &find).unwrap();
+    let shape = state.analysis.as_ref().expect("analysis");
+    assert_eq!(shape.per_plate.len(), 2);
+    assert_eq!(shape.size_mm, shape.per_plate[1].size_mm);
+    assert_eq!(shape.size_mm, [360.0, 30.0, 10.0]);
+    assert_eq!(shape.fits_bed, Some(false));
+    assert_eq!(state.selection.selected_plate, Some(1));
+}
+
+#[test]
 fn rotating_or_scaling_plate_clears_stale_ai_picks_and_analysis() {
     let mut s = Session::new(&registry(), K2);
     let mut initial = s.selection().clone();

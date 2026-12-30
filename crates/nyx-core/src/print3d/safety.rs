@@ -315,12 +315,6 @@ pub fn needs_hardened_nozzle(
         || filament_abrasive == Some(true)
 }
 
-/// Creality K2 Plus (any nozzle size) by machine name.
-pub fn is_k2_plus(machine: &str) -> bool {
-    let name = machine.to_ascii_lowercase();
-    name.contains("k2 plus") || name.contains("k2plus")
-}
-
 /// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
 /// feeds `Extruder 5` from `B1`.
 pub fn cfs_slot(slot: &str, has_cfs: bool) -> Option<String> {
@@ -494,15 +488,17 @@ impl Job<'_> {
                     ),
                 });
             }
-            if is_k2_plus(&self.profiles.printer_label()) {
+            // Soft-TPU advisory is driven by the printer profile capability, never by
+            // matching a display name string.
+            if let Some(limit) = self.capabilities.soft_tpu_min_shore_a {
                 let hardness = shore_a(preset).or_else(|| shore_a(loaded));
-                if let Some(hardness) = hardness.filter(|h| *h <= 90) {
+                if let Some(hardness) = hardness.filter(|h| *h <= limit) {
                     found.push(Finding {
                         rule: Rule::SoftTpuPrinter,
                         severity: Severity::Warn,
                         settings: Vec::new(),
                         message: format!(
-                            "Creality's K2 Plus wiki says TPU of 90A and softer cannot be printed on this printer, while Creality's store guide says below 85A. This filament is {hardness}A."
+                            "This printer's profile warns that TPU of {limit}A and softer may not print reliably (vendor wiki cites {limit}A and softer; store guide cites below 85A). This filament is {hardness}A."
                         ),
                         fix: None,
                     });
