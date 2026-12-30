@@ -200,7 +200,8 @@ describe("FilamentTab", () => {
     const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
     expect(screen.queryByRole("group", { name: "How did vase turn out?" })).not.toBeInTheDocument();
     expect(within(asked).getAllByRole("button").map((b) => b.textContent)).toEqual([
-      "Great", "Stringing", "Adhesion issue", "Support marks", "Warping",
+      "Great", "Stringing", "Adhesion issue", "Support marks", "Warping", "Fused joints",
+      "Rough overhangs", "Under-extrusion", "Over-extrusion", "Layer shift", "Spaghetti",
     ]);
 
     vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
@@ -209,7 +210,7 @@ describe("FilamentTab", () => {
     await user.click(within(asked).getByRole("button", { name: "Stringing" }));
     expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "stringing");
     await waitFor(() => expect(within(asked).getByRole("button", { name: "Stringing" })).toHaveAttribute("aria-pressed", "true"));
-    expect(asked).toHaveTextContent("The next Auto-Tune for this filament allows for it.");
+    expect(asked).toHaveTextContent("The next Auto-Tune for this filament on this printer allows for it.");
     expect(await screen.findByText("Recent prints: Great, Stringing ×2")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 

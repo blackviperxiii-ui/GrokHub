@@ -313,6 +313,31 @@ fn rate(
     Ok(ledger::jobs_of(&ledger::load(config)?, printer))
 }
 
+/// Put what Vision Guard saw on the print `printer` is running, for the person
+/// to agree with or clear in Print History. `read` reads the printer's list
+/// into the ledger, for a print the ledger hasn't seen yet. False when the
+/// print still isn't there, or the ledger can't be changed.
+pub(super) fn detected(
+    config: &Path,
+    printer: &str,
+    file: Option<&str>,
+    outcome: Outcome,
+    read: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    let tag = || ledger::detect(config, printer, file, outcome, nyx_core::now_ms());
+    let found = tag().and_then(|found| {
+        if found {
+            return Ok(true);
+        }
+        read()?;
+        tag()
+    });
+    found.unwrap_or_else(|why| {
+        eprintln!("print ledger: what Vision Guard saw wasn't noted: {why}");
+        false
+    })
+}
+
 /// Save how a print turned out, or with `null` take that back. Returns the
 /// printer's saved prints.
 #[tauri::command]

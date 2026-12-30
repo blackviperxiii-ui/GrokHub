@@ -7,7 +7,7 @@ use std::io::BufReader;
 
 use nyx_core::creality::{JobEnd, Link, SlotState, Target};
 use nyx_core::print_ledger::{
-    self as ledger, Job, Ledger, ResinEdit, Spool, SpoolEdit, Synced, Tag,
+    self as ledger, Job, Ledger, RatingSource, ResinEdit, Spool, SpoolEdit, Synced, Tag,
 };
 use serde_json::{json, Value};
 
@@ -215,7 +215,11 @@ fn job_line(now: &Ledger, j: &Job) -> String {
         JobEnd::Unfinished => "didn't finish, and the printer doesn't say why",
     };
     let went = j.rating.map_or(String::new(), |r| {
-        format!(". The person said: {}", r.outcome.words())
+        let who = match r.source {
+            RatingSource::User => "The person said",
+            RatingSource::Vision => "Vision Guard saw, and the person hasn't answered",
+        };
+        format!(". {who}: {}", r.outcome.words())
     });
     let cause = j
         .job

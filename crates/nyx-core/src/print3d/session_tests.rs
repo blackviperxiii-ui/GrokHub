@@ -602,11 +602,16 @@ fn rated(material: &str, outcomes: &[&str]) -> Scratch {
 }
 
 fn balanced(dir: &Path, filament: &str) -> (TuneReply, SlicerSessionState) {
+    balanced_on(dir, filament, "Shop")
+}
+
+/// A balanced tune for the saved printer `printer`.
+fn balanced_on(dir: &Path, filament: &str, printer: &str) -> (TuneReply, SlicerSessionState) {
     with(dir, |s, r| {
         let mut next = s.selection().clone();
         next.machine = K2.into();
         next.process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into();
-        next.printer = Some("Shop".into());
+        next.printer = Some(printer.into());
         next.filaments = vec![SessionFilament {
             name: filament.into(),
             slot: Some("A1".into()),
@@ -658,6 +663,71 @@ fn a_stringy_spool_pulls_back_further_the_next_time_it_is_tuned() {
         .map(|k| (k.key, &k.suggested))
         .collect();
     assert_eq!(kept, [(SettingKey::Retraction, &SettingValue::Number(1.1))]);
+}
+
+#[test]
+fn strings_on_one_printer_change_nothing_on_another() {
+    let stringy = rated("PLA", &["stringing", "stringing"]);
+    let (reply, state) = balanced_on(&stringy.0, PLA, "Garage");
+    assert_eq!(reply.learned, Vec::<String>::new());
+    assert_eq!(
+        of(&state, SettingKey::Retraction),
+        (None, Source::Preset, None)
+    );
+    let (reply, state) = balanced_on(&stringy.0, PLA, "Shop");
+    assert_eq!(reply.learned.len(), 1);
+    assert_eq!(of(&state, SettingKey::Retraction).0, Some(1.1));
+}
+
+#[test]
+fn a_problem_three_great_prints_followed_no_longer_moves_a_setting() {
+    let solved = rated("PLA", &["stringing", "great", "great", "great"]);
+    let (reply, state) = balanced(&solved.0, PLA);
+    assert_eq!(reply.learned, Vec::<String>::new());
+    assert_eq!(
+        of(&state, SettingKey::Retraction),
+        (None, Source::Preset, None)
+    );
+    let open = rated("PLA", &["stringing", "great", "great"]);
+    assert_eq!(
+        of(&balanced(&open.0, PLA).1, SettingKey::Retraction).0,
+        Some(0.95)
+    );
+}
+
+#[test]
+fn what_vision_guard_saw_is_named_in_the_tune_until_the_person_answers() {
+    let dir = rated("PLA", &["great"]);
+    let path = dir.0.join(print_ledger::LEDGER_FILE);
+    let mut ledger: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    ledger["jobs"][0]["rating"] = json!({"outcome": "spaghetti", "atMs": 5, "source": "vision"});
+    std::fs::write(&path, ledger.to_string()).unwrap();
+    let line =
+        "Stardust had spaghetti on a recent print (seen by Vision Guard), so this tune allows for it.";
+    let (reply, state) = balanced(&dir.0, PLA);
+    assert_eq!(reply.learned, [line]);
+    assert_eq!(reply.learned_by_vision, [line]);
+    let brim = state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::BrimType);
+    assert_eq!(brim.unwrap().value, Some("outer".into()));
+
+    // Agreeing makes it the person's own answer.
+    print_ledger::rate(
+        &dir.0,
+        "Shop",
+        "moonraker:0:0",
+        Some(print_ledger::Outcome::Spaghetti),
+        9,
+    )
+    .unwrap();
+    let (reply, _) = balanced(&dir.0, PLA);
+    assert_eq!(
+        reply.learned,
+        ["Stardust had spaghetti on a recent print, so this tune allows for it."]
+    );
+    assert_eq!(reply.learned_by_vision, Vec::<String>::new());
 }
 
 #[test]

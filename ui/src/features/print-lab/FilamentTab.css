@@ -250,16 +250,16 @@
 
 
 .ledger-rating {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-8);
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
 }
 
 .ledger-chips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-4);
+  min-width: 0;
 }
 
 .ledger-chips button {
@@ -268,6 +268,7 @@
   border-radius: 999px;
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+  white-space: nowrap;
 }
 
 .ledger-chips button[aria-pressed="true"] {
@@ -275,4 +276,34 @@
   background: var(--panel);
   color: var(--text);
   font-weight: 600;
+}
+
+/* What Vision Guard saw, until the person answers. */
+
+.ledger-chips button[data-source="vision"] {
+  border-style: dashed;
+  border-color: var(--amber);
+  color: var(--warn-text);
+}
+
+.ledger-vision {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+}
+
+.ledger-badge[data-source="vision"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-color: var(--amber);
+  color: var(--warn-text);
+  white-space: nowrap;
+}
+
+.ledger-vision .ledger-muted {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

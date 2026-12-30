@@ -63,7 +63,17 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, running = fals
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
         {analysis && <p>{measuredWords(analysis)}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
-        {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
+        {tuned?.learned?.map((text) => (
+          <p key={text} className="auto-tune-learned">
+            {tuned.learnedByVision?.includes(text) && (
+              <span className="setting-pill" data-source="vision"
+                title="Vision Guard saw this, and you haven’t answered yet. Agree with it or clear it in Print History.">
+                Vision Guard
+              </span>
+            )}
+            {text}
+          </p>
+        ))}
         {tuned?.adjusted.map((text) => <p key={text}>{text}</p>)}
       </div>
       {children}

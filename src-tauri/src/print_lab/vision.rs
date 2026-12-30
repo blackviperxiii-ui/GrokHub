@@ -9,7 +9,10 @@ use nyx_agent::route::{local_sidecar, local_vision};
 use nyx_core::creality::Target;
 use nyx_core::gguf::split_shard_paths;
 use nyx_core::local_discover::{self, FoundModel, Source};
-use nyx_core::print_alerts::vision::{VisionConfig, VisionGuard, VisionJob, VisionStatus};
+use nyx_core::print_alerts::vision::{
+    VerdictKind, VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
+};
+use nyx_core::print_ledger::{self, Outcome};
 use tauri::State;
 
 use super::require_print_lab;
@@ -21,6 +24,8 @@ struct Session {
     target: Target,
     guard: Mutex<VisionGuard>,
     stopped: AtomicBool,
+    /// The alert already put on the print's history.
+    noted: Mutex<Option<u64>>,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
@@ -52,6 +57,7 @@ fn start(dir: &Path, name: &str, config: VisionConfig) -> Result<String, String>
             target,
             guard: Mutex::new(guard),
             stopped: AtomicBool::new(false),
+            noted: Mutex::new(None),
         }),
     );
     Ok(id)
@@ -113,7 +119,77 @@ fn frame(
     if s.stopped.load(Ordering::SeqCst) {
         return Err(ENDED.into());
     }
+    if let Ok(VisionStatus {
+        alert: Some(alert), ..
+    }) = &result
+    {
+        note(&s, alert);
+    }
     result
+}
+
+/// Whether `text` says `word` without a "no" just before it.
+fn mentions(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before: Vec<&str> = text[..at].split_whitespace().rev().take(3).collect();
+        !before.iter().any(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+            matches!(w, "no" | "not" | "without" | "never") || w.ends_with("n't")
+        })
+    })
+}
+
+/// What an alert most likely shows, for the print's history. The detector
+/// looks for loose strands, so that is the answer unless the vision model's
+/// reason names a part that came off the bed or layers that moved sideways.
+/// It is a suggestion: the person agrees with it or changes it in one click.
+fn seen(alert: &VisionAlert) -> Outcome {
+    let reason = alert
+        .verdict
+        .as_ref()
+        .filter(|v| v.verdict != VerdictKind::Clear)
+        .map(|v| v.reason.to_lowercase())
+        .unwrap_or_default();
+    let says = |words: &[&str]| words.iter().any(|w| mentions(&reason, w));
+    if says(&["layer shift", "shifted", "misalign", "offset layer"]) {
+        Outcome::LayerShift
+    } else if says(&[
+        "detach",
+        "came off",
+        "come off",
+        "came loose",
+        "come loose",
+        "off the bed",
+        "lifted",
+        "unstuck",
+        "knocked",
+        "fell over",
+        "fallen over",
+        "adhesion",
+    ]) {
+        Outcome::Adhesion
+    } else {
+        Outcome::Spaghetti
+    }
+}
+
+/// Put an alert on the running print's history, once, without holding up the
+/// camera. Returns the thread that files it, when this alert is a new one.
+fn note(s: &Arc<Session>, alert: &VisionAlert) -> Option<std::thread::JoinHandle<bool>> {
+    let mut noted = s.noted.lock().unwrap_or_else(|e| e.into_inner());
+    if noted.replace(alert.id) == Some(alert.id) {
+        return None;
+    }
+    drop(noted);
+    let (s, file, outcome) = (Arc::clone(s), alert.file.clone(), seen(alert));
+    std::thread::Builder::new()
+        .name("print-vision-ledger".into())
+        .spawn(move || {
+            let read =
+                || print_ledger::sync(&s.dir, &s.printer, &s.target, nyx_core::now_ms()).map(drop);
+            super::ledger::detected(&s.dir, &s.printer, file.as_deref(), outcome, read)
+        })
+        .ok()
 }
 
 /// The name a model goes by: its Ollama tag, or its file name without `.gguf`

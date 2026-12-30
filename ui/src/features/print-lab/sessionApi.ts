@@ -87,8 +87,10 @@ export interface TuneReport {
   /** Settings left as the person set them. */
   keptUser: { key: string; label: string }[];
   adjusted: string[];
-  /** What past prints with these filaments taught. */
+  /** What past prints with these filaments taught, a line for each filament. */
   learned?: string[];
+  /** The lines of `learned` that rest on what Vision Guard saw and the person hasn't answered. */
+  learnedByVision?: string[];
 }
 
 export interface SlicerSession {

@@ -166,6 +166,10 @@ pub struct TuneReply {
     /// What past prints with these filaments taught, one line each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub learned: Vec<String>,
+    /// The lines of `learned` that rest on what Vision Guard saw and the
+    /// person hasn't answered yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub learned_by_vision: Vec<String>,
     /// What was asked for and could not be used as it was.
     pub adjusted: Vec<String>,
     pub warnings: Vec<Finding>,
@@ -506,7 +510,12 @@ impl Session {
                 capabilities: &registry.capabilities(&self.selection.machine)?,
                 analysis: self.analysis(),
             };
-            reply.learned = learned::notes(next.past.iter());
+            for note in learned::notes(next.past.iter()) {
+                if note.by_vision {
+                    reply.learned_by_vision.push(note.text.clone());
+                }
+                reply.learned.push(note.text);
+            }
             // Where the colors go is the design, which no goal changes.
             let bands = next.ai.remove_entry(&SettingKey::ColorChanges);
             next.ai = recommend(request.goal.unwrap_or_default(), &job);

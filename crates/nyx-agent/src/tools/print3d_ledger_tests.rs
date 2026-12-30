@@ -98,6 +98,20 @@ fn a_spool_is_added_counted_and_corrected_from_the_chat() {
     assert!(read.contains("recent prints: stringing 1×"), "{read}");
     let history = bed.ok(HISTORY, json!({}));
     assert!(history.contains("The person said: stringing"), "{history}");
+    // What Vision Guard saw reads as its own until the person agrees.
+    let file = bed.dir.join("print-lab-filament.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["jobs"][0]["rating"]["source"] = json!("vision");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let history = bed.ok(HISTORY, json!({}));
+    assert!(
+        history.contains("Vision Guard saw, and the person hasn't answered: stringing"),
+        "{history}"
+    );
+    nyx_core::print_ledger::rate(&bed.dir, "K2", &job, said, 2).unwrap();
+    let history = bed.ok(HISTORY, json!({}));
+    assert!(history.contains("The person said: stringing"), "{history}");
 
     // Stock firmware can't send the file, and says so.
     let clone = bed.ledger(WRITE, json!({"action": "clone_slice", "job": job}));

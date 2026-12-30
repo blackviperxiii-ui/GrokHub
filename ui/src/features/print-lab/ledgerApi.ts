@@ -15,7 +15,18 @@ export type SpoolTag =
   | { kind: "percent"; percent: number }
   | { kind: "grams"; percent: number; grams: number; off: boolean };
 
-export type Outcome = "great" | "stringing" | "adhesion" | "supportMarks" | "warping";
+export type Outcome =
+  | "great"
+  | "stringing"
+  | "adhesion"
+  | "supportMarks"
+  | "warping"
+  | "fusedJoints"
+  | "poorOverhangs"
+  | "underExtrusion"
+  | "overExtrusion"
+  | "layerShift"
+  | "spaghetti";
 
 export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "great", label: "Great" },
@@ -23,7 +34,16 @@ export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "adhesion", label: "Adhesion issue" },
   { id: "supportMarks", label: "Support marks" },
   { id: "warping", label: "Warping" },
+  { id: "fusedJoints", label: "Fused joints" },
+  { id: "poorOverhangs", label: "Rough overhangs" },
+  { id: "underExtrusion", label: "Under-extrusion" },
+  { id: "overExtrusion", label: "Over-extrusion" },
+  { id: "layerShift", label: "Layer shift" },
+  { id: "spaghetti", label: "Spaghetti" },
 ];
+
+/** Who gave a rating: the person, or Vision Guard while the person hasn't answered. */
+export type RatingSource = "user" | "vision";
 
 export interface Spool {
   id: string;
@@ -91,8 +111,8 @@ export interface PastPrint {
   spent: FilamentUse[];
   /** The exact sliced file can still be copied from the printer. */
   fileKept: boolean;
-  /** How the person said it turned out. */
-  rating?: { outcome: Outcome; atMs: number } | null;
+  /** How it turned out, as the person said or Vision Guard saw. */
+  rating?: { outcome: Outcome; atMs: number; source?: RatingSource } | null;
 }
 
 export interface UntrackedSlot {
@@ -154,7 +174,8 @@ export function countPrint(printer: string, job: string, tool: number, spool: st
   return call<PastPrint[]>("print_lab_count_print", { printer, job, tool, spool });
 }
 
-/** Saves how a print turned out, or with `null` takes that back. */
+/** Saves how a print turned out, or with `null` takes that back. The answer
+ * Vision Guard gave makes it the person's own. */
 export function ratePrint(printer: string, job: string, outcome: Outcome | null): Promise<PastPrint[]> {
   return call<PastPrint[]>("print_lab_rate_print", { printer, job, outcome });
 }

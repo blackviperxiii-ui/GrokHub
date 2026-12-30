@@ -32,6 +32,10 @@ impl Lab {
     }
 
     fn count_as(&self, jobs: Vec<PastJob>, one_feed: bool, now_ms: u64) {
+        self.count_on("Shop", jobs, one_feed, now_ms);
+    }
+
+    fn count_on(&self, printer: &str, jobs: Vec<PastJob>, one_feed: bool, now_ms: u64) {
         let log = PrinterLog {
             cfs: None,
             jobs,
@@ -39,7 +43,7 @@ impl Lab {
             one_feed,
         };
         edit(&self.0, |l| {
-            l.count("Shop", &log, now_ms);
+            l.count(printer, &log, now_ms);
             Ok(())
         })
         .unwrap();
@@ -628,14 +632,320 @@ fn a_rating_outlives_its_job_and_fades_behind_ten_newer_ones() {
     lab.count((2..=202).rev().map(one).collect());
     let now = || load(&lab.0).unwrap();
     assert!(!now().jobs.iter().any(|j| j.job.key == one(1).key));
+    let kept = now().rated;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].printer.as_deref(), Some("Shop"));
     let strings = || now().past_of(&now().spools[0]).times(Outcome::Stringing);
     assert_eq!(strings(), 1);
+    // Newer prints with other trouble don't solve it. Ten of them hide it.
+    let marks = Some(Outcome::SupportMarks);
     for hour in 101..=109 {
-        rate(&lab.0, "Shop", &one(hour).key, Some(Outcome::Great), hour).unwrap();
+        rate(&lab.0, "Shop", &one(hour).key, marks, hour).unwrap();
     }
     assert_eq!(strings(), 1);
-    rate(&lab.0, "Shop", &one(110).key, Some(Outcome::Great), 110).unwrap();
+    rate(&lab.0, "Shop", &one(110).key, marks, 110).unwrap();
     assert_eq!(strings(), 0);
+}
+
+#[test]
+fn three_great_prints_in_a_row_solve_what_went_wrong_before() {
+    let lab = Lab::new("solved");
+    lab.spool("PLA", "#ff0000");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    lab.count((1..=8).rev().map(one).collect());
+    let say = |hour: u64, outcome| rate(&lab.0, "Shop", &one(hour).key, Some(outcome), hour);
+    let seen = || {
+        let ledger = load(&lab.0).unwrap();
+        Vec::from_iter(ledger.past_of(&ledger.spools[0]).seen)
+    };
+    say(1, Outcome::Stringing).unwrap();
+    say(2, Outcome::Great).unwrap();
+    say(3, Outcome::Great).unwrap();
+    assert_eq!(seen(), [(Outcome::Great, 2), (Outcome::Stringing, 1)]);
+    say(4, Outcome::Great).unwrap();
+    assert_eq!(seen(), [(Outcome::Great, 3)]);
+
+    // Trouble after them counts, and brings back what the newest three no
+    // longer rule out.
+    say(5, Outcome::Adhesion).unwrap();
+    assert_eq!(
+        seen(),
+        [
+            (Outcome::Great, 3),
+            (Outcome::Stringing, 1),
+            (Outcome::Adhesion, 1)
+        ]
+    );
+    for hour in 6..=8 {
+        say(hour, Outcome::Great).unwrap();
+    }
+    assert_eq!(seen(), [(Outcome::Great, 6)]);
+}
+
+#[test]
+fn what_one_printer_did_to_a_print_stays_off_another_printer() {
+    let lab = Lab::new("printers");
+    let shop = lab.spool("PLA", "#ff0000");
+    let on = |id: Option<&str>, printer: &str| {
+        let change = SpoolEdit {
+            id: id.map(str::to_string),
+            material: Some("PLA".into()),
+            color: Some("#ff0000".into()),
+            grams: Some(500.0),
+            printer: Some(printer.into()),
+            ..SpoolEdit::default()
+        };
+        save_spool(&lab.0, change, T0 * 1000).unwrap().id
+    };
+    let garage = on(None, "Garage");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    lab.count(vec![one(2), one(1)]);
+    lab.count_on("Garage", vec![one(3)], true, NOW);
+    rate(&lab.0, "Shop", &one(1).key, Some(Outcome::Stringing), 1).unwrap();
+    rate(&lab.0, "Shop", &one(2).key, Some(Outcome::Warping), 2).unwrap();
+    rate(&lab.0, "Garage", &one(3).key, Some(Outcome::LayerShift), 3).unwrap();
+
+    let ledger = load(&lab.0).unwrap();
+    let wanted = |printer| {
+        ledger.past_prints(&Wanted {
+            printer,
+            material: "PLA",
+            color: Some("#ff0000"),
+            ..Wanted::default()
+        })
+    };
+    let at_shop = wanted(Some("shop"));
+    assert_eq!(
+        Vec::from_iter(at_shop.seen),
+        [(Outcome::Stringing, 1), (Outcome::Warping, 1)]
+    );
+    assert_eq!(at_shop.warped_here, 1);
+    // Garage never strung. The PLA still warped, somewhere else.
+    let at_garage = wanted(Some("Garage"));
+    assert_eq!(
+        Vec::from_iter(at_garage.seen),
+        [(Outcome::Warping, 1), (Outcome::LayerShift, 1)]
+    );
+    assert_eq!(at_garage.warped_here, 0);
+    // With no printer named, everything counts.
+    let anywhere = wanted(None);
+    assert_eq!(
+        Vec::from_iter(anywhere.seen),
+        [
+            (Outcome::Stringing, 1),
+            (Outcome::Warping, 1),
+            (Outcome::LayerShift, 1)
+        ]
+    );
+    assert_eq!(anywhere.warped_here, 1);
+
+    // The spool that strung on Shop starts clean once it moves to Garage.
+    let spool = |id: &str| ledger.spools.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(ledger.past_of(spool(&shop)).times(Outcome::Stringing), 1);
+    assert_eq!(ledger.past_of(spool(&garage)).times(Outcome::Stringing), 0);
+    on(Some(&shop), "Garage");
+    let moved = load(&lab.0).unwrap();
+    let past = moved.past_of(moved.spools.iter().find(|s| s.id == shop).unwrap());
+    assert_eq!(Vec::from_iter(past.seen), [(Outcome::Warping, 1)]);
+    assert_eq!(past.warped_here, 0);
+}
+
+#[test]
+fn three_great_prints_on_one_printer_solve_nothing_on_another() {
+    let lab = Lab::new("solved-here");
+    lab.spool("PLA", "#ff0000");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    lab.count(vec![one(1)]);
+    lab.count_on("Garage", (2..=4).rev().map(one).collect(), true, NOW);
+    rate(&lab.0, "Shop", &one(1).key, Some(Outcome::Stringing), 1).unwrap();
+    for hour in 2..=4 {
+        rate(&lab.0, "Garage", &one(hour).key, Some(Outcome::Great), hour).unwrap();
+    }
+    let ledger = load(&lab.0).unwrap();
+    let strings = |printer| {
+        let wanted = Wanted {
+            printer: Some(printer),
+            material: "PLA",
+            ..Wanted::default()
+        };
+        ledger.past_prints(&wanted).times(Outcome::Stringing)
+    };
+    assert_eq!((strings("Shop"), strings("Garage")), (1, 0));
+}
+
+#[test]
+fn a_ledger_saved_before_printers_and_sources_were_kept_still_reads() {
+    let lab = Lab::new("legacy");
+    let saved = serde_json::json!({
+        "spools": [],
+        "jobs": [{
+            "printer": "Shop", "key": "moonraker:1:1", "file": "a.gcode", "name": "a.gcode",
+            "end": "finished", "cause": null, "started": 1, "ended": 9, "printSecs": 8,
+            "fileKept": false, "bytes": null,
+            "spent": [{"tool": 0, "material": "PLA", "color": "#ff0000", "grams": 9.0, "from": "slicer"}],
+            "rating": {"outcome": "supportMarks", "atMs": 7},
+        }],
+        "rated": [{
+            "outcome": "stringing", "atMs": 5,
+            "filaments": [{"spool": null, "material": "PLA", "color": "#ff0000"}],
+        }],
+    });
+    std::fs::write(lab.0.join(LEDGER_FILE), saved.to_string()).unwrap();
+    let ledger = load(&lab.0).unwrap();
+    assert_eq!(ledger.rated[0].printer, None);
+    assert_eq!(ledger.rated[0].rating.source, RatingSource::User);
+    assert_eq!(
+        ledger.jobs[0].rating,
+        Some(Rating {
+            outcome: Outcome::SupportMarks,
+            at_ms: 7,
+            source: RatingSource::User,
+        })
+    );
+    // A rating that names no printer counts on each of them.
+    let seen = |printer| {
+        let wanted = Wanted {
+            printer: Some(printer),
+            material: "PLA",
+            ..Wanted::default()
+        };
+        Vec::from_iter(ledger.past_prints(&wanted).seen)
+    };
+    assert_eq!(
+        seen("Shop"),
+        [(Outcome::Stringing, 1), (Outcome::SupportMarks, 1)]
+    );
+    assert_eq!(seen("Garage"), [(Outcome::Stringing, 1)]);
+}
+
+#[test]
+fn every_way_a_print_can_go_keeps_its_saved_name() {
+    let names = [
+        (Outcome::Great, "great"),
+        (Outcome::Stringing, "stringing"),
+        (Outcome::Adhesion, "adhesion"),
+        (Outcome::SupportMarks, "supportMarks"),
+        (Outcome::Warping, "warping"),
+        (Outcome::FusedJoints, "fusedJoints"),
+        (Outcome::PoorOverhangs, "poorOverhangs"),
+        (Outcome::UnderExtrusion, "underExtrusion"),
+        (Outcome::OverExtrusion, "overExtrusion"),
+        (Outcome::LayerShift, "layerShift"),
+        (Outcome::Spaghetti, "spaghetti"),
+    ];
+    for (outcome, name) in names {
+        assert_eq!(serde_json::json!(outcome), serde_json::json!(name));
+        let read: Outcome = serde_json::from_value(serde_json::json!(name)).unwrap();
+        assert_eq!(read, outcome);
+    }
+}
+
+#[test]
+fn what_vision_guard_saw_waits_on_the_running_print_for_the_person() {
+    let lab = Lab::new("vision");
+    lab.spool("PLA", "#ff0000");
+    let saw = |file: Option<&str>, outcome| detect(&lab.0, "shop", file, outcome, NOW);
+    // The ledger hasn't read the print yet.
+    assert_eq!(saw(Some("part.gcode"), Outcome::Spaghetti), Ok(false));
+    assert_eq!(load(&lab.0).unwrap().jobs, []);
+
+    let done = job(1, &[("PLA", "#ff0000", 1.0)]);
+    let mut running = job(2, &[("PLA", "#ff0000", 1.0)]);
+    running.end = JobEnd::Running;
+    running.ended = None;
+    running.file = "/usr/data/printer_data/gcodes/Part.gcode".into();
+    lab.count(vec![running.clone(), done.clone()]);
+    // Another file than the one that runs, and a printer with no print.
+    assert_eq!(saw(Some("other.gcode"), Outcome::Spaghetti), Ok(false));
+    assert_eq!(
+        detect(&lab.0, "Garage", None, Outcome::Spaghetti, NOW),
+        Ok(false)
+    );
+    assert_eq!(saw(Some("part.gcode"), Outcome::Spaghetti), Ok(true));
+    let rating = |key: &str| {
+        let ledger = load(&lab.0).unwrap();
+        ledger
+            .jobs
+            .iter()
+            .find(|j| j.job.key == key)
+            .unwrap()
+            .rating
+    };
+    let seen = Rating {
+        outcome: Outcome::Spaghetti,
+        at_ms: NOW,
+        source: RatingSource::Vision,
+    };
+    assert_eq!(rating(&running.key), Some(seen));
+    assert_eq!(rating(&done.key), None);
+    let text = std::fs::read_to_string(lab.0.join(LEDGER_FILE)).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let saved: Vec<&serde_json::Value> = file["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|j| !j["rating"].is_null())
+        .map(|j| &j["rating"])
+        .collect();
+    assert_eq!(
+        saved,
+        [&serde_json::json!({"outcome": "spaghetti", "atMs": NOW, "source": "vision"})]
+    );
+
+    // A second look changes nothing, and the next tune of that filament on
+    // that printer knows who saw it.
+    assert_eq!(saw(None, Outcome::LayerShift), Ok(true));
+    assert_eq!(rating(&running.key), Some(seen));
+    let ledger = load(&lab.0).unwrap();
+    let past = ledger.past_of(&ledger.spools[0]);
+    assert_eq!(Vec::from_iter(past.seen), [(Outcome::Spaghetti, 1)]);
+    assert_eq!(Vec::from_iter(past.by_vision), [Outcome::Spaghetti]);
+
+    // The print ends, and the same answer from the person makes it theirs.
+    let mut ended = running.clone();
+    ended.end = JobEnd::Stopped;
+    ended.ended = Some(ended.started + 60);
+    lab.count(vec![ended.clone(), done.clone()]);
+    assert_eq!(rating(&ended.key), Some(seen));
+    let say = |outcome| rate(&lab.0, "Shop", &ended.key, outcome, NOW + 5);
+    say(Some(Outcome::Spaghetti)).unwrap();
+    let agreed = Rating {
+        source: RatingSource::User,
+        ..seen
+    };
+    assert_eq!(rating(&ended.key), Some(agreed));
+    let ledger = load(&lab.0).unwrap();
+    assert!(ledger.past_of(&ledger.spools[0]).by_vision.is_empty());
+    // Another answer replaces it, and with the print over Vision Guard has
+    // nothing left to tag.
+    say(Some(Outcome::Adhesion)).unwrap();
+    assert_eq!(saw(None, Outcome::Spaghetti), Ok(false));
+    assert_eq!(rating(&ended.key).unwrap().outcome, Outcome::Adhesion);
+}
+
+#[test]
+fn what_vision_guard_saw_can_be_cleared_while_the_print_still_runs() {
+    let lab = Lab::new("vision-clear");
+    let mut running = job(1, &[("PLA", "#ff0000", 1.0)]);
+    running.end = JobEnd::Running;
+    running.ended = None;
+    lab.count(vec![running.clone()]);
+    assert_eq!(
+        detect(&lab.0, "Shop", None, Outcome::LayerShift, NOW),
+        Ok(true)
+    );
+    let say = |outcome| rate(&lab.0, "Shop", &running.key, outcome, NOW + 1);
+    // How it went is still for when it ends.
+    assert_eq!(
+        say(Some(Outcome::LayerShift)).unwrap_err(),
+        "That print is still running. Say how it went once it ends."
+    );
+    assert_eq!(
+        load(&lab.0).unwrap().jobs[0].rating.unwrap().source,
+        RatingSource::Vision
+    );
+    say(None).unwrap();
+    assert_eq!(load(&lab.0).unwrap().jobs[0].rating, None);
 }
 
 #[test]

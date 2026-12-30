@@ -354,6 +354,20 @@
   line-height: var(--lh-caption);
 }
 
+.auto-tune-learned {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.auto-tune-learned .setting-pill {
+  margin-right: 6px;
+}
+
+.setting-pill[data-source="vision"] {
+  border-color: var(--amber);
+  color: var(--warn-text);
+}
+
 .auto-tune .slice-session {
   padding-top: var(--space-8);
   border-top: 1px solid var(--border);

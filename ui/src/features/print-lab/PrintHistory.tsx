@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { Eye } from "lucide-react";
 import { errorText } from "../../errorText";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { duration } from "./duration";
@@ -89,23 +90,57 @@ function UseRow({ job, use, spools, busy, onCount }: {
   );
 }
 
+/** What Vision Guard saw on a print, until the person answers. One press
+ * clears it. */
+function VisionSeen({ id, job, busy, onClear }: { id: string; job: PastPrint; busy: boolean; onClear: () => void }) {
+  const seen = OUTCOMES.find((o) => o.id === job.rating?.outcome)?.label ?? "a problem";
+  return (
+    <div className="ledger-vision">
+      <span className="ledger-badge" data-source="vision">
+        <Eye size={12} aria-hidden="true" />
+        Vision Guard
+      </span>
+      <span id={id} className="ledger-muted">
+        Saw {seen.toLowerCase()} on camera.
+        {job.end === "running" ? " Say how it went once the print ends." : " Press it to agree, or pick what happened."}
+      </span>
+      <button type="button" className="quiet" disabled={busy}
+        aria-label={`Clear what Vision Guard saw on ${job.name}`} onClick={onClear}>
+        Clear
+      </button>
+    </div>
+  );
+}
+
 /** Asks once a print ended. The answer stays where it was asked, and a second
- * press takes it back. */
+ * press takes it back. What Vision Guard saw shows as the answer with its
+ * badge: pressing it agrees, another one replaces it, and Clear removes it. */
 function Rating({ job, busy, onRate }: { job: PastPrint; busy: boolean; onRate: (outcome: Outcome | null) => void }) {
+  const visionId = useId();
   const said = job.rating?.outcome ?? null;
+  const byVision = said !== null && job.rating?.source === "vision";
+  const running = job.end === "running";
+  if (running && !byVision) return null;
+  const seen = byVision && <VisionSeen id={visionId} job={job} busy={busy} onClear={() => onRate(null)} />;
+  if (running) {
+    return <div className="ledger-rating" role="group" aria-label={`What Vision Guard saw on ${job.name}`}>{seen}</div>;
+  }
   return (
     <div className="ledger-rating" role="group" aria-label={`How did ${job.name} turn out?`}>
+      {seen}
       <span className="ledger-muted">How did this print turn out?</span>
       <div className="ledger-chips">
         {OUTCOMES.map(({ id, label }) => (
           <button key={id} type="button" className="quiet" aria-pressed={said === id} disabled={busy}
-            onClick={() => onRate(said === id ? null : id)}>
+            data-source={byVision && said === id ? "vision" : undefined}
+            aria-describedby={byVision && said === id ? visionId : undefined}
+            onClick={() => onRate(said === id && !byVision ? null : id)}>
             {label}
           </button>
         ))}
       </div>
       {said !== null && said !== "great" && job.spent.length > 0 && (
-        <span className="ledger-muted">The next Auto-Tune for this filament allows for it.</span>
+        <span className="ledger-muted">The next Auto-Tune for this filament on this printer allows for it.</span>
       )}
     </div>
   );
@@ -143,7 +178,7 @@ function PrintRow({ job, spools, busy, onCount, onRate, onClone }: {
           ))}
         </ul>
       )}
-      {job.end !== "running" && <Rating job={job} busy={busy} onRate={onRate} />}
+      <Rating job={job} busy={busy} onRate={onRate} />
       {job.end === "finished" && job.fileKept && (
         <div>
           <button type="button" className="quiet" disabled={busy} aria-label={`Clone the slice of ${job.name}`} onClick={onClone}>

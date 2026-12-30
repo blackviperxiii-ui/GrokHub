@@ -16,7 +16,7 @@ use crate::creality::{self, JobEnd, PastJob, PrinterLog, Slot, SlotState, Target
 use crate::work_file::{lock_board, write_private_atomic};
 
 mod ratings;
-pub use ratings::{rate, Outcome, PastPrints, Rated, Rating, Wanted};
+pub use ratings::{detect, rate, Outcome, PastPrints, Rated, Rating, RatingSource, Wanted};
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 /// Jobs kept per printer. Each read of a printer asks for fewer than this.
@@ -125,7 +125,7 @@ pub struct Job {
     pub ran_ms: Option<u64>,
     #[serde(default)]
     pub over_ms: Option<u64>,
-    /// How it turned out, once the person said.
+    /// How it turned out, once the person said or Vision Guard saw.
     #[serde(default)]
     pub rating: Option<Rating>,
 }
