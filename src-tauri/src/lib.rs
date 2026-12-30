@@ -161,6 +161,7 @@ mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
 pub mod github;
+pub mod github_readiness;
 pub mod home_assistant;
 pub mod home_matter;
 pub mod hook_command;
@@ -1338,6 +1339,8 @@ fn maybe_handle_bench_turn_to_disk(
     Ok(Some(outcome.message))
 }
 
+/// `plan_origin` / `plan_trigger` come from the UI (`user` or `nyx`). Missing
+/// origin → user for composer sends (attachment-only / voice still count as user).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_chat(
@@ -1351,6 +1354,8 @@ async fn send_chat(
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     print_lab_view: Option<print_lab::context::ContextRequest>,
+    plan_origin: Option<String>,
+    plan_trigger: Option<String>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
@@ -1408,6 +1413,7 @@ async fn send_chat(
     if let Some(ref reply) = reply_to {
         text = format!("{}{text}", nyx_core::chat_meta::format_reply_context(reply));
     }
+    let plan = plan_ctx_from_wire(plan_origin.as_deref(), plan_trigger.as_deref());
     let turn = Turn {
         text,
         typed,
@@ -1415,8 +1421,38 @@ async fn send_chat(
         attachments: attachments.unwrap_or_default(),
         clock,
         print_lab_view,
+        plan,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
+}
+
+fn plan_ctx_from_wire(origin: Option<&str>, trigger: Option<&str>) -> nyx_agent::PlanRunCtx {
+    use nyx_core::wire::PlanTrigger;
+    let trigger = match trigger.unwrap_or("") {
+        "voice" => Some(PlanTrigger::Voice),
+        "remote_user" => Some(PlanTrigger::RemoteUser),
+        "background" => Some(PlanTrigger::Background),
+        "proactive" => Some(PlanTrigger::Proactive),
+        "routine" => Some(PlanTrigger::Routine),
+        "follow_up" => Some(PlanTrigger::FollowUp),
+        "helper" => Some(PlanTrigger::Helper),
+        "workflow" => Some(PlanTrigger::Workflow),
+        "migration" => Some(PlanTrigger::Migration),
+        "composer" | "" => Some(PlanTrigger::Composer),
+        _ => Some(PlanTrigger::Composer),
+    };
+    match origin.unwrap_or("user") {
+        "nyx" => {
+            let mut ctx = nyx_agent::PlanRunCtx::nyx(trigger.unwrap_or(PlanTrigger::Background));
+            ctx.trigger = trigger;
+            ctx
+        }
+        _ => {
+            let mut ctx = nyx_agent::PlanRunCtx::user(trigger.unwrap_or(PlanTrigger::Composer));
+            ctx.trigger = trigger;
+            ctx
+        }
+    }
 }
 
 #[tauri::command]
@@ -1451,6 +1487,8 @@ pub(crate) struct Turn {
     pub(crate) clock: Option<automations::Clock>,
     /// The model and printer the Print Lab page showed when this was sent.
     pub(crate) print_lab_view: Option<print_lab::context::ContextRequest>,
+    /// Who started this run for Chat/Workboard plan ownership.
+    pub(crate) plan: nyx_agent::PlanRunCtx,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
@@ -1507,6 +1545,7 @@ pub(crate) async fn chat_turn(
         attachments,
         clock,
         print_lab_view,
+        plan,
     } = turn;
     turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
     let print_lab_view = print_lab_view
@@ -1711,24 +1750,39 @@ pub(crate) async fn chat_turn(
             files,
             route,
             print_lab_view,
+            plan,
             Box::new(move |event| {
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
                 os_extras::on_chat_event(&app, &id, &event);
-                if let agent::UiEvent::Todos { todos } = &event {
+                if let agent::UiEvent::Todos { todos, plan } = &event {
                     let rows: Vec<(String, String, Option<String>)> = todos
                         .iter()
                         .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
                         .collect();
-                    let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                    if plan.origin.hide_from_chat() {
+                        let _ = workboard::upsert_run_plan(&board_dir, plan, &rows);
+                    } else {
+                        let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                        if let Some(card_id) = plan.board_card_id.as_deref() {
+                            let _ = workboard::sync_plan_card(&board_dir, card_id, &rows);
+                        }
+                    }
                 }
-                let _ = app.emit(
-                    CHAT_EVENT,
-                    ChatEvent {
-                        conversation_id: &id,
-                        event: &event,
-                    },
+                // Nyx-origin plan updates stay on Workboards; Chat drops them.
+                let forward = !matches!(
+                    &event,
+                    agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
                 );
+                if forward {
+                    let _ = app.emit(
+                        CHAT_EVENT,
+                        ChatEvent {
+                            conversation_id: &id,
+                            event: &event,
+                        },
+                    );
+                }
             }),
         );
         halt_watch.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2425,6 +2479,8 @@ pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
     drop_worker(state, conversation_id);
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
+    // Leaving Chat retires finished user plans so reopen never restores them.
+    let _ = nyx_agent::retire_finished_for_chat(conversation_id);
     if current(state).last_chat == conversation_id {
         set_last_chat(state, "");
     }
@@ -3632,11 +3688,28 @@ async fn get_github(state: State<'_, ShellState>) -> Result<github::View, String
 /// Save the GitHub token to the keyring; empty removes it.
 #[tauri::command]
 async fn save_github_token(
+    app: AppHandle,
     state: State<'_, ShellState>,
     token: String,
 ) -> Result<github::View, String> {
     let dir = state.config_dir.clone();
-    off_main(move || github::save_token(&dir, &token)).await?
+    let trimmed = token.trim().to_string();
+    let view = off_main({
+        let dir = dir.clone();
+        let token = trimmed.clone();
+        move || github::save_token(&dir, &token)
+    })
+    .await??;
+    if trimmed.is_empty() {
+        github_readiness::discard();
+        let _ = app.emit(
+            github_readiness::CHANGED_EVENT,
+            github_readiness::get(&dir),
+        );
+    } else if view.token_set {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(view)
 }
 
 /// Who am I or List repos: one read-only call to api.github.com.
@@ -3926,6 +3999,7 @@ fn web_send(
         attachments: arg::<Option<Vec<String>>>(args, "attachments")?.unwrap_or_default(),
         clock: arg::<Option<automations::Clock>>(args, "clock")?,
         print_lab_view: arg::<Option<print_lab::context::ContextRequest>>(args, "printLabView")?,
+        plan: nyx_agent::PlanRunCtx::user(nyx_core::wire::PlanTrigger::RemoteUser),
     };
     // The same refusal as `agent::Session::prompt`, before a worker starts.
     if turn.text.trim().is_empty() && turn.attachments.is_empty() {
@@ -5228,6 +5302,11 @@ pub fn run() {
             }
             startup_timing::init_log(&config_dir);
             startup_timing::mark("setup_begin");
+            // Retire legacy Chat plans before the first queue/Chat load.
+            {
+                let sessions = config_dir.join("sessions");
+                let _ = nyx_agent::migrate_plan_sessions(&sessions);
+            }
             // A self-update that keeps ending early is put back to the old
             // version, which then runs instead of this one.
             #[cfg(desktop)]
@@ -5931,6 +6010,8 @@ pub fn run() {
             get_github,
             save_github_token,
             run_github,
+            commands::github_readiness::get_github_readiness,
+            commands::github_readiness::ensure_github_readiness,
             get_hooks,
             set_hooks_trust,
             scopes::get_scopes,
@@ -6288,6 +6369,7 @@ pub fn run() {
             commands::workboard::workboard_add,
             workboard::workboard_add_from_session,
             workboard::session_toggle_todo,
+            workboard::session_mark_plan_done,
             commands::workboard::workboard_act,
             commands::workboard::workboard_say,
             commands::workboard::workboard_work,

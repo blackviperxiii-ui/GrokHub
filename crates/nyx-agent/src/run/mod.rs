@@ -303,7 +303,10 @@ pub enum LoopEvent {
     /// Plan text for the existing plan card. `replace` is always true on the wire.
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
-    Todos(Vec<crate::session_tools::TodoItem>),
+    Todos {
+        todos: Vec<crate::session_tools::TodoItem>,
+        plan: nyx_core::wire::PlanMeta,
+    },
     /// A findings card body ([`nyx_core::findings::Findings::to_body`]),
     /// shown after the reply.
     Findings(String),
@@ -458,6 +461,8 @@ pub struct LoopIn<'a> {
     pub shared_client: Option<Arc<dyn ModelClient + Send + Sync>>,
     pub shared_permits: Option<Arc<dyn PermitWait + Send + Sync>>,
     pub shared_desktop: Option<Arc<dyn DesktopOps + Send + Sync>>,
+    /// Who started this root run. Subagents inherit via [`crate::plan_run`].
+    pub plan: crate::plan_run::PlanRunCtx,
 }
 
 pub struct LoopOut {
@@ -790,6 +795,8 @@ fn finish(
     if !cause.is_finish() {
         record_run_end(input.conversation_id, &stop, cause);
     }
+    // Plan finalization and registry cleanup happen in the engine after the
+    // loop returns so a single transition event can be emitted before Done.
     LoopOut {
         stop,
         cause,
@@ -799,6 +806,32 @@ fn finish(
         kept: Kept::default(),
         disk_at,
     }
+}
+
+/// Finalize the current run's plan and emit one transition before Done.
+pub fn finalize_plan_event(
+    conversation_id: &str,
+    stop: &StopReason,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let stop_name = match stop {
+        StopReason::EndTurn => "end_turn",
+        StopReason::Cancelled => "cancelled",
+        StopReason::Halted => "halted",
+        StopReason::MaxTurns => "max_turns",
+        StopReason::Error(_) => "error",
+        StopReason::VerificationExhausted { .. } => "failed",
+    };
+    if let Some(plan) = crate::session_tools::finalize_plan_for_stop(conversation_id, stop_name) {
+        on_event(LoopEvent::Todos {
+            todos: plan.todos,
+            plan: plan.meta,
+        });
+    }
+    crate::plan_run::end_run(conversation_id);
 }
 
 /// A turn's thoughts as they streamed, and the history index the turn's
@@ -905,6 +938,15 @@ pub(crate) fn run_loop_from(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let _memory_turn = crate::temporal_memory::TurnScope::begin(input.conversation_id, user_text);
+    // Bind plan provenance for root runs (tests and engines that skip NativeEngine).
+    // Subagents inherit via plan_run::inherit_for_child before they enter.
+    if input.depth == 0 && !input.conversation_id.is_empty() {
+        let mut plan = input.plan.clone();
+        plan.ensure_run_id();
+        crate::plan_run::begin_run(input.conversation_id, plan);
+        let continuation = crate::brain::is_go_on(user_text);
+        let _ = crate::session_tools::prepare_user_turn(input.conversation_id, continuation);
+    }
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats
     // saved like that, and on the way out, so no provider ever sees a call
@@ -1285,11 +1327,8 @@ fn run_turn(
         if !input.conversation_id.is_empty() {
             // Check the step off here, before the next model turn, so the
             // plan card crosses it out even when the model batches todo_write.
+            // `todo_write` emits only when the current run's plan content changes.
             crate::session_tools::check_off_finished_steps(input.conversation_id, on_event);
-            let rows = crate::session_tools::todos_for(input.conversation_id);
-            if !rows.is_empty() {
-                on_event(LoopEvent::Todos(rows));
-            }
         }
         finalize::attach_post_edit_lsp_diagnostics(
             input,

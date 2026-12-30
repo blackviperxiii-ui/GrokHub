@@ -198,6 +198,9 @@ pub struct BoardCard {
     /// The workflow whose gated steps this card runs ([`crate::workflow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<crate::workflow::CardWorkflow>,
+    /// Chat/Workboard plan id this card mirrors, when linked to a run plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
     /// How this hook put the card in Doing. Cleared on settle. Not persisted.
     #[serde(skip)]
     undo: Option<InflightUndo>,
@@ -550,6 +553,7 @@ impl BoardCard {
             flow: None,
             user_steps: false,
             workflow: None,
+            plan_id: None,
             undo: None,
         }
     }

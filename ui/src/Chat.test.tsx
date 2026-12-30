@@ -20,7 +20,17 @@ const api = vi.hoisted(() => ({
     Promise.resolve(null),
   ),
   gap: null as (() => void) | null,
-  sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
+  sendChat: vi.fn<
+    (
+      id: string,
+      text: string,
+      mode?: SessionMode,
+      attachments?: string[],
+      untyped?: string[],
+      replyTo?: { messageId: string; text: string } | null,
+      plan?: { planOrigin?: "user" | "nyx"; planTrigger?: string },
+    ) => Promise<string>
+  >(),
   checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
@@ -91,6 +101,20 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
+  getQueue: vi.fn(() => Promise.resolve({ todos: [], tasks: [] })),
+  sessionMarkPlanDone: vi.fn(() =>
+    Promise.resolve({
+      planId: "plan-1",
+      conversationId: "c1",
+      runId: "r1",
+      activeRunId: "r1",
+      origin: "user" as const,
+      state: "dismissed" as const,
+      createdMs: 1,
+      updatedMs: 2,
+      revision: 2,
+    }),
+  ),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -116,7 +140,8 @@ vi.mock("./autoSetupApi", () => auto);
 
 vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
-  getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
+  getQueue: api.getQueue,
+  sessionMarkPlanDone: api.sessionMarkPlanDone,
   getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
@@ -3157,6 +3182,111 @@ describe("Chat", () => {
       await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
       expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
       expect(await screen.findByText("Cloud isn't signed in")).toBeVisible();
+    });
+  });
+
+  describe("plan scope", () => {
+    const USER_PLAN = {
+      planId: "plan-1",
+      conversationId: "",
+      runId: "run-1",
+      activeRunId: "run-1",
+      origin: "user" as const,
+      trigger: "composer" as const,
+      state: "active" as const,
+      createdMs: 1,
+      updatedMs: 1,
+      revision: 3,
+    };
+
+    const ROWS = [
+      { id: "t1", content: "Step one", status: "in_progress" },
+      { id: "t2", content: "Step two", status: "pending" },
+    ];
+
+    beforeEach(() => {
+      vi.mocked(api.getQueue).mockResolvedValue({ todos: [], tasks: [] });
+      api.sessionMarkPlanDone.mockClear();
+    });
+
+    it("drops Nyx todo events and applies newer user plan revisions", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const finish = holdTurn();
+      const id = await startTurn("hello");
+      emit(id, {
+        kind: "todos",
+        todos: ROWS,
+        plan: { ...USER_PLAN, conversationId: id, revision: 1 },
+      });
+      await waitFor(() => expect(screen.getByText("0/2")).toBeInTheDocument());
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS,
+        plan: { ...USER_PLAN, conversationId: id, origin: "nyx", revision: 2 },
+      });
+      expect(screen.getByText("0/2")).toBeInTheDocument();
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 2 },
+      });
+      await waitFor(() => expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument());
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 1 },
+      });
+      expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument();
+      finish();
+    });
+
+    it("passes Nyx follow-up plan context from a send prefill", async () => {
+      render(
+        <Chat
+          onOpenSettings={() => {}}
+          prefill={{
+            text: "Pick a night for Elden Ring",
+            n: 1,
+            send: true,
+            planOrigin: "nyx",
+            planTrigger: "follow_up",
+          }}
+        />,
+      );
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      expect(api.sendChat.mock.calls[0][6]).toEqual({ planOrigin: "nyx", planTrigger: "follow_up" });
+    });
+
+    it("persists Mark done and hides the plan on failure rollback", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const finish = holdTurn();
+      const id = await startTurn("go");
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 1 },
+      });
+      await waitFor(() => expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument());
+      api.sessionMarkPlanDone.mockRejectedValueOnce(new Error("disk busy"));
+      fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+      await waitFor(() => expect(screen.getByText("Couldn't save. Try again.")).toBeInTheDocument());
+      expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument();
+
+      api.sessionMarkPlanDone.mockResolvedValueOnce({
+        ...USER_PLAN,
+        conversationId: id,
+        state: "dismissed",
+        revision: 2,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+      await waitFor(() => expect(api.sessionMarkPlanDone).toHaveBeenCalledWith(id, "plan-1"));
+      await waitFor(() => expect(screen.queryByText("✓ Plan done · 2/2")).toBeNull());
+      finish();
     });
   });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { copyText } from "../clipboard/copyText";
 import { FLOW_STEPS, type Flow } from "./flowSteps";
 
 /** Expandable raw slicer CLI output with a Copy button. */
@@ -37,13 +38,76 @@ export function SlicerErrorDetails({ details }: { details: string }) {
   );
 }
 
+/** A reason longer than this folds away under its first line. */
+const LONG = 180;
+
+/** The first line of a long reason, cut at a word when that line is long too. */
+export function headline(reason: string): string {
+  const first = reason.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "";
+  if (first.length <= LONG) return first;
+  const cut = first.slice(0, LONG);
+  const space = cut.lastIndexOf(" ");
+  return `${cut.slice(0, space > LONG / 2 ? space : LONG).trimEnd()}…`;
+}
+
+type Copied = "no" | "yes" | "failed";
+
+const COPY_LABEL: Record<Copied, string> = { no: "Copy error", yes: "Copied", failed: "Couldn't copy" };
+const COPY_SAID: Record<Copied, string> = { no: "", yes: "Error copied.", failed: "Couldn't copy the error." };
+
+/** Why the run stopped, in full, with a way to start it again. */
+function Stopped({ flow, onRetry, onDismiss }: {
+  flow: Extract<Flow, { kind: "stopped" }>;
+  onRetry: () => void;
+  onDismiss: () => void;
+}) {
+  const { reason, details, repairNote } = flow;
+  const [copied, setCopied] = useState<Copied>("no");
+  useEffect(() => {
+    if (copied === "no") return;
+    const timer = setTimeout(() => setCopied("no"), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const long = reason.length > LONG;
+  // Everything there is to read or paste into a report: the reason, then what the slicer printed.
+  const all = details ? `${reason}\n\n${details}` : reason;
+  return (
+    <>
+      <div className="studio-flow-row">
+        <p role="alert">Stopped before the print. {long ? headline(reason) : reason}</p>
+        <div className="studio-flow-actions">
+          <button type="button" onClick={onRetry}>Retry</button>
+          <button type="button" className="quiet studio-flow-copy"
+            onClick={() => void copyText(all).then((ok) => setCopied(ok ? "yes" : "failed"))}>
+            {COPY_LABEL[copied]}
+          </button>
+          <button type="button" className="quiet" onClick={onDismiss}>Dismiss</button>
+          <span className="sr-only" role="status">{COPY_SAID[copied]}</span>
+        </div>
+      </div>
+      {repairNote && <p className="studio-flow-note">{repairNote}</p>}
+      {long && (
+        <details className="studio-flow-more">
+          <summary>Full error</summary>
+          {/* Long enough to scroll, so the keyboard has to reach it. */}
+          <pre tabIndex={0} aria-label="Full error text">{all}</pre>
+        </details>
+      )}
+      {/* One fold at most, so the strip keeps the main button in the window. */}
+      {details && !long && <SlicerErrorDetails details={details} />}
+    </>
+  );
+}
+
 /** Where the one-click run is, whichever pane is open. */
-export function StudioFlow({ flow, percent, onCancel, onReview, onDismiss }: {
+export function StudioFlow({ flow, percent, onCancel, onReview, onRetry, onDismiss }: {
   flow: Flow;
   /** How far the slice is. */
   percent: number | null;
   onCancel: () => void;
   onReview?: () => void;
+  /** Starts the whole run again. */
+  onRetry: () => void;
   onDismiss: () => void;
 }) {
   const at = flow.kind === "running" ? FLOW_STEPS.findIndex((s) => s.id === flow.step) : FLOW_STEPS.length;
@@ -86,16 +150,7 @@ export function StudioFlow({ flow, percent, onCancel, onReview, onDismiss }: {
           </>
         );
       case "stopped":
-        return (
-          <>
-            <div className="studio-flow-row">
-              <p role="alert">Stopped before the print. {flow.reason}</p>
-              <button type="button" className="quiet" onClick={onDismiss}>Dismiss</button>
-            </div>
-            {flow.repairNote && <p className="studio-flow-note">{flow.repairNote}</p>}
-            {flow.details && <SlicerErrorDetails details={flow.details} />}
-          </>
-        );
+        return <Stopped key={flow.id} flow={flow} onRetry={onRetry} onDismiss={onDismiss} />;
       default: {
         const _exhaustive: never = flow;
         return _exhaustive;
