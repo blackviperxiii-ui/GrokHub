@@ -259,7 +259,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let _ = take_last_dispatch_bound();
         let _out = run_loop(&input, &mut history, "read big.txt", None, &mut |_| {});

@@ -280,6 +280,7 @@ pub enum UiEvent {
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos {
         todos: Vec<nyx_core::wire::TodoWire>,
+        plan: nyx_core::wire::PlanMeta,
     },
     /// Grok or a connector needs an answer: a question, or a connector's form
     /// or link.
@@ -652,7 +653,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         },
         AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
-        AcpEvent::Todos(todos) => UiEvent::Todos { todos },
+        AcpEvent::Todos { todos, plan } => UiEvent::Todos { todos, plan },
         AcpEvent::Findings(body) => findings_event(&body),
         // Checked again here, so the page only ever gets a spec the core
         // rules allow (plain text, intent ids, size caps).
@@ -776,6 +777,8 @@ struct Job {
     asked_ms: u64,
     /// The desktop episode this message belongs to, or `None` for a plain turn.
     episode: Option<nyx_agent::EpisodeSeed>,
+    /// Who started this root run for Chat/Workboard plan ownership.
+    plan: nyx_agent::PlanRunCtx,
     emit: Box<dyn FnMut(UiEvent) + Send>,
     done: Sender<Result<String, String>>,
 }
@@ -1071,7 +1074,7 @@ impl Session {
     /// Runs one prompt and waits for it. Blocks while a tool waits for an
     /// answer, so call it off the UI thread. Nothing in `text` counts as
     /// typed, so its `@` references stay text: a message the person sent goes
-    /// through [`Session::prompt_typed`].
+    /// through [`Session::prompt_typed`]. Missing plan origin defaults to Nyx.
     pub fn prompt(
         &self,
         text: &str,
@@ -1094,7 +1097,36 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
-        self.prompt_with_print_lab(text, typed, attachments, route, None, emit)
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::default(),
+            emit,
+        )
+    }
+
+    /// User-origin prompt (composer / voice / remote user).
+    pub fn prompt_user(
+        &self,
+        text: &str,
+        typed: nyx_core::Typed,
+        attachments: Vec<crate::attach::Staged>,
+        route: Route,
+        trigger: nyx_core::wire::PlanTrigger,
+        emit: Box<dyn FnMut(UiEvent) + Send>,
+    ) -> Result<String, String> {
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::user(trigger),
+            emit,
+        )
     }
 
     /// [`Session::prompt_typed`] with the Print Lab selection of this turn.
@@ -1105,6 +1137,7 @@ impl Session {
         attachments: Vec<crate::attach::Staged>,
         route: Route,
         print_lab_view: Option<crate::print_lab::context::ContextRequest>,
+        plan: nyx_agent::PlanRunCtx,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
         if text.trim().is_empty() && attachments.is_empty() {
@@ -1141,6 +1174,7 @@ impl Session {
                 route,
                 asked_ms: nyx_core::now_ms(),
                 episode: seed,
+                plan,
                 emit,
                 done,
             })
@@ -1647,6 +1681,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             route,
             asked_ms,
             episode,
+            plan: plan_ctx,
             mut emit,
             done,
         } = job;
@@ -1859,6 +1894,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             };
             // A message with desktop control on belongs to the chat's episode.
             engine.set_episode(episode.filter(|_| route.desktop));
+            engine.set_plan_ctx(plan_ctx);
             // The desktop Halt (the cabin's hotkey or a halt stamp) stops this prompt too.
             #[cfg(desktop)]
             engine.set_halt(Box::new(nyx_agent::StampHalt {
@@ -1936,7 +1972,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
             }
             if matches!(&ui, UiEvent::Plan { text } if !text.trim().is_empty())
-                || matches!(&ui, UiEvent::Todos { todos } if todos.len() > 1)
+                || matches!(&ui, UiEvent::Todos { todos, .. } if todos.len() > 1)
             {
                 multi_step_work = true;
             }

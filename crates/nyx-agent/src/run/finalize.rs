@@ -338,15 +338,16 @@ pub(super) fn handle_empty_reply(
     if let Some(drive) = state.drive.as_mut() {
         let self_update =
             crate::session_tools::self_update::active(input.conversation_id) && input.depth == 0;
+        let no_playbook_todos = crate::plan_run::no_playbook_todos(input.conversation_id);
         // A plan kept from an earlier task does not drive a self-update.
-        let todos = if self_update {
+        let todos = if self_update || no_playbook_todos {
             Vec::new()
         } else {
             crate::session_tools::todos_for(input.conversation_id)
         };
         let mut gaps =
             crate::checkpoint::Gaps::of(state.brief.as_ref(), &todos, state.evidence, &kept.fresh);
-        if self_update {
+        if self_update || no_playbook_todos {
             gaps.uncovered.clear();
         }
         drive.settle(&mut gaps);

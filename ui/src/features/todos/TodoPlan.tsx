@@ -9,8 +9,10 @@ import {
   sessionToggleTodo,
   steerTask,
   stopTask,
+  type PlanStateWire,
   type TodoWire,
 } from "../../api";
+import { isPlanSummaryState } from "./planVisibility";
 import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
 import { useModalFocus } from "../../ui";
@@ -36,6 +38,10 @@ export interface TodoPlanProps {
   onComment?: (todo: TodoWire) => void;
   onCommentPlan?: () => void;
   onMarkDone?: () => void;
+  /** When set, completed/stopped plans render as a one-line summary until expanded. */
+  planState?: PlanStateWire;
+  summaryLabel?: string;
+  markDoneError?: string | null;
 }
 
 /** A row's state when it is neither open nor done, in words. */
@@ -236,8 +242,13 @@ export function TodoPlan({
   onComment,
   onCommentPlan,
   onMarkDone,
+  planState,
+  summaryLabel,
+  markDoneError,
 }: TodoPlanProps) {
+  const summary = planState && isPlanSummaryState(planState);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [steerOpen, setSteerOpen] = useState<string | null>(null);
@@ -280,6 +291,27 @@ export function TodoPlan({
   useEffect(() => () => onHoldChange?.(false), [onHoldChange]);
 
   if (total === 0) return null;
+
+  if (summary && summaryLabel) {
+    return (
+      <ChatPlanSummary
+        label={summaryLabel}
+        expanded={summaryOpen}
+        onExpandedChange={setSummaryOpen}
+        todos={todos}
+        conversationId={conversationId}
+        surface={surface}
+        linked={linked}
+        onTodos={onTodos}
+        onAddToBoard={onAddToBoard}
+        onError={onError}
+        onComment={onComment}
+        onCommentPlan={onCommentPlan}
+        onMarkDone={onMarkDone}
+        markError={markDoneError}
+      />
+    );
+  }
 
   const handleToggle = (index: number, nextDone: boolean) => {
     if (onToggle) {
@@ -574,6 +606,82 @@ const RAIL_PLAN_MAX = 200;
 const RAIL_COMPACT_BELOW = 120;
 const RAIL_EXPAND_ABOVE = 168;
 
+/** Collapsed done/stopped line with optional full steps and Mark done. */
+export function ChatPlanSummary({
+  label,
+  expanded,
+  onExpandedChange,
+  todos,
+  conversationId,
+  surface,
+  linked = false,
+  onTodos,
+  onAddToBoard,
+  onError,
+  onComment,
+  onCommentPlan,
+  onMarkDone,
+  markError,
+}: {
+  label: string;
+  expanded: boolean;
+  onExpandedChange: (open: boolean) => void;
+  todos: readonly TodoWire[];
+  conversationId?: string;
+  surface: TodoSurface;
+  linked?: boolean;
+  onTodos?: (next: TodoWire[]) => void;
+  onAddToBoard?: () => void | Promise<void>;
+  onError?: (message: string) => void;
+  onComment?: (todo: TodoWire) => void;
+  onCommentPlan?: () => void;
+  onMarkDone?: () => void;
+  markError?: string | null;
+}) {
+  return (
+    <div
+      className={`todo-plan-summary todo-plan-summary--${surface}`}
+      data-testid="todo-plan-summary"
+    >
+      <div className="todo-plan-summary-head">
+        <button
+          type="button"
+          className="quiet todo-plan-summary-toggle"
+          aria-expanded={expanded}
+          onClick={() => onExpandedChange(!expanded)}
+        >
+          {label}
+        </button>
+        {!expanded && onMarkDone && (
+          <button type="button" className="quiet" onClick={onMarkDone}>
+            Mark done
+          </button>
+        )}
+      </div>
+      {markError && (
+        <p className="note" role="alert">
+          {markError}
+        </p>
+      )}
+      {expanded && (
+        <TodoPlan
+          todos={todos}
+          conversationId={conversationId}
+          surface={surface === "rail" ? "inline" : surface}
+          defaultCollapsed={false}
+          linked={linked}
+          onTodos={onTodos}
+          onAddToBoard={onAddToBoard}
+          onError={onError}
+          onComment={onComment}
+          onCommentPlan={onCommentPlan}
+          onMarkDone={onMarkDone}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Chat right-rail host for `TodoPlan`. A completed plan stays until the user
  * marks it done. */
 export function RailTodoPlan({
@@ -585,6 +693,9 @@ export function RailTodoPlan({
   onError,
   onComment,
   onCommentPlan,
+  onMarkDone,
+  planState,
+  summaryLabel,
 }: {
   todos: readonly TodoWire[];
   conversationId: string;
@@ -594,13 +705,16 @@ export function RailTodoPlan({
   onError?: (message: string) => void;
   onComment?: (todo: TodoWire) => void;
   onCommentPlan?: () => void;
+  onMarkDone?: () => void;
+  planState?: PlanStateWire;
+  summaryLabel?: string;
 }) {
   const { total, allDone } = summarizeTodos(todos);
   const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(true);
   const [prevHeight, setPrevHeight] = useState<number | null>(null);
-  const dismissed = dismissedId === planId && allDone;
+  const dismissed = dismissedId === planId && allDone && !onMarkDone;
 
   const slot = useRailSlot({
     id: "todos",
@@ -641,7 +755,14 @@ export function RailTodoPlan({
         onError={onError}
         onComment={onComment}
         onCommentPlan={onCommentPlan}
-        onMarkDone={() => setDismissedId(planId)}
+        onMarkDone={
+          onMarkDone ??
+          (() => {
+            setDismissedId(planId);
+          })
+        }
+        planState={planState}
+        summaryLabel={summaryLabel}
       />
     </section>
   );

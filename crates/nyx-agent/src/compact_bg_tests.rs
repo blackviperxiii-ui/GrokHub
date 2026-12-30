@@ -263,7 +263,8 @@ fn the_run_starts_at_the_soft_line_and_swaps_at_the_hard_one() {
         shared_client: Some(client.clone()),
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let done = crate::run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert!(done.compacted, "{:?}", done.stop);
     // One summary, written in the background and swapped in at the hard line.

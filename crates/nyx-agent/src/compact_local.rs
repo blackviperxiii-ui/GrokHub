@@ -386,7 +386,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         h.pop();
         let mut compactions = 0;
         crate::run_loop(&input, &mut h, "what next?", None, &mut |e| {

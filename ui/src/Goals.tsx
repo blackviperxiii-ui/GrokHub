@@ -57,12 +57,24 @@ export function doneLine(n: number): string {
 export const PLAN_IT = "Plan it";
 
 /** A follow-up on a goal left a few days, with Plan it unless it's the last line. */
-export function FollowUpRow({ followUp, onAsk }: { followUp: FollowUp; onAsk?: (text: string) => void }) {
+export function FollowUpRow({
+  followUp,
+  onAsk,
+}: {
+  followUp: FollowUp;
+  onAsk?: (text: string, plan?: import("./api").SendChatPlanCtx) => void;
+}) {
   return (
     <div className="goal-row goal-follow-up">
       <p>{followUp.line}</p>
       {!followUp.stop && onAsk && (
-        <button type="button" className="quiet" onClick={() => onAsk(followUp.prompt)}>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() =>
+            onAsk(followUp.prompt, { planOrigin: "nyx", planTrigger: "follow_up" })
+          }
+        >
           {PLAN_IT}
         </button>
       )}
