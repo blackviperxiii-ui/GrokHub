@@ -16,7 +16,12 @@ use crate::creality::{self, JobEnd, PastJob, PrinterLog, Slot, SlotState, Target
 use crate::work_file::{lock_board, write_private_atomic};
 
 mod ratings;
-pub use ratings::{rate, Outcome, PastPrints, Rated, Rating, Wanted};
+pub use ratings::{
+    change_direction, link_ai_review_to_job, rate, record_ai_review_decisions, remove_review_pins,
+    remove_setting_pin, save_setting_pin, AiReviewDecision, ConfidenceLevel, Outcome, PastPrints,
+    Rated, Rating, SettingPin, SettingPreferenceSummary, Wanted, MAX_AI_REVIEWS_PER_PAIR,
+    PREFERENCE_HALF_LIFE_DECISIONS, RESOLVED_GREAT_STREAK, SUPPRESS_SKIP_THRESHOLD,
+};
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 /// Jobs kept per printer. Each read of a printer asks for fewer than this.
@@ -152,6 +157,12 @@ pub struct Ledger {
     pub jobs: Vec<Job>,
     /// Ratings of jobs that are no longer listed.
     pub rated: Vec<Rated>,
+    /// Per-printer + filament AI pre-slice review decisions (accept / skip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_reviews: Vec<AiReviewDecision>,
+    /// Per-printer + model setting pins preserved across tunes and re-slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_pins: Vec<SettingPin>,
 }
 
 /// The saved ledger. A missing file is an empty one; a damaged file is an

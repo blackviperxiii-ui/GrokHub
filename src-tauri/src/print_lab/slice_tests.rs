@@ -473,3 +473,60 @@ fn a_plate_layout_reaches_the_slicer_with_its_slots_and_overrides() {
     let settings: Value = serde_json::from_str(&kept("project_settings.config")).unwrap();
     assert_eq!(settings["wall_loops"], "4");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_pre_slice_gate_refuses_unsafe_override_and_links_review_id_on_success() {
+    use nyx_core::print_ledger::{self, AiReviewDecision, ConfidenceLevel};
+
+    let lab = Lab::new("review-link");
+    fs::write(
+        lab.0.join("print-lab/part.stl"),
+        "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let slicer_dir = install_fake_slicer(&lab);
+    fs::write(slicer_dir.join("go"), "").unwrap();
+
+    // Unsafe PLA nozzle temperature must be refused by the final pre-slice gate.
+    let mut unsafe_req = request();
+    unsafe_req["overrides"] = json!({"nozzleTemp": 300});
+    assert!(begin(&lab, unsafe_req).is_err());
+
+    // Record an accepted AI review decision, then slice with its reviewId.
+    print_ledger::record_ai_review_decisions(
+        &lab.0,
+        &[AiReviewDecision {
+            review_id: "rev-slice-1".into(),
+            printer: "Creality K2 Plus 0.4 nozzle".into(),
+            filament_preset: HYPER.into(),
+            material: "PLA".into(),
+            spool: None,
+            setting: nyx_core::print3d::profiles::SettingKey::Walls,
+            from: Some(2.0.into()),
+            to: 4.0.into(),
+            accepted: true,
+            confidence: ConfidenceLevel::High,
+            model_source: "local".into(),
+            intent: Some("strong".into()),
+            at_ms: 1_000,
+            sliced_job_id: None,
+        }],
+    )
+    .unwrap();
+
+    let mut asked = request();
+    asked["overrides"] = json!({"walls": 4});
+    asked["reviewId"] = json!("rev-slice-1");
+    begin(&lab, asked).unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    let SliceState::Done { saved, .. } = done.state else {
+        panic!("{done:?}");
+    };
+    let ledger = print_ledger::load(&lab.0).unwrap();
+    assert_eq!(ledger.ai_reviews.len(), 1);
+    assert_eq!(
+        ledger.ai_reviews[0].sliced_job_id.as_deref(),
+        Some(saved.as_str())
+    );
+}

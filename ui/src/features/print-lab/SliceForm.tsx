@@ -6,6 +6,7 @@ import { needsLayout, plateReducer, RESTING, startPlate, type PlateAction, type 
 import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type SliceOverrides, type SlicerOptions } from "./sliceApi";
 import { AdvancedSettingsDrawer, SettingSource, visibleGroups, warningsElsewhere, type TypedFields } from "./AdvancedSettingsDrawer";
 import { AutoTuneCard } from "./AutoTuneCard";
+import { AutoTuneReview, type AutoTuneReviewDecisionPayload } from "./AutoTuneReview";
 import { bandSlots, bandsOf, slotCount } from "./colorBands";
 import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
@@ -141,9 +142,10 @@ export interface FormRun {
 const CHECKING_PLATE = "Checking the plate…";
 const UNSAFE = "A safety warning stops this slice. Use its fix, or change that setting.";
 
-/** Changes a waste setting from outside the form. */
+/** Changes a waste setting or cancels an in-flight AI review from outside the form. */
 export interface SliceFormHandle {
   changeWaste: (next: WasteReduction) => void;
+  cancelReview?: () => void;
 }
 
 interface PlateProps {
@@ -315,6 +317,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     () => onInputs?.({ model: source, key, waste: { flushIntoInfill, flushIntoSupport, reducePurgeVolume } }),
     [source, key, flushIntoInfill, flushIntoSupport, reducePurgeVolume, onInputs],
   );
+  const aim = useRef<{ id: number; source: string; sent: boolean; skipped?: boolean; canceled?: boolean } | null>(null);
   useImperativeHandle(handle, () => ({
     changeWaste: (to) => {
       if (live.session === null) {
@@ -330,6 +333,10 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         onWaste?.({ ...waste, reducePurgeVolume: to.reducePurgeVolume });
       }
       if (Object.keys(edits).length > 0) live.edit(edits);
+    },
+    cancelReview: () => {
+      if (aim.current) aim.current.canceled = true;
+      live.skipAiReview();
     },
   }));
 
@@ -375,13 +382,25 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   }
   const why = whyNot();
 
-  function submit() {
+  const [intentState, setIntentState] = useState<{ about: string; value: string }>({ about: source, value: "" });
+  const intent = intentState.about === source ? intentState.value : "";
+  const pendingReviewId = useRef<string | null>(null);
+
+  function updateIntent(next: string) {
+    setIntentState({ about: source, value: next });
+    live.invalidateAiReview();
+  }
+
+  function submit(overrideReviewId?: string) {
+    const revId = overrideReviewId ?? pendingReviewId.current ?? live.lastAppliedReviewId;
+    pendingReviewId.current = null;
     onSlice({
       ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
       ...(Object.keys(everything).length > 0 ? { overrides: everything } : {}),
       ...(routed ? { slots, keepSlots: true } : {}),
       ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
       ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
+      ...(revId ? { reviewId: revId } : {}),
       process,
       filaments: chosen.map((f) => ({ name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
       purpose,
@@ -391,13 +410,82 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   }
 
   const flow = run?.flow?.kind === "running" ? run.flow : null;
-  const aim = useRef<{ id: number; source: string; sent: boolean } | null>(null);
+
+  function runTuneThenReview(goalToRun: TuneGoal, onAfterTune?: () => Promise<void> | void) {
+    const exec = () => {
+      void live.tune(goalToRun).then((failed) => {
+        if (failed !== null) return;
+        void onAfterTune?.();
+        void live.startAiReview(goalToRun, intent);
+      });
+    };
+    if (live.synced) {
+      exec();
+      return;
+    }
+    void live.flushSync().then((ok) => {
+      if (ok) exec();
+    });
+  }
+
   function prepare() {
     if (!run) return;
     const id = run.onStart();
     aim.current = { id, source, sent: false };
-    void live.tune(goal).then((failed) => (failed === null ? run.onStep(id, "apply") : run.onStop(id, failed)));
+    const runTune = () => {
+      void live.tune(goal).then(async (failed) => {
+        if (failed !== null) {
+          run.onStop(id, failed);
+          return;
+        }
+        if (aim.current?.id !== id || aim.current.canceled) return;
+        run.onStep(id, "review");
+        const result = await live.startAiReview(goal, intent);
+        if (aim.current?.id !== id || aim.current.skipped || aim.current.canceled) return;
+        if (result && result.status === "proposals" && result.proposals.length > 0) {
+          // Pause before slicing so the user reviews each proposal.
+          return;
+        }
+        run.onStep(id, "apply");
+      });
+    };
+    if (live.synced) {
+      runTune();
+      return;
+    }
+    void live.flushSync().then((ok) => {
+      if (!ok) {
+        run.onStop(id, "Couldn't sync the plate settings before tuning.");
+        return;
+      }
+      if (aim.current?.id === id && !aim.current.canceled) runTune();
+    });
   }
+
+  function handleSkipReview() {
+    if (aim.current) aim.current.skipped = true;
+    live.skipAiReview();
+    if (run && flow?.step === "review") run.onStep(flow.id, "apply");
+  }
+
+  function handleSliceBaseline() {
+    if (aim.current) aim.current.skipped = true;
+    live.skipAiReview();
+    if (run && flow?.step === "review") {
+      run.onStep(flow.id, "apply");
+    } else {
+      submit();
+    }
+  }
+
+  async function handleApplyReview(payload: AutoTuneReviewDecisionPayload) {
+    const err = await live.applyAiReviewDecisions({ action: "apply", ...payload });
+    if (err === null && run && flow?.step === "review") {
+      pendingReviewId.current = payload.reviewId;
+      run.onStep(flow.id, "apply");
+    }
+  }
+
   // The tuned settings are in once the page and the app agree, some renders later.
   useEffect(() => {
     if (!run || flow?.step !== "apply") return;
@@ -506,13 +594,45 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         )}
       </Place>
 
-      <AutoTuneCard settings={settings} analysis={live.session?.analysis} tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal}
+      <AutoTuneCard
+        settings={settings}
+        analysis={live.session?.analysis}
+        tuned={live.tuned}
+        tuning={live.tuning}
+        running={flow !== null}
+        goal={goal}
         waiting={!live.synced ? "Getting the model and presets ready…" : null}
-        onTune={(to) => void live.tune(to)}>
-        {live.session && (
-          <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
-            notes={live.notes} error={live.error} onRevert={live.revert} onFix={live.fix} />
-        )}
+        intent={intent}
+        onIntentChange={updateIntent}
+        onTune={(to) => runTuneThenReview(to)}
+      >
+        <div className={live.reviewStatus !== "idle" ? "auto-tune-columns" : undefined}>
+          <AutoTuneReview
+            phase={live.reviewStatus}
+            reviewId={live.reviewResult?.reviewId}
+            modelSource={live.reviewResult?.modelSource}
+            proposals={live.reviewResult?.proposals ?? []}
+            dropped={live.reviewResult?.dropped ?? []}
+            adjusted={live.reviewResult?.adjusted ?? []}
+            blockingWarnings={warnings.filter((w) => w.severity === "block")}
+            settings={settings}
+            note={live.reviewNote}
+            mode={run && flow?.step === "review" ? "slice" : "apply"}
+            canUndo={live.canUndoReview}
+            appliedCount={live.appliedReviewCount}
+            onSkip={handleSkipReview}
+            onSliceBaseline={run ? handleSliceBaseline : undefined}
+            onApply={(payload) => void handleApplyReview(payload)}
+            onUndo={() => void live.undoAiReview()}
+            onRevertOne={(k) => void live.revertReviewSetting(k)}
+            onPin={(k, v, rId) => void live.pinSetting(k, v, rId)}
+            onUnpin={(k) => void live.unpinSetting(k)}
+          />
+          {live.session && (
+            <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
+              notes={live.notes} error={live.error} onRevert={live.revert} onFix={live.fix} />
+          )}
+        </div>
       </AutoTuneCard>
 
       <div className="simple-field">
@@ -664,7 +784,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
               Auto-Tune, Slice &amp; Prepare to Print
             </button>
           )}
-          <button type="button" className={run ? "slice-go" : "slice-go cta"} disabled={blocked || why !== null || settling || flow !== null} aria-describedby={why ? `${hintId}-why` : undefined} onClick={submit}>
+          <button type="button" className={run ? "slice-go" : "slice-go cta"} disabled={blocked || why !== null || settling || flow !== null} aria-describedby={why ? `${hintId}-why` : undefined} onClick={() => submit()}>
             {label}
           </button>
           {why ? <p className="studio-why" id={`${hintId}-why`}>{why}</p> : next}

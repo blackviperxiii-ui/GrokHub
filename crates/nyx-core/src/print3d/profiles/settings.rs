@@ -348,6 +348,28 @@ impl SettingKey {
         self.spec().label
     }
 
+    /// Display unit for numeric settings, or empty string otherwise.
+    pub fn unit(self) -> &'static str {
+        match self.spec().kind {
+            SettingKind::Number { unit, .. } => unit,
+            _ => "",
+        }
+    }
+
+    /// Settings locked from automatic AI review proposals (design edits).
+    pub fn is_locked_for_ai(self) -> bool {
+        matches!(self, Self::ColorChanges)
+    }
+
+    /// Whether the given slicer engine accepts this setting key at all.
+    pub fn supported_by_engine(self, engine: super::super::engines::EngineId) -> bool {
+        match engine {
+            super::super::engines::EngineId::PrusaSlicer
+            | super::super::engines::EngineId::CuraEngine => self.spec().every_engine,
+            _ => true,
+        }
+    }
+
     /// Whether PrusaSlicer and CuraEngine get this value too.
     pub fn carried_by_every_engine(self, value: &SettingValue) -> bool {
         let own_brim = self == Self::BrimType && matches!(value.choice(), Some("ears" | "auto"));

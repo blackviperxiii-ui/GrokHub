@@ -101,6 +101,7 @@ pub mod local_warm;
 pub mod local_worker;
 pub mod log;
 pub mod match_ask;
+pub mod online_availability;
 pub mod orchestration;
 pub mod policy;
 pub mod prefs;
@@ -4021,7 +4022,12 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", Some("xhigh"), &s, "fix the typo on line 3 of README.md"),
+                &req(
+                    "grok-4.7",
+                    Some("xhigh"),
+                    &s,
+                    "fix the typo on line 3 of README.md"
+                ),
                 "chat:default"
             )
             .as_deref(),

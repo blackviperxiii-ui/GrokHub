@@ -1,11 +1,16 @@
 import { useState } from "react";
 import type { SafetyFinding, SettingState, SettingValue } from "./sessionApi";
 
-function shown(value: SettingValue | null): string {
-  if (value === null) return "the slicer's own";
+function shown(value: SettingValue | null | undefined, unit?: string): string {
+  if (value === null || value === undefined) return "the slicer's own";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (Array.isArray(value)) return value.map((c) => `filament ${c.filament} from ${c.z} mm`).join(", ") || "none";
-  return String(value);
+  const text = String(value);
+  return unit && unit.trim() ? `${text} ${unit.trim()}` : text;
+}
+
+function hasStageDiff(s: SettingState): boolean {
+  return s.rulesValue !== undefined || s.aiReviewValue !== undefined || s.pinned === true;
 }
 
 /** What is unsafe, with the change that makes it safe one click away. */
@@ -21,7 +26,7 @@ export function SafetyWarning({ finding, onFix }: { finding: SafetyFinding; onFi
 /** A long list would push the simple settings out of view. */
 const FEW = 3;
 
-/** What the AI or the person changed and why, with a way back, and what is unsafe. */
+/** What the Rules layer, AI review, or the person changed and why, with a way back, and what is unsafe. */
 export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix }: {
   settings: SettingState[];
   warnings: SafetyFinding[];
@@ -31,7 +36,7 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
   onFix: (rule: string) => void;
 }) {
   const [all, setAll] = useState(false);
-  const changed = settings.filter((s) => s.source !== "preset");
+  const changed = settings.filter((s) => s.source !== "preset" || hasStageDiff(s));
   if (changed.length + warnings.length + notes.length === 0 && !error) return null;
   /** The person's value goes back to the AI's when there is one. */
   const undo = (s: SettingState) => onRevert([s.key], s.source === "user" && s.recommended ? "ai" : "preset");
@@ -42,15 +47,55 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
       {warnings.map((w) => <SafetyWarning key={w.rule + w.message} finding={w} onFix={onFix} />)}
       {changed.length > 0 && (
         <ul>
-          {(all ? changed : changed.slice(0, FEW)).map((s) => (
-            <li key={s.key}>
-              <span>
-                <strong>{s.label}</strong> {shown(s.value)}{" "}
-                <span className="slice-note">{s.source === "ai" ? s.why : "Set by you."}</span>
-              </span>
-              <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
-            </li>
-          ))}
+          {(all ? changed : changed.slice(0, FEW)).map((s) => {
+            if (!hasStageDiff(s)) {
+              return (
+                <li key={s.key}>
+                  <span>
+                    <strong>{s.label}</strong> {shown(s.value)}{" "}
+                    <span className="slice-note">{s.source === "ai" ? s.why : "Set by you."}</span>
+                  </span>
+                  <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
+                </li>
+              );
+            }
+            const aiText = s.aiReviewValue !== undefined ? shown(s.aiReviewValue, s.unit) : "unchanged";
+            return (
+              <li key={s.key} className="review-diff-row" data-pinned={s.pinned || undefined}>
+                <div className="review-diff-main">
+                  <div className="review-diff-head">
+                    <strong className={s.aiReviewValue !== undefined ? "review-marker-changed" : undefined}>
+                      {s.label}
+                    </strong>
+                    {s.pinned && <span className="review-pin-pill">Pinned</span>}
+                    {s.source === "user" && <span className="slice-note">Set by you.</span>}
+                  </div>
+                  <div className="review-diff-stages">
+                    <span className="review-diff-stage">
+                      <span className="review-stage-label">Preset</span>{" "}
+                      <span>{shown(s.preset, s.unit)}</span>
+                    </span>
+                    <span aria-hidden="true"> → </span>
+                    <span className="review-diff-stage">
+                      <span className="review-stage-label">Rules</span>{" "}
+                      <span>{shown(s.rulesValue ?? s.recommended?.value ?? s.value, s.unit)}</span>
+                    </span>
+                    <span aria-hidden="true"> → </span>
+                    <span className="review-diff-stage">
+                      <span className="review-stage-label">AI review</span>{" "}
+                      <span>{aiText}</span>
+                    </span>
+                  </div>
+                  {(s.aiReviewWhy || s.why) && (
+                    <span className="slice-note">
+                      {s.source === "user" ? "Set by you." : (s.aiReviewWhy ?? s.why)}
+                    </span>
+                  )}
+                </div>
+                <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
+              </li>
+            );
+          })}
         </ul>
       )}
       {changed.length > 1 && (

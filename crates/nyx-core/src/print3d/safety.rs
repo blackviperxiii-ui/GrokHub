@@ -51,7 +51,7 @@ pub enum Rule {
     ArticulatedBrim,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Severity {
     /// The job doesn't slice like this.
@@ -110,19 +110,20 @@ pub struct Job<'a> {
 }
 
 /// What a material family takes, in °C.
-struct Limits {
-    name: &'static str,
-    nozzle: (f64, f64),
-    bed: (f64, f64),
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialLimits {
+    pub name: &'static str,
+    pub nozzle: (f64, f64),
+    pub bed: (f64, f64),
 }
 
-const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> Limits {
-    Limits { name, nozzle, bed }
+const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> MaterialLimits {
+    MaterialLimits { name, nozzle, bed }
 }
 
 /// Longer names first where one starts with another. The ranges hold every
 /// preset that ships with the app and the makers' usual advice.
-const FAMILIES: [Limits; 14] = [
+const FAMILIES: [MaterialLimits; 14] = [
     limits("PLA", (180.0, 240.0), (0.0, 70.0)),
     limits("PETG", (215.0, 275.0), (50.0, 95.0)),
     limits("PET", (205.0, 320.0), (50.0, 100.0)),
@@ -139,9 +140,25 @@ const FAMILIES: [Limits; 14] = [
     limits("HIPS", (215.0, 255.0), (70.0, 115.0)),
 ];
 
-fn family(material: &str) -> Option<&'static Limits> {
-    let material = material.trim().to_ascii_uppercase();
-    FAMILIES.iter().find(|f| material.starts_with(f.name))
+fn family(material: &str) -> Option<&'static MaterialLimits> {
+    let upper = material.trim().to_ascii_uppercase();
+    if let Some(hit) = FAMILIES.iter().find(|f| upper.starts_with(f.name)) {
+        return Some(hit);
+    }
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    FAMILIES.iter().find(|f| {
+        tokens
+            .iter()
+            .any(|tok| *tok == f.name || tok.starts_with(f.name))
+    })
+}
+
+/// Shared material temperature limits for both safety checks and the AI review guard.
+pub fn material_family_limits(material: &str) -> Option<MaterialLimits> {
+    family(material).copied()
 }
 
 /// Whether a material is too soft for a CFS and for the calibration lines.
@@ -210,6 +227,11 @@ pub fn correct_presets(profiles: &mut ResolvedProfiles) {
 
 fn needs_cool_chamber(material: &str) -> bool {
     family(material).is_some_and(|f| matches!(f.name, "PLA" | "PETG"))
+}
+
+/// Shared check for materials that soften/clog in a heated chamber (> COOL_CHAMBER °C).
+pub fn material_needs_cool_chamber(material: &str) -> bool {
+    needs_cool_chamber(material)
 }
 
 /// Why a job can't slice, when something has to change first.
@@ -379,7 +401,7 @@ impl Job<'_> {
                 fix: None,
             });
         };
-        let known: Vec<(usize, &Limits)> = presets
+        let known: Vec<(usize, &MaterialLimits)> = presets
             .iter()
             .enumerate()
             .filter_map(|(n, m)| Some((n, family(m)?)))

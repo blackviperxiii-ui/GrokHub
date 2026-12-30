@@ -9,6 +9,9 @@ const GOAL_WORDS: Record<TuneGoal, string> = {
   strength: "a strong part",
 };
 
+const INTENT_CHIPS = ["Strong", "Fast", "Pretty"] as const;
+const MAX_INTENT_CHARS = 160;
+
 function listed(parts: string[]): string {
   return parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
@@ -51,8 +54,20 @@ export function articulatedWords(shape: ModelAnalysis, settings: SettingState[])
   return `This model has ${islands} parts that need to move, so the brim stays off. The smallest first-layer gap is ${gapWords}. A brim would fill those gaps and glue them together.`;
 }
 
-/** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, analysis, tuned, tuning, running = false, goal, waiting, onTune, children }: {
+/** One click for a good setup, optional intent, and what the AI looked at and chose. */
+export function AutoTuneCard({
+  settings,
+  analysis,
+  tuned,
+  tuning,
+  running = false,
+  goal,
+  waiting,
+  intent,
+  onIntentChange,
+  onTune,
+  children,
+}: {
   settings: SettingState[];
   analysis?: ModelAnalysis;
   tuned: TuneReport | null;
@@ -62,16 +77,56 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, running = fals
   goal: TuneGoal;
   /** Why it can't tune yet. */
   waiting: string | null;
+  /** Optional free-text intent for the AI review pass (max 160 chars). */
+  intent?: string;
+  onIntentChange?: (value: string) => void;
   onTune: (goal: TuneGoal) => void;
-  /** The changes and warnings, one by one. */
+  /** The review panel, changes and warnings, one by one. */
   children?: ReactNode;
 }) {
   const id = useId();
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
-      <button type="button" className="auto-tune-go" disabled={tuning || running || waiting !== null}
-        aria-describedby={`${id}-summary`} onClick={() => onTune(goal)}>
+      {onIntentChange && (
+        <div className="auto-tune-intent">
+          <label className="sr-only" htmlFor={`${id}-intent`}>
+            Optional print intent for AI review
+          </label>
+          <input
+            id={`${id}-intent`}
+            type="text"
+            maxLength={MAX_INTENT_CHARS}
+            value={intent ?? ""}
+            placeholder="Optional: strong, fast, pretty…"
+            onChange={(event) => onIntentChange(event.target.value.slice(0, MAX_INTENT_CHARS))}
+          />
+          <div className="auto-tune-intent-chips" role="group" aria-label="Quick print intents">
+            {INTENT_CHIPS.map((chip) => {
+              const lower = chip.toLowerCase();
+              const active = (intent ?? "").trim().toLowerCase() === lower;
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  className="chip"
+                  aria-pressed={active}
+                  onClick={() => onIntentChange(active ? "" : lower)}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <button
+        type="button"
+        className="auto-tune-go"
+        disabled={tuning || running || waiting !== null}
+        aria-describedby={`${id}-summary`}
+        onClick={() => onTune(goal)}
+      >
         <Sparkles size={16} aria-hidden="true" />
         {tuning ? "Measuring your model…" : "Auto-Tune for Best Print"}
       </button>
@@ -79,8 +134,14 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, running = fals
         {analysis && <p>{measuredWords(analysis)}</p>}
         {moving && <p>{moving}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
-        {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
-        {tuned?.adjusted.map((text) => <p key={text}>{text}</p>)}
+        {tuned?.learned?.map((text) => (
+          <p key={text} className="auto-tune-learned">
+            {text}
+          </p>
+        ))}
+        {tuned?.adjusted.map((text) => (
+          <p key={text}>{text}</p>
+        ))}
       </div>
       {children}
     </section>

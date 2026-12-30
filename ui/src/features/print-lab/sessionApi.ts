@@ -31,13 +31,83 @@ export interface SettingState {
   key: string;
   label: string;
   group: string;
+  unit?: string;
   value: SettingValue | null;
   source: "preset" | "ai" | "user";
   why?: string;
   preset?: SettingValue;
+  rulesValue?: SettingValue;
+  aiReviewValue?: SettingValue;
+  aiReviewWhy?: string;
   /** The AI's value under one the person set. */
   recommended?: { value: SettingValue; why: string };
+  pinned?: boolean;
 }
+
+export type ConfidenceLevel = "low" | "medium" | "high";
+export type ReviewModelSource = "local" | "online";
+export type ProposalDecision = "undecided" | "accepted" | "rejected";
+
+export interface AiReviewProposal {
+  key: string;
+  label: string;
+  unit: string;
+  from: SettingValue | null;
+  value: SettingValue;
+  originalValue?: SettingValue;
+  clamped?: boolean;
+  clampNote?: string;
+  reason: string;
+  confidence: ConfidenceLevel | number;
+  source: string;
+}
+
+export interface AiReviewDropped {
+  key: string;
+  reason: string;
+}
+
+export type ReviewOutcomeStatus = "proposals" | "looksGood" | "allDropped" | "fallback" | "skipped";
+
+export interface AutoTuneReviewResult {
+  reviewId: string;
+  fingerprint: string;
+  status: ReviewOutcomeStatus;
+  modelSource?: ReviewModelSource;
+  verdict?: "changes" | "looks_good";
+  proposals: AiReviewProposal[];
+  dropped: AiReviewDropped[];
+  adjusted: string[];
+  errorCategory?: string;
+  cpuOnly: boolean;
+  softBudgetMs: number;
+  hardBudgetMs: number;
+  escalated: boolean;
+}
+
+export interface AiReviewReply {
+  review: AutoTuneReviewResult;
+  state: SlicerSession;
+  stale: boolean;
+}
+
+export interface AiReviewStatusEvent {
+  status: "reviewing" | "escalating";
+}
+
+export type AiReviewDecideRequest =
+  | {
+      action: "apply";
+      reviewId: string;
+      acceptedKeys: string[];
+      rejectedKeys: string[];
+      pinKeys: string[];
+      unpinKeys: string[];
+    }
+  | { action: "undo" }
+  | { action: "revertOne"; key: string }
+  | { action: "pin"; key: string; value: SettingValue; reviewId?: string }
+  | { action: "unpin"; key: string };
 
 export interface SafetyFinding {
   rule: string;
@@ -126,9 +196,32 @@ export function sessionEdit(edits: Record<string, SettingValue | null>): Promise
   return call<SessionReply>("print_lab_session_edit", { edits });
 }
 
-/** Measure the plate and put the AI's settings in. What the person set stays. */
+/** Measure the plate and put the rules settings in. What the person set stays. */
 export function sessionTune(goal: TuneGoal): Promise<SessionReply> {
   return call<SessionReply>("print_lab_session_tune", { goal });
+}
+
+/** Run the local-first AI pre-slice review pass over the rules baseline. */
+export function sessionAiReview(goal: TuneGoal, intent?: string): Promise<AiReviewReply> {
+  return call<AiReviewReply>("print_lab_session_ai_review", {
+    goal,
+    intent: intent?.trim() ? intent.trim() : null,
+  });
+}
+
+/** Commit accept/reject/pin choices, undo the last apply, or revert one setting. */
+export function sessionAiReviewDecide(decision: AiReviewDecideRequest): Promise<SessionReply> {
+  return call<SessionReply>("print_lab_session_ai_review_decide", { decision });
+}
+
+/** Cancel an in-flight AI review and discard staged proposals. */
+export function sessionAiReviewCancel(): Promise<void> {
+  return call<void>("print_lab_session_ai_review_cancel", {});
+}
+
+/** Hear live status updates (`reviewing` / `escalating`) while an AI review runs. */
+export function onAiReviewStatus(handler: (event: AiReviewStatusEvent) => void): Promise<() => void> {
+  return subscribe<AiReviewStatusEvent>("print-lab://ai-review-status", handler);
 }
 
 /** Says which tab is open, so the AI knows what the person looks at. */
