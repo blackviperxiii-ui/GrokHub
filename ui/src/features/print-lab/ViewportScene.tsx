@@ -181,10 +181,11 @@ export function faceDirections(object: THREE.Object3D): { normal: Vec3; area: nu
 }
 
 /** Turn the model so the given world-space face normal points down, and put it on the bed. */
-export function layOnFace(pose: ModelPose, normal: Vec3): ModelPose {
+export function layOnFace(pose: ModelPose, normal: Vec3, turnOnBed = false): ModelPose {
   const n = new THREE.Vector3(...normal);
   if (n.lengthSq() === 0) return pose;
   const turn = new THREE.Quaternion().setFromUnitVectors(n.normalize(), new THREE.Vector3(0, 0, -1));
+  if (turnOnBed) turn.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2));
   const current = new THREE.Quaternion().setFromEuler(new THREE.Euler(pose.rx, pose.ry, pose.rz));
   const euler = new THREE.Euler().setFromQuaternion(turn.multiply(current), "XYZ");
   return {

@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::super::profiles::{BuildVolume, ResolvedProfiles};
+use super::super::engines::EngineId;
+use super::super::profiles::{engine_keys, BuildVolume, ResolvedProfiles, SettingKey as K};
 use super::{invalid, SliceError};
 
 /// The presets of a job with one filament.
@@ -196,16 +197,68 @@ impl<'a> Settings<'a> {
             .filter(|w| *w > 0.0)
     }
 
-    /// The G-code that sets the filament's pressure advance on this printer.
-    pub fn pressure_advance(&self) -> Option<String> {
-        if !self.on("enable_pressure_advance") {
-            return None;
+    /// Emit settings shared between the two single-filament engines. Keep
+    /// measured percentages in the profiles until this last conversion.
+    pub fn translated(&self, id: EngineId, mut set: impl FnMut(&str, String)) {
+        let mut write = |key, value: String| {
+            for &name in engine_keys::keys(id, key).unwrap_or_default() {
+                set(name, value.clone());
+            }
+        };
+        let cura = id == EngineId::CuraEngine;
+        let number = |key: K, default| {
+            key.spec()
+                .profile_key()
+                .and_then(|name| self.number(name))
+                .unwrap_or(default)
+        };
+        let ratio_unit = if cura { 100.0 } else { 1.0 };
+        write(K::FlowRatio, plain(number(K::FlowRatio, 1.0) * ratio_unit));
+        write(
+            K::BridgeFlow,
+            plain(number(K::BridgeFlow, 1.0) * ratio_unit),
+        );
+        write(K::BridgeSpeed, plain(self.speed("bridge_speed", 50.0)));
+        write(
+            K::BridgeFan,
+            plain(number(
+                K::BridgeFan,
+                self.number("fan_max_speed").unwrap_or(100.0),
+            )),
+        );
+        write(K::MinLayerTime, plain(number(K::MinLayerTime, 5.0).round()));
+        for key in [K::FilamentShrink, K::FilamentShrinkZ] {
+            if let Some(converted) = key
+                .spec()
+                .profile_key()
+                .and_then(|name| self.text(name))
+                .and_then(|t| t.trim().trim_end_matches('%').parse().ok())
+                .and_then(|size| engine_keys::shrinkage(id, size).ok())
+            {
+                write(key, plain(converted));
+            }
         }
-        let advance = self.number("pressure_advance")?;
-        Some(match self.text("gcode_flavor").as_deref() {
-            Some("klipper") => format!("SET_PRESSURE_ADVANCE ADVANCE={advance}"),
-            _ => format!("M900 K{advance}"),
-        })
+        let on_plate = self.on("support_on_build_plate_only");
+        if cura {
+            if self.on("enable_support") {
+                write(
+                    K::SupportOnBuildPlateOnly,
+                    if on_plate { "buildplate" } else { "everywhere" }.into(),
+                );
+            }
+        } else {
+            write(K::SupportOnBuildPlateOnly, u8::from(on_plate).to_string());
+            write(
+                K::AvoidCrossingWalls,
+                u8::from(self.on("reduce_crossing_wall")).to_string(),
+            );
+            write(
+                K::WallGenerator,
+                self.text("wall_generator")
+                    .filter(|w| w == "arachne")
+                    .unwrap_or("classic".into()),
+            );
+        }
     }
 
     /// Everything the presets set, for the templates to look up.

@@ -52,7 +52,7 @@ export function articulatedWords(shape: ModelAnalysis, settings: SettingState[])
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, onTune, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, onTune, onOrient, onUndoOrientation, children }: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -68,6 +68,8 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   /** The app doesn't know what is picked now, so a tune would be about something else. */
   syncing: boolean;
   onTune: (goal: TuneGoal) => void;
+  onOrient?: () => void;
+  onUndoOrientation?: () => void;
   /** The changes and warnings, one by one. */
   children?: ReactNode;
 }) {
@@ -77,6 +79,8 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   const waiting = !syncing ? null
     : measuring ? "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile."
     : "Syncing the plate and presets…";
+  const suggestion = analysis && !analysis.joints.printInPlace && !analysis.joints.articulated
+    && analysis.overhangs.unsupportedAreaMm2 > 100 ? analysis.overhangs.orientation : undefined;
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
@@ -94,6 +98,19 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
         {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
         {tuned?.adjusted.map((text) => <p key={text}>{text}</p>)}
       </div>
+      {onUndoOrientation ? (
+        <button type="button" className="orient-action" disabled={running || tuning} onClick={onUndoOrientation}>
+          Undo orientation
+        </button>
+      ) : onOrient && suggestion && suggestion.reductionPct >= 40 && !waiting && (
+        <div className="orient-suggestion">
+          <button type="button" className="orient-action" disabled={running || tuning}
+            aria-describedby={`${id}-orient`} onClick={onOrient}>
+            Orient for fewer supports
+          </button>
+          <span className="slice-note" id={`${id}-orient`}>{Math.round(suggestion.reductionPct)}% less unsupported area</span>
+        </div>
+      )}
       {children}
     </section>
   );

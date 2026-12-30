@@ -105,6 +105,53 @@ describe("FilamentTab", () => {
     });
   });
 
+  it("saves measured values by nozzle without weighing the spool again", async () => {
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Edit Creality Hyper PLA" }));
+    const form = within(screen.getByRole("form", { name: "Edit spool" }));
+    await user.click(form.getByText("Calibration measurements (optional)"));
+    const diameter = form.getByLabelText("Nozzle diameter (mm)");
+    await user.type(diameter, "0.4");
+    await user.type(form.getByLabelText("Measured pressure advance (s)"), "0.032");
+    await user.type(form.getByLabelText("Flow ratio"), "0.98");
+    await user.type(form.getByLabelText("Max volumetric flow (mm³/s)"), "16");
+    await user.type(form.getByLabelText("Measured size (% of designed size)"), "99");
+    await user.clear(diameter);
+    await user.type(diameter, "0.6");
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(null);
+    await user.click(form.getByRole("button", { name: "0.4 mm" }));
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(0.98);
+    await user.click(form.getByRole("button", { name: "Save" }));
+    const [edit] = vi.mocked(ledgerApi.saveSpool).mock.calls[0];
+    expect(edit.grams).toBeUndefined();
+    expect(edit.measurements).toEqual([{
+      printer: "K2", material: "PLA", nozzle: 0.4, pressureAdvance: 0.032, flowRatio: 0.98,
+      maxVolumetricSpeed: 16, shrinkagePct: 99,
+    }]);
+  });
+
+  it("shows unitless measurements for correction and clears only the selected pair", async () => {
+    vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({ spools: [{
+      ...RED, calibrations: [
+        { printer: "K2", nozzle: 0.4, material: "PLA", flowRatio: 1.01, shrinkagePct: 1, measuredAtMs: 5 },
+        { printer: "K2", nozzle: 0.6, material: "PLA", flowRatio: 1.02, measuredAtMs: 6 },
+      ],
+    }], resins: [] });
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Edit Creality Hyper PLA" }));
+    const form = within(screen.getByRole("form", { name: "Edit spool" }));
+    await user.click(form.getByText("Calibration measurements (optional)"));
+    expect(form.getByText(/Unknown size units.*XY 1/)).toBeVisible();
+    expect(form.getByLabelText("Measured size (% of designed size)")).toHaveValue(null);
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(1.01);
+    await user.click(form.getByRole("button", { name: "Clear measurements" }));
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(null);
+    await user.click(form.getByRole("button", { name: "Save" }));
+    expect(ledgerApi.saveSpool).toHaveBeenCalledWith(expect.objectContaining({
+      id: RED.id, measurements: [{ printer: "K2", material: "PLA", nozzle: 0.4 }],
+    }));
+  });
+
   it("shows an RFID mismatch and takes the RFID weight on request", async () => {
     const user = await open();
     const card = within(screen.getByRole("listitem", { name: "Creality Hyper PLA" }));

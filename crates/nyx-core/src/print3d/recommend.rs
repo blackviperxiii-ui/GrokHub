@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::model_analysis::BRIDGE_MM;
 use super::profiles::{brim_by_default, SettingKey, SettingValue};
 use super::safety::{is_soft, Job};
 
@@ -107,6 +108,11 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
     let nozzle = job.profiles.nozzle();
     let materials = job.profiles.materials();
     let soft = materials.iter().any(|m| is_soft(m));
+    let close_fit = job.analysis.is_some_and(|a| {
+        a.joints.print_in_place
+            || a.joints.articulated
+            || a.joints.tightest_gap_mm.is_some_and(|gap| gap < 0.4)
+    });
     match goal {
         Goal::Balanced => {
             p.set(
@@ -126,11 +132,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
                 80.0,
                 "A slower outer wall rings less at corners.",
             );
-            p.set(
-                K::WallOrder,
-                "innerOuterInner",
-                "The outer wall rests on an inner one and still lands before the last, which keeps it smooth and true to size.",
-            );
+            if !close_fit {
+                p.set(
+                    K::WallOrder,
+                    "innerOuterInner",
+                    "The outer wall rests on an inner one and still lands before the last, which keeps it smooth and true to size.",
+                );
+            }
             p.set(
                 K::Seam,
                 "aligned",
@@ -178,21 +186,32 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             p.at_least(K::BottomLayers, 5.0, "More bottom layers stiffen the base.");
         }
     }
+    if soft
+        || materials
+            .iter()
+            .any(|m| m.to_ascii_uppercase().contains("PETG"))
+    {
+        p.set(
+            K::AvoidCrossingWalls,
+            true,
+            "Keeping travel moves inside walls reduces visible strings.",
+        );
+    }
     if soft {
         p.at_most(
             K::OuterWallSpeed,
             30.0,
-            "TPU stretches in the extruder when it is pushed fast.",
+            "Soft filament stretches in the extruder when pushed fast.",
         );
         p.at_most(
             K::InnerWallSpeed,
             40.0,
-            "TPU stretches in the extruder when it is pushed fast.",
+            "Soft filament stretches in the extruder when pushed fast.",
         );
         p.set(
             K::Calibration,
             false,
-            "Calibration lines smear in TPU, so the numbers they give are wrong.",
+            "Soft filament can smear the calibration lines and distort the measurement.",
         );
     }
     if materials.len() > 1 {
@@ -225,6 +244,52 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
     let Some(a) = job.analysis else {
         return;
     };
+    if close_fit {
+        p.set(
+            K::SupportOnBuildPlateOnly,
+            true,
+            "Starting supports on the plate keeps them out of moving joints.",
+        );
+        if p.now(K::WallOrder)
+            .is_some_and(|order| order.choice() == Some("innerOuter"))
+        {
+            p.set(
+                K::PreciseOuterWall,
+                true,
+                "With inner walls first, a precise outer wall helps preserve joint clearance.",
+            );
+        }
+    }
+    if goal == Goal::Quality && !soft && !close_fit && a.sloped_top_area_mm2 > 0.0 {
+        p.set(
+            K::ScarfSeam,
+            "external",
+            "A tapered seam makes the join less visible on curved surfaces.",
+        );
+    }
+    if a.bridges.longest_mm > BRIDGE_MM {
+        p.at_most(
+            K::BridgeSpeed,
+            25.0,
+            &format!(
+                "A slower crossing helps anchor the {:.1} mm bridge.",
+                a.bridges.longest_mm
+            ),
+        );
+        if materials.iter().any(|m| brim_by_default(m)) {
+            p.at_most(
+                K::BridgeFan,
+                30.0,
+                "Limit bridge cooling to prevent layers from splitting.",
+            );
+        } else {
+            p.at_least(
+                K::BridgeFan,
+                80.0,
+                "Extra cooling helps long spans set before they sag.",
+            );
+        }
+    }
     if a.overhangs.area_mm2 > 0.0 {
         p.set(
             K::OverhangSlowdown,
@@ -273,6 +338,18 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
         );
     }
     let narrow = a.thin.thinnest_wall_mm.is_some_and(|w| w < nozzle * 3.0);
+    if narrow || a.thin.thinnest_pin_mm.is_some() {
+        p.set(
+            K::WallGenerator,
+            "arachne",
+            "Variable line widths help the nozzle follow thin walls and pins.",
+        );
+        p.at_least(
+            K::MinLayerTime,
+            10.0,
+            "Give small layers time to cool before the next pass.",
+        );
+    }
     if let Some(wall) = a.thin.thinnest_wall_mm.filter(|_| narrow) {
         p.at_most(
             K::OuterWallSpeed,
@@ -311,13 +388,6 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
                     "This model has {islands} parts that need to move, so I left the brim off. A brim would fill the {gap_words} gaps and glue them together."
                 ),
             );
-            if !soft && job.capabilities.has_calibration_toggle {
-                p.set(
-                    K::Calibration,
-                    true,
-                    "Calibration stays on so the first layer keeps the size those gaps need.",
-                );
-            }
         }
     } else if let Some(gap) = a.joints.tightest_gap_mm {
         p.at_least(

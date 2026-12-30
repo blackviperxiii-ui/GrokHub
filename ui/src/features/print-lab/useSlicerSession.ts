@@ -144,6 +144,7 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
         return reply;
       }).finally(() => setTuning(false)));
     }, [start]),
+    pin: useCallback((key: string, value: SettingValue | null) => send(() => sessionEdit({ [key]: value }, key)), [send]),
     edit: useCallback((edits: Record<string, SettingValue | null>) => send(() => sessionEdit(edits)), [send]),
     revert: useCallback((keys: string[] | null, to: "ai" | "preset") => send(() => sessionRevert(keys, to)), [send]),
     fix: useCallback((rule: string) => send(() => sessionFix(rule)), [send]),

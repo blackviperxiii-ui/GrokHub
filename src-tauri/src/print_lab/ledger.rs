@@ -236,10 +236,20 @@ pub(crate) async fn print_lab_filament(state: State<'_, ShellState>) -> Result<L
 pub(crate) async fn print_lab_save_spool(
     state: State<'_, ShellState>,
     spool: SpoolEdit,
+    measurements: Option<Vec<ledger::Calibration>>,
 ) -> Result<(), String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || ledger::save_spool(&dir, spool, nyx_core::now_ms()).map(drop)).await?
+    off_main(move || {
+        ledger::save_spool_with_measurements(
+            &dir,
+            spool,
+            measurements.unwrap_or_default(),
+            nyx_core::now_ms(),
+        )
+        .map(drop)
+    })
+    .await?
 }
 
 #[tauri::command]

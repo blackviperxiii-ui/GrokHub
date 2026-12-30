@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::{Fleet, SelfTest};
 
+pub mod engine_keys;
 mod overrides;
 mod settings;
 mod tuning;
@@ -580,7 +581,15 @@ impl ProfileRegistry {
                 .next()
                 .ok_or_else(|| format!("Missing material type for {name}"))?;
             types.push(material);
-            resolved.push(f.clone());
+            // Stored defaults have no measurement provenance, even when enabled upstream.
+            let mut clean = f.clone();
+            clean.remove("pressure_advance");
+            clean.remove("enable_pressure_advance");
+            if strings(&clean, "filament_notes").any(|note| note == crate::creality::MANUAL_PA_NOTE)
+            {
+                clean.remove("filament_notes");
+            }
+            resolved.push(clean);
         }
         Ok(ResolvedProfiles {
             machine: m.clone(),

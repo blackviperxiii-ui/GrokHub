@@ -11,6 +11,7 @@ import { PlateScene, type SceneItem } from "./PlateScene";
 import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type PlateAction, type PlateItem, type PlateState } from "./plateState";
 import { NumberField } from "./PlateTools";
 import { PreviewBoundary } from "./PreviewBoundary";
+import type { Orientation } from "./sessionApi";
 import type { PlacedModel } from "./sliceApi";
 import { zonesOf, type ColorBand } from "./colorBands";
 import { filamentColor } from "./slotMapping";
@@ -24,6 +25,12 @@ export type PlateReport =
   | { kind: "loading" }
   | { kind: "blocked"; reason: string }
   | { kind: "ready"; layout: PlacedModel[] };
+
+export interface OrientationPreview {
+  suggestion: Orientation;
+  before: ModelPose;
+  after: ModelPose;
+}
 
 type Tool = "move" | "rotate" | "scale" | "face";
 const TOOLS: { id: Tool; label: string }[] = [
@@ -96,7 +103,7 @@ function mm(height: number): string {
   return String(Math.round(height * 100) / 100);
 }
 
-export function SlicePlate({ plate, dispatch, models, volume, filaments, colors, bands, onReport, onReset }: {
+export function SlicePlate({ plate, dispatch, models, volume, filaments, colors, bands, onReport, onReset, orientation, onPreview }: {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
   models: ModelFile[];
@@ -108,6 +115,8 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, colors,
   /** Where the print changes filament on the way up. */
   bands: ColorBand[];
   onReport: (report: PlateReport) => void;
+  orientation?: Orientation;
+  onPreview?: (preview: OrientationPreview | null) => void;
   /** Puts the plate back as the file has it. Left out when it already is. */
   onReset?: () => void;
 }) {
@@ -128,6 +137,23 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, colors,
     const box = footprint(object, item.pose, volume);
     return [{ item, object, box, verdict: checkBounds(box, volume) }];
   }), [plate.items, objects, volume]);
+
+  // Validate against the actual preview, including saved 3MF bed offsets.
+  // Keep the user's XY position where possible, otherwise center the model.
+  const single = placed.length === 1 && plate.items.length === 1 ? placed[0] : undefined;
+  const object = single?.object;
+  const before = single?.item.pose;
+  const preview = useMemo<OrientationPreview | null>(() => {
+    if (!object || !before || !orientation) return null;
+    let after = layOnFace(before, orientation.normal, orientation.turnOnBed);
+    const box = footprint(object, after, volume);
+    if (checkBounds(box, volume) === "off-bed") {
+      after = moved(after, -(box.min[0] + box.max[0]) / 2, -(box.min[1] + box.max[1]) / 2);
+    }
+    return checkBounds(footprint(object, after, volume), volume) === "fits"
+      ? { suggestion: orientation, before, after } : null;
+  }, [object, before, orientation, volume]);
+  useEffect(() => onPreview?.(preview), [onPreview, preview]);
 
   const many = filaments.length > 1;
   const brings = placed.some(({ item }) => {

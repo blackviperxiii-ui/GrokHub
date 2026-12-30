@@ -3,6 +3,8 @@
 //! the AI's over it, and the person's over both. What the person set stays
 //! until they say otherwise, and undoing it uncovers what lies below.
 
+mod memory;
+pub use memory::{calibrated_tune, Recall};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -40,6 +42,7 @@ pub struct SessionFilament {
     /// The filament preset.
     pub name: String,
     pub pressure_advance: Option<f64>,
+    pub spool_id: Option<String>,
     /// `A1`, `Extruder 1` or [`SIDE_SPOOL`].
     pub slot: Option<String>,
     /// The material the printer reports there.
@@ -114,6 +117,10 @@ pub struct SlicerSessionState {
     pub warnings: Vec<Finding>,
     pub capabilities: Capabilities,
     pub analysis: Option<ModelAnalysis>,
+    pub recall: Recall,
+    pub pins: Vec<SettingKey>,
+    pub invalid_pins: BTreeMap<SettingKey, String>,
+    pub save_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis_error: Option<String>,
 }
@@ -204,6 +211,12 @@ pub struct Session {
     picked: bool,
     /// How prints with each filament turned out, as of the last tune.
     past: Vec<PastPrints>,
+    skipped: Vec<String>,
+    ledger: std::sync::Arc<Ledger>,
+    ledger_error: Option<String>,
+    pins: BTreeMap<SettingKey, SettingValue>,
+    invalid: BTreeMap<SettingKey, String>,
+    save_error: Option<String>,
 }
 
 /// The most filaments one job takes.
@@ -246,6 +259,10 @@ impl Session {
 
     /// The presets and their tuning, with nothing changed over them.
     fn base(&self, registry: &ProfileRegistry) -> Result<ResolvedProfiles, String> {
+        self.resolved(registry).map(|(base, _)| base)
+    }
+
+    fn resolved(&self, registry: &ProfileRegistry) -> Result<(ResolvedProfiles, Recall), String> {
         let s = &self.selection;
         let names: Vec<&str> = s.filaments.iter().map(|f| f.name.as_str()).collect();
         let process = (!s.process.is_empty()).then_some(s.process.as_str());
@@ -256,11 +273,17 @@ impl Session {
             brim: s.brim,
             waste: s.waste,
         };
-        let advance: Vec<Option<f64>> = s.filaments.iter().map(|f| f.pressure_advance).collect();
-        base.tune(tuning, &advance)?;
+        let recall = calibrated_tune(
+            &mut base,
+            tuning,
+            self.engine.unwrap_or(EngineId::OrcaSlicer),
+            s.printer.as_deref(),
+            &s.filaments,
+            &self.ledger,
+        )?;
         safety::correct_presets(&mut base);
         base.override_settings(&s.preset_settings)?;
-        Ok(base)
+        Ok((base, recall))
     }
 
     /// The presets with every layer over them, as they would slice.
@@ -272,8 +295,7 @@ impl Session {
             .collect();
         chosen.extend(self.user.iter().map(|(k, v)| (*k, v.clone())));
         // The printer skips calibration for a file with a measured value.
-        let filaments = &self.selection.filaments;
-        if filaments.iter().any(|f| f.pressure_advance.is_some()) {
+        if (0..base.filaments.len()).any(|index| base.measured_pa(index)) {
             chosen.remove(&SettingKey::Calibration);
         }
         let mut profiles = base.clone();
@@ -297,7 +319,13 @@ impl Session {
 
     /// Look up how prints with these filaments turned out, for the next tune.
     pub fn remember(&mut self, registry: &ProfileRegistry, ledger: &Ledger) {
+        self.ledger = std::sync::Arc::new(ledger.clone());
+        self.refresh_past(registry);
+    }
+
+    fn refresh_past(&mut self, registry: &ProfileRegistry) {
         let s = &self.selection;
+        let ledger = &self.ledger;
         let past = |f: &SessionFilament| {
             let slot = f.slot.as_deref().and_then(|s| safety::cfs_slot(s, true));
             let loaded = f.loaded.as_deref().filter(|m| !m.trim().is_empty());
@@ -324,7 +352,7 @@ impl Session {
         while self.selection.filaments.len() < wanted.min(MAX_FILAMENTS) {
             self.selection.filaments.push(SessionFilament {
                 name: last.name.clone(),
-                pressure_advance: last.pressure_advance,
+                pressure_advance: None,
                 ..SessionFilament::default()
             });
         }
@@ -361,28 +389,35 @@ impl Session {
                 next.filaments.extend(more);
             }
         }
-        let materials = |s: &Selection| -> Vec<Option<String>> {
-            s.filaments
-                .iter()
-                .map(|f| registry.material(&f.name).map(Into::into))
-                .collect()
-        };
-        let models = |s: &Selection| -> Vec<String> {
-            if s.plate.is_empty() {
-                s.model.iter().cloned().collect()
-            } else {
-                s.plate.iter().map(|p| p.model.clone()).collect()
-            }
-        };
         let before = &self.selection;
         let same_job = before.machine == next.machine
-            && models(before) == models(&next)
-            && materials(before) == materials(&next);
+            && before.printer == next.printer
+            && before.plate == next.plate
+            && before.filaments == next.filaments
+            && before.model == next.model;
         let mut changed = self.clone();
         changed.selection = next;
         changed.picked = true;
+        if self.scope() != changed.scope() {
+            for key in self.pins.keys() {
+                changed.user.remove(key);
+            }
+            changed.pins = changed
+                .scope()
+                .map(|(model, printer)| changed.ledger.pins(&model, &printer))
+                .unwrap_or_default();
+            changed.save_error = None;
+        }
         if !same_job {
             changed.ai.clear();
+            changed.skipped.clear();
+            changed.past.clear();
+            if before.plate != changed.selection.plate
+                || before.model != changed.selection.model
+                || before.machine != changed.selection.machine
+            {
+                changed.measured = None;
+            }
         }
         let base = changed.base(registry)?;
         let mut dropped = Vec::new();
@@ -398,6 +433,10 @@ impl Session {
             .retain(|key, pick| base.check_setting(*key, &pick.value).is_ok());
         let has_cfs = registry.capabilities(&changed.selection.machine)?.has_cfs;
         changed.keep_soft_filaments_out(registry, has_cfs);
+        changed.invalid.clear();
+        if !changed.pins.is_empty() {
+            changed.restore(registry)?;
+        }
         *self = changed;
         Ok(dropped)
     }
@@ -517,6 +556,11 @@ impl Session {
             let bands = next.ai.remove_entry(&SettingKey::ColorChanges);
             next.ai = recommend(request.goal.unwrap_or_default(), &job);
             next.ai.extend(bands);
+            next.skipped = next
+                .ai
+                .iter()
+                .filter_map(|(key, pick)| self.check_engine(*key, &pick.value).err())
+                .collect();
             next.ai
                 .retain(|key, pick| self.check_engine(*key, &pick.value).is_ok());
         }
@@ -527,6 +571,15 @@ impl Session {
             }
             base.check_setting(key, &value)?;
             self.check_engine(key, &value)?;
+            if key == SettingKey::Calibration
+                && !value.is_on()
+                && base.self_test() == crate::creality::SelfTest::On
+            {
+                reply
+                    .adjusted
+                    .push("Printer calibration stays on unless you turn it off.".into());
+                continue;
+            }
             next.ai.insert(
                 key,
                 Pick {
@@ -536,7 +589,9 @@ impl Session {
             );
         }
         for key in &request.change_pinned {
-            next.user.remove(key);
+            if !next.pins.contains_key(key) {
+                next.user.remove(key);
+            }
         }
         // A fix can call for another, such as an interface for new supports.
         for _ in 0..4 {
@@ -568,6 +623,10 @@ impl Session {
             next.ai = ai;
             next.ai
                 .retain(|key, pick| self.check_engine(*key, &pick.value).is_ok());
+        }
+        let order = next.effective(&base)?.setting(SettingKey::WallOrder);
+        if order.as_ref().and_then(SettingValue::choice) != Some("innerOuter") {
+            next.ai.remove(&SettingKey::PreciseOuterWall);
         }
         let after = next.effective(&base)?;
         reply.warnings = next.check(registry, &base)?;
@@ -701,7 +760,13 @@ impl Session {
     }
 
     pub fn state(&self, registry: &ProfileRegistry) -> Result<SlicerSessionState, String> {
-        let base = self.base(registry)?;
+        let (base, mut recall) = self.resolved(registry)?;
+        recall.skipped.extend(self.skipped.clone());
+        if let Some(why) = &self.ledger_error {
+            recall
+                .skipped
+                .push(format!("{why} Saved measurements are unavailable."));
+        }
         let now = self.effective(&base)?;
         let settings = SETTINGS
             .iter()
@@ -728,6 +793,10 @@ impl Session {
             .collect();
         Ok(SlicerSessionState {
             revision: self.revision,
+            pins: self.pins.keys().copied().collect(),
+            invalid_pins: self.invalid.clone(),
+            save_error: self.save_error.clone(),
+            recall,
             active_tab: self.active_tab.clone(),
             selection: self.selection.clone(),
             settings,
@@ -797,15 +866,7 @@ impl Session {
 /// Whether a slicer gets a setting from Print Lab at all. PrusaSlicer and
 /// CuraEngine take the common ones only.
 pub fn engine_takes(id: EngineId, key: SettingKey, value: &SettingValue) -> Result<(), String> {
-    let simple = matches!(id, EngineId::PrusaSlicer | EngineId::CuraEngine);
-    if simple && !key.carried_by_every_engine(value) {
-        return Err(format!(
-            "{} doesn't take {} from Print Lab. Choose OrcaSlicer, Creality Print or Bambu Studio in Settings to use it.",
-            engines::engine(id).name,
-            key.label()
-        ));
-    }
-    Ok(())
+    super::profiles::engine_keys::check(id, key, value)
 }
 
 /// The box and slot a label like `A1` stands for.
@@ -887,7 +948,16 @@ pub fn with<T>(
         }
     };
     session.use_engine(engine);
+    let ledger = print_ledger::load(config_dir);
+    session.ledger_error = ledger.as_ref().err().cloned();
+    session.ledger = std::sync::Arc::new(ledger.unwrap_or_default());
+    if !session.pins.is_empty() {
+        session.restore(&registry)?;
+    }
     let done = change(&mut session, &registry)?;
+    if !session.pins.is_empty() {
+        session.restore(&registry)?;
+    }
     let mut state = session.state(&registry)?;
     let before = old.and_then(|old| old.state(&registry).ok());
     let changed = before.as_ref() != Some(&state);
@@ -911,11 +981,10 @@ pub fn tune(
     config_dir: &Path,
     request: TuneRequest,
 ) -> Result<(TuneReply, SlicerSessionState), String> {
-    let ledger = print_ledger::load(config_dir);
     with(config_dir, |session, registry| {
-        session.remember(registry, ledger.as_ref().unwrap_or(&Ledger::default()));
+        session.refresh_past(registry);
         let mut reply = session.tune(registry, request)?;
-        if let Err(why) = &ledger {
+        if let Some(why) = &session.ledger_error {
             reply
                 .adjusted
                 .push(format!("{why} Past prints weren't considered."));

@@ -90,6 +90,18 @@ pub enum SettingKey {
     FlushIntoSupport,
     PrimeVolume,
     ColorChanges,
+    WallGenerator,
+    PreciseOuterWall,
+    SmallAreaFlowCompensation,
+    BridgeSpeed,
+    BridgeFlow,
+    BridgeFan,
+    FlowRatio,
+    FilamentShrink,
+    FilamentShrinkZ,
+    MinLayerTime,
+    AvoidCrossingWalls,
+    SupportOnBuildPlateOnly,
 }
 
 /// Switch to another filament from a height up.
@@ -182,8 +194,7 @@ pub struct SettingSpec {
     pub label: &'static str,
     pub kind: SettingKind,
     pub(super) target: Target,
-    /// Whether Print Lab translates it for PrusaSlicer and CuraEngine. The
-    /// Bambu family gets every setting.
+    /// Baseline support across engines. See engine_keys for exceptions.
     pub(super) every_engine: bool,
 }
 
@@ -214,6 +225,10 @@ const fn whole(min: f64, max: f64, unit: &'static str) -> SettingKind {
     }
 }
 
+const GENERATORS: &[Choice] = &[
+    ("classic", "Classic", "classic"),
+    ("arachne", "Arachne", "arachne"),
+];
 const WALL_ORDERS: &[Choice] = &[
     ("innerOuter", "Inner walls first", "inner wall/outer wall"),
     ("outerInner", "Outer wall first", "outer wall/inner wall"),
@@ -334,12 +349,28 @@ pub const SETTINGS: &[SettingSpec] = {
         spec(K::FlushIntoSupport, Multicolor, "Flush into supports", Toggle, Process("flush_into_support"), false),
         spec(K::PrimeVolume, Multicolor, "Prime volume", number(0.0, 200.0, "mm³"), Process("prime_volume"), false),
         spec(K::ColorChanges, Multicolor, "Color changes by height", Bands, Job, false),
+        spec(K::WallGenerator, Quality, "Wall generator", Choice(GENERATORS), Process("wall_generator"), false),
+        spec(K::PreciseOuterWall, Quality, "Precise outer wall", Toggle, Process("precise_outer_wall"), false),
+        spec(K::SmallAreaFlowCompensation, Quality, "Small-infill flow compensation", Toggle, Process("small_area_infill_flow_compensation"), false),
+        spec(K::BridgeSpeed, Speed, "Bridge speed", number(1.0, 500.0, "mm/s"), Process("bridge_speed"), true),
+        spec(K::BridgeFlow, Quality, "Bridge flow ratio", number(0.1, 2.0, "×"), Process("bridge_flow"), true),
+        spec(K::BridgeFan, Temperature, "Bridge and overhang fan", whole(0.0, 100.0, "%"), Filament("overhang_fan_speed"), true),
+        spec(K::FlowRatio, Quality, "Flow ratio", number(0.5, 1.5, "×"), Filament("filament_flow_ratio"), true),
+        spec(K::FilamentShrink, Fit, "Measured XY size", number(50.0, 150.0, "%"), Filament("filament_shrink"), true),
+        spec(K::FilamentShrinkZ, Fit, "Measured Z size", number(50.0, 150.0, "%"), Filament("filament_shrinkage_compensation_z"), false),
+        spec(K::MinLayerTime, Temperature, "Minimum layer time", whole(0.0, 1000.0, "s"), Filament("slow_down_layer_time"), true),
+        spec(K::AvoidCrossingWalls, Speed, "Avoid crossing walls", Toggle, Process("reduce_crossing_wall"), false),
+        spec(K::SupportOnBuildPlateOnly, Supports, "Supports on build plate only", Toggle, Process("support_on_build_plate_only"), true),
     ]
 };
 
 const MAX_COLOR_CHANGES: usize = 64;
 
 impl SettingKey {
+    pub(crate) fn measured_size(self) -> bool {
+        matches!(self, Self::FilamentShrink | Self::FilamentShrinkZ)
+    }
+
     pub fn spec(self) -> &'static SettingSpec {
         &SETTINGS[self as usize]
     }

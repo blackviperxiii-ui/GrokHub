@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use super::super::engines::EngineId;
 use super::super::layout::main_entry;
 use super::super::painted::{attr, broken, open, read_named};
-use super::super::profiles::{ResolvedProfiles, SettingKind, SETTINGS};
+use super::super::profiles::{engine_keys, ResolvedProfiles, SettingKind, SETTINGS};
 use super::super::slicer::SliceError;
 use super::job::{MAX_INFLATED, PARTS, PRESET_ONLY, PROJECT_SETTINGS};
 use super::settings::{plain, text};
@@ -314,13 +314,18 @@ pub fn sanitize_map(
         }
     }
 
-    if matches!(engine, EngineId::OrcaSlicer | EngineId::BambuStudio) {
+    if matches!(
+        engine,
+        EngineId::OrcaSlicer | EngineId::BambuStudio | EngineId::CrealityPrint
+    ) {
         let unknown: Vec<String> = map
             .keys()
             .filter(|k| {
-                FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
-                    || k.starts_with("creality_")
-                    || k.starts_with("slic3rpe_")
+                engine_keys::unsupported_json(engine, k)
+                    || (engine != EngineId::CrealityPrint
+                        && (FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
+                            || k.starts_with("creality_")
+                            || k.starts_with("slic3rpe_")))
             })
             .cloned()
             .collect();

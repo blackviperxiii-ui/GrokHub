@@ -962,3 +962,144 @@ fn articulated_tpu_still_skips_calibration() {
     tune(&mut s, json!({"goal": "quality"}));
     assert_eq!(setting(&s, "calibration")[0], json!(false));
 }
+
+#[test]
+fn saved_pins_restore_only_for_the_same_library_model_and_printer() {
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let open = |model: &str, printer: &str| {
+        with(config, |s, r| {
+            let mut next = Session::new(r, K2).selection;
+            next.model = Some(model.into());
+            next.printer = Some(printer.into());
+            s.select(r, next)
+        })
+        .unwrap()
+        .1
+    };
+    let pin = |value| with(config, |s, r| s.pin(config, r, SettingKey::Walls, value)).unwrap();
+    let restart = || {
+        sessions().as_mut().unwrap().remove(config);
+    };
+    open("arm.stl", "Shop");
+    pin(Some(6.0.into()));
+    for _ in 0..2 {
+        let (job, _) = with(config, |s, r| {
+            s.tune(r, TuneRequest::default())?;
+            s.ready(r)
+        })
+        .unwrap();
+        assert_eq!(job.setting(SettingKey::Walls), Some(6.0.into()));
+    }
+    restart();
+    assert!(open("leg.stl", "Shop").pins.is_empty());
+    assert!(open("arm.stl", "Second").pins.is_empty());
+    assert_eq!(open("arm.stl", "Shop").pins, vec![SettingKey::Walls]);
+    pin(None);
+    restart();
+    assert!(open("arm.stl", "Shop").pins.is_empty());
+    print_ledger::set_pin(
+        config,
+        "arm.stl",
+        "Shop",
+        SettingKey::Walls,
+        Some(999.0.into()),
+    )
+    .unwrap();
+    restart();
+    let state = open("arm.stl", "Shop");
+    assert!(state.invalid_pins.contains_key(&SettingKey::Walls));
+    assert!(!state.settings.iter().any(|s| s.source == Source::User));
+    pin(None);
+}
+
+#[test]
+fn measured_spool_applies_only_to_its_own_slot_and_clears_on_reload() {
+    use print_ledger::{Calibration, PaSource, SizeUnit, Spool};
+    let mut session = Session::new(&registry(), K2);
+    let mut next = session.selection.clone();
+    next.printer = Some("Shop".into());
+    next.filaments = ["first", "second"]
+        .map(|id| SessionFilament {
+            name: PLA.into(),
+            spool_id: Some(id.into()),
+            ..Default::default()
+        })
+        .to_vec();
+    session.select(&registry(), next).unwrap();
+    let entry = Calibration {
+        printer: "Shop".into(),
+        nozzle: 0.4,
+        material: "PLA".into(),
+        pressure_advance: Some(0.036),
+        pa_source: Some(PaSource::UserMeasured),
+        flow_ratio: Some(0.98),
+        max_volumetric_speed: Some(14.0),
+        shrinkage_pct: Some(94.0),
+        size_unit: Some(SizeUnit::MeasuredPercent),
+        ..Default::default()
+    };
+    let ledger = Ledger {
+        spools: vec![Spool {
+            id: "second".into(),
+            material: "PLA".into(),
+            calibrations: vec![entry],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    session.remember(&registry(), &ledger);
+    tune(&mut session, json!({}));
+    let job = session.ready(&registry()).unwrap();
+    assert!(!job.measured_pa(0));
+    assert!(job.measured_pa(1));
+    assert_eq!(job.self_test(), crate::creality::SelfTest::Off);
+    assert_eq!(
+        job.filament_setting(SettingKey::FlowRatio, 1),
+        Some(0.98.into())
+    );
+    assert_eq!(
+        job.filament_setting(SettingKey::FilamentShrink, 1),
+        Some(94.0.into())
+    );
+    assert_eq!(
+        job.filament_setting(SettingKey::MaxFlow, 1),
+        Some(14.0.into())
+    );
+    session.remember(&registry(), &Ledger::default());
+    let cleared = session.ready(&registry()).unwrap();
+    assert!(!cleared.measured_pa(1));
+    assert_eq!(cleared.self_test(), crate::creality::SelfTest::On);
+}
+
+#[test]
+fn failed_pin_save_keeps_this_sessions_value() {
+    let dir = Scratch::new().unwrap();
+    let file = dir.0.join("not-a-directory");
+    std::fs::write(&file, b"existing").unwrap();
+    let mut session = Session::new(&registry(), K2);
+    session.selection.model = Some("arm.stl".into());
+    session
+        .pin(&file, &registry(), SettingKey::Walls, Some(6.0.into()))
+        .unwrap();
+    let state = session.state(&registry()).unwrap();
+    assert!(state.save_error.is_some());
+    assert_eq!(setting(&session, "walls")[0], json!(6.0));
+}
+
+#[test]
+fn ai_cannot_supply_a_measurement_or_opt_out_of_printer_calibration() {
+    let mut session = Session::new(&registry(), K2);
+    assert!(serde_json::from_value::<TuneRequest>(
+        json!({"settings":[{"key":"pressureAdvance","value":0.036,"why":"Guess"}]})
+    )
+    .is_err());
+    let reply = tune(
+        &mut session,
+        json!({"settings":[{"key":"calibration","value":false,"why":"Guess"}]}),
+    );
+    assert!(!reply.adjusted.is_empty());
+    let job = session.ready(&registry()).unwrap();
+    assert!(!job.measured_pa(0));
+    assert_eq!(job.self_test(), crate::creality::SelfTest::On);
+}

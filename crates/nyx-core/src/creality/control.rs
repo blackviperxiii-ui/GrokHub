@@ -845,7 +845,7 @@ pub fn start(
         Plan::Spool { path, self_test } => start_stock(
             &target,
             Before::SelfTest(json!({"enableSelfTest": self_test.wire()})),
-            json!({"opGcodeFile": format!("printprt:{path}")}),
+            json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
             pace,
             stop,
         ),

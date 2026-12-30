@@ -146,7 +146,14 @@ fn family(material: &str) -> Option<&'static Limits> {
 
 /// Whether a material is too soft for a CFS and for the calibration lines.
 pub fn is_soft(material: &str) -> bool {
-    material.to_ascii_uppercase().contains("TPU")
+    material
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|part| {
+            matches!(
+                part.to_ascii_uppercase().as_str(),
+                "TPU" | "TPE" | "FLEX" | "PEBA" | "85A" | "95A"
+            )
+        })
 }
 
 /// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
@@ -416,7 +423,7 @@ impl Job<'_> {
                 rule: Rule::TpuCalibration,
                 severity: Severity::Block,
                 settings: vec![SettingKey::Calibration],
-                message: "Calibration is on for a TPU print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
+                message: "Calibration is on for a soft filament print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
                 fix: fix("Turn calibration off", &[(SettingKey::Calibration, Some(false.into()))]),
             });
         }

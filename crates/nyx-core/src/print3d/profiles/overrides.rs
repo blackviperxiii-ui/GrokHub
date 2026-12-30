@@ -43,13 +43,13 @@ fn put(profile: &mut Profile, key: &str, value: impl Into<String>) {
     profile.insert(key.into(), value);
 }
 
-/// Filament settings are lists with one value per nozzle.
+/// Default to one filament value per nozzle. Imported scalar settings stay scalar.
 fn put_filament(profile: &mut Profile, key: &str, value: impl Into<String>) {
-    let old = profile
-        .get(key)
-        .and_then(Value::as_array)
-        .map_or(1, Vec::len);
-    profile.insert(key.into(), json!(vec![value.into(); old.max(1)]));
+    if profile.contains_key(key) {
+        put(profile, key, value);
+    } else {
+        profile.insert(key.into(), json!([value.into()]));
+    }
 }
 
 /// The first value of a setting, whether the preset has a list or a string.
@@ -170,7 +170,9 @@ impl ResolvedProfiles {
         let spec = key.spec();
         let text = match (spec.kind, value) {
             (_, SettingValue::Toggle(on)) => flag(*on).to_string(),
-            (_, SettingValue::Number(n)) if key == SettingKey::Infill => format!("{n}%"),
+            (_, SettingValue::Number(n)) if key == SettingKey::Infill || key.measured_size() => {
+                format!("{n}%")
+            }
             (_, SettingValue::Number(n)) => n.to_string(),
             (SettingKind::Choice(choices), SettingValue::Choice(name)) => choices
                 .iter()
@@ -202,6 +204,17 @@ impl ResolvedProfiles {
                         _ => put_filament(filament, name, text.as_str()),
                     }
                     match (key, value) {
+                        (SettingKey::BridgeFan, _) => {
+                            put_filament(filament, "enable_overhang_bridge_fan", "1");
+                            put_filament(filament, "internal_bridge_fan_speed", text.as_str());
+                        }
+                        (SettingKey::MinLayerTime, SettingValue::Number(seconds)) => {
+                            put_filament(
+                                filament,
+                                "slow_down_for_layer_cooling",
+                                flag(*seconds > 0.0),
+                            );
+                        }
                         (SettingKey::NozzleTemp, _) => {
                             put_filament(
                                 filament,
@@ -313,7 +326,7 @@ impl ResolvedProfiles {
             SettingKind::Number { .. } => {
                 let raw = first(profile, name)?;
                 // `50%` of another setting is not a number of this one.
-                if raw.ends_with('%') && key != SettingKey::Infill {
+                if raw.ends_with('%') && key != SettingKey::Infill && !key.measured_size() {
                     return None;
                 }
                 first_number(profile, name).map(SettingValue::Number)
@@ -353,7 +366,12 @@ impl ResolvedProfiles {
         if let (Target::Filament(name), Some(profile)) =
             (key.spec().target, self.filaments.get_mut(filament))
         {
-            put_filament(profile, name, value.to_string());
+            let text = if key.measured_size() {
+                format!("{value}%")
+            } else {
+                value.to_string()
+            };
+            put_filament(profile, name, text);
         }
     }
 }
@@ -448,6 +466,10 @@ mod tests {
             "nozzleTemp": 225, "bedTemp": 58, "chamberTemp": 30, "partFan": 80, "auxFan": 40,
             "elephantFoot": 0.15, "xyHole": 0.05, "xyContour": -0.05,
             "flushMultiplier": 0.6, "flushIntoInfill": true, "flushIntoSupport": true, "primeVolume": 30,
+            "wallGenerator": "arachne", "preciseOuterWall": false, "smallAreaFlowCompensation": true,
+            "bridgeSpeed": 25, "bridgeFlow": 0.92, "bridgeFan": 75, "flowRatio": 0.98,
+            "filamentShrink": 99, "filamentShrinkZ": 94, "minLayerTime": 12,
+            "avoidCrossingWalls": true, "supportOnBuildPlateOnly": true,
             "colorChanges": [{"z": 3.0, "filament": 1}]
         }"#;
         let chosen: Overrides = serde_json::from_str(all).unwrap();
@@ -480,7 +502,7 @@ mod tests {
             ("filament_max_volumetric_speed", "14"),
             ("additional_cooling_fan_speed", "40"),
         ] {
-            assert_eq!(filament[key], json!([value]), "{key}");
+            assert_eq!(first(filament, key), Some(value), "{key}");
         }
         assert_eq!(
             resolved.color_changes,

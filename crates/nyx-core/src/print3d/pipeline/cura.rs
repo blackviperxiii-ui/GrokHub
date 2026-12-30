@@ -11,6 +11,7 @@ use super::job::{bounds, plain_3mf, shapes};
 use super::settings::{plain, Settings};
 use super::{invalid, simple_job, Output, Plan, SliceEngine, SliceError, SliceJob, SliceProgress};
 use crate::paths::plain_path;
+use crate::print3d::engines::EngineId;
 use crate::print3d::threemf::MeshData;
 
 pub(super) struct CuraEngine;
@@ -130,11 +131,8 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     set(&["relative_extrusion"], s.relative_extrusion().to_string());
     let mut start = s.heated(&gcode("machine_start_gcode")?);
     let filament = gcode("filament_start_gcode")?;
-    let advance = s.pressure_advance().unwrap_or_default();
-    for more in [filament.trim(), &advance] {
-        if !more.is_empty() {
-            start = format!("{}\n{more}", start.trim_end());
-        }
+    if !filament.trim().is_empty() {
+        start = format!("{}\n{}", start.trim_end(), filament.trim());
     }
     set(&["machine_start_gcode"], start);
     let end = format!(
@@ -334,9 +332,8 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     );
     set(&["speed_travel"], plain(travel));
     set(&["speed_travel_layer_0"], plain(travel.min(150.0)));
-    let bridge = s.speed("bridge_speed", 50.0);
     set(&["bridge_settings_enabled"], "true".into());
-    set(&["bridge_wall_speed", "bridge_skin_speed"], plain(bridge));
+    s.translated(EngineId::CuraEngine, |key, value| set(&[key], value));
 
     // Accelerations.
     let usual = s.of("default_acceleration", 0.0).unwrap_or(0.0);
@@ -413,7 +410,6 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     let flow = plain(number("filament_flow_ratio", 1.0) * 100.0);
     set(
         &[
-            "material_flow",
             "wall_material_flow",
             "wall_0_material_flow",
             "wall_x_material_flow",
@@ -467,10 +463,6 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
         plain(s.first_layer + (fan_layer - 1.0) * s.layer),
     );
     set(
-        &["cool_min_layer_time"],
-        plain(number("slow_down_layer_time", 5.0)),
-    );
-    set(
         &["cool_min_layer_time_fan_speed_max"],
         plain(number("fan_cooling_layer_time", 60.0)),
     );
@@ -479,10 +471,6 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
         plain(number("slow_down_min_speed", 10.0)),
     );
     set(&["cool_min_temperature"], plain(hot));
-    set(
-        &["bridge_fan_speed"],
-        plain(number("overhang_fan_speed", fan)),
-    );
 
     // Supports. Its overhang angle counts from upright, the presets' from flat.
     let supports = s.on("enable_support");
@@ -496,15 +484,6 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
             if tree { "tree" } else { "normal" }.into(),
         );
         let everywhere = !s.on("support_on_build_plate_only");
-        set(
-            &["support_type"],
-            if everywhere {
-                "everywhere"
-            } else {
-                "buildplate"
-            }
-            .into(),
-        );
         let angle = number("support_threshold_angle", 30.0);
         // 0 leaves the angle to the slicer; 45 is its own usual one.
         let angle = if angle > 0.0 { 90.0 - angle } else { 45.0 };

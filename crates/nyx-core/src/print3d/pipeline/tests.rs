@@ -777,6 +777,141 @@ fn bambu_studio_gets_filaments_it_can_tell_apart() {
 }
 
 #[test]
+fn a_missing_filament_key_never_inherits_another_slots_measurement() {
+    use crate::print3d::profiles::SettingKey;
+    let mut bench = Bench::new(&[HYPER, GENERIC], &[[20.0; 3]]);
+    bench
+        .profiles
+        .tune(Tuning::default(), &[Some(0.036), None])
+        .unwrap();
+    bench.profiles.set_filament(0, SettingKey::FlowRatio, 0.98);
+    bench
+        .profiles
+        .set_filament(0, SettingKey::FilamentShrink, 94.);
+    for key in [
+        "pressure_advance",
+        "enable_pressure_advance",
+        "filament_notes",
+        "filament_flow_ratio",
+        "filament_shrink",
+    ] {
+        bench.profiles.filaments[1].remove(key);
+    }
+    let project = job::project(&bench.job(), "OrcaSlicer-2.5.4").unwrap();
+    let raw = entry(&project.package, "Metadata/project_settings.config").unwrap();
+    let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(config["pressure_advance"], json!(["0.036", "0"]));
+    assert_eq!(config["enable_pressure_advance"], json!(["1", "0"]));
+    assert_eq!(
+        config["filament_notes"],
+        json!(["manual pressure advance", ""])
+    );
+    assert_eq!(config["filament_flow_ratio"], json!(["0.98", "1"]));
+    assert_eq!(config["filament_shrink"], json!(["94%", "100%"]));
+}
+
+#[test]
+fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
+    use crate::print3d::profiles::{Overrides, SettingKey};
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    let profiles = &mut bench.profiles;
+    profiles
+        .process
+        .insert("bridge_speed".into(), json!(["30", "40"]));
+    let model = "small_area_infill_flow_compensation_model";
+    profiles.process.insert(model.into(), json!("0,0;1,1;"));
+    let invalid = [
+        "small_area_flow_compensation",
+        "bridge_fan_speed",
+        "avoid_crossing_walls",
+        "min_layer_time",
+    ];
+    for name in invalid {
+        profiles.process.insert(name.into(), json!("1"));
+    }
+    for measured in [100, 99, 94] {
+        let chosen: Overrides = serde_json::from_value(json!({
+            "wallGenerator":"arachne", "preciseOuterWall":true, "smallAreaFlowCompensation":true,
+            "bridgeSpeed":25, "bridgeFlow":0.9, "bridgeFan":83, "minLayerTime":15,
+            "avoidCrossingWalls":true, "supportOnBuildPlateOnly":true, "flowRatio":0.98,
+            "filamentShrink":measured, "filamentShrinkZ":measured
+        }))
+        .unwrap();
+        profiles.override_settings(&chosen).unwrap();
+        for id in [
+            EngineId::OrcaSlicer,
+            EngineId::CrealityPrint,
+            EngineId::BambuStudio,
+        ] {
+            let output = sanitize::sanitize_profiles(id, profiles, &mut vec![]);
+            let process = &output.process;
+            let filament = &output.filaments[0];
+            for name in invalid {
+                assert!(!process.contains_key(name) && !filament.contains_key(name));
+            }
+            assert_eq!(process["bridge_speed"], json!(["25", "25"]));
+            assert_eq!(process["reduce_crossing_wall"], "1");
+            assert_eq!(process["wall_generator"], "arachne");
+            assert_eq!(process["precise_outer_wall"], "1");
+            assert_eq!(process["support_on_build_plate_only"], "1");
+            assert_eq!(process["bridge_flow"], "0.9");
+            let bambu = id == EngineId::BambuStudio;
+            assert_eq!(process.contains_key(model), !bambu);
+            assert_eq!(
+                process.contains_key("small_area_infill_flow_compensation"),
+                !bambu
+            );
+            if !bambu {
+                assert_eq!(process[model], "0,0;1,1;");
+            }
+            for (key, value) in [
+                ("overhang_fan_speed", "83"),
+                ("enable_overhang_bridge_fan", "1"),
+                ("slow_down_layer_time", "15"),
+                ("filament_flow_ratio", "0.98"),
+            ] {
+                assert_eq!(
+                    settings::text(filament, key).as_deref(),
+                    Some(value),
+                    "{id:?} {key}"
+                );
+            }
+            assert_eq!(
+                filament.contains_key("internal_bridge_fan_speed"),
+                id == EngineId::OrcaSlicer
+            );
+            assert_eq!(
+                output.setting(SettingKey::FilamentShrink),
+                Some(f64::from(measured).into())
+            );
+            assert_eq!(
+                output.setting(SettingKey::FilamentShrinkZ),
+                (!bambu).then_some(f64::from(measured).into())
+            );
+        }
+    }
+}
+
+#[test]
+fn prusa_omits_excessive_compensation_and_unmeasured_pa() {
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench.profiles.tune(Tuning::default(), &[]).unwrap();
+    bench
+        .profiles
+        .override_settings(
+            &serde_json::from_value(json!({
+                "filamentShrink":89, "filamentShrinkZ":111
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    bench.args(EngineId::PrusaSlicer, &bench.job());
+    let ini = fs::read_to_string(bench.scratch.0.join("job/presets.ini")).unwrap();
+    assert!(!ini.contains("filament_shrinkage_compensation"));
+    assert!(!ini.contains("pressure_advance ="));
+}
+
+#[test]
 fn prusaslicer_gets_the_presets_in_its_own_words() {
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
     let tuning = Tuning {
@@ -786,6 +921,17 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         ..Tuning::default()
     };
     bench.profiles.tune(tuning, &[Some(0.036)]).unwrap();
+    bench
+        .profiles
+        .override_settings(
+            &serde_json::from_value(json!({
+                "wallGenerator":"arachne", "bridgeFlow":0.85, "bridgeFan":75, "minLayerTime":12,
+                "avoidCrossingWalls":true, "supportOnBuildPlateOnly":true,
+                "filamentShrink":94, "filamentShrinkZ":99
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     assert_eq!(
         bench.args(EngineId::PrusaSlicer, &bench.job()),
         [
@@ -817,6 +963,15 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         "brim_width = 5",
         "first_layer_temperature = 220",
         "first_layer_bed_temperature = 50",
+        "perimeter_generator = arachne",
+        "bridge_flow_ratio = 0.85",
+        "bridge_fan_speed = 75",
+        "slowdown_below_layer_time = 12",
+        "avoid_crossing_perimeters = 1",
+        "support_material_buildplate_only = 1",
+        "filament_shrinkage_compensation_xy = 6",
+        "filament_shrinkage_compensation_z = 1",
+        "pressure_advance = 0.036",
         "extrusion_multiplier = 0.95",
         "filament_max_volumetric_speed = 23",
         "autoemit_temperature_commands = 0",
@@ -838,14 +993,24 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         .find(|l| l.starts_with("start_filament_gcode = "))
         .unwrap();
     assert!(
-        filament.ends_with("M104 S220\\nSET_PRESSURE_ADVANCE ADVANCE=0.036\""),
+        filament.contains("M104 S220") && !filament.contains("SET_PRESSURE_ADVANCE"),
         "{filament}"
     );
 }
 
 #[test]
 fn curaengine_gets_every_value_twice() {
-    let bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench
+        .profiles
+        .override_settings(
+            &serde_json::from_value(json!({
+                "bridgeFlow":0.85, "bridgeFan":75, "minLayerTime":12, "flowRatio":0.98,
+                "filamentShrink":94, "filamentShrinkZ":99
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     let program = bench.scratch.0.join("cura/CuraEngine");
     let definitions = "share/cura/resources/definitions/fdmprinter.def.json";
     let definitions = program.with_file_name(definitions);
@@ -872,6 +1037,14 @@ fn curaengine_gets_every_value_twice() {
     let (printer, nozzle) = args.split_at(nozzle);
     for value in [
         "material_diameter=1.75",
+        "bridge_settings_enabled=true",
+        "bridge_wall_material_flow=85",
+        "bridge_skin_material_flow=85",
+        "bridge_fan_speed=75",
+        "cool_min_layer_time=12",
+        "material_flow=98",
+        "material_shrinkage_percentage_xy=106.38298",
+        "material_shrinkage_percentage_z=101.0101",
         "machine_width=350",
         "mesh_position_x=-175",
         "layer_height=0.2",
@@ -1403,7 +1576,8 @@ fn live_engines_slice_two_models() {
             brim: true,
             ..Tuning::default()
         };
-        profiles.tune(tuning, &[Some(0.036)]).unwrap();
+        let measured = (id != EngineId::CuraEngine).then_some(0.036);
+        profiles.tune(tuning, &[measured]).unwrap();
         let scratch = Scratch::new().unwrap();
         let mut models = Vec::new();
         for (n, size) in [20.0, 15.0].into_iter().enumerate() {
@@ -1454,10 +1628,18 @@ fn live_engines_slice_two_models() {
             .unwrap();
         let gcode = String::from_utf8(gcode).unwrap();
         assert!(gcode.contains("START_PRINT EXTRUDER_TEMP=220 BED_TEMP=50") || machine != K2);
-        assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036") || machine != K2);
+        if machine == K2 {
+            match id {
+                EngineId::PrusaSlicer => assert!(gcode.contains("M572")),
+                EngineId::CuraEngine => {
+                    assert!(!gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036"))
+                }
+                _ => assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036")),
+            }
+        }
         // Print Lab turns calibration off for a measured pressure advance.
         let facts = crate::creality::JobFacts::from_gcode(gcode.as_bytes());
-        assert!(facts.unwrap().unwrap().manual_pa);
+        assert_eq!(facts.unwrap().unwrap().manual_pa, measured.is_some());
         // The tuned process arrived whole: slicers skip what they can't read
         // without a word.
         let walls = match id {

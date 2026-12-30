@@ -87,6 +87,7 @@ pub struct Tuning {
 #[serde(rename_all = "camelCase")]
 pub struct FilamentChoice {
     pub name: String,
+    pub spool_id: Option<String>,
     /// A pressure advance the person measured, which printing keeps.
     pub pressure_advance: Option<f64>,
 }
@@ -103,6 +104,21 @@ pub(super) fn release_gap(layer: f64) -> f64 {
 }
 
 impl ResolvedProfiles {
+    pub fn measured_pa(&self, index: usize) -> bool {
+        self.filaments.get(index).is_some_and(|f| {
+            f.contains_key("enable_pressure_advance")
+                && strings(f, "filament_notes").any(|note| note == MANUAL_PA_NOTE)
+        })
+    }
+
+    pub(crate) fn accepts_pressure_advance(&self) -> bool {
+        !["printer_model", "name", "printer_vendor"]
+            .iter()
+            .any(|key| {
+                string(&self.machine, key).is_some_and(|s| s.to_ascii_lowercase().contains("bambu"))
+            })
+    }
+
     /// Apply [`Tuning`] to the process, and measured pressure advances to the
     /// filaments in job order.
     pub fn tune(&mut self, tuning: Tuning, pressure_advance: &[Option<f64>]) -> Result<(), String> {
@@ -155,11 +171,23 @@ impl ResolvedProfiles {
         if tuning.supports {
             self.easy_supports(|_| false);
         }
-        for (filament, advance) in self.filaments.iter_mut().zip(pressure_advance) {
+        let bambu = !self.accepts_pressure_advance();
+        let mut measured = false;
+        for (index, filament) in self.filaments.iter_mut().enumerate() {
+            filament.remove("pressure_advance");
+            filament.remove("enable_pressure_advance");
+            if strings(filament, "filament_notes").any(|note| note == MANUAL_PA_NOTE) {
+                filament.remove("filament_notes");
+            }
+            if bambu {
+                continue;
+            }
+            let advance = pressure_advance.get(index).copied().flatten();
             let Some(advance) = advance else { continue };
-            if !advance.is_finite() || !(0.0..=2.0).contains(advance) {
+            if !advance.is_finite() || !(0.0..=2.0).contains(&advance) {
                 return Err("Pressure advance must be a number from 0 to 2.".into());
             }
+            measured = true;
             filament.insert("enable_pressure_advance".into(), json!(["1"]));
             filament.insert("pressure_advance".into(), json!([advance.to_string()]));
             // Adaptive pressure advance would override the measured number.
@@ -171,8 +199,7 @@ impl ResolvedProfiles {
             .iter()
             .filter_map(|f| strings(f, "filament_type").next())
             .collect();
-        self.self_test =
-            SelfTest::for_job(&materials, pressure_advance.iter().any(Option::is_some));
+        self.self_test = SelfTest::for_job(&materials, measured);
         Ok(())
     }
 }
@@ -319,6 +346,23 @@ mod tests {
         for advance in [-0.1, 2.1, f64::NAN] {
             assert!(bad.tune(Tuning::default(), &[Some(advance)]).is_err());
         }
+    }
+
+    #[test]
+    fn neither_profile_defaults_nor_a_bambu_printer_can_enable_pa() {
+        let mut profiles = tuned(&[HYPER], Tuning::default(), &[]);
+        profiles.filaments[0].insert("pressure_advance".into(), json!(["0.05"]));
+        profiles.filaments[0].insert("enable_pressure_advance".into(), json!(["1"]));
+        profiles.tune(Tuning::default(), &[]).unwrap();
+        assert!(!profiles.filaments[0].contains_key("pressure_advance"));
+        assert!(!profiles.filaments[0].contains_key("enable_pressure_advance"));
+        profiles
+            .machine
+            .insert("printer_model".into(), json!("Bambu Lab P1S"));
+        profiles.tune(Tuning::default(), &[Some(0.035)]).unwrap();
+        assert!(!profiles.measured_pa(0));
+        assert!(!profiles.filaments[0].contains_key("pressure_advance"));
+        assert_eq!(profiles.self_test(), SelfTest::On);
     }
 
     #[test]
