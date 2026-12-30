@@ -103,50 +103,95 @@ pub fn command_with_dir(args: &Value) -> Option<String> {
 const CMD_SHIMS: &[&str] = &["npm", "npx", "pnpm", "yarn", "corepack"];
 
 /// Rewrite bare `npm` / `npx` / `pnpm` / `yarn` / `corepack` to the matching
-/// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Leaves paths that
-/// already name an extension alone. Does not change the user's execution
-/// policy.
+/// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Only rewrites
+/// tokens in command position (start of the line / after `;` `&&` `||` `|` `&`
+/// newline / `(` / a leading `KEY=value` env prefix). Arguments and quoted
+/// text are left alone. Operates on UTF-8 `&str` slices so non-ASCII text is
+/// preserved. Does not change the user's execution policy.
 pub(crate) fn prefer_cmd_shims(command: &str) -> String {
     let mut out = String::with_capacity(command.len() + 16);
-    let bytes = command.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        // Copy separators through unchanged.
-        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
-            out.push(bytes[i] as char);
-            i += 1;
+    let mut at_command = true;
+    while i < command.len() {
+        let c = command[i..].chars().next().expect("i in bounds");
+        let c_len = c.len_utf8();
+
+        if c.is_whitespace() {
+            out.push(c);
+            if c == '\n' || c == '\r' {
+                at_command = true;
+            }
+            i += c_len;
             continue;
         }
+
+        // Command separators: `;`, `|`, `||`, `&`, `&&`, `(`, `)`.
+        if matches!(c, ';' | '|' | '&' | '(' | ')') {
+            out.push(c);
+            i += c_len;
+            if (c == '|' || c == '&') && command[i..].starts_with(c) {
+                out.push(c);
+                i += c_len;
+            }
+            at_command = true;
+            continue;
+        }
+
+        // One shell word, keeping quoted spans intact (UTF-8 safe).
         let start = i;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
+        let mut quote: Option<char> = None;
+        while i < command.len() {
+            let ch = command[i..].chars().next().expect("i in bounds");
+            let n = ch.len_utf8();
             match quote {
-                Some(q) if b == q => {
+                Some(q) if ch == q => {
                     quote = None;
-                    i += 1;
+                    i += n;
                 }
-                Some(_) => i += 1,
-                None if b == b'"' || b == b'\'' => {
-                    quote = Some(b);
-                    i += 1;
+                Some(_) => i += n,
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    i += n;
                 }
-                None if b.is_ascii_whitespace()
-                    || matches!(b, b';' | b'|' | b'&' | b'(' | b')') =>
+                None if ch.is_whitespace()
+                    || matches!(ch, ';' | '|' | '&' | '(' | ')') =>
                 {
                     break;
                 }
-                None => i += 1,
+                None => i += n,
             }
         }
         let word = &command[start..i];
-        if let Some(shim) = bare_cmd_shim(word) {
-            out.push_str(shim);
+        if at_command {
+            if env_assignment_prefix(word) {
+                out.push_str(word);
+                // Still waiting for the real command after KEY=value.
+            } else if let Some(shim) = bare_cmd_shim(word) {
+                out.push_str(shim);
+                at_command = false;
+            } else {
+                out.push_str(word);
+                at_command = false;
+            }
         } else {
             out.push_str(word);
         }
     }
     out
+}
+
+/// `KEY=value` env prefix that keeps the next word in command position.
+fn env_assignment_prefix(word: &str) -> bool {
+    if word.starts_with(['-', '"', '\'']) {
+        return false;
+    }
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
 }
 
 fn bare_cmd_shim(word: &str) -> Option<&'static str> {
@@ -3295,10 +3340,34 @@ mod tests {
             super::prefer_cmd_shims("pnpm install && corepack prepare"),
             "pnpm.cmd install && corepack.cmd prepare"
         );
+        assert_eq!(
+            super::prefer_cmd_shims("npm test && npx tsc --noEmit"),
+            "npm.cmd test && npx.cmd tsc --noEmit"
+        );
         assert_eq!(super::prefer_cmd_shims("npm.cmd -v"), "npm.cmd -v");
         assert_eq!(
             super::prefer_cmd_shims(r"C:\tools\npm.ps1 -v"),
             r"C:\tools\npm.ps1 -v"
+        );
+        // Arguments and quoted text are not commands — leave them alone.
+        assert_eq!(super::prefer_cmd_shims("echo npm"), "echo npm");
+        assert_eq!(
+            super::prefer_cmd_shims("git commit -m \"fix npm\""),
+            "git commit -m \"fix npm\""
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("echo npx; echo yarn"),
+            "echo npx; echo yarn"
+        );
+        // Non-ASCII text must survive byte-for-byte; only the command-position
+        // shim after `&&` is rewritten.
+        assert_eq!(
+            super::prefer_cmd_shims("echo \"café — 日本語\" && npm --version"),
+            "echo \"café — 日本語\" && npm.cmd --version"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("FOO=1 npm install"),
+            "FOO=1 npm.cmd install"
         );
     }
 
