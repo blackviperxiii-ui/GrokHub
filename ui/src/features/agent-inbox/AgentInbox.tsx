@@ -80,7 +80,9 @@ export function AgentInbox({ onOpenChat }: { onOpenChat: (chatId: string) => voi
     }
   }
 
-  if (runs.length === 0) return null;
+  // A failed Remove can still empty the list, so an error outlives the last task.
+  const empty = runs.length === 0;
+  if (empty && !error) return null;
 
   const current = runs.filter((r) => !r.reviewed);
   const reviewed = runs.filter((r) => r.reviewed);
@@ -152,16 +154,18 @@ export function AgentInbox({ onOpenChat }: { onOpenChat: (chatId: string) => voi
 
   return (
     <section className="agent-inbox" aria-label="Agent Inbox">
-      <button
-        type="button"
-        className="agent-inbox-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
-      >
-        Agent Inbox · {current.length}
-        {needsYou > 0 && <span className="agent-inbox-waiting"> · {needsYou} waiting on you</span>}
-      </button>
-      {open && (
+      {!empty && (
+        <button
+          type="button"
+          className="agent-inbox-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          Agent Inbox · {current.length}
+          {needsYou > 0 && <span className="agent-inbox-waiting"> · {needsYou} waiting on you</span>}
+        </button>
+      )}
+      {!empty && open && (
         <div className="agent-inbox-body">
           {current.length === 0 && <p className="agent-inbox-meta">Everything has been reviewed.</p>}
           {AGENT_GROUPS.map((group) => {

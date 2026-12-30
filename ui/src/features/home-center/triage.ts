@@ -47,6 +47,12 @@ export function isNavAction(action: ItemAction): boolean {
   return action.kind === "nav" || action.kind === "open" || action.kind === "openChat";
 }
 
+/** Actions that only open the item's page, so they do nothing when it has none. */
+export function needsLink(action: ItemAction): boolean {
+  if (isNavAction(action)) return true;
+  return isConfirmAction(action) && !["approve", "resume", "printerControl"].includes(action.kind);
+}
+
 function rawAttentionId(item: AttentionItem): string {
   const prefix = `${item.source}:`;
   return item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id;
