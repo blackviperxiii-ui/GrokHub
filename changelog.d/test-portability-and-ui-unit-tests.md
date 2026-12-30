@@ -1,0 +1,2 @@
+- Home tiles: when two tiles can't swap places by arrow key, focus now stays on the tile you were moving instead of jumping to the other slot.
+- Tests: 21 Windows-unsafe test patterns cleaned up (hardcoded `/tmp/` paths and unquoted multi-word `echo`), and new unit tests for the Tiles Hub, chat bubbles, the find bar and the error card.

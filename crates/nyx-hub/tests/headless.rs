@@ -319,7 +319,7 @@ fn update_explains_and_runs_nothing() {
     let out = Command::new(env!("CARGO_BIN_EXE_nyx-hub"))
         .arg("--update")
         .env("GROKHUB_CONFIG", &dir)
-        .env("APPIMAGE", "/tmp/Loadout.AppImage")
+        .env("APPIMAGE", std::env::temp_dir().join("Loadout.AppImage"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));

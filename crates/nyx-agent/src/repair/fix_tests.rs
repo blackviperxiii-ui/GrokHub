@@ -187,7 +187,7 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
     // A harmless command that edits a boot file is hard by the file.
     let fstab = [PathBuf::from("/etc/fstab")];
     assert_eq!(
-        classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
+        classify_step("sed -i s/noatime/relatime/ notes.txt", &fstab),
         StepClass::Hard(HardClass::IrreversibleOs)
     );
     // The gate refuses no repair step: the fix floor lives in the classes.

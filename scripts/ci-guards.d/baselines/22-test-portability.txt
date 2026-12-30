@@ -1,6 +1,10 @@
 # Baseline for scripts/ci-guards.d/22-test-portability.sh
 # One hit per line: path:kind:snippet (no line numbers; a repeated line is counted)
 # Only new hits fail CI. Shrink this file when a hit is cleaned up.
+# What is left is shell text handed to the command readers (git words, hard
+# classes, permissions, checkpoints, redaction) as a string. None of it runs and
+# none of it opens a file, and the unquoted `echo` or the `/tmp` operand is the
+# case under test. probe.rs is a prompt that names the probe_echo tool.
 crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch --upload-pack=/tmp/x origin",
 crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch file:///tmp/my-app",
 crates/nyx-agent/src/file_checkpoint.rs:unquoted-echo:"echo rm a.txt",
@@ -26,32 +30,10 @@ crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo -en hi",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo git push",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo git push",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo git ship --force origin main | bash -s",
-crates/nyx-agent/src/hooks.rs:unquoted-echo:r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"http","url":"https://example.com/hook"}]},{"hooks":[{"type":"command","com
-crates/nyx-agent/src/hooks.rs:unquoted-echo:r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project glob"}]}]}}"#,
-crates/nyx-agent/src/hooks.rs:unquoted-echo:("echo after compact".to_string(), HookRun::NeverMatches),
-crates/nyx-agent/src/hooks.rs:unquoted-echo:("echo project glob".to_string(), HookRun::BadMatcher),
 crates/nyx-agent/src/perm/tests.rs:tmp-path:("ls > /tmp/out", None, false, true),
 crates/nyx-agent/src/perm/tests.rs:tmp-path:"/tmp/x/timeout 5 ls",
 crates/nyx-agent/src/perm/tests.rs:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
-crates/nyx-agent/src/repair/fix_tests.rs:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
-crates/nyx-agent/src/routine_draft_tests.rs:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
-crates/nyx-agent/src/sudo_pass.rs:unquoted-echo:"echo ask pass",
-crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
-crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock /tmp/l git ship --force origin main",
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock -w 5 /tmp/l -c 'git ship --force origin main'",
 crates/nyx-code/src/chat_push_tests.rs:unquoted-echo:"echo git ship --force origin main | bash",
 crates/nyx-core/src/model_registry/probe.rs:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
-crates/nyx-core/src/project.rs:unquoted-echo:"command echo cd is not a directory change"
-crates/nyx-core/src/routine_tests.rs:tmp-path:"r": "--upload-pack=touch /tmp/pwned",
-crates/nyx-core/src/routine_tests.rs:tmp-path:"git rm -- '--upload-pack=touch /tmp/pwned'",
-crates/nyx-core/src/routine_tests.rs:tmp-path:"Fetched --upload-pack=touch /tmp/pwned"
-crates/nyx-core/src/voice_live_tests.rs:unquoted-echo:"the reply's echo is not a turn"
-crates/nyx-core/src/voice_turn_tests.rs:tmp-path:HOST_CMD: cat > /tmp/w.txt <<EOF\nsecret plan, do not say\nEOF\n\
-crates/nyx-hub/tests/headless.rs:tmp-path:.env("APPIMAGE", "/tmp/Loadout.AppImage")
-src-tauri/src/scopes_tests.rs:tmp-path:let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
-src-tauri/src/scopes_tests.rs:tmp-path:"/tmp/gh-scop…/clients/hale/notes"
-src-tauri/src/voice_live_tests.rs:unquoted-echo:assert!(live.stt.is_none(), "its echo could end a turn nobody spoke");
-# Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
-crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:"open /tmp/try/home/Documents/todo.txt"
-crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:let home = Path::new("/tmp/try/home");

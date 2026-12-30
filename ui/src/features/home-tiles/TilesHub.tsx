@@ -58,7 +58,8 @@ interface SortableSlotProps {
   moduleId: string;
   moduleName: string;
   saving: boolean;
-  onArrowSwap: (from: string, to: string) => void;
+  /** True when the tiles traded places; focus follows the tile only then. */
+  onArrowSwap: (from: string, to: string) => boolean;
   onRemove: (moduleId: string) => void;
   dragIdPrefix: string;
 }
@@ -120,10 +121,11 @@ function SortableSlotCard({
             if (target) {
               event.preventDefault();
               event.stopPropagation();
-              onArrowSwap(slot.key, target.key);
-              requestAnimationFrame(() =>
-                document.getElementById(`${dragIdPrefix}-drag-${target.key}`)?.focus(),
-              );
+              if (onArrowSwap(slot.key, target.key)) {
+                requestAnimationFrame(() =>
+                  document.getElementById(`${dragIdPrefix}-drag-${target.key}`)?.focus(),
+                );
+              }
               return;
             }
           }
@@ -300,15 +302,15 @@ export function TilesHub({
     }
   }
 
-  function applySwap(from: string, to: string) {
-    if (!pick || !cat || saving || from === to) return;
+  function applySwap(from: string, to: string): boolean {
+    if (!pick || !cat || saving || from === to) return false;
     const next = safeSwapSlots(pick, from, to, cat.modules);
     if (!next) {
       const msg =
         "Those tiles can't swap places. Each tile has to fit its new size, and the Big tile can't be empty.";
       setNote(msg);
       setAnnounce(msg);
-      return;
+      return false;
     }
     setNote(null);
     setConfirmDiscard(false);
@@ -317,6 +319,7 @@ export function TilesHub({
       cat.modules.find((m) => m.id === readSlot(pick, from))?.name ?? from;
     const toLabel = SLOTS.find((s) => s.key === to)?.label ?? to;
     setAnnounce(`${fromName} moved to ${toLabel}. Save to keep this order.`);
+    return true;
   }
 
   function handleDragEnd(event: DragEndEvent) {

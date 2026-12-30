@@ -1973,12 +1973,12 @@ mod tests {
         write_hook(
             &home.join(".grok").join("hooks"),
             "h.json",
-            r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"http","url":"https://example.com/hook"}]},{"hooks":[{"type":"command","command":"echo bye"}]}],"PreToolUse":[{"matcher":"*Write","hooks":[{"type":"command","command":"echo glob"}]},{"matcher":"Edit|Write","hooks":[{"type":"command","command":"echo fine"}]}],"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"echo after compact"}]},{"matcher":"startup","hooks":[{"type":"command","command":"echo hello"}]}],"PreCompact":[{"matcher":"manual","hooks":[{"type":"command","command":"echo manual"}]},{"hooks":[{"type":"command","command":"echo compacting"}]}],"StopFailure":[{"matcher":"rate_limit","hooks":[{"type":"command","command":"echo rate"}]},{"hooks":[{"type":"command","command":"echo failed"}]}]}}"#,
+            r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"http","url":"https://example.com/hook"}]},{"hooks":[{"type":"command","command":"echo bye"}]}],"PreToolUse":[{"matcher":"*Write","hooks":[{"type":"command","command":"echo glob"}]},{"matcher":"Edit|Write","hooks":[{"type":"command","command":"echo fine"}]}],"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"echo after-compact"}]},{"matcher":"startup","hooks":[{"type":"command","command":"echo hello"}]}],"PreCompact":[{"matcher":"manual","hooks":[{"type":"command","command":"echo manual"}]},{"hooks":[{"type":"command","command":"echo compacting"}]}],"StopFailure":[{"matcher":"rate_limit","hooks":[{"type":"command","command":"echo rate"}]},{"hooks":[{"type":"command","command":"echo failed"}]}]}}"#,
         );
         write_hook(
             &repo.join(".grok").join("hooks"),
             "p.json",
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project glob"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project-glob"}]}]}}"#,
         );
         let mut listed: Vec<(String, HookRun)> = hooks_by_trust(&repo, Some(&home), &[])
             .into_iter()
@@ -1988,7 +1988,7 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                ("echo after compact".to_string(), HookRun::NeverMatches),
+                ("echo after-compact".to_string(), HookRun::NeverMatches),
                 ("echo bye".to_string(), HookRun::Runs),
                 ("echo compacting".to_string(), HookRun::Runs),
                 ("echo failed".to_string(), HookRun::Runs),
@@ -1996,7 +1996,7 @@ mod tests {
                 ("echo glob".to_string(), HookRun::BadMatcher),
                 ("echo hello".to_string(), HookRun::Runs),
                 ("echo manual".to_string(), HookRun::NeverMatches),
-                ("echo project glob".to_string(), HookRun::BadMatcher),
+                ("echo project-glob".to_string(), HookRun::BadMatcher),
                 ("echo rate".to_string(), HookRun::NeverMatches),
                 ("https://example.com/hook".to_string(), HookRun::Http),
             ]

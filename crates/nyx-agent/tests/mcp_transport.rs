@@ -219,7 +219,7 @@ fn a_2025_11_25_stdio_server_gives_structured_and_linked_results_inside_the_fenc
     assert_eq!(listed[0].icons[0].src, "https://example.com/echo.png");
     let output = run_call(&dir, true, &mut |_| {});
     let body = "weather ok\n\
-                [resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+                [resource_link] Forecast (forecast.json) <file:///home/user/forecast.json> (application/json): Five-day forecast\n\
                 structuredContent: {\"temperature\":22.5}";
     assert!(
         output.starts_with("<<<UNTRUSTED source=mcp nonce="),
@@ -278,7 +278,7 @@ fn a_2026_07_28_stdio_server_works_without_initialize_and_keeps_the_fence() {
     assert_eq!(listed[0].hints.open_world, Some(false));
     let output = run_call(&dir, true, &mut |_| {});
     let body = "weather ok\n\
-                [resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+                [resource_link] Forecast (forecast.json) <file:///home/user/forecast.json> (application/json): Five-day forecast\n\
                 structuredContent: {\"temperature\":22.5}";
     assert!(
         output.contains(&format!(">>>\n{body}\n<<<END_UNTRUSTED nonce=")),

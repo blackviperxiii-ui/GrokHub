@@ -235,10 +235,10 @@ fn a_browser_grant_names_the_browser_and_offers_another() {
 
 #[test]
 fn a_long_path_keeps_both_ends() {
-    let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
+    let long = "/home/user/gh-scopes-shots/Documents/Projects/2026/clients/hale/notes";
     assert_eq!(
         middle_ellipsis(long, 32),
-        "/tmp/gh-scop…/clients/hale/notes"
+        "/home/user/g…/clients/hale/notes"
     );
     assert_eq!(middle_ellipsis("/srv/notes", 32), "/srv/notes");
 }

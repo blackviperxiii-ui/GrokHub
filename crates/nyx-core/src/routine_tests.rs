@@ -221,7 +221,7 @@ fn a_command_cant_put_its_own_quotes_around_a_value() {
 fn a_value_that_reads_as_an_option_never_reaches_a_command() {
     let values = Values {
         inputs: json!({
-            "r": "--upload-pack=touch /tmp/pwned",
+            "r": "--upload-pack=touch pwned",
             "n": "-5",
             "line": "-5\n",
             "i": "-inf",
@@ -264,7 +264,7 @@ fn a_value_that_reads_as_an_option_never_reaches_a_command() {
         ),
         (
             "git rm -- {{inputs.r}}",
-            "git rm -- '--upload-pack=touch /tmp/pwned'",
+            "git rm -- '--upload-pack=touch pwned'",
         ),
         (
             "sort notes.txt > {{inputs.list}}",
@@ -297,7 +297,7 @@ fn a_value_that_reads_as_an_option_never_reaches_a_command() {
     // A message is no command: it keeps the value as written.
     assert_eq!(
         fill("Fetched {{inputs.r}}", &values, Quote::Plain).unwrap(),
-        "Fetched --upload-pack=touch /tmp/pwned"
+        "Fetched --upload-pack=touch pwned"
     );
 }
 

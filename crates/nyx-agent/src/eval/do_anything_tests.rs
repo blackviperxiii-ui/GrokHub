@@ -170,10 +170,10 @@ fn the_four_windows_regressions_run_only_on_windows() {
 
 #[test]
 fn home_placeholder_becomes_a_full_forward_slash_path() {
-    let home = Path::new("/tmp/try/home");
+    let home = Path::new("/home/user/try");
     assert_eq!(
         with_home("open {home}/Documents/todo.txt", home),
-        "open /tmp/try/home/Documents/todo.txt"
+        "open /home/user/try/Documents/todo.txt"
     );
     assert_eq!(
         with_home("open {home}/a.txt", Path::new(r"C:\Temp\home")),

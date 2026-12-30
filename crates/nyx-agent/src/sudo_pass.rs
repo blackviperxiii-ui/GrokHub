@@ -1092,7 +1092,7 @@ mod tests {
             "sudo pacman -Syu",
             "sudo -u postgres psql",
             "ls ~/.ssh",
-            "echo ask pass",
+            "echo 'ask pass'",
         ] {
             assert!(!names_helper(cmd), "{cmd}");
         }

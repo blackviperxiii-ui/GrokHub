@@ -129,7 +129,7 @@ fn the_reply_echo_is_dropped_and_talking_over_it_starts_a_turn() {
     assert_eq!(
         feed(&mut mic, &steady(2000, 900.0)),
         vec![],
-        "the reply's echo is not a turn"
+        "the reply echoing back is not a turn"
     );
     let heard = feed(&mut mic, &tone(900, 16000.0));
     assert_eq!(heard.first(), Some(&Heard::Started), "{heard:?}");
