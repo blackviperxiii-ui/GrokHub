@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryGraph, MemoryGraphEdge, MemoryGraphNode, MemoryRow } from "./api";
+import stylesCss from "./styles.css?raw";
 
 const api = vi.hoisted(() => ({
   getMemoryGraph: vi.fn<() => Promise<MemoryGraph>>(),
@@ -273,5 +274,14 @@ describe("MemoryMap", () => {
     expect(screen.queryByRole("group", { name: /^Memory map/ })).not.toBeInTheDocument();
     expect(screen.queryByText(longLabel)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
+  it("paints a 2px red :focus-visible ring on map nodes, with a matching circle stroke", () => {
+    const css = stylesCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(css).toMatch(/\.memory-map-node:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(css).not.toMatch(/\.memory-map-node:focus-visible\s*\{[^}]*outline:\s*none/);
+    expect(css).toMatch(
+      /\.memory-map-node:focus-visible circle\s*\{[^}]*stroke:\s*var\(--red\)/,
+    );
   });
 });

@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { JournalAct, JournalMission, JournalPage, JournalQuestion } from "./api";
 
@@ -16,6 +17,7 @@ vi.mock("./api", () => api);
 vi.mock("./Chat", () => ({ newConversationId: () => "shell-new" }));
 
 import stylesCss from "./styles.css?raw";
+import { editorCloseHandlers, editorDirtyPath, isEditorDirty, resetEditorDirtyForTests } from "./features/unsaved/editorDirty";
 import { Journal, JOURNAL_EMPTY } from "./Journal";
 
 function question(over: Partial<JournalQuestion> = {}): JournalQuestion {
@@ -59,6 +61,66 @@ describe("Journal", () => {
     expect(card("Ship the shell first?").getByText("Open")).toBeVisible();
     expect(box).toHaveValue("");
     expect(screen.getByRole("status")).toHaveTextContent("Added.");
+  });
+
+  describe("unsaved words", () => {
+    beforeEach(() => resetEditorDirtyForTests());
+
+    async function typeBoth() {
+      api.getJournal.mockResolvedValue({ active: [question()], history: [] });
+      render(<Journal onMission={() => {}} />);
+      await userEvent.type(await screen.findByLabelText("New option"), "  ");
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(screen.getByLabelText("New option"), "Later");
+      expect(editorDirtyPath()).toBe("Journal option");
+      await userEvent.type(screen.getByLabelText("A decision you're weighing"), "Hire?");
+      expect(editorDirtyPath()).toBe("Journal question, Journal option");
+    }
+
+    it("are saved by the close prompt; one that fails stays, and a retry adds nothing twice", async () => {
+      await typeBoth();
+      const page = { active: [question()], history: [] };
+      api.journalAdd.mockResolvedValue(page);
+      api.journalAct.mockRejectedValueOnce(new Error("disk full")).mockResolvedValue(page);
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("disk full"));
+      expect(editorDirtyPath()).toBe("Journal option");
+      await act(() => editorCloseHandlers()!.save());
+      expect(api.journalAdd.mock.calls).toEqual([["Hire?"]]);
+      expect(api.journalAct).toHaveBeenLastCalledWith("q1", { kind: "addOption", label: "Later" });
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.getByLabelText("New option")).toHaveValue("");
+    });
+
+    it("a retry adds nothing twice when the page is hidden behind another tab", async () => {
+      const page = { active: [question()], history: [] };
+      api.getJournal.mockResolvedValue(page);
+      const view = (mode: "visible" | "hidden") => (
+        <Activity mode={mode}>
+          <Journal onMission={() => {}} />
+        </Activity>
+      );
+      const { rerender } = render(view("visible"));
+      await userEvent.type(await screen.findByLabelText("New option"), "Later");
+      await userEvent.type(screen.getByLabelText("A decision you're weighing"), "Hire?");
+      rerender(view("hidden"));
+      api.journalAdd.mockResolvedValue(page);
+      api.journalAct.mockRejectedValueOnce(new Error("disk full")).mockResolvedValue(page);
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("disk full"));
+      await act(() => editorCloseHandlers()!.save());
+      expect(api.journalAdd).toHaveBeenCalledTimes(1);
+      expect(isEditorDirty()).toBe(false);
+      rerender(view("visible"));
+      expect(isEditorDirty()).toBe(false);
+    });
+
+    it("are dropped by Discard", async () => {
+      await typeBoth();
+      act(() => editorCloseHandlers()!.discard());
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.getByLabelText("New option")).toHaveValue("");
+      expect(screen.getByLabelText("A decision you're weighing")).toHaveValue("");
+      expect(api.journalAdd).not.toHaveBeenCalled();
+    });
   });
 
   it("leans, then decides on the leaning", async () => {

@@ -680,8 +680,14 @@ fn sealed_nodes_index_in_memory_only() {
     note_chat(&store, &chat("I like dark roast coffee", 2), NOW).unwrap();
     let disk = store.rebuild_index().unwrap();
     assert_eq!(disk.search("user").unwrap(), Vec::<String>::new());
-    let raw = fs::read(store.index_path()).unwrap();
-    assert!(!String::from_utf8_lossy(&raw).contains("example.com"));
+    // While the index is open its newest rows are in the WAL file.
+    let mut wal = store.index_path().into_os_string();
+    wal.push("-wal");
+    let mut raw = fs::read(store.index_path()).unwrap();
+    raw.extend(fs::read(wal).unwrap());
+    let raw = String::from_utf8_lossy(&raw);
+    assert!(raw.contains("dark roast"), "the plain note is on disk");
+    assert!(!raw.contains("example.com"));
     let unlocked = store.sealed_index().unwrap();
     assert_eq!(
         unlocked.search("user").unwrap(),

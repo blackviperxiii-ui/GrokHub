@@ -202,7 +202,7 @@ fn apple_silicon_fixtures_cover_every_tier() {
 }
 
 #[test]
-fn detection_follows_the_backend_priority() {
+fn detection_picks_the_most_vram_the_engine_can_drive() {
     let mixed = machine(
         "linux",
         64,
@@ -212,11 +212,17 @@ fn detection_follows_the_backend_priority() {
             gpu(GpuVendor::Nvidia, 8),
         ],
     );
-    assert_eq!(detect(&mixed, &[]).backend, Backend::Cuda);
+    let picked = |engine: &[Backend]| {
+        let d = detect(&mixed, engine);
+        (d.backend, d.installed_mb)
+    };
+    // The 24 GB Intel card, unless the engine can only drive a smaller one.
+    assert_eq!(picked(&[]), (Backend::Vulkan, 24_476));
     assert_eq!(
-        detect(&mixed, &[Backend::Rocm, Backend::Vulkan]).backend,
-        Backend::Rocm
+        picked(&[Backend::Rocm, Backend::Cuda]),
+        (Backend::Rocm, 16_284)
     );
+    assert_eq!(picked(&[Backend::Cuda]), (Backend::Cuda, 8_092));
     assert_eq!(
         detect(&mixed, &[Backend::Sycl, Backend::Cpu]).backend,
         Backend::Sycl
@@ -230,6 +236,83 @@ fn detection_follows_the_backend_priority() {
     let mut with_metal = mac(32);
     with_metal.gpus.push(gpu(GpuVendor::Nvidia, 8));
     assert_eq!(detect(&with_metal, &[]).backend, Backend::Metal);
+}
+
+#[test]
+fn a_bigger_card_beats_a_small_nvidia_one_and_ties_keep_the_vendor_order() {
+    let host = |cards: Vec<Gpu>| detect(&machine("linux", 32, cards), &[]);
+    let small = gpu(GpuVendor::Nvidia, 4);
+    let amd = host(vec![small.clone(), gpu(GpuVendor::Amd, 16)]);
+    assert_eq!((amd.backend, amd.installed_mb), (Backend::Rocm, 16_284));
+    let intel = host(vec![small, gpu(GpuVendor::Intel, 16)]);
+    assert_eq!(
+        (intel.backend, intel.installed_mb),
+        (Backend::Vulkan, 16_284)
+    );
+    // Two cards of one vendor count together.
+    let pair = host(vec![
+        gpu(GpuVendor::Amd, 16),
+        gpu(GpuVendor::Nvidia, 12),
+        gpu(GpuVendor::Nvidia, 12),
+    ]);
+    assert_eq!((pair.backend, pair.installed_mb), (Backend::Cuda, 24_376));
+    let tie = |a, b| host(vec![gpu(a, 16), gpu(b, 16)]).backend;
+    assert_eq!(tie(GpuVendor::Amd, GpuVendor::Nvidia), Backend::Cuda);
+    assert_eq!(tie(GpuVendor::Intel, GpuVendor::Amd), Backend::Rocm);
+}
+
+fn apu(vendor: GpuVendor) -> Gpu {
+    Gpu {
+        integrated: true,
+        unified: true,
+        free_vram_mb: Some(400),
+        ..gpu(vendor, 1)
+    }
+}
+
+#[test]
+fn a_unified_apu_off_the_mac_never_gets_metal_and_keeps_its_tier() {
+    use Backend::*;
+    for os in ["linux", "windows"] {
+        for (vendor, engine, backend) in [
+            (GpuVendor::Amd, vec![], Rocm),
+            (GpuVendor::Amd, vec![Vulkan, Cpu], Vulkan),
+            (GpuVendor::Intel, vec![], Vulkan),
+            (GpuVendor::Intel, vec![Sycl, Cpu], Sycl),
+            (GpuVendor::Other, vec![], Vulkan),
+        ] {
+            let p = machine(os, 64, vec![apu(vendor)]);
+            let d = detect(&p, &engine);
+            assert_eq!(
+                (d.backend, d.pool, d.installed_mb, d.free_mb),
+                (backend, Pool::Unified, 65_536, None),
+                "{os} {vendor:?} {engine:?}"
+            );
+            assert_eq!(classify(&d), HardwareTier::Tier3);
+        }
+    }
+}
+
+#[test]
+fn a_unified_apu_needs_16_gb_and_a_gpu_engine_and_yields_to_a_card() {
+    let of = |ram_mb, gpus, engine: &[Backend]| {
+        let p = LocalProfile {
+            ram_mb,
+            ..machine("linux", 1, gpus)
+        };
+        let d = detect(&p, engine);
+        (d.backend, d.pool)
+    };
+    let amd = || vec![apu(GpuVendor::Amd)];
+    // A 16 GB PC reports a little less than its label.
+    assert_eq!(of(15_400, amd(), &[]), (Backend::Rocm, Pool::Unified));
+    assert_eq!(of(12_288, amd(), &[]), (Backend::Cpu, Pool::System));
+    assert_eq!(
+        of(65_536, amd(), &[Backend::Cpu]),
+        (Backend::Cpu, Pool::System)
+    );
+    let with_card = vec![apu(GpuVendor::Amd), gpu(GpuVendor::Nvidia, 16)];
+    assert_eq!(of(65_536, with_card, &[]), (Backend::Cuda, Pool::Vram));
 }
 
 #[test]

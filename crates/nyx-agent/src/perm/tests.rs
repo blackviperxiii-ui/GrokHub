@@ -96,7 +96,7 @@ fn doc_table_split_match_and_severity() {
             false,
             false,
         ),
-        ("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
+        ("/var/x/ls -la", Some("/var/x/ls -la"), false, false),
         ("lsof", Some("lsof"), false, false),
         ("git status && git diff", None, true, false),
         ("git status && rm -rf /", None, false, true),
@@ -141,7 +141,7 @@ fn doc_table_split_match_and_severity() {
         ("$(rm -rf /)", None, false, true),
         ("echo `rm -rf /`", None, false, true),
         ("cat < /etc/passwd", None, false, true),
-        ("ls > /tmp/out", None, false, true),
+        ("ls > /var/out", None, false, true),
         ("ls > /dev/null", Some("ls"), true, false),
         ("env -S 'rm -rf /'", None, false, true),
         ("LD_PRELOAD=x ls", Some("ls"), false, true),
@@ -1602,7 +1602,7 @@ fn a_wrapper_run_from_a_path_earns_no_pass_for_what_it_wraps() {
         "tools/ionice -c 3 cat a",
         "tools/chrt 1 ls",
         "tools/stdbuf -o L cat a",
-        "/tmp/x/timeout 5 ls",
+        "/var/x/timeout 5 ls",
         "timeout 5 tools/env ls",
     ] {
         assert!(!shell_is_readonly(local), "{local} is not a read");

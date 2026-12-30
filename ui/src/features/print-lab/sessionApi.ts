@@ -55,7 +55,12 @@ export interface ModelAnalysis {
   overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
   stance: { heightToBase: number };
   thin: { thinnestWallMm: number | null };
-  joints: { printInPlace: boolean };
+  joints: {
+    printInPlace: boolean;
+    bedIslands?: number;
+    smallestLayer1GapMm?: number | null;
+    articulated?: boolean;
+  };
 }
 
 /** What the printer and nozzle can do. */

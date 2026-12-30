@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::attach::{bound_scan, TEXT_FILE_CAP};
 use crate::git_cmd;
+use crate::proc_util::{capture_cancellable, output_whole, CaptureOutcome};
 
 /// Section header appended when at least one reference expands.
 pub const ATTACHED_CONTEXT_HEADER: &str = "--- Attached context ---";
@@ -440,6 +441,10 @@ const SYMBOL_TAGS_CAP: u64 = 8 * 1024 * 1024;
 const SYMBOL_SNIPPET_LINES: usize = 40;
 const SYMBOL_MAX_HITS: usize = 3;
 const CTAGS_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long one git call for a mention may run.
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most kept of one git call's output, far above what a mention attaches.
+const GIT_OUTPUT_CAP: u64 = 16 * 1024 * 1024;
 
 /// Resolves `@symbol:Name` from a workspace `tags` file or by invoking `ctags`
 /// when installed, returning formatted definition snippets.
@@ -850,21 +855,21 @@ const DIFF_OPTS: [&str; 5] = [
 /// [`git_cmd::git`] keeps hooks and fsmonitor off and [`DIFF_OPTS`] the diff
 /// programs. A partial clone doesn't fetch what it lacks.
 fn git_diff(mut cmd: Command, args: &[&str]) -> String {
-    let out = match cmd
-        .env("GIT_NO_LAZY_FETCH", "1")
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
         .arg("--no-pager")
         .args(args)
         .args(DIFF_OPTS)
-        .arg("--")
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) => return format!("git failed: {err}"),
+        .arg("--");
+    let out = match capture_cancellable(&mut cmd, GIT_TIMEOUT, GIT_OUTPUT_CAP, || false) {
+        CaptureOutcome::Completed(out) => out,
+        CaptureOutcome::SpawnFailed(err) => return format!("git failed: {err}"),
+        CaptureOutcome::TimedOut | CaptureOutcome::Cancelled => {
+            return format!("git failed: no answer in {} seconds", GIT_TIMEOUT.as_secs())
+        }
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && stdout.trim().is_empty() {
-        let err = stderr.trim();
+    let stdout = out.stdout;
+    if !out.success && stdout.trim().is_empty() {
+        let err = out.stderr.trim();
         if err.is_empty() {
             return "git produced no output".into();
         }
@@ -873,7 +878,7 @@ fn git_diff(mut cmd: Command, args: &[&str]) -> String {
     if stdout.trim().is_empty() {
         "(no changes)".into()
     } else {
-        stdout.into_owned()
+        stdout
     }
 }
 
@@ -1017,9 +1022,14 @@ impl OwnGitDir {
     }
 }
 
+/// Everything a git call printed; a cut-off answer is an error.
+fn git_whole(cmd: &mut Command) -> Result<std::process::Output, String> {
+    output_whole(cmd, GIT_TIMEOUT, GIT_OUTPUT_CAP).map_err(|err| format!("git failed: {err}"))
+}
+
 /// The paths a `git rev-parse` prints, one a line, from `cwd`.
 fn git_paths(cmd: &mut Command, cwd: &Path) -> Result<Vec<PathBuf>, String> {
-    let out = cmd.output().map_err(|err| format!("git failed: {err}"))?;
+    let out = git_whole(cmd)?;
     if !out.status.success() {
         return Err(git_error(&out.stderr));
     }
@@ -1044,18 +1054,18 @@ fn git_error(stderr: &[u8]) -> String {
 /// which git reads from the git dir's own config file, not from an include.
 /// `extensions.refStorage` stays out: the own dir keeps its one ref in files.
 fn repository_format(cwd: &Path, config: &Path) -> Result<Vec<u8>, String> {
-    let out = git_cmd::git()
-        .current_dir(cwd)
-        .arg("config")
-        .arg("--file")
-        .arg(config)
-        .args([
-            "--null",
-            "--get-regexp",
-            r"^(core\.repositoryformatversion|extensions\..*)$",
-        ])
-        .output()
-        .map_err(|err| format!("git failed: {err}"))?;
+    let out = git_whole(
+        git_cmd::git()
+            .current_dir(cwd)
+            .arg("config")
+            .arg("--file")
+            .arg(config)
+            .args([
+                "--null",
+                "--get-regexp",
+                r"^(core\.repositoryformatversion|extensions\..*)$",
+            ]),
+    )?;
     // 1: none of those keys is set.
     match out.status.code() {
         Some(0) => {}
@@ -1112,13 +1122,13 @@ fn repository_format(cwd: &Path, config: &Path) -> Result<Vec<u8>, String> {
 /// and the settings the app's environment adds, which still reach the diff
 /// through that environment.
 fn effective_config(cwd: &Path) -> Result<Vec<u8>, String> {
-    let out = git_cmd::git()
-        .current_dir(cwd)
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
-        .args(["config", "--list", "--includes", "--null"])
-        .output()
-        .map_err(|err| format!("git failed: {err}"))?;
+    let out = git_whole(
+        git_cmd::git()
+            .current_dir(cwd)
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .args(["config", "--list", "--includes", "--null"]),
+    )?;
     if !out.status.success() {
         return Err(git_error(&out.stderr));
     }

@@ -13,7 +13,7 @@ use nyx_core::{bg_task_prompt, BgEnd, BG_TASK_MAX};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use super::{runs, Phase, Run};
+use super::{end_run, runs, Phase, Run};
 
 pub(super) type ClientRef = Arc<dyn ModelClient + Send + Sync>;
 
@@ -175,6 +175,7 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
         cancel: cancel.clone(),
         stop_asked: false,
         phase: Phase::Running,
+        ended_seq: 0,
         saved: Some(saved.clone()),
     });
     let spawned = std::thread::Builder::new()
@@ -232,15 +233,18 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
         });
     if let Err(error) = spawned {
         let message = format!("Could not start the background task: {error}");
-        if let Some(run) = all.iter_mut().find(|r| r.id == id) {
-            let end = BgEnd::Failed(message);
-            if let Some(saved) = &run.saved {
-                if let Err(e) = saved.store.finish(saved.id, &end, "") {
-                    log(&e);
-                }
+        let end = BgEnd::Failed(message);
+        if let Some(saved) = all
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.saved.as_ref())
+        {
+            if let Err(e) = saved.store.finish(saved.id, &end, "") {
+                log(&e);
             }
-            run.phase = Phase::Ended(end.clone(), nyx_core::bg_result_body(&end, ""));
         }
+        let body = nyx_core::bg_result_body(&end, "");
+        end_run(all, id, end, body);
     }
 }
 
@@ -253,9 +257,7 @@ fn finish_run(id: u64, saved: &Saved, end: BgEnd, text: &str) {
             .is_some_and(|r| r.stop_asked);
         // Quitting interrupts the run; the next start resumes it.
         if EXITING.load(Ordering::SeqCst) && !asked && end != BgEnd::Done {
-            if let Some(run) = all.iter_mut().find(|r| r.id == id) {
-                run.phase = Phase::Ended(BgEnd::Stopped, String::new());
-            }
+            end_run(&mut all, id, BgEnd::Stopped, String::new());
             return;
         }
         let end = if asked { BgEnd::Stopped } else { end };
@@ -275,9 +277,7 @@ fn finish_run(id: u64, saved: &Saved, end: BgEnd, text: &str) {
                 (end, body)
             }
         };
-        if let Some(run) = all.iter_mut().find(|r| r.id == id) {
-            run.phase = Phase::Ended(end, body);
-        }
+        end_run(&mut all, id, end, body);
     }
     deliver_pending(&saved.config, None);
     if !EXITING.load(Ordering::SeqCst) {

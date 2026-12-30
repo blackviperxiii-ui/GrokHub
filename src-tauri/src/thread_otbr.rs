@@ -104,13 +104,16 @@ pub fn linux_unit_installed() -> bool {
 pub fn linux_unit_active() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(out) = nyx_core::proc_util::command("systemctl")
-            .args(["is-active", "--quiet", OTBR_SYSTEMD_UNIT])
-            .status()
-        else {
-            return false;
-        };
-        out.success()
+        nyx_core::proc_util::output_within(
+            nyx_core::proc_util::command("systemctl").args([
+                "is-active",
+                "--quiet",
+                OTBR_SYSTEMD_UNIT,
+            ]),
+            std::time::Duration::from_secs(5),
+            4 * 1024,
+        )
+        .is_some()
     }
     #[cfg(not(target_os = "linux"))]
     {

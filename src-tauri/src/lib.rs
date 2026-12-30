@@ -416,6 +416,34 @@ pub(crate) fn current(state: &ShellState) -> ShellSettings {
         .clone()
 }
 
+/// One settings write at a time, from the read to the store, so no write
+/// saves over another. Held only for the save, never while waiting on the
+/// main thread, which takes it too when a window closes.
+static SETTINGS_WRITES: Mutex<()> = Mutex::new(());
+
+/// Every settings change: saves what `change` makes of the settings now, then
+/// shows it to the app. When it can't be saved nothing changes.
+pub(crate) fn change_settings(
+    state: &ShellState,
+    change: impl FnOnce(ShellSettings) -> Result<ShellSettings, String>,
+) -> Result<ShellSettings, String> {
+    let _one = SETTINGS_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let next = change(current(state))?;
+    settings::save(&state.config_dir, &next)?;
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    Ok(next)
+}
+
+/// A settings command: the change and the view, which reads the keychain, off
+/// the main thread.
+pub(crate) async fn save_and_view(
+    app: AppHandle,
+    change: impl FnOnce(ShellSettings) -> Result<ShellSettings, String> + Send + 'static,
+) -> Result<SettingsView, String> {
+    off_main_in_turn(move || Ok(view(&change_settings(&app.state::<ShellState>(), change)?)))
+        .await?
+}
+
 /// On the blocking pool, like the other keychain reads: `view` reads the
 /// keychain twice, and the window asks for settings three times as it first
 /// paints. Not a plain async command: Linux's Secret Service client blocks on
@@ -508,31 +536,36 @@ async fn save_settings(
     let caps = capabilities::current();
     let desktop_control = desktop_control && caps.desktop_control;
     let close_to_tray = close_to_tray && caps.tray;
-    let prev = current(&state);
-    let next = ShellSettings {
-        close_to_tray,
-        workspace: workspace.trim().to_string(),
-        approvals,
-        desktop_control,
-        ..prev.clone()
-    };
-    let dir = state.config_dir.clone();
-    let saved_next = next.clone();
-    let out = off_main(move || -> Result<SettingsView, String> {
-        settings::save(&dir, &saved_next)?;
+    let writer = app.clone();
+    let (was, out) = off_main_in_turn(move || -> Result<(bool, SettingsView), String> {
+        let state = writer.state::<ShellState>();
+        let mut was = desktop_control;
+        let next = change_settings(&state, |now| {
+            was = now.desktop_control;
+            Ok(ShellSettings {
+                close_to_tray,
+                workspace: workspace.trim().to_string(),
+                approvals,
+                desktop_control,
+                ..now
+            })
+        })?;
         #[cfg(desktop)]
-        episode::sync_cua(desktop_control, episode::cua_flag(&dir), episode::hub_exe());
-        Ok(view(&saved_next))
+        episode::sync_cua(
+            desktop_control,
+            episode::cua_flag(&state.config_dir),
+            episode::hub_exe(),
+        );
+        Ok((was, view(&next)))
     })
     .await??;
     #[cfg(desktop)]
-    if prev.desktop_control != desktop_control {
+    if was != desktop_control {
         nyx_desktop::set_desktop_enabled(desktop_control);
         desktop_switched(&app, &state, desktop_control);
     }
     #[cfg(mobile)]
-    let _ = &app;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    let _ = (&app, &state, was);
     Ok(out)
 }
 
@@ -554,6 +587,7 @@ async fn bot_desktop_frame() -> Result<Option<String>, String> {
 /// that can't start leaves the switch off and says why.
 #[tauri::command]
 async fn set_bot_desktop(
+    app: AppHandle,
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<bot_screen::BotDesktopView, String> {
@@ -561,110 +595,87 @@ async fn set_bot_desktop(
     // Starting waits for the X server, so it runs off the main thread.
     let started = off_main(move || bot_screen::apply(&dir, on)).await?;
     let on = on && started.is_ok();
-    let next = ShellSettings {
-        bot_desktop: on,
-        ..current(&state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    off_main_in_turn(move || {
+        change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                bot_desktop: on,
+                ..now
+            })
+        })
+    })
+    .await??;
     Ok(bot_screen::view(on, started.err()))
 }
 
 /// Settings → Appearance; the page applies it at once.
 #[tauri::command]
-fn set_theme(state: State<'_, ShellState>, theme: settings::Theme) -> Result<SettingsView, String> {
-    let next = ShellSettings {
-        theme,
-        ..current(&state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+async fn set_theme(app: AppHandle, theme: settings::Theme) -> Result<SettingsView, String> {
+    save_and_view(app, move |now| Ok(ShellSettings { theme, ..now })).await
 }
 
 /// Settings → Behavior → Dockable panels, on or off. The layout is kept
 /// either way, so turning it back on restores the panes as they were.
 #[tauri::command]
-fn set_dock_panels(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
-    let next = ShellSettings {
-        dock_panels: on,
-        ..current(&state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+async fn set_dock_panels(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
+            dock_panels: on,
+            ..now
+        })
+    })
+    .await
 }
 
 /// Settings → Account → unofficial Grok CLI proxy toggle (on by default).
 #[tauri::command]
-async fn set_grok_cli_proxy(
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
-    let next = ShellSettings {
-        grok_cli_proxy: on,
-        ..current(&state)
-    };
-    let dir = state.config_dir.clone();
-    let saved_next = next.clone();
-    let shown = off_main(move || {
-        settings::save(&dir, &saved_next)?;
+async fn set_grok_cli_proxy(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    off_main_in_turn(move || {
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                grok_cli_proxy: on,
+                ..now
+            })
+        })?;
         nyx_agent::providers::grok_cli_proxy::set_enabled(on);
         if on {
             nyx_agent::providers::grok_cli_proxy::clear_pause();
             nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
         }
-        Ok::<SettingsView, String>(view(&saved_next))
+        Ok(view(&next))
     })
-    .await??;
-    state
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .grok_cli_proxy = on;
-    Ok(shown)
+    .await?
 }
 
 /// Settings → Local AI → "Retry refused tasks on my local model" (on by default).
 #[tauri::command]
-async fn set_retry_refused_locally(
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
-    let next = ShellSettings {
-        retry_refused_locally: on,
-        ..current(&state)
-    };
-    let dir = state.config_dir.clone();
-    let saved_next = next.clone();
-    let shown = off_main(move || {
-        settings::save(&dir, &saved_next)?;
+async fn set_retry_refused_locally(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    off_main_in_turn(move || {
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                retry_refused_locally: on,
+                ..now
+            })
+        })?;
         nyx_agent::route::refusal_retry::set_enabled(on);
-        Ok::<SettingsView, String>(view(&saved_next))
+        Ok(view(&next))
     })
-    .await??;
-    state
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retry_refused_locally = on;
-    Ok(shown)
+    .await?
 }
 
 /// The dock's layout as the person left it (a drag, a resize, a split). It is
 /// cleaned on the way in, so what loads back always obeys the dock's rules.
 #[tauri::command]
-fn save_dock_layout(
-    state: State<'_, ShellState>,
+async fn save_dock_layout(
+    app: AppHandle,
     layout: settings::DockLayout,
 ) -> Result<SettingsView, String> {
-    let next = ShellSettings {
-        dock_layout: layout.cleaned(),
-        ..current(&state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
+            dock_layout: layout.cleaned(),
+            ..now
+        })
+    })
+    .await
 }
 
 /// Auto setup: the first-run window, the corner note, Settings → Auto setup
@@ -673,7 +684,6 @@ fn save_dock_layout(
 /// saved (a full disk, a read-only folder) nothing is saved and it errs.
 #[tauri::command]
 async fn auto_setup(
-    state: State<'_, ShellState>,
     window: tauri::WebviewWindow,
     act: auto_setup::Act,
 ) -> Result<auto_setup::Reply, String> {
@@ -681,11 +691,13 @@ async fn auto_setup(
     if matches!(act, auto_setup::Act::Pass { .. }) {
         tell_display(&window);
     }
-    let dir = state.config_dir.clone();
-    let has_chats_flag = off_main(move || !history::list(&dir).is_empty()).await?;
-    let before = current(&state);
-    let mut settings = before.clone();
-    let reply = {
+    let app = window.app_handle().clone();
+    let (reply, before, settings) = off_main_in_turn(move || {
+        let state = app.state::<ShellState>();
+        let has_chats_flag = !history::list(&state.config_dir).is_empty();
+        let _one = SETTINGS_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = current(&state);
+        let mut settings = before.clone();
         let mut session = state.auto.lock().unwrap_or_else(|e| e.into_inner());
         let has_chats = || has_chats_flag;
         let mut tuner = auto_setup::Tuner {
@@ -699,14 +711,15 @@ async fn auto_setup(
             generation: nyx_agent::device::generation(),
         };
         let said = tuner.act(act)?;
-        tuner.reply(said)
-    };
-    if settings != before {
-        let dir = state.config_dir.clone();
-        let to_save = settings.clone();
-        off_main(move || settings::save(&dir, &to_save)).await??;
-        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
-    }
+        let reply = tuner.reply(said);
+        drop(session);
+        if settings != before {
+            settings::save(&state.config_dir, &settings)?;
+            *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+        }
+        Ok::<_, String>((reply, before, settings))
+    })
+    .await??;
     if settings.text_size != before.text_size {
         zoom(&window, settings.text_size);
     }
@@ -892,12 +905,12 @@ fn run_slash_line(
         },
     )?;
     if let Some(path) = done.workspace {
-        let next = ShellSettings {
-            workspace: path,
-            ..current(state)
-        };
-        settings::save(&state.config_dir, &next)?;
-        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        change_settings(state, |now| {
+            Ok(ShellSettings {
+                workspace: path,
+                ..now
+            })
+        })?;
     }
     if let slash::Effect::Deleted { id, .. } = &done.effect {
         end_chat(state, id);
@@ -1070,9 +1083,12 @@ mod external_url_tests {
 }
 
 #[tauri::command]
-fn set_api_key(state: State<'_, ShellState>, key: String) -> Result<SettingsView, String> {
-    credential::save_key(&key)?;
-    Ok(view(&current(&state)))
+async fn set_api_key(app: AppHandle, key: String) -> Result<SettingsView, String> {
+    off_main_in_turn(move || {
+        credential::save_key(&key)?;
+        Ok(view(&current(&app.state::<ShellState>())))
+    })
+    .await?
 }
 
 /// Sign in with Grok, step one: the code and the page to type it at.
@@ -1095,17 +1111,26 @@ async fn poll_grok_sign_in(state: State<'_, ShellState>) -> Result<oauth::Poll, 
 }
 
 #[tauri::command]
-fn grok_sign_out(state: State<'_, ShellState>) -> Result<SettingsView, String> {
+async fn grok_sign_out(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<SettingsView, String> {
     state.sign_in.cancel();
-    oauth::sign_out(&oauth::Keychain)?;
-    nyx_agent::route::grok_skip::clear(&nyx_agent::perm::app_config_dir());
-    Ok(view(&current(&state)))
+    off_main_in_turn(move || {
+        oauth::sign_out(&oauth::Keychain)?;
+        nyx_agent::route::grok_skip::clear(&nyx_agent::perm::app_config_dir());
+        Ok(view(&current(&app.state::<ShellState>())))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn clear_api_key(state: State<'_, ShellState>) -> Result<SettingsView, String> {
-    credential::delete_key()?;
-    Ok(view(&current(&state)))
+async fn clear_api_key(app: AppHandle) -> Result<SettingsView, String> {
+    off_main_in_turn(move || {
+        credential::delete_key()?;
+        Ok(view(&current(&app.state::<ShellState>())))
+    })
+    .await?
 }
 
 fn session(state: &ShellState, conversation_id: &str) -> Arc<agent::Session> {
@@ -1452,13 +1477,12 @@ fn save_last_chat(state: &ShellState, conversation_id: &str) {
     if !now.last_chat.is_empty() {
         dialogue_reflect::note_chat_switch(&state.config_dir, &now.last_chat);
     }
-    let next = ShellSettings {
-        last_chat: conversation_id.to_string(),
-        ..now
-    };
-    if settings::save(&state.config_dir, &next).is_ok() {
-        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
-    }
+    let _ = change_settings(state, |now| {
+        Ok(ShellSettings {
+            last_chat: conversation_id.to_string(),
+            ..now
+        })
+    });
 }
 
 pub(crate) async fn chat_turn(
@@ -1786,7 +1810,7 @@ fn answer_heavy_skill_confirm(
 }
 
 #[tauri::command]
-fn answer_reasoning_where_confirm(
+async fn answer_reasoning_where_confirm(
     state: State<'_, ShellState>,
     conversation_id: String,
     choice: String,
@@ -1805,7 +1829,9 @@ fn answer_reasoning_where_confirm(
             };
             set_override(&conversation_id, ov);
             if remember {
-                set_reasoning_where(&state.config_dir, where_, nyx_core::now_ms())?;
+                let dir = state.config_dir.clone();
+                off_main_in_turn(move || set_reasoning_where(&dir, where_, nyx_core::now_ms()))
+                    .await??;
             }
             Ok(true)
         }
@@ -2029,8 +2055,9 @@ fn answer_inbox(
 
 /// Remembers a picked reply chip, so the next waiting card ranks it higher.
 #[tauri::command]
-fn reply_pick(state: State<'_, ShellState>, key: String) {
-    agent::note_reply_pick(&state.config_dir, &key);
+async fn reply_pick(state: State<'_, ShellState>, key: String) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || agent::note_reply_pick(&dir, &key)).await
 }
 
 #[tauri::command]
@@ -2054,42 +2081,40 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
 /// Steer now from the Activity menu: the queued words join the running
 /// reply at its next step. False when that chat has no reply running.
 #[tauri::command]
-fn steer_chat(
+async fn steer_chat(
     state: State<'_, ShellState>,
     conversation_id: String,
     text: String,
     print_lab_view: Option<print_lab::context::ContextRequest>,
-) -> bool {
+) -> Result<bool, String> {
     // A research line needs a turn of its own, so it stays in line.
     if nyx_agent::research::is_command(&text) {
-        return false;
+        return Ok(false);
     }
-    if turns::is_print_lab_chat(&conversation_id) {
-        let session = state
-            .chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&conversation_id)
-            .cloned();
-        let Some(session) = session.filter(|s| s.busy() && !text.trim().is_empty()) else {
-            return false;
-        };
-        turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
-        // Read the printer without holding the chats lock.
-        let text = turns::with_print_lab(
-            &state.config_dir,
-            &conversation_id,
-            print_lab_view.as_ref(),
-            text,
-        );
-        return session.steer(&text);
-    }
-    state
+    let _turn = turns::STEER_TURNS.lock().await;
+    let session = state
         .chats
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&conversation_id)
-        .is_some_and(|session| session.steer(&text))
+        .cloned();
+    let Some(session) = session else {
+        return Ok(false);
+    };
+    if !turns::is_print_lab_chat(&conversation_id) {
+        return Ok(session.steer(&text));
+    }
+    if !session.busy() || text.trim().is_empty() {
+        return Ok(false);
+    }
+    let dir = state.config_dir.clone();
+    // Reads the printer, so it can wait on the network.
+    off_main(move || {
+        turns::remember_print_lab(&dir, &conversation_id, print_lab_view.clone());
+        let text = turns::with_print_lab(&dir, &conversation_id, print_lab_view.as_ref(), text);
+        session.steer(&text)
+    })
+    .await
 }
 
 /// Background work waits while a chat is running or a decision waits for
@@ -2107,26 +2132,42 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
-/// desktop control and every running prompt (`agent::halt`), then tells the
-/// window, which shows it.
+/// desktop control, every running prompt and all background work
+/// ([`halt_work`]), then tells the window, which shows it.
 #[cfg(desktop)]
 fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
-    let (busy, open) = {
-        let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
+    let (busy, open) = halt_work(&state.config_dir, &state.chats);
+    let _ = app.emit(HALT_EVENT, &busy);
+    emit_ended(app, open, "halt");
+    busy
+}
+
+/// Stops every chat (`agent::halt`), then every background run: `/bg` and
+/// `/send` runs going or queued, resumed Workboard runs and jobs such as
+/// slicing. Returns the chats that were mid-reply and the desktop sessions
+/// that were open.
+#[cfg(desktop)]
+fn halt_work(
+    config_dir: &Path,
+    chats: &Mutex<HashMap<String, Arc<agent::Session>>>,
+) -> (Vec<String>, Vec<OpenEpisode>) {
+    let halted = {
+        let chats = chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        let stopped = agent::halt(&state.config_dir, chats.values());
+        let stopped = agent::halt(config_dir, chats.values());
         for chat in chats.keys() {
             helper_asks::user_cancelled(chat);
         }
         (stopped, open)
     };
-    let _ = app.emit(HALT_EVENT, &busy);
-    emit_ended(app, open, "halt");
-    busy
+    // After the halt stamp: this waits on the run list and the saved runs'
+    // file, and desktop control must not.
+    bg_runs::stop_all();
+    halted
 }
 
 /// A chat's open desktop session, with the chat it is on.
@@ -2637,7 +2678,7 @@ fn chip_row(
         (Some(id), chips::COMPOSER | chips::CODE) => chip_chat(dir, id),
         _ => (Vec::new(), None),
     };
-    let follow = ups.map(|u| u.chips).unwrap_or_default();
+    let ups = ups.unwrap_or_default();
     let local = now_clock(clock);
     let quiet = !settings.behavior.quiet_start.is_empty()
         && nyx_core::quiet_hours_active(
@@ -2645,7 +2686,19 @@ fn chip_row(
             &settings.behavior.quiet_start,
             &settings.behavior.quiet_end,
         );
-    let first_run = chat.is_empty() && history::list(dir).is_empty();
+    // An empty chat opens on what came before: the saved chats say whether
+    // this is a first run and which project was worked in last.
+    let saved = if chat.is_empty() {
+        history::list(dir)
+    } else {
+        Vec::new()
+    };
+    let first_run = chat.is_empty() && saved.is_empty();
+    let last_project = conversation_id
+        .as_deref()
+        .and_then(|id| projects::chat::name(dir, id))
+        .or_else(|| history::last_project(saved))
+        .unwrap_or_default();
     #[cfg(desktop)]
     let focus_extra: Vec<_> = {
         let on = pc_helpers::read(dir).focus_help;
@@ -2704,7 +2757,11 @@ fn chip_row(
             } else {
                 ""
             },
-            follow_ups: &follow,
+            follow_ups: &ups.chips,
+            last: ups.last,
+            skill_count: u32::try_from(nyx_agent::skills_on_in(&dir.join("skills")))
+                .unwrap_or(u32::MAX),
+            last_project: &last_project,
             mode: mode.as_str(),
             ai_ready: ai_ready(dir),
             first_run,
@@ -2822,60 +2879,78 @@ async fn list_routines(state: State<'_, ShellState>) -> Result<Vec<routines_page
 
 #[cfg(desktop)]
 #[tauri::command]
-fn set_routine_on(
+async fn set_routine_on(
     state: State<'_, ShellState>,
     name: String,
     on: bool,
 ) -> Result<Vec<routines_page::Row>, String> {
-    nyx_agent::routine_triggers::set_on(&state.config_dir, &name, on)?;
-    Ok(routines_page::rows(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        nyx_agent::routine_triggers::set_on(&dir, &name, on)?;
+        Ok(routines_page::rows(&dir))
+    })
+    .await?
 }
 
 /// Allow on a routine's row: its change steps, as the row showed them, may
 /// run unattended.
 #[cfg(desktop)]
 #[tauri::command]
-fn allow_routine(
+async fn allow_routine(
     state: State<'_, ShellState>,
     name: String,
     hash: String,
 ) -> Result<Vec<routines_page::Row>, String> {
-    routines_page::allow(&state.config_dir, &name, &hash)?;
-    Ok(routines_page::rows(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        routines_page::allow(&dir, &name, &hash)?;
+        Ok(routines_page::rows(&dir))
+    })
+    .await?
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-fn revoke_routine(
+async fn revoke_routine(
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<Vec<routines_page::Row>, String> {
-    routines_page::revoke(&state.config_dir, &name)?;
-    Ok(routines_page::rows(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        routines_page::revoke(&dir, &name)?;
+        Ok(routines_page::rows(&dir))
+    })
+    .await?
 }
 
 /// Apply on a routine's suggested fix.
 #[cfg(desktop)]
 #[tauri::command]
-fn apply_routine_fix(state: State<'_, ShellState>, name: String) -> Result<String, String> {
-    routines_page::apply_fix(&state.config_dir, &name)
+async fn apply_routine_fix(state: State<'_, ShellState>, name: String) -> Result<String, String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || routines_page::apply_fix(&dir, &name)).await?
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-fn dismiss_routine_fix(
+async fn dismiss_routine_fix(
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<Vec<routines_page::Row>, String> {
-    routines_page::dismiss_fix(&state.config_dir, &name)?;
-    Ok(routines_page::rows(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        routines_page::dismiss_fix(&dir, &name)?;
+        Ok(routines_page::rows(&dir))
+    })
+    .await?
 }
 
 /// Undo on a routine's row: the newest saved change to it goes back.
 #[cfg(desktop)]
 #[tauri::command]
-fn undo_routine(state: State<'_, ShellState>, name: String) -> Result<String, String> {
-    routines_page::undo(&state.config_dir, &name)
+async fn undo_routine(state: State<'_, ShellState>, name: String) -> Result<String, String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || routines_page::undo(&dir, &name)).await?
 }
 
 #[cfg(desktop)]
@@ -3324,6 +3399,19 @@ async fn off_main<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
+/// The commands that write ran one at a time, in the order they were sent,
+/// while they ran on the main thread. Off it they still do.
+static WRITE_TURNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// [`off_main`] for a command that writes: it waits for the writes sent
+/// before it. `job` must not run another in-turn command.
+pub(crate) async fn off_main_in_turn<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let _turn = WRITE_TURNS.lock().await;
+    off_main(job).await
+}
+
 #[tauri::command]
 async fn get_team(state: State<'_, ShellState>) -> Result<team::Page, String> {
     let dir = state.config_dir.clone();
@@ -3706,12 +3794,13 @@ async fn run_update_offer(
 
 /// A Home tile's Copy setup: the setup's steps, to paste by hand.
 #[tauri::command]
-fn home_setup_steps(module: String) -> Result<String, String> {
-    match module.as_str() {
+async fn home_setup_steps(module: String) -> Result<String, String> {
+    off_main(move || match module.as_str() {
         #[cfg(desktop)]
         "frame_rate" => Ok(nyx_agent::indexers::display_fps::setup::copy_text(false)),
         _ => Err("That module has no setup here.".into()),
-    }
+    })
+    .await?
 }
 
 /// Home's Clips tile: play the clip at this place in its list.
@@ -3940,12 +4029,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             cancel_chat(state, own(args)?);
             Ok(Value::Null)
         }
-        "steer_chat" => out(steer_chat(
+        "steer_chat" => out(block_on(steer_chat(
             state,
             drive(args)?,
             arg(args, "text")?,
             arg(args, "printLabView")?,
-        )),
+        ))?),
         "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
@@ -4066,43 +4155,43 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             state,
             arg(args, "query")?,
         ))?),
-        "edit_memory_row" => out(commands::memory::edit_memory_row(
+        "edit_memory_row" => out(block_on(commands::memory::edit_memory_row(
             state,
             arg(args, "id")?,
             arg(args, "text")?,
-        )?),
-        "forget_memory_row" => out(commands::memory::forget_memory_row(
+        ))?),
+        "forget_memory_row" => out(block_on(commands::memory::forget_memory_row(
             state,
             arg(args, "id")?,
-        )?),
-        "undo_forget_memory_row" => out(commands::memory::undo_forget_memory_row(
+        ))?),
+        "undo_forget_memory_row" => out(block_on(commands::memory::undo_forget_memory_row(
             state,
             arg(args, "id")?,
-        )?),
-        "approve_memory_row" => out(commands::memory::approve_memory_row(
+        ))?),
+        "approve_memory_row" => out(block_on(commands::memory::approve_memory_row(
             state,
             arg(args, "id")?,
-        )?),
-        "set_memory_writes" => out(commands::memory::set_memory_writes(
+        ))?),
+        "set_memory_writes" => out(block_on(commands::memory::set_memory_writes(
             state,
             arg(args, "on")?,
-        )?),
-        "pause_memory_row" => out(commands::memory::pause_memory_row(
+        ))?),
+        "pause_memory_row" => out(block_on(commands::memory::pause_memory_row(
             state,
             arg(args, "id")?,
             arg(args, "paused")?,
-        )?),
+        ))?),
         "pin_memory_row" => out(block_on(commands::memory::pin_memory_row(
             state,
             arg(args, "id")?,
             arg(args, "pinned")?,
         ))?),
         "rollback_soul_memory" => out(block_on(commands::memory::rollback_soul_memory())?),
-        "add_personal_fact" => out(commands::memory::add_personal_fact(
+        "add_personal_fact" => out(block_on(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
             arg(args, "group")?,
-        )?),
+        ))?),
         "get_memory_files" => out(block_on(commands::memory::get_memory_files())?),
         "save_memory_file" => out(block_on(commands::memory::save_memory_file(
             arg(args, "name")?,
@@ -4117,12 +4206,16 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             out(block_on(commands::memory::reflect_memory(state, Some(id)))?)
         }
         "tidy_memory_ledger" => out(block_on(commands::memory::tidy_memory_ledger())?),
-        "apply_memory_raw_tidy" => out(commands::memory::apply_memory_raw_tidy()?),
-        "dismiss_memory_raw_tidy" => out(commands::memory::dismiss_memory_raw_tidy()?),
-        "get_memory_retention" => out(commands::memory::get_memory_retention()),
-        "set_memory_retention" => out(commands::memory::set_memory_retention(arg(args, "days")?)?),
-        "get_chat_archive" => out(commands::memory::get_chat_archive()),
-        "set_chat_archive" => out(commands::memory::set_chat_archive(arg(args, "days")?)?),
+        "apply_memory_raw_tidy" => out(block_on(commands::memory::apply_memory_raw_tidy())?),
+        "dismiss_memory_raw_tidy" => out(block_on(commands::memory::dismiss_memory_raw_tidy())?),
+        "get_memory_retention" => out(block_on(commands::memory::get_memory_retention())?),
+        "set_memory_retention" => out(block_on(commands::memory::set_memory_retention(arg(
+            args, "days",
+        )?))?),
+        "get_chat_archive" => out(block_on(commands::memory::get_chat_archive())?),
+        "set_chat_archive" => out(block_on(commands::memory::set_chat_archive(arg(
+            args, "days",
+        )?))?),
         "list_connectors" => out(block_on(commands::connectors::list_connectors(state))?),
         "check_connectors" => out(block_on(commands::connectors::check_connectors(state))?),
         "restart_connector" => out(block_on(commands::connectors::restart_connector(
@@ -4413,7 +4506,7 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         ))?),
         "get_behavior" => out(commands::privacy::get_behavior(state)),
         "get_privacy" => out(block_on(commands::privacy::get_privacy(state))?),
-        "get_background" => out(commands::privacy::get_background(state)?),
+        "get_background" => out(block_on(commands::privacy::get_background(state))?),
         // A browser sees inbox rows only for the chats it started; parks
         // belong to the desktop and never cross.
         "decision_inbox" => {
@@ -4445,7 +4538,7 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             |chat| web.owns(chat),
         )?),
         "reply_pick" => {
-            reply_pick(state, arg(args, "key")?);
+            block_on(reply_pick(state, arg(args, "key")?))?;
             Ok(Value::Null)
         }
         "transcribe_remote" => {
@@ -4746,20 +4839,23 @@ pub fn run_automations() -> ! {
 /// app closed.
 #[cfg(desktop)]
 #[tauri::command]
-fn get_automations_service() -> Result<bool, String> {
-    headless_service::installed()
+async fn get_automations_service() -> Result<bool, String> {
+    off_main(headless_service::installed).await?
 }
 
 /// Automations page switch: install or remove the login service.
 #[cfg(desktop)]
 #[tauri::command]
-fn set_automations_service(on: bool) -> Result<bool, String> {
-    if on {
-        headless_service::install()?;
-    } else {
-        headless_service::remove()?;
-    }
-    headless_service::installed()
+async fn set_automations_service(on: bool) -> Result<bool, String> {
+    off_main_in_turn(move || {
+        if on {
+            headless_service::install()?;
+        } else {
+            headless_service::remove()?;
+        }
+        headless_service::installed()
+    })
+    .await?
 }
 
 #[cfg(desktop)]
@@ -5530,15 +5626,22 @@ pub fn run() {
                 #[cfg(desktop)]
                 if window.label() == desktop_nyx::LABEL {
                     let state = window.state::<ShellState>();
-                    let next = desktop_nyx::apply_patch(
-                        current(&state),
-                        desktop_nyx::Patch {
-                            undocked: Some(false),
-                            ..desktop_nyx::Patch::default()
-                        },
-                    );
-                    let _ = settings::save(&state.config_dir, &next);
-                    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+                    let docked = |now| {
+                        desktop_nyx::apply_patch(
+                            now,
+                            desktop_nyx::Patch {
+                                undocked: Some(false),
+                                ..desktop_nyx::Patch::default()
+                            },
+                        )
+                    };
+                    // Her window is closing either way, so a failed save still docks her.
+                    let next =
+                        change_settings(&state, |now| Ok(docked(now))).unwrap_or_else(|_| {
+                            let mut now = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+                            *now = docked(now.clone());
+                            now.clone()
+                        });
                     // Alt+F4 on her: the tray and every page hear it too.
                     desktop_nyx::publish(window.app_handle(), &next);
                     return;
@@ -6737,9 +6840,9 @@ mod command_tests {
         // One at a time, the read inside the lock.
         let write = item_after(&src, "async fn desktop_nyx_write(");
         assert!(write.contains(&squeeze(concat!(
-            "let _one = DESKTOP_NYX_WRITES.lock().await; let next = change(current(state))?; ",
+            "let _one = DESKTOP_NYX_WRITES.lock().await; let next = change_settings(state, change)?; ",
             "desktop_nyx_",
-            "commit(app, state, next, window)"
+            "commit(app, next, window)"
         ))));
         assert_eq!(
             src.matches(concat!("desktop_nyx_", "commit(app,")).count(),
@@ -7279,6 +7382,75 @@ mod web_command_tests {
             game_session: Mutex::default(),
             chat_pick: Mutex::default(),
         }
+    }
+
+    /// Two settings pages saving at once: each write starts from the other's,
+    /// so neither is undone, in the app or on disk.
+    #[test]
+    fn settings_written_at_once_all_stay() {
+        let dir = temp_dir("settings-writes");
+        let state = state_at(&dir);
+        super::change_settings(&state, |now| {
+            Ok(super::ShellSettings {
+                workspace: String::new(),
+                ..now
+            })
+        })
+        .expect("first save");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for letter in "abcdefgh".chars() {
+                let (state, start) = (&state, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    super::change_settings(state, |mut now| {
+                        now.workspace.push(letter);
+                        Ok(now)
+                    })
+                    .expect("save");
+                });
+            }
+        });
+        for written in [
+            super::current(&state).workspace,
+            crate::settings::load(&dir).workspace,
+        ] {
+            let mut letters: Vec<char> = written.chars().collect();
+            letters.sort_unstable();
+            assert_eq!(letters.into_iter().collect::<String>(), "abcdefgh");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused change saves nothing and leaves the app's settings alone.
+    #[test]
+    fn a_refused_settings_change_changes_nothing() {
+        let dir = temp_dir("settings-refused");
+        let state = state_at(&dir);
+        let before = super::current(&state);
+        let refused = super::change_settings(&state, |_| Err("no".into()));
+        assert_eq!(refused.err().as_deref(), Some("no"));
+        assert_eq!(super::current(&state), before);
+        assert!(std::fs::read_dir(&dir).expect("dir").next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first write is the slowest, and still lands first.
+    #[test]
+    fn writes_off_the_main_thread_land_in_the_order_sent() {
+        let landed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tauri::async_runtime::block_on(async {
+            let write = |n: u64| {
+                let landed = std::sync::Arc::clone(&landed);
+                super::off_main_in_turn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60 - 20 * n));
+                    landed.lock().unwrap().push(n);
+                })
+            };
+            let (a, b, c) = tokio::join!(write(0), write(1), write(2));
+            a.and(b).and(c).expect("every write ran");
+        });
+        assert_eq!(*landed.lock().unwrap(), [0, 1, 2]);
     }
 
     /// Opening chat A, then chat B before A's load is back: B is the chat

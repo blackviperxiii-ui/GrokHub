@@ -682,12 +682,12 @@ fn interrupt(child: &mut Child) {
     #[cfg(windows)]
     {
         let mut tree = nyx_core::proc_util::command("taskkill");
-        tree.args(["/F", "/T", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        nyx_core::proc_util::hide_windows_console(&mut tree);
-        let _ = tree.status();
+        tree.args(["/F", "/T", "/PID", &child.id().to_string()]);
+        let _ = nyx_core::proc_util::output_within(
+            &mut tree,
+            std::time::Duration::from_secs(10),
+            4 * 1024,
+        );
         let _ = child.kill();
     }
 }

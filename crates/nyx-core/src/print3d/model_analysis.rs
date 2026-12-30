@@ -25,6 +25,16 @@ const FLAT_DEG: f64 = 80.0;
 pub const BRIDGE_MM: f64 = 10.0;
 /// Two bodies nearer than this are a joint printed in place.
 const JOINT_MM: f64 = 0.6;
+/// First-layer clearance starts at this many nozzle diameters.
+const LAYER1_NOZZLE_CLEARANCE: f64 = 3.0;
+/// Typical brim width used when the job has not named one.
+const DEFAULT_BRIM_MM: f64 = 5.0;
+/// Typical brim-object gap used when the job has not named one.
+const DEFAULT_BRIM_GAP_MM: f64 = 0.15;
+/// Default nozzle when analysis runs without a printer.
+const DEFAULT_NOZZLE_MM: f64 = 0.4;
+/// Faces this close to the first layer still count for island gaps.
+const LAYER1_MM: f64 = 0.3;
 /// How far apart points may be and still be the same one.
 const WELD_MM: f64 = 1e-3;
 /// What still counts as touching the bed.
@@ -122,6 +132,44 @@ pub struct Joints {
     pub print_in_place: bool,
     /// The tightest gap between two bodies.
     pub tightest_gap_mm: Option<f64>,
+    /// Separate pieces that touch the bed.
+    pub bed_islands: usize,
+    /// The tightest first-layer gap between those islands.
+    pub smallest_layer1_gap_mm: Option<f64>,
+    /// Moving parts whose first-layer gaps a brim would fill.
+    pub articulated: bool,
+}
+
+/// How wide a first-layer gap a brim or a nozzle can close.
+pub fn layer1_clearance_mm(nozzle: f64, brim_width: f64, brim_gap: f64) -> f64 {
+    let nozzle = if nozzle > 0.0 {
+        nozzle
+    } else {
+        DEFAULT_NOZZLE_MM
+    };
+    let brim = brim_width.max(0.0) + brim_gap.max(0.0);
+    (LAYER1_NOZZLE_CLEARANCE * nozzle).max(brim)
+}
+
+/// A gap the first layer cannot reliably leave open.
+pub fn layer1_fuse_mm(nozzle: f64) -> f64 {
+    let nozzle = if nozzle > 0.0 {
+        nozzle
+    } else {
+        DEFAULT_NOZZLE_MM
+    };
+    (nozzle * 0.75).max(0.3)
+}
+
+/// Expand each island by half the first-layer line width. If those grown
+/// islands would touch, the measured gap may fuse. Falls back to the nozzle
+/// rule when the job has no first-layer line width.
+pub fn layer1_expand_fuse_mm(first_line_width: f64, nozzle: f64) -> f64 {
+    if first_line_width > 0.0 {
+        first_line_width
+    } else {
+        layer1_fuse_mm(nozzle)
+    }
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -687,11 +735,231 @@ fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
     (thin, joints)
 }
 
-/// Measure parts that are already in place, in millimetres.
-fn measure(
+type Segment = ([f64; 2], [f64; 2]);
+
+fn xy(p: Point) -> [f64; 2] {
+    [p[0], p[1]]
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn closest_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-18 {
+        return a;
+    }
+    let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2;
+    let t = t.clamp(0.0, 1.0);
+    [a[0] + dx * t, a[1] + dy * t]
+}
+
+fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let cross = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+    let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
+}
+
+/// Keep the part of a face that lies in the first-layer band.
+fn clip_below(corners: Triangle, zmax: f64) -> Vec<Point> {
+    let mut out = Vec::new();
+    for i in 0..3 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 3];
+        let a_in = a[2] <= zmax + 1e-9;
+        let b_in = b[2] <= zmax + 1e-9;
+        if a_in && b_in {
+            out.push(b);
+        } else if a_in && !b_in {
+            out.push(cross_z(a, b, zmax));
+        } else if !a_in && b_in {
+            out.push(cross_z(a, b, zmax));
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn cross_z(a: Point, b: Point, z: f64) -> Point {
+    let span = b[2] - a[2];
+    let t = if span.abs() < 1e-12 {
+        0.0
+    } else {
+        ((z - a[2]) / span).clamp(0.0, 1.0)
+    };
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+fn segment_box(segment: Segment) -> ([f64; 2], [f64; 2]) {
+    let (a, b) = segment;
+    (
+        [a[0].min(b[0]), a[1].min(b[1])],
+        [a[0].max(b[0]), a[1].max(b[1])],
+    )
+}
+
+fn box_gap(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2])) -> f64 {
+    let dx = (a.0[0] - b.1[0]).max(b.0[0] - a.1[0]).max(0.0);
+    let dy = (a.0[1] - b.1[1]).max(b.0[1] - a.1[1]).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn island_box(segments: &[Segment]) -> Option<([f64; 2], [f64; 2])> {
+    let mut bounds: Option<([f64; 2], [f64; 2])> = None;
+    for &segment in segments {
+        let (lo, hi) = segment_box(segment);
+        bounds = Some(match bounds {
+            Some((min, max)) => (
+                [min[0].min(lo[0]), min[1].min(lo[1])],
+                [max[0].max(hi[0]), max[1].max(hi[1])],
+            ),
+            None => (lo, hi),
+        });
+    }
+    bounds
+}
+
+/// Closest XY distance between two islands. Segments farther than the best
+/// gap so far are skipped, and the search stops at contact.
+fn closest_segments(left: &[Segment], right: &[Segment], mut best: f64) -> f64 {
+    let (Some(left_box), Some(right_box)) = (island_box(left), island_box(right)) else {
+        return best;
+    };
+    if box_gap(left_box, right_box) >= best {
+        return best;
+    }
+    const CELL: f64 = 1.0;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (n, &segment) in right.iter().enumerate() {
+        let (lo, hi) = segment_box(segment);
+        for x in cell_span(lo[0], hi[0], CELL) {
+            for y in cell_span(lo[1], hi[1], CELL) {
+                grid.entry((x, y)).or_default().push(n);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..left.len()).collect();
+    order.sort_by(|&a, &b| {
+        box_gap(segment_box(left[a]), right_box)
+            .total_cmp(&box_gap(segment_box(left[b]), right_box))
+    });
+    for n in order {
+        if best <= 0.0 {
+            break;
+        }
+        let segment = left[n];
+        let reach = if best.is_finite() {
+            best
+        } else {
+            let dx = left_box.1[0].max(right_box.1[0]) - left_box.0[0].min(right_box.0[0]);
+            let dy = left_box.1[1].max(right_box.1[1]) - left_box.0[1].min(right_box.0[1]);
+            (dx * dx + dy * dy).sqrt() + 1.0
+        };
+        if box_gap(segment_box(segment), right_box) >= best {
+            continue;
+        }
+        let (lo, hi) = segment_box(segment);
+        let mut seen = std::collections::HashSet::new();
+        for x in cell_span(lo[0] - reach, hi[0] + reach, CELL) {
+            for y in cell_span(lo[1] - reach, hi[1] + reach, CELL) {
+                for &other in grid.get(&(x, y)).into_iter().flatten() {
+                    if !seen.insert(other) {
+                        continue;
+                    }
+                    let candidate = right[other];
+                    if box_gap(segment_box(segment), segment_box(candidate)) >= best {
+                        continue;
+                    }
+                    best = best.min(segment_distance(
+                        segment.0,
+                        segment.1,
+                        candidate.0,
+                        candidate.1,
+                    ));
+                    if best <= 0.0 {
+                        return 0.0;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn cell_span(lo: f64, hi: f64, cell: f64) -> std::ops::RangeInclusive<i32> {
+    let start = (lo / cell).floor() as i32;
+    let end = (hi / cell).floor() as i32;
+    start..=end
+}
+
+fn segment_distance(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segments_cross(a, b, c, d) {
+        return 0.0;
+    }
+    [
+        dist2(a, closest_on_segment(a, c, d)),
+        dist2(b, closest_on_segment(b, c, d)),
+        dist2(c, closest_on_segment(c, a, b)),
+        dist2(d, closest_on_segment(d, a, b)),
+    ]
+    .into_iter()
+    .fold(f64::INFINITY, f64::min)
+}
+
+/// First-layer islands and the gaps a brim would fill.
+fn layer1_joints(mesh: &Mesh, bed: f64, clearance: f64, mut joints: Joints) -> Joints {
+    let mut islands: Vec<Vec<Segment>> = vec![Vec::new(); mesh.body_count];
+    let mut on_bed = vec![false; mesh.body_count];
+    for n in 0..mesh.faces.len() {
+        let body = mesh.bodies[n];
+        let corners = mesh.corners(n);
+        if corners.iter().any(|p| p[2] <= bed + BED_MM) {
+            on_bed[body] = true;
+        }
+        if corners.iter().all(|p| p[2] > bed + LAYER1_MM) {
+            continue;
+        }
+        let clipped = clip_below(corners, bed + LAYER1_MM);
+        for i in 0..clipped.len() {
+            let next = clipped[(i + 1) % clipped.len()];
+            islands[body].push((xy(clipped[i]), xy(next)));
+        }
+    }
+    let bodies: Vec<usize> = (0..mesh.body_count).filter(|n| on_bed[*n]).collect();
+    joints.bed_islands = bodies.len();
+    let mut least = f64::INFINITY;
+    for (i, a) in bodies.iter().enumerate() {
+        for b in bodies.iter().skip(i + 1) {
+            least = least.min(closest_segments(&islands[*a], &islands[*b], least));
+            if least <= 0.0 {
+                break;
+            }
+        }
+        if least <= 0.0 {
+            break;
+        }
+    }
+    if least.is_finite() {
+        joints.smallest_layer1_gap_mm = Some(tidy(least));
+    }
+    let close = joints
+        .smallest_layer1_gap_mm
+        .is_some_and(|gap| gap < clearance);
+    joints.articulated = joints.print_in_place || (joints.bed_islands >= 2 && close);
+    joints
+}
+
+fn measure_with(
     parts: &[Vec<Triangle>],
     filaments: usize,
     bed: Option<Point>,
+    clearance: f64,
 ) -> Result<ModelAnalysis, String> {
     let count: usize = parts.iter().map(Vec::len).sum();
     if count > MAX_TRIANGLES {
@@ -721,6 +989,7 @@ fn measure(
         *value = tidy(*value);
     }
     let (thin, joints) = thin_and_joints(&mesh, &tree);
+    let joints = layer1_joints(&mesh, min[2], clearance, joints);
     let sloped = (0..mesh.faces.len())
         .filter(|n| (0.3..0.999).contains(&mesh.normals[*n][2]))
         .map(|n| mesh.areas[n])
@@ -847,6 +1116,12 @@ impl ModelAnalysis {
             joints: Joints {
                 print_in_place: self.joints.print_in_place || other.joints.print_in_place,
                 tightest_gap_mm: least(self.joints.tightest_gap_mm, other.joints.tightest_gap_mm),
+                bed_islands: self.joints.bed_islands + other.joints.bed_islands,
+                smallest_layer1_gap_mm: least(
+                    self.joints.smallest_layer1_gap_mm,
+                    other.joints.smallest_layer1_gap_mm,
+                ),
+                articulated: self.joints.articulated || other.joints.articulated,
             },
             sloped_top_area_mm2: tidy(self.sloped_top_area_mm2 + other.sloped_top_area_mm2),
         }
@@ -857,6 +1132,19 @@ impl ModelAnalysis {
 /// its own prints them one after another, so each counts by itself. `bed` is
 /// the printer's build volume.
 pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAnalysis, String> {
+    analyze_with(
+        sources,
+        bed,
+        layer1_clearance_mm(DEFAULT_NOZZLE_MM, DEFAULT_BRIM_MM, DEFAULT_BRIM_GAP_MM),
+    )
+}
+
+/// Measure with a first-layer clearance scaled to the nozzle and brim.
+pub fn analyze_with(
+    sources: &[AnalysisSource],
+    bed: Option<Point>,
+    clearance: f64,
+) -> Result<ModelAnalysis, String> {
     let mut plates: Vec<Plate> = vec![Vec::new()];
     let mut filaments = 1;
     for source in sources {
@@ -871,7 +1159,7 @@ pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAn
     let measured: Vec<ModelAnalysis> = plates
         .iter()
         .filter(|plate| !plate.is_empty())
-        .map(|plate| measure(plate, filaments, bed))
+        .map(|plate| measure_with(plate, filaments, bed, clearance))
         .collect::<Result<_, _>>()?;
     measured
         .into_iter()

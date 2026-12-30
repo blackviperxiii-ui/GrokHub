@@ -1005,14 +1005,11 @@
   gap: var(--space-16);
 }
 
-@container page (min-width: 720px) {
-  .pulse.page-shell ul.rows.feed {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
-    grid-auto-flow: dense;
-    gap: var(--page-gap);
-    align-items: stretch;
-  }
+.pulse.page-shell ul.rows.feed {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: stretch;
 }
 
 .pulse.page-shell .card.feed-card,
