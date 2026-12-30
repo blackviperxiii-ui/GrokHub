@@ -17,6 +17,17 @@ use nyx_agent::{
 use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
+/// Ends the learning turn-busy bit when a chat prompt returns or unwinds.
+#[cfg(desktop)]
+struct SituationalTurnGuard;
+
+#[cfg(desktop)]
+impl Drop for SituationalTurnGuard {
+    fn drop(&mut self) {
+        crate::situational::note_turn_end();
+    }
+}
+
 /// Casual chat in a Claude-plan conversation uses the native engine this turn.
 fn casual_plan_turn(text: &str) -> bool {
     let ask = nyx_agent::route::ask::read(
@@ -1147,6 +1158,12 @@ impl Session {
         self.desk_turn.store(route.desktop, Ordering::SeqCst);
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.busy.store(true, Ordering::SeqCst);
+        #[cfg(desktop)]
+        crate::situational::note_turn_begin();
+        // Clears the learning turn-busy bit on every exit path, including
+        // panic unwind from the worker wait.
+        #[cfg(desktop)]
+        let _turn_guard = SituationalTurnGuard;
         let ran = self
             .jobs
             .send(Job {
@@ -2145,7 +2162,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         }
                     }
                 }
-                UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Error { message } => {
+                    #[cfg(desktop)]
+                    {
+                        let lower = message.to_ascii_lowercase();
+                        let stalled = lower.contains("stall")
+                            || lower.contains("kept failing")
+                            || lower.contains("repeating");
+                        crate::situational::note_turn_error(stalled);
+                    }
+                    error = Some(message.clone());
+                }
                 UiEvent::Unverified {
                     paths,
                     replaced_text,

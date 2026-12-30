@@ -5838,7 +5838,9 @@ pub enum ContendedStop {
 
 /// The running server's pid and whether one is starting, without waiting on
 /// a busy slot.
-pub(crate) fn contention_view() -> (Option<u32>, bool) {
+/// Pid of the running server (if any) and whether one is starting. Used by
+/// the contention watch and the desktop situational context.
+pub fn contention_view() -> (Option<u32>, bool) {
     // The profiler's trial launches run outside the slot but are ours.
     let starting = STARTING.load(Ordering::SeqCst)
         || RELAUNCHING.load(Ordering::SeqCst)

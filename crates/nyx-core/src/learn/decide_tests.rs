@@ -357,7 +357,10 @@ fn the_log_keeps_every_act_and_only_changes_of_any_other_answer() {
 fn the_state_survives_the_file_and_forget_keeps_only_the_dials() {
     let dir = std::env::temp_dir().join(format!("decide-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(load(&dir), State::default());
+    // A missing file loads empty and migrates onto today's local day.
+    let empty = load(&dir);
+    assert_eq!(empty.budget_left(T), ACTS_PER_DAY);
+    assert!(empty.log().next().is_none());
     let p = sure("text-size");
     let first = with_state(&dir, |s| {
         s.set_dial(Area::Router, Dial::Offer);
@@ -799,4 +802,51 @@ fn a_router_decision_reads_as_what_the_router_would_change() {
             "Router: which model goes first for chat:default",
         ]
     );
+}
+
+#[test]
+fn daily_budget_uses_local_midnight() {
+    use super::hub;
+    hub::set_utc_offset_min(-360); // UTC−6
+    let mut s = graduated("local-day");
+    let p = sure("local-day");
+    assert_eq!(answer(&mut s, &p, T), (Verdict::Act, Reason::Sure));
+    assert_eq!(s.budget_left(T), 4);
+    // Same local day a few hours later still shares the budget.
+    assert_eq!(s.budget_left(T + 3 * HOUR), 4);
+    // Next local day restores the full budget.
+    assert_eq!(s.budget_left(T + DAY), 5);
+    hub::set_utc_offset_min(0);
+}
+
+#[test]
+fn moving_west_does_not_grant_a_fresh_budget() {
+    use super::hub;
+    hub::set_utc_offset_min(0);
+    let mut s = graduated("west");
+    let p = sure("west");
+    assert_eq!(answer(&mut s, &p, T), (Verdict::Act, Reason::Sure));
+    assert_eq!(s.budget_left(T), 4);
+    // UTC−14: local day number for T is one behind UTC day.
+    hub::set_utc_offset_min(-14 * 60);
+    assert_eq!(
+        s.budget_left(T),
+        4,
+        "traveling west must not reset the day's budget"
+    );
+    hub::set_utc_offset_min(0);
+}
+
+#[test]
+fn legacy_utc_budget_day_migrates_without_extra_acts() {
+    use super::hub;
+    hub::set_utc_offset_min(0);
+    let mut s = State::default();
+    // Fresh state migrates onto today's local day with a full budget.
+    s.ensure_local_budget_day(T, 0);
+    assert_eq!(s.budget_left(T), ACTS_PER_DAY);
+    // Re-run ensure is idempotent.
+    s.ensure_local_budget_day(T, 0);
+    assert_eq!(s.budget_left(T), ACTS_PER_DAY);
+    hub::set_utc_offset_min(0);
 }
