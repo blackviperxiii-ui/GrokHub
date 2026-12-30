@@ -2163,12 +2163,7 @@ pub(crate) fn is_compaction_message(item: &InputItem) -> bool {
     let InputItem::Message { role, .. } = item else {
         return false;
     };
-    let text = message_text(item);
-    let text = text.trim_start();
-    role == "user"
-        && (text.starts_with(SUMMARY_OPEN)
-            || text.starts_with(ledger::LEDGER_OPEN)
-            || text.starts_with(STANDING_OPEN))
+    role == "user" && nyx_core::is_compaction_artifact_text(&message_text(item))
 }
 
 /// A note the app adds to the chat for the model as a user message: a cabin
@@ -2191,8 +2186,7 @@ const SUMMARY_OPEN: &str =
 
 fn wrap_summary(cleaned: &str) -> String {
     format!(
-        "This session is being continued from a previous conversation that ran out of context. \
-         The summary below covers the earlier portion of the conversation.\n\n\
+        "{SUMMARY_OPEN} The summary below covers the earlier portion of the conversation.\n\n\
          <conversation_summary>\n{cleaned}\n</conversation_summary>"
     )
 }
