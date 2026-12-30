@@ -1,1 +1,0 @@
-- Home: **Mark all seen** and **Dismiss** in What's new clear items from Home only; the cards stay in Pulse. Undo toasts for Home actions no longer pile up in Notifications.

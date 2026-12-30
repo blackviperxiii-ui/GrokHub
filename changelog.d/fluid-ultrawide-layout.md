@@ -1,3 +1,0 @@
-- Home and every other page now use the whole window on 1080p, 1440p and ultrawide screens, with the page scrollbar on the window's right edge. Home adds tile columns as the window widens and puts its zones beside the tiles on ultrawide. Settings groups sit side by side; a short section keeps its reading width.
-- Marketplace and Print Lab scroll again when their content is taller than the window.
-- Print Lab uses the full width beside its chat. A printer shows its status, controls, camera and CFS slots side by side instead of in one thin column, and Viewport, Slicer, Filament Ledger and Halot Resin spread into columns too.

@@ -1,1 +1,0 @@
-- Local models: cleaner tool schemas, task-relevant tool lists, a stable prompt prefix, earlier compaction, line-labeled edits, and an optional small helper model on Tier 2 and 3 machines.

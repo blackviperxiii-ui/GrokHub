@@ -1,3 +1,0 @@
-- The local model's file is loaded the way that suits the computer: locked in RAM only when there is clear room, mapped when it is bigger than the free RAM, and read unmapped when it goes wholly to a GPU on Windows or ROCm. Older engines get the flags they know.
-- On a computer with several NUMA nodes, Settings → Local AI → Advanced can spread the engine's threads over them or keep them on one.
-- Local Doctor shows the Linux transparent huge page setting, and says when it can pause a model load.
