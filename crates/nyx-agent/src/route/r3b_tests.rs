@@ -3908,17 +3908,9 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
         thought_for("r3b-switch-work", "fix the typo on line 3 of README.md"),
         "The model I was using ran out of credit, so I'm carrying on with another one — the work so far is kept."
     );
-    // Casual chat with no local model pauses instead of falling over to Grok.
-    let paused = live::stream_routed(
-        &GrokOk(Mutex::new(String::new())),
-        &chat("r3b-switch-casual", &["haha how was your day?"]),
-        &CancelToken::new(),
-        &mut |_| {},
-        "chat:default",
-    );
-    assert!(
-        matches!(paused, Err(ClientError::Protocol(ref m)) if m == live::CASUAL_NEEDS_LOCAL_MSG),
-        "{paused:?}"
+    assert_eq!(
+        thought_for("r3b-switch-casual", "haha how was your day?"),
+        ""
     );
 }
 

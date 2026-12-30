@@ -748,7 +748,7 @@ pub struct Decision {
     pub comparison: Option<super::log::RouteComparison>,
     /// The lane the step is in, and why.
     pub placed: Option<super::cost_aware::Placed>,
-    /// Casual chat on the chat surface: this turn must stay on this computer.
+    /// Casual chat on the chat surface that this computer's local model can take.
     pub casual: bool,
 }
 
@@ -1386,15 +1386,21 @@ fn decide_inspect_inner(
     })
     .hard;
     let casual_chat = light_chat && !hard_chat;
+    // Residency is the Local AI toggle plus an installed model. Temporary
+    // capacity, such as Unload while a game runs, does not send casual chat away.
+    let local_resident = (super::local::toggle_on() && super::local::installed())
+        || super::fleet_compute::client_should_use_fleet_gpu();
+    let casual_stay = casual_chat && local_resident;
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
-    // Casual chat never leaves, so a game or a busy machine does not send it away.
-    let gaming_guard = auto_on && super::gaming::is_active() && !casual_chat;
+    // Casual chat with a local model never leaves, so a game or a busy machine
+    // does not send it away. With no local model it follows the usual path.
+    let gaming_guard = auto_on && super::gaming::is_active() && !casual_stay;
     // A busy machine sends online turns to the cloud; routes that only the
     // device can serve stay.
     let contended = auto_on
         && super::contention::is_contended()
-        && !casual_chat
+        && !casual_stay
         && !local_gate.offline_switch
         && !local_gate.offline
         && !super::connectivity::state().prefer_local();
@@ -1496,8 +1502,8 @@ fn decide_inspect_inner(
             );
             limits
         });
-    // Casual chat belongs here whenever the turn is casual, loaded or not.
-    let casual = (casual_chat && chat_online_first).then(|| super::stages::Casual {
+    // Casual chat belongs here when a local model can take it, loaded or not.
+    let casual = (casual_stay && chat_online_first).then(|| super::stages::Casual {
         fits_trimmed: fits_trimmed(
             call,
             window
@@ -2298,24 +2304,28 @@ fn decide_inspect_inner(
     {
         route.rule_ids.push(rule.into());
     }
-    // Casual chat stays here. Code holding the sidecar, or no local model
-    // able to take it, pauses the turn instead of sending it away.
-    if casual_chat && facing && chat_online_first && !call.adult {
-        if code_holds_local {
+    // Code holding the sidecar pauses casual chat. An installed model that
+    // is unloaded right now pauses too. Only a machine with no local model
+    // falls back to a usable online route.
+    if casual_chat && facing && chat_online_first && !call.adult && code_holds_local {
+        route.no_route = true;
+        if !route.rule_ids.iter().any(|r| r == "chat:code_holds_local") {
+            route.rule_ids.push("chat:code_holds_local".into());
+        }
+        placed = None;
+    } else if casual_stay
+        && facing
+        && chat_online_first
+        && !call.adult
+        && !route.no_route
+        && input.local.capacity.paused()
+    {
+        let stayed = super::local::is_local_model(&reg, &route.model)
+            || route.provider == super::local::PROVIDER_LOCAL;
+        if !stayed {
             route.no_route = true;
-            if !route.rule_ids.iter().any(|r| r == "chat:code_holds_local") {
-                route.rule_ids.push("chat:code_holds_local".into());
-            }
-            placed = None;
-        } else if !super::local::installed()
-            || !input.local.enabled
-            || (!route.no_route
-                && !super::local::is_local_model(&reg, &route.model)
-                && route.provider != super::local::PROVIDER_LOCAL)
-        {
-            route.no_route = true;
-            if !route.rule_ids.iter().any(|r| r == CASUAL_NEEDS_LOCAL) {
-                route.rule_ids.push(CASUAL_NEEDS_LOCAL.into());
+            if !route.rule_ids.iter().any(|r| r == "local:paused") {
+                route.rule_ids.push("local:paused".into());
             }
             placed = None;
         }
@@ -2512,6 +2522,11 @@ fn decide_inspect_inner(
         note_send(config_dir, &route.model, now_ms);
     }
     let timing = laps.finish("route:decide");
+    let casual_here = casual_stay
+        && chat_online_first
+        && !route.no_route
+        && (super::local::is_local_model(&reg, &route.model)
+            || route.provider == super::local::PROVIDER_LOCAL);
     Decision {
         route,
         d: (d * 100.0).round() as u32,
@@ -2523,7 +2538,7 @@ fn decide_inspect_inner(
         goal,
         comparison,
         placed,
-        casual: casual_chat && chat_online_first,
+        casual: casual_here,
     }
 }
 
@@ -3849,16 +3864,12 @@ pub(crate) fn stream_routed_for_turn(
     super::local::retry_for_turn(class);
     super::free_gate::settle_day(&dir, cancel);
     let decision = decide(&dir, &call, now);
-    // Casual chat never leaves this computer, even if a later rule picked cloud.
-    let decision = if decision.casual && !call.adult && !decision.paused() && !decision.on_device() {
+    // Casual chat with a local model never leaves, even if a later rule picked cloud.
+    let decision = if decision.casual && !call.adult && !decision.paused() && !decision.on_device()
+    {
         let mut held = decision;
         held.route.no_route = true;
-        if !held
-            .route
-            .rule_ids
-            .iter()
-            .any(|r| r == CASUAL_NEEDS_LOCAL)
-        {
+        if !held.route.rule_ids.iter().any(|r| r == CASUAL_NEEDS_LOCAL) {
             held.route.rule_ids.push(CASUAL_NEEDS_LOCAL.into());
         }
         held

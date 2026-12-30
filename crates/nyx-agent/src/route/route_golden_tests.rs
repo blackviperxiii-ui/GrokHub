@@ -98,22 +98,6 @@ fn check_golden_routes(tag: &str) {
                 let class = ModelClass::of(&picked.model);
                 let (want_class, want_rule) = expected[index];
                 let ask_rule = format!("ask:{kind}");
-                // Plan only, no local runtime: casual chat pauses.
-                if name == "plan"
-                    && matches!(kind, "greeting" | "quick_fact" | "chat" | "creative")
-                {
-                    if !picked.no_route || !picked.has("casual:needs_local") || !picked.has(&ask_rule)
-                    {
-                        writeln!(
-                            failures,
-                            "{name} | {prompt:?} | pause casual:needs_local, {ask_rule} | {} | {}",
-                            picked.model,
-                            picked.rules.join(", ")
-                        )
-                        .unwrap();
-                    }
-                    continue;
-                }
                 let rule_ok = picked.has(want_rule)
                     || (want_class == ModelClass::LightLocal
                         && (picked.has("cost:local_warm")

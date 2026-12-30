@@ -1,1 +1,1 @@
-- Auto Router: Auto keeps a fitting local model first, cold or warm; casual chat never leaves this computer.
+- Auto Router: Auto keeps a fitting local model first, cold or warm; casual chat stays on this computer when a local model is installed.
