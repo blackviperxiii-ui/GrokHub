@@ -2,6 +2,7 @@ export type CrashKind =
   | "outOfMemory"
   | "gpuDriverReset"
   | "backendLoadFailed"
+  | "modelLoadFailed"
   | "portConflict"
   | "unknown";
 
@@ -10,6 +11,7 @@ export type CrashActionKind =
   | "moreExpertsInRam"
   | "switchSmallerModel"
   | "switchToVulkan"
+  | "updateEngine"
   | "runOnCpu"
   | "retryStart"
   | "rescanHardware"
