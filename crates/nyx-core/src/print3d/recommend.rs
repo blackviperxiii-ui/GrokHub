@@ -58,20 +58,26 @@ impl Picker<'_> {
     ) {
         let value = value.into();
         let fits = self.job.profiles.check_setting(key, &value).is_ok();
-        if fits && self.now(key).as_ref() != Some(&value) {
+        if !fits {
+            return;
+        }
+        if self.now(key).as_ref() == Some(&value) {
+            // Back at the preset, so an earlier pick no longer holds.
+            self.picks.remove(&key);
+        } else {
             let why = why.into();
             self.picks.insert(key, Pick { value, why });
         }
     }
 
     pub(super) fn at_least(&mut self, key: SettingKey, least: f64, why: &str) {
-        if self.number(key).is_none_or(|now| now < least) {
+        if self.picked_number(key).is_none_or(|now| now < least) {
             self.set(key, least, why);
         }
     }
 
     fn at_most(&mut self, key: SettingKey, most: f64, why: &str) {
-        if self.number(key).is_none_or(|now| now > most) {
+        if self.picked_number(key).is_none_or(|now| now > most) {
             self.set(key, most, why);
         }
     }
@@ -209,6 +215,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             "Color changes flush into supports that come off anyway.",
         );
     }
+    if materials.iter().any(|m| brim_by_default(m)) {
+        p.at_most(
+            K::PartFan,
+            30.0,
+            "ABS and ASA split between layers when they cool too fast.",
+        );
+    }
     let Some(a) = job.analysis else {
         return;
     };
@@ -316,13 +329,6 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             K::Infill,
             25.0,
             "Printed joints need solid parts to snap free.",
-        );
-    }
-    if materials.iter().any(|m| brim_by_default(m)) {
-        p.at_most(
-            K::PartFan,
-            30.0,
-            "ABS and ASA split between layers when they cool too fast.",
         );
     }
 }

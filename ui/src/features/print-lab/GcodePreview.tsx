@@ -610,15 +610,23 @@ export function GcodePreview({ file, slots }: { file: File; slots?: ToolSlots })
   const [plates, setPlates] = useState<PlateSummary[]>([]);
   const [renderer, setRenderer] = useState<"3d" | "2d">("3d");
   const [colorBy, setColorBy] = useState<ColorBy>("feature");
+  const [source, setSource] = useState(file);
+  const [fileSeq, setFileSeq] = useState(0);
+  if (file !== source) {
+    setSource(file);
+    setFileSeq((seq) => seq + 1);
+    setPlate(0);
+    setPlates([]);
+  }
   return (
     <>
       {plates.length > 1 && (
         <label className="gcode-plate">
           Plate{" "}
           <select value={plate} onChange={(event) => setPlate(Number(event.target.value))}>
-            {plates.map((p, i) => (
-              <option key={p.index} value={i}>
-                Plate {p.number ?? i + 1}
+            {plates.map((p) => (
+              <option key={p.index} value={p.index}>
+                Plate {p.number ?? p.index + 1}
                 {p.displayName ? ` · ${p.displayName}` : ""}
               </option>
             ))}
@@ -626,7 +634,7 @@ export function GcodePreview({ file, slots }: { file: File; slots?: ToolSlots })
         </label>
       )}
       <Viewer
-        key={`${plate}-${renderer}`}
+        key={`${fileSeq}-${plate}-${renderer}`}
         file={file}
         plate={plate}
         renderer={renderer}

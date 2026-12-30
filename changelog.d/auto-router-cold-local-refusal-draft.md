@@ -1,0 +1,2 @@
+- Auto starts this computer's own model for a task it can handle before it uses a paid one, also with "Use free cloud models to save cost" turned off.
+- When a refused reply is answered again on this computer, the new answer replaces the refusal as it starts and no longer disappears when it ends.

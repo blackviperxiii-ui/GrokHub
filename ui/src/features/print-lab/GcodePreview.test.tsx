@@ -4,6 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { GcodePreviewHandle } from "@chestnutlabs/gcode-preview-react";
 import type { WorkerRequest } from "@chestnutlabs/gcode-parser";
 import { unzipSync } from "three/examples/jsm/libs/fflate.module.js";
+import { GcodePreview } from "./GcodePreview";
 import { SlicerTab } from "./SlicerTab";
 import { createAnalysisWorkerHandler } from "./gcodeWorker";
 import type { GcodeAnalysis } from "./gcodeAnalysis";
@@ -266,9 +267,31 @@ describe("G-code preview", () => {
       dataTransfer: { files: [file(new Uint8Array(archive), "two-color.gcode.3mf")] },
     });
     expect(await screen.findByText(/Layers 1–6 of 6/, {}, { timeout: 5000 })).toBeVisible();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Plate" }), "1");
+    const plate = screen.getByRole("combobox", { name: "Plate" });
+    expect([...plate.querySelectorAll("option")].map((option) => option.value)).toEqual(["0", "1"]);
+    await user.selectOptions(plate, "1");
     expect(await screen.findByText(/Layers 1–1 of 1/, {}, { timeout: 5000 })).toBeVisible();
     expect(screen.getByRole("table")).toHaveTextContent("T0");
+  });
+
+  it("resets plate, travel, and loading when the file changes", async () => {
+    const user = userEvent.setup();
+    const first = file(new Uint8Array(archive), "two-color.gcode.3mf");
+    const second = file(gcode, "one-plate.gcode");
+    const view = render(<GcodePreview file={first} />);
+    expect(await screen.findByText(/Layers 1–6 of 6/, {}, { timeout: 5000 })).toBeVisible();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Plate" }), "1");
+    expect(await screen.findByText(/Layers 1–1 of 1/, {}, { timeout: 5000 })).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: "Show travel moves" }));
+    expect(screen.getByRole("checkbox", { name: "Show travel moves" })).toBeChecked();
+
+    view.rerender(<GcodePreview file={second} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading one-plate.gcode");
+    expect(screen.queryByRole("combobox", { name: "Plate" })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Show travel moves" })).not.toBeChecked();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Layers 1–6 of 6/, {}, { timeout: 5000 })).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("reports unsupported, empty, and unreadable files", async () => {

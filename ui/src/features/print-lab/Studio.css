@@ -584,7 +584,7 @@ button.setting-revert {
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .print-lab-body {
   flex: 1 1 0;
   grid-template-rows: minmax(0, 1fr);
-  min-height: 560px;
+  min-height: 0;
   align-items: stretch;
 }
 
@@ -605,6 +605,15 @@ button.setting-revert {
 
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) :is(.studio-plate, .studio-plate > .slice-plate, .studio-layers) {
   flex: 1 1 0;
+}
+
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-canvas {
+  overflow: hidden;
+}
+
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-plate {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-layers {

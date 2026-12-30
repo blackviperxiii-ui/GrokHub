@@ -2637,7 +2637,7 @@ fn chip_row(
         (Some(id), chips::COMPOSER | chips::CODE) => chip_chat(dir, id),
         _ => (Vec::new(), None),
     };
-    let follow = ups.map(|u| u.chips).unwrap_or_default();
+    let ups = ups.unwrap_or_default();
     let local = now_clock(clock);
     let quiet = !settings.behavior.quiet_start.is_empty()
         && nyx_core::quiet_hours_active(
@@ -2645,7 +2645,19 @@ fn chip_row(
             &settings.behavior.quiet_start,
             &settings.behavior.quiet_end,
         );
-    let first_run = chat.is_empty() && history::list(dir).is_empty();
+    // An empty chat opens on what came before: the saved chats say whether
+    // this is a first run and which project was worked in last.
+    let saved = if chat.is_empty() {
+        history::list(dir)
+    } else {
+        Vec::new()
+    };
+    let first_run = chat.is_empty() && saved.is_empty();
+    let last_project = conversation_id
+        .as_deref()
+        .and_then(|id| projects::chat::name(dir, id))
+        .or_else(|| history::last_project(saved))
+        .unwrap_or_default();
     #[cfg(desktop)]
     let focus_extra: Vec<_> = {
         let on = pc_helpers::read(dir).focus_help;
@@ -2704,7 +2716,11 @@ fn chip_row(
             } else {
                 ""
             },
-            follow_ups: &follow,
+            follow_ups: &ups.chips,
+            last: ups.last,
+            skill_count: u32::try_from(nyx_agent::skills_on_in(&dir.join("skills")))
+                .unwrap_or(u32::MAX),
+            last_project: &last_project,
             mode: mode.as_str(),
             ai_ready: ai_ready(dir),
             first_run,
@@ -6362,6 +6378,7 @@ pub fn run() {
             print_lab::camera::print_lab_camera_snapshot,
             print_lab::camera::print_lab_camera_save_snapshot,
             clipboard::copy_clipboard_image,
+            print_lab::vision::print_lab_vision_models,
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,
