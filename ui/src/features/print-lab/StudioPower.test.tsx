@@ -379,7 +379,9 @@ describe("the Auto-Tune card while the app measures", () => {
       state: next({ filaments: selection.filaments, analysisError: "This model has no shape to measure." }),
     }));
     await open();
-    expect(card().getByText("Couldn't measure this model. This model has no shape to measure.")).toBeVisible();
+    expect(card().getByRole("alert")).toHaveTextContent(
+      "Model geometry couldn't be measured: This model has no shape to measure. Auto-Tune used material & goal defaults only.",
+    );
     expect(card().queryByText("Measuring mesh…")).toBeNull();
   });
 

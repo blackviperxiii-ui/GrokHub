@@ -37,6 +37,8 @@ export interface SettingState {
   preset?: SettingValue;
   /** The AI's value under one the person set. */
   recommended?: { value: SettingValue; why: string };
+  /** Per-filament effective values when they differ across slots. */
+  perFilament?: (SettingValue | null)[];
 }
 
 export interface SafetyFinding {
@@ -84,7 +86,7 @@ export interface SettingGroup {
   settings: { key: string; label: string; kind: SettingKind }[];
 }
 
-export type TuneGoal = "balanced" | "quality" | "speed" | "strength";
+export type TuneGoal = "balanced" | "quality" | "speed" | "strength" | "articulated";
 
 /** What one Auto-Tune did. */
 export interface TuneReport {

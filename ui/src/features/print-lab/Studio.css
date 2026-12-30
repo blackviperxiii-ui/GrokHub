@@ -331,8 +331,10 @@
 /* Auto-Tune */
 
 .auto-tune {
+  container: auto-tune / inline-size;
   display: grid;
   gap: var(--space-8);
+  min-width: 0;
   padding: var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -350,13 +352,29 @@
   font-weight: 600;
 }
 
+.auto-tune-alert {
+  min-width: 0;
+  max-width: 72ch;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
 .auto-tune-summary {
   display: grid;
   gap: 2px;
+  min-width: 0;
 }
 
 .auto-tune-summary p {
   margin: 0;
+  max-width: 72ch;
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
@@ -384,12 +402,80 @@
 }
 
 .auto-tune .slice-session li {
-  flex-wrap: nowrap;
-  align-items: start;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 
 .auto-tune .slice-session li > span {
-  flex-basis: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slice-diff {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.slice-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-tune-skipped {
+  min-width: 0;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.auto-tune-skipped > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+}
+
+.auto-tune-skipped > summary::-webkit-details-marker {
+  display: none;
+}
+
+.auto-tune-skipped > summary:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.auto-tune-skipped ul {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+@container auto-tune (min-width: 460px) {
+  .auto-tune .slice-session li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 4px 12px;
+  }
+
+  .slice-row-actions {
+    justify-content: flex-end;
+  }
+}
+
+@container auto-tune (min-width: 680px) {
+  .auto-tune .slice-session li {
+    gap: 6px 16px;
+  }
+
+  .auto-tune .slice-session li > span {
+    max-width: 72ch;
+  }
 }
 
 /* Advanced settings */
