@@ -1,0 +1,1 @@
+- Auto routing rules (internal decision table, not used for live turns yet): while a game runs, a small ask picks the cheapest cloud model and a big or multi-step ask picks the strongest. The local GPU stays free for the game.

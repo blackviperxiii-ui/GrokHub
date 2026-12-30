@@ -189,17 +189,19 @@ fn pick_best_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&On
     })
 }
 
+/// Cheapest candidate first, so a free cloud model beats a frontier plan.
+/// A plan only breaks a tie on cost.
 fn pick_small_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&OnlineCandidate> {
     candidates.iter().min_by(|a, b| {
         let tools_a = !is_code || a.supports_tools;
         let tools_b = !is_code || b.supports_tools;
         tools_b
             .cmp(&tools_a)
-            .then_with(|| b.is_prepaid_or_plan.cmp(&a.is_prepaid_or_plan))
             .then_with(|| {
                 finite_score(a.estimated_cost_usd, f64::INFINITY)
                     .total_cmp(&finite_score(b.estimated_cost_usd, f64::INFINITY))
             })
+            .then_with(|| b.is_prepaid_or_plan.cmp(&a.is_prepaid_or_plan))
             .then_with(|| {
                 finite_score(b.quality_score, f64::NEG_INFINITY)
                     .total_cmp(&finite_score(a.quality_score, f64::NEG_INFINITY))
@@ -404,15 +406,23 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
         };
     }
 
+    let big = ctx.big_or_multi_step || ctx.planned_steps >= HYBRID_MIN_STEPS;
+
     // 2. Gaming (online): never load or warm local GPU; cancel prewarm.
+    // A small ask takes the cheapest cloud model, a big one the strongest.
     if ctx.gaming {
-        let best = pick_best_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
+        let pick = if big {
+            pick_best_online(&ctx.online_candidates, ctx.is_code)
+        } else {
+            pick_small_online(&ctx.online_candidates, ctx.is_code)
+        }
+        .expect("non-empty online");
         return AutoDecision {
             target: AutoTarget::Online {
-                provider: best.provider.clone(),
-                model: best.model.clone(),
+                provider: pick.provider.clone(),
+                model: pick.model.clone(),
             },
-            effort: effort_for(Some(best), ctx.default_effort),
+            effort: effort_for(Some(pick), ctx.default_effort),
             mode: AutoMode::Single,
             rule: "auto:gaming_online",
             cancel_prewarm: true,
@@ -425,7 +435,6 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
 
     // 3 & 4. Big or multi-step ask -> Hybrid PlanExecute when eligible & winning,
     // else Big online.
-    let big = ctx.big_or_multi_step || ctx.planned_steps >= HYBRID_MIN_STEPS;
     if big {
         let best = pick_best_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
         let local_exec_ok = (ctx.is_code || !ctx.code_holds_sidecar)
@@ -473,7 +482,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     }
 
     // 5. Small ask: Code may use warm reliable local; Chat stays online-first;
-    // otherwise cheapest good fit (prepaid / plan routes first).
+    // otherwise cheapest good fit (a plan breaks a tie on cost).
     if ctx.is_code {
         if let Some(loc) = ctx
             .local
@@ -664,6 +673,70 @@ mod tests {
         assert!(d.cancel_prewarm);
         assert!(!d.gpu_load_allowed);
         assert!(matches!(d.target, AutoTarget::Online { .. }));
+    }
+
+    /// A game is running, with a free model that is not on a plan next to a
+    /// frontier plan model, and a warm local model that must stay unused.
+    fn gaming_ctx() -> AutoCtx<'static> {
+        let mut ctx = base_ctx();
+        ctx.gaming = true;
+        ctx.online_candidates = vec![
+            online("xai", "grok-4.7", true, 0.02, 0.95),
+            online(
+                "openrouter",
+                "openrouter/nvidia/nemotron:free",
+                false,
+                0.0,
+                0.7,
+            ),
+        ];
+        ctx
+    }
+
+    fn assert_gaming_online(ctx: &AutoCtx<'_>, provider: &str, model: &str) {
+        let d = auto_route("ask", ctx);
+        assert_eq!(
+            d.target,
+            AutoTarget::Online {
+                provider: provider.into(),
+                model: model.into()
+            }
+        );
+        assert_eq!(d.rule, "auto:gaming_online");
+        assert_eq!(d.mode, AutoMode::Single);
+        assert!(d.cancel_prewarm);
+        assert!(!d.gpu_load_allowed);
+    }
+
+    #[test]
+    fn gaming_small_ask_takes_the_free_model_in_chat_and_code() {
+        let mut ctx = gaming_ctx();
+        for is_code in [false, true] {
+            ctx.is_code = is_code;
+            for steps in [1, 2] {
+                ctx.planned_steps = steps;
+                assert_gaming_online(&ctx, "openrouter", "openrouter/nvidia/nemotron:free");
+            }
+        }
+    }
+
+    #[test]
+    fn gaming_big_or_multi_step_ask_takes_the_frontier_model() {
+        let mut big = gaming_ctx();
+        big.big_or_multi_step = true;
+        assert_gaming_online(&big, "xai", "grok-4.7");
+
+        let mut multi_step = gaming_ctx();
+        multi_step.planned_steps = 3;
+        assert_gaming_online(&multi_step, "xai", "grok-4.7");
+    }
+
+    #[test]
+    fn gaming_small_code_ask_skips_a_free_model_without_tools() {
+        let mut ctx = gaming_ctx();
+        ctx.is_code = true;
+        ctx.online_candidates[1].supports_tools = false;
+        assert_gaming_online(&ctx, "xai", "grok-4.7");
     }
 
     #[test]
