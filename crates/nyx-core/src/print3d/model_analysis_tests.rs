@@ -52,6 +52,57 @@ fn slab(size: Point, at: Point) -> Vec<Triangle> {
         .collect()
 }
 
+/// A box whose top is shifted in +X, so the side faces slope.
+fn sheared(size: Point, at: Point, shear_x: f64) -> Vec<Triangle> {
+    slab(size, at)
+        .into_iter()
+        .map(|triangle| {
+            triangle.map(|mut point| {
+                let rise = if size[2] == 0.0 {
+                    0.0
+                } else {
+                    (point[2] - at[2]) / size[2]
+                };
+                point[0] += shear_x * rise;
+                point
+            })
+        })
+        .collect()
+}
+
+/// A closed box whose faces are split into an `n` by `n` grid.
+fn detailed_box(size: Point, at: Point, n: i32) -> Vec<Triangle> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for up in [false, true] {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            for i in 0..n {
+                for j in 0..n {
+                    let corner = |a: i32, b: i32| {
+                        let mut point = at;
+                        point[axis] += if up { size[axis] } else { 0.0 };
+                        point[u] += size[u] * f64::from(a) / f64::from(n);
+                        point[v] += size[v] * f64::from(b) / f64::from(n);
+                        point
+                    };
+                    let [a, b, c, d] = [
+                        corner(i, j),
+                        corner(i + 1, j),
+                        corner(i + 1, j + 1),
+                        corner(i, j + 1),
+                    ];
+                    out.extend(if up {
+                        [[a, b, c], [a, c, d]]
+                    } else {
+                        [[a, c, b], [a, d, c]]
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn of(parts: &[Vec<Triangle>]) -> ModelAnalysis {
     measure_with(
         parts,
@@ -244,6 +295,38 @@ fn nested_rings_with_wide_layer1_gaps_are_articulated() {
     assert!(star.joints.articulated);
     assert!(star.stance.contact_area_mm2 > 100.0);
     assert!(star.stance.smallest_contact_mm2 < 100.0);
+}
+
+#[test]
+fn sloped_faces_keep_the_bed_level_gap() {
+    // Bed footprints are 10 mm apart. The left box leans 12 mm, so its upper
+    // edges reach into the right box's footprint if they are projected whole.
+    let left = sheared([10.0, 10.0, 20.0], [0.0; 3], 12.0);
+    let right = slab([10.0, 10.0, 20.0], [20.0, 0.0, 0.0]);
+    let shape = of(&[left, right]);
+    let gap = shape
+        .joints
+        .smallest_layer1_gap_mm
+        .expect("both boxes sit on the bed");
+    assert!(gap > 9.5, "first-layer gap {gap}");
+    assert!(gap < 10.05, "first-layer gap {gap}");
+    assert!(!shape.joints.articulated);
+    assert!(!shape.joints.print_in_place);
+}
+
+#[test]
+fn detailed_islands_still_report_the_bed_gap() {
+    let started = std::time::Instant::now();
+    let left = detailed_box([20.0, 20.0, 8.0], [0.0; 3], 36);
+    let right = detailed_box([20.0, 20.0, 8.0], [35.0, 0.0, 0.0], 36);
+    let shape = of(&[left, right]);
+    let elapsed = started.elapsed();
+    assert_eq!(shape.joints.bed_islands, 2);
+    assert_eq!(shape.joints.smallest_layer1_gap_mm, Some(15.0));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "island gap search took {elapsed:?}"
+    );
 }
 
 #[test]

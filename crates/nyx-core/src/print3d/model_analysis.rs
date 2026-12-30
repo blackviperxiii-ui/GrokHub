@@ -766,6 +766,138 @@ fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
+/// Keep the part of a face that lies in the first-layer band.
+fn clip_below(corners: Triangle, zmax: f64) -> Vec<Point> {
+    let mut out = Vec::new();
+    for i in 0..3 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 3];
+        let a_in = a[2] <= zmax + 1e-9;
+        let b_in = b[2] <= zmax + 1e-9;
+        if a_in && b_in {
+            out.push(b);
+        } else if a_in && !b_in {
+            out.push(cross_z(a, b, zmax));
+        } else if !a_in && b_in {
+            out.push(cross_z(a, b, zmax));
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn cross_z(a: Point, b: Point, z: f64) -> Point {
+    let span = b[2] - a[2];
+    let t = if span.abs() < 1e-12 {
+        0.0
+    } else {
+        ((z - a[2]) / span).clamp(0.0, 1.0)
+    };
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+fn segment_box(segment: Segment) -> ([f64; 2], [f64; 2]) {
+    let (a, b) = segment;
+    (
+        [a[0].min(b[0]), a[1].min(b[1])],
+        [a[0].max(b[0]), a[1].max(b[1])],
+    )
+}
+
+fn box_gap(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2])) -> f64 {
+    let dx = (a.0[0] - b.1[0]).max(b.0[0] - a.1[0]).max(0.0);
+    let dy = (a.0[1] - b.1[1]).max(b.0[1] - a.1[1]).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn island_box(segments: &[Segment]) -> Option<([f64; 2], [f64; 2])> {
+    let mut bounds: Option<([f64; 2], [f64; 2])> = None;
+    for &segment in segments {
+        let (lo, hi) = segment_box(segment);
+        bounds = Some(match bounds {
+            Some((min, max)) => (
+                [min[0].min(lo[0]), min[1].min(lo[1])],
+                [max[0].max(hi[0]), max[1].max(hi[1])],
+            ),
+            None => (lo, hi),
+        });
+    }
+    bounds
+}
+
+/// Closest XY distance between two islands. Segments farther than the best
+/// gap so far are skipped, and the search stops at contact.
+fn closest_segments(left: &[Segment], right: &[Segment], mut best: f64) -> f64 {
+    let (Some(left_box), Some(right_box)) = (island_box(left), island_box(right)) else {
+        return best;
+    };
+    if box_gap(left_box, right_box) >= best {
+        return best;
+    }
+    const CELL: f64 = 1.0;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (n, &segment) in right.iter().enumerate() {
+        let (lo, hi) = segment_box(segment);
+        for x in cell_span(lo[0], hi[0], CELL) {
+            for y in cell_span(lo[1], hi[1], CELL) {
+                grid.entry((x, y)).or_default().push(n);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..left.len()).collect();
+    order.sort_by(|&a, &b| {
+        box_gap(segment_box(left[a]), right_box)
+            .total_cmp(&box_gap(segment_box(left[b]), right_box))
+    });
+    for n in order {
+        if best <= 0.0 {
+            break;
+        }
+        let segment = left[n];
+        let reach = if best.is_finite() {
+            best
+        } else {
+            let dx = left_box.1[0].max(right_box.1[0]) - left_box.0[0].min(right_box.0[0]);
+            let dy = left_box.1[1].max(right_box.1[1]) - left_box.0[1].min(right_box.0[1]);
+            (dx * dx + dy * dy).sqrt() + 1.0
+        };
+        if box_gap(segment_box(segment), right_box) >= best {
+            continue;
+        }
+        let (lo, hi) = segment_box(segment);
+        let mut seen = std::collections::HashSet::new();
+        for x in cell_span(lo[0] - reach, hi[0] + reach, CELL) {
+            for y in cell_span(lo[1] - reach, hi[1] + reach, CELL) {
+                for &other in grid.get(&(x, y)).into_iter().flatten() {
+                    if !seen.insert(other) {
+                        continue;
+                    }
+                    let candidate = right[other];
+                    if box_gap(segment_box(segment), segment_box(candidate)) >= best {
+                        continue;
+                    }
+                    best = best.min(segment_distance(
+                        segment.0,
+                        segment.1,
+                        candidate.0,
+                        candidate.1,
+                    ));
+                    if best <= 0.0 {
+                        return 0.0;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn cell_span(lo: f64, hi: f64, cell: f64) -> std::ops::RangeInclusive<i32> {
+    let start = (lo / cell).floor() as i32;
+    let end = (hi / cell).floor() as i32;
+    start..=end
+}
+
 fn segment_distance(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     if segments_cross(a, b, c, d) {
         return 0.0;
@@ -793,8 +925,10 @@ fn layer1_joints(mesh: &Mesh, bed: f64, clearance: f64, mut joints: Joints) -> J
         if corners.iter().all(|p| p[2] > bed + LAYER1_MM) {
             continue;
         }
-        for i in 0..3 {
-            islands[body].push((xy(corners[i]), xy(corners[(i + 1) % 3])));
+        let clipped = clip_below(corners, bed + LAYER1_MM);
+        for i in 0..clipped.len() {
+            let next = clipped[(i + 1) % clipped.len()];
+            islands[body].push((xy(clipped[i]), xy(next)));
         }
     }
     let bodies: Vec<usize> = (0..mesh.body_count).filter(|n| on_bed[*n]).collect();
@@ -802,11 +936,13 @@ fn layer1_joints(mesh: &Mesh, bed: f64, clearance: f64, mut joints: Joints) -> J
     let mut least = f64::INFINITY;
     for (i, a) in bodies.iter().enumerate() {
         for b in bodies.iter().skip(i + 1) {
-            for &(p, q) in &islands[*a] {
-                for &(r, s) in &islands[*b] {
-                    least = least.min(segment_distance(p, q, r, s));
-                }
+            least = least.min(closest_segments(&islands[*a], &islands[*b], least));
+            if least <= 0.0 {
+                break;
             }
+        }
+        if least <= 0.0 {
+            break;
         }
     }
     if least.is_finite() {

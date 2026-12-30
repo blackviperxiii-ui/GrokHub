@@ -83,6 +83,23 @@ describe("Layer 1 gaps", () => {
     expect(report.summary).toMatch(/brim or skirt/);
   });
 
+  it("keeps a 0.6 mm gap as two moving bodies", () => {
+    const lines = { x0: [] as number[], y0: [] as number[], x1: [] as number[], y1: [] as number[], layer: [] as number[], feature: [] as number[] };
+    box(0, 0, 10, 0, FeatureRole.ExternalPerimeter, lines);
+    box(10.6, 0, 10, 0, FeatureRole.ExternalPerimeter, lines);
+    lines.x0.push(10.3);
+    lines.y0.push(4);
+    lines.x1.push(10.3);
+    lines.y1.push(6);
+    lines.layer.push(0);
+    lines.feature.push(FeatureRole.Brim);
+    box(0, 0, 10, 1, FeatureRole.ExternalPerimeter, lines);
+    box(12, 0, 10, 1, FeatureRole.ExternalPerimeter, lines);
+    const report = layer1Gaps(irOf(lines));
+    expect(report.summary).not.toMatch(/one piece/);
+    expect(report.brimBetweenIslands).toBeGreaterThan(0);
+  });
+
   it("reports open gaps when nothing fills them", () => {
     const lines = { x0: [] as number[], y0: [] as number[], x1: [] as number[], y1: [] as number[], layer: [] as number[], feature: [] as number[] };
     box(0, 0, 10, 0, FeatureRole.ExternalPerimeter, lines);

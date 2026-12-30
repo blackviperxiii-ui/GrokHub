@@ -370,6 +370,13 @@ fn articulated_parts_keep_the_first_layer_gaps_open() {
     );
     assert!(!message.contains("minimum"));
 
+    let raised = job(&[PLA], json!({"elephantFoot": 0.3}));
+    let (rule, severity, message, fix) = only(check(&raised, &[], Some(&articulated(0.2))));
+    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
+    assert_eq!(fix, None);
+    assert!(message.contains("already 0.3 mm"));
+    assert!(!message.contains("Set elephant-foot"));
+
     let pinned = job(&[PLA], json!({"brimType": "outer"}));
     let (rule, _, message, fix) = only(check(&pinned, &[], Some(&articulated(1.5))));
     assert_eq!((rule, fix), (Rule::ArticulatedBrim, None));

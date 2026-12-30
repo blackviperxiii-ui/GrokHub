@@ -181,11 +181,14 @@ pub enum RevertTo {
     Preset,
 }
 
-/// What a measurement was made of.
-type MeasureKey = (
+/// The files and bed a measurement was made of.
+type ModelKey = (
     Vec<(PathBuf, Option<SystemTime>, Option<PlateMatrix>)>,
     Option<[f64; 3]>,
 );
+
+/// What a measurement was made of, including the clearance that classifies gaps.
+type MeasureKey = (ModelKey, u64);
 
 #[derive(Debug, Clone, Default)]
 pub struct Session {
@@ -738,12 +741,28 @@ impl Session {
         })
     }
 
+    /// Nozzle and brim width the first-layer gap check uses, including the person's edits.
+    fn layer1_clearance(&self, registry: &ProfileRegistry) -> Result<f64, String> {
+        let base = self.base(registry)?;
+        let brim = self
+            .user
+            .get(&SettingKey::BrimWidth)
+            .or_else(|| self.ai.get(&SettingKey::BrimWidth).map(|pick| &pick.value))
+            .and_then(SettingValue::number)
+            .or_else(|| {
+                base.setting(SettingKey::BrimWidth)
+                    .and_then(|value| value.number())
+            })
+            .unwrap_or(5.0);
+        Ok(layer1_clearance_mm(base.nozzle(), brim, 0.15))
+    }
+
     /// The files to measure and what the result will be about.
     fn to_measure(
         &self,
         registry: &ProfileRegistry,
         find: &dyn Fn(&str) -> Result<PathBuf, String>,
-    ) -> Result<(Vec<AnalysisSource>, MeasureKey), String> {
+    ) -> Result<(Vec<AnalysisSource>, ModelKey), String> {
         let s = &self.selection;
         let models: Vec<(&str, Option<PlateMatrix>)> = if s.plate.is_empty() {
             s.model.iter().map(|m| (m.as_str(), None)).collect()
@@ -771,7 +790,7 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn see_shape(&mut self, analysis: ModelAnalysis) {
-        self.measured = Some(((Vec::new(), None), Ok(analysis)));
+        self.measured = Some((((Vec::new(), None), 0), Ok(analysis)));
     }
 }
 
@@ -912,9 +931,15 @@ pub fn measure(
     config_dir: &Path,
     find: &dyn Fn(&str) -> Result<PathBuf, String>,
 ) -> Result<SlicerSessionState, String> {
-    let ((sources, key), state) = with(config_dir, |session, registry| {
+    let ((sources, base_key), state) = with(config_dir, |session, registry| {
         session.to_measure(registry, find)
     })?;
+    let clearance = with(config_dir, |session, registry| {
+        session.layer1_clearance(registry)
+    })
+    .map(|(clearance, _)| clearance)
+    .unwrap_or_else(|_| layer1_clearance_mm(0.4, 5.0, 0.15));
+    let key = (base_key.clone(), clearance.to_bits());
     let current = |session: &Session| {
         session
             .measured
@@ -928,20 +953,12 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let clearance = with(config_dir, |session, registry| {
-        let base = session.base(registry)?;
-        let brim = base
-            .setting(SettingKey::BrimWidth)
-            .and_then(|v| v.number())
-            .unwrap_or(5.0);
-        Ok(layer1_clearance_mm(base.nozzle(), brim, 0.15))
-    })
-    .map(|(clearance, _)| clearance)
-    .unwrap_or_else(|_| layer1_clearance_mm(0.4, 5.0, 0.15));
-    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.1, clearance));
+    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance));
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
-        if session.to_measure(registry, find)?.1 == key {
+        let same_files = session.to_measure(registry, find)?.1 == base_key;
+        let same_clearance = session.layer1_clearance(registry)?.to_bits() == key.1;
+        if same_files && same_clearance {
             session.measured = result.map(|result| (key.clone(), result));
         }
         Ok(())

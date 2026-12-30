@@ -495,16 +495,33 @@ impl Job<'_> {
                 let nozzle = self.profiles.nozzle();
                 let line = self.profiles.first_layer_line_width();
                 if gap < super::model_analysis::layer1_expand_fuse_mm(line, nozzle) {
+                    let foot = self
+                        .profiles
+                        .setting(SettingKey::ElephantFoot)
+                        .and_then(|value| value.number())
+                        .unwrap_or(0.0);
+                    let raise = foot < 0.2;
+                    let message = if raise {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
+                        )
+                    } else {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation is already {foot} mm."
+                        )
+                    };
                     warn(
                         Rule::Layer1Gaps,
                         &[SettingKey::ElephantFoot],
-                        format!(
-                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
-                        ),
-                        fix(
-                            "Set elephant-foot compensation to 0.2 mm",
-                            &[(SettingKey::ElephantFoot, Some(0.2.into()))],
-                        ),
+                        message,
+                        raise
+                            .then(|| {
+                                fix(
+                                    "Set elephant-foot compensation to 0.2 mm",
+                                    &[(SettingKey::ElephantFoot, Some(0.2.into()))],
+                                )
+                            })
+                            .flatten(),
                     );
                 }
             }

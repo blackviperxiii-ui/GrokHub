@@ -856,7 +856,7 @@ fn a_tight_nested_gap_warns_and_still_slices() {
     assert!(warning.message.contains("0.2 mm"));
     assert!(warning.message.contains("first-layer line width"));
     assert!(!warning.message.to_lowercase().contains("minimum"));
-    assert!(warning.fix.is_some());
+    assert!(warning.fix.is_none());
 }
 
 #[test]
@@ -870,6 +870,83 @@ fn a_filament_default_brim_stays_off_articulated_parts() {
         s.ready(&registry()).unwrap().setting(SettingKey::BrimType),
         Some("none".into())
     );
+}
+
+fn two_boxes(dir: &Path, gap: f64) -> PathBuf {
+    let boxes = [
+        slab_tris([10.0, 10.0, 8.0], [0.0; 3]),
+        slab_tris([10.0, 10.0, 8.0], [10.0 + gap, 0.0, 0.0]),
+    ];
+    let mut text = String::from("solid boxes\n");
+    for triangle in boxes.into_iter().flatten() {
+        text.push_str("facet normal 0 0 0\nouter loop\n");
+        for point in triangle {
+            text.push_str(&format!("vertex {} {} {}\n", point[0], point[1], point[2]));
+        }
+        text.push_str("endloop\nendfacet\n");
+    }
+    text.push_str("endsolid boxes\n");
+    let path = dir.join("boxes.stl");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn slab_tris(size: [f64; 3], at: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for up in [false, true] {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let corner = |a: f64, b: f64| {
+                let mut point = at;
+                point[axis] += if up { size[axis] } else { 0.0 };
+                point[u] += a * size[u];
+                point[v] += b * size[v];
+                point
+            };
+            let [a, b, c, d] = [
+                corner(0.0, 0.0),
+                corner(1.0, 0.0),
+                corner(1.0, 1.0),
+                corner(0.0, 1.0),
+            ];
+            out.extend(if up {
+                [[a, b, c], [a, c, d]]
+            } else {
+                [[a, c, b], [a, d, c]]
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn a_wider_brim_remeasures_whether_the_gaps_are_articulated() {
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let path = two_boxes(config, 2.0);
+    let find = |_: &str| Ok(path.clone());
+    with(config, |session, registry| {
+        let mut next = Session::new(registry, K2).selection;
+        next.model = Some("boxes.stl".into());
+        session.select(registry, next)?;
+        session.edit(registry, [(SettingKey::BrimWidth, Some(1.0.into()))].into())?;
+        Ok::<_, String>(())
+    })
+    .unwrap();
+    let narrow = measure(config, &find).unwrap();
+    let narrow = narrow.analysis.expect("measured");
+    assert_eq!(narrow.joints.smallest_layer1_gap_mm, Some(2.0));
+    assert!(!narrow.joints.articulated);
+
+    with(config, |session, registry| {
+        session.edit(registry, [(SettingKey::BrimWidth, Some(5.0.into()))].into())?;
+        Ok::<_, String>(())
+    })
+    .unwrap();
+    let wide = measure(config, &find).unwrap();
+    let wide = wide.analysis.expect("remeasured");
+    assert_eq!(wide.joints.smallest_layer1_gap_mm, Some(2.0));
+    assert!(wide.joints.articulated);
 }
 
 #[test]

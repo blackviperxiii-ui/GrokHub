@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useGcodePreview } from "@chestnutlabs/gcode-preview-react";
 import type { PlateSummary, ToolpathIR } from "@chestnutlabs/toolpath-core";
 import { FILAMENT_COLORS, type GapMark, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
+import { previewCamera, projectGapPoint } from "./gapOverlay";
 import { allLayers, moveCount, progressAt, scrub, type ScrubAction, type Selection } from "./layerScrubber";
 import "./GcodePreview.css";
 
@@ -68,17 +69,50 @@ export function formatPrintTime(seconds: number): string {
   return `${s}s`;
 }
 
-function Layer1GapOverlay({ ir, marks }: { ir: ToolpathIR; marks: GapMark[] }) {
-  const box = ir.bounds;
-  const width = Math.max(1, box.max.x - box.min.x);
-  const height = Math.max(1, box.max.y - box.min.y);
-  const px = (x: number) => ((x - box.min.x) / width) * 100;
-  const py = (y: number) => (1 - (y - box.min.y) / height) * 100;
+function Layer1GapOverlay({
+  preview,
+  ir,
+  marks,
+}: {
+  preview: ReturnType<typeof useGcodePreview>;
+  ir: ToolpathIR;
+  marks: GapMark[];
+}) {
+  const svg = useRef<SVGSVGElement>(null);
+  const [view, setView] = useState({ width: 0, height: 0, camera: previewCamera(null) });
+  useEffect(() => {
+    let live = true;
+    let frame = 0;
+    const tick = () => {
+      if (!live) return;
+      const node = svg.current;
+      const box = node?.getBoundingClientRect();
+      setView({
+        width: box?.width || node?.clientWidth || 0,
+        height: box?.height || node?.clientHeight || 0,
+        camera: previewCamera(preview.raw.renderer()),
+      });
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => {
+      live = false;
+      cancelAnimationFrame(frame);
+    };
+  }, [preview]);
+  const z = ir.layers[0]?.z ?? 0;
+  const place = (x: number, y: number) =>
+    projectGapPoint({ x, y, z }, { camera: view.camera, bounds: ir.bounds, width: view.width, height: view.height });
   return (
-    <svg className="gcode-gap-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-      {marks.map((mark, i) => mark.kind === "closed"
-        ? <circle key={i} cx={px(mark.x0)} cy={py(mark.y0)} r="1.8" fill="#ff4d6d" />
-        : <line key={i} x1={px(mark.x0)} y1={py(mark.y0)} x2={px(mark.x1)} y2={py(mark.y1)} stroke="#ff4d6d" strokeWidth="1.4" />)}
+    <svg ref={svg} className="gcode-gap-overlay" viewBox={`0 0 ${Math.max(view.width, 1)} ${Math.max(view.height, 1)}`} aria-hidden="true">
+      {marks.map((mark, i) => {
+        const a = place(mark.x0, mark.y0);
+        const b = place(mark.x1, mark.y1);
+        if (!a || !b) return null;
+        return mark.kind === "closed"
+          ? <circle key={i} cx={a.x} cy={a.y} r="5" fill="#ff4d6d" />
+          : <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="#ff4d6d" strokeWidth="2" />;
+      })}
     </svg>
   );
 }
@@ -334,7 +368,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
       <div className="gcode-stage" hidden={load.kind === "error"}>
         <div className="gcode-canvas-wrap">
           <canvas ref={attachCanvas} className="gcode-canvas" aria-label="G-code toolpath" />
-          {layer1Gaps && loaded && <Layer1GapOverlay ir={loaded.ir} marks={loaded.analysis.layer1Gaps.marks} />}
+          {layer1Gaps && loaded && <Layer1GapOverlay preview={preview} ir={loaded.ir} marks={loaded.analysis.layer1Gaps.marks} />}
         </div>
         {analysis && (
           <div className="gcode-layers" role="group" aria-label="Layer range">
