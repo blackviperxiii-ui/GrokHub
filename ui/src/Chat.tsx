@@ -4922,6 +4922,7 @@ function ChatInner({
               chips={stripChips}
               busy={runActive || shot.busy}
               keys={active && !hideChips}
+              onHold={row.hold}
               onTap={(item) => {
                 if (runActiveRef.current || busyRef.current || sendingRef.current) return;
                 if (item.id.startsWith("shot:")) {

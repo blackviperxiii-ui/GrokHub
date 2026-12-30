@@ -330,6 +330,7 @@ function Harness({ draft = "", busy = false }: { draft?: string; busy?: boolean 
   return (
     <QuickChips
       chips={engineStripChips(row.chips)}
+      onHold={row.hold}
       onTap={(item) => {
         const chip = row.chips.find((c) => c.id === item.id);
         if (chip) row.picked(chip);
@@ -384,6 +385,77 @@ describe("useChipRow", () => {
     expect(await screen.findByRole("button", { name: "Leave a note for next time" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "One" })).toBeNull();
     expect(session.heard).toHaveLength(1);
+  });
+
+  const names = () =>
+    screen
+      .queryAllByRole("button")
+      .map((b) => b.textContent)
+      .filter((t) => t !== "×");
+
+  it("holds still under the pointer, then takes the new row once it leaves", async () => {
+    render(<Harness />);
+    await userEvent.hover(await screen.findByRole("button", { name: "One" }));
+    api.quickChips.mockResolvedValue([chip("c", "Three"), chip("a", "One")]);
+    await act(async () => session.heard.forEach((fn) => fn()));
+    expect(api.quickChips).toHaveBeenCalledTimes(1);
+    expect(names()).toEqual(["One", "Two"]);
+    await userEvent.unhover(screen.getByRole("button", { name: "One" }));
+    expect(await screen.findByRole("button", { name: "Three" })).toBeVisible();
+    expect(names()).toEqual(["Three", "One"]);
+    // Coming and going with nothing changed asks nothing.
+    await userEvent.hover(screen.getByRole("button", { name: "One" }));
+    await userEvent.unhover(screen.getByRole("button", { name: "One" }));
+    await act(async () => {});
+    expect(api.quickChips).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops an answer that lands after the pointer arrives, and asks again later", async () => {
+    render(<Harness />);
+    const one = await screen.findByRole("button", { name: "One" });
+    let land!: (row: QuickChip[]) => void;
+    api.quickChips.mockReturnValueOnce(new Promise((resolve) => (land = resolve)));
+    act(() => session.heard.forEach((fn) => fn()));
+    await vi.waitFor(() => expect(api.quickChips).toHaveBeenCalledTimes(2));
+    await userEvent.hover(one);
+    await act(async () => land([chip("c", "Three")]));
+    expect(names()).toEqual(["One", "Two"]);
+    api.quickChips.mockResolvedValue([chip("c", "Three")]);
+    await userEvent.unhover(one);
+    expect(await screen.findByRole("button", { name: "Three" })).toBeVisible();
+  });
+
+  it("holds still while the keyboard is in the row, and lets go when it leaves", async () => {
+    render(
+      <>
+        <Harness />
+        <textarea aria-label="Message" />
+      </>,
+    );
+    act(() => screen.getByRole("textbox").focus());
+    const one = await screen.findByRole("button", { name: "One" });
+    act(() => one.focus());
+    api.quickChips.mockResolvedValue([chip("b", "Two"), chip("a", "One")]);
+    await act(async () => session.heard.forEach((fn) => fn()));
+    await userEvent.keyboard("{ArrowRight}{ArrowRight}");
+    expect(screen.getByRole("button", { name: "Two" })).toHaveFocus();
+    await act(async () => {});
+    expect(names()).toEqual(["One", "Two"]);
+    expect(api.quickChips).toHaveBeenCalledTimes(1);
+    act(() => screen.getByRole("textbox").focus());
+    await vi.waitFor(() => expect(names()).toEqual(["Two", "One"]));
+  });
+
+  it("a hide under the pointer closes the gap and refills only after it leaves", async () => {
+    render(<Harness />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide One" }));
+    api.quickChips.mockResolvedValue([chip("c", "Three"), chip("b", "Two")]);
+    await act(async () => {});
+    expect(names()).toEqual(["Two"]);
+    expect(api.quickChips).toHaveBeenCalledTimes(1);
+    await userEvent.unhover(screen.getByRole("button", { name: "Two" }));
+    await userEvent.hover(document.body);
+    await vi.waitFor(() => expect(names()).toEqual(["Three", "Two"]));
   });
 
   it("keeps the row in place with its chips off while a reply runs, and asks nothing", async () => {

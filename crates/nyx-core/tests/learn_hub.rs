@@ -29,7 +29,9 @@ fn the_shared_logs_feed_one_engine() {
     let dir = std::env::temp_dir().join(format!("grokhub-learn-hub-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let t0 = 1_800_000_000_000u64;
+    // Tomorrow at 08:00 UTC: later than any Forget this test makes.
+    let day = 24 * 60 * 60 * 1_000u64;
+    let t0 = (nyx_core::now_ms() / day + 1) * day + 8 * 60 * 60 * 1_000;
 
     // Before an app starts the engine, the logs work as before and nothing
     // is recorded anywhere.
@@ -46,7 +48,6 @@ fn the_shared_logs_feed_one_engine() {
     assert!(!store::dir(&dir).exists());
 
     // A run from yesterday, from before this folder had an engine.
-    let day = 24 * 60 * 60 * 1_000u64;
     let yesterday = nyx_core::now_ms() - day;
     let old = RunMetrics {
         run: "chat-old:1".into(),
@@ -453,7 +454,7 @@ fn the_shared_logs_feed_one_engine() {
     assert_eq!(view::run("resume", 0), "Learning is back on.");
     assert!(!store::paused(&dir));
     hub::note(nyx_core::learn::Signal::new(
-        3,
+        nyx_core::now_ms(),
         Kind::Succeeded,
         probe.clone(),
     ));
@@ -464,7 +465,11 @@ fn the_shared_logs_feed_one_engine() {
         view::run("always skill:pause-probe", 0),
         "`skill:pause-probe` is a rule now. Nothing counts against it until you forget it."
     );
-    hub::note(nyx_core::learn::Signal::new(4, Kind::Failed, probe.clone()));
+    hub::note(nyx_core::learn::Signal::new(
+        nyx_core::now_ms(),
+        Kind::Failed,
+        probe.clone(),
+    ));
     let pinned = hub::view(nyx_core::now_ms());
     let line = pinned
         .rows
@@ -676,6 +681,7 @@ fn the_shared_logs_feed_one_engine() {
 
     // An experiment: a skill run only twice around now is not a habit yet,
     // so the app tries it once as a chip that says so. Hiding it is a no.
+    let live = nyx_core::now_ms(); // After the Forget everything above.
     let mut both = skills.clone();
     both.push(nyx_core::SkillMd {
         name: "try-me".into(),
@@ -752,6 +758,7 @@ fn the_shared_logs_feed_one_engine() {
     // The fault report: nothing while the app's own numbers are fine, and
     // after a model failed twelve runs, the text to read. Nothing is sent.
     use nyx_core::learn::review;
+    let at = nyx_core::now_ms();
     assert!(!hub::paused());
     assert_eq!(view::run("report", at), review::NOTHING_TO_REPORT);
     for i in 0..12u64 {

@@ -72,7 +72,7 @@ function formatAnalysisError(reason: string): string {
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, orientation, children }: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -91,6 +91,7 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   nozzleMm?: number;
   onTune: (goal: TuneGoal) => void;
   /** The changes and warnings, one by one. */
+  orientation?: ReactNode;
   children?: ReactNode;
 }) {
   const id = useId();
@@ -124,6 +125,10 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
         {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
       </div>
+      {orientation && analysis && !analysis.joints.printInPlace && analysis.overhangs.unsupportedAreaMm2 >= 1 && (
+        <p className="slice-note">Check whether another face needs less support.</p>
+      )}
+      {orientation}
       {children}
       {skipped.length > 0 && (
         <details className="auto-tune-skipped">

@@ -115,7 +115,7 @@ export function SlicerTab({
   const [canvas, setCanvas] = useState<HTMLElement | null>(null);
   const [tuneFoot, setTuneFoot] = useState<HTMLElement | null>(null);
   const [sendFoot, setSendFoot] = useState<HTMLElement | null>(null);
-  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot }), [header, link, canvas, tuneFoot]);
+  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot, showPlate: () => setShowsPlate(true) }), [header, link, canvas, tuneFoot]);
   const railId = useId();
   const request = useRef(0);
   const shown = useRef("");

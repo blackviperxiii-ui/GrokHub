@@ -3437,7 +3437,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{ps_script, with_exit_epilogue, PS_OPEN_GUARD, PS_PRELUDE};
+    use super::{format_ps_objects, ps_script, with_exit_epilogue, PS_OPEN_GUARD, PS_PRELUDE};
     use base64::Engine;
     use windows_sys::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,

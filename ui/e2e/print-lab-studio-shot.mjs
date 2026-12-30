@@ -44,6 +44,14 @@ const HOOK = `(() => {
   window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
     args = args || {};
     const mode = window.__STUDIO__ || {};
+    if (cmd === "print_lab_orientation_preview") {
+      // The preview fixture is a right tetrahedron. Show its largest face down.
+      const current = { rotation: [[1,0,0],[0,1,0],[0,0,1]], height: 40, contact: 800, overhang: 0 };
+      const best = { rotation: [[-.707107,0,.707107],[-.408248,.816497,-.408248],[-.57735,-.57735,-.57735]],
+        height: 23.094, contact: 1385.64, overhang: 0 };
+      return { stamp: "fixture", result: { kind: "suggestions", current, options: [best] } };
+    }
+    if (cmd === "print_lab_orientation_cancel") return;
     if (cmd === "print_lab_fleet" && mode.fleet === "waits") return new Promise(() => {});
     if (cmd === "print_lab_fleet" && mode.fleet === "fails" && !window.__FLEET_BACK__) throw "The saved printer list can't be read.";
     if (cmd === "print_lab_fleet" && mode.fleet === "empty") return { printers: window.__ADDED_FLEET__ || [] };
@@ -222,6 +230,18 @@ async function focused(want) {
 }
 
 const STATES = [
+  { name: "orientation", mode: {}, async go(page) {
+    await page.getByRole("button", { name: "Auto-Orient", exact: true }).click();
+    await page.getByText("Better orientation found").waitFor();
+    await page.locator(".orientation").evaluate((el) => {
+      const inspector = el.closest(".studio-scroll");
+      el.scrollIntoView({ block: inspector && el.clientHeight > inspector.clientHeight ? "end" : "center" });
+    });
+    for (const name of ["Apply", "Keep current"]) {
+      const action = page.locator(".orientation").getByRole("button", { name, exact: true });
+      await action.click({ trial: true });
+    }
+  } },
   { name: "tune", mode: {} },
   { name: "blocked-advanced", mode: { blocked: true }, async go(page) {
     await page.locator(".advanced > summary").click();
@@ -456,8 +476,8 @@ try {
   // Vite reloads every open page the first time it meets a dependency, which
   // puts the app back on Home. One pass that opens the preview meets them all.
   await run(browser, SIZES[0], STATES.find((state) => state.name === "send-ready"));
-  const jobs = SIZES.flatMap((size) => STATES.map((state) => [size, state]));
-  await Promise.all(Array.from({ length: 4 }, async () => {
+  const jobs = SIZES.flatMap((size) => STATES.filter((state) => !process.env.SHOTS_STATE || state.name === process.env.SHOTS_STATE).map((state) => [size, state]));
+  await Promise.all(Array.from({ length: process.env.SHOTS_STATE ? 1 : 4 }, async () => {
     for (let job = jobs.shift(); job; job = jobs.shift()) {
       const { at, problems } = await run(browser, ...job);
       console.log(`${problems.length ? "FAIL" : "ok  "} ${at}`);

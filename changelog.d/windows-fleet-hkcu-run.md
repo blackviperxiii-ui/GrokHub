@@ -1,0 +1,1 @@
+- Windows: register Fleet and Automations background services in the per-user Run key instead of elevated `schtasks ONLOGON`, so the toggle works without admin and with spaces in the install path.

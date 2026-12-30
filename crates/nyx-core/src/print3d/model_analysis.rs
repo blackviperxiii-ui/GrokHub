@@ -1335,6 +1335,18 @@ impl ModelAnalysis {
     }
 }
 
+/// Load and check a single placement once, before considering any rotation.
+pub(super) fn checked_placement(source: &AnalysisSource) -> Result<(Plate, Joints), String> {
+    let (mut plates, filaments) = load(source)?;
+    if plates.len() != 1 {
+        return Err("Select a single plate to orient.".into());
+    }
+    let parts = plates.remove(0);
+    let clearance = layer1_clearance_mm(DEFAULT_NOZZLE_MM, DEFAULT_BRIM_MM, DEFAULT_BRIM_GAP_MM);
+    let analysis = measure_with(&parts, filaments, None, clearance)?;
+    Ok((parts, analysis.joints))
+}
+
 /// Measure the models of one plate together. A project with several plates of
 /// its own prints them one after another, so each counts by itself. `bed` is
 /// the printer's build volume.
