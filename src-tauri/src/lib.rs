@@ -6290,6 +6290,10 @@ pub fn run() {
             commands::fleet::get_devices,
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
+            commands::sync_categories::get_sync_categories,
+            commands::sync_categories::set_sync_category,
+            #[cfg(desktop)]
+            commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
             commands::fleet::get_share,
             #[cfg(desktop)]

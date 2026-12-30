@@ -36,6 +36,10 @@ export interface RoutineRow {
   lastLine: string | null;
   problems: string[];
   fix: RoutineFix | null;
+  ownerDeviceId?: string | null;
+  ownerDeviceName?: string | null;
+  /** True when this device owns the routine or no owner is set yet. */
+  runsHere?: boolean;
 }
 
 export const listRoutines = () => call<RoutineRow[]>("list_routines");
@@ -46,3 +50,4 @@ export const undoRoutine = (name: string) => call<string>("undo_routine", { name
 export const runRoutineNow = (name: string) => call<RunResult>("run_routine_now", { name });
 export const applyRoutineFix = (name: string) => call<string>("apply_routine_fix", { name });
 export const dismissRoutineFix = (name: string) => call<RoutineRow[]>("dismiss_routine_fix", { name });
+export const claimRoutineOwnership = (name: string) => call<number>("claim_routine_ownership", { name });

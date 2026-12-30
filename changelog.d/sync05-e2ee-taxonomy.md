@@ -1,0 +1,1 @@
+- Devices: per-category mesh sync toggles (workboard, chat org, notices, Print Lab, opt-in learning and routines) with owner-gated routine execution across paired computers.

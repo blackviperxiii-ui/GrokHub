@@ -2,6 +2,7 @@
 
 ## Owns
 - `crates/nyx-core/src/mesh_sync.rs`: the engine. Paged deltas (`export_page`, `apply_page`), the item log (`mesh-sync-items.json`), `apply_blob_chunk`, per-peer `PeerCursors`, and `sync_with_peer`.
+- `crates/nyx-core/src/mesh_collections/`: category policy in `mesh-sync-categories.json`, per-kind export gates, peer capability negotiation, and owner-gated routine replication.
 - `crates/nyx-core/src/mesh_chat.rs`: chat/attachment sync helpers, secret/path stripping (`sanitize_sync_text`, `attachment_safe_to_sync`), conflict-safe `merge_chat`, chunked E2EE blobs, and `rebuild_session_search_index`.
 - `crates/nyx-core/src/chat_sync_policy.rs`: Main and per-chat opt-out (`shell-chat-tabs.json`); excluded chats stay in `present_*` so stopping sync never tombstones peers.
 - `crates/nyx-hub/src/mesh_link.rs`: `HttpPeerLink` (E2EE pages and `/v1/sync/blob` chunks over pinned TLS, `MAX_SYNC_REPLY`), and the `/v1/fleet/mesh-link` advert (`accept_advert`, `advertise`).
@@ -12,12 +13,15 @@
 - `cargo test -p nyx-core --lib chat_sync_policy`
 - `cargo test -p nyx-hub --lib mesh_link -- --test-threads=1` (three loopback HTTPS hubs)
 ## Key files
+- `crates/nyx-core/src/mesh_collections/category.rs`: `SyncCategory` toggles and `list_categories` / `set_category`.
+- `crates/nyx-core/src/mesh_collections/sync_ops.rs`: maps wire kinds to categories and applies owner rules for routines.
 - `crates/nyx-core/src/amr/store.rs`: `export_delta_page_at` pages memory by rev.
 - `crates/nyx-core/src/fleet_sync_crypto.rs`: `derive_link_token` (mesh link bearer from the pairing root key).
 - `crates/nyx-core/src/state.rs`: `ensure_link_peer`; `crates/nyx-core/src/fleet_reconnect.rs`: `PeerIdentityRecord` `mesh_link`.
 - `crates/nyx-hub/src/server.rs`: `/v1/sync/delta` (`itemsSince`, `maxBytes`, `more`, `nextItemsCursor`, `missingBlobs`) and `/v1/sync/blob`; `/v1/snapshot` filters excluded chats.
 ## Change recipe
-- New synced kind: add an `ItemKind`, export it in `refresh_items`, apply it in `apply_page`, test it in `crates/nyx-core/src/mesh_sync_tests.rs`.
+- New synced kind: pick or add a `SyncCategory` in `mesh_collections`, gate export/apply in `sync_ops`, update `mesh-sync-categories.json` defaults, wire Tauri `get_sync_categories` / `set_sync_category`, and add a Devices toggle.
+- Legacy item kinds: add an `ItemKind`, export it in `refresh_items`, apply it in `apply_page`, test it in `crates/nyx-core/src/mesh_sync_tests.rs`.
 - Wire change: keep old peers working. No `maxBytes` means a 64 KiB reader with no items cursor (`export_legacy_page`, newest skills/prefs first; chats/attachments skipped); push bodies use `deny_unknown_fields`, so send only `envelope`.
 ## What breaks it
 - A merge that bumps a rev without a content change: pages echo forever.

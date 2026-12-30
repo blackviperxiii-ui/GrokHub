@@ -1,0 +1,1531 @@
+//! Scan local stores into collection envelopes and apply remote envelopes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::hub_sync::{CollectionSyncRecord, SyncHlc};
+use crate::mesh_chat;
+use crate::workboard::BoardCard;
+
+use super::category::{category_enabled, peer_accepts_kind, SyncCategory};
+use super::hlc::{hlc_dominates, hlc_now};
+use super::payloads::{
+    AutomationPayload, ChatStatePayload, LearningBeliefPayload, LearningHabitPayload,
+    NoticeStatePayload, OpenLoopPayload, PrintPayload, RoutinePayload, WorkCardPayload,
+    SCHEMA_VERSION,
+};
+
+pub const CHAT_STATE_FILE: &str = "mesh-chat-state.json";
+pub const NOTICE_STATE_FILE: &str = "mesh-notice-state.json";
+pub const PRINT_PRINTERS_FILE: &str = "mesh-print-printers.json";
+pub const PRINT_USAGE_FILE: &str = "mesh-print-usage.json";
+pub const ROUTINE_SYNC_SIDECAR: &str = "routine.sync.json";
+pub const AUTOMATION_OWNERS_FILE: &str = "mesh-automation-owners.json";
+pub const PINS_FILE: &str = "shell-pins.json";
+pub const UPDATES_FILE: &str = "updates.json";
+pub const WORKBOARD_FILE: &str = "workboard.json";
+
+const SENSITIVE_LEARN_PREFIXES: &[&str] = &[
+    "health:",
+    "location:",
+    "geo:",
+    "medical:",
+    "situational:",
+    "gpu:",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStateStore {
+    #[serde(default)]
+    chats: BTreeMap<String, ChatStateRow>,
+    #[serde(default)]
+    folders: BTreeMap<String, FolderRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatStateRow {
+    pinned: bool,
+    #[serde(default)]
+    pinned_hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_hlc: Option<SyncHlc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderRow {
+    name: String,
+    #[serde(default)]
+    order_key: String,
+    #[serde(default)]
+    hlc: SyncHlc,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeStore {
+    #[serde(default)]
+    notices: BTreeMap<String, NoticeRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeRow {
+    #[serde(default)]
+    source: String,
+    read: bool,
+    dismissed: bool,
+    #[serde(default)]
+    state_hlc: SyncHlc,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrinterMap {
+    /// local printer key → random sync id
+    #[serde(default)]
+    local_to_sync: BTreeMap<String, String>,
+    /// sync id → local printer key (optional mapping on receivers)
+    #[serde(default)]
+    sync_to_local: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageLedger {
+    /// entry_id → usage
+    #[serde(default)]
+    entries: BTreeMap<String, UsageEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageEntry {
+    printer_sync_id: String,
+    job_id: String,
+    #[serde(default)]
+    spool_id: String,
+    #[serde(default)]
+    grams_delta: f32,
+    #[serde(default)]
+    at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineSyncMeta {
+    pub owner_device_id: String,
+    #[serde(default)]
+    pub ownership_epoch: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationOwners {
+    #[serde(default)]
+    owners: BTreeMap<String, RoutineSyncMeta>,
+}
+
+fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    match fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+        }
+        _ => T::default(),
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(path, &body)
+}
+
+fn random_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn order_key_from_rank(rank: i64) -> String {
+    // Lexicographic fractional-ish key from rank (negative ranks sort first).
+    let biased = rank.saturating_add(i64::MAX / 4);
+    format!("{:020}", biased.max(0) as u64)
+}
+
+fn sanitize_value(config_dir: &Path, value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            *s = mesh_chat::sanitize_sync_text(s, config_dir);
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_value(config_dir, item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_value(config_dir, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn envelope(
+    kind: &str,
+    id: &str,
+    device_id: &str,
+    now_ms: u64,
+    last: Option<&SyncHlc>,
+    payload: Value,
+) -> CollectionSyncRecord {
+    CollectionSyncRecord {
+        kind: kind.to_string(),
+        id: id.to_string(),
+        schema_version: SCHEMA_VERSION,
+        hlc: hlc_now(device_id, now_ms, last),
+        parents: last.cloned().into_iter().collect(),
+        origin_device: device_id.to_string(),
+        deleted: false,
+        deleted_at_ms: 0,
+        payload: Some(payload),
+    }
+}
+
+fn digest_record(rec: &CollectionSyncRecord) -> String {
+    let body = serde_json::to_vec(rec).unwrap_or_default();
+    mesh_chat::digest_parts(&[&body])
+}
+
+pub fn collection_digest(rec: &CollectionSyncRecord) -> String {
+    digest_record(rec)
+}
+
+/// Map ItemKind-like token to category.
+pub fn category_for_kind_token(kind: &str) -> Option<SyncCategory> {
+    match kind {
+        "work" | "loop" => Some(SyncCategory::Workboard),
+        "chatstate" => Some(SyncCategory::ChatOrg),
+        "notice" => Some(SyncCategory::Notices),
+        "print" => Some(SyncCategory::PrintLab),
+        "learnbelief" | "learnhabit" => Some(SyncCategory::Learning),
+        "routine" | "automation" => Some(SyncCategory::Routines),
+        _ => None,
+    }
+}
+
+fn kind_enabled(config_dir: &Path, kind: &str) -> bool {
+    category_for_kind_token(kind)
+        .map(|c| category_enabled(config_dir, c))
+        .unwrap_or(false)
+}
+
+fn finalize(config_dir: &Path, mut rec: CollectionSyncRecord) -> CollectionSyncRecord {
+    if let Some(payload) = rec.payload.as_mut() {
+        sanitize_value(config_dir, payload);
+    }
+    rec
+}
+
+fn load_pins(config_dir: &Path) -> BTreeSet<String> {
+    read_json::<Vec<String>>(&config_dir.join(PINS_FILE))
+        .into_iter()
+        .collect()
+}
+
+fn save_pins(config_dir: &Path, pins: &BTreeSet<String>) -> Result<(), String> {
+    let mut ids: Vec<String> = pins.iter().cloned().collect();
+    ids.sort();
+    write_json(&config_dir.join(PINS_FILE), &ids)
+}
+
+fn scan_workboard(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::Workboard) {
+        return;
+    }
+    let path = config_dir.join(WORKBOARD_FILE);
+    let cards = crate::work_file::read_board(&path).unwrap_or_default();
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    for card in cards {
+        let thread_id = card.thread_id.as_ref().and_then(|tid| {
+            if crate::chat_sync_policy::chat_sync_allowed(&policy, tid) {
+                Some(tid.clone())
+            } else {
+                None
+            }
+        });
+        let payload = WorkCardPayload {
+            id: card.id.clone(),
+            title: mesh_chat::sanitize_sync_text(&card.title, config_dir),
+            detail: mesh_chat::sanitize_sync_text(&card.detail, config_dir),
+            status: card.status.as_str().to_string(),
+            order_key: order_key_from_rank(card.rank),
+            notes: mesh_chat::sanitize_sync_text(&card.notes, config_dir),
+            priority: card.priority.clone(),
+            due_at: card.due_at,
+            thread_id,
+            plan_id: card.plan_id.clone(),
+            step_titles: card
+                .steps
+                .iter()
+                .map(|s| mesh_chat::sanitize_sync_text(&s.text, config_dir))
+                .collect(),
+            labels: Vec::new(),
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "work",
+                &card.id,
+                device_id,
+                now_ms.max(card.rev),
+                None,
+                value,
+            ),
+        );
+        out.insert(format!("work:{}", card.id), rec);
+    }
+}
+
+fn scan_loops(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::Workboard) {
+        return;
+    }
+    let store = crate::anticipation::load(config_dir);
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    for loop_item in store.loops {
+        // Exclude loops derived from Main / scratch / local-only chats when key embeds chat id.
+        if let Some(chat) = loop_item.key.strip_prefix("chat:") {
+            let sid = chat.split('/').next().unwrap_or(chat);
+            if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
+                continue;
+            }
+        }
+        let payload = OpenLoopPayload {
+            key: loop_item.key.clone(),
+            summary: mesh_chat::sanitize_sync_text(&loop_item.summary, config_dir),
+            next_action: loop_item
+                .next_action
+                .as_ref()
+                .map(|s| mesh_chat::sanitize_sync_text(s, config_dir)),
+            status: loop_item.status.as_str().to_string(),
+            opened_ms: loop_item.opened_ms,
+            closed_ms: loop_item.closed_ms,
+            pinned: loop_item.pinned,
+            accepted: loop_item.accepted,
+            source_chat: None,
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "loop",
+                &loop_item.key,
+                device_id,
+                now_ms.max(loop_item.opened_ms),
+                None,
+                value,
+            ),
+        );
+        out.insert(format!("loop:{}", loop_item.key), rec);
+    }
+}
+
+fn ensure_chat_state_from_pins(config_dir: &Path, device_id: &str, now_ms: u64) -> ChatStateStore {
+    let mut store: ChatStateStore = read_json(&config_dir.join(CHAT_STATE_FILE));
+    let pins = load_pins(config_dir);
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let mut dirty = false;
+    for id in &pins {
+        if crate::chat_sync_policy::is_main_chat_id(id)
+            || !crate::chat_sync_policy::chat_sync_allowed(&policy, id)
+        {
+            continue;
+        }
+        let row = store
+            .chats
+            .entry(id.clone())
+            .or_insert_with(|| ChatStateRow {
+                pinned: true,
+                pinned_hlc: hlc_now(device_id, now_ms, None),
+                folder_id: None,
+                folder_hlc: None,
+            });
+        if !row.pinned {
+            row.pinned = true;
+            row.pinned_hlc = hlc_now(device_id, now_ms, Some(&row.pinned_hlc));
+            dirty = true;
+        }
+    }
+    for (id, row) in store.chats.iter_mut() {
+        if row.pinned && !pins.contains(id) {
+            // Pin list is source of truth for local shell pins; keep HLC history.
+            row.pinned = false;
+            row.pinned_hlc = hlc_now(device_id, now_ms, Some(&row.pinned_hlc));
+            dirty = true;
+        }
+    }
+    if dirty {
+        let _ = write_json(&config_dir.join(CHAT_STATE_FILE), &store);
+    }
+    store
+}
+
+fn scan_chat_state(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::ChatOrg) {
+        return;
+    }
+    let store = ensure_chat_state_from_pins(config_dir, device_id, now_ms);
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    for (id, row) in store.chats {
+        if crate::chat_sync_policy::is_main_chat_id(&id)
+            || !crate::chat_sync_policy::chat_sync_allowed(&policy, &id)
+        {
+            continue;
+        }
+        let payload = ChatStatePayload {
+            session_id: id.clone(),
+            pinned: row.pinned,
+            pinned_hlc: row.pinned_hlc.clone(),
+            folder_id: row.folder_id.clone(),
+            folder_hlc: row.folder_hlc.clone(),
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "chatstate",
+                &id,
+                device_id,
+                now_ms.max(row.pinned_hlc.wall_ms),
+                Some(&row.pinned_hlc),
+                value,
+            ),
+        );
+        out.insert(format!("chatstate:{id}"), rec);
+    }
+}
+
+fn scan_notices(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::Notices) {
+        return;
+    }
+    let mut store: NoticeStore = read_json(&config_dir.join(NOTICE_STATE_FILE));
+    // Fold durable Pulse/update card read state into notice records when present.
+    if let Ok(raw) = fs::read_to_string(config_dir.join(UPDATES_FILE)) {
+        if let Ok(cards) = serde_json::from_str::<Vec<Value>>(&raw) {
+            for card in cards {
+                let id = card.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let source_id = card.get("sourceId").and_then(|v| v.as_str()).unwrap_or("");
+                let key = if !source_id.is_empty() {
+                    source_id.to_string()
+                } else if !id.is_empty() {
+                    id.to_string()
+                } else {
+                    continue;
+                };
+                // Exclude permission / consent / decision inbox style keys.
+                let kind = card.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if kind.contains("permission")
+                    || kind.contains("consent")
+                    || key.starts_with("inbox:")
+                    || key.starts_with("decision:")
+                {
+                    continue;
+                }
+                let status = card
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unread");
+                let read = status == "opened" || status == "dismissed";
+                let dismissed = status == "dismissed";
+                let row = store
+                    .notices
+                    .entry(key.clone())
+                    .or_insert_with(|| NoticeRow {
+                        source: kind.to_string(),
+                        read,
+                        dismissed,
+                        state_hlc: hlc_now(device_id, now_ms, None),
+                    });
+                if read && !row.read {
+                    row.read = true;
+                    row.state_hlc = hlc_now(device_id, now_ms, Some(&row.state_hlc));
+                }
+                if dismissed && !row.dismissed {
+                    row.dismissed = true;
+                    row.state_hlc = hlc_now(device_id, now_ms, Some(&row.state_hlc));
+                }
+            }
+            let _ = write_json(&config_dir.join(NOTICE_STATE_FILE), &store);
+        }
+    }
+    for (key, row) in store.notices {
+        let payload = NoticeStatePayload {
+            key: key.clone(),
+            source: row.source.clone(),
+            read: row.read,
+            dismissed: row.dismissed,
+            state_hlc: row.state_hlc.clone(),
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "notice",
+                &key,
+                device_id,
+                now_ms.max(row.state_hlc.wall_ms),
+                Some(&row.state_hlc),
+                value,
+            ),
+        );
+        out.insert(format!("notice:{key}"), rec);
+    }
+}
+
+fn printer_map(config_dir: &Path) -> PrinterMap {
+    read_json(&config_dir.join(PRINT_PRINTERS_FILE))
+}
+
+fn ensure_printer_sync_id(config_dir: &Path, local_key: &str) -> Result<String, String> {
+    if local_key.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let mut map = printer_map(config_dir);
+    if let Some(id) = map.local_to_sync.get(local_key) {
+        return Ok(id.clone());
+    }
+    let id = format!("psync-{}", random_id());
+    map.local_to_sync.insert(local_key.to_string(), id.clone());
+    map.sync_to_local.insert(id.clone(), local_key.to_string());
+    write_json(&config_dir.join(PRINT_PRINTERS_FILE), &map)?;
+    Ok(id)
+}
+
+fn looks_like_network_secret(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.contains("token")
+        || lower.contains("access")
+        || lower.starts_with("http")
+        || lower.contains(".local")
+        || lower.contains("192.168.")
+        || lower.contains("10.")
+        || lower.contains(":8080")
+        || lower.contains(":443")
+}
+
+fn scan_print(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::PrintLab) {
+        return;
+    }
+    let Ok(ledger) = crate::print_ledger::load(config_dir) else {
+        return;
+    };
+    for spool in &ledger.spools {
+        if looks_like_network_secret(&spool.printer) || looks_like_network_secret(&spool.name) {
+            continue;
+        }
+        let Ok(sync_id) = ensure_printer_sync_id(config_dir, &spool.printer) else {
+            continue;
+        };
+        let payload = PrintPayload {
+            subtype: "spool".into(),
+            printer_sync_id: sync_id,
+            spool_id: Some(spool.id.clone()),
+            job_id: None,
+            name: Some(mesh_chat::sanitize_sync_text(&spool.name, config_dir)),
+            vendor: Some(spool.vendor.clone()),
+            material: Some(spool.material.clone()),
+            color: Some(spool.color.clone()),
+            grams: Some(spool.grams),
+            capacity: spool.capacity,
+            grams_delta: None,
+            entry_id: None,
+            rating: None,
+            calibration: None,
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "print",
+                &format!("spool:{}", spool.id),
+                device_id,
+                now_ms,
+                None,
+                value,
+            ),
+        );
+        out.insert(format!("print:spool:{}", spool.id), rec);
+    }
+    let usage: UsageLedger = read_json(&config_dir.join(PRINT_USAGE_FILE));
+    for (entry_id, entry) in usage.entries {
+        let payload = PrintPayload {
+            subtype: "usage".into(),
+            printer_sync_id: entry.printer_sync_id.clone(),
+            spool_id: Some(entry.spool_id.clone()),
+            job_id: Some(entry.job_id.clone()),
+            name: None,
+            vendor: None,
+            material: None,
+            color: None,
+            grams: None,
+            capacity: None,
+            grams_delta: Some(entry.grams_delta),
+            entry_id: Some(entry_id.clone()),
+            rating: None,
+            calibration: None,
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "print",
+                &format!("usage:{entry_id}"),
+                device_id,
+                now_ms,
+                None,
+                value,
+            ),
+        );
+        out.insert(format!("print:usage:{entry_id}"), rec);
+    }
+}
+
+fn belief_portable(subject: &str) -> bool {
+    let lower = subject.to_ascii_lowercase();
+    !SENSITIVE_LEARN_PREFIXES.iter().any(|p| {
+        let stem = p.trim_end_matches(':');
+        lower.starts_with(p) || lower.contains(&format!(":{stem}:"))
+    }) && !lower.contains("health")
+        && !lower.contains("location")
+        && !lower.contains("situational")
+}
+
+fn scan_learning(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::Learning) {
+        return;
+    }
+    if crate::learn::store::paused(config_dir) {
+        return;
+    }
+    let beliefs = crate::learn::store::load_beliefs(config_dir);
+    for (subject, belief) in beliefs.iter() {
+        let sub = subject.as_str();
+        if !belief_portable(sub) {
+            continue;
+        }
+        let standing = match belief.standing {
+            crate::learn::belief::Standing::Live => "live",
+            crate::learn::belief::Standing::Wrong => "wrong",
+            crate::learn::belief::Standing::Pinned => "pinned",
+            crate::learn::belief::Standing::Forgotten { .. } => "forgotten",
+        };
+        let payload = LearningBeliefPayload {
+            subject: sub.to_string(),
+            source: belief.source.clone(),
+            standing: standing.to_string(),
+            first_ms: belief.first_ms,
+            last_ms: belief.last_ms,
+            origin_digests: vec![format!("{device_id}:{}", belief.last_ms)],
+            shape: serde_json::to_value(belief.shape).ok(),
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope(
+                "learnbelief",
+                sub,
+                device_id,
+                now_ms.max(belief.last_ms),
+                None,
+                value,
+            ),
+        );
+        out.insert(format!("learnbelief:{sub}"), rec);
+    }
+}
+
+fn scan_routines(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !category_enabled(config_dir, SyncCategory::Routines) {
+        return;
+    }
+    let routines_dir = config_dir.join("routines");
+    let Ok(entries) = fs::read_dir(&routines_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let routine_path = entry.path().join(crate::routine::FILE);
+        let Ok(raw) = fs::read_to_string(&routine_path) else {
+            continue;
+        };
+        let Ok(routine) = serde_json::from_str::<crate::routine::Routine>(&raw) else {
+            continue;
+        };
+        let meta_path = entry.path().join(ROUTINE_SYNC_SIDECAR);
+        let mut meta: RoutineSyncMeta = read_json(&meta_path);
+        if meta.owner_device_id.trim().is_empty() {
+            meta.owner_device_id = device_id.to_string();
+            meta.ownership_epoch = 1;
+            let _ = write_json(&meta_path, &meta);
+        }
+        let portable_steps: Vec<String> = routine
+            .steps
+            .iter()
+            .filter_map(|s| {
+                // Keep only non-shell portable labels.
+                let label = s.id.clone();
+                if label.is_empty() {
+                    None
+                } else {
+                    Some(mesh_chat::sanitize_sync_text(&label, config_dir))
+                }
+            })
+            .collect();
+        let trigger_labels: Vec<String> =
+            routine.triggers.iter().map(|t| format!("{t:?}")).collect();
+        let payload = RoutinePayload {
+            name: routine.name.clone(),
+            about: mesh_chat::sanitize_sync_text(&routine.about, config_dir),
+            owner_device_id: meta.owner_device_id.clone(),
+            ownership_epoch: meta.ownership_epoch,
+            trigger_labels,
+            portable_steps,
+            timezone: String::new(),
+        };
+        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let rec = finalize(
+            config_dir,
+            envelope("routine", &name, device_id, now_ms, None, value),
+        );
+        out.insert(format!("routine:{name}"), rec);
+    }
+    // Automations
+    let autos_path = config_dir.join("automations.json");
+    if let Ok(raw) = fs::read_to_string(&autos_path) {
+        if let Ok(list) = serde_json::from_str::<Vec<crate::automation::Automation>>(&raw) {
+            let mut owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+            let mut dirty = false;
+            for auto in list {
+                let id = if auto.id.is_empty() {
+                    auto.name.clone()
+                } else {
+                    auto.id.clone()
+                };
+                let meta = owners.owners.entry(id.clone()).or_insert_with(|| {
+                    dirty = true;
+                    RoutineSyncMeta {
+                        owner_device_id: device_id.to_string(),
+                        ownership_epoch: 1,
+                    }
+                });
+                if meta.owner_device_id.trim().is_empty() {
+                    meta.owner_device_id = device_id.to_string();
+                    meta.ownership_epoch = meta.ownership_epoch.max(1);
+                    dirty = true;
+                }
+                let payload = AutomationPayload {
+                    id: id.clone(),
+                    name: auto.name.clone(),
+                    schedule: auto.schedule.clone(),
+                    time: auto.time.clone(),
+                    instructions: mesh_chat::sanitize_sync_text(&auto.instructions, config_dir),
+                    owner_device_id: meta.owner_device_id.clone(),
+                    ownership_epoch: meta.ownership_epoch,
+                    enabled: auto.enabled,
+                };
+                let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+                let rec = finalize(
+                    config_dir,
+                    envelope("automation", &id, device_id, now_ms, None, value),
+                );
+                out.insert(format!("automation:{id}"), rec);
+            }
+            if dirty {
+                let _ = write_json(&config_dir.join(AUTOMATION_OWNERS_FILE), &owners);
+            }
+        }
+    }
+}
+
+/// Scan every enabled category into live collection records keyed like the item log.
+pub fn scan_live_collections(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+) -> BTreeMap<String, CollectionSyncRecord> {
+    let mut out = BTreeMap::new();
+    scan_workboard(config_dir, device_id, now_ms, &mut out);
+    scan_loops(config_dir, device_id, now_ms, &mut out);
+    scan_chat_state(config_dir, device_id, now_ms, &mut out);
+    scan_notices(config_dir, device_id, now_ms, &mut out);
+    scan_print(config_dir, device_id, now_ms, &mut out);
+    scan_learning(config_dir, device_id, now_ms, &mut out);
+    scan_routines(config_dir, device_id, now_ms, &mut out);
+    out
+}
+
+/// Keys that must stay present (no tombstone) even when not exported.
+pub fn retained_present_keys(config_dir: &Path, log_keys: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut keep = BTreeSet::new();
+    for key in log_keys {
+        let Some((kind, _)) = key.split_once(':') else {
+            continue;
+        };
+        if let Some(cat) = category_for_kind_token(kind) {
+            if !category_enabled(config_dir, cat) {
+                keep.insert(key.clone());
+            }
+        }
+    }
+    keep
+}
+
+fn apply_work(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    let Some(payload) = rec.payload.as_ref() else {
+        // Tombstone: archive/dismiss locally without starting work.
+        let path = config_dir.join(WORKBOARD_FILE);
+        let _ = crate::work_file::update_board(&path, |cards| {
+            if let Some(card) = cards.iter_mut().find(|c| c.id == rec.id) {
+                card.status = crate::workboard::BoardStatus::Dismissed;
+            }
+            Ok(())
+        });
+        return Ok(true);
+    };
+    let parsed: WorkCardPayload =
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let path = config_dir.join(WORKBOARD_FILE);
+    crate::work_file::update_board(&path, |cards| {
+        let status = crate::workboard::BoardStatus::parse(&parsed.status)
+            .unwrap_or(crate::workboard::BoardStatus::Todo);
+        let rank = parsed
+            .order_key
+            .parse::<u64>()
+            .ok()
+            .map(|v| v as i64 - (i64::MAX / 4))
+            .unwrap_or(0);
+        if let Some(card) = cards.iter_mut().find(|c| c.id == parsed.id) {
+            // Field-wise merge; never touch run_state / leases / queued_ms.
+            card.title = parsed.title.clone();
+            card.detail = parsed.detail.clone();
+            card.status = status;
+            card.rank = rank;
+            card.notes = parsed.notes.clone();
+            card.priority = parsed.priority.clone();
+            card.due_at = parsed.due_at;
+            if let Some(tid) = &parsed.thread_id {
+                card.thread_id = Some(tid.clone());
+            }
+            card.plan_id = parsed.plan_id.clone();
+        } else {
+            let mut card = BoardCard::new(&parsed.title, &parsed.detail, &parsed.priority);
+            card.id = parsed.id.clone();
+            card.status = status;
+            card.rank = rank;
+            card.notes = parsed.notes.clone();
+            card.due_at = parsed.due_at;
+            card.thread_id = parsed.thread_id.clone();
+            card.plan_id = parsed.plan_id.clone();
+            // Receiving must never start an agent.
+            card.run_state = crate::work_resume::RunState::default();
+            card.queued_ms = 0;
+            cards.push(card);
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+fn apply_loop(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    if rec.deleted {
+        let _ = crate::anticipation::update_store(config_dir, |store| {
+            store.loops.retain(|l| l.key != rec.id);
+            if !store.dismissed.contains(&rec.id) {
+                store.dismissed.push(rec.id.clone());
+            }
+            Ok(())
+        });
+        return Ok(true);
+    }
+    let Some(payload) = rec.payload.as_ref() else {
+        return Ok(false);
+    };
+    let parsed: OpenLoopPayload =
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    crate::anticipation::update_store(config_dir, |store| {
+        let status = crate::anticipation::LoopStatus::parse(&parsed.status);
+        if let Some(existing) = store.loops.iter_mut().find(|l| l.key == parsed.key) {
+            // Completed never reopens from an older copy.
+            if existing.status == crate::anticipation::LoopStatus::Closed
+                && status == crate::anticipation::LoopStatus::Open
+            {
+                return Ok(());
+            }
+            if status == crate::anticipation::LoopStatus::Closed {
+                existing.status = crate::anticipation::LoopStatus::Closed;
+                existing.closed_ms = parsed
+                    .closed_ms
+                    .or(existing.closed_ms)
+                    .or(Some(rec.hlc.wall_ms));
+            } else if existing.status != crate::anticipation::LoopStatus::Closed {
+                existing.status = status;
+            }
+            existing.summary = parsed.summary.clone();
+            existing.next_action = parsed.next_action.clone();
+            existing.pinned = parsed.pinned;
+            existing.accepted = parsed.accepted;
+            existing.opened_ms = existing.opened_ms.min(parsed.opened_ms.max(1));
+        } else {
+            store.loops.push(crate::anticipation::OpenLoop {
+                key: parsed.key.clone(),
+                summary: parsed.summary.clone(),
+                next_action: parsed.next_action.clone(),
+                why_now: None,
+                target_artifact: None,
+                status,
+                opened_ms: parsed.opened_ms,
+                closed_ms: parsed.closed_ms,
+                expires_ms: parsed
+                    .opened_ms
+                    .saturating_add(crate::anticipation::EXPIRE_MS),
+                pinned: parsed.pinned,
+                accepted: parsed.accepted,
+                time_bound: false,
+                extended_window_start_ms: None,
+                snoozed_until_ms: None,
+                content_fingerprint: None,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+fn apply_chat_state(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    if crate::chat_sync_policy::is_main_chat_id(&rec.id) {
+        return Ok(false);
+    }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.id) {
+        return Ok(false);
+    }
+    let mut store: ChatStateStore = read_json(&config_dir.join(CHAT_STATE_FILE));
+    if rec.deleted {
+        store.chats.remove(&rec.id);
+        let mut pins = load_pins(config_dir);
+        pins.remove(&rec.id);
+        save_pins(config_dir, &pins)?;
+        write_json(&config_dir.join(CHAT_STATE_FILE), &store)?;
+        return Ok(true);
+    }
+    let Some(payload) = rec.payload.as_ref() else {
+        return Ok(false);
+    };
+    let parsed: ChatStatePayload =
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    let row = store.chats.entry(parsed.session_id.clone()).or_default();
+    // Explicit pin value with HLC — never toggle.
+    if hlc_dominates(&parsed.pinned_hlc, &row.pinned_hlc)
+        || (row.pinned_hlc.wall_ms == 0 && row.pinned_hlc.counter == 0)
+    {
+        row.pinned = parsed.pinned;
+        row.pinned_hlc = parsed.pinned_hlc.clone();
+    }
+    if let (Some(fid), Some(fhlc)) = (&parsed.folder_id, &parsed.folder_hlc) {
+        let take = row
+            .folder_hlc
+            .as_ref()
+            .map(|h| hlc_dominates(fhlc, h))
+            .unwrap_or(true);
+        if take {
+            // Deleted folder on this device → unfiled.
+            if store.folders.contains_key(fid) || fid.is_empty() {
+                row.folder_id = if fid.is_empty() {
+                    None
+                } else {
+                    Some(fid.clone())
+                };
+            } else {
+                row.folder_id = None;
+            }
+            row.folder_hlc = Some(fhlc.clone());
+        }
+    }
+    let mut pins = load_pins(config_dir);
+    if row.pinned {
+        pins.insert(parsed.session_id.clone());
+    } else {
+        pins.remove(&parsed.session_id);
+    }
+    save_pins(config_dir, &pins)?;
+    write_json(&config_dir.join(CHAT_STATE_FILE), &store)?;
+    Ok(true)
+}
+
+fn apply_notice(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    if rec.id.starts_with("inbox:") || rec.id.starts_with("decision:") {
+        return Ok(false);
+    }
+    let mut store: NoticeStore = read_json(&config_dir.join(NOTICE_STATE_FILE));
+    if rec.deleted {
+        store.notices.remove(&rec.id);
+        write_json(&config_dir.join(NOTICE_STATE_FILE), &store)?;
+        return Ok(true);
+    }
+    let Some(payload) = rec.payload.as_ref() else {
+        return Ok(false);
+    };
+    let parsed: NoticeStatePayload =
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    {
+        let row = store.notices.entry(parsed.key.clone()).or_default();
+        if hlc_dominates(&parsed.state_hlc, &row.state_hlc)
+            || (row.state_hlc.wall_ms == 0 && row.state_hlc.counter == 0)
+        {
+            // Monotonic read/dismissed; explicit unread needs newer HLC (already checked).
+            row.read = parsed.read;
+            row.dismissed = parsed.dismissed;
+            row.state_hlc = parsed.state_hlc.clone();
+            row.source = parsed.source.clone();
+        } else {
+            // Never clear read/dismissed from an older copy.
+            row.read |= parsed.read;
+            row.dismissed |= parsed.dismissed;
+        }
+    }
+    let merged = store.notices.get(&parsed.key).cloned().unwrap_or_default();
+    write_json(&config_dir.join(NOTICE_STATE_FILE), &store)?;
+    // Apply onto existing update cards only — never create cards (no OS notifications).
+    let updates_path = config_dir.join(UPDATES_FILE);
+    if let Ok(raw) = fs::read_to_string(&updates_path) {
+        if let Ok(mut cards) = serde_json::from_str::<Vec<Value>>(&raw) {
+            let mut dirty = false;
+            for card in &mut cards {
+                let id = card.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let source_id = card.get("sourceId").and_then(|v| v.as_str()).unwrap_or("");
+                let key = if !source_id.is_empty() { source_id } else { id };
+                if key != parsed.key {
+                    continue;
+                }
+                if merged.dismissed {
+                    card["status"] = json!("dismissed");
+                    card["dismissedAt"] = json!(merged.state_hlc.wall_ms);
+                } else if merged.read {
+                    card["status"] = json!("opened");
+                }
+                dirty = true;
+            }
+            if dirty {
+                let _ = write_json(&updates_path, &cards);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn edit_print_ledger<R>(
+    config_dir: &Path,
+    change: impl FnOnce(&mut crate::print_ledger::Ledger) -> Result<R, String>,
+) -> Result<R, String> {
+    // Local mesh helper: load/modify/save through the public load API and atomic write.
+    // Receiving sync must never talk to a printer.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = config_dir.join(crate::print_ledger::LEDGER_FILE);
+    let mut ledger = crate::print_ledger::load(config_dir)?;
+    let out = change(&mut ledger)?;
+    let body = serde_json::to_vec_pretty(&ledger).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&path, &body)?;
+    Ok(out)
+}
+
+fn apply_print(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    let Some(payload) = rec.payload.as_ref() else {
+        return Ok(rec.deleted);
+    };
+    let parsed: PrintPayload =
+        serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    // Strict privacy: reject network/token fields if they sneak in.
+    for s in [
+        parsed.printer_sync_id.as_str(),
+        parsed.name.as_deref().unwrap_or(""),
+        parsed.vendor.as_deref().unwrap_or(""),
+    ] {
+        if looks_like_network_secret(s) {
+            return Ok(false);
+        }
+    }
+    if parsed.subtype == "usage" {
+        let entry_id = parsed.entry_id.clone().unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                parsed.printer_sync_id,
+                parsed.job_id.clone().unwrap_or_default()
+            )
+        });
+        let mut usage: UsageLedger = read_json(&config_dir.join(PRINT_USAGE_FILE));
+        // Dedup by printer_sync_id + job_id via unique entry ids.
+        let dup = usage.entries.values().any(|e| {
+            e.printer_sync_id == parsed.printer_sync_id
+                && e.job_id == parsed.job_id.clone().unwrap_or_default()
+        });
+        if !dup {
+            usage.entries.insert(
+                entry_id,
+                UsageEntry {
+                    printer_sync_id: parsed.printer_sync_id.clone(),
+                    job_id: parsed.job_id.clone().unwrap_or_default(),
+                    spool_id: parsed.spool_id.clone().unwrap_or_default(),
+                    grams_delta: parsed.grams_delta.unwrap_or(0.0),
+                    at_ms: rec.hlc.wall_ms,
+                },
+            );
+            write_json(&config_dir.join(PRINT_USAGE_FILE), &usage)?;
+            // Apply grams to local spool when mapped; never send printer commands.
+            if let (Some(spool_id), Some(delta)) = (&parsed.spool_id, parsed.grams_delta) {
+                let _ = edit_print_ledger(config_dir, |ledger| {
+                    if let Some(spool) = ledger.spools.iter_mut().find(|s| s.id == *spool_id) {
+                        spool.grams = (spool.grams - delta).max(0.0);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        return Ok(true);
+    }
+    if parsed.subtype == "spool" {
+        let spool_id = parsed.spool_id.clone().unwrap_or_else(|| rec.id.clone());
+        let _ = edit_print_ledger(config_dir, |ledger| {
+            if let Some(spool) = ledger.spools.iter_mut().find(|s| s.id == spool_id) {
+                if let Some(name) = &parsed.name {
+                    spool.name = name.clone();
+                }
+                if let Some(vendor) = &parsed.vendor {
+                    spool.vendor = vendor.clone();
+                }
+                if let Some(material) = &parsed.material {
+                    spool.material = material.clone();
+                }
+                if let Some(color) = &parsed.color {
+                    spool.color = color.clone();
+                }
+                if let Some(grams) = parsed.grams {
+                    spool.grams = grams;
+                }
+                if parsed.capacity.is_some() {
+                    spool.capacity = parsed.capacity;
+                }
+                // Keep local printer mapping; never overwrite with LAN identity.
+            } else {
+                ledger.spools.push(crate::print_ledger::Spool {
+                    id: spool_id.clone(),
+                    name: parsed.name.clone().unwrap_or_default(),
+                    vendor: parsed.vendor.clone().unwrap_or_default(),
+                    material: parsed.material.clone().unwrap_or_default(),
+                    color: parsed.color.clone().unwrap_or_default(),
+                    grams: parsed.grams.unwrap_or(0.0),
+                    capacity: parsed.capacity,
+                    printer: String::new(),
+                    slot: None,
+                    reading: None,
+                    since: rec.hlc.wall_ms,
+                    placed: rec.hlc.wall_ms,
+                });
+            }
+            Ok(())
+        });
+        // Remember unmatched printer sync id.
+        let mut map = printer_map(config_dir);
+        map.sync_to_local
+            .entry(parsed.printer_sync_id.clone())
+            .or_default();
+        let _ = write_json(&config_dir.join(PRINT_PRINTERS_FILE), &map);
+        return Ok(true);
+    }
+    if parsed.subtype == "calibration" || parsed.subtype == "rating" {
+        // Store under print sync sidecar; applying calibration never sends printer commands.
+        let path = config_dir.join(format!(
+            "mesh-print-{}-{}.json",
+            parsed.subtype, parsed.printer_sync_id
+        ));
+        write_json(&path, payload)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn apply_learning(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    if !category_enabled(config_dir, SyncCategory::Learning) {
+        return Ok(false);
+    }
+    if crate::learn::store::paused(config_dir) {
+        return Ok(false);
+    }
+    if rec.kind == "learnbelief" {
+        if !belief_portable(&rec.id) {
+            return Ok(false);
+        }
+        if rec.deleted {
+            // Tombstone / forget propagates under learn.lock.
+            let _lock = crate::learn::store::hold_lock(config_dir);
+            let overlay_path = config_dir.join("learn").join("mesh-beliefs.json");
+            let mut overlay: BTreeMap<String, LearningBeliefPayload> = read_json(&overlay_path);
+            overlay.remove(&rec.id);
+            write_json(&overlay_path, &overlay)?;
+            return Ok(true);
+        }
+        let Some(payload) = rec.payload.as_ref() else {
+            return Ok(false);
+        };
+        let parsed: LearningBeliefPayload =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+        if !belief_portable(&parsed.subject) {
+            return Ok(false);
+        }
+        let _lock = crate::learn::store::hold_lock(config_dir);
+        // Per-origin digests: skip if we already recorded this contribution.
+        let overlay_path = config_dir.join("learn").join("mesh-beliefs.json");
+        let mut overlay: BTreeMap<String, LearningBeliefPayload> = read_json(&overlay_path);
+        if let Some(existing) = overlay.get(&parsed.subject) {
+            let mut digests: BTreeSet<String> = existing.origin_digests.iter().cloned().collect();
+            let before = digests.len();
+            for d in &parsed.origin_digests {
+                digests.insert(d.clone());
+            }
+            if digests.len() == before && existing.last_ms >= parsed.last_ms {
+                return Ok(true);
+            }
+            let mut merged = parsed.clone();
+            merged.origin_digests = digests.into_iter().collect();
+            merged.last_ms = merged.last_ms.max(existing.last_ms);
+            overlay.insert(parsed.subject.clone(), merged);
+        } else {
+            overlay.insert(parsed.subject.clone(), parsed.clone());
+        }
+        write_json(&overlay_path, &overlay)?;
+        return Ok(true);
+    }
+    if rec.kind == "learnhabit" {
+        if rec.deleted {
+            let path = config_dir.join("learn").join("mesh-habits.json");
+            let mut overlay: BTreeMap<String, LearningHabitPayload> = read_json(&path);
+            overlay.remove(&rec.id);
+            write_json(&path, &overlay)?;
+            return Ok(true);
+        }
+        let Some(payload) = rec.payload.as_ref() else {
+            return Ok(false);
+        };
+        let parsed: LearningHabitPayload =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+        let path = config_dir.join("learn").join("mesh-habits.json");
+        let mut overlay: BTreeMap<String, LearningHabitPayload> = read_json(&path);
+        overlay.insert(parsed.subject.clone(), parsed);
+        write_json(&path, &overlay)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+    if !category_enabled(config_dir, SyncCategory::Routines) {
+        return Ok(false);
+    }
+    let Some(payload) = rec.payload.as_ref() else {
+        return Ok(rec.deleted);
+    };
+    if rec.kind == "routine" {
+        let parsed: RoutinePayload =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+        if parsed.owner_device_id.trim().is_empty() {
+            return Err("routine requires ownerDeviceId".into());
+        }
+        let dir = config_dir.join("routines").join(&parsed.name);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let meta_path = dir.join(ROUTINE_SYNC_SIDECAR);
+        let existing: RoutineSyncMeta = read_json(&meta_path);
+        if existing.ownership_epoch > parsed.ownership_epoch {
+            // Newer local ownership wins; ignore stale transfer.
+            return Ok(false);
+        }
+        write_json(
+            &meta_path,
+            &RoutineSyncMeta {
+                owner_device_id: parsed.owner_device_id.clone(),
+                ownership_epoch: parsed.ownership_epoch,
+            },
+        )?;
+        // Portable definition sidecar for non-owner read-only display.
+        write_json(&dir.join("routine.portable.json"), &parsed)?;
+        // Do not write shell/scripts; local scripts stay on the owner.
+        return Ok(true);
+    }
+    if rec.kind == "automation" {
+        let parsed: AutomationPayload =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+        if parsed.owner_device_id.trim().is_empty() {
+            return Err("automation requires ownerDeviceId".into());
+        }
+        let mut owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+        let prev = owners.owners.get(&parsed.id).cloned().unwrap_or_default();
+        if prev.ownership_epoch > parsed.ownership_epoch {
+            return Ok(false);
+        }
+        owners.owners.insert(
+            parsed.id.clone(),
+            RoutineSyncMeta {
+                owner_device_id: parsed.owner_device_id.clone(),
+                ownership_epoch: parsed.ownership_epoch,
+            },
+        );
+        write_json(&config_dir.join(AUTOMATION_OWNERS_FILE), &owners)?;
+        write_json(
+            &config_dir.join(format!("mesh-automation-{}.json", parsed.id)),
+            &parsed,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Apply remote collection records. Never starts agents, prints, or routines.
+pub fn apply_collections(
+    config_dir: &Path,
+    _device_id: &str,
+    records: &[CollectionSyncRecord],
+    _now_ms: u64,
+) -> Result<usize, String> {
+    let mut applied = 0usize;
+    for rec in records {
+        if !kind_enabled(config_dir, &rec.kind) {
+            continue;
+        }
+        let ok = match rec.kind.as_str() {
+            "work" => apply_work(config_dir, rec)?,
+            "loop" => apply_loop(config_dir, rec)?,
+            "chatstate" => apply_chat_state(config_dir, rec)?,
+            "notice" => apply_notice(config_dir, rec)?,
+            "print" => apply_print(config_dir, rec)?,
+            "learnbelief" | "learnhabit" => apply_learning(config_dir, rec)?,
+            "routine" | "automation" => apply_routine(config_dir, rec)?,
+            _ => false,
+        };
+        if ok {
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// Drop collection records a legacy/incapable peer cannot understand.
+///
+/// An empty `peer_id`, or a peer with no capability record yet, leaves
+/// collections alone (older peers ignore unknown `AmrDelta` fields). Once a
+/// peer has advertised kinds, only those kinds are sent.
+pub fn strip_unsupported_collections(
+    delta: &mut crate::hub_sync::AmrDelta,
+    config_dir: &Path,
+    peer_id: &str,
+) {
+    if peer_id.trim().is_empty() || !super::category::peer_has_caps(config_dir, peer_id) {
+        return;
+    }
+    delta
+        .collections
+        .retain(|rec| peer_accepts_kind(config_dir, peer_id, &rec.kind));
+}
+
+/// This computer's hub device id from `hub-state.json`, when present.
+pub fn local_hub_device_id(config_dir: &Path) -> Option<String> {
+    let path = config_dir.join("hub-state.json");
+    crate::load_hub_state(&path)
+        .map(|s| s.device_id)
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// Owner sidecar for a routine, if any.
+pub fn routine_owner_meta(config_dir: &Path, routine_name: &str) -> Option<RoutineSyncMeta> {
+    let path = config_dir
+        .join("routines")
+        .join(routine_name)
+        .join(ROUTINE_SYNC_SIDECAR);
+    let meta: RoutineSyncMeta = read_json(&path);
+    if meta.owner_device_id.trim().is_empty() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+/// Whether this device may execute a routine/automation (owner gate).
+pub fn this_device_owns_routine(
+    config_dir: &Path,
+    this_device_id: &str,
+    routine_name: &str,
+) -> bool {
+    let meta: RoutineSyncMeta = read_json(
+        &config_dir
+            .join("routines")
+            .join(routine_name)
+            .join(ROUTINE_SYNC_SIDECAR),
+    );
+    if meta.owner_device_id.trim().is_empty() {
+        // Pre-opt-in local routine: current device owns it.
+        return true;
+    }
+    meta.owner_device_id == this_device_id
+}
+
+pub fn this_device_owns_automation(
+    config_dir: &Path,
+    this_device_id: &str,
+    automation_id: &str,
+) -> bool {
+    let owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+    match owners.owners.get(automation_id) {
+        None => true,
+        Some(meta) => meta.owner_device_id == this_device_id,
+    }
+}
+
+/// Convenience: gate using the local hub device id (allows when no hub id yet
+/// and the routine has no owner sidecar).
+pub fn local_device_may_run_routine(config_dir: &Path, routine_name: &str) -> bool {
+    match local_hub_device_id(config_dir) {
+        Some(id) => this_device_owns_routine(config_dir, &id, routine_name),
+        None => routine_owner_meta(config_dir, routine_name).is_none(),
+    }
+}
+
+pub fn local_device_may_run_automation(config_dir: &Path, automation_id: &str) -> bool {
+    match local_hub_device_id(config_dir) {
+        Some(id) => this_device_owns_automation(config_dir, &id, automation_id),
+        None => {
+            let owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
+            !owners.owners.contains_key(automation_id)
+        }
+    }
+}
+
+/// Explicit ownership handoff / takeover. Increments epoch.
+pub fn transfer_routine_owner(
+    config_dir: &Path,
+    routine_name: &str,
+    new_owner: &str,
+) -> Result<u64, String> {
+    let path = config_dir
+        .join("routines")
+        .join(routine_name)
+        .join(ROUTINE_SYNC_SIDECAR);
+    let mut meta: RoutineSyncMeta = read_json(&path);
+    meta.owner_device_id = new_owner.to_string();
+    meta.ownership_epoch = meta.ownership_epoch.saturating_add(1).max(1);
+    write_json(&path, &meta)?;
+    Ok(meta.ownership_epoch)
+}
+
+/// Record a print usage entry (unique id) for filament accounting tests/helpers.
+pub fn record_print_usage(
+    config_dir: &Path,
+    printer_sync_id: &str,
+    job_id: &str,
+    spool_id: &str,
+    grams_delta: f32,
+    at_ms: u64,
+) -> Result<String, String> {
+    let entry_id = format!("{printer_sync_id}:{job_id}");
+    let mut usage: UsageLedger = read_json(&config_dir.join(PRINT_USAGE_FILE));
+    if usage.entries.contains_key(&entry_id) {
+        return Ok(entry_id);
+    }
+    usage.entries.insert(
+        entry_id.clone(),
+        UsageEntry {
+            printer_sync_id: printer_sync_id.to_string(),
+            job_id: job_id.to_string(),
+            spool_id: spool_id.to_string(),
+            grams_delta,
+            at_ms,
+        },
+    );
+    write_json(&config_dir.join(PRINT_USAGE_FILE), &usage)?;
+    Ok(entry_id)
+}
+
+pub fn set_chat_pin_explicit(
+    config_dir: &Path,
+    device_id: &str,
+    session_id: &str,
+    pinned: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    if crate::chat_sync_policy::is_main_chat_id(session_id) {
+        return Err("Main chat pin is device-local and never syncs".into());
+    }
+    let mut store: ChatStateStore = read_json(&config_dir.join(CHAT_STATE_FILE));
+    let row = store.chats.entry(session_id.to_string()).or_default();
+    row.pinned = pinned;
+    row.pinned_hlc = hlc_now(device_id, now_ms, Some(&row.pinned_hlc));
+    let mut pins = load_pins(config_dir);
+    if pinned {
+        pins.insert(session_id.to_string());
+    } else {
+        pins.remove(session_id);
+    }
+    save_pins(config_dir, &pins)?;
+    write_json(&config_dir.join(CHAT_STATE_FILE), &store)
+}

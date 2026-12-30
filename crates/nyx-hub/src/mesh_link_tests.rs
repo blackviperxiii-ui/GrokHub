@@ -200,6 +200,7 @@ fn sync_as(
         config_dir: &me.cfg,
         store: &me.store,
         device_id: &me.id,
+        peer_id: "",
     };
     let run = sync_with_peer(
         &replica,

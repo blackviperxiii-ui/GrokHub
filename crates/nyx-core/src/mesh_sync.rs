@@ -33,9 +33,10 @@ use serde::{Deserialize, Serialize};
 use crate::amr::{AmrError, AmrStore};
 use crate::hub_sync::{
     AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, ChatSyncMessage, ChatSyncRecord,
-    SkillSyncRecord, SyncPrefEntry,
+    CollectionSyncRecord, SkillSyncRecord, SyncPrefEntry,
 };
 use crate::mesh_chat::{self, ParsedChat};
+use crate::mesh_collections;
 
 /// Item-log file in the config directory.
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
@@ -97,6 +98,15 @@ pub enum ItemKind {
     Chat,
     ChatMsg,
     Attachment,
+    WorkCard,
+    OpenLoop,
+    ChatState,
+    NotificationState,
+    PrintLab,
+    LearningBelief,
+    LearningHabit,
+    Routine,
+    Automation,
 }
 
 impl ItemKind {
@@ -107,6 +117,15 @@ impl ItemKind {
             Self::Chat => "chat:",
             Self::ChatMsg => "chatmsg:",
             Self::Attachment => "attach:",
+            Self::WorkCard => "work:",
+            Self::OpenLoop => "loop:",
+            Self::ChatState => "chatstate:",
+            Self::NotificationState => "notice:",
+            Self::PrintLab => "print:",
+            Self::LearningBelief => "learnbelief:",
+            Self::LearningHabit => "learnhabit:",
+            Self::Routine => "routine:",
+            Self::Automation => "automation:",
         }
     }
 
@@ -114,16 +133,41 @@ impl ItemKind {
         format!("{}{name}", self.prefix())
     }
 
-    fn parse(key: &str) -> Option<(Self, &str)> {
+    pub(crate) fn parse(key: &str) -> Option<(Self, &str)> {
+        // Longer / more specific prefixes first where needed.
         [
+            Self::LearningBelief,
+            Self::LearningHabit,
+            Self::NotificationState,
+            Self::ChatState,
+            Self::ChatMsg,
+            Self::Attachment,
+            Self::WorkCard,
+            Self::OpenLoop,
+            Self::PrintLab,
+            Self::Routine,
+            Self::Automation,
             Self::Skill,
             Self::Pref,
             Self::Chat,
-            Self::ChatMsg,
-            Self::Attachment,
         ]
         .into_iter()
         .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
+    }
+
+    fn is_collection(self) -> bool {
+        matches!(
+            self,
+            Self::WorkCard
+                | Self::OpenLoop
+                | Self::ChatState
+                | Self::NotificationState
+                | Self::PrintLab
+                | Self::LearningBelief
+                | Self::LearningHabit
+                | Self::Routine
+                | Self::Automation
+        )
     }
 }
 
@@ -166,6 +210,7 @@ struct LiveItems {
     chats: BTreeMap<String, ParsedChat>,
     chat_msgs: BTreeMap<String, (String, ChatSyncMessage)>,
     attachments: BTreeMap<String, AttachmentSyncRecord>,
+    collections: BTreeMap<String, CollectionSyncRecord>,
 }
 
 static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -233,7 +278,11 @@ fn excluded_session_for_key(key: &str) -> Option<&str> {
 ///
 /// Lock order: [`crate::chat_sync_policy`] gate (inside `load_policy`), then
 /// [`ITEM_LOG_LOCK`]. Never hold the policy gate across network I/O.
-fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems), String> {
+fn refresh_items(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+) -> Result<(ItemLog, LiveItems), String> {
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut log = read_item_log(config_dir)?;
@@ -244,6 +293,7 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
         chats: BTreeMap::new(),
         chat_msgs: BTreeMap::new(),
         attachments: BTreeMap::new(),
+        collections: BTreeMap::new(),
     };
     for rec in crate::skill::export_sync_skills(&skills_dir) {
         live.skills.insert(ItemKind::Skill.key(&rec.name), rec);
@@ -321,6 +371,15 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
             &mut log,
             key,
             mesh_chat::attachment_digest(&rec.sha256, rec.size),
+            None,
+        );
+    }
+    live.collections = mesh_collections::scan_live_collections(config_dir, device_id, now_ms);
+    for (key, rec) in &live.collections {
+        dirty |= bump_item(
+            &mut log,
+            key,
+            mesh_collections::collection_digest(rec),
             None,
         );
     }
@@ -406,6 +465,28 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
         dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
         let _ = mesh_chat::remove_pending_attachment(config_dir, &sid, &name);
     }
+    // Collection tombstones only when the category is enabled and the item is
+    // truly gone. Disabled categories stay present so peers are not deleted.
+    let log_keys: std::collections::BTreeSet<String> = log.items.keys().cloned().collect();
+    let retained = mesh_collections::retained_present_keys(config_dir, &log_keys);
+    let gone_collections: Vec<String> = log
+        .items
+        .iter()
+        .filter(|(_, meta)| meta.gone_at_ms.is_none())
+        .filter_map(|(key, _)| match ItemKind::parse(key) {
+            Some((kind, _)) if kind.is_collection() => {
+                if live.collections.contains_key(key) || retained.contains(key) {
+                    None
+                } else {
+                    Some(key.clone())
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    for key in gone_collections {
+        dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
+    }
     if dirty {
         write_item_log(config_dir, &log)?;
     }
@@ -487,8 +568,7 @@ fn apply_resume_bumps(
                 }
             }
         }
-        log.applied_chat_resume_generations
-            .insert(id, resume_gen);
+        log.applied_chat_resume_generations.insert(id, resume_gen);
         dirty = true;
     }
     if policy.sync_resume_generation > log.applied_sync_resume_generation {
@@ -596,7 +676,7 @@ fn export_page_in(
             more: true,
         });
     }
-    let (log, live) = refresh_items(config_dir, now_ms).map_err(MeshError::Failed)?;
+    let (log, live) = refresh_items(config_dir, device_id, now_ms).map_err(MeshError::Failed)?;
     // Re-read policy for this page so a mid-sync opt-out is honored before send.
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     let mut changed: Vec<(&String, &ItemMeta)> = log
@@ -623,7 +703,8 @@ fn export_page_in(
         let taken = !delta.skills.is_empty()
             || !delta.prefs.is_empty()
             || !delta.chats.is_empty()
-            || !delta.attachments.is_empty();
+            || !delta.attachments.is_empty()
+            || !delta.collections.is_empty();
         let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
         match ItemKind::parse(key) {
             Some((ItemKind::Skill, name)) => {
@@ -810,6 +891,59 @@ fn export_page_in(
                 used = used.saturating_add(len);
                 delta.attachments.push(rec);
             }
+            Some((
+                ItemKind::WorkCard
+                | ItemKind::OpenLoop
+                | ItemKind::ChatState
+                | ItemKind::NotificationState
+                | ItemKind::PrintLab
+                | ItemKind::LearningBelief
+                | ItemKind::LearningHabit
+                | ItemKind::Routine
+                | ItemKind::Automation,
+                _,
+            )) => {
+                // Legacy peers (newest_first) never receive collection kinds.
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let rec = match (&meta.gone_at_ms, live.collections.get(key)) {
+                    (None, Some(rec)) => rec.clone(),
+                    (Some(at), _) => {
+                        let (kind_token, id) = key
+                            .split_once(':')
+                            .map(|(k, i)| (k.to_string(), i.to_string()))
+                            .unwrap_or_else(|| ("unknown".into(), key.clone()));
+                        CollectionSyncRecord {
+                            kind: kind_token,
+                            id,
+                            schema_version: mesh_collections::SCHEMA_VERSION,
+                            hlc: crate::hub_sync::SyncHlc {
+                                wall_ms: *at,
+                                counter: 0,
+                                device_id: device_id.to_string(),
+                            },
+                            parents: Vec::new(),
+                            origin_device: device_id.to_string(),
+                            deleted: true,
+                            deleted_at_ms: *at,
+                            payload: None,
+                        }
+                    }
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                };
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
+                delta.collections.push(rec);
+            }
             None => {}
         }
         last_rev = meta.rev;
@@ -845,6 +979,7 @@ pub struct ApplyReport {
     pub chats_deleted: usize,
     pub attachments_applied: usize,
     pub attachments_deleted: usize,
+    pub collections_applied: usize,
     pub missing_blobs: Vec<String>,
 }
 
@@ -914,6 +1049,7 @@ pub fn apply_page(
             prefs: Vec::new(),
             chats: Vec::new(),
             attachments: Vec::new(),
+            collections: Vec::new(),
         };
         report.memory = store.merge_delta(&memory, now_ms).map_err(amr_err)?;
     }
@@ -952,9 +1088,8 @@ pub fn apply_page(
             }
             let header_id = rec.header.as_ref().map(|h| h.id.as_str());
             if !crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.id)
-                || header_id.is_some_and(|hid| {
-                    !crate::chat_sync_policy::chat_sync_allowed(&policy, hid)
-                })
+                || header_id
+                    .is_some_and(|hid| !crate::chat_sync_policy::chat_sync_allowed(&policy, hid))
             {
                 continue;
             }
@@ -1121,6 +1256,37 @@ pub fn apply_page(
             write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
         }
     }
+    if !delta.collections.is_empty() {
+        let applied = mesh_collections::apply_collections(
+            config_dir,
+            &delta.source_device_id,
+            &delta.collections,
+            now_ms,
+        )
+        .map_err(MeshError::Failed)?;
+        report.collections_applied = applied;
+        if applied > 0 {
+            let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+            let mut dirty = false;
+            for rec in &delta.collections {
+                let key = format!("{}:{}", rec.kind, rec.id);
+                if rec.deleted {
+                    dirty |= bump_tombstone(&mut log, &key, rec.deleted_at_ms.max(1));
+                } else {
+                    dirty |= bump_item(
+                        &mut log,
+                        &key,
+                        mesh_collections::collection_digest(rec),
+                        None,
+                    );
+                }
+            }
+            if dirty {
+                write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+            }
+        }
+    }
     if report.chats_applied > 0 || report.chats_deleted > 0 {
         mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
     }
@@ -1257,6 +1423,8 @@ pub struct Replica<'a> {
     pub store: &'a AmrStore,
     /// The id this device has on the peer it syncs with.
     pub device_id: &'a str,
+    /// Stable paired-device id of the peer (for collection capability negotiation).
+    pub peer_id: &'a str,
 }
 
 /// What one [`sync_with_peer`] run moved.
@@ -1344,6 +1512,8 @@ pub fn sync_with_peer(
         // Recheck immediately before push: if any included chat became
         // excluded since export started, strip those records.
         strip_excluded_from_page(me.config_dir, &mut page);
+        // Legacy peers (no capability record) never receive collection kinds.
+        strip_unsupported_for_peer(me.config_dir, me.peer_id, &mut page);
         if page.delta.is_empty() {
             cursors.pushed = page.next;
             save(cursors, &ApplyReport::default());
@@ -1393,6 +1563,10 @@ pub fn sync_with_peer(
 
 /// Drop chat/attachment records that the current policy excludes from a page
 /// that was already built (preference may have changed mid-run).
+fn strip_unsupported_for_peer(config_dir: &Path, peer_id: &str, page: &mut SyncPage) {
+    mesh_collections::strip_unsupported_collections(&mut page.delta, config_dir, peer_id);
+}
+
 fn strip_excluded_from_page(config_dir: &Path, page: &mut SyncPage) {
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     page.delta.chats.retain(|c| {
@@ -1401,9 +1575,9 @@ fn strip_excluded_from_page(config_dir: &Path, page: &mut SyncPage) {
                 .as_ref()
                 .is_none_or(|h| crate::chat_sync_policy::chat_sync_allowed(&policy, &h.id))
     });
-    page.delta.attachments.retain(|a| {
-        crate::chat_sync_policy::chat_sync_allowed(&policy, &a.session_id)
-    });
+    page.delta
+        .attachments
+        .retain(|a| crate::chat_sync_policy::chat_sync_allowed(&policy, &a.session_id));
 }
 
 fn merge_report(total: &mut ApplyReport, page: ApplyReport) {

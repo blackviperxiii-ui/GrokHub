@@ -23,6 +23,8 @@ import {
   stopShare,
   syncFleetPeer,
   unpairSharePeer,
+  getSyncCategories,
+  setSyncCategory,
   type Companion,
   type Companions,
   type Devices as Shape,
@@ -31,6 +33,8 @@ import {
   type PairedBrowser,
   type RememberedDevice,
   type Share,
+  type SyncCategoryId,
+  type SyncCategoryRow,
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
 import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
@@ -38,6 +42,7 @@ import { RemoteFleetCard } from "./features/fleet/RemoteFleetCard";
 import { usePoll } from "./features/poll/usePoll";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
+import { Toggle } from "./Toggle";
 
 /** How often the page re-reads the list, so a browser that just paired shows. */
 export const REFRESH_MS = 15_000;
@@ -723,6 +728,10 @@ export function Devices({
   const [browserAction, setBrowserAction] = useState<"signOut" | "forget" | null>(null);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [confirmPeer, setConfirmPeer] = useState<string | null>(null);
+  const [syncCategories, setSyncCategories] = useState<SyncCategoryRow[] | null>(null);
+  const [syncCategoriesError, setSyncCategoriesError] = useState(false);
+  const [syncCategoryBusy, setSyncCategoryBusy] = useState<SyncCategoryId | null>(null);
+  const syncCatMutRef = useRef(0);
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
@@ -766,6 +775,33 @@ export function Devices({
     );
   }, [fail]);
 
+  const readSyncCategories = useCallback(() => {
+    const mut = ++syncCatMutRef.current;
+    getSyncCategories().then(
+      (next) => {
+        if (!mountedRef.current || mut !== syncCatMutRef.current) return;
+        setSyncCategories(next);
+        setSyncCategoriesError(false);
+      },
+      () => {
+        if (mountedRef.current && mut === syncCatMutRef.current) setSyncCategoriesError(true);
+      },
+    );
+  }, []);
+
+  async function flipSyncCategory(id: SyncCategoryId, enabled: boolean) {
+    const mut = ++syncCatMutRef.current;
+    setSyncCategoryBusy(id);
+    try {
+      const next = await setSyncCategory(id, enabled);
+      if (mountedRef.current && mut === syncCatMutRef.current) setSyncCategories(next);
+    } catch (err) {
+      if (mountedRef.current && mut === syncCatMutRef.current) fail(err);
+    } finally {
+      if (mountedRef.current && mut === syncCatMutRef.current) setSyncCategoryBusy(null);
+    }
+  }
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -777,7 +813,8 @@ export function Devices({
     if (!shown) return;
     readDevices();
     readShare();
-  }, [readDevices, readShare, shown]);
+    readSyncCategories();
+  }, [readDevices, readShare, readSyncCategories, shown]);
 
   usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: shown && Boolean(devices?.on) });
   usePoll(readShare, { intervalMs: REFRESH_MS, enabled: shown && Boolean(share?.on) });
@@ -1055,6 +1092,38 @@ export function Devices({
             ))}
           </ul>
         )}
+      </section>
+      <section className="devices-section" aria-label="What syncs">
+        <div className="devices-section-head">
+          <h2>What syncs</h2>
+        </div>
+        <p className="note">Choose which kinds of data move between paired computers.</p>
+        <div className="card device" aria-label="Sync categories">
+          {syncCategories === null ? (
+            <div className="card-status">{syncCategoriesError ? "Couldn't load" : "Checking…"}</div>
+          ) : (
+            <ul className="rows sync-category-rows">
+              {syncCategories.map((cat) => (
+                <li key={cat.id}>
+                  <Toggle
+                    checked={cat.enabled}
+                    disabled={syncCategoryBusy !== null}
+                    ariaLabel={cat.label}
+                    describedBy={cat.note ? `sync-cat-note-${cat.id}` : undefined}
+                    onChange={(next) => void flipSyncCategory(cat.id, next)}
+                  >
+                    {cat.label}
+                  </Toggle>
+                  {cat.note ? (
+                    <p className="note" id={`sync-cat-note-${cat.id}`}>
+                      {cat.note}
+                    </p>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </section>
       <section className="devices-section" aria-label="Join another computer">
         <div className="devices-section-head">

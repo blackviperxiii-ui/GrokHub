@@ -67,6 +67,14 @@ pub struct Row {
     pub problems: Vec<String>,
     /// A fix from a repair that kept working, ready to apply.
     pub fix: Option<FixRow>,
+    /// Synced owner device id, when routines sync is opted in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_device_id: Option<String>,
+    /// Display name for the owner when known from the fleet card list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_device_name: Option<String>,
+    /// True when this computer may execute the routine.
+    pub runs_here: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -156,6 +164,13 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
                 ),
             };
             let s = stats.get(&name).cloned().unwrap_or_default();
+            let owner = nyx_core::mesh_collections::routine_owner_meta(config_dir, &name);
+            let owner_device_id = owner.as_ref().map(|o| o.owner_device_id.clone());
+            let owner_device_name = owner_device_id
+                .as_ref()
+                .and_then(|id| fleet_peer_name(config_dir, id));
+            let runs_here =
+                nyx_core::mesh_collections::local_device_may_run_routine(config_dir, &name);
             Row {
                 on: routine_triggers::is_on(config_dir, &name),
                 runs: s.runs,
@@ -173,9 +188,24 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
                 consent,
                 problems,
                 fix,
+                owner_device_id,
+                owner_device_name,
+                runs_here,
             }
         })
         .collect()
+}
+
+fn fleet_peer_name(config_dir: &Path, device_id: &str) -> Option<String> {
+    let path = config_dir.join("hub-state.json");
+    let st = nyx_core::load_hub_state(&path)?;
+    if st.device_id == device_id {
+        return Some(st.device_name);
+    }
+    st.fleet
+        .into_iter()
+        .find(|c| c.id == device_id)
+        .map(|c| c.name)
 }
 
 fn find(config_dir: &Path, name: &str) -> Result<(std::path::PathBuf, Routine), String> {

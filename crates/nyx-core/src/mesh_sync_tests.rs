@@ -102,6 +102,7 @@ impl Device {
             config_dir: &self.dir,
             store: &self.store,
             device_id: &self.id,
+            peer_id: "",
         }
     }
 
@@ -252,10 +253,7 @@ impl Device {
     fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
         let mut tabs = serde_json::Map::new();
         for id in opted_out {
-            tabs.insert(
-                (*id).into(),
-                serde_json::json!({ "syncDisabled": true }),
-            );
+            tabs.insert((*id).into(), serde_json::json!({ "syncDisabled": true }));
         }
         let body = serde_json::json!({
             "mainId": main_id,
@@ -641,8 +639,8 @@ fn item_log_survives_a_restart_and_only_bumps_on_change() {
     let now = crate::now_ms();
     let a = Device::new("a");
     a.write_skill("alpha", "Say alpha.");
-    let (first, _) = refresh_items(&a.dir, now).unwrap();
-    let (again, _) = refresh_items(&a.dir, now).unwrap();
+    let (first, _) = refresh_items(&a.dir, &a.id, now).unwrap();
+    let (again, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(first, again);
     assert_eq!(first.cursor, 1);
     let page = export_page(
@@ -677,7 +675,7 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         "---\nname: My Helper\ndescription: helper\n---\nSay hi.\n",
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(
         live.skills.contains_key("skill:my-helper"),
         "{:?}",
@@ -694,14 +692,14 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         ),
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(!live.skills.contains_key("skill:my-helper"));
     let meta = &log.items["skill:my-helper"];
     assert_eq!(meta.gone_at_ms, None);
     assert_eq!(meta.rev, rev);
     // Only a missing folder is a tombstone.
     fs::remove_dir_all(&dir).unwrap();
-    let (log, _) = refresh_items(&a.dir, now).unwrap();
+    let (log, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(log.items["skill:my-helper"].gone_at_ms, Some(now));
 }
 
@@ -712,7 +710,7 @@ fn an_older_peer_gets_the_newest_item_changes_that_fit_one_legacy_page() {
     let body = "Step. ".repeat(1200);
     for i in 0..12 {
         a.write_skill(&format!("bulk-{i:02}"), &body);
-        refresh_items(&a.dir, now).unwrap();
+        refresh_items(&a.dir, &a.id, now).unwrap();
     }
     a.write_skill("fresh-edit", "Say fresh.");
     let page = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
@@ -1171,8 +1169,15 @@ fn main_chats_never_sync_in_either_direction() {
     assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
 
     // Old-peer payload delivered directly to apply_page is still filtered.
-    let mut page = export_page(&a.store, &a.dir, SyncCursor::default(), &a.id, now, PAGE_BYTES)
-        .unwrap();
+    let mut page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
     page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
         id: "shell-main-oldpeer".into(),
         header: Some(crate::hub_sync::ChatSyncHeader {
@@ -1227,7 +1232,10 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
     assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
     assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
     assert!(b.read_attach("shell-paused", "secret.bin").is_none());
-    assert_eq!(b.read_attach("shell-live", "ok.txt").unwrap(), b"live-bytes");
+    assert_eq!(
+        b.read_attach("shell-live", "ok.txt").unwrap(),
+        b"live-bytes"
+    );
 
     // Three-device relay: B must not forward the excluded chat to C.
     let mut bc = Cursors::default();
@@ -1255,6 +1263,7 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
             deleted_at_ms: now + 50,
         }],
         attachments: vec![],
+        collections: vec![],
     };
     apply_page(&a.store, &a.dir, &tomb, now + 50).unwrap();
     assert!(mesh_chat::session_path(&a.dir, "shell-paused").exists());
@@ -1315,9 +1324,9 @@ fn excluding_previously_synced_chat_creates_no_tombstones() {
     let wire = serde_json::to_string(&after.pulled).unwrap();
     assert!(
         !after.pulled.iter().any(|d| {
-            d.chats.iter().any(|c| {
-                (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted
-            })
+            d.chats
+                .iter()
+                .any(|c| (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted)
         }),
         "exclusion must not emit deletion tombstones: {wire}"
     );
@@ -1391,7 +1400,7 @@ fn reenabled_chat_syncs_missed_changes_both_ways() {
     assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
 
     let before = read_item_log(&a.dir).unwrap().cursor;
-    refresh_items(&a.dir, now + 30).unwrap();
+    refresh_items(&a.dir, &a.id, now + 30).unwrap();
     let after = read_item_log(&a.dir).unwrap().cursor;
     assert_eq!(before, after, "quiet refresh must not re-bump resume");
 }
@@ -1427,12 +1436,16 @@ fn excluded_attachment_blobs_are_not_served_or_written() {
     let unique_sha = mesh_chat::sha256_bytes(unique);
     let shared_sha = mesh_chat::sha256_bytes(shared);
 
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
-        .unwrap()
-        .is_none());
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
-        .unwrap()
-        .is_some());
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+            .unwrap()
+            .is_some()
+    );
 
     mesh_chat::add_pending_attachment(
         &a.dir,

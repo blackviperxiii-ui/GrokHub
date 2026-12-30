@@ -147,6 +147,7 @@ pub use nyx_proto::inhabit;
 pub mod area_taste;
 pub mod ask_offers;
 pub mod board_watch;
+pub mod chat_sync_policy;
 /// The conversation core under every personality.
 pub mod conversation;
 pub mod day_brief;
@@ -178,8 +179,8 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
-pub mod chat_sync_policy;
 pub mod mesh_chat;
+pub mod mesh_collections;
 pub mod mesh_sync;
 pub mod mission;
 pub mod model_download;

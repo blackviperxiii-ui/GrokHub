@@ -1618,6 +1618,7 @@ impl AmrStore {
                 prefs: Vec::new(),
                 chats: Vec::new(),
                 attachments: Vec::new(),
+                collections: Vec::new(),
             },
             more,
         ))
