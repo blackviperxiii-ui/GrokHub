@@ -175,12 +175,12 @@ fn approval_cards_upload_and_start_only_once() {
     assert_eq!(file.name, "cube.ctb");
 
     let card = printer.card(HalotAction::Upload, Some(&file.id)).unwrap();
-    assert_eq!(card.tier, 2);
+    assert_eq!(card.tier, 1);
     assert!(card.warning.unwrap().contains("CL-60"));
     assert!(printer.heard().is_empty());
 
     let updates = Mutex::new(Vec::new());
-    let result = approve(dir, &card.id, confirmed(), &|p| {
+    let result = approve(dir, &card.id, HalotConfirmation::default(), &|p| {
         updates.lock().unwrap().push((p.sent, p.total))
     })
     .unwrap();
@@ -193,6 +193,7 @@ fn approval_cards_upload_and_start_only_once() {
     assert_eq!(now.uploaded.as_deref(), Some("cube.ctb"));
 
     let start = printer.card(HalotAction::Start, None).unwrap();
+    assert_eq!(start.tier, 2);
     let refused = approve(dir, &start.id, HalotConfirmation::default(), &|_| {}).unwrap();
     assert!(!refused.ok);
     assert_eq!(printer.heard(), vec!["START_FILE", "chunk 6"]);
@@ -214,6 +215,7 @@ fn pause_and_stop_are_sent_once_until_the_printer_changes() {
     *printer.state.lock().unwrap() = "PRINT_PROCESSING".into();
 
     let first = printer.card(HalotAction::Pause, None).unwrap();
+    assert_eq!(first.tier, 1);
     let duplicate = printer.card(HalotAction::Pause, None).unwrap();
     assert!(
         approve(dir, &first.id, HalotConfirmation::default(), &|_| {})
@@ -225,6 +227,7 @@ fn pause_and_stop_are_sent_once_until_the_printer_changes() {
     assert!(!status(dir, "saved:Resin").unwrap().can_pause);
 
     let stop = printer.card(HalotAction::Stop, None).unwrap();
+    assert_eq!(stop.tier, 2);
     assert!(
         approve(dir, &stop.id, HalotConfirmation::default(), &|_| {})
             .unwrap()
@@ -247,6 +250,7 @@ fn changing_the_saved_printer_invalidates_its_card() {
     let card = printer
         .card(HalotAction::UploadAndStart, Some(&file.id))
         .unwrap();
+    assert_eq!(card.tier, 2);
     Fleet::default().save(dir).unwrap();
     assert!(approve(dir, &card.id, confirmed(), &|_| {}).is_err());
     assert!(printer.heard().is_empty());
