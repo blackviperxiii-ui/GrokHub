@@ -1,1 +1,0 @@
-- Tests: check that the Print Lab Send panel creates a printer approval only after consuming its pending card.

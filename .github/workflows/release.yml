@@ -54,7 +54,10 @@ jobs:
       beta: ${{ github.ref_type != 'tag' || contains(github.ref_name, '-beta.') }}
       # Shell bundle OSes. A beta push skips macOS (10x runner minutes for an
       # unsigned .dmg); tags, the nightly and manual runs build all three.
-      shell_os: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]' }}
+      # Linux is pinned to ubuntu-22.04: the AppImage and .deb need at least the
+      # glibc they were built on (2.35 there), and ubuntu-latest's is newer than
+      # Debian stable's.
+      shell_os: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '["ubuntu-22.04","windows-latest","macos-latest"]' || '["ubuntu-22.04","windows-latest"]' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
