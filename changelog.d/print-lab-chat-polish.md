@@ -1,1 +1,0 @@
-- Print Lab chat: progress updates show as separate steps, thinking stays in one closed line, messages look like Chat, questions are easier to read, and the conversation scrolls in one place above a pinned composer.

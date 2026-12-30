@@ -1,3 +1,0 @@
-- Print Lab: one click on "Auto-Tune, Slice & Prepare to Print" measures the model, tunes it, slices it and checks the printer, then stops at the start card for your OK. Settings you changed yourself stay as you left them.
-- Print Lab: color changes by height now show on the 3D plate in the colors loaded in your CFS, before you slice. Bands the AI makes add the filaments they need.
-- Print Lab: Print History asks how a print turned out. The next Auto-Tune for that filament allows for stringing, poor adhesion, support marks or warping.
