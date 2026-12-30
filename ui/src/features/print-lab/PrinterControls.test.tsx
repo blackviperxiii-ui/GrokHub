@@ -1,10 +1,10 @@
 import { Activity } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
 import type { TelemetryView } from "./api";
-import { PrinterControls } from "./PrinterControls";
+import { PrinterControls, READBACK_TIMEOUT_MS } from "./PrinterControls";
 
 vi.mock("../../transport", () => ({ call: vi.fn() }));
 
@@ -332,5 +332,193 @@ describe("PrinterControls", () => {
   it("offers only pause and cancel for a resin printer", () => {
     show({ bucket: "Halot", light: undefined });
     expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Pause", "Cancel print"]);
+  });
+
+  it("hides unsupported fans and speed/flow controls based on capabilities", () => {
+    show({
+      fans: { part: 40, aux: null, case: null },
+      speedPct: null,
+      flowPct: null,
+      capabilities: {
+        fanPercent: true,
+        partFan: true,
+        auxFan: false,
+        caseFan: false,
+        speed: false,
+        flow: false,
+      },
+    });
+    expect(screen.getByRole("slider", { name: "Part fan speed" })).toBeVisible();
+    expect(screen.queryByRole("slider", { name: "Aux fan speed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("slider", { name: "Chamber fan speed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Print speed stepper" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Flow stepper" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/resets speed and flow to 100%/i)).not.toBeInTheDocument();
+  });
+
+  it("renders on/off toggle buttons when fanPercent is false", async () => {
+    const user = userEvent.setup();
+    show({
+      fans: { part: 0, aux: null, case: 100 },
+      capabilities: {
+        fanPercent: false,
+        partFan: true,
+        auxFan: false,
+        caseFan: true,
+        speed: false,
+        flow: false,
+      },
+    });
+    expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+    const partBtn = screen.getByRole("button", { name: "Part fan on" });
+    const caseBtn = screen.getByRole("button", { name: "Chamber fan off" });
+    expect(partBtn).toHaveAttribute("aria-pressed", "false");
+    expect(caseBtn).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(partBtn);
+    expect(await screen.findByText("Confirmed")).toBeVisible();
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(mocked.mock.calls).toEqual([
+      [
+        "printer_control_prepare",
+        {
+          request: {
+            printer: "K2 Plus",
+            control: { kind: "fan", fan: "part", percent: 100 },
+            state: "printing",
+            file: "two-parts.gcode",
+          },
+        },
+      ],
+      ["printer_control_approve", { id: "card-1" }],
+    ]);
+  });
+
+  it("shows pending then confirmed state for PWM fan slider without approval modal", async () => {
+    const base = mocked.getMockImplementation()!;
+    let finishApprove: (value: { confirmed: boolean }) => void = () => {};
+    mocked.mockImplementation((command, args) =>
+      command === "printer_control_approve"
+        ? new Promise((resolve) => {
+            finishApprove = resolve;
+          })
+        : base(command, args),
+    );
+    show({
+      fans: { part: 25, aux: 50, case: 40 },
+      capabilities: {
+        fanPercent: true,
+        partFan: true,
+        auxFan: true,
+        caseFan: true,
+        speed: false,
+        flow: false,
+      },
+    });
+    const slider = screen.getByRole("slider", { name: "Part fan speed" });
+    fireEvent.change(slider, { target: { value: "75" } });
+    expect(await screen.findByText("Awaiting readback…")).toBeVisible();
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+
+    await act(async () => {
+      finishApprove({ confirmed: true });
+    });
+    expect(await screen.findByText("Confirmed")).toBeVisible();
+    expect(calls("printer_control_prepare")[0]?.[1]).toEqual({
+      request: {
+        printer: "K2 Plus",
+        control: { kind: "fan", fan: "part", percent: 75 },
+        state: "printing",
+        file: "two-parts.gcode",
+      },
+    });
+    expect(calls("printer_control_approve")).toHaveLength(1);
+  });
+
+  it("sends speed and flow steppers and preset chips with the reset hint", async () => {
+    const user = userEvent.setup();
+    show({
+      speedPct: 100,
+      flowPct: 100,
+      capabilities: {
+        fanPercent: false,
+        partFan: false,
+        auxFan: false,
+        caseFan: false,
+        speed: true,
+        flow: true,
+      },
+    });
+    expect(
+      screen.getByText("The printer resets speed and flow to 100% at the start and end of a print."),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Increase Print speed" }));
+    await user.click(screen.getByRole("button", { name: "Flow 125%" }));
+    expect(screen.queryByRole("group", { name: /Approve/i })).not.toBeInTheDocument();
+    expect(calls("printer_control_prepare").map(([, args]) => (args as { request: { control: unknown } }).request.control)).toEqual([
+      { kind: "speed", percent: 105 },
+      { kind: "flow", percent: 125 },
+    ]);
+  });
+
+  it("confirms unconfirmed fan via ±1% readback and shows inline mismatch on timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = mocked.getMockImplementation()!;
+      mocked.mockImplementation(async (command, args) =>
+        command === "printer_control_approve" ? { confirmed: false } : base(command, args),
+      );
+      const { rerender, onChanged } = show({
+        fans: { part: 25, aux: 50, case: null },
+        capabilities: {
+          fanPercent: true,
+          partFan: true,
+          auxFan: true,
+          caseFan: false,
+          speed: false,
+          flow: false,
+        },
+      });
+      await act(async () => {
+        fireEvent.change(screen.getByRole("slider", { name: "Part fan speed" }), {
+          target: { value: "75" },
+        });
+      });
+      expect(screen.getByText("Awaiting readback…")).toBeVisible();
+
+      rerender(
+        <PrinterControls
+          printer="K2 Plus"
+          telemetry={telemetry({
+            fans: { part: 74, aux: 50, case: null },
+            capabilities: {
+              fanPercent: true,
+              partFan: true,
+              auxFan: true,
+              caseFan: false,
+              speed: false,
+              flow: false,
+            },
+          })}
+          disabled={false}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.getByText("Confirmed")).toBeVisible();
+
+      await act(async () => {
+        fireEvent.change(screen.getByRole("slider", { name: "Aux fan speed" }), {
+          target: { value: "80" },
+        });
+      });
+      expect(screen.getByText("Awaiting readback…")).toBeVisible();
+      await act(async () => {
+        vi.advanceTimersByTime(READBACK_TIMEOUT_MS);
+      });
+      expect(screen.getByText("Reported 50% (requested 80%)")).toBeVisible();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
