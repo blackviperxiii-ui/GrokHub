@@ -2324,6 +2324,30 @@ fn windows_drive_paths_stay_strict_while_matching_case_and_verbatim_prefix() {
 }
 
 #[test]
+fn leading_slash_windows_drive_forms_match_plain_drive_paths() {
+    let ws = Path::new("C:/Users/alice/GrokHub-Work");
+    assert!(!matchers::path_escapes(
+        ws,
+        "/C:/Users/alice/GrokHub-Work/notes.txt"
+    ));
+    assert!(!matchers::path_escapes(
+        ws,
+        r"/c:\Users\alice\GrokHub-Work\notes.txt"
+    ));
+    assert!(!matchers::path_escapes(
+        ws,
+        "file:///C:/Users/alice/GrokHub-Work/notes.txt"
+    ));
+    let forms = matchers::path_forms(ws, "/C:/Users/alice/GrokHub-Work/notes.txt").unwrap();
+    assert!(
+        forms.iter().any(|f| f.eq_ignore_ascii_case("C:/Users/alice/GrokHub-Work/notes.txt")),
+        "{forms:?}"
+    );
+    // POSIX absolute paths are unchanged and stay outside a Windows workspace.
+    assert!(matchers::path_escapes(ws, "/home/user/x"));
+}
+
+#[test]
 fn a_deny_rule_reaches_a_path_outside_the_workspace() {
     let ws = Path::new("/home/user/proj");
     let private = parse_rule("Read(**/private/**)", Action::Deny).unwrap();

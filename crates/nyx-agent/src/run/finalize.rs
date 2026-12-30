@@ -1039,15 +1039,22 @@ fn announced_goal_unfinished(conversation_id: &str, verb_unbacked: bool) -> bool
 }
 
 /// LO-51: tool calls the model wrote into its reply as text. A findings card
-/// written that way is posted as the real card (it only shows a card); any
-/// other written call is not run, and the model gets one note to call the tool
-/// properly or answer without it. The text itself never reaches the user.
+/// written that way is posted as the real card (it only shows a card). Offered
+/// tools (including a plain `<shell_command>` recovered as
+/// `run_terminal_command`) are promoted and run on the normal tool path in
+/// [`super::stream::promote_written_calls`] before this runs. Anything still
+/// left here was not offered or the session is read-only / Ask: strip it and
+/// nudge once. A reply that is only a written call is never accepted as the
+/// final answer.
 fn handle_written_calls(
     reply: &str,
     fresh: &mut crate::checkpoint::Fresh,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<String> {
     let calls = nyx_core::tool_tags::written_calls(reply);
+    if calls.is_empty() {
+        return None;
+    }
     let mut others: Vec<String> = Vec::new();
     for call in calls {
         if call.name == "report_findings" {
