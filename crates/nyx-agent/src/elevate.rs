@@ -4,6 +4,11 @@
 //! password or presses Yes in that prompt themselves; nothing here sees it.
 //! Saying no to the prompt is an answer, not an error.
 
+use std::process::Command;
+use std::time::Duration;
+
+use nyx_core::proc_util::{capture_cancellable, CaptureOutcome};
+
 /// How an elevated run went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Elevated {
@@ -27,16 +32,9 @@ const UAC_CANCELLED: i32 = 1223;
 
 /// Runs `script` as root with `/bin/sh -e` behind the polkit prompt.
 pub fn root_sh(script: &str) -> Elevated {
-    let out = nyx_core::proc_util::command("pkexec")
-        .arg("/bin/sh")
-        .arg("-e")
-        .arg("-c")
-        .arg(script)
-        .output();
-    match out {
-        Err(_) => Elevated::NoPrompt,
-        Ok(o) => pkexec_outcome(o.status.code(), &String::from_utf8_lossy(&o.stderr)),
-    }
+    let mut cmd = nyx_core::proc_util::command("pkexec");
+    cmd.args(["/bin/sh", "-e", "-c", script]);
+    run_elevated(&mut cmd, pkexec_outcome)
 }
 
 /// What pkexec's exit code and error text mean.
@@ -55,7 +53,6 @@ pub fn pkexec_outcome(code: Option<i32>, stderr: &str) -> Elevated {
 /// Runs `script` as root behind macOS's administrator password dialog
 /// (`osascript` → `do shell script … with administrator privileges`).
 pub fn admin_sh(script: &str) -> Elevated {
-    use std::time::Duration;
     let apple = format!(
         "do shell script \"{}\" with administrator privileges",
         escape_applescript(script)
@@ -102,19 +99,30 @@ pub fn admin_ps(script: &str) -> Elevated {
     let mut cmd = nyx_core::proc_util::command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
         .arg(encode_ps(&outer));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
-        Err(_) => Elevated::NoPrompt,
-        Ok(o) => match o.status.code() {
-            Some(0) => Elevated::Done,
-            Some(UAC_CANCELLED) => Elevated::Dismissed,
-            _ => Elevated::Failed(last_line(&String::from_utf8_lossy(&o.stderr))),
-        },
+    run_elevated(&mut cmd, |code, stderr| match code {
+        Some(0) => Elevated::Done,
+        Some(UAC_CANCELLED) => Elevated::Dismissed,
+        _ => Elevated::Failed(last_line(stderr)),
+    })
+}
+
+/// How long the prompt and the elevated script may take together. A system
+/// update runs in here, so it is long.
+const ELEVATED_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Kept per stream; the reason for a failure is stderr's last line.
+const ELEVATED_CAP: u64 = 16 * 1024 * 1024;
+
+fn run_elevated(
+    cmd: &mut Command,
+    outcome: impl FnOnce(Option<i32>, &str) -> Elevated,
+) -> Elevated {
+    match capture_cancellable(cmd, ELEVATED_TIMEOUT, ELEVATED_CAP, || false) {
+        CaptureOutcome::Completed(out) => outcome(out.code, &out.stderr),
+        CaptureOutcome::SpawnFailed(_) => Elevated::NoPrompt,
+        // Once elevated, the script can't be stopped from here.
+        CaptureOutcome::TimedOut | CaptureOutcome::Cancelled => {
+            Elevated::Failed("no answer after an hour; it may still be running".into())
+        }
     }
 }
 

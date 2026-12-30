@@ -17,7 +17,8 @@ function listed(parts: string[]): string {
 export function measuredWords(shape: ModelAnalysis): string {
   const parts = [`${shape.sizeMm.map((mm) => Math.round(mm)).join(" × ")} mm`];
   if (shape.fitsBed === false) parts.push("too big for this printer");
-  if (shape.joints.printInPlace) parts.push("joints that print in place");
+  if (shape.joints.articulated) parts.push("parts that need to move");
+  else if (shape.joints.printInPlace) parts.push("joints that print in place");
   else if (shape.bodies > 1) parts.push(`${shape.bodies} separate pieces`);
   parts.push(shape.overhangs.unsupportedAreaMm2 >= 1
     ? `overhangs up to ${Math.round(shape.overhangs.steepestDeg)}° that hang in the air`
@@ -37,6 +38,19 @@ export function pickedWords(settings: SettingState[], tuned: TuneReport | null, 
   return `Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.${kept}`;
 }
 
+/** Plain words for an articulated model: brim off, or a note if the person kept one. */
+export function articulatedWords(shape: ModelAnalysis, settings: SettingState[]): string | null {
+  if (!shape.joints.articulated) return null;
+  const islands = shape.joints.bedIslands ?? shape.bodies;
+  const gap = shape.joints.smallestLayer1GapMm;
+  const gapWords = gap != null ? `${gap} mm` : "the measured gap";
+  const brim = settings.find((s) => s.key === "brimType")?.value;
+  if (brim && brim !== "none") {
+    return `This model has ${islands} parts that need to move. The smallest first-layer gap is ${gapWords}. A brim can fill those gaps and glue them together.`;
+  }
+  return `This model has ${islands} parts that need to move, so the brim stays off. The smallest first-layer gap is ${gapWords}. A brim would fill those gaps and glue them together.`;
+}
+
 /** One click for a good setup, and what the AI looked at and chose. */
 export function AutoTuneCard({ settings, analysis, tuned, tuning, running = false, goal, waiting, onTune, children }: {
   settings: SettingState[];
@@ -53,6 +67,7 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, running = fals
   children?: ReactNode;
 }) {
   const id = useId();
+  const moving = analysis ? articulatedWords(analysis, settings) : null;
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
       <button type="button" className="auto-tune-go" disabled={tuning || running || waiting !== null}
@@ -62,6 +77,7 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, running = fals
       </button>
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
         {analysis && <p>{measuredWords(analysis)}</p>}
+        {moving && <p>{moving}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
         {tuned?.learned?.map((text) => (
           <p key={text} className="auto-tune-learned">

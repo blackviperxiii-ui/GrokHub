@@ -64,13 +64,29 @@ fn cube() -> ModelAnalysis {
     }
 }
 
-/// A hinge that prints in one piece, its halves 0.3 mm apart.
-fn hinge() -> ModelAnalysis {
+/// A hinge that prints in one piece, its halves `gap` mm apart on the bed.
+fn hinge(gap: f64) -> ModelAnalysis {
+    ModelAnalysis {
+        bodies: 2,
+        joints: Joints {
+            print_in_place: true,
+            tightest_gap_mm: Some(gap),
+            bed_islands: 2,
+            smallest_layer1_gap_mm: Some(gap),
+            articulated: true,
+        },
+        ..cube()
+    }
+}
+
+/// Two bodies joined above the bed, where no first-layer gap was measured.
+fn joined() -> ModelAnalysis {
     ModelAnalysis {
         bodies: 2,
         joints: Joints {
             print_in_place: true,
             tightest_gap_mm: Some(0.3),
+            ..Joints::default()
         },
         ..cube()
     }
@@ -122,22 +138,33 @@ fn picks(pairs: serde_json::Value) -> BTreeMap<String, serde_json::Value> {
 fn fused_joints_pull_the_first_layer_in_a_step_at_a_time_and_never_past_the_most() {
     let pla = presets(K2, Some(PLA), json!({}));
     assert_eq!(pla.setting(K::ElephantFoot), Some(0.15.into()));
-    let fused = |times| learned(&pla, &[(Outcome::FusedJoints, times)], Some(&hinge()));
-    assert_eq!(fused(1), picks(json!({"elephantFoot": 0.2})));
-    assert_eq!(fused(2), picks(json!({"elephantFoot": 0.25})));
-    assert_eq!(fused(3), picks(json!({"elephantFoot": 0.3})));
+    let fused = |gap, times| learned(&pla, &[(Outcome::FusedJoints, times)], Some(&hinge(gap)));
+    assert_eq!(fused(0.5, 1), picks(json!({"elephantFoot": 0.2})));
+    assert_eq!(fused(0.5, 2), picks(json!({"elephantFoot": 0.25})));
+    assert_eq!(fused(0.5, 3), picks(json!({"elephantFoot": 0.3})));
     // More of it takes no more steps.
-    assert_eq!(fused(9), picks(json!({"elephantFoot": 0.3})));
+    assert_eq!(fused(0.5, 9), picks(json!({"elephantFoot": 0.3})));
+    // Gaps under 0.4 mm start from 0.2 mm, so the steps go on from there.
+    let tight = tuned(
+        Goal::Balanced,
+        &pla,
+        &PastPrints::default(),
+        Some(&hinge(0.3)),
+    );
+    assert_eq!(tight["elephantFoot"], json!(0.2));
+    assert_eq!(fused(0.3, 1), picks(json!({"elephantFoot": 0.25})));
+    assert_eq!(fused(0.3, 2), picks(json!({"elephantFoot": 0.3})));
+    assert_eq!(fused(0.3, 3), picks(json!({"elephantFoot": 0.3})));
 
     // 0.28 mm has 0.02 mm left to the most, and above it nothing moves.
     let near = presets(K2, Some(PLA), json!({"elephantFoot": 0.28}));
     assert_eq!(
-        learned(&near, &[(Outcome::FusedJoints, 1)], Some(&hinge())),
+        learned(&near, &[(Outcome::FusedJoints, 1)], Some(&hinge(0.3))),
         picks(json!({"elephantFoot": 0.3}))
     );
     let over = presets(K2, Some(PLA), json!({"elephantFoot": 0.4}));
     assert_eq!(
-        learned(&over, &[(Outcome::FusedJoints, 3)], Some(&hinge())),
+        learned(&over, &[(Outcome::FusedJoints, 3)], Some(&hinge(0.3))),
         picks(json!({}))
     );
 
@@ -164,24 +191,32 @@ fn a_model_that_prints_in_place_never_gets_a_brim_from_what_was_learned() {
     ];
     let pla = presets(K2, Some(PLA), json!({}));
     assert_eq!(pla.setting(K::BrimType), Some("none".into()));
-    let on_hinge = learned(&pla, &every, Some(&hinge()));
-    assert_eq!(on_hinge.get("brimType"), None);
-    assert_eq!(on_hinge.get("brimWidth"), None);
+    for shape in [hinge(0.3), hinge(0.5), joined()] {
+        let on_joints = learned(&pla, &every, Some(&shape));
+        assert_eq!(on_joints.get("brimType"), None, "{:?}", shape.joints);
+        assert_eq!(on_joints.get("brimWidth"), None, "{:?}", shape.joints);
+    }
     // The same past puts one on a cube.
     let on_cube = learned(&pla, &every, Some(&cube()));
     assert_eq!(on_cube["brimType"], json!("outer"));
     assert_eq!(on_cube["brimWidth"], json!(8.0));
 
-    // A brim that was on comes off once joints fused.
+    // A brim the preset had stays off moving parts, whatever went wrong.
     let brimmed = presets(K2, Some(PLA), json!({"brimType": "outer"}));
+    for seen in [&every[..], &[(Outcome::Adhesion, 3)]] {
+        let whole = tuned(Goal::Balanced, &brimmed, &past(seen), Some(&hinge(0.3)));
+        assert_eq!(whole["brimType"], json!("none"), "{seen:?}");
+        assert_eq!(whole.get("brimWidth"), None, "{seen:?}");
+    }
+    // Where no first-layer gap was measured, it comes off once joints fused.
     for seen in [&every[..], &[(Outcome::FusedJoints, 1)]] {
-        let picked = learned(&brimmed, seen, Some(&hinge()));
+        let picked = learned(&brimmed, seen, Some(&joined()));
         assert_eq!(picked["brimType"], json!("none"), "{seen:?}");
         assert_eq!(picked.get("brimWidth"), None, "{seen:?}");
     }
-    // Other trouble leaves the person's brim alone.
+    // Other trouble leaves that brim alone.
     assert_eq!(
-        learned(&brimmed, &[(Outcome::Spaghetti, 2)], Some(&hinge())),
+        learned(&brimmed, &[(Outcome::Spaghetti, 2)], Some(&joined())),
         picks(json!({}))
     );
 }

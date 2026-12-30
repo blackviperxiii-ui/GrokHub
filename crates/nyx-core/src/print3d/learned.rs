@@ -114,7 +114,7 @@ impl Picker<'_> {
     /// Bodies that print joined, which a brim or a squashed first layer fuses.
     fn jointed(&self) -> bool {
         let joints = self.job.analysis.map(|a| &a.joints);
-        joints.is_some_and(|j| j.print_in_place || j.tightest_gap_mm.is_some())
+        joints.is_some_and(|j| j.print_in_place || j.articulated)
     }
 
     /// Lean away from what went wrong before with these filaments.
@@ -196,7 +196,7 @@ impl Picker<'_> {
                 let why = format!("{seen}. More cooling sets an overhang before it droops.");
                 self.at_least(K::PartFan, more, &why);
             }
-            self.slow(
+            self.at_most(
                 K::OuterWallSpeed,
                 120.0 - 20.0 * steps as f64,
                 &format!(
@@ -207,8 +207,8 @@ impl Picker<'_> {
         if let Some((seen, steps)) = self.worst(Outcome::LayerShift) {
             let why =
                 format!("{seen}. Slower walls jolt the printer less, so its belts don't skip.");
-            self.slow(K::OuterWallSpeed, 150.0 - 30.0 * steps as f64, &why);
-            self.slow(K::InnerWallSpeed, 200.0 - 40.0 * steps as f64, &why);
+            self.at_most(K::OuterWallSpeed, 150.0 - 30.0 * steps as f64, &why);
+            self.at_most(K::InnerWallSpeed, 200.0 - 40.0 * steps as f64, &why);
             // Lifting the nozzle is the same fix for every filament of the job.
             self.at_least(
                 K::ZHop,
@@ -223,7 +223,7 @@ impl Picker<'_> {
                 let less = (now * (1.0 - 0.1 * steps as f64) * 10.0).round() / 10.0;
                 let why =
                     format!("{seen}. A lower flow gives the nozzle time to melt what it pushes.");
-                self.slow(K::MaxFlow, less, &why);
+                self.at_most(K::MaxFlow, less, &why);
             }
         }
         if let Some((seen, steps)) = self.worst(Outcome::FusedJoints).filter(|_| self.jointed()) {
@@ -239,13 +239,6 @@ impl Picker<'_> {
                 "none",
                 format!("{seen}. A brim would bridge the gaps and fuse them again."),
             );
-        }
-    }
-
-    /// Hold a speed or a flow to `most`, also below what was already picked.
-    fn slow(&mut self, key: K, most: f64, why: &str) {
-        if self.picked_number(key).is_none_or(|now| now > most) {
-            self.set(key, most, why);
         }
     }
 

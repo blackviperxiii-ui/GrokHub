@@ -454,3 +454,23 @@ fn a_mixture_that_fits_nowhere_stops_after_the_last_try() {
     assert_eq!(tries.len(), 5);
     assert_eq!(gpu_notice(), None);
 }
+
+#[test]
+fn the_cpu_fallback_offers_vulkan_everywhere_but_macos() {
+    for os in ["linux", "windows"] {
+        assert_eq!(
+            gpu::fallback_text(os, false),
+            (
+                "Running on CPU — GPU backend failed to load",
+                "Use Get engine in Settings → Local AI to install the standard engine with Vulkan, or update the graphics driver."
+            )
+        );
+    }
+    assert_eq!(
+        gpu::fallback_text("macos", false),
+        (
+            "Running on CPU — GPU backend failed to load",
+            "Use Get engine to update the local engine and its Metal backend, or install the latest macOS update."
+        )
+    );
+}

@@ -52,8 +52,65 @@ fn slab(size: Point, at: Point) -> Vec<Triangle> {
         .collect()
 }
 
+/// A box whose top is shifted in +X, so the side faces slope.
+fn sheared(size: Point, at: Point, shear_x: f64) -> Vec<Triangle> {
+    slab(size, at)
+        .into_iter()
+        .map(|triangle| {
+            triangle.map(|mut point| {
+                let rise = if size[2] == 0.0 {
+                    0.0
+                } else {
+                    (point[2] - at[2]) / size[2]
+                };
+                point[0] += shear_x * rise;
+                point
+            })
+        })
+        .collect()
+}
+
+/// A closed box whose faces are split into an `n` by `n` grid.
+fn detailed_box(size: Point, at: Point, n: i32) -> Vec<Triangle> {
+    let mut out = Vec::new();
+    for axis in 0..3 {
+        for up in [false, true] {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            for i in 0..n {
+                for j in 0..n {
+                    let corner = |a: i32, b: i32| {
+                        let mut point = at;
+                        point[axis] += if up { size[axis] } else { 0.0 };
+                        point[u] += size[u] * f64::from(a) / f64::from(n);
+                        point[v] += size[v] * f64::from(b) / f64::from(n);
+                        point
+                    };
+                    let [a, b, c, d] = [
+                        corner(i, j),
+                        corner(i + 1, j),
+                        corner(i + 1, j + 1),
+                        corner(i, j + 1),
+                    ];
+                    out.extend(if up {
+                        [[a, b, c], [a, c, d]]
+                    } else {
+                        [[a, c, b], [a, d, c]]
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn of(parts: &[Vec<Triangle>]) -> ModelAnalysis {
-    measure(parts, 1, Some([220.0, 220.0, 250.0])).unwrap()
+    measure_with(
+        parts,
+        1,
+        Some([220.0, 220.0, 250.0]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -68,7 +125,16 @@ fn a_cube_asks_for_nothing() {
     assert_eq!(cube.stance.contact_area_mm2, 400.0);
     assert_eq!(cube.stance.height_to_base, 1.0);
     assert_eq!(cube.thin, Thin::default());
-    assert_eq!(cube.joints, Joints::default());
+    assert_eq!(
+        cube.joints,
+        Joints {
+            print_in_place: false,
+            tightest_gap_mm: None,
+            bed_islands: 1,
+            smallest_layer1_gap_mm: None,
+            articulated: false,
+        }
+    );
 }
 
 #[test]
@@ -173,11 +239,111 @@ fn thin_walls_pins_and_joints_are_measured() {
         hinge.joints,
         Joints {
             print_in_place: true,
-            tightest_gap_mm: Some(0.3)
+            tightest_gap_mm: Some(0.3),
+            bed_islands: 2,
+            smallest_layer1_gap_mm: Some(0.3),
+            articulated: true,
         }
     );
-    let apart = [slab([10.0; 3], [0.0; 3]), slab([10.0; 3], [15.0, 0.0, 0.0])];
-    assert_eq!(of(&apart).joints, Joints::default());
+    let apart = [slab([10.0; 3], [0.0; 3]), slab([10.0; 3], [25.0, 0.0, 0.0])];
+    assert_eq!(
+        of(&apart).joints,
+        Joints {
+            print_in_place: false,
+            tightest_gap_mm: None,
+            bed_islands: 2,
+            smallest_layer1_gap_mm: Some(15.0),
+            articulated: false,
+        }
+    );
+}
+
+/// Nested square frames with a tall post, 1.5 mm apart on the first layer.
+fn nested_rings(gap: f64) -> Vec<Vec<Triangle>> {
+    let wall = 2.0;
+    let ring = |outer: f64, at: f64| {
+        let mut part = Vec::new();
+        part.extend(slab([outer, wall, 10.0], [at, at, 0.0]));
+        part.extend(slab([outer, wall, 10.0], [at, at + outer - wall, 0.0]));
+        part.extend(slab([wall, outer - 2.0 * wall, 10.0], [at, at + wall, 0.0]));
+        part.extend(slab(
+            [wall, outer - 2.0 * wall, 10.0],
+            [at + outer - wall, at + wall, 0.0],
+        ));
+        part
+    };
+    let outer = 28.0;
+    let mid_outer = outer - 2.0 * wall - 2.0 * gap;
+    let inner_outer = mid_outer - 2.0 * wall - 2.0 * gap;
+    let post = 4.0;
+    let post_at = (outer - post) / 2.0;
+    vec![
+        ring(outer, 0.0),
+        ring(mid_outer, wall + gap),
+        ring(inner_outer, wall + gap + wall + gap),
+        slab([post, post, 40.0], [post_at, post_at, 0.0]),
+    ]
+}
+
+#[test]
+fn nested_rings_with_wide_layer1_gaps_are_articulated() {
+    let star = of(&nested_rings(1.5));
+    assert_eq!(star.bodies, 4);
+    assert!(!star.joints.print_in_place);
+    assert_eq!(star.joints.bed_islands, 4);
+    assert_eq!(star.joints.smallest_layer1_gap_mm, Some(1.5));
+    assert!(star.joints.articulated);
+    assert!(star.stance.contact_area_mm2 > 100.0);
+    assert!(star.stance.smallest_contact_mm2 < 100.0);
+}
+
+#[test]
+fn sloped_faces_keep_the_bed_level_gap() {
+    // Bed footprints are 10 mm apart. The left box leans 12 mm, so its upper
+    // edges reach into the right box's footprint if they are projected whole.
+    let left = sheared([10.0, 10.0, 20.0], [0.0; 3], 12.0);
+    let right = slab([10.0, 10.0, 20.0], [20.0, 0.0, 0.0]);
+    let shape = of(&[left, right]);
+    let gap = shape
+        .joints
+        .smallest_layer1_gap_mm
+        .expect("both boxes sit on the bed");
+    assert!(gap > 9.5, "first-layer gap {gap}");
+    assert!(gap < 10.05, "first-layer gap {gap}");
+    assert!(!shape.joints.articulated);
+    assert!(!shape.joints.print_in_place);
+}
+
+#[test]
+fn detailed_islands_still_report_the_bed_gap() {
+    let started = std::time::Instant::now();
+    let left = detailed_box([20.0, 20.0, 8.0], [0.0; 3], 36);
+    let right = detailed_box([20.0, 20.0, 8.0], [35.0, 0.0, 0.0], 36);
+    let shape = of(&[left, right]);
+    let elapsed = started.elapsed();
+    assert_eq!(shape.joints.bed_islands, 2);
+    assert_eq!(shape.joints.smallest_layer1_gap_mm, Some(15.0));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "island gap search took {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_tight_layer1_gap_stays_under_the_fuse_limit() {
+    let tight = of(&nested_rings(0.2));
+    assert_eq!(tight.joints.smallest_layer1_gap_mm, Some(0.2));
+    assert!(tight.joints.articulated);
+    assert!(tight.joints.smallest_layer1_gap_mm.unwrap() < layer1_fuse_mm(0.4));
+    assert!(tight.joints.smallest_layer1_gap_mm.unwrap() < layer1_expand_fuse_mm(0.5, 0.4));
+}
+
+#[test]
+fn half_the_first_line_width_is_the_expand_fuse() {
+    assert_eq!(layer1_expand_fuse_mm(0.5, 0.4), 0.5);
+    assert_eq!(layer1_expand_fuse_mm(0.0, 0.4), layer1_fuse_mm(0.4));
+    assert!(layer1_fuse_mm(0.4) >= 0.3);
+    assert!(layer1_fuse_mm(0.4) < 0.31);
 }
 
 #[test]

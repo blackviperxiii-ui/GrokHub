@@ -49,7 +49,7 @@ fn chat() -> Vec<InputItem> {
         call(
             "c",
             "run_terminal_command",
-            json!({ "command": "rm -rf /tmp/x" }),
+            json!({ "command": "rm -rf /var/x" }),
         ),
         out(
             "c",

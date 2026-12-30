@@ -19,9 +19,9 @@ use crate::route::providers::{
 use crate::route::{live, CLASS_COMPACT};
 
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
-const FREE_A: &str = "openrouter/vendor/alpha:free";
-const FREE_B: &str = "openrouter/vendor/beta:free";
-const FREE_C: &str = "openrouter/vendor/gamma:free";
+const FREE_A: &str = "openrouter/z-ai/glm-5.3:free";
+const FREE_B: &str = "openrouter/recursive/flint-v1.1:free";
+const FREE_C: &str = "openrouter/google/gemma-4-31b-it:free";
 const PAID: &str = "openrouter/vendor/reasoner";
 const CHAT: &str = "chat:default";
 
@@ -234,7 +234,9 @@ fn request(chat: &str, model: &str) -> ResponsesRequest {
     ResponsesRequest {
         input: vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText("hi".into())],
+            content: vec![ContentPart::InputText(
+                "What are the patch notes for today's update?".into(),
+            )],
         }],
         text_format: None,
         model: model.into(),
@@ -329,7 +331,9 @@ fn three_busy_providers_end_the_step_and_never_reach_a_paid_model() {
     );
     let mut asked = s.wire.models();
     asked.sort();
-    assert_eq!(asked, [FREE_A, FREE_B, FREE_C]);
+    let mut want = [FREE_A, FREE_B, FREE_C];
+    want.sort();
+    assert_eq!(asked, want);
 }
 
 #[test]

@@ -1,0 +1,1 @@
+- Agent loop: on local models, a malformed call later in a group of parallel reads now gets the same schema repair as the first one, and a model stream that never ends a frame stops with an error at 16 MiB instead of filling memory.

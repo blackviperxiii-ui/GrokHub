@@ -270,8 +270,8 @@ describe("SendPanel", () => {
     await user.click(btn);
 
     const group = await screen.findByRole("group", { name: "Approve print start" });
-    expect(within(group).getByText("Filament 1 → Slot A1")).toBeVisible();
-    expect(within(group).getByText("Filament 2 → Slot A2")).toBeVisible();
+    expect(within(group).getByText("Filament 1 (T0) → Slot A1")).toBeVisible();
+    expect(within(group).getByText("Filament 2 (T1) → Slot A2")).toBeVisible();
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
 
     vi.mocked(sendApi.sendApprovePrint).mockRejectedValueOnce(
@@ -282,6 +282,24 @@ describe("SendPanel", () => {
     expect(sendApi.sendApprovePrint).toHaveBeenCalledWith(7);
     expect(await screen.findByRole("alert")).toHaveTextContent("Moonraker box.map did not match");
     expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
+  });
+
+  it("names the tools a file really uses on the approval card", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendPreparePrint).mockResolvedValueOnce({
+      ...CARD,
+      mappings: [
+        { tool: 1, toolId: "T1B", slotLabel: "A2", tCode: "T1B" },
+        { tool: 3, toolId: "T1D", slotLabel: "A4", tCode: "T1D" },
+      ],
+    });
+    render(<SendPanel file="sparse.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    const btn = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    await user.click(btn);
+    const group = await screen.findByRole("group", { name: "Approve print start" });
+    expect(within(group).getByText("Filament 2 (T1) → Slot A2")).toBeVisible();
+    expect(within(group).getByText("Filament 4 (T3) → Slot A4")).toBeVisible();
   });
 
   it("discards an open approval card when the panel goes to another file", async () => {

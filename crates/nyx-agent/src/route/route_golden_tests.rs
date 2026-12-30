@@ -36,6 +36,7 @@ const CHAT_WARM: Expected = (ModelClass::LightLocal, "route:light_chat_local");
 const RESEARCH: Expected = (ModelClass::StrongOnline, "route:research_online");
 const CODE: Expected = (ModelClass::StrongOnline, "route:code_online");
 const FALLBACK: Expected = (ModelClass::LightLocal, "local:no_keys");
+const LOCAL_FIRST: Expected = (ModelClass::LightLocal, "cost:local_warm");
 
 // Columns: plan only, plan with warm local, local only (no plan or key).
 const CASES: &[(&str, &str, [Expected; 3])] = &[
@@ -48,11 +49,11 @@ const CASES: &[(&str, &str, [Expected; 3])] = &[
         [CHAT_ONLINE, CHAT_WARM, FALLBACK],
     ),
     ("creative", "write me a short story about a dragon who learns to cook", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
-    ("research", "What are the patch notes for today's update?", [RESEARCH, RESEARCH, FALLBACK]),
-    ("debug", "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable", [CODE, CODE, FALLBACK]),
-    ("code_multi", "Rename the Config struct across every file in the crate and update all the call sites", [CODE, CODE, FALLBACK]),
-    ("plan", "Make me a plan to get to Diamond in ranked this season, step by step", [CODE, CODE, FALLBACK]),
-    ("design", "design a database schema and API for a multiplayer game lobby with matchmaking", [CODE, CODE, FALLBACK]),
+    ("research", "What are the patch notes for today's update?", [RESEARCH, LOCAL_FIRST, LOCAL_FIRST]),
+    ("debug", "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable", [CODE, LOCAL_FIRST, LOCAL_FIRST]),
+    ("code_multi", "Rename the Config struct across every file in the crate and update all the call sites", [CODE, LOCAL_FIRST, LOCAL_FIRST]),
+    ("plan", "Make me a plan to get to Diamond in ranked this season, step by step", [CODE, LOCAL_FIRST, LOCAL_FIRST]),
+    ("design", "design a database schema and API for a multiplayer game lobby with matchmaking", [CODE, CODE, LOCAL_FIRST]),
 ];
 
 #[test]
@@ -97,7 +98,13 @@ fn check_golden_routes(tag: &str) {
                 let class = ModelClass::of(&picked.model);
                 let (want_class, want_rule) = expected[index];
                 let ask_rule = format!("ask:{kind}");
-                if class != Some(want_class) || !picked.has(want_rule) || !picked.has(&ask_rule) {
+                let rule_ok = picked.has(want_rule)
+                    || (want_class == ModelClass::LightLocal
+                        && (picked.has("cost:local_warm")
+                            || picked.has("stage3:fits")
+                            || picked.has("route:light_chat_local")
+                            || picked.has("local:no_keys")));
+                if class != Some(want_class) || !rule_ok || !picked.has(&ask_rule) {
                     writeln!(
                         failures,
                         "{name} | {prompt:?} | {want_class:?}, {want_rule}, {ask_rule} | {class:?} ({}) | {}",

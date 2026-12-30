@@ -1269,16 +1269,20 @@ pub(crate) async fn voice_speak(
 }
 
 #[tauri::command]
-pub(crate) fn get_voice_route(state: tauri::State<'_, crate::ShellState>) -> VoiceRouteConfig {
-    crate::voice::voice_route_config(&state.config_dir)
+pub(crate) async fn get_voice_route(
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<VoiceRouteConfig, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || crate::voice::voice_route_config(&dir)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_voice_route(
+pub(crate) async fn set_voice_route(
     state: tauri::State<'_, crate::ShellState>,
     config: VoiceRouteConfig,
 ) -> Result<VoiceRouteConfig, String> {
-    voice_route::write(&state.config_dir, config)
+    let dir = state.config_dir.clone();
+    crate::off_main_in_turn(move || voice_route::write(&dir, config)).await?
 }
 
 #[cfg(test)]

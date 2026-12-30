@@ -274,7 +274,7 @@ pub use skills::{
     discover as discover_skills, discover_all as discover_all_skills,
     discover_chat as discover_chat_skills, heavy_skill_in_prompt, how_to_check,
     invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
-    skill_name_from_args, skill_name_key, skill_quarantine_in, skills_off_in,
+    skill_name_from_args, skill_name_key, skill_quarantine_in, skills_off_in, skills_on_in,
     used_skills_in_history, verification_section, Skill, SkillSource, BUILTIN_ALWAYS_ON,
     BUILTIN_SKILL_BODIES, VERIFICATION_CAP,
 };
@@ -318,7 +318,7 @@ pub use tools::print3d::prepare::{
     set_output_observer as set_print_lab_output_observer,
     set_slicer_installer as set_print_lab_slicer_installer,
     slice_library_models as slice_print_lab_models, LibrarySlice as PrintLabSlice,
-    SliceReport as PrintLabSliceReport,
+    SliceProblem as PrintLabSliceProblem, SliceReport as PrintLabSliceReport,
 };
 pub use tools::print3d::set_change_observer as set_print_lab_change_observer;
 pub use tools::shell::command_with_dir;

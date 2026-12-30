@@ -407,7 +407,7 @@ fn every_mic_recorder_streams_raw_16k_mono_without_a_time_limit() {
 fn thoughts_and_commands_never_reach_the_speaker_in_any_split() {
     let text = "THINKING:\nCheck the weather tool first, then answer briefly.\n\n\
                 I'll look that up for you.\n\
-                HOST_CMD: cat > /tmp/w.txt <<EOF\nsecret plan, do not say\nEOF\n\
+                HOST_CMD: cat > /var/w.txt <<EOF\nsecret plan, do not say\nEOF\n\
                 <think>quiet thought, hidden too</think>\n\
                 It's sunny, with a high of 72.";
     let whole = chunks(&[text]);
