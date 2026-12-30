@@ -20,7 +20,7 @@ verify = "Run the same check again after each change and compare it with the fir
 rollback = "Go back to the restore point taken first, and restart what was restarted."
 give_up = [
   "the user said no to the suggestions",
-  "a check needs admin rights the user won't give",
+  "the user declined the OS admin/UAC prompt (elevated: true) or no prompt could be shown",
   "the trouble is hardware, like a failing drive or overheating parts",
 ]
 
@@ -149,6 +149,9 @@ name = "Re-check with the same probe and say what changed (before and after numb
 [[phase]]
 name = "Bigger fixes"
 tier = "risky"
+
+[[phase.step]]
+name = "When a user-approved fix needs admin rights, call run_terminal_command with elevated: true so the native OS admin prompt appears; never give up claiming you lack admin unless the user declined UAC or no prompt is available"
 
 [[phase.step]]
 name = "Clear the thumbnail cache"
