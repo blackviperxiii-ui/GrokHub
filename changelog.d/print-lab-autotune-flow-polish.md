@@ -1,0 +1,2 @@
+- Print Lab: when the one-click Auto-Tune, Slice & Prepare run stops, the strip shows the whole error (a long one unfolds), with Retry and Copy error beside Dismiss.
+- Print Lab: 1366 to 1440 px laptops keep the build plate beside the Auto-Tune inspector, and the Auto-Tune card shows when it is still measuring the mesh.

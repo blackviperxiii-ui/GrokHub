@@ -1,0 +1,1 @@
+- Local harness: run written `<shell_command>` tags as `run_terminal_command`, normalize Windows `/C:/` paths, keep the compaction ledger truthful, prefer `.cmd` shims over blocked `.ps1`, format PowerShell object output, and refuse empty-target connector writes.

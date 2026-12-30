@@ -1,7 +1,8 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useRef } from "react";
 import * as THREE from "three";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import { BandMaterial } from "./bandMaterial";
 import { bandSlots, nextBand, zonesOf } from "./colorBands";
@@ -11,6 +12,8 @@ import * as sessionApi from "./sessionApi";
 import type { SettingState, SlicerSession } from "./sessionApi";
 import * as sliceApi from "./sliceApi";
 import { SlicerTab } from "./SlicerTab";
+import { headline, StudioFlow } from "./StudioFlow";
+import { studioLayout, useStudioLayout } from "./useStudioLayout";
 import "./SlicePlate";
 
 vi.mock("./api", async (original) => ({
@@ -336,6 +339,368 @@ describe("the one-click run", () => {
 
     await user.click(stage().getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+  });
+});
+
+describe("the Auto-Tune card while the app measures", () => {
+  const card = () => within(screen.getByRole("region", { name: "AI Auto-Tune" }));
+  const CUBE: sessionApi.ModelAnalysis = {
+    sizeMm: [20, 20, 20], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 0, unsupportedAreaMm2: 0 },
+    stance: { heightToBase: 1 }, thin: { thinnestWallMm: null }, joints: { printInPlace: false },
+  };
+
+  it("shows the measuring pill until the app answers for the model, and the rest of the form works meanwhile", async () => {
+    let answer: () => void = () => undefined;
+    vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => new Promise((done) => {
+      answer = () => done({ state: next({ filaments: selection.filaments, analysis: CUBE }) });
+    }));
+    const user = userEvent.setup();
+    render(<SlicerTab />);
+    await screen.findByRole("region", { name: "AI Auto-Tune" });
+    expect(await card().findByText("Measuring mesh…")).toBeVisible();
+    expect(card().getByText("Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.")).toBeVisible();
+    expect(card().getByRole("button", { name: "Auto-Tune for Best Print" })).toBeDisabled();
+    // Nothing else waits for the measuring.
+    const purpose = screen.getByLabelText("Purpose");
+    expect(purpose).toBeEnabled();
+    await user.selectOptions(purpose, "Functional");
+    expect(purpose).toHaveDisplayValue("Functional");
+    expect(card().getByText("Measuring mesh…")).toBeVisible();
+
+    await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].purpose).toBe("functional"));
+    await act(async () => answer());
+    expect(await card().findByText("Your model: 20 × 20 × 20 mm and nothing that needs supports.")).toBeVisible();
+    expect(card().queryByText("Measuring mesh…")).toBeNull();
+    expect(card().getByRole("button", { name: "Auto-Tune for Best Print" })).toBeEnabled();
+  });
+
+  it("says why the model couldn't be measured, with no pill", async () => {
+    vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => Promise.resolve({
+      state: next({ filaments: selection.filaments, analysisError: "This model has no shape to measure." }),
+    }));
+    await open();
+    expect(card().getByText("Couldn't measure this model. This model has no shape to measure.")).toBeVisible();
+    expect(card().queryByText("Measuring mesh…")).toBeNull();
+  });
+
+  it("shows no measuring once the app has refused what is picked", async () => {
+    vi.mocked(sessionApi.sessionSync).mockRejectedValue(new Error("This printer's preset can't be read."));
+    render(<SlicerTab />);
+    await screen.findByRole("button", { name: GO });
+    await waitFor(() => expect(sessionApi.sessionSync).toHaveBeenCalled());
+    await waitFor(() => expect(card().queryByText("Measuring mesh…")).toBeNull());
+    expect(card().getByText("Syncing the plate and presets…")).toBeVisible();
+  });
+});
+
+// What a slicer says when it gives up: the line that matters, then many that don't.
+const LONG_ERROR = [
+  "The slicer stopped: 2 objects are outside the print volume, and the wipe tower collides with a skirt.",
+  "  object part.stl: bounding box 310.0 x 220.0 x 80.0 mm exceeds bed 250 x 250 x 250 mm",
+  ...Array.from({ length: 12 }, (_, i) => `  [slicer] layer ${i + 1}: thin wall below nozzle width, skipped /home/user/.config/slicer/process/0.20mm.json`),
+  "exit status 1",
+].join("\n");
+
+describe("a run that stopped", () => {
+  const buttons = () => stage().getAllByRole("button").map((b) => b.textContent);
+
+  it("starts the whole run again from Retry in one click, with nothing to confirm", async () => {
+    vi.mocked(sessionApi.sessionTune).mockRejectedValueOnce(new Error("The model can't be measured."));
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(stage().getByRole("alert")).toHaveTextContent("Stopped before the print. The model can't be measured."));
+    expect(buttons()).toEqual(["Retry", "Copy error", "Dismiss"]);
+    // A short reason is all there, with nothing folded away.
+    expect(stage().queryByText("Full error")).toBeNull();
+    expect(sliceApi.sliceStart).not.toHaveBeenCalled();
+
+    await user.click(stage().getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+    expect(sessionApi.sessionTune).toHaveBeenCalledTimes(2);
+    expect(stage().queryByRole("alert")).toBeNull();
+    expect(stage().getByRole("status")).toHaveTextContent("Slicing…");
+    expect(go).toBeDisabled();
+  });
+
+  it("retried from the keyboard after the printer check failed, it tunes, slices and checks again", async () => {
+    vi.mocked(sendApi.sendPreparePrint).mockRejectedValueOnce(new Error("The printer is off."));
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+    act(() => progress(DONE));
+    await waitFor(() => expect(stage().getByRole("alert")).toHaveTextContent("Stopped before the print. Couldn't prepare print: The printer is off."));
+
+    vi.mocked(sliceApi.sliceStart).mockResolvedValue({ ...RUNNING, id: 5 });
+    const retry = stage().getByRole("button", { name: "Retry" });
+    retry.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(2));
+    act(() => progress({ ...DONE, id: 5 }));
+    expect(await screen.findByRole("group", { name: "Approve print start" })).toBeVisible();
+    expect(sessionApi.sessionTune).toHaveBeenCalledTimes(2);
+    expect(sendApi.sendPreparePrint).toHaveBeenCalledTimes(2);
+    // The retry stops at the card too.
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+  });
+
+  it("says why Retry can't start yet, and tunes nothing meanwhile", async () => {
+    vi.mocked(sessionApi.sessionTune).mockRejectedValueOnce(new Error("The model can't be measured."));
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(stage().getByRole("alert")).toHaveTextContent("The model can't be measured."));
+    // The app hasn't answered for what was just picked.
+    vi.mocked(sessionApi.sessionSync).mockImplementation(() => new Promise(() => undefined));
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    await user.click(stage().getByRole("button", { name: "Retry" }));
+    expect(stage().getByRole("alert")).toHaveTextContent(
+      "Stopped before the print. The model and presets are still getting ready. Try again in a moment.",
+    );
+    expect(buttons()).toEqual(["Retry", "Copy error", "Dismiss"]);
+    expect(sessionApi.sessionTune).toHaveBeenCalledTimes(1);
+    expect(sliceApi.sliceStart).not.toHaveBeenCalled();
+  });
+
+  it("keeps the first line of a long slicer error in view, and all of it one click away", async () => {
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+    act(() => progress({ id: 4, model: "part.stl", state: "failed", error: LONG_ERROR }));
+    await waitFor(() => expect(stage().getByRole("alert").textContent).toBe(
+      "Stopped before the print. The slicer stopped: 2 objects are outside the print volume, and the wipe tower collides with a skirt.",
+    ));
+    const more = stage().getByText("Full error").closest("details")!;
+    const text = more.querySelector("pre")!;
+    expect(more).not.toHaveAttribute("open");
+    expect(text).not.toBeVisible();
+
+    await user.click(stage().getByText("Full error"));
+    expect(more).toHaveAttribute("open");
+    expect(text).toBeVisible();
+    // Every line, with its breaks and indents.
+    expect(text.textContent).toBe(LONG_ERROR);
+    expect(text.textContent).toHaveLength(LONG_ERROR.length);
+    // It scrolls, so the keyboard reaches it.
+    expect(text).toHaveAttribute("tabindex", "0");
+    expect(text).toHaveAccessibleName("Full error text");
+    expect(buttons()).toEqual(["Retry", "Copy error", "Dismiss"]);
+
+    await user.click(stage().getByText("Full error"));
+    expect(text).not.toBeVisible();
+    expect(stage().getByRole("alert")).toBeVisible();
+  });
+
+  it("copies the whole error and says so on the button for a moment, with no message elsewhere", async () => {
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+    act(() => progress({ id: 4, model: "part.stl", state: "failed", error: LONG_ERROR }));
+    const copy = await waitFor(() => stage().getByRole("button", { name: "Copy error" }));
+    const alerts = screen.getAllByRole("alert").length;
+
+    await user.click(copy);
+    await waitFor(() => expect(copy).toHaveTextContent("Copied"));
+    expect(await navigator.clipboard.readText()).toBe(LONG_ERROR);
+    expect(stage().getByRole("status")).toHaveTextContent("Error copied.");
+    expect(stage().getByRole("status")).toHaveClass("sr-only");
+    expect(screen.getAllByRole("alert")).toHaveLength(alerts);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The error and its buttons stay as they were.
+    expect(stage().getByRole("alert")).toHaveTextContent(/^Stopped before the print\. The slicer stopped/);
+    expect(buttons()).toEqual(["Retry", "Copied", "Dismiss"]);
+
+    await waitFor(() => expect(copy).toHaveTextContent("Copy error"), { timeout: 3000 });
+    expect(stage().getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("goes away on Dismiss and leaves the main button ready", async () => {
+    vi.mocked(sessionApi.sessionTune).mockRejectedValueOnce(new Error("The model can't be measured."));
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(stage().getByRole("alert")).toBeVisible());
+    await user.click(stage().getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+    await waitFor(() => expect(go).toBeEnabled());
+    expect(sessionApi.sessionTune).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the stopped strip", () => {
+  function strip(reason: string) {
+    const on = { onCancel: vi.fn(), onReview: vi.fn(), onRetry: vi.fn(), onDismiss: vi.fn() };
+    render(<StudioFlow flow={{ kind: "stopped", id: 1, reason }} percent={null} {...on} />);
+    return { user: userEvent.setup(), ...on };
+  }
+
+  it("folds a reason away only when it is over 180 characters", () => {
+    const fits = "x".repeat(180);
+    const { unmount } = render(<StudioFlow flow={{ kind: "stopped", id: 1, reason: fits }} percent={null}
+      onCancel={vi.fn()} onReview={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getByRole("alert").textContent).toBe(`Stopped before the print. ${fits}`);
+    expect(screen.queryByText("Full error")).toBeNull();
+    unmount();
+
+    strip(`${fits}y`);
+    expect(screen.getByText("Full error").closest("details")!.querySelector("pre")!.textContent).toBe(`${fits}y`);
+  });
+
+  it("cuts one long line at a word for the line in view, and keeps every word in the full text", async () => {
+    const line = `Couldn't slice part.stl: ${"the wall is thinner than the nozzle prints ".repeat(8)}so nothing was saved.`;
+    const { user } = strip(line);
+    expect(line.length).toBeGreaterThan(180);
+    const shown = screen.getByRole("alert").textContent!.replace("Stopped before the print. ", "");
+    expect(shown).toBe(
+      "Couldn't slice part.stl: the wall is thinner than the nozzle prints the wall is thinner than the nozzle prints the wall is thinner than the nozzle prints the wall is thinner than…",
+    );
+    await user.click(screen.getByText("Full error"));
+    expect(screen.getByLabelText("Full error text").textContent).toBe(line);
+  });
+
+  it("copies the reason and the slicer's raw output together, and keeps the raw output's own Copy and the repair note", async () => {
+    const raw = "Param values in 3mf/config error:\nretraction_distances_when_cut: 30 not in range [10, 18]";
+    const reason = "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.";
+    const on = { onCancel: vi.fn(), onRetry: vi.fn(), onDismiss: vi.fn() };
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    render(<StudioFlow flow={{ kind: "stopped", id: 1, reason, details: raw, repairNote: "Adjusted 1 setting for the slicer." }} percent={null} {...on} />);
+    expect(screen.getByRole("alert").textContent).toBe(`Stopped before the print. ${reason}`);
+    expect(screen.getByText("Adjusted 1 setting for the slicer.")).toBeVisible();
+    // A short reason has nothing to unfold. The raw output has its own fold.
+    expect(screen.queryByText("Full error")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Copy error" }));
+    expect(writeText).toHaveBeenLastCalledWith(`${reason}\n\n${raw}`);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await user.click(screen.getByText("Details"));
+    expect(screen.getByRole("region", { name: "Raw slicer output" }).textContent).toBe(raw);
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenLastCalledWith(raw);
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(on.onRetry).toHaveBeenCalledTimes(1);
+    expect(on.onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("shows a long reason and the raw output as one text under one fold", async () => {
+    const reason = `The slicer stopped. ${"x".repeat(200)}`;
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    render(<StudioFlow flow={{ kind: "stopped", id: 1, reason, details: "raw line 1\nraw line 2" }} percent={null}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getAllByRole("group")).toHaveLength(1);
+    expect(screen.queryByText("Details")).toBeNull();
+    await user.click(screen.getByText("Full error"));
+    expect(screen.getByLabelText("Full error text").textContent).toBe(`${reason}\n\nraw line 1\nraw line 2`);
+    await user.click(screen.getByRole("button", { name: "Copy error" }));
+    expect(writeText).toHaveBeenLastCalledWith(`${reason}\n\nraw line 1\nraw line 2`);
+  });
+
+  it("takes the first line that says something as the line in view", () => {
+    expect(headline("\n\n   Error: bed too small   \nat slicer.cpp:42\n")).toBe("Error: bed too small");
+    expect(headline("short")).toBe("short");
+    // A single word with nowhere to break is cut at the limit.
+    expect(headline("/".repeat(400))).toBe(`${"/".repeat(180)}…`);
+  });
+
+  it("calls back once for each button, and never by itself", async () => {
+    const { user, onRetry, onDismiss, onCancel, onReview } = strip("The printer is off.");
+    expect(onRetry).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onDismiss).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onReview).not.toHaveBeenCalled();
+  });
+
+  it("says so when the error can't be copied here", async () => {
+    const { user } = strip("The printer is off.");
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+    await user.click(screen.getByRole("button", { name: "Copy error" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Couldn't copy" })).toBeVisible());
+    expect(screen.getByRole("status")).toHaveTextContent("Couldn't copy the error.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Stopped before the print. The printer is off.");
+  });
+
+  it("shows no Retry or Copy while it runs or waits for the OK", () => {
+    const on = { onCancel: vi.fn(), onReview: vi.fn(), onRetry: vi.fn(), onDismiss: vi.fn() };
+    const { rerender } = render(<StudioFlow flow={{ kind: "running", id: 1, step: "slice", after: 0 }} percent={41.6} {...on} />);
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Cancel"]);
+    expect(screen.getByText("42%")).toBeVisible();
+    rerender(<StudioFlow flow={{ kind: "ready", id: 1 }} percent={null} {...on} />);
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Review and confirm"]);
+  });
+});
+
+describe("the layout for the room", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("puts the canvas beside the inspector from a laptop up, and adds the chat's column from 1440p", () => {
+    // What the page gets of a 1366 px laptop window beside the app's own rail.
+    expect(studioLayout(1140)).toBe("rail");
+    // 1080p.
+    expect(studioLayout(1680)).toBe("rail");
+    // 1440p and ultrawide.
+    expect(studioLayout(2000)).toBe("wide");
+    expect(studioLayout(3200)).toBe("wide");
+    expect(studioLayout(1920)).toBe("wide");
+    // A narrow or tablet window is one column.
+    expect(studioLayout(900)).toBe("stacked");
+    expect([1079, 1080, 1899, 1900].map((width) => studioLayout(width))).toEqual(["stacked", "rail", "rail", "wide"]);
+    // A laptop keeps the two panes at 768 px tall, and a window too short for them stacks at any width.
+    expect(studioLayout(1140, 708)).toBe("rail");
+    expect(studioLayout(1140, 679)).toBe("stacked");
+  });
+
+  it("follows the Print Lab page as its window is resized, and stops when it closes", () => {
+    let width = 1140;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("page-shell") ? width : 0;
+    });
+    const watching: { resized: () => void; of: Element[]; stopped: boolean }[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      private readonly at: { resized: () => void; of: Element[]; stopped: boolean };
+      constructor(resized: () => void) {
+        this.at = { resized, of: [], stopped: false };
+        watching.push(this.at);
+      }
+      observe(el: Element) {
+        this.at.of.push(el);
+      }
+      disconnect() {
+        this.at.stopped = true;
+      }
+    });
+    function Probe() {
+      const inside = useRef<HTMLDivElement>(null);
+      const layout = useStudioLayout(inside);
+      return <div className="page-shell"><div ref={inside}>layout: {layout}</div></div>;
+    }
+    const { unmount, container } = render(<Probe />);
+    expect(screen.getByText("layout: rail")).toBeInTheDocument();
+    expect(watching).toHaveLength(1);
+    expect(watching[0].of).toEqual([container.querySelector(".page-shell")]);
+
+    const resize = (to: number) => act(() => {
+      width = to;
+      watching[0].resized();
+    });
+    resize(900);
+    expect(screen.getByText("layout: stacked")).toBeInTheDocument();
+    resize(1680);
+    expect(screen.getByText("layout: rail")).toBeInTheDocument();
+    resize(2000);
+    expect(screen.getByText("layout: wide")).toBeInTheDocument();
+
+    unmount();
+    expect(watching[0].stopped).toBe(true);
   });
 });
 
