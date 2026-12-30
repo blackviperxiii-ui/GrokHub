@@ -210,6 +210,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// Replace the streaming reply for one agent step with new `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. The page keeps the words and says so under
     /// them. `resuming`: it goes on by itself.
     Interrupted {
@@ -627,6 +632,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::TextReplace { step_id, text } => UiEvent::TextReplace { step_id, text },
         AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
@@ -2009,6 +2015,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::TextReplace { text, .. } => {
+                    // Defense in depth: replaces come from VisibleStep, but
+                    // still scrub so a host never paints a leaked monologue.
+                    let scrubbed = nyx_core::scrub_visible_assistant_text(text);
+                    reply_fold.replace(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and

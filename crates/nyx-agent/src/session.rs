@@ -242,6 +242,11 @@ impl ThoughtMarks {
                 self.tool(id, "");
             }
             crate::LoopEvent::DraftDropped => self.draft_dropped(),
+            crate::LoopEvent::TextReplace { text, .. } => {
+                if let Some(run) = &mut self.run {
+                    run.text = text.clone();
+                }
+            }
             crate::LoopEvent::Meter { .. } => self.end_step(),
             _ => {}
         }
@@ -2361,11 +2366,24 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                 if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
                     continue;
                 }
-                let text = if role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
-                } else {
-                    text
-                };
+                if role == "assistant" {
+                    let parts = nyx_core::scrub_leaked_assistant(&text);
+                    if parts.leaked && parts.answer.trim().is_empty() {
+                        if !parts.thought.trim().is_empty() {
+                            rows.push(ShownRow::Thought(parts.thought.into()));
+                        }
+                        continue;
+                    }
+                    let text = if parts.leaked {
+                        parts.answer
+                    } else {
+                        nyx_core::scrub_visible_assistant_text(&text)
+                    };
+                    if !text.trim().is_empty() {
+                        rows.push(ShownRow::Message { role, text });
+                    }
+                    continue;
+                }
                 if !text.trim().is_empty() {
                     rows.push(ShownRow::Message { role, text });
                 }
@@ -6127,6 +6145,129 @@ mod tests {
         assert_eq!(
             shown_pairs(&info).last().map(|(_, t)| t.as_str()),
             Some(INTERRUPTED_HERE)
+        );
+    }
+
+    const LEAK_FIXTURE: &str =
+        include_str!("../../nyx-core/testdata/visible_reply/reported_tuneup_monologue.txt");
+
+    #[test]
+    fn legacy_leaked_session_reads_as_thought_without_rewriting() {
+        let (_dir, _guard) = isolated("legacy-leak-read");
+        let id = "legacy-leak-read";
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("Check this PC and suggest a tune-up."), assistant(LEAK_FIXTURE)],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        let path = session_file(id).expect("session path");
+        let before = std::fs::read_to_string(&path).expect("session file");
+        assert!(
+            before.contains("This turn's required elements"),
+            "fixture must stay on disk: {before}"
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let assistants: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for phrase in [
+            "This turn's required elements",
+            "Let me call report_findings",
+            "Sentence 1:",
+        ] {
+            assert!(
+                assistants.iter().all(|t| !t.contains(phrase)),
+                "leaked phrase still visible: {phrase} in {assistants:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. })
+                    if text.contains("This turn's required elements")
+                        || text.contains("Draft:")
+            )),
+            "leak should remapped to thought: {rows:?}"
+        );
+        let after = std::fs::read_to_string(&path).expect("session file after read");
+        assert_eq!(before, after, "read-time filter must not rewrite the file");
+    }
+
+    #[test]
+    fn new_filtered_turn_reloads_clean_and_preserves_message_ids() {
+        let (_dir, _guard) = isolated("filtered-reload");
+        let id = "filtered-reload";
+        let clean = "I checked disk and memory; numbers were unavailable.";
+        record_turn_with(
+            id,
+            "/work",
+            "grok-4.7",
+            &[
+                user("Check this PC and suggest a tune-up."),
+                assistant(clean),
+            ],
+            &[thought(0, 0, "Draft: Count: ~60 words. Let me call report_findings.")],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        // m-0 = user, m-1 = assistant — same index scheme the UI uses.
+        append_reaction(id, &react("👍", 1_700_000_000_001, Some(1)), false).unwrap();
+        let info = load_session(id).unwrap();
+        let shown = shown_rows(&info);
+        let assistants: Vec<_> = shown
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec![clean.to_string()]);
+        assert!(
+            shown.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. }) if text.contains("Draft:")
+            )),
+            "{shown:?}"
+        );
+        assert!(
+            active_reactions(&info).contains_key("m-1"),
+            "reaction must stay keyed to assistant message id: {:?}",
+            active_reactions(&info)
+        );
+        let info2 = load_session(id).unwrap();
+        assert!(
+            active_reactions(&info2).contains_key("m-1"),
+            "reload must preserve message ids for reactions"
+        );
+        assert_eq!(
+            shown_rows(&info2)
+                .iter()
+                .filter_map(|row| match row {
+                    ShownRow::Message {
+                        role: "assistant",
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![clean]
         );
     }
 }

@@ -8,6 +8,7 @@ use super::events::{
     cabin_note, drop_failed_draft, drop_refused_draft, halted_everywhere, stop_for_halt,
     stop_with_note, take_steers,
 };
+use super::visible_stream;
 use super::{LoopEvent, LoopIn, StopReason};
 
 /// Outcome of handling a model reply that emitted no tool calls.
@@ -666,6 +667,16 @@ pub(super) fn handle_empty_reply(
             prepend_banner(history, on_event, &final_reply, banners.join("\n\n"));
         }
     }
+    visible_stream::polish_final_assistant(
+        input.conversation_id,
+        state.turns,
+        &state.last_tools,
+        kept.fresh.posted_findings(),
+        &mut state.visible_reply_recovery,
+        &mut final_reply,
+        history,
+        on_event,
+    );
     if input.depth == 0 && !drive_blocked && !final_reply.trim().is_empty() {
         crate::session_tools::complete_final_text_step(
             input.conversation_id,

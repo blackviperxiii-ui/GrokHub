@@ -12,6 +12,7 @@ mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod visible_stream;
 mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
@@ -326,6 +327,12 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// Replace the visible reply for `step_id` with `text` (often `""` after a
+    /// pre-tool leak). Does not drop prior attempts across tools.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. What was shown of it stays. `resuming`: the
     /// next free model goes on from there.
     Interrupted {
@@ -630,6 +637,8 @@ struct TurnState {
     /// Mid-turn project folder bind from [`crate::tools::project_folder`].
     /// Preview, prompt, checkpoints, tools, and verification use this when set.
     workspace_live: Option<std::path::PathBuf>,
+    /// One quiet reply-recovery status line already went out this turn.
+    visible_reply_recovery: bool,
 }
 
 impl TurnState {
@@ -791,6 +800,7 @@ impl TurnState {
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
             workspace_live: None,
+            visible_reply_recovery: false,
         }
     }
 }
@@ -1311,6 +1321,13 @@ fn run_turn(
             state.turns = state.turns.saturating_sub(1);
             continue;
         }
+        visible_stream::scrub_pretool_assistant(
+            input.conversation_id,
+            state.turns,
+            &state.last_tools,
+            &mut last_assistant,
+            history,
+        );
         let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
             match tool_exec::execute_tool_batch(
                 input,

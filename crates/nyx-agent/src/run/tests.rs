@@ -13978,18 +13978,345 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Second-time-bug rule (0.00092): verify `announced_not_done` guards every
 fn visible_reply(events: &[LoopEvent]) -> String {
     let mut fold = nyx_core::chat_view::ReplyAccum::new();
     for event in events {
         match event {
             LoopEvent::Text(text) => fold.push_text(text),
+            LoopEvent::TextReplace { text, .. } => fold.replace(text),
             LoopEvent::Tool { .. } => fold.saw_tool(),
             LoopEvent::DraftDropped => fold.drop_draft(),
             _ => {}
         }
     }
     fold.text().to_string()
+}
+
+const TUNEUP_MONOLOGUE: &str =
+    include_str!("../../../nyx-core/testdata/visible_reply/reported_tuneup_monologue.txt");
+
+fn banned_visible_text(events: &[LoopEvent]) -> Vec<&'static str> {
+    const BANNED: &[&str] = &[
+        "This turn's required elements",
+        "Now the reply per the turn's style",
+        "Count: ~60 words",
+        "Sentence 1:",
+        "the chip instruction says",
+        "Let me call report_findings",
+    ];
+    let mut out = Vec::new();
+    for event in events {
+        let LoopEvent::Text(text) = event else {
+            continue;
+        };
+        for phrase in BANNED {
+            if text.contains(phrase) {
+                out.push(*phrase);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn reported_monologue_before_report_findings_never_streams() {
+    let dir = workspace("visible-reply-rf");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = Script {
+        turns: Mutex::new(vec![ScriptTurn {
+            text: TUNEUP_MONOLOGUE.to_string(),
+            calls: vec![call(
+                "rf1",
+                "report_findings",
+                r#"{"findings":[{"severity":"info","text":"ok"}]}"#,
+            )],
+            usage: Usage::default(),
+            truncated: false,
+        }]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "banned phrases in Text events: {:?}",
+        banned_visible_text(&events)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_multistep_monologue_stays_in_activity() {
+    let dir = workspace("visible-reply-split");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let mid = TUNEUP_MONOLOGUE.len() / 2;
+    let mid = TUNEUP_MONOLOGUE
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| i >= mid)
+        .unwrap_or(mid);
+    let chunk_a = &TUNEUP_MONOLOGUE[..mid];
+    let chunk_b = &TUNEUP_MONOLOGUE[mid..];
+    let script = Script {
+        turns: Mutex::new(vec![
+            text_and_call(
+                chunk_a,
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            ),
+            text_and_call(
+                chunk_b,
+                "report_findings",
+                r#"{"findings":[{"severity":"info","text":"ok"}]}"#,
+            ),
+            ScriptTurn::text(
+                "I checked disk and memory; numbers were unavailable. I'd take a restore point first, then Disk Cleanup if you want.",
+            ),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (_, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Thought(Thought { text: t, .. })
+                if t.contains("This turn's required elements")
+                    || t.contains("Let me call report_findings")
+                    || t.contains("Draft:")
+        )),
+        "monologue should land in thought: {events:?}"
+    );
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("restore point") || reply.contains("Disk Cleanup"),
+        "clean final reply missing: {reply:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_untagged_monologue_gets_one_quiet_recovery() {
+    let dir = workspace("visible-reply-recover");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[TUNEUP_MONOLOGUE]);
+    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let recovery = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS) => Some(()),
+            _ => None,
+        })
+        .count();
+    assert_eq!(recovery, 1, "{events:?}");
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct FailAfterLeak;
+
+impl ModelClient for FailAfterLeak {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        sink(StreamEvent::TextDelta(TUNEUP_MONOLOGUE.to_string()));
+        Err(ClientError::Server {
+            status: 503,
+            message: "busy".into(),
+            retry_after_secs: Some(1),
+        })
+    }
+}
+
+#[test]
+fn interrupted_and_failover_partials_are_filtered() {
+    let dir = workspace("visible-reply-partial");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let (_, history, events) = run_with(
+        &FailAfterLeak,
+        &dir,
+        1,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let stored = input_text(&history);
+    for phrase in [
+        "This turn's required elements",
+        "Let me call report_findings",
+    ] {
+        assert!(!stored.contains(phrase), "{stored}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_preopened_thinking_and_harmony_never_stream_as_answer() {
+    let dir = workspace("visible-reply-local-tags");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[
+        "<think>Plan the tune-up. Draft: Count: ~60 words.</think>Disk checks look fine.",
+        "<|channel|>analysis<|message|>Let me call report_findings.<|end|><|channel|>final<|message|>Memory is healthy.",
+    ]);
+    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("Disk checks look fine") || reply.contains("Memory is healthy"),
+        "{reply}"
+    );
+    assert!(!reply.contains("Draft:"), "{reply}");
+    assert!(!reply.contains("Let me call report_findings"), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_written_tool_calls_still_execute_once() {
+    let dir = workspace("visible-reply-local-tools");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = Script {
+        turns: Mutex::new(vec![
+            text_and_call(
+                TUNEUP_MONOLOGUE,
+                "read_file",
+                r#"{"target_file":"probe.txt"}"#,
+            ),
+            ScriptTurn::text("probe.txt has 3 lines."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (_, history, events) = run(&script, &dir, 6, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let reads = history
+        .iter()
+        .filter(|item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"))
+        .count();
+    assert_eq!(reads, 1, "tool must run once: {history:?}");
+    assert_eq!(visible_reply(&events), "probe.txt has 3 lines.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Provider-shaped stream: reasoning deltas first, then ordinary content that
+/// may still carry an untagged monologue (OpenRouter / OpenAI / Anthropic /
+/// llama.cpp all land here after their parsers).
+struct ProviderShaped {
+    reasoning: &'static str,
+    content: &'static str,
+}
+
+impl ModelClient for ProviderShaped {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        sink(StreamEvent::ReasoningDelta(self.reasoning.into()));
+        sink(StreamEvent::TextDelta(self.content.into()));
+        Ok(crate::TurnOutput {
+            text: self.content.into(),
+            reasoning: self.reasoning.into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn providers_keep_reasoning_separate_and_filter_content_leaks() {
+    for (label, reasoning, content, expect_reply) in [
+        (
+            "openrouter_reasoning_content",
+            "Look at disk first.",
+            TUNEUP_MONOLOGUE,
+            None,
+        ),
+        (
+            "openai_reasoning",
+            "Rank the fixes.",
+            "I'll draft the reply. Count: ~60 words. Sentence 1: Hello. Final reply: Disk is fine.",
+            Some("Disk is fine."),
+        ),
+        (
+            "anthropic_thinking_delta",
+            "Check memory next.",
+            "<thinking>Plan tools. Let me call report_findings.</thinking>Memory looks fine.",
+            Some("Memory looks fine."),
+        ),
+        (
+            "llamacpp_reasoning_content",
+            "Prefer restore point.",
+            "Memory looks fine.",
+            Some("Memory looks fine."),
+        ),
+    ] {
+        let dir = workspace(&format!("visible-reply-provider-{label}"));
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let client = ProviderShaped { reasoning, content };
+        let (_, _, events) = run_with(
+            &client,
+            &dir,
+            4,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert!(
+            banned_visible_text(&events).is_empty(),
+            "{label}: {:?}",
+            banned_visible_text(&events)
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                LoopEvent::Thought(Thought { text, .. }) if text.contains(reasoning)
+            )),
+            "{label}: reasoning missing from thoughts: {events:?}"
+        );
+        let reply = visible_reply(&events);
+        match expect_reply {
+            Some(want) => assert!(
+                reply.contains(want),
+                "{label}: expected {want:?} in {reply:?}"
+            ),
+            None => assert!(
+                reply.is_empty()
+                    || reply.contains(nyx_core::REPLY_RECOVERY_STATUS)
+                    || reply.contains(nyx_core::FINDINGS_POINT_STATUS),
+                "{label}: full monologue must not be the reply: {reply:?}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn note_bodies(items: &[InputItem]) -> Vec<String> {

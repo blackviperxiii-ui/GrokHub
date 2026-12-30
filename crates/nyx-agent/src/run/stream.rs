@@ -5,11 +5,14 @@ use crate::{
     CancelToken, ClientError, ContentPart, FunctionCall, InputItem, StreamEvent, TurnOutput,
 };
 
+use nyx_core::StepMeta;
+
 use super::compact::{run_compact_pass, CompactPass};
 use super::events::{
     cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id,
 };
 use super::prepare::PreparedRequest;
+use super::visible_stream::{self, VisibleStep};
 use super::{
     strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
     BAD_ARGS_TOOL, BUSY_GAVE_UP, INTERRUPTED, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT,
@@ -182,6 +185,7 @@ fn emit_content_delta(
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
+    visible: &mut VisibleStep,
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     emit_think_tag_out(
@@ -190,6 +194,7 @@ fn emit_content_delta(
         shown,
         held_text,
         hold_stream,
+        visible,
         on_event,
     );
 }
@@ -200,6 +205,7 @@ fn emit_think_tag_out(
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
+    visible: &mut VisibleStep,
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     if !out.thought.is_empty() {
@@ -208,15 +214,46 @@ fn emit_think_tag_out(
     if out.body.is_empty() {
         return;
     }
-    let visible = tool_tags.feed(&out.body);
-    if visible.is_empty() {
+    let body = tool_tags.feed(&out.body);
+    if body.is_empty() {
         return;
     }
-    shown.push_str(&visible);
+    shown.push_str(&body);
     if hold_stream {
-        held_text.push_str(&visible);
+        held_text.push_str(&body);
     } else {
-        on_event(LoopEvent::Text(visible));
+        visible.push_body(&body, on_event);
+    }
+}
+
+fn flush_held_through_visible(
+    held_text: &mut String,
+    visible: &mut VisibleStep,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let body = std::mem::take(held_text);
+    if body.is_empty() {
+        return;
+    }
+    visible.push_body(&body, on_event);
+}
+
+fn emit_piped_tail(
+    tail: &str,
+    shown: &mut String,
+    held_text: &mut String,
+    hold_stream: bool,
+    visible: &mut VisibleStep,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if tail.is_empty() {
+        return;
+    }
+    shown.push_str(tail);
+    if hold_stream {
+        held_text.push_str(tail);
+    } else {
+        visible.push_body(tail, on_event);
     }
 }
 
@@ -289,6 +326,7 @@ pub(super) fn stream_and_decode_step(
     // What the chat showed of this reply, kept if the reply fails partway.
     let mut shown = String::new();
     let mut held_text = String::new();
+    let mut visible = VisibleStep::new(input.conversation_id, state.turns, &prepared.req.tools);
     let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
     // Local and compatible models put their thinking in content; fold it into the
     // Thought panel even when the tags split across chunks or never close.
@@ -311,6 +349,7 @@ pub(super) fn stream_and_decode_step(
                     &mut shown,
                     &mut held_text,
                     prepared.hold_stream,
+                    &mut visible,
                     &mut *on_event,
                 );
             }
@@ -335,6 +374,7 @@ pub(super) fn stream_and_decode_step(
                 held_text.clear();
                 tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
                 think_tags = nyx_core::ThinkTagFold::new();
+                visible.reset(input.conversation_id, state.turns, &prepared.req.tools);
                 if showed {
                     on_event(LoopEvent::DraftDropped);
                 }
@@ -352,19 +392,20 @@ pub(super) fn stream_and_decode_step(
         &mut shown,
         &mut held_text,
         prepared.hold_stream,
+        &mut visible,
         &mut *on_event,
     );
     let tag_tail = tool_tags.finish();
-    if !tag_tail.is_empty() {
-        shown.push_str(&tag_tail);
-        if prepared.hold_stream {
-            held_text.push_str(&tag_tail);
-        } else {
-            on_event(LoopEvent::Text(tag_tail));
-        }
-    }
-    if prepared.hold_stream && !held_text.is_empty() {
-        on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
+    emit_piped_tail(
+        &tag_tail,
+        &mut shown,
+        &mut held_text,
+        prepared.hold_stream,
+        &mut visible,
+        &mut *on_event,
+    );
+    if prepared.hold_stream {
+        flush_held_through_visible(&mut held_text, &mut visible, &mut *on_event);
     }
     // The stored request this reply came from, for its calls' safety events.
     let turn_request = crate::harness::replay::last_request();
@@ -473,10 +514,19 @@ pub(super) fn stream_and_decode_step(
             // A reply cut off partway stays as the chat showed it, so the
             // next turn knows what was already said.
             if !shown.trim().is_empty() {
-                history.push(InputItem::Message {
-                    role: "assistant".into(),
-                    content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(&shown))],
-                });
+                let meta = StepMeta {
+                    turn_id: input.conversation_id.to_string(),
+                    step_id: visible_stream::step_id(input.conversation_id, state.turns),
+                    role: nyx_core::StepRole::Interrupted,
+                    offered_tools: visible_stream::offered_tool_names(&state.last_tools),
+                    ..StepMeta::default()
+                };
+                if let Some(text) = visible_stream::assistant_history_text(&shown, &meta) {
+                    history.push(InputItem::Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::InputText(text)],
+                    });
+                }
             }
             // A free model that stopped partway: the next free one goes on
             // from the words already shown, once a turn.
@@ -550,7 +600,7 @@ pub(super) fn stream_and_decode_step(
     state.usage.add(&turn.usage);
     emit_usage(on_event, &state.usage, history, input.context_length);
     // Close-check reads this after the reply is stored on the history.
-    let last_assistant = turn.text.clone();
+    let mut last_assistant = turn.text.clone();
     for url in &turn.sources {
         if !state.cited.contains(url) {
             state.cited.push(url.clone());
@@ -595,14 +645,18 @@ pub(super) fn stream_and_decode_step(
         && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
-        // Strip Hermes `<think>` (and THINKING:) so stored assistant text
-        // never paints raw tags; the panel already got them as Thoughts.
-        let text = nyx_core::collapse_exact_repeat(&nyx_core::strip_known_prompt_echo(
-            &nyx_core::strip_thinking(&nyx_core::tool_tags::strip_tool_tags(
-                &nyx_core::strip_turn_labels(&turn.text),
-            )),
-        ));
-        if !text.is_empty() {
+        let save_meta = StepMeta {
+            turn_id: input.conversation_id.to_string(),
+            step_id: visible_stream::step_id(input.conversation_id, state.turns),
+            role: if prepared.req.tools.is_empty() {
+                nyx_core::StepRole::Final
+            } else {
+                nyx_core::StepRole::PreTool
+            },
+            offered_tools: visible_stream::offered_tool_names(&prepared.req.tools),
+            ..StepMeta::default()
+        };
+        if let Some(text) = visible_stream::assistant_history_text(&turn.text, &save_meta) {
             history.push(InputItem::Message {
                 role: "assistant".into(),
                 content: vec![ContentPart::InputText(text)],
@@ -724,6 +778,31 @@ pub(super) fn stream_and_decode_step(
                 }
             }
         }
+    }
+
+    let mut visible_parts = visible.finish(!turn.calls.is_empty(), false, &mut *on_event);
+    // Terminal leak with no clean answer: one quiet recovery now, before
+    // finalize gates can drop or retry the raw monologue.
+    if visible_parts.leaked && visible_parts.answer.trim().is_empty() && turn.calls.is_empty() {
+        let status = nyx_core::REPLY_RECOVERY_STATUS;
+        on_event(LoopEvent::Text(status.to_string()));
+        visible_parts.answer = status.to_string();
+        last_assistant = status.to_string();
+        // History may still hold the raw row; replace with the status.
+        if let Some(idx) = history.iter().rposition(|item| {
+            matches!(item, InputItem::Message { role, .. } if role == "assistant")
+        }) {
+            if let InputItem::Message { content, .. } = &mut history[idx] {
+                *content = vec![ContentPart::InputText(status.to_string())];
+            }
+        } else {
+            history.push(InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText(status.to_string())],
+            });
+        }
+    } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
+        last_assistant = visible_parts.answer;
     }
 
     StepOutcome::Ready {
