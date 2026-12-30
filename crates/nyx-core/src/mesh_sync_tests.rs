@@ -339,7 +339,36 @@ impl PeerLink for Direct<'_> {
         let report = apply_page(&self.peer.store, &self.peer.dir, &page.delta, self.now)?;
         self.pushed.push(page.delta.clone());
         Ok(PushReceipt {
-            missing_blobs: report.missing_blobs,
+            missing_blobs: report
+                .missing_blobs
+                .into_iter()
+                .map(|sha| {
+                    let (offset, bitmap) = mesh_chat::pending_blob_hashes(&self.peer.dir)
+                        .into_iter()
+                        .find(|h| h == &sha)
+                        .map(|_| {
+                            let len = mesh_chat::partial_blob_len(&self.peer.dir, &sha);
+                            // Prefer bitmap resume when present.
+                            if let Some(manifest) =
+                                crate::mesh_blob_index::load_manifest(&self.peer.dir, &sha)
+                            {
+                                crate::mesh_blob_index::resume_offset(
+                                    &self.peer.dir,
+                                    &sha,
+                                    manifest.total_size,
+                                )
+                            } else {
+                                (len, None)
+                            }
+                        })
+                        .unwrap_or((0, None));
+                    MissingBlob {
+                        sha256: sha,
+                        offset,
+                        bitmap,
+                    }
+                })
+                .collect(),
         })
     }
 
@@ -1487,5 +1516,201 @@ fn regular_chat_titled_main_and_legacy_store_still_sync() {
     assert_eq!(
         b.read_chat_texts("shell-named-main")[0],
         "titled main still syncs"
+    );
+}
+
+#[test]
+fn sync_blob_fsync_once_on_finalize() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-fsync",
+        "Fsync",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "there", 1100)],
+    );
+    let payload = vec![7u8; mesh_chat::BLOB_CHUNK_BYTES + 50];
+    a.write_attach("shell-fsync", "chunk.bin", &payload);
+    let sha = mesh_chat::sha256_bytes(&payload);
+
+    let b = Device::new("b");
+    mesh_chat::add_pending_attachment(
+        &b.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-fsync".into(),
+            name: "chunk.bin".into(),
+            sha256: sha.clone(),
+            size: payload.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+
+    crate::mesh_blob_index::reset_blob_io_counters();
+    let chunk0 = mesh_chat::read_local_blob_chunk(&a.dir, &sha, 0, mesh_chat::BLOB_CHUNK_BYTES)
+        .unwrap()
+        .unwrap();
+    let (done0, _) = apply_blob_chunk(&b.dir, &chunk0).unwrap();
+    assert!(!done0);
+    assert_eq!(
+        crate::mesh_blob_index::blob_fsyncs(),
+        0,
+        "no fsync until finalize"
+    );
+
+    let chunk1 = mesh_chat::read_local_blob_chunk(
+        &a.dir,
+        &sha,
+        mesh_chat::BLOB_CHUNK_BYTES as u64,
+        mesh_chat::BLOB_CHUNK_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    let (done1, written) = apply_blob_chunk(&b.dir, &chunk1).unwrap();
+    assert!(done1);
+    assert_eq!(written, 1);
+    assert_eq!(
+        crate::mesh_blob_index::blob_fsyncs(),
+        1,
+        "exactly one fsync on finalize"
+    );
+    assert_eq!(
+        b.read_attach("shell-fsync", "chunk.bin").unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn sync_lazy_blob_downloads_on_open() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-lazy",
+        "Lazy",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("attach later", "ok", 1100)],
+    );
+    // Larger than 1 MiB auto-pull threshold but under 8 MiB cap.
+    let big = vec![3u8; (crate::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES as usize) + 64];
+    a.write_attach("shell-lazy", "big.bin", &big);
+    let sha = mesh_chat::sha256_bytes(&big);
+
+    let b = Device::new("b");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    // Metadata present; bytes deferred.
+    assert!(mesh_chat::session_path(&b.dir, "shell-lazy").exists());
+    assert!(b.read_attach("shell-lazy", "big.bin").is_none());
+    assert!(mesh_chat::lazy_blob_waiting(&b.dir, &sha));
+    assert!(
+        !mesh_chat::pending_blob_hashes(&b.dir).contains(&sha),
+        "auto pull skips lazy blobs"
+    );
+
+    mesh_chat::request_blob_download(&b.dir, &sha).unwrap();
+    assert!(mesh_chat::pending_blob_hashes_filtered(&b.dir, false).contains(&sha));
+    cur.sync(&b, &a, now);
+    assert_eq!(b.read_attach("shell-lazy", "big.bin").unwrap(), big);
+}
+
+#[test]
+fn sync_blob_push_resumes_from_receiver_offset() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let mut cur = Cursors::default();
+    a.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("x", "y", 1100)],
+    );
+    let payload = vec![5u8; mesh_chat::BLOB_CHUNK_BYTES + 80];
+    a.write_attach("shell-resume", "r.bin", &payload);
+    let sha = mesh_chat::sha256_bytes(&payload);
+
+    // First sync: transfer metadata + start blob, then drop mid-blob.
+    let mut link = Direct::to(&a, now);
+    link.fail_after_blob_pulls = Some(1);
+    let _ = cur.sync_over(&b, &a, &mut link, PAGE_BYTES);
+    let partial = mesh_chat::partial_blob_len(&b.dir, &sha);
+    assert!(partial > 0 && partial < payload.len() as u64);
+
+    // Resume completes from receiver offset.
+    cur.sync(&b, &a, now);
+    assert_eq!(b.read_attach("shell-resume", "r.bin").unwrap(), payload);
+}
+
+#[test]
+fn sync_pass_single_amr_backup_and_single_fts_update() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Seed enough AMR + chat pages that a sync crosses multiple apply_page calls.
+    for i in 0..12 {
+        a.remember(
+            &format!("fact-backup-{i}"),
+            &format!("memory row {i} with enough text"),
+            "2026-12-01T00:00:00Z",
+        );
+    }
+    for i in 0..8 {
+        a.write_chat(
+            &format!("shell-page-{i}"),
+            &format!("Page {i}"),
+            1000 + i as u64,
+            "/home/user/a",
+            false,
+            0,
+            &[(
+                &format!("turn {i}"),
+                &format!("body for search index {i}"),
+                1100 + i as u64,
+            )],
+        );
+    }
+    // Priming sync so B has state (future merges create backups).
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    for i in 12..24 {
+        a.remember(
+            &format!("fact-backup-{i}"),
+            &format!("second wave {i}"),
+            "2026-12-01T01:00:00Z",
+        );
+    }
+    for i in 0..8 {
+        a.append_chat_turn(
+            &format!("shell-page-{i}"),
+            &format!("more {i}"),
+            &format!("extra searchable {i}"),
+            2000 + i as u64,
+        );
+    }
+
+    crate::mesh_sync_pass::reset_pass_counters();
+    let mut link = Direct::to(&a, now);
+    // Tiny pages force many pull iterations within one sync_with_peer.
+    cur.sync_over(&b, &a, &mut link, 4 * 1024).unwrap();
+    assert!(
+        crate::mesh_sync_pass::amr_backup_count() <= 1,
+        "at most one AMR backup per pass, got {}",
+        crate::mesh_sync_pass::amr_backup_count()
+    );
+    assert!(
+        crate::mesh_sync_pass::fts_update_count() <= 1,
+        "at most one FTS update per pass, got {}",
+        crate::mesh_sync_pass::fts_update_count()
     );
 }
