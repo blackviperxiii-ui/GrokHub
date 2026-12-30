@@ -432,6 +432,7 @@ fn files_on_this_pc_are_listed_but_never_preselected() {
         source: Source::Ollama,
         sha256: None,
         blocked: None,
+        vision: false,
     }];
     let picker = picker(
         &m.profile(),
