@@ -152,6 +152,99 @@ impl JsonSocket {
     }
 }
 
+const MAX_CAMERA_TOKEN_BYTES: usize = 4096;
+
+/// Redacted chamber-camera session token returned by stock Creality OS
+/// `{"method":"get","params":{"getToken":1}}`.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CameraToken(String);
+
+impl CameraToken {
+    pub(super) fn new(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_CAMERA_TOKEN_BYTES
+            || trimmed.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self(trimmed.to_string()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for CameraToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CameraToken([redacted])")
+    }
+}
+
+/// Ask a stock Creality OS WebSocket for its read-only camera token.
+pub(super) fn camera_token(ip: IpAddr, port: u16) -> Option<CameraToken> {
+    if !crate::print_alerts::is_lan_ip(&ip) {
+        return None;
+    }
+    let mut socket = JsonSocket::open(ip, port).ok()?;
+    let sent = socket.send(&json!({"method": "get", "params": {"getToken": 1}}));
+    if sent.is_err() {
+        socket.close();
+        return None;
+    }
+    let until = Instant::now() + REPLY;
+    let mut found = None;
+    while Instant::now() < until {
+        let Ok(Some(frame)) = socket.next(until) else {
+            break;
+        };
+        if let Some(token) = extract_token(&frame) {
+            found = Some(token);
+            break;
+        }
+        if is_empty_token_reply(&frame) {
+            break;
+        }
+    }
+    socket.close();
+    found
+}
+
+fn extract_token(frame: &Map<String, Value>) -> Option<CameraToken> {
+    for key in ["token", "retToken", "getToken"] {
+        if let Some(token) = frame
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(CameraToken::new)
+        {
+            return Some(token);
+        }
+    }
+    for container in ["getToken", "params", "result", "data"] {
+        if let Some(token) = frame
+            .get(container)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("token"))
+            .and_then(Value::as_str)
+            .and_then(CameraToken::new)
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn is_empty_token_reply(frame: &Map<String, Value>) -> bool {
+    ["token", "retToken", "getToken"]
+        .iter()
+        .any(|key| match frame.get(*key) {
+            Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        })
+}
+
 /// What [`Session::history`] heard.
 pub(super) struct Remembered {
     pub jobs: Vec<Value>,
@@ -453,5 +546,92 @@ fn telemetry(state: &Map<String, Value>, fault: Option<String>) -> Telemetry {
             .map(str::to_string),
         nozzle_material_status: n("nozzleMaterailStatus").map(|v| v as i64),
         ..Telemetry::new(job)
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn stock_extract_token_shapes() {
+        assert_eq!(
+            extract_token(&map(json!({"token": "tok-a"})))
+                .unwrap()
+                .as_str(),
+            "tok-a"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"retToken": "  tok-b  "})))
+                .unwrap()
+                .as_str(),
+            "tok-b"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"getToken": "tok-c"})))
+                .unwrap()
+                .as_str(),
+            "tok-c"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"params": {"token": "tok-d"}})))
+                .unwrap()
+                .as_str(),
+            "tok-d"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"getToken": {"token": "tok-e"}})))
+                .unwrap()
+                .as_str(),
+            "tok-e"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"result": {"token": "tok-f"}})))
+                .unwrap()
+                .as_str(),
+            "tok-f"
+        );
+        assert_eq!(
+            extract_token(&map(json!({"data": {"token": "tok-g"}})))
+                .unwrap()
+                .as_str(),
+            "tok-g"
+        );
+        assert!(extract_token(&map(json!({"getToken": 1}))).is_none());
+        assert!(!is_empty_token_reply(&map(json!({"getToken": 1}))));
+        assert!(is_empty_token_reply(&map(json!({"token": null}))));
+        assert!(is_empty_token_reply(&map(json!({"token": "   "}))));
+        assert!(extract_token(&map(json!({"token": ""}))).is_none());
+        assert!(extract_token(&map(json!({"token": "bad\ntok"}))).is_none());
+        assert!(extract_token(&map(json!({"token": "x".repeat(4097)}))).is_none());
+        assert!(!format!("{:?}", CameraToken::new("secret-tok").unwrap()).contains("secret-tok"));
+
+        // Verify camera_token skips unrelated status frames before returning the token.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let Message::Text(req) = ws.read().unwrap() else {
+                panic!("expected text getToken request");
+            };
+            let parsed: Value = serde_json::from_str(req.as_str()).unwrap();
+            assert_eq!(parsed, json!({"method": "get", "params": {"getToken": 1}}));
+            ws.send(Message::text(r#"{"nozzleTemp":25,"state":0}"#))
+                .unwrap();
+            ws.send(Message::text(r#"{"ModeCode":"heart_beat"}"#))
+                .unwrap();
+            ws.send(Message::text(r#"{"retToken":"tok-after-status"}"#))
+                .unwrap();
+        });
+        let found = camera_token("127.0.0.1".parse().unwrap(), port).unwrap();
+        server.join().unwrap();
+        assert_eq!(found.as_str(), "tok-after-status");
+        assert!(camera_token("8.8.8.8".parse().unwrap(), port).is_none());
     }
 }
