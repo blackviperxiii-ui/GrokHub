@@ -808,7 +808,10 @@ describe("Home", () => {
     render(<Home {...go} remote={false} />);
     expect(await screen.findByText(followUp.line)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Plan it" }));
-    expect(go.onAskNow).toHaveBeenCalledWith(followUp.prompt);
+    expect(go.onAskNow).toHaveBeenCalledWith(followUp.prompt, {
+      planOrigin: "nyx",
+      planTrigger: "follow_up",
+    });
     expect(go.onOpen).not.toHaveBeenCalled();
   });
 

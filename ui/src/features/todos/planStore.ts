@@ -109,6 +109,7 @@ export function publishLiveTodos(
 ): void {
   if (!conversationId) return;
   if (!isUserVisibleOrigin(meta)) return;
+  if (meta && meta.conversationId && meta.conversationId !== conversationId) return;
   if (meta && (meta.state === "retired" || meta.state === "dismissed")) {
     recordDismissedId(conversationId, meta.planId);
     const current = snapshots.get(conversationId);
@@ -164,18 +165,25 @@ export function publishPolledTodos(
 ): void {
   if (!conversationId) return;
   if (!isUserVisibleOrigin(meta)) return;
+  if (meta && meta.conversationId && meta.conversationId !== conversationId) return;
   const currentLive = liveSeqs.get(conversationId) ?? 0;
   // Drop stale polls that started before a live event or manual toggle landed.
   if (pollToken < currentLive) return;
   const current = snapshots.get(conversationId);
   if (meta && current?.meta && meta.revision < current.meta.revision) return;
   const deduped = dedupeTodos(todos);
+  // Fresh empty poll with no backing user plan clears any prior chat plan snapshot.
+  if (!meta && deduped.length === 0) {
+    if (current) {
+      snapshots.delete(conversationId);
+      notify();
+    }
+    return;
+  }
   const planId = planKeyFor(conversationId, deduped, meta);
   if (meta?.planId && isDismissedId(conversationId, meta.planId)) return;
   const dismissed = Boolean(current?.dismissed && current.planId === planId);
   if (dismissed && deduped.every((t) => t.status === "completed")) return;
-  // If we have an identical empty snapshot already, avoid churning listeners.
-  if (!current && deduped.length === 0) return;
   const revision = Math.max(current?.revision ?? 0, meta?.revision ?? 0);
   snapshots.set(conversationId, {
     conversationId,
@@ -214,16 +222,24 @@ export function publishManualToggle(conversationId: string, todos: readonly Todo
 
 /** Dismiss a completed plan so Plan and Objectives hide together and late
  * events for that `planId` cannot revive it. */
-export function dismissPlan(conversationId: string, planId?: string): void {
+export function dismissPlan(conversationId: string, planId?: string, meta?: PlanMeta | null): void {
   if (!conversationId) return;
   const current = snapshots.get(conversationId);
-  const id = planId || current?.planId;
+  const id = meta?.planId || planId || current?.planId;
   if (id) recordDismissedId(conversationId, id);
-  if (current) {
+  if (current || meta) {
+    const revision = Math.max((current?.revision ?? 0) + 1, meta?.revision ?? 0);
     snapshots.set(conversationId, {
-      ...current,
-      revision: current.revision + 1,
-      meta: current.meta ? { ...current.meta, state: "dismissed", revision: current.revision + 1 } : null,
+      conversationId,
+      planId: id || "",
+      runId: meta?.activeRunId || meta?.runId || current?.runId || "",
+      todos: current?.todos ?? [],
+      revision,
+      meta: meta
+        ? { ...meta, state: "dismissed", revision }
+        : current?.meta
+          ? { ...current.meta, state: "dismissed", revision }
+          : null,
       dismissed: true,
     });
     nextLiveSeq(conversationId);

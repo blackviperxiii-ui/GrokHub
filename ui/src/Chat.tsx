@@ -52,6 +52,7 @@ import {
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
+  sessionMarkPlanDone,
   sideChat,
   steerChat,
   tellMain,
@@ -59,6 +60,7 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type SendChatPlanCtx,
   type ThoughtSource,
   type ElicitAction,
   type ImagineKind,
@@ -122,14 +124,26 @@ import { ActivePrintCard, useActivePrints } from "./features/print-lab/ActivePri
 import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
-import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import {
+  ChatPlanSummary,
+  RailTodoPlan,
+  TodoPlan,
+  summarizeTodos,
+} from "./features/todos/TodoPlan";
 import {
   beginPlanPoll,
+  dismissPlan,
   publishLiveTodos,
   publishManualToggle,
   publishPolledTodos,
   usePlanSnapshot,
 } from "./features/todos/planStore";
+import {
+  isPlanSummaryState,
+  planDoneLabel,
+  planStoppedLabel,
+  shouldShowPlanInChat,
+} from "./features/todos/planVisibility";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
@@ -401,6 +415,8 @@ export interface Prefill {
   /** The start of a message the person finishes: the cursor goes after it,
    * and sending it counts as typed (Queue mode holds it like any other). */
   focus?: boolean;
+  planOrigin?: SendChatPlanCtx["planOrigin"];
+  planTrigger?: SendChatPlanCtx["planTrigger"];
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -423,10 +439,19 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** An embedded chat, before its first message. No page embeds one now. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-/** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
+/** Harness steering, compaction artifacts, and discarded stubs never become chat bubbles. */
 function hideHarnessLine(role: string, text: string): boolean {
   const t = text.trimStart();
   if (t.startsWith("<cabin-note>") || t.startsWith("<background-notice>")) return true;
+  if (
+    t.startsWith("This session is being continued from a previous conversation") ||
+    t.startsWith("<harness_ledger>") ||
+    t.startsWith("<standing_rules>") ||
+    t.startsWith("<conversation_summary>") ||
+    t.startsWith("<prior_conversation_summary>")
+  ) {
+    return true;
+  }
   if (role === "assistant" && text.trim() === "(previous attempt discarded)") return true;
   return false;
 }
@@ -437,21 +462,79 @@ const BLOCKED_TELL_USER =
 const FRIENDLY_BLOCKED =
   "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
 
+/** Strip compaction artifact blocks that leaked into assistant prose. */
+function stripCompactionArtifacts(text: string): string {
+  const tags: Array<[string, string]> = [
+    ["<harness_ledger>", "</harness_ledger>"],
+    ["<standing_rules>", "</standing_rules>"],
+    ["<conversation_summary>", "</conversation_summary>"],
+    ["<prior_conversation_summary>", "</prior_conversation_summary>"],
+  ];
+  const preamble = "This session is being continued from a previous conversation";
+  let rest = text;
+  let out = "";
+  while (rest.length > 0) {
+    const preambleAt = rest.indexOf(preamble);
+    let nextTagAt = -1;
+    let nextClose = "";
+    for (const [open, close] of tags) {
+      const at = rest.indexOf(open);
+      if (at >= 0 && (nextTagAt < 0 || at < nextTagAt)) {
+        nextTagAt = at;
+        nextClose = close;
+      }
+    }
+    let cutAt = -1;
+    let kind: "preamble" | "tag" | null = null;
+    if (preambleAt >= 0 && (nextTagAt < 0 || preambleAt <= nextTagAt)) {
+      cutAt = preambleAt;
+      kind = "preamble";
+    } else if (nextTagAt >= 0) {
+      cutAt = nextTagAt;
+      kind = "tag";
+    }
+    if (kind == null || cutAt < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, cutAt);
+    const after = rest.slice(cutAt);
+    if (kind === "preamble") {
+      const afterPreamble = after.slice(preamble.length);
+      const sumAt = afterPreamble.indexOf("<conversation_summary>");
+      if (sumAt >= 0) {
+        const fromSum = afterPreamble.slice(sumAt);
+        const end = fromSum.indexOf("</conversation_summary>");
+        if (end < 0) break;
+        rest = fromSum.slice(end + "</conversation_summary>".length).replace(/^[\r\n]+/, "");
+      } else {
+        rest = afterPreamble.replace(/^[\r\n ]+/, "");
+      }
+      continue;
+    }
+    const end = after.indexOf(nextClose);
+    if (end < 0) break;
+    rest = after.slice(end + nextClose.length).replace(/^[\r\n]+/, "");
+  }
+  return out.trim();
+}
+
 /** Raw MCP ids in assistant prose read as plain words; harness Blocked lines become a friendly note. */
 function scrubAssistantText(text: string): string {
-  if (text.includes(BLOCKED_TELL_USER)) {
-    const trimmed = text.trim();
+  let next = stripCompactionArtifacts(text);
+  if (next.includes(BLOCKED_TELL_USER)) {
+    const trimmed = next.trim();
     if (trimmed.startsWith("Blocked after") || trimmed.includes("Blocked after stall recovery")) {
       return FRIENDLY_BLOCKED;
     }
-    const kept = text
+    const kept = next
       .split("\n")
       .filter((line) => !line.includes(BLOCKED_TELL_USER))
       .join("\n")
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return text.replace(
+  return next.replace(
     /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
     (id) => {
       const parts = id.split("__");
@@ -1551,8 +1634,26 @@ function ChatInner({
   const planSnapshot = usePlanSnapshot(conversationId);
   const [boardSent, setBoardSent] = useState<string | null>(null);
   const [pillOpen, setPillOpen] = useState(false);
-  const activeTodos = planSnapshot && !planSnapshot.dismissed ? planSnapshot.todos : [];
+  const [planHidden, setPlanHidden] = useState(false);
+  const [planMarkError, setPlanMarkError] = useState<string | null>(null);
+  const livePlanRevision = useRef(0);
+  const todosLoadGen = useRef(0);
+  const activePlan = planSnapshot && !planSnapshot.dismissed ? planSnapshot.meta ?? undefined : undefined;
+  const showChatPlan = shouldShowPlanInChat({
+    plan: activePlan,
+    conversationId,
+    viewingConversationId: conversationId,
+    hidden: planHidden,
+  });
+  const activeTodos = showChatPlan && planSnapshot ? planSnapshot.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
+  const planSummaryLabel =
+    activePlan?.state === "completed"
+      ? planDoneLabel(activeTodos)
+      : activePlan?.state === "stopped"
+        ? planStoppedLabel(activeTodos)
+        : undefined;
+  const planInSummary = showChatPlan && isPlanSummaryState(activePlan?.state);
   const needsYou = collectNeedsYou(items);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
@@ -1582,6 +1683,29 @@ function ChatInner({
   const [runIn, setRunIn] = useState<string>();
   /** The chat on screen now, read after a reply ends. */
   const openNow = useRef(conversationId);
+  const markPlanDoneRef = useRef(() => {});
+  markPlanDoneRef.current = () => {
+    if (!activePlan || !showChatPlan) return;
+    const chat = conversationId;
+    setPlanHidden(true);
+    setPlanMarkError(null);
+    void sessionMarkPlanDone(chat, activePlan.planId).then(
+      (meta) => {
+        if (openNow.current !== chat) return;
+        livePlanRevision.current = Math.max(livePlanRevision.current, meta.revision);
+        setPlanHidden(true);
+        dismissPlan(chat, activePlan.planId, meta);
+      },
+      () => {
+        if (openNow.current !== chat) return;
+        setPlanHidden(false);
+        setPlanMarkError("Couldn't save. Try again.");
+      },
+    );
+  };
+  const markPlanDone = useCallback(() => {
+    markPlanDoneRef.current();
+  }, []);
   useLayoutEffect(() => {
     openNow.current = conversationId;
   }, [conversationId]);
@@ -1659,6 +1783,8 @@ function ChatInner({
     files?: typeof attach.files;
     /** The bubble's text when it isn't `text`: `$ <line>` for a shell line. */
     shown?: string;
+    planOrigin?: SendChatPlanCtx["planOrigin"];
+    planTrigger?: SendChatPlanCtx["planTrigger"];
   }>();
   /** A reopened chat's shell line that `/retry` runs through the checks again. */
   const [checkAgain, setCheckAgain] = useState<{ line: string; n: number }>();
@@ -2545,6 +2671,8 @@ function ChatInner({
           n: (now?.n ?? 0) + 1,
           as: "chat",
           shown: shown === next.text ? undefined : shown,
+          planOrigin: next.planOrigin,
+          planTrigger: next.planTrigger,
         }));
       }
       return;
@@ -2668,7 +2796,19 @@ function ChatInner({
         return;
       }
       if (event.kind === "todos") {
-        publishLiveTodos(id, event.todos, event.plan);
+        const plan = event.plan;
+        if (plan) {
+          if (plan.origin !== "user" || plan.conversationId !== id) return;
+          if (id === openNow.current) {
+            if (plan.revision < livePlanRevision.current) return;
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+            if (plan.state !== "dismissed" && plan.state !== "retired") {
+              setPlanHidden(false);
+              setPlanMarkError(null);
+            }
+          }
+        }
+        publishLiveTodos(id, event.todos, plan ?? null);
         return;
       }
       // An event that lands after the turn ended must not reopen it.
@@ -2728,6 +2868,13 @@ function ChatInner({
   }, [voiceSession]);
 
   useEffect(() => {
+    todosLoadGen.current += 1;
+    setPlanHidden(false);
+    setPlanMarkError(null);
+    livePlanRevision.current = 0;
+  }, [conversationId]);
+
+  useEffect(() => {
     let dropped = false;
     helperQuestions(conversationId)
       .then((asks) => {
@@ -2737,27 +2884,44 @@ function ChatInner({
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
+      const gen = todosLoadGen.current;
       const pollToken = beginPlanPoll(conversationId);
       getQueue?.(conversationId)?.then(
         (q) => {
-          if (dropped || !q) return;
+          if (dropped || !q || gen !== todosLoadGen.current) return;
+          const plan = q.plan;
+          const rev = plan?.revision ?? 0;
+          if (rev < livePlanRevision.current) return;
+          if (plan) {
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+          }
+          const visible =
+            plan &&
+            shouldShowPlanInChat({
+              plan,
+              conversationId,
+              viewingConversationId: conversationId,
+            });
           publishPolledTodos(
             conversationId,
-            q.todos.map((t) => ({
-              id: t.id,
-              content: t.content,
-              status: t.status,
-              how: t.how,
-              source: t.source,
-              order: t.order,
-              worker: t.worker ?? t.owner,
-              model: t.model,
-              rung: t.rung,
-              findings: t.findings,
-              decisions: t.decisions,
-              verification: t.verification,
-            })),
+            visible
+              ? q.todos.map((t) => ({
+                  id: t.id,
+                  content: t.content,
+                  status: t.status,
+                  how: t.how,
+                  source: t.source,
+                  order: t.order,
+                  worker: t.worker ?? t.owner,
+                  model: t.model,
+                  rung: t.rung,
+                  findings: t.findings,
+                  decisions: t.decisions,
+                  verification: t.verification,
+                }))
+              : [],
             pollToken,
+            plan ?? null,
           );
         },
         () => {},
@@ -2883,6 +3047,7 @@ function ChatInner({
     quote?: ReplyRef | null,
     /** Send in this chat even if another chat is on screen. */
     chatId?: string,
+    planCtx?: SendChatPlanCtx,
   ) {
     const from = chatId ?? conversationId;
     if ((!text && files.length === 0) || runningChats.current.has(from)) return;
@@ -2939,8 +3104,8 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply
-        ? sendChat(from, text, runs, paths, untyped, activeReply)
+      stop = await (activeReply || planCtx
+        ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
         : untyped.length
           ? sendChat(from, text, runs, paths, untyped)
           : paths.length
@@ -3801,8 +3966,13 @@ function ChatInner({
   const sentAt = lastRow?.type === "trace" && lastRow.live ? undefined : asked?.kind === "user" ? asked.at : undefined;
 
   const sendNext = useEffectEvent(
-    (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
-      void deliver(text, files, files.length > 0 && "files", as, false, shown),
+    (
+      text: string,
+      as?: SessionMode,
+      files: typeof attach.files = [],
+      shown?: string,
+      planCtx?: SendChatPlanCtx,
+    ) => void deliver(text, files, files.length > 0 && "files", as, false, shown, undefined, undefined, planCtx),
   );
   const runAgain = useEffectEvent((line: string) => void slash(line));
   useEffect(() => {
@@ -3810,8 +3980,12 @@ function ChatInner({
   }, [checkAgain]);
   useEffect(() => {
     if (!nextUp) return;
-    const { text, as, files, shown } = nextUp;
-    const timer = window.setTimeout(() => sendNext(text, as, files, shown), 0);
+    const { text, as, files, shown, planOrigin, planTrigger } = nextUp;
+    const planCtx =
+      planOrigin || planTrigger
+        ? { planOrigin: planOrigin ?? "user", planTrigger: planTrigger ?? "composer" }
+        : undefined;
+    const timer = window.setTimeout(() => sendNext(text, as, files, shown, planCtx), 0);
     return () => window.clearTimeout(timer);
   }, [nextUp]);
 
@@ -4247,7 +4421,30 @@ function ChatInner({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
-      {!remote && !leftWide && todoSummary.total > 0 && (
+      {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (
+        <ChatPlanSummary
+          label={planSummaryLabel ?? "Agent plan"}
+          expanded={pillOpen}
+          onExpandedChange={setPillOpen}
+          todos={activeTodos}
+          conversationId={conversationId}
+          surface="pill"
+          linked={boardSent === conversationId}
+          onTodos={(next) => publishManualToggle(conversationId, next)}
+          onAddToBoard={() => {
+            void workboardAddFromSession(conversationId).then(
+              () => setBoardSent(conversationId),
+              (err) => setError(errorText(err)),
+            );
+          }}
+          onError={setError}
+          onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+          onCommentPlan={() => commentInChat("About the completed plan: ")}
+          onMarkDone={markPlanDone}
+          markError={planMarkError}
+        />
+      )}
+      {!remote && showChatPlan && !planInSummary && !leftWide && todoSummary.total > 0 && (
         <div className="todo-pill-wrap">
           <button
             type="button"
@@ -4274,6 +4471,8 @@ function ChatInner({
                 onError={setError}
                 onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
                 onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                markDoneError={planMarkError}
               />
             </div>
           )}
@@ -4510,16 +4709,43 @@ function ChatInner({
   }
   // The right column: fluid rail from 900px (compact 180px) to 320px+.
   const cards = side !== undefined && leftWide;
-  const railTodos = !remote && todoSummary.total > 0 && leftWide;
+  const railTodos = !remote && showChatPlan && !planInSummary && todoSummary.total > 0 && leftWide;
+  const railPlanSummary =
+    !remote && showChatPlan && planInSummary && todoSummary.total > 0 && leftWide;
   const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
   const railPrints = activePrints.length > 0;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
+      {(nyx || cards || railTodos || railPlanSummary || railNeedsYou || railPrints) && (
         <RailProvider className="chat-side">
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
-          {!remote && todoSummary.total > 0 && (
+          {!remote && planInSummary && showChatPlan && todoSummary.total > 0 && (
+            <section className="card side-glance todo-plan-card" aria-label="Agent plan">
+              <ChatPlanSummary
+                label={planSummaryLabel ?? "Agent plan"}
+                expanded={pillOpen}
+                onExpandedChange={setPillOpen}
+                todos={activeTodos}
+                conversationId={conversationId}
+                surface="rail"
+                linked={boardSent === conversationId}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
+                onAddToBoard={() => {
+                  void workboardAddFromSession(conversationId).then(
+                    () => setBoardSent(conversationId),
+                    (err) => setError(errorText(err)),
+                  );
+                }}
+                onError={setError}
+                onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                markError={planMarkError}
+              />
+            </section>
+          )}
+          {!remote && railTodos && (
             <RailTodoPlan
               todos={activeTodos}
               conversationId={conversationId}
@@ -4534,6 +4760,9 @@ function ChatInner({
               onError={setError}
               onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
               onCommentPlan={() => commentInChat("About the completed plan: ")}
+              onMarkDone={markPlanDone}
+              planState={activePlan?.state}
+              summaryLabel={planSummaryLabel}
             />
           )}
           {!remote && needsYou.length > 0 && (

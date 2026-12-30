@@ -430,8 +430,9 @@ pub(super) fn execute_tool_batch(
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
                 state.edit_verify.note_edit_in(input.workspace, &path);
-                if let Some(parent) =
-                    std::path::Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty())
+                if let Some(parent) = std::path::Path::new(&path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
                 {
                     let abs = if parent.is_absolute() {
                         parent.to_path_buf()
@@ -1706,8 +1707,9 @@ fn run_readonly_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
-                if let Some(parent) =
-                    std::path::Path::new(&path).parent().filter(|p| !p.as_os_str().is_empty())
+                if let Some(parent) = std::path::Path::new(&path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
                 {
                     let abs = if parent.is_absolute() {
                         parent.to_path_buf()
@@ -2125,6 +2127,7 @@ mod scope_tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
+            plan: Default::default(),
         };
         let mut history = Vec::new();
         crate::run_loop(

@@ -3941,6 +3941,91 @@ button.danger:not(:disabled)::before {
   margin: 8px 0 0;
 }
 
+.github-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-summary {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.github-readiness-error {
+  margin: 0;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.github-readiness-details {
+  min-width: 0;
+}
+
+.github-readiness-details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.github-readiness-dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 8px 0 0;
+}
+
+@media (min-width: 720px) {
+  .github-readiness-dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.github-readiness-item {
+  min-width: 0;
+}
+
+.github-readiness-item dt {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.github-readiness-item dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-item.attention dd,
+.github-readiness-item.missing dd {
+  color: var(--danger-text);
+}
+
+.github-readiness-detail-list {
+  margin: 8px 0 0;
+  padding-left: 1.2rem;
+  overflow-wrap: anywhere;
+}
+
 .connectors .error,
 .card.connector .card-health {
   color: var(--danger-text);
@@ -13322,6 +13407,27 @@ fieldset.channel label {
 
 .todo-plan-done-actions {
   justify-content: center;
+}
+
+.todo-plan-summary {
+  display: grid;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.todo-plan-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-plan-summary-toggle {
+  font: inherit;
+  text-align: left;
 }
 
 .todo-plan-row.is-done .todo-plan-text {

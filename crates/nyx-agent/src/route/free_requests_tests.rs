@@ -556,7 +556,8 @@ fn turn(grok: &Grok, dir: &Path, session: &str, mut history: Vec<InputItem>) -> 
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let (mut breaks, mut shown) = (Vec::new(), String::new());
     let out = crate::run::run_loop(
         &input,

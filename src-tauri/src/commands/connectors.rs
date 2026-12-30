@@ -1,8 +1,11 @@
 //! MCP connector and capability IPC commands.
 
+use tauri::AppHandle;
 use tauri::State;
 
-use crate::{capabilities, connectors, off_main, opener, workspace, ShellState};
+use crate::{
+    capabilities, connectors, github_readiness, off_main, opener, workspace, ShellState,
+};
 
 #[tauri::command]
 pub(crate) async fn list_connectors(
@@ -101,23 +104,52 @@ pub(crate) async fn set_connector_tool_enabled(
 /// Opens the server's https sign-in page and waits for the browser to come back.
 #[tauri::command]
 pub(crate) async fn sign_in_connector(
+    app: AppHandle,
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<connectors::Changed, String> {
     let workspace = workspace(&state);
-    off_main(move || connectors::sign_in(&workspace, &name, &opener::open)).await?
+    let dir = state.config_dir.clone();
+    let changed = off_main({
+        let workspace = workspace.clone();
+        let name = name.clone();
+        move || connectors::sign_in(&workspace, &name, &opener::open)
+    })
+    .await??;
+    let is_github = changed.rows.iter().find(|row| row.name == name).is_some_and(|row| {
+        let url = row.detail.rsplit(' ').next().unwrap_or_default();
+        nyx_agent::mcp::is_github_server(url)
+    });
+    if is_github {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(changed)
 }
 
 /// GitHub row on MCPs & Connectors: saves the pasted token in the keyring
 /// and connects the row with it. The token is never returned.
 #[tauri::command]
 pub(crate) async fn connect_github_token(
+    app: AppHandle,
     state: State<'_, ShellState>,
     name: String,
     token: String,
 ) -> Result<connectors::Changed, String> {
     let workspace = workspace(&state);
-    off_main(move || connectors::connect_github(&workspace, &name, &token)).await?
+    let dir = state.config_dir.clone();
+    let changed = off_main({
+        let workspace = workspace.clone();
+        let name = name.clone();
+        let token = token.clone();
+        move || connectors::connect_github(&workspace, &name, &token)
+    })
+    .await??;
+    let mine = changed.rows.iter().find(|row| row.name == name);
+    let failed = mine.is_some_and(|row| row.status == "error");
+    if !failed && crate::github::token_present(&dir) {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(changed)
 }
 
 /// Seals the key in the OS keyring at once; there is no card.

@@ -8,6 +8,9 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
+//!    A coding turn also keeps its code navigation, checklist and multi-hunk
+//!    edit tools ([`CODING_CORE_TOOLS`]). With the network down the web
+//!    tools are not core: they go with the rest ([`WEB_TOOLS`]).
 //! 2. System: drop the optional guidance sections, project chat's always-on
 //!    skills last. Safety, memory, the cabin rules, the personality and
 //!    AGENTS.md stay.
@@ -59,6 +62,38 @@ pub const SPARE_TOOLS: &[&str] = &[
     "list_dir",
     "web_fetch",
 ];
+
+/// Kept beside [`CORE_TOOLS`] on a coding turn: the code graph, diagnostics,
+/// the checklist and the edit that takes several hunks in one call. A coding
+/// model loses its way without them long before it misses the web.
+pub const CODING_CORE_TOOLS: &[&str] = &[
+    "repo_map",
+    "code_explore",
+    "lsp",
+    "todo_write",
+    "multi_edit",
+];
+
+/// Tools that need the network. With it down they are neither core nor
+/// spare: a small window has no room for tools that can't answer.
+pub const WEB_TOOLS: &[&str] = &["web_search", "web_fetch"];
+
+/// What kind of turn a request is fitted for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Turn {
+    coding: bool,
+    offline: bool,
+}
+
+impl Turn {
+    /// `name` stays when the tool list is cut to the core.
+    fn core(self, name: &str) -> bool {
+        if self.offline && WEB_TOOLS.contains(&name) {
+            return false;
+        }
+        CORE_TOOLS.contains(&name) || (self.coding && CODING_CORE_TOOLS.contains(&name))
+    }
+}
 
 /// System sections that are guidance, not safety, dropped in this order.
 /// Project chat's always-on skills (about 10k tokens) go last, so they stay
@@ -169,9 +204,16 @@ fn chat_start(input: &[InputItem]) -> u64 {
 }
 
 /// Shrink `req` until it fits `n_ctx` with [`reply_reserve`] left over,
-/// starting from what this chat's earlier turns already cut.
-pub fn fit(req: &ResponsesRequest, n_ctx: u64) -> (ResponsesRequest, Fitted) {
-    fit_keeping(req, n_ctx, &[])
+/// starting from what this chat's earlier turns already cut. `is_coding`
+/// keeps [`CODING_CORE_TOOLS`] through a tool cut; `is_offline` (the
+/// router's cached network state, never a probe) lets [`WEB_TOOLS`] go.
+pub fn fit(
+    req: &ResponsesRequest,
+    n_ctx: u64,
+    is_coding: bool,
+    is_offline: bool,
+) -> (ResponsesRequest, Fitted) {
+    fit_keeping(req, n_ctx, &[], is_coding, is_offline)
 }
 
 /// [`fit`], keeping `keep` beside [`CORE_TOOLS`] when the tools are cut
@@ -180,9 +222,15 @@ pub fn fit_keeping(
     req: &ResponsesRequest,
     n_ctx: u64,
     keep: &[&str],
+    is_coding: bool,
+    is_offline: bool,
 ) -> (ResponsesRequest, Fitted) {
     let key = req.conversation_id.as_str();
-    let (out, done, next) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), keep);
+    let turn = Turn {
+        coding: is_coding,
+        offline: is_offline,
+    };
+    let (out, done, next) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), keep, turn);
     if !key.is_empty() {
         let mut m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|(k, _)| k != key);
@@ -198,7 +246,7 @@ pub fn fit_keeping(
 /// It changes neither the request nor what the chat's later turns cut, so the
 /// router can ask it before it picks a side.
 pub fn would_fit(req: &ResponsesRequest, n_ctx: u64) -> bool {
-    let (out, done, _) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), &[]);
+    let (out, done, _) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), &[], Turn::default());
     !done.newest_clipped && request_tokens(&out) <= n_ctx.saturating_sub(reply_reserve(n_ctx))
 }
 
@@ -225,6 +273,7 @@ fn fit_from(
     n_ctx: u64,
     mut s: Sticky,
     keep: &[&str],
+    turn: Turn,
 ) -> (ResponsesRequest, Fitted, Sticky) {
     let budget = n_ctx.saturating_sub(reply_reserve(n_ctx));
     let mut out = req.clone();
@@ -232,8 +281,10 @@ fn fit_from(
     let fits = |out: &ResponsesRequest| request_tokens(out) <= budget;
     if s.tools || !fits(&out) {
         let before = out.tools.len();
-        let extras =
-            crate::local_harness::disclosure::kept_extras(&req.conversation_id, CORE_TOOLS);
+        // Offline, a web tool this chat disclosed is no extra worth room either.
+        let extras = crate::local_harness::disclosure::kept_extras(&req.conversation_id, &|n| {
+            turn.core(n) || (turn.offline && WEB_TOOLS.contains(&n))
+        });
         let extra = |t: &serde_json::Value| {
             t["name"]
                 .as_str()
@@ -243,7 +294,7 @@ fn fit_from(
             extra(t)
                 || t["name"]
                     .as_str()
-                    .is_some_and(|name| CORE_TOOLS.contains(&name) || keep.contains(&name))
+                    .is_some_and(|name| turn.core(name) || keep.contains(&name))
         });
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
@@ -297,6 +348,7 @@ fn fit_from(
             "read_file",
             "write",
             "search_replace",
+            "multi_edit",
             "run_terminal_command",
         ];
         for t in out.tools.iter_mut() {

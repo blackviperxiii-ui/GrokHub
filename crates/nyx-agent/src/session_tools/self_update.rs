@@ -461,7 +461,7 @@ mod tests {
                         &serde_json::from_str(&update_args("completed")).unwrap(),
                     )
                     .unwrap();
-                    super::super::persist_todos(s, &rows);
+                    let _ = super::super::store_todos(s, &rows);
                 }
                 super::super::invalidate_todos(s);
                 assert_eq!(
@@ -509,7 +509,7 @@ mod tests {
                 &serde_json::from_str(&update_args("in_progress")).unwrap(),
             )
             .unwrap();
-            super::super::persist_todos(s, &rows);
+            let _ = super::super::store_todos(s, &rows);
             super::super::invalidate_todos(s);
             assert_eq!(super::super::todos_for(s), rows);
 

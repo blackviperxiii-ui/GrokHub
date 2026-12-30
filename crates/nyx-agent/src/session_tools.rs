@@ -6,18 +6,24 @@
 //! todo rows and worked at once; no tool makes a session read-only.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use nyx_core::wire::ElicitChoice;
+use nyx_core::wire::{ElicitChoice, PlanMeta, PlanOrigin, PlanState, PlanTrigger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ledger::State;
 use crate::mcp::{self, ElicitView};
+use crate::plan_run::{self, PlanRunCtx};
 use crate::tools::ToolOutput;
 use crate::{CancelToken, LoopEvent, Usage};
+
+/// Sidecar schema version for multi-plan session files.
+pub const PLAN_SIDECAR_VERSION: u32 = 2;
+/// Keep at most this many retired/dismissed plans per session.
+const RETAINED_FINISHED_PLANS: usize = 10;
 
 pub(crate) mod self_update;
 
@@ -185,27 +191,123 @@ pub fn try_run(call: SessionCall<'_>) -> Option<(ToolOutput, Usage)> {
     Some((output, Usage::default()))
 }
 
-fn todo_cache() -> &'static Mutex<HashMap<String, Vec<TodoItem>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Vec<TodoItem>>>> = OnceLock::new();
+/// One plan record: metadata plus its rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPlan {
+    pub meta: PlanMeta,
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SidecarFile {
+    version: u32,
+    #[serde(default)]
+    plans: Vec<StoredPlan>,
+}
+
+impl Default for SidecarFile {
+    fn default() -> Self {
+        Self {
+            version: PLAN_SIDECAR_VERSION,
+            plans: Vec::new(),
+        }
+    }
+}
+
+fn plan_cache() -> &'static Mutex<HashMap<String, SidecarFile>> {
+    static MAP: OnceLock<Mutex<HashMap<String, SidecarFile>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn session_file_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_session(session: &str) -> Arc<Mutex<()>> {
+    let mut map = session_file_locks()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.entry(session.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn emit_todos(on_event: &mut dyn FnMut(LoopEvent), plan: &StoredPlan) {
+    on_event(LoopEvent::Todos {
+        todos: plan.todos.clone(),
+        plan: plan.meta.clone(),
+    });
+}
+
+/// Rows for the current run's plan (or the empty list).
 pub fn todos_for(session: &str) -> Vec<TodoItem> {
+    if let Some(plan) = current_plan(session) {
+        return plan.todos;
+    }
     if session.is_empty() {
         return Vec::new();
     }
-    let mut cache = todo_cache().lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(rows) = cache.get(session) {
-        return rows.clone();
+    // After a run ends, prompt/self-update readers still need the last plan's
+    // rows (including completed). Chat continues to use chat_plan_for.
+    let file = load_sidecar(session);
+    file.plans
+        .into_iter()
+        .rev()
+        .find(|p| !p.todos.is_empty())
+        .map(|p| p.todos)
+        .unwrap_or_default()
+}
+
+/// User-origin plan Chat may show during the current view, if any.
+pub fn chat_plan_for(session: &str) -> Option<StoredPlan> {
+    if session.is_empty() {
+        return None;
     }
-    let loaded = load_todos(session);
-    cache.insert(session.to_string(), loaded.clone());
-    loaded
+    let file = load_sidecar(session);
+    file.plans.into_iter().find(|p| {
+        p.meta.origin == PlanOrigin::User && p.meta.state.visible_in_chat() && !p.todos.is_empty()
+    })
+}
+
+/// Queue / reopen projection: never Nyx, legacy, retired, dismissed, or a
+/// finished plan that only belonged to the previous view.
+pub fn chat_projection(session: &str) -> Option<StoredPlan> {
+    let plan = chat_plan_for(session)?;
+    if plan.meta.state.hidden_on_load() {
+        return None;
+    }
+    Some(plan)
+}
+
+pub(crate) fn current_plan(session: &str) -> Option<StoredPlan> {
+    if session.is_empty() {
+        return None;
+    }
+    let file = load_sidecar(session);
+    let run_id = plan_run::current(session).map(|c| c.run_id);
+    if let Some(run_id) = run_id {
+        if let Some(plan) = file
+            .plans
+            .iter()
+            .find(|p| p.meta.active_run_id == run_id || p.meta.run_id == run_id)
+        {
+            return Some(plan.clone());
+        }
+    }
+    // No live run: unfinished plan for todos_for / prompt readers (any origin).
+    // Chat uses chat_plan_for, which keeps only user-origin rows.
+    file.plans.into_iter().find(|p| {
+        matches!(p.meta.state, PlanState::Active | PlanState::Waiting) && !p.todos.is_empty()
+    })
 }
 
 #[cfg(test)]
 pub(crate) fn invalidate_todos(session: &str) {
-    todo_cache()
+    plan_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(session);
@@ -213,10 +315,20 @@ pub(crate) fn invalidate_todos(session: &str) {
 
 #[cfg(test)]
 pub(crate) fn set_todos_in_cache(session: &str, rows: Vec<TodoItem>) {
-    todo_cache()
+    let mut file = SidecarFile::default();
+    if !rows.is_empty() {
+        let meta = PlanMeta::new(
+            session,
+            "test-run",
+            PlanOrigin::User,
+            Some(PlanTrigger::Composer),
+        );
+        file.plans.push(StoredPlan { meta, todos: rows });
+    }
+    plan_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .insert(session.to_string(), rows);
+        .insert(session.to_string(), file);
 }
 
 /// Remove cached todos, run evidence, and the sidecar file when a session is deleted.
@@ -225,15 +337,12 @@ pub fn forget_session(session: &str) {
         return;
     }
     self_update::forget(session);
-    todo_cache()
+    plan_run::end_run(session);
+    plan_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(session);
     run_evidence_map()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(session);
-    plan_revisions()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(session);
@@ -242,85 +351,305 @@ pub fn forget_session(session: &str) {
     }
 }
 
-fn plan_revisions() -> &'static Mutex<HashMap<String, u64>> {
-    static MAP: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn bump_plan_revision(session: &str) -> u64 {
-    if session.is_empty() {
-        return 0;
-    }
-    let mut map = plan_revisions()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let entry = map.entry(session.to_string()).or_insert(0);
-    *entry = entry.saturating_add(1);
-    *entry
-}
-
 /// Monotonic revision number for `session`'s persisted plan snapshot.
 pub fn plan_revision_for(session: &str) -> u64 {
     if session.is_empty() {
         return 0;
     }
-    plan_revisions()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(session)
-        .copied()
-        .unwrap_or(0)
+    current_plan(session).map(|p| p.meta.revision).unwrap_or(0)
 }
 
-fn todos_sidecar_path(session: &str) -> Option<std::path::PathBuf> {
+/// Emit `LoopEvent::Todos` for the current run's active plan if non-empty.
+pub(crate) fn emit_current_todos(session: &str, on_event: &mut dyn FnMut(LoopEvent)) {
+    if let Some(plan) = current_plan(session) {
+        if !plan.todos.is_empty() {
+            emit_todos(on_event, &plan);
+        }
+    }
+}
+
+fn todos_sidecar_path(session: &str) -> Option<PathBuf> {
     let file = crate::session::session_file(session).ok()?;
     Some(file.with_extension("todos.json"))
 }
 
-fn persist_todos(session: &str, items: &[TodoItem]) {
-    let Some(path) = todos_sidecar_path(session) else {
+fn prune_finished(plans: &mut Vec<StoredPlan>) {
+    let mut finished: Vec<usize> = plans
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            matches!(
+                p.meta.state,
+                PlanState::Retired
+                    | PlanState::Dismissed
+                    | PlanState::Completed
+                    | PlanState::Stopped
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if finished.len() <= RETAINED_FINISHED_PLANS {
         return;
+    }
+    finished.sort_by(|&a, &b| plans[a].meta.updated_ms.cmp(&plans[b].meta.updated_ms));
+    let drop_n = finished.len() - RETAINED_FINISHED_PLANS;
+    let mut drop_idx: Vec<usize> = finished.into_iter().take(drop_n).collect();
+    drop_idx.sort_unstable_by(|a, b| b.cmp(a));
+    for i in drop_idx {
+        plans.remove(i);
+    }
+}
+
+fn persist_sidecar(session: &str, file: &SidecarFile) -> Result<(), String> {
+    let Some(path) = todos_sidecar_path(session) else {
+        return Err("session path unavailable".into());
     };
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if let Ok(json) = serde_json::to_string(items) {
-        let _ = crate::atomic_write::atomic_write(&path, json.as_bytes());
-    }
+    let mut out = file.clone();
+    out.version = PLAN_SIDECAR_VERSION;
+    prune_finished(&mut out.plans);
+    let json = serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?;
+    let lock = lock_session(session);
+    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+    crate::atomic_write::atomic_write(&path, &json).map_err(|e| e.to_string())?;
+    plan_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(session.to_string(), out);
+    Ok(())
 }
 
-fn read_sidecar_todos(session: &str) -> Option<Vec<TodoItem>> {
+fn parse_sidecar_raw(raw: &str) -> Option<SidecarFile> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    if value.is_array() {
+        let todos: Vec<TodoItem> = serde_json::from_value(value).ok()?;
+        if todos.is_empty() {
+            return Some(SidecarFile::default());
+        }
+        // Legacy array: mark as unknown origin so Chat never shows it.
+        let mut meta = PlanMeta::new(
+            "",
+            "legacy",
+            PlanOrigin::LegacyUnknown,
+            Some(PlanTrigger::Migration),
+        );
+        meta.state = if todos.iter().all(|t| {
+            matches!(
+                State::parse(&t.status),
+                Some(State::Completed | State::Cancelled)
+            )
+        }) {
+            PlanState::Completed
+        } else {
+            PlanState::Stopped
+        };
+        meta.finished_ms = Some(meta.updated_ms);
+        return Some(SidecarFile {
+            version: PLAN_SIDECAR_VERSION,
+            plans: vec![StoredPlan { meta, todos }],
+        });
+    }
+    serde_json::from_value::<SidecarFile>(value).ok()
+}
+
+#[cfg(test)]
+pub(crate) fn read_sidecar_todos(session: &str) -> Option<Vec<TodoItem>> {
+    read_sidecar_file(session).map(|file| {
+        file.plans
+            .into_iter()
+            .flat_map(|p| p.todos)
+            .collect::<Vec<_>>()
+    })
+}
+
+fn read_sidecar_file(session: &str) -> Option<SidecarFile> {
     let path = todos_sidecar_path(session)?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Vec<TodoItem>>(&raw).ok()
+    let raw = std::fs::read_to_string(&path).ok()?;
+    // Corrupt file: hide from Chat and skip history replay by keeping a tombstone marker in cache.
+    match parse_sidecar_raw(&raw) {
+        Some(file) => Some(file),
+        None => {
+            let tomb = SidecarFile::default();
+            plan_cache()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(session.to_string(), tomb.clone());
+            None
+        }
+    }
 }
 
-fn load_todos(session: &str) -> Vec<TodoItem> {
-    let mut rows = if let Some(sidecar) = read_sidecar_todos(session) {
+fn load_sidecar(session: &str) -> SidecarFile {
+    {
+        let cache = plan_cache().lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(file) = cache.get(session) {
+            return file.clone();
+        }
+    }
+    if let Some(file) = read_sidecar_file(session) {
+        let mut file = file;
         let turn_open = crate::session::load_session(session)
             .ok()
             .is_some_and(|info| crate::session::turn_is_open(&info));
-        if turn_open {
-            reopen_unbacked_legacy_rows(&sidecar)
-        } else {
-            sidecar
+        for plan in &mut file.plans {
+            if plan.meta.conversation_id.is_empty() {
+                plan.meta.conversation_id = session.to_string();
+            }
+            if turn_open
+                && plan.meta.origin == PlanOrigin::LegacyUnknown
+                && matches!(plan.meta.state, PlanState::Active | PlanState::Waiting)
+            {
+                plan.todos = reopen_unbacked_legacy_rows(&plan.todos);
+            }
         }
-    } else {
-        let Ok(info) = crate::session::load_session(session) else {
-            return Vec::new();
-        };
-        replay_todos(&info.input())
+        if self_update::saved_self_update(
+            session,
+            &file
+                .plans
+                .first()
+                .map(|p| p.todos.clone())
+                .unwrap_or_default(),
+        ) {
+            let empty = SidecarFile::default();
+            let _ = persist_sidecar(session, &empty);
+            return empty;
+        }
+        plan_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.to_string(), file.clone());
+        return file;
+    }
+    // Missing sidecar: do NOT replay history into Chat for legacy plans.
+    // Replay only into an in-memory LegacyUnknown record that Chat projection hides,
+    // and persist a versioned file so the next load does not replay again.
+    let Ok(info) = crate::session::load_session(session) else {
+        let empty = SidecarFile::default();
+        plan_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(session.to_string(), empty.clone());
+        return empty;
     };
-    if self_update::saved_self_update(session, &rows) {
-        // Keep an empty sidecar so the old checklist is not replayed from history.
-        persist_todos(session, &[]);
-        return Vec::new();
+    let rows = replay_todos(&info.input());
+    let file = if rows.is_empty() || self_update::saved_self_update(session, &rows) {
+        SidecarFile::default()
+    } else {
+        // Legacy history without a sidecar: keep rows for the agent (todos_for)
+        // but never show them in Chat (LegacyUnknown). Migration retires them later.
+        let finished = rows.iter().all(|t| {
+            matches!(
+                State::parse(&t.status),
+                Some(State::Completed | State::Cancelled)
+            )
+        });
+        let mut meta = PlanMeta::new(
+            session,
+            "legacy-replay",
+            PlanOrigin::LegacyUnknown,
+            Some(PlanTrigger::Migration),
+        );
+        meta.state = if finished {
+            PlanState::Completed
+        } else {
+            PlanState::Active
+        };
+        if finished {
+            meta.finished_ms = Some(meta.updated_ms);
+        }
+        SidecarFile {
+            version: PLAN_SIDECAR_VERSION,
+            plans: vec![StoredPlan { meta, todos: rows }],
+        }
+    };
+    let _ = persist_sidecar(session, &file);
+    file
+}
+
+fn run_ctx_for(session: &str) -> PlanRunCtx {
+    plan_run::current(session).unwrap_or_default()
+}
+
+fn upsert_current_rows(
+    session: &str,
+    rows: &[TodoItem],
+    force_new: bool,
+) -> Result<StoredPlan, String> {
+    if session.is_empty() {
+        return Err("conversation id is required".into());
     }
-    if read_sidecar_todos(session).is_some_and(|saved| saved != rows) {
-        persist_todos(session, &rows);
+    let ctx = run_ctx_for(session);
+    let mut origin = ctx.origin;
+    // Scheduling / chat-only turns: automatic checklists never become Chat plans.
+    if ctx.no_playbook_todos {
+        origin = PlanOrigin::Nyx;
     }
-    rows.shrink_to_fit();
-    rows
+    let mut file = load_sidecar(session);
+    let idx = if force_new {
+        None
+    } else if ctx.run_id.is_empty() {
+        // Unbound writes (ledger attach, tests) update the open plan in place.
+        file.plans
+            .iter()
+            .position(|p| matches!(p.meta.state, PlanState::Active | PlanState::Waiting))
+    } else {
+        file.plans.iter().position(|p| {
+            p.meta.active_run_id == ctx.run_id
+                || (p.meta.run_id == ctx.run_id
+                    && matches!(p.meta.state, PlanState::Active | PlanState::Waiting))
+        })
+    };
+    let plan = match idx {
+        Some(i) => {
+            let plan = &mut file.plans[i];
+            // Never revive a finished plan via merge or late write.
+            if matches!(
+                plan.meta.state,
+                PlanState::Completed
+                    | PlanState::Stopped
+                    | PlanState::Retired
+                    | PlanState::Dismissed
+            ) {
+                return Ok(plan.clone());
+            }
+            if plan.todos == rows {
+                return Ok(plan.clone());
+            }
+            plan.todos = rows.to_vec();
+            plan.meta.bump();
+            plan.meta.active_run_id = ctx.run_id.clone();
+            if let Some(card) = &ctx.board_card_id {
+                plan.meta.board_card_id = Some(card.clone());
+            }
+            plan.clone()
+        }
+        None => {
+            if rows.is_empty() {
+                // Always keep a versioned sidecar (even empty) so ignored
+                // self-update writes and Mark done have a file to round-trip.
+                persist_sidecar(session, &file)?;
+                return Ok(StoredPlan {
+                    meta: PlanMeta::new(session, &ctx.run_id, origin, ctx.trigger),
+                    todos: Vec::new(),
+                });
+            }
+            let mut meta = PlanMeta::new(session, &ctx.run_id, origin, ctx.trigger);
+            if let Some(card) = &ctx.board_card_id {
+                meta.board_card_id = Some(card.clone());
+            }
+            let plan = StoredPlan {
+                meta,
+                todos: rows.to_vec(),
+            };
+            file.plans.push(plan.clone());
+            plan
+        }
+    };
+    persist_sidecar(session, &file)?;
+    crate::tasks::mark_changed(session);
+    Ok(plan)
 }
 
 /// For a legacy saved plan whose run is still active or resumable, reopen any
@@ -376,6 +705,7 @@ fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
                     let step_id = todos
                         .iter()
                         .find(|r| r.status == "in_progress")
+                        .or_else(|| todos.iter().find(|r| r.status == "pending"))
                         .map(|r| r.id.clone());
                     evidence.record(&name, &arguments, step_id, !failed, output);
                 }
@@ -412,7 +742,7 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
             return ToolOutput::err(err);
         }
         // Preserve the existing plan so a restart does not replay this ignored write.
-        persist_todos(session, &current);
+        let _ = upsert_current_rows(session, &current, false);
         return ToolOutput::ok(self_update::IGNORED_WRITE);
     }
     let rejected = {
@@ -425,28 +755,200 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
             Err(err) => return ToolOutput::err(err),
         }
     };
-    store_todos(session, &current);
-    on_event(LoopEvent::Todos(current.clone()));
-    let mut text = render_todos(&current);
-    if !rejected.is_empty() {
-        let notes: Vec<String> = rejected
-            .into_iter()
-            .map(|r| format!("Step {} ({}) is still open: {}.", r.id, r.content, r.reason))
-            .collect();
-        text.push_str("\n\n");
-        text.push_str(&notes.join("\n"));
+    match store_todos(session, &current) {
+        Ok(plan) => {
+            emit_todos(on_event, &plan);
+            let mut text = render_todos(&current);
+            if !rejected.is_empty() {
+                let notes: Vec<String> = rejected
+                    .into_iter()
+                    .map(|r| format!("Step {} ({}) is still open: {}.", r.id, r.content, r.reason))
+                    .collect();
+                text.push_str("\n\n");
+                text.push_str(&notes.join("\n"));
+            }
+            ToolOutput::ok(text)
+        }
+        Err(err) => ToolOutput::err(err),
     }
-    ToolOutput::ok(text)
 }
 
-fn store_todos(session: &str, rows: &[TodoItem]) {
-    todo_cache()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(session.to_string(), rows.to_vec());
-    bump_plan_revision(session);
-    persist_todos(session, rows);
+fn store_todos(session: &str, rows: &[TodoItem]) -> Result<StoredPlan, String> {
+    upsert_current_rows(session, rows, false)
+}
+
+/// Persist Mark done for an exact plan id. Idempotent; unknown ids are a no-op.
+pub fn mark_plan_done(session: &str, plan_id: &str) -> Result<PlanMeta, String> {
+    if session.trim().is_empty() {
+        return Err("conversation id is required".into());
+    }
+    if plan_id.trim().is_empty() {
+        return Err("plan id is required".into());
+    }
+    let mut file = load_sidecar(session);
+    let Some(plan) = file.plans.iter_mut().find(|p| p.meta.plan_id == plan_id) else {
+        // Unknown / old plan: leave the current plan alone.
+        return Ok(PlanMeta::new(
+            session,
+            "none",
+            PlanOrigin::LegacyUnknown,
+            Some(PlanTrigger::Migration),
+        ));
+    };
+    if plan.meta.state != PlanState::Dismissed {
+        plan.meta.state = PlanState::Dismissed;
+        plan.meta.finished_ms = Some(nyx_core::now_ms());
+        plan.meta.bump();
+    }
+    let meta = plan.meta.clone();
+    persist_sidecar(session, &file)?;
     crate::tasks::mark_changed(session);
+    Ok(meta)
+}
+
+/// Retire Chat-visible finished plans so a later load does not restore them.
+pub fn retire_finished_for_chat(session: &str) -> Result<(), String> {
+    if session.is_empty() {
+        return Ok(());
+    }
+    let mut file = load_sidecar(session);
+    let mut changed = false;
+    for plan in &mut file.plans {
+        if plan.meta.origin != PlanOrigin::User {
+            continue;
+        }
+        if matches!(plan.meta.state, PlanState::Completed | PlanState::Stopped) {
+            plan.meta.state = PlanState::Retired;
+            plan.meta.bump();
+            changed = true;
+        }
+    }
+    if changed {
+        persist_sidecar(session, &file)?;
+    }
+    Ok(())
+}
+
+/// Finalize the current run's plan for a stop reason. Returns the transition
+/// event payload when the plan state changed.
+pub fn finalize_plan_for_stop(session: &str, stop: &str) -> Option<StoredPlan> {
+    if session.is_empty() {
+        return None;
+    }
+    let mut file = load_sidecar(session);
+    let run_id = plan_run::current(session)?.run_id;
+    let idx = file
+        .plans
+        .iter()
+        .position(|p| p.meta.active_run_id == run_id || p.meta.run_id == run_id)?;
+    let plan = &mut file.plans[idx];
+    if matches!(
+        plan.meta.state,
+        PlanState::Completed | PlanState::Stopped | PlanState::Retired | PlanState::Dismissed
+    ) {
+        return None;
+    }
+    let all_closed = !plan.todos.is_empty()
+        && plan.todos.iter().all(|t| {
+            matches!(
+                State::parse(&t.status),
+                Some(State::Completed | State::Cancelled)
+            )
+        });
+    let waiting = plan.todos.iter().any(|t| {
+        matches!(
+            State::parse(&t.status),
+            Some(State::WaitingUser | State::WaitingExternal)
+        )
+    });
+    let next = if all_closed {
+        PlanState::Completed
+    } else if waiting || stop == "waiting" || stop == "waiting_user" || stop == "waiting_external" {
+        PlanState::Waiting
+    } else if matches!(
+        stop,
+        "halted" | "cancelled" | "error" | "failed" | "interrupted" | "busy"
+    ) || !all_closed
+    {
+        PlanState::Stopped
+    } else {
+        PlanState::Completed
+    };
+    if plan.meta.state == next {
+        return None;
+    }
+    plan.meta.state = next;
+    if matches!(next, PlanState::Completed | PlanState::Stopped) {
+        plan.meta.finished_ms = Some(nyx_core::now_ms());
+    }
+    plan.meta.bump();
+    let out = plan.clone();
+    let _ = persist_sidecar(session, &file);
+    crate::tasks::mark_changed(session);
+    Some(out)
+}
+
+fn plan_has_open_rows(plan: &StoredPlan) -> bool {
+    plan.todos.iter().any(|t| {
+        !matches!(
+            State::parse(&t.status),
+            Some(State::Completed | State::Cancelled)
+        )
+    })
+}
+
+/// Attach a continuation run to an unfinished user plan, or retire an
+/// unrelated previous user plan from Chat.
+pub fn prepare_user_turn(session: &str, continuation: bool) -> Result<(), String> {
+    if session.is_empty() {
+        return Ok(());
+    }
+    let ctx = run_ctx_for(session);
+    if ctx.origin != PlanOrigin::User {
+        // Nyx runs never adopt or retire the user's plan.
+        return Ok(());
+    }
+    let mut file = load_sidecar(session);
+    let mut changed = false;
+    for plan in &mut file.plans {
+        if plan.meta.origin != PlanOrigin::User {
+            continue;
+        }
+        match plan.meta.state {
+            PlanState::Active | PlanState::Waiting if continuation => {
+                plan.meta.active_run_id = ctx.run_id.clone();
+                plan.meta.bump();
+                changed = true;
+            }
+            // A normal stop left open rows as Stopped; "continue" reattaches
+            // that unfinished plan instead of retiring it.
+            PlanState::Stopped if continuation && plan_has_open_rows(plan) => {
+                plan.meta.state = PlanState::Active;
+                plan.meta.active_run_id = ctx.run_id.clone();
+                plan.meta.finished_ms = None;
+                plan.meta.bump();
+                changed = true;
+            }
+            PlanState::Active | PlanState::Waiting if !continuation => {
+                plan.meta.state = PlanState::Retired;
+                plan.meta.finished_ms = Some(nyx_core::now_ms());
+                plan.meta.bump();
+                changed = true;
+            }
+            PlanState::Completed | PlanState::Stopped => {
+                // Finished plans (including Stopped on a non-continue turn)
+                // leave Chat; never revive Completed.
+                plan.meta.state = PlanState::Retired;
+                plan.meta.bump();
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        persist_sidecar(session, &file)?;
+    }
+    Ok(())
 }
 
 const STEP_FINDING_CAP: usize = 12;
@@ -954,7 +1456,9 @@ fn evidence_matches_step(rec: &EvidenceRecord, candidate: &TodoItem) -> bool {
             || (target.len() >= 3 && step_text.contains(&target));
     }
     let tool = rec.tool.trim().to_ascii_lowercase();
-    tool.len() >= 4 && step_text.contains(&tool)
+    let spaced = tool.replace(['_', '-'], " ");
+    (tool.len() >= 4 && step_text.contains(&tool))
+        || (spaced.len() >= 4 && step_text.contains(&spaced))
 }
 
 /// Single backend completion check used by `todo_write`, replay, helper
@@ -1023,10 +1527,11 @@ fn validate_completion(
                 .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
         })
         .or_else(|| {
-            evidence
-                .records
-                .iter()
-                .position(|r| r.step_id.is_none() && matches_kind(r))
+            evidence.records.iter().position(|r| {
+                r.step_id.is_none()
+                    && matches_kind(r)
+                    && (required != EvidenceKind::ReadSearch || evidence_matches_step(r, candidate))
+            })
         })
         .or_else(|| {
             evidence.records.iter().position(|r| {
@@ -1085,8 +1590,9 @@ pub(crate) fn complete_final_text_step(
             rows[idx].status = "completed".into();
             rows[idx].evidence = Some(proof);
             drop(map);
-            store_todos(session, &rows);
-            on_event(LoopEvent::Todos(rows));
+            if let Ok(plan) = store_todos(session, &rows) {
+                emit_todos(on_event, &plan);
+            }
             true
         }
         Err(_) => false,
@@ -1173,7 +1679,7 @@ pub(crate) fn reopen_steps_for_steer(session: &str, steer_text: &str) -> bool {
         }
     }
     if changed {
-        store_todos(session, &rows);
+        let _ = store_todos(session, &rows);
     }
     changed
 }
@@ -1210,6 +1716,7 @@ pub(crate) fn note_tool_on_active_step(
     let step_id = rows
         .iter()
         .find(|row| row.status == "in_progress")
+        .or_else(|| rows.iter().find(|row| row.status == "pending"))
         .map(|row| row.id.clone());
     {
         let mut map = run_evidence_map()
@@ -1232,7 +1739,7 @@ pub(crate) fn note_tool_on_active_step(
             row.findings.remove(0);
         }
         row.findings.push(line);
-        store_todos(session, &rows);
+        let _ = store_todos(session, &rows);
     }
 }
 
@@ -1241,7 +1748,7 @@ pub(crate) fn note_tool_on_active_step(
 pub(crate) fn update_todos(session: &str, edit: impl FnOnce(&mut Vec<TodoItem>) -> bool) {
     let mut rows = todos_for(session);
     if edit(&mut rows) {
-        store_todos(session, &rows);
+        let _ = store_todos(session, &rows);
     }
 }
 
@@ -1268,7 +1775,7 @@ pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<
         } else {
             row.evidence = None;
         }
-        store_todos(session, &rows);
+        store_todos(session, &rows)?;
     }
     Ok(rows)
 }
@@ -1287,7 +1794,7 @@ pub fn cancel_open_todos(session: &str) -> Vec<TodoItem> {
         }
     }
     if changed {
-        store_todos(session, &rows);
+        let _ = store_todos(session, &rows);
     }
     rows
 }
@@ -1336,17 +1843,22 @@ pub fn seed_session_from_workflow(
     template: &nyx_core::workflow::Template,
     on_event: Option<&mut dyn FnMut(LoopEvent)>,
 ) -> Vec<TodoItem> {
+    if plan_run::no_playbook_todos(session) {
+        return Vec::new();
+    }
     let items = seed_from_workflow(template);
-    if !session.is_empty() {
-        todo_cache()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(session.to_string(), items.clone());
-        persist_todos(session, &items);
-        crate::tasks::mark_changed(session);
+    if !session.is_empty() && !items.is_empty() {
+        if let Ok(plan) = store_todos(session, &items) {
+            if let Some(cb) = on_event {
+                emit_todos(cb, &plan);
+            }
+            return items;
+        }
     }
     if let Some(cb) = on_event {
-        cb(LoopEvent::Todos(items.clone()));
+        if let Ok(plan) = store_todos(session, &items) {
+            emit_todos(cb, &plan);
+        }
     }
     items
 }
@@ -1402,12 +1914,7 @@ pub fn seed_session_from_card(session: &str, card: &nyx_core::BoardCard) -> Vec<
         return existing;
     }
     let items = seed_from_card(card);
-    todo_cache()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(session.to_string(), items.clone());
-    persist_todos(session, &items);
-    crate::tasks::mark_changed(session);
+    let _ = store_todos(session, &items);
     items
 }
 
@@ -1922,6 +2429,7 @@ mod tests {
             shared_client: Some(Arc::clone(&client) as Arc<dyn ModelClient + Send + Sync>),
             shared_permits: Some(shared_permits),
             shared_desktop: None,
+            plan: crate::plan_run::PlanRunCtx::user(PlanTrigger::Composer),
         };
         let mut history = Vec::new();
         let out = crate::run_loop(&input, &mut history, "go", None, on_event);
@@ -2669,7 +3177,7 @@ mod tests {
                 call("7", "todo_write", &step3_done),
             ],
             &mut |ev| {
-                if let LoopEvent::Todos(items) = ev {
+                if let LoopEvent::Todos { todos: items, .. } = ev {
                     snapshots.push(items);
                 }
             },
@@ -2866,7 +3374,7 @@ mod tests {
         let session = sid("s1-1step");
         let mut todo_events = 0usize;
         let (out, _) = run(&dir, &session, chat(false, true), vec![], &mut |ev| {
-            if matches!(ev, LoopEvent::Todos(_)) {
+            if matches!(ev, LoopEvent::Todos { .. }) {
                 todo_events += 1;
             }
         });
@@ -2894,7 +3402,7 @@ mod tests {
             crate::InputItem::FunctionCall {
                 call_id: "fc1".into(),
                 name: "todo_write".into(),
-                arguments: r#"{"todos":[{"id":"1","content":"Read log","status":"completed"},{"id":"2","content":"Restart service","status":"pending"},{"id":"3","content":"Create repo files","status":"completed"}]}"#.into(),
+                arguments: r#"{"todos":[{"id":"1","content":"Read app.log","status":"completed"},{"id":"2","content":"Restart service","status":"pending"},{"id":"3","content":"Create repo files","status":"completed"}]}"#.into(),
             },
             crate::InputItem::FunctionCall {
                 call_id: "fc2".into(),
@@ -2904,7 +3412,7 @@ mod tests {
         ];
         let replayed = replay_todos(&history);
         assert_eq!(replayed[0].id, "1");
-        assert_eq!(replayed[0].content, "Read log");
+        assert_eq!(replayed[0].content, "Read app.log");
         assert_eq!(replayed[0].status, "completed");
         assert!(replayed[0].evidence.is_some());
         assert_eq!(replayed[1].status, "in_progress");
@@ -2928,7 +3436,7 @@ mod tests {
             "s1-wf-session",
             &template,
             Some(&mut |ev| {
-                if let LoopEvent::Todos(items) = ev {
+                if let LoopEvent::Todos { todos: items, .. } = ev {
                     emitted = items;
                 }
             }),
@@ -3549,6 +4057,398 @@ mod tests {
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].id, "2");
     }
+
+    #[test]
+    fn pre_plan_read_cannot_complete_unrelated_later_read_step() {
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+
+        // Case 1: initial plan tries to complete unrelated read step.
+        let mut initial = Vec::new();
+        let rejected_init = apply_todos_validated(
+            &mut initial,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read other.md", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(initial[0].status, "in_progress");
+        assert!(initial[0].evidence.is_none());
+        assert_eq!(rejected_init.len(), 1);
+        assert_eq!(rejected_init[0].id, "1");
+
+        // Case 2: later merge tries to complete unrelated read step.
+        let mut plan = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Create helper repo".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read other.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rejected_merge = apply_todos_validated(
+            &mut plan,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan[1].status, "pending");
+        assert!(plan[1].evidence.is_none());
+        assert_eq!(rejected_merge.len(), 1);
+        assert_eq!(rejected_merge[0].id, "2");
+
+        // Case 3: matching read step can still consume the pre-plan read once.
+        let mut matched = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read card.md again".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rejected_match = apply_todos_validated(
+            &mut matched,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(matched[0].status, "completed");
+        assert_eq!(matched[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(matched[1].status, "in_progress");
+        assert!(matched[1].evidence.is_none());
+        assert_eq!(rejected_match.len(), 1);
+        assert_eq!(rejected_match[0].id, "2");
+    }
+
+    fn plan_cfg(label: &str) -> (std::path::PathBuf, crate::perm::ConfigGuard) {
+        let dir = crate::harness::test_dir(label);
+        let guard = crate::perm::ConfigGuard::set(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        (dir, guard)
+    }
+
+    fn plan_session(label: &str) -> String {
+        format!("plan-{label}-{}", unique())
+    }
+
+    fn todo_json(id: &str, content: &str, status: &str) -> String {
+        json!({"todos": [{"id": id, "content": content, "status": status}]}).to_string()
+    }
+
+    fn user_run(session: &str) -> plan_run::PlanRunCtx {
+        let ctx = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        plan_run::begin_run(session, ctx.clone());
+        ctx
+    }
+
+    #[test]
+    fn plan_scope_user_origin_surfaces_in_chat_nyx_does_not() {
+        let (dir, _guard) = plan_cfg("user-nyx-chat");
+        let session = plan_session("user-nyx");
+        let user = user_run(&session);
+        let out = todo_write(
+            &session,
+            &todo_json("1", "Ship the fix", "in_progress"),
+            &mut |_| {},
+        );
+        assert!(!out.failed, "{}", out.text);
+        let stored = chat_plan_for(&session).expect("user plan in chat");
+        assert_eq!(stored.meta.origin, PlanOrigin::User);
+        assert_eq!(stored.meta.run_id, user.run_id);
+        plan_run::end_run(&session);
+
+        let nyx = plan_run::PlanRunCtx::nyx(PlanTrigger::Background);
+        plan_run::begin_run(&session, nyx);
+        let nyx_out = todo_write(
+            &session,
+            &todo_json("n", "Background sweep", "pending"),
+            &mut |_| {},
+        );
+        assert!(!nyx_out.failed);
+        let chat = chat_plan_for(&session).expect("user plan stays in Chat");
+        assert_eq!(chat.meta.origin, PlanOrigin::User);
+        assert_eq!(chat.todos[0].id, "1");
+        assert_eq!(current_plan(&session).unwrap().meta.origin, PlanOrigin::Nyx);
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_subagent_inherits_parent_run_id() {
+        let session = plan_session("inherit");
+        let (dir, _guard) = plan_cfg("inherit");
+        let parent = user_run(&session);
+        let child = format!("{session}-child");
+        plan_run::inherit_for_child(&session, &child);
+        assert_eq!(plan_run::current(&child).unwrap().run_id, parent.run_id);
+        assert_eq!(plan_run::current(&child).unwrap().origin, PlanOrigin::User);
+        plan_run::end_run(&session);
+        plan_run::end_run(&child);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_separate_plans_per_run_in_one_conversation() {
+        let (dir, _guard) = plan_cfg("two-plans");
+        let session = plan_session("two");
+        let _first = user_run(&session);
+        let first_out = todo_write(
+            &session,
+            &todo_json("a", "First plan", "pending"),
+            &mut |_| {},
+        );
+        assert!(!first_out.failed, "{}", first_out.text);
+        let plan_a = current_plan(&session).unwrap();
+        plan_run::end_run(&session);
+
+        let second = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        let second_id = second.run_id.clone();
+        plan_run::begin_run(&session, second);
+        let _ = prepare_user_turn(&session, false);
+        let second_out = todo_write(
+            &session,
+            &todo_json("b", "Second plan", "in_progress"),
+            &mut |_| {},
+        );
+        assert!(!second_out.failed, "{}", second_out.text);
+        let plan_b = current_plan(&session).unwrap();
+        assert_ne!(plan_a.meta.plan_id, plan_b.meta.plan_id);
+        assert_eq!(plan_b.meta.run_id, second_id);
+        assert_eq!(chat_plan_for(&session).unwrap().todos[0].id, "b");
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_completion_retirement_and_chat_projection() {
+        let (dir, _guard) = plan_cfg("retire");
+        let session = plan_session("retire");
+        let _ctx = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Done step", "pending"),
+            &mut |_| {},
+        );
+        set_todo_status(&session, 0, "completed").unwrap();
+        let finished = finalize_plan_for_stop(&session, "end_turn").expect("completed transition");
+        assert_eq!(finished.meta.state, PlanState::Completed);
+        // Live Chat may still show the done line; queue/load projection hides it.
+        assert!(chat_plan_for(&session).is_some());
+        assert!(chat_projection(&session).is_none());
+        retire_finished_for_chat(&session).unwrap();
+        assert!(chat_plan_for(&session).is_none());
+        assert!(chat_projection(&session).is_none());
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_mark_plan_done_survives_invalidate_reload() {
+        let (dir, _guard) = plan_cfg("mark-done");
+        let session = plan_session("mark");
+        let _ctx = user_run(&session);
+        todo_write(&session, &todo_json("1", "Row", "pending"), &mut |_| {});
+        let plan_id = chat_plan_for(&session).unwrap().meta.plan_id.clone();
+        invalidate_todos(&session);
+        let meta = mark_plan_done(&session, &plan_id).unwrap();
+        assert_eq!(meta.state, PlanState::Dismissed);
+        invalidate_todos(&session);
+        assert!(chat_plan_for(&session).is_none());
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_finalize_does_not_re_emit_finished_plan() {
+        let (dir, _guard) = plan_cfg("no-reemit");
+        let session = plan_session("reemit");
+        let _ctx = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Only step", "pending"),
+            &mut |_| {},
+        );
+        set_todo_status(&session, 0, "completed").unwrap();
+        assert_eq!(
+            finalize_plan_for_stop(&session, "end_turn")
+                .expect("completed transition")
+                .meta
+                .state,
+            PlanState::Completed
+        );
+        assert!(
+            finalize_plan_for_stop(&session, "end_turn").is_none(),
+            "finished plan must not transition again"
+        );
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_continue_reattaches_stopped_unfinished_plan() {
+        let (dir, _guard) = plan_cfg("continue-reattach");
+        let session = plan_session("cont");
+        let first = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Still open", "in_progress"),
+            &mut |_| {},
+        );
+        let plan_id = current_plan(&session).unwrap().meta.plan_id.clone();
+        let stopped = finalize_plan_for_stop(&session, "end_turn").expect("unfinished → stopped");
+        assert_eq!(stopped.meta.state, PlanState::Stopped);
+        assert_eq!(stopped.meta.plan_id, plan_id);
+        plan_run::end_run(&session);
+
+        let next = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        let next_id = next.run_id.clone();
+        plan_run::begin_run(&session, next);
+        prepare_user_turn(&session, true).unwrap();
+        let live = current_plan(&session).expect("reattached plan");
+        assert_eq!(live.meta.plan_id, plan_id);
+        assert_eq!(live.meta.state, PlanState::Active);
+        assert_eq!(live.meta.active_run_id, next_id);
+        assert_ne!(live.meta.active_run_id, first.run_id);
+        assert_eq!(chat_plan_for(&session).unwrap().meta.plan_id, plan_id);
+
+        set_todo_status(&session, 0, "completed").unwrap();
+        assert_eq!(current_plan(&session).unwrap().meta.plan_id, plan_id);
+        assert_eq!(todos_for(&session)[0].status, "completed");
+        plan_run::end_run(&session);
+
+        // A different conversation never sees this plan.
+        let other = plan_session("other-chat");
+        let _ = user_run(&other);
+        assert!(chat_plan_for(&other).is_none());
+        plan_run::end_run(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_unrelated_turn_retires_stopped_plan() {
+        let (dir, _guard) = plan_cfg("unrelated-retire");
+        let session = plan_session("retire-stop");
+        let _first = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Left open", "pending"),
+            &mut |_| {},
+        );
+        let plan_id = current_plan(&session).unwrap().meta.plan_id.clone();
+        assert_eq!(
+            finalize_plan_for_stop(&session, "end_turn")
+                .unwrap()
+                .meta
+                .state,
+            PlanState::Stopped
+        );
+        plan_run::end_run(&session);
+
+        let next = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        plan_run::begin_run(&session, next);
+        prepare_user_turn(&session, false).unwrap();
+        assert!(
+            chat_plan_for(&session).is_none(),
+            "unrelated turn must retire the stopped plan from Chat"
+        );
+        let file = load_sidecar(&session);
+        let retired = file
+            .plans
+            .iter()
+            .find(|p| p.meta.plan_id == plan_id)
+            .expect("plan kept on disk");
+        assert_eq!(retired.meta.state, PlanState::Retired);
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_v2_empty_sidecar_blocks_legacy_replay() {
+        let (dir, _guard) = plan_cfg("legacy-block");
+        let session = plan_session("legacy");
+        let history = vec![crate::InputItem::FunctionCall {
+            call_id: "c1".into(),
+            name: "todo_write".into(),
+            arguments: todo_json("1", "Replay me", "pending"),
+        }];
+        crate::session::record_turn(
+            &session,
+            "/work",
+            "grok-4.7",
+            &history,
+            &Usage::default(),
+            "pool",
+            "ask",
+        )
+        .unwrap();
+        let path = crate::session::session_file(&session)
+            .unwrap()
+            .with_extension("todos.json");
+        std::fs::write(
+            &path,
+            json!({"version": PLAN_SIDECAR_VERSION, "plans": []}).to_string(),
+        )
+        .unwrap();
+        invalidate_todos(&session);
+        assert!(todos_for(&session).is_empty());
+        assert!(chat_plan_for(&session).is_none());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("legacy-replay"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_no_playbook_todos_store_as_nyx_origin() {
+        let (dir, _guard) = plan_cfg("no-pb");
+        let session = plan_session("nopb");
+        let mut ctx = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        ctx.no_playbook_todos = true;
+        plan_run::begin_run(&session, ctx);
+        todo_write(
+            &session,
+            &todo_json("1", "Should not show", "pending"),
+            &mut |_| {},
+        );
+        assert!(chat_plan_for(&session).is_none());
+        assert_eq!(current_plan(&session).unwrap().meta.origin, PlanOrigin::Nyx);
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -3652,6 +4552,7 @@ mod project_navigation_tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
+            plan: crate::plan_run::PlanRunCtx::user(PlanTrigger::Composer),
         };
         let mut history = Vec::new();
         crate::run_loop(

@@ -79,10 +79,7 @@ pub(super) fn handle_empty_reply(
         );
     }
     if super::events::take_steers(input, history, &mut state.repeats) {
-        let rows = crate::session_tools::todos_for(input.conversation_id);
-        if !rows.is_empty() {
-            on_event(LoopEvent::Todos(rows));
-        }
+        crate::session_tools::emit_current_todos(input.conversation_id, on_event);
         return EmptyReplyOutcome::ContinueStep;
     }
 
@@ -175,10 +172,7 @@ pub(super) fn handle_empty_reply(
     // model call, before the end checks below read a reply it may
     // change.
     if take_steers(input, history, &mut state.repeats) {
-        let rows = crate::session_tools::todos_for(input.conversation_id);
-        if !rows.is_empty() {
-            on_event(LoopEvent::Todos(rows));
-        }
+        crate::session_tools::emit_current_todos(input.conversation_id, on_event);
         return EmptyReplyOutcome::ContinueStep;
     }
     // An online model refused the task in words: the same request runs
@@ -339,15 +333,16 @@ pub(super) fn handle_empty_reply(
     if let Some(drive) = state.drive.as_mut() {
         let self_update =
             crate::session_tools::self_update::active(input.conversation_id) && input.depth == 0;
+        let no_playbook_todos = crate::plan_run::no_playbook_todos(input.conversation_id);
         // A plan kept from an earlier task does not drive a self-update.
-        let todos = if self_update {
+        let todos = if self_update || no_playbook_todos {
             Vec::new()
         } else {
             crate::session_tools::todos_for(input.conversation_id)
         };
         let mut gaps =
             crate::checkpoint::Gaps::of(state.brief.as_ref(), &todos, state.evidence, &kept.fresh);
-        if self_update {
+        if self_update || no_playbook_todos {
             gaps.uncovered.clear();
         }
         drive.settle(&mut gaps);
@@ -526,10 +521,7 @@ pub(super) fn handle_empty_reply(
     // call, the Stop hook) also goes on: once the turn ends, a
     // queued steer is handed back unsent.
     if take_steers(input, history, &mut state.repeats) {
-        let rows = crate::session_tools::todos_for(input.conversation_id);
-        if !rows.is_empty() {
-            on_event(LoopEvent::Todos(rows));
-        }
+        crate::session_tools::emit_current_todos(input.conversation_id, on_event);
         return EmptyReplyOutcome::ContinueStep;
     }
     // Last of the checks that can send the run back, so it grades the

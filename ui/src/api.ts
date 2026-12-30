@@ -184,43 +184,6 @@ export interface Decision {
   hard: boolean;
 }
 
-export type PlanOrigin = "user" | "nyx" | "legacy_unknown";
-
-export type PlanTrigger =
-  | "composer"
-  | "voice"
-  | "remote_user"
-  | "background"
-  | "proactive"
-  | "routine"
-  | "follow_up"
-  | "helper"
-  | "workflow"
-  | "migration";
-
-export type PlanState =
-  | "active"
-  | "waiting"
-  | "completed"
-  | "stopped"
-  | "retired"
-  | "dismissed";
-
-export interface PlanMeta {
-  planId: string;
-  conversationId: string;
-  runId: string;
-  activeRunId: string;
-  origin: PlanOrigin;
-  trigger?: PlanTrigger;
-  state: PlanState;
-  createdMs: number;
-  updatedMs: number;
-  finishedMs?: number;
-  revision: number;
-  boardCardId?: string;
-}
-
 export interface TodoWire {
   id: string;
   content: string;
@@ -239,6 +202,52 @@ export interface TodoWire {
   verification?: { checks?: string[]; verdict: string };
   kind?: string;
   evidence?: string;
+}
+
+/** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
+export type PlanOriginWire = "user" | "nyx" | "legacy_unknown";
+
+/** Lifecycle of one plan record (`nyx_core::wire::PlanState`). */
+export type PlanStateWire =
+  | "active"
+  | "waiting"
+  | "completed"
+  | "stopped"
+  | "retired"
+  | "dismissed";
+
+/** How the owning run was started (`nyx_core::wire::PlanTrigger`). */
+export type PlanTriggerWire =
+  | "composer"
+  | "voice"
+  | "remote_user"
+  | "background"
+  | "proactive"
+  | "routine"
+  | "follow_up"
+  | "helper"
+  | "workflow"
+  | "migration";
+
+/** Backend-stamped metadata for one agent plan (`nyx_core::wire::PlanMeta`). */
+export interface PlanMeta {
+  planId: string;
+  conversationId: string;
+  runId: string;
+  activeRunId: string;
+  origin: PlanOriginWire;
+  trigger?: PlanTriggerWire;
+  state: PlanStateWire;
+  createdMs: number;
+  updatedMs: number;
+  finishedMs?: number;
+  revision: number;
+  boardCardId?: string;
+}
+
+export interface SendChatPlanCtx {
+  planOrigin?: PlanOriginWire;
+  planTrigger?: PlanTriggerWire;
 }
 
 /** What a thought holds: a cloud model's summary, a local model's own words,
@@ -626,6 +635,7 @@ export function sendChat(
   attachments: string[] = [],
   untyped: string[] = [],
   replyTo?: ReplyRef | null,
+  plan?: SendChatPlanCtx,
 ): Promise<string> {
   return invoke<string>("send_chat", {
     conversationId,
@@ -635,8 +645,15 @@ export function sendChat(
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...(plan?.planOrigin ? { planOrigin: plan.planOrigin } : {}),
+    ...(plan?.planTrigger ? { planTrigger: plan.planTrigger } : {}),
     ...printLabViewFor(conversationId),
   });
+}
+
+/** Persist Mark done for one user-origin plan in this chat. */
+export function sessionMarkPlanDone(conversationId: string, planId: string): Promise<PlanMeta> {
+  return invoke<PlanMeta>("session_mark_plan_done", { conversationId, planId });
 }
 
 export function toggleMessageReaction(
@@ -5087,6 +5104,43 @@ export function runGithub(tool: GithubTool): Promise<GithubRan> {
   return invoke<GithubRan>("run_github", { tool });
 }
 
+/** Local Git readiness for Connectors → GitHub (never includes credentials). */
+export type GithubReadinessState =
+  | "disconnected"
+  | "checking"
+  | "ready"
+  | "attention"
+  | "missing";
+
+export interface GithubReadinessItem {
+  state: GithubReadinessState;
+  message: string;
+}
+
+export interface GithubReadiness {
+  state: GithubReadinessState;
+  summary: string;
+  git: GithubReadinessItem;
+  gh: GithubReadinessItem;
+  identity: GithubReadinessItem;
+  push: GithubReadinessItem;
+  windowsShell?: GithubReadinessItem;
+  name?: string;
+  email?: string;
+  details: string[];
+  checking: boolean;
+}
+
+/** Read-only snapshot of local Git / gh / Windows readiness. Never writes. */
+export function getGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("get_github_readiness");
+}
+
+/** Apply only missing local Git settings; used by Check / Fix. */
+export function ensureGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("ensure_github_readiness");
+}
+
 /** Connectors → Hooks (src-tauri/src/project_hooks.rs). */
 export type HookOrigin = "user" | "project" | "plugin";
 
@@ -5602,6 +5656,8 @@ export interface HelperWork {
 
 export interface Queue {
   todos: QueueTodo[];
+  /** Chat projection metadata for the active user plan, when any. */
+  plan?: PlanMeta;
   tasks: QueueTask[];
   /** The chat's helper work, also after a relaunch, when it has no tasks. */
   work?: HelperWork[];

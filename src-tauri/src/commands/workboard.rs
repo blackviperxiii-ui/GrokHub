@@ -258,6 +258,7 @@ pub(crate) fn start_card_queue(app: AppHandle) {
                     attachments: Vec::new(),
                     clock: None,
                     print_lab_view: None,
+                    plan: nyx_agent::PlanRunCtx::nyx(nyx_core::wire::PlanTrigger::Background),
                 };
                 let settings = current(&state);
                 let stop = chat_turn(app.clone(), &state, start.chat.clone(), turn, settings).await;

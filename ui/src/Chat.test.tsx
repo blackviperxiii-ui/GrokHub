@@ -20,10 +20,20 @@ const api = vi.hoisted(() => ({
     Promise.resolve(null),
   ),
   gap: null as (() => void) | null,
-  getQueue: vi.fn<() => Promise<{ todos: unknown[]; tasks: unknown[] }>>(() =>
+  sendChat: vi.fn<
+    (
+      id: string,
+      text: string,
+      mode?: SessionMode,
+      attachments?: string[],
+      untyped?: string[],
+      replyTo?: { messageId: string; text: string } | null,
+      plan?: { planOrigin?: "user" | "nyx"; planTrigger?: string },
+    ) => Promise<string>
+  >(),
+  getQueue: vi.fn<() => Promise<{ todos: unknown[]; tasks: unknown[]; plan?: unknown }>>(() =>
     Promise.resolve({ todos: [], tasks: [] }),
   ),
-  sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
   checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
@@ -94,6 +104,19 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
+  sessionMarkPlanDone: vi.fn(() =>
+    Promise.resolve({
+      planId: "plan-1",
+      conversationId: "c1",
+      runId: "r1",
+      activeRunId: "r1",
+      origin: "user" as const,
+      state: "dismissed" as const,
+      createdMs: 1,
+      updatedMs: 2,
+      revision: 2,
+    }),
+  ),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -119,7 +142,8 @@ vi.mock("./autoSetupApi", () => auto);
 
 vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
-  getQueue: (...args: Parameters<() => Promise<{ todos: unknown[]; tasks: unknown[] }>>) => api.getQueue(...args),
+  getQueue: api.getQueue,
+  sessionMarkPlanDone: api.sessionMarkPlanDone,
   getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
@@ -3162,6 +3186,115 @@ describe("Chat", () => {
       expect(await screen.findByText("Cloud isn't signed in")).toBeVisible();
     });
   });
+
+  describe("plan scope", () => {
+    beforeEach(async () => {
+      const { resetPlanStore } = await import("./features/todos/planStore");
+      resetPlanStore();
+    });
+    const USER_PLAN = {
+      planId: "plan-1",
+      conversationId: "",
+      runId: "run-1",
+      activeRunId: "run-1",
+      origin: "user" as const,
+      trigger: "composer" as const,
+      state: "active" as const,
+      createdMs: 1,
+      updatedMs: 1,
+      revision: 3,
+    };
+
+    const ROWS = [
+      { id: "t1", content: "Step one", status: "in_progress" },
+      { id: "t2", content: "Step two", status: "pending" },
+    ];
+
+    beforeEach(() => {
+      vi.mocked(api.getQueue).mockResolvedValue({ todos: [], tasks: [] });
+      api.sessionMarkPlanDone.mockClear();
+    });
+
+    it("drops Nyx todo events and applies newer user plan revisions", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const finish = holdTurn();
+      const id = await startTurn("hello");
+      emit(id, {
+        kind: "todos",
+        todos: ROWS,
+        plan: { ...USER_PLAN, conversationId: id, revision: 1 },
+      });
+      await waitFor(() => expect(screen.getByText("0/2")).toBeInTheDocument());
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS,
+        plan: { ...USER_PLAN, conversationId: id, origin: "nyx", revision: 2 },
+      });
+      expect(screen.getByText("0/2")).toBeInTheDocument();
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 2 },
+      });
+      await waitFor(() => expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument());
+
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 1 },
+      });
+      expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument();
+      finish();
+    });
+
+    it("passes Nyx follow-up plan context from a send prefill", async () => {
+      render(
+        <Chat
+          onOpenSettings={() => {}}
+          prefill={{
+            text: "Pick a night for Elden Ring",
+            n: 1,
+            send: true,
+            planOrigin: "nyx",
+            planTrigger: "follow_up",
+          }}
+        />,
+      );
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      expect(api.sendChat.mock.calls[0][6]).toEqual({ planOrigin: "nyx", planTrigger: "follow_up" });
+    });
+
+    it("persists Mark done and hides the plan on failure rollback", async () => {
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const finish = holdTurn();
+      const id = await startTurn("go");
+      emit(id, {
+        kind: "todos",
+        todos: ROWS.map((t) => ({ ...t, status: "completed" })),
+        plan: { ...USER_PLAN, conversationId: id, state: "completed", revision: 1 },
+      });
+      await waitFor(() => expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument());
+      api.sessionMarkPlanDone.mockRejectedValueOnce(new Error("disk busy"));
+      fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+      await waitFor(() => expect(screen.getByText("Couldn't save. Try again.")).toBeInTheDocument());
+      expect(screen.getByText("✓ Plan done · 2/2")).toBeInTheDocument();
+
+      api.sessionMarkPlanDone.mockResolvedValueOnce({
+        ...USER_PLAN,
+        conversationId: id,
+        state: "dismissed",
+        revision: 2,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+      await waitFor(() => expect(api.sessionMarkPlanDone).toHaveBeenCalledWith(id, "plan-1"));
+      await waitFor(() => expect(screen.queryByText("✓ Plan done · 2/2")).toBeNull());
+      finish();
+    });
+  });
 });
 
 describe("applyEvent", () => {
@@ -3800,6 +3933,49 @@ describe("Chat history", () => {
       { kind: "user", text: "attach the file" },
       { kind: "assistant", text: "switching to Get self", streaming: false },
     ]);
+  });
+
+  it("hides compaction summary, ledger and standing rules on reload", () => {
+    const compacted: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "fix the dock" },
+        { role: "assistant", text: "On it." },
+        { role: "user", text: "and the bar" },
+        { role: "assistant", text: "Done." },
+        {
+          role: "user",
+          text:
+            "This session is being continued from a previous conversation that ran out of context. " +
+            "The summary below covers the earlier portion of the conversation.\n\n" +
+            "<conversation_summary>\nFixed the dock and the bar.\n</conversation_summary>",
+        },
+        {
+          role: "user",
+          text: "<harness_ledger>\nKept by the app from the tool calls themselves.\nFiles written:\n- /home/user/SPEC.md\n</harness_ledger>",
+        },
+        {
+          role: "user",
+          text: "<standing_rules>\nKeep it short.\n<dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>",
+        },
+        { role: "user", text: "now the roof" },
+        {
+          role: "assistant",
+          text: "Roof done.\n<harness_ledger>\nFiles written:\n- a.rs\n</harness_ledger>",
+        },
+      ],
+    };
+    expect(itemsFrom(compacted)).toEqual([
+      { kind: "user", text: "fix the dock" },
+      { kind: "assistant", text: "On it.", streaming: false },
+      { kind: "user", text: "and the bar" },
+      { kind: "assistant", text: "Done.", streaming: false },
+      { kind: "user", text: "now the roof" },
+      { kind: "assistant", text: "Roof done.", streaming: false },
+    ]);
+    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("<harness_ledger>");
+    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("<standing_rules>");
+    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("This session is being continued");
   });
 
   it("replaces leaked stall Blocked harness text with a friendly line", () => {
@@ -5140,12 +5316,36 @@ describe("Chat planStore sync and literal Steered text", () => {
           { id: "a", content: "First chat step", status: "completed" },
           { id: "b", content: "First chat open", status: "pending" },
         ],
+        plan: {
+          planId: "plan-first",
+          conversationId: first,
+          runId: "run-first",
+          activeRunId: "run-first",
+          origin: "user",
+          trigger: "composer",
+          state: "active",
+          createdMs: 1,
+          updatedMs: 1,
+          revision: 1,
+        },
       });
       emit("other-chat", {
         kind: "todos",
         todos: [
           { id: "x", content: "Other chat step", status: "pending" },
         ],
+        plan: {
+          planId: "plan-other",
+          conversationId: "other-chat",
+          runId: "run-other",
+          activeRunId: "run-other",
+          origin: "user",
+          trigger: "composer",
+          state: "active",
+          createdMs: 1,
+          updatedMs: 1,
+          revision: 1,
+        },
       });
     });
 
