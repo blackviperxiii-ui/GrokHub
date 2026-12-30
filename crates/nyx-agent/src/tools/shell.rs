@@ -801,7 +801,8 @@ pub(crate) fn run_limited(
     // read, so `/rewind step` can undo whatever it did to the tree.
     crate::file_checkpoint::before_shell(&cwd, &command);
     if elevated {
-        let mut output = run_elevated_shell(&command, &run_in);
+        // Cap after saving the whole elevated text (same as the unelevated path).
+        let mut output = run_elevated_shell(&command, &run_in, timeout_ms, stop);
         let keep = super::spool::Keep {
             workspace: &cwd,
             session,
@@ -869,23 +870,45 @@ pub(crate) fn run_limited(
 
 /// Run `command` behind the native OS admin prompt and return shell-shaped
 /// tool output (`exit N` + streams, or a clear dismiss / no-prompt message).
-fn run_elevated_shell(command: &str, run_in: &Path) -> ToolOutput {
-    use crate::elevate::{admin_ps_capture, admin_sh_capture, root_sh_capture};
+/// Honors the caller's timeout and Stop/Halt checks.
+fn run_elevated_shell(
+    command: &str,
+    run_in: &Path,
+    timeout_ms: u64,
+    stop: StopChecks<'_>,
+) -> ToolOutput {
+    use crate::elevate::{
+        admin_ps_capture_timed, admin_sh_capture_timed, root_sh_capture_timed,
+    };
+    use std::time::Duration;
 
     let script = elevated_script(command, run_in);
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let cancelled = || (stop.0)() || (stop.1)();
     let captured = if cfg!(windows) {
-        admin_ps_capture(&script)
+        admin_ps_capture_timed(&script, timeout, &cancelled)
     } else if cfg!(target_os = "macos") {
-        admin_sh_capture(&script)
+        admin_sh_capture_timed(&script, timeout, &cancelled)
     } else {
-        root_sh_capture(&script)
+        root_sh_capture_timed(&script, timeout, &cancelled)
     };
     elevated_capture_to_tool(&captured)
 }
 
 /// Map a captured elevate result to shell tool output without opening a prompt.
 fn elevated_capture_to_tool(captured: &crate::elevate::ElevatedOutput) -> ToolOutput {
-    use crate::elevate::Elevated;
+    use crate::elevate::{is_stopped, is_timed_out, Elevated};
+    if is_stopped(&captured.outcome) {
+        return ToolOutput::err("Elevated command was stopped; nothing more ran.");
+    }
+    if is_timed_out(&captured.outcome) {
+        let why = match &captured.outcome {
+            Elevated::Failed(why) => why.as_str(),
+            _ => "timed out",
+        };
+        let body = merge_elevated_streams(&captured.stdout, &captured.stderr);
+        return finish(why, body.as_bytes(), true);
+    }
     match &captured.outcome {
         Elevated::Dismissed => ToolOutput::err(
             "User declined the admin (UAC) prompt; nothing was changed.",
@@ -904,22 +927,35 @@ fn elevated_capture_to_tool(captured: &crate::elevate::ElevatedOutput) -> ToolOu
     }
 }
 
+/// Build the elevated script: `cd` / `Set-Location` into `run_in`, then the
+/// user command. Windows strips `\\?\` via [`plain_dir`] and fails before the
+/// command if the directory change fails.
 fn elevated_script(command: &str, run_in: &Path) -> String {
     if cfg!(windows) {
-        let dir = crate::elevate::escape_ps_single(&run_in.to_string_lossy().replace('/', "\\"));
-        format!("Set-Location -LiteralPath '{dir}'; {command}")
+        let raw = run_in.to_string_lossy().replace('/', "\\");
+        let dir = crate::elevate::escape_ps_single(&plain_dir(&raw));
+        // -ErrorAction Stop + catch: do not run the user command in the wrong folder.
+        format!(
+            "try {{ Set-Location -LiteralPath '{dir}' -ErrorAction Stop }} \
+             catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; {command}"
+        )
     } else {
         let dir = run_in.to_string_lossy();
         let quoted = format!("'{}'", dir.replace('\'', "'\\''"));
+        // `cd &&` already fails closed if the folder is missing.
         format!("cd {quoted} && {command}")
     }
 }
 
 fn merge_elevated_streams(stdout: &str, stderr: &str) -> String {
+    let stderr = {
+        let cleaned = plain_stderr(stderr.as_bytes().to_vec());
+        String::from_utf8_lossy(&cleaned).into_owned()
+    };
     match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => String::new(),
         (false, true) => stdout.to_string(),
-        (true, false) => stderr.to_string(),
+        (true, false) => stderr,
         (false, false) => format!("{stdout}\n{stderr}"),
     }
 }
@@ -3607,10 +3643,32 @@ mod tests {
         let script = super::elevated_script("echo hi", &dir);
         if cfg!(windows) {
             assert!(script.contains("Set-Location -LiteralPath"), "{script}");
+            assert!(script.contains("-ErrorAction Stop"), "{script}");
+            assert!(script.contains("exit 1"), "{script}");
             assert!(script.contains("echo hi"), "{script}");
         } else {
             assert!(script.starts_with("cd '/tmp/nyx-elev-wd' && "), "{script}");
             assert!(script.ends_with("echo hi"), "{script}");
+        }
+    }
+
+    #[test]
+    fn elevated_script_strips_windows_verbatim_prefix() {
+        let dir = std::path::PathBuf::from(r"\\?\C:\Users\user\ws");
+        let script = super::elevated_script("Get-Location", &dir);
+        if cfg!(windows) {
+            assert!(
+                script.contains(r"C:\Users\user\ws"),
+                "plain path missing: {script}"
+            );
+            assert!(
+                !script.contains(r"\\?\C:"),
+                "verbatim prefix left in: {script}"
+            );
+            assert!(script.contains("-ErrorAction Stop"), "{script}");
+        } else {
+            // Non-Windows still quotes the path as given.
+            assert!(script.contains("cd "), "{script}");
         }
     }
 
@@ -3623,8 +3681,16 @@ mod tests {
     }
 
     #[test]
+    fn merge_elevated_streams_strips_clixml_noise() {
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">Access is denied._x000D__x000A_</S></Objs>";
+        let merged = super::merge_elevated_streams("", raw);
+        assert!(!merged.contains("CLIXML"), "{merged}");
+        assert!(merged.contains("Access is denied."), "{merged}");
+    }
+
+    #[test]
     fn elevated_dismissed_and_done_map_to_tool_text() {
-        use crate::elevate::{Elevated, ElevatedOutput};
+        use crate::elevate::{Elevated, ElevatedOutput, ELEVATED_STOPPED};
         let dismissed = ElevatedOutput {
             outcome: Elevated::Dismissed,
             stdout: String::new(),
@@ -3659,6 +3725,31 @@ mod tests {
         let text = super::elevated_capture_to_tool(&failed);
         assert!(text.failed);
         assert!(text.text.starts_with("exit 1\n"), "{}", text.text);
+
+        let stopped = ElevatedOutput {
+            outcome: Elevated::Failed(ELEVATED_STOPPED.into()),
+            stdout: String::new(),
+            stderr: String::new(),
+            code: None,
+        };
+        let text = super::elevated_capture_to_tool(&stopped);
+        assert!(text.failed);
+        assert!(text.text.contains("was stopped"), "{}", text.text);
+
+        let timed = ElevatedOutput {
+            outcome: Elevated::Failed("timed out after 120s; it may still be running".into()),
+            stdout: "partial".into(),
+            stderr: String::new(),
+            code: None,
+        };
+        let text = super::elevated_capture_to_tool(&timed);
+        assert!(text.failed);
+        assert!(
+            text.text.contains("timed out after 120s"),
+            "{}",
+            text.text
+        );
+        assert!(text.text.contains("partial"), "{}", text.text);
     }
 }
 
