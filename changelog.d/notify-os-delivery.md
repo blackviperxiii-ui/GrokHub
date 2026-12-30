@@ -1,4 +1,4 @@
-- Notifications: Print Lab alerts (a failed, finished, stalled or out-of-filament print, and the vision failure guard) now reach the bell, a toast and the desktop notification, each with Open Print Lab.
+- Notifications: Print Lab alerts (a failed, finished, stalled or out-of-filament print, and the vision failure guard) now reach the bell, a toast and the desktop notification, each with Open Print Lab. A print you cancelled yourself sends none.
 - Notifications: quiet hours and a running game now hold back finished replies, blocked cards, automations and print status. A failing print and a step waiting for your OK still come through; Settings → General has one switch to turn the print bypass off.
 - Notifications: scheduled, webhook and failed automations notify, the finished-reply notice names the app and the chat, and clicking a desktop notification opens that chat, printer, Automations, Workboard or Pulse.
 - Notifications: an optional chime for Print Lab alerts (Settings → General, off by default).
