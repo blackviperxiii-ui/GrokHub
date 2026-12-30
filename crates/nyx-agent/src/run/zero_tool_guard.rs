@@ -40,7 +40,7 @@ fn bad_zero_tool_reply(last_assistant: &str) -> bool {
 pub(super) fn handle(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
-    _user_text: &str,
+    user_text: &str,
     last_assistant: &str,
     kept: &Kept,
     state: &mut TurnState,
@@ -88,9 +88,12 @@ pub(super) fn handle(
                 .as_deref()
                 .unwrap_or(input.model)
                 .to_string();
-            if let Some(model) =
-                crate::route::action_escalate::pick_next(input.conversation_id, &current, &state.tried_escalate_models)
-            {
+            if let Some(model) = crate::route::action_escalate::pick_next(
+                input.conversation_id,
+                &current,
+                &state.tried_escalate_models,
+                user_text,
+            ) {
                 state.tried_escalate_models.push(model.clone());
                 crate::route::escalate::hold(input.conversation_id, &model);
                 state.step_model = Some(model);
@@ -111,9 +114,12 @@ pub(super) fn handle(
                 .as_deref()
                 .unwrap_or(input.model)
                 .to_string();
-            if let Some(model) =
-                crate::route::action_escalate::pick_next(input.conversation_id, &current, &state.tried_escalate_models)
-            {
+            if let Some(model) = crate::route::action_escalate::pick_next(
+                input.conversation_id,
+                &current,
+                &state.tried_escalate_models,
+                user_text,
+            ) {
                 state.tried_escalate_models.push(model.clone());
                 crate::route::escalate::hold(input.conversation_id, &model);
                 state.step_model = Some(model);

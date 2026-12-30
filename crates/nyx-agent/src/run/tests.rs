@@ -11729,6 +11729,83 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
 }
 
 #[test]
+fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
+    let empty = workspace("edit-verify-midturn-empty");
+    let bound = workspace("edit-verify-midturn-bound");
+    let _cfg = crate::perm::ConfigGuard::set(empty.join("config"));
+    std::fs::create_dir_all(bound.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        bound.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/src/lib.rs"),
+        "pub fn n() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let (out, bound_res) = crate::tools::project_folder::run(
+        "conv-midturn-ws",
+        &serde_json::json!({
+            "path": bound.to_string_lossy(),
+            "create": false
+        }),
+        false,
+    );
+    assert!(!out.failed, "{}", out.text);
+    let live = bound_res.expect("bound").path;
+    // finalize/run_check use TurnState.workspace(input.workspace): mid-turn
+    // bind wins over the empty LoopIn path.
+    let workspace_live = Some(live.clone());
+    let effective = workspace_live
+        .as_deref()
+        .unwrap_or(empty.as_path());
+    assert_eq!(effective, live.as_path());
+    let paths = vec!["crates/alpha/src/lib.rs".to_string()];
+    assert!(
+        crate::edit_verify::detect_lint(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the lint root"
+    );
+    assert!(
+        crate::edit_verify::detect_lint(effective, &paths).is_some(),
+        "lint must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        !crate::edit_verify::plan_edit_checks(effective, &paths).is_empty(),
+        "edit checks must resolve against the mid-turn bound workspace"
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = seen.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |ws, cmd| {
+        seen_ref
+            .lock()
+            .unwrap()
+            .push(ws.display().to_string());
+        ToolOutput::ok(format!("{} ok", cmd.kind))
+    });
+    let cmd = crate::edit_verify::detect_lint(effective, &paths).expect("lint");
+    let out = crate::edit_verify::run_verify(
+        effective,
+        Some("conv-midturn-ws"),
+        &cmd,
+        (&|| false, &|| false),
+    );
+    assert!(!out.failed, "{}", out.text);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0], effective.display().to_string());
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_dir_all(&bound);
+}
+
+
+#[test]
 fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
     let dir = workspace("edit-verify-lint-order");
     std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();

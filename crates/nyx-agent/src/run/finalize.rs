@@ -802,7 +802,10 @@ fn run_edit_verification(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> VerifyStep {
     // Order 0.13: auto-lint before the test/check step.
-    if let Some(lint) = crate::edit_verify::detect_lint(input.workspace, modified_paths) {
+    // Owned copy so edit_verify can mutably borrow `state` while checks run.
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
+    let workspace = workspace_buf.as_path();
+    if let Some(lint) = crate::edit_verify::detect_lint(workspace, modified_paths) {
         let out = match run_check(input, state, "edit_lint", &lint, on_event) {
             Ok(out) => out,
             Err(stop) => return VerifyStep::Stop(stop),
@@ -847,7 +850,7 @@ fn run_edit_verification(
     }
 
     let mut passed: Option<String> = None;
-    for check in crate::edit_verify::plan_edit_checks(input.workspace, modified_paths) {
+    for check in crate::edit_verify::plan_edit_checks(workspace, modified_paths) {
         let mut cmd = check.command;
         let mut out = match run_check(input, state, "edit_verify", &cmd, on_event) {
             Ok(out) => out,
@@ -956,8 +959,9 @@ fn run_check(
     };
     card("in_progress", &cmd.command);
     let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
     let out = crate::edit_verify::run_verify(
-        input.workspace,
+        workspace_buf.as_path(),
         Some(input.conversation_id),
         cmd,
         (&stop, &|| halted_everywhere(input)),

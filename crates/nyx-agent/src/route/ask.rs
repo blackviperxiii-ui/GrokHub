@@ -118,8 +118,8 @@ impl AskKind {
 }
 
 /// Everything [`read`] looks at besides the words.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AskContext {
+#[derive(Debug, Clone, Default)]
+pub struct AskContext<'a> {
     /// Tokens the request carries (history included).
     pub ctx_tokens: u64,
     /// The turn has an image.
@@ -130,6 +130,9 @@ pub struct AskContext {
     pub plan_mode: bool,
     /// The kind of the previous turn in this chat, for short follow-ups.
     pub prior: Option<AskKind>,
+    /// Earlier user messages in this chat (oldest first), for go-ahead
+    /// inheritance through [`super::action_intent::classify`].
+    pub prior_user: &'a [&'a str],
 }
 
 /// A3: what a turn puts at risk, from its own words.
@@ -1551,7 +1554,7 @@ fn features(text: &str) -> Features {
 
 // ---------------------------------------------------------------- the read
 
-fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
+fn score(f: &Features, cx: &AskContext<'_>) -> BTreeMap<AskKind, f64> {
     let code = (f.fenced * 3 + f.code_tokens.min(6) + f.paths.min(4) * 2 + f.inline_code.min(3))
         as f64
         + f.code_words.min(4) as f64 * 2.0
@@ -1627,7 +1630,7 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
 }
 
 /// Difficulty for a kind, from structure, not just length.
-fn difficulty(kind: AskKind, f: &Features, cx: &AskContext) -> f64 {
+fn difficulty(kind: AskKind, f: &Features, cx: &AskContext<'_>) -> f64 {
     let base = match kind {
         AskKind::Greeting => 0.0,
         AskKind::QuickFact => 0.08,
@@ -1864,13 +1867,13 @@ pub fn own_words(text: &str) -> &str {
     text
 }
 
-pub fn read(text: &str, cx: &AskContext) -> AskRead {
+pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
     let text = own_words(text);
     // Card/task/issue action asks: force the agentic (debug) lane so tools
     // stay on. Coding actions fall through to normal scoring so a one-file
     // edit stays CodeSmall and a destructive "run …" ask keeps its stakes
     // kind; scoring that would pick Chat is upgraded to CodeSmall below.
-    let action = super::action_intent::classify(text, &[]);
+    let action = super::action_intent::classify(text, cx.prior_user);
     if let Some(intent) = action.as_ref() {
         if intent.kind == super::action_intent::ActionKind::Agentic {
             let forced = AskKind::Debug;
@@ -2546,6 +2549,27 @@ mod tests {
         assert_eq!(
             read("Make a plan!", &AskContext::default()).kind,
             AskKind::Plan
+        );
+    }
+
+    #[test]
+    fn go_ahead_inherits_prior_card_ask_through_prior_user() {
+        let prior = ["Please pick up the Ready card on the board and implement the fix."];
+        let cx = AskContext {
+            prior_user: &prior,
+            ..AskContext::default()
+        };
+        let r = read("ok get it done", &cx);
+        assert_eq!(r.kind, AskKind::Debug, "rules={:?}", r.rules);
+        assert!(
+            r.rules.iter().any(|id| id == "ask:action_go_ahead"),
+            "expected action_go_ahead, got {:?}",
+            r.rules
+        );
+        assert_eq!(
+            read("ok get it done", &AskContext::default()).kind,
+            AskKind::Chat,
+            "without priors a bare go-ahead stays casual chat"
         );
     }
 }

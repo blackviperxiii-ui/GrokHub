@@ -105,6 +105,20 @@ pub fn prior_refs(texts: &[String]) -> Vec<&str> {
     texts.iter().map(String::as_str).collect()
 }
 
+/// Prior user texts from a request, excluding the newest user message.
+pub fn prior_user_from_input(input: &[crate::InputItem]) -> Vec<String> {
+    let last = input
+        .iter()
+        .rposition(|item| {
+            matches!(
+                item,
+                crate::InputItem::Message { role, .. } if role == "user"
+            )
+        })
+        .unwrap_or(0);
+    prior_user_texts(input, last)
+}
+
 /// Classify the latest ask using prior user messages in `history`.
 pub fn action_for_turn(
     user_text: &str,

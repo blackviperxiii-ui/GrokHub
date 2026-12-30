@@ -44,10 +44,40 @@ impl Drop for RegistryForTests {
     }
 }
 
+/// True when the user's own words ask to stay offline / on-device / local coding.
+pub(crate) fn explicit_stay_local(user_text: &str) -> bool {
+    let t = user_text.to_ascii_lowercase();
+    let t = t.replace('\u{2019}', "'");
+    const MARKERS: &[&str] = &[
+        "offline",
+        "local only",
+        "local-only",
+        "locally only",
+        "local coding",
+        "on this computer",
+        "on-device",
+        "on device",
+        "without the network",
+        "without network",
+        "stay local",
+        "keep it local",
+        "no cloud",
+        "don't use the cloud",
+        "do not use the cloud",
+    ];
+    MARKERS.iter().any(|m| t.contains(m))
+}
+
 /// Next capable model not in `tried`, or `None` when exhausted.
-pub fn pick_next(conversation_id: &str, current: &str, tried: &[String]) -> Option<String> {
+pub fn pick_next(
+    conversation_id: &str,
+    current: &str,
+    tried: &[String],
+    user_text: &str,
+) -> Option<String> {
     let dir = crate::perm::config_dir();
-    let local_only = escalate::local_only(&dir, conversation_id);
+    let local_only =
+        escalate::local_only(&dir, conversation_id) || explicit_stay_local(user_text);
     let tried_set: HashSet<&str> = tried.iter().map(|s| s.as_str()).collect();
     let reg = registry();
 
@@ -132,7 +162,7 @@ mod tests {
         ]);
         let _guard = RegistryForTests::set(r);
         assert_eq!(
-            pick_next("conv", "qwen2.5-coder-7b", &[]).as_deref(),
+            pick_next("conv", "qwen2.5-coder-7b", &[], "").as_deref(),
             Some("qwen3-coder-30b-a3b")
         );
     }
@@ -146,7 +176,7 @@ mod tests {
         ]);
         let _guard = RegistryForTests::set(r);
         let tried = vec!["qwen3-coder-30b-a3b".to_string()];
-        let next = pick_next("conv", "qwen3-coder-30b-a3b", &tried);
+        let next = pick_next("conv", "qwen3-coder-30b-a3b", &tried, "");
         assert!(next.is_some_and(|m| providers::is_free_model(&m) || m == "grok-4"));
     }
 
@@ -155,6 +185,28 @@ mod tests {
         let r = reg(&[("qwen2.5-coder-7b", SourceKind::Local), ("grok-4", SourceKind::XaiApi)]);
         let _guard = RegistryForTests::set(r);
         let _off = nyx_core::offline::force_for_thread(true);
-        assert_eq!(pick_next("offline-conv", "qwen2.5-coder-7b", &[]), None);
+        assert_eq!(pick_next("offline-conv", "qwen2.5-coder-7b", &[], ""), None);
+    }
+
+    #[test]
+    fn explicit_offline_or_local_coding_ask_never_picks_online() {
+        let r = reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _guard = RegistryForTests::set(r);
+        let _online = nyx_core::offline::force_for_thread(false);
+        assert_eq!(
+            pick_next(
+                "ask-offline",
+                "qwen2.5-coder-7b",
+                &[],
+                "Please test this offline with the local coding model"
+            ),
+            None,
+            "explicit offline/local-coding request must stay on device"
+        );
+        assert!(explicit_stay_local("run local coding tests on this computer"));
+        assert!(!explicit_stay_local("fix the typo in main.rs"));
     }
 }
