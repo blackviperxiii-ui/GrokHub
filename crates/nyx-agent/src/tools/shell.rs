@@ -98,6 +98,157 @@ pub fn command_with_dir(args: &Value) -> Option<String> {
     Some(format!("cd {home}{quoted} && {command}"))
 }
 
+/// Package-manager names whose Windows install puts a `.ps1` shim ahead of
+/// the `.cmd` one; PowerShell's execution policy then blocks the bare name.
+const CMD_SHIMS: &[&str] = &["npm", "npx", "pnpm", "yarn", "corepack"];
+
+/// Rewrite bare `npm` / `npx` / `pnpm` / `yarn` / `corepack` to the matching
+/// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Leaves paths that
+/// already name an extension alone. Does not change the user's execution
+/// policy.
+pub(crate) fn prefer_cmd_shims(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 16);
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Copy separators through unchanged.
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => {
+                    quote = None;
+                    i += 1;
+                }
+                Some(_) => i += 1,
+                None if b == b'"' || b == b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                None if b.is_ascii_whitespace()
+                    || matches!(b, b';' | b'|' | b'&' | b'(' | b')') =>
+                {
+                    break;
+                }
+                None => i += 1,
+            }
+        }
+        let word = &command[start..i];
+        if let Some(shim) = bare_cmd_shim(word) {
+            out.push_str(shim);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn bare_cmd_shim(word: &str) -> Option<&'static str> {
+    let bare = word.trim_matches(|c| matches!(c, '"' | '\''));
+    if bare.contains(['/', '\\']) || bare.contains('.') {
+        return None;
+    }
+    let lower = bare.to_ascii_lowercase();
+    CMD_SHIMS.iter().find_map(|name| {
+        (lower == *name).then_some(match *name {
+            "npm" => "npm.cmd",
+            "npx" => "npx.cmd",
+            "pnpm" => "pnpm.cmd",
+            "yarn" => "yarn.cmd",
+            "corepack" => "corepack.cmd",
+            _ => unreachable!(),
+        })
+    })
+}
+
+/// Hint naming the `.cmd` form when PowerShell still blocked a script shim.
+fn execution_policy_hint(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    if !(lower.contains("running scripts is disabled")
+        || lower.contains("cannot be loaded because running scripts")
+        || lower.contains("unauthorizedaccess"))
+    {
+        return None;
+    }
+    for name in CMD_SHIMS {
+        let ps1 = format!("{name}.ps1");
+        if lower.contains(&ps1) || body.contains(name) {
+            return Some(format!(
+                "PowerShell blocked `{name}.ps1`. Run `{name}.cmd` instead (execution policy was not changed)."
+            ));
+        }
+    }
+    Some(
+        "PowerShell blocked a `.ps1` shim. Run the matching `.cmd` form instead (execution policy was not changed)."
+            .into(),
+    )
+}
+
+/// Folders earlier commands or writes in this session used, so a later miss
+/// in the default workspace can name the project folder.
+static EARLIER_DIRS: Mutex<crate::lru_map::LruMap<String>> =
+    Mutex::new(crate::lru_map::LruMap::new(64));
+
+/// Remember a project folder this session's shell or file tools used.
+pub(crate) fn note_earlier_dir(session: &str, dir: &Path) {
+    if session.is_empty() {
+        return;
+    }
+    let shown = dir.to_string_lossy().replace('\\', "/");
+    if shown.is_empty() {
+        return;
+    }
+    let mut map = EARLIER_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(session, shown);
+}
+
+/// The folder earlier tools in `session` used, when it is not `workspace`.
+pub(crate) fn earlier_dir_hint(session: Option<&str>, workspace: &Path) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let mut map = EARLIER_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let earlier = map.get(session)?.clone();
+    let ws = workspace.to_string_lossy().replace('\\', "/");
+    let earlier_norm = earlier.replace('\\', "/");
+    if earlier_norm.eq_ignore_ascii_case(&ws) {
+        return None;
+    }
+    Some(earlier_norm)
+}
+
+/// Signs a failed command ran in the wrong folder (the session workspace).
+fn wrong_folder_miss(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("could not find")
+        || lower.contains("no such file")
+        || lower.contains("cannot find path")
+        || lower.contains("cannot find the path")
+        || lower.contains("not found")
+            && (lower.contains("cargo.toml")
+                || lower.contains(".ts")
+                || lower.contains(".js")
+                || lower.contains("package.json")
+                || lower.contains("src/"))
+}
+
+/// When a miss looks like the default workspace was used instead of the
+/// folder earlier commands wrote to, append that folder.
+fn maybe_folder_hint(session: Option<&str>, workspace: &Path, used_default: bool, body: &str) -> Option<String> {
+    if !used_default || !wrong_folder_miss(body) {
+        return None;
+    }
+    let earlier = earlier_dir_hint(session, workspace)?;
+    Some(format!(
+        "This command ran in the session workspace (`{}`). Earlier commands in this run used `{earlier}`. Pass working_directory for that folder (or cd there) and try again.",
+        workspace.to_string_lossy().replace('\\', "/")
+    ))
+}
+
 /// `call` without a `working_directory` that is the workspace itself, so
 /// the checks see a plain command and not a move to another folder.
 pub(crate) fn drop_workspace_dir(
@@ -545,15 +696,22 @@ pub(crate) fn run_limited(
     adopt: Option<Adopt<'_>>,
     live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
-    let command = args
+    let raw_command = args
         .get("command")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    if command.is_empty() {
+    if raw_command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    // On Windows, prefer `.cmd` shims over blocked `.ps1` ones. Elsewhere the
+    // rewrite is a no-op for paths that already name an extension; still safe.
+    let command = if cfg!(windows) {
+        prefer_cmd_shims(&raw_command)
+    } else {
+        raw_command.clone()
+    };
     if crate::sudo_pass::names_helper(&command) {
         return ToolOutput::err(*crate::sudo_pass::HELPER_REFUSAL);
     }
@@ -567,10 +725,12 @@ pub(crate) fn run_limited(
         Ok(path) => path,
         Err(err) => return ToolOutput::err(super::workspace_unavailable_error(workspace, &err)),
     };
-    let run_in = match working_dir(&cwd, args) {
-        Ok(dir) => dir.unwrap_or_else(|| cwd.clone()),
+    let named_dir = match working_dir(&cwd, args) {
+        Ok(dir) => dir,
         Err(why) => return ToolOutput::err(why),
     };
+    let used_default = named_dir.is_none();
+    let run_in = named_dir.unwrap_or_else(|| cwd.clone());
     // Snapshot the whole workspace before any command that isn't a plain
     // read, so `/rewind step` can undo whatever it did to the tree.
     crate::file_checkpoint::before_shell(&cwd, &command);
@@ -598,7 +758,7 @@ pub(crate) fn run_limited(
         output
     });
     let note = crate::package_age::lockfile_hint(&command, &run_in);
-    match (result, note) {
+    let mut output = match (result, note) {
         (Ok(mut output), Some(note)) => {
             output.text = format!("{}\n{note}", output.text);
             output
@@ -606,7 +766,22 @@ pub(crate) fn run_limited(
         (Ok(output), None) => output,
         (Err(err), Some(note)) => ToolOutput::err(format!("{err}\n{note}")),
         (Err(err), None) => ToolOutput::err(err),
+    };
+    if let Some(session) = session.filter(|s| !s.is_empty()) {
+        if !output.failed && !used_default {
+            note_earlier_dir(session, &run_in);
+        }
     }
+    if output.failed {
+        if let Some(hint) = execution_policy_hint(&output.text) {
+            output.text = format!("{}\n{hint}", output.text);
+        } else if let Some(hint) =
+            maybe_folder_hint(session, &cwd, used_default, &output.text)
+        {
+            output.text = format!("{}\n{hint}", output.text);
+        }
+    }
+    output
 }
 
 fn timeout_ms(args: &Value) -> u64 {
@@ -1842,11 +2017,59 @@ fn with_exit_epilogue(command: &str) -> String {
     format!("{command}\n{PS_EXIT_EPILOGUE}")
 }
 
+/// True when `command` already formats objects to text (or JSON/CSV).
+#[cfg(any(windows, test))]
+fn ps_already_formats(lower: &str) -> bool {
+    lower.contains("out-string")
+        || lower.contains("format-table")
+        || lower.contains("format-list")
+        || lower.contains("format-wide")
+        || lower.contains("format-custom")
+        || lower.contains("convertto-json")
+        || lower.contains("convertto-csv")
+}
+
+/// True when `command` looks like a PowerShell object pipeline that would
+/// otherwise capture as empty text under redirected stdout.
+#[cfg(any(windows, test))]
+fn ps_object_pipeline(lower: &str) -> bool {
+    lower.contains("select-object")
+        || lower.contains("where-object")
+        || lower.contains("group-object")
+        || lower.contains("sort-object")
+        || lower.contains("measure-object")
+        || lower.contains("foreach-object")
+        || lower.contains(" get-childitem")
+        || lower.starts_with("get-childitem")
+        || lower.contains(" get-item")
+        || lower.starts_with("get-item")
+        || lower.contains(" get-process")
+        || lower.starts_with("get-process")
+        || lower.contains(" get-service")
+        || lower.starts_with("get-service")
+        || lower.contains(" get-content")
+        || lower.starts_with("get-content")
+}
+
+/// Render PowerShell object pipelines (e.g. `Select-Object FullName`) as
+/// text before capture, so a successful listing is never an empty `exit 0`.
+/// Native commands (`cargo test`, `npm.cmd`, …) stay untouched so their
+/// exit codes keep driving the epilogue.
+#[cfg(any(windows, test))]
+fn format_ps_objects(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if ps_already_formats(&lower) || !ps_object_pipeline(&lower) {
+        return command.to_string();
+    }
+    format!("& {{ {command}\n}} | Out-String -Width 4096")
+}
+
 /// The whole script PowerShell runs for `command`: the prelude, the open
-/// guard, the command, then the epilogue.
+/// guard, the command (with object formatting), then the epilogue.
 #[cfg(any(windows, test))]
 fn ps_script(command: &str) -> String {
-    format!("{PS_PRELUDE}{PS_OPEN_GUARD}{}", with_exit_epilogue(command))
+    let body = format_ps_objects(command);
+    format!("{PS_PRELUDE}{PS_OPEN_GUARD}{}", with_exit_epilogue(&body))
 }
 
 #[cfg(test)]
@@ -3059,6 +3282,78 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bare_package_managers_prefer_cmd_shims() {
+        assert_eq!(super::prefer_cmd_shims("npm --version"), "npm.cmd --version");
+        assert_eq!(super::prefer_cmd_shims("npx --version"), "npx.cmd --version");
+        assert_eq!(
+            super::prefer_cmd_shims("cargo --version; npm --version; yarn -v"),
+            "cargo --version; npm.cmd --version; yarn.cmd -v"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("pnpm install && corepack prepare"),
+            "pnpm.cmd install && corepack.cmd prepare"
+        );
+        assert_eq!(super::prefer_cmd_shims("npm.cmd -v"), "npm.cmd -v");
+        assert_eq!(
+            super::prefer_cmd_shims(r"C:\tools\npm.ps1 -v"),
+            r"C:\tools\npm.ps1 -v"
+        );
+    }
+
+    #[test]
+    fn execution_policy_hint_names_the_cmd_form() {
+        let body = r"npx : File C:\Program Files\nodejs\npx.ps1 cannot be loaded because running scripts is disabled on this system.";
+        let hint = super::execution_policy_hint(body).expect("hint");
+        assert!(hint.contains("npx.cmd"), "{hint}");
+        assert!(hint.contains("execution policy was not changed"), "{hint}");
+        assert_eq!(super::execution_policy_hint("exit 0\nok"), None);
+    }
+
+    #[test]
+    fn powershell_object_pipelines_get_out_string() {
+        let wrapped = super::format_ps_objects("Get-ChildItem | Select-Object FullName");
+        assert!(wrapped.contains("Out-String -Width 4096"), "{wrapped}");
+        assert!(wrapped.contains("Select-Object FullName"), "{wrapped}");
+        let already = super::format_ps_objects("Get-ChildItem | Format-Table");
+        assert_eq!(already, "Get-ChildItem | Format-Table");
+        let script = super::ps_script("Get-ChildItem | Select-Object Name");
+        assert!(script.contains("Out-String -Width 4096"), "{script}");
+        // Native commands stay bare so LASTEXITCODE / $? stay meaningful.
+        assert_eq!(super::format_ps_objects("cargo test"), "cargo test");
+        assert_eq!(super::format_ps_objects("npm.cmd --version"), "npm.cmd --version");
+    }
+
+    #[test]
+    fn earlier_folder_hint_names_the_project_dir() {
+        let ws = std::env::temp_dir().join("gh-shell-ws-hint");
+        let project = std::env::temp_dir().join("gh-shell-project-hint");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let session = "shell-folder-hint";
+        super::note_earlier_dir(session, &project);
+        let hint = super::maybe_folder_hint(
+            Some(session),
+            &ws,
+            true,
+            "error: could not find `Cargo.toml` in the workspace",
+        )
+        .expect("hint");
+        assert!(
+            hint.contains(&project.to_string_lossy().replace('\\', "/")),
+            "{hint}"
+        );
+        assert!(hint.contains("working_directory"), "{hint}");
+        assert_eq!(
+            super::maybe_folder_hint(Some(session), &ws, false, "could not find Cargo.toml"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&project);
+    }
 }
 
 #[cfg(windows)]
@@ -3822,7 +4117,8 @@ mod win {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&path, with_exit_epilogue(command).as_bytes())
+        let staged = with_exit_epilogue(&format_ps_objects(command));
+        std::fs::write(&path, staged.as_bytes())
             .map_err(|err| format!("could not stage a long command: {err}"))?;
         let quoted = path.display().to_string().replace('\'', "''");
         Ok(line(&format!(
