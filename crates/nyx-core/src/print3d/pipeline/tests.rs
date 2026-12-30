@@ -878,10 +878,7 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
                     "{id:?} {key}"
                 );
             }
-            assert_eq!(
-                filament.contains_key("internal_bridge_fan_speed"),
-                id == EngineId::OrcaSlicer
-            );
+            assert_eq!(filament.contains_key("internal_bridge_fan_speed"), !bambu);
             assert_eq!(
                 output.setting(SettingKey::FilamentShrink),
                 Some(f64::from(measured).into())

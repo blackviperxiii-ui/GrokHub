@@ -1125,6 +1125,29 @@ fn key_slice(name: &'static str) -> &'static [&'static str] {
     }
 }
 
+pub(crate) fn shrinkage(id: EngineId, measured: f64) -> Result<f64, String> {
+    if !(50.0..=150.0).contains(&measured) {
+        return Err(format!("Measured size {measured}% is outside 50–150%."));
+    }
+    match id {
+        EngineId::PrusaSlicer => {
+            let compensation = 100.0 - measured;
+            if !(-10.0..=10.0).contains(&compensation) {
+                return Err(format!("Measured size {measured}% needs compensation outside PrusaSlicer's −10% to 10% range."));
+            }
+            Ok(compensation)
+        }
+        // Cura uses a scale factor in percent, with 100 meaning no scaling.
+        EngineId::CuraEngine => Ok(10000.0 / measured),
+        _ => Ok(measured),
+    }
+}
+
+pub(crate) fn unsupported_json(id: EngineId, name: &str) -> bool {
+    FORBIDDEN_BAMBU_FAMILY_KEYS.contains(&name)
+        || (id == EngineId::BambuStudio && BAMBU_UNSUPPORTED_KEYS.contains(&name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1402,39 +1425,4 @@ mod tests {
         assert!(!prusa_allowed.contains(&SettingKey::SmallAreaFlow));
         assert!(prusa_allowed.contains(&SettingKey::BridgeFlow));
     }
-}
-
-pub(crate) fn shrinkage(id: EngineId, measured: f64) -> Result<f64, String> {
-    if !(50.0..=150.0).contains(&measured) {
-        return Err(format!("Measured size {measured}% is outside 50–150%."));
-    }
-    match id {
-        EngineId::PrusaSlicer => {
-            let compensation = 100.0 - measured;
-            if !(-10.0..=10.0).contains(&compensation) {
-                return Err(format!("Measured size {measured}% needs compensation outside PrusaSlicer's −10% to 10% range."));
-            }
-            Ok(compensation)
-        }
-        // Cura uses a scale factor in percent, with 100 meaning no scaling.
-        EngineId::CuraEngine => Ok(10000.0 / measured),
-        _ => Ok(measured),
-    }
-}
-
-pub(crate) fn unsupported_json(id: EngineId, name: &str) -> bool {
-    matches!(
-        name,
-        "small_area_flow_compensation"
-            | "bridge_fan_speed"
-            | "avoid_crossing_walls"
-            | "min_layer_time"
-    ) || (name == "internal_bridge_fan_speed" && id == EngineId::BambuStudio)
-        || (id == EngineId::BambuStudio
-            && matches!(
-                name,
-                "small_area_infill_flow_compensation"
-                    | "small_area_infill_flow_compensation_model"
-                    | "filament_shrinkage_compensation_z"
-            ))
 }
