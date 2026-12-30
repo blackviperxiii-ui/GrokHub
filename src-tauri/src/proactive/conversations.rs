@@ -69,9 +69,14 @@ fn collect(dir: &Path, now: u64) -> Result<Vec<Candidate>, String> {
     let mut out =
         super::pro::ProactiveEngine::new(std::sync::Arc::new(move || now)).gather(&watch, &[], &[]);
     if !nyx_core::learn::store::paused(dir) && !nyx_core::learn::hub::paused() {
-        out.extend(nyx_core::anticipation::conversation_candidates(
+        let work_keys: std::collections::HashSet<String> = work
+            .iter()
+            .map(|w| nyx_core::text_quality::dedup_key(&w.title))
+            .collect();
+        out.extend(nyx_core::anticipation::conversation_candidates_excluding(
             &nyx_core::anticipation::load(dir),
             now,
+            &work_keys,
         ));
     }
     for text in nyx_agent::temporal_memory::due_followups(dir, now) {
@@ -521,6 +526,7 @@ mod tests {
             opened_ms: NOW,
             closed_ms: None,
             expires_ms: NOW + 10 * DAY_MS,
+            ..Default::default()
         });
         nyx_core::anticipation::save(dir, &store).unwrap();
     }
