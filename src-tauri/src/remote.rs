@@ -568,6 +568,33 @@ fn chat_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// How many sent alert ids are remembered; the oldest drops first.
+const SENT_ALERTS_KEPT: usize = 512;
+
+/// The alert ids already sent, so a repeat goes out once. Bounded: past
+/// `SENT_ALERTS_KEPT` only the oldest id is forgotten, never the recent ones.
+#[derive(Default)]
+struct SentAlerts {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl SentAlerts {
+    /// True the first time `id` is seen; it is remembered from then on.
+    fn first_time(&mut self, id: &str) -> bool {
+        if !self.seen.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        while self.order.len() > SENT_ALERTS_KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct WebAccess {
     running: Mutex<Option<Running>>,
@@ -582,7 +609,7 @@ pub struct WebAccess {
     /// Config directory where `web-access/remembered-phones.json` lives.
     store_dir: Mutex<Option<PathBuf>>,
     /// Deduplication set for emitted remote alert ids.
-    sent_alerts: Mutex<HashSet<String>>,
+    sent_alerts: Mutex<SentAlerts>,
 }
 
 /// This device's Tailscale MagicDNS name, when Tailscale runs. Phones have
@@ -889,15 +916,13 @@ impl WebAccess {
                 return false;
             }
         }
+        if !self
+            .sent_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_time(&alert.id)
         {
-            let mut seen = self.sent_alerts.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.insert(alert.id.clone()) {
-                return false;
-            }
-            if seen.len() > 512 {
-                seen.clear();
-                seen.insert(alert.id.clone());
-            }
+            return false;
         }
         let payload = serde_json::to_value(alert).unwrap_or(Value::Null);
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -1761,6 +1786,33 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpStream;
+
+    #[test]
+    fn sent_alerts_forget_only_the_oldest_id_past_the_cap() {
+        let mut sent = SentAlerts::default();
+        for n in 0..SENT_ALERTS_KEPT {
+            assert!(sent.first_time(&format!("alert-{n}")));
+        }
+        assert!(!sent.first_time("alert-0"), "a repeat is not sent again");
+        assert!(!sent.first_time("alert-511"));
+        // One past the cap: the oldest id goes, every recent one stays.
+        assert!(sent.first_time("alert-512"));
+        assert_eq!(sent.order.len(), 512);
+        assert_eq!(sent.seen.len(), 512);
+        for n in 1..=512 {
+            assert!(
+                !sent.first_time(&format!("alert-{n}")),
+                "alert-{n} was forgotten"
+            );
+        }
+        // alert-0 is new again, and adding it drops alert-1 and nothing else.
+        assert!(sent.first_time("alert-0"), "only the oldest was dropped");
+        assert!(!sent.first_time("alert-2"));
+        assert!(!sent.first_time("alert-512"));
+        assert!(sent.first_time("alert-1"), "then the next oldest");
+        assert_eq!(sent.order.len(), 512);
+        assert_eq!(sent.seen.len(), 512);
+    }
 
     #[test]
     fn routes_the_api_and_leaves_the_rest_to_the_page() {

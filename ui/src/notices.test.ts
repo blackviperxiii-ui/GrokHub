@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  channelOf,
   clearNotices,
   markRead,
   NO_NOTICES,
@@ -28,14 +29,14 @@ describe("the Notifications menu's model", () => {
     let n = pushNotice(NO_NOTICES, "success", "Digest finished", 1);
     for (let i = 0; i < NOTICE_CAP + 5; i++) n = pushToastOnly(n, "info", `Dismissed: ${i}`, 2 + i);
     expect(n.unread).toBe(1);
-    expect(n.items[0]).toMatchObject({ text: `Dismissed: ${NOTICE_CAP + 4}`, toastOnly: true });
-    expect(n.items.filter((i) => !i.toastOnly).map((i) => i.text)).toEqual(["Digest finished"]);
+    expect(n.items[0]).toMatchObject({ text: `Dismissed: ${NOTICE_CAP + 4}`, channel: "toast" });
+    expect(n.items.filter((i) => channelOf(i) !== "toast").map((i) => i.text)).toEqual(["Digest finished"]);
   });
 
   it("a real notice never folds into a toast-only one with the same words", () => {
     const n = pushNotice(pushToastOnly(NO_NOTICES, "info", "Saved", 1), "info", "Saved", 2);
     expect(n.unread).toBe(1);
-    expect(n.items.map((i) => [i.count, Boolean(i.toastOnly)])).toEqual([[1, false], [1, true]]);
+    expect(n.items.map((i) => [i.count, channelOf(i)])).toEqual([[1, "both"], [1, "toast"]]);
   });
 
   it("folds the same words in a row into one entry", () => {
@@ -101,6 +102,34 @@ describe("the Notifications menu's model", () => {
     n = pushNotice(n, "success", "Saved", 2, undefined, chatFrom("Trip plans"));
     expect(n.items.map((i) => i.from)).toEqual(["Chat: Trip plans", "Workboard"]);
     expect(chatFrom("  ")).toBe("Chat");
+  });
+
+  it("a notice shows as a toast and in the bell unless it says otherwise", () => {
+    const plain = pushNotice(NO_NOTICES, "info", "Reply ready", 1).items[0];
+    const asked = pushNotice(NO_NOTICES, "info", "Details?", 1, { kind: "planDetails", label: "Details" }, undefined, undefined, {
+      kind: "planMute",
+      label: "Not now",
+    }).items[0];
+    const quiet = pushNotice(NO_NOTICES, "info", "Logged", 1, undefined, undefined, undefined, undefined, { channel: "bell" }).items[0];
+    const echo = pushToastOnly(NO_NOTICES, "info", "Dismissed", 1).items[0];
+    expect([plain, asked, quiet, echo].map(channelOf)).toEqual(["both", "bell", "bell", "toast"]);
+  });
+
+  it("keeps a second button and a priority, and a different second button does not fold", () => {
+    const cause = { kind: "draft", label: "Find the cause", text: "Why?" } as const;
+    const log = { kind: "automations", label: "Open Automations" } as const;
+    let n = pushNotice(NO_NOTICES, "error", "board failed", 1, cause, "Automations", undefined, undefined, {
+      secondary: log,
+      priority: "critical",
+    });
+    expect(n.items[0]).toMatchObject({ action: cause, secondary: log, priority: "critical", count: 1 });
+    n = pushNotice(n, "error", "board failed", 2, cause, "Automations", undefined, undefined, { secondary: log });
+    expect(n.items.map((i) => i.count)).toEqual([2]);
+    n = pushNotice(n, "error", "board failed", 3, cause, "Automations");
+    expect(n.items.map((i) => [i.count, i.secondary])).toEqual([
+      [1, undefined],
+      [2, log],
+    ]);
   });
 
   it("the bell number hides at 0 and caps at 99+", () => {

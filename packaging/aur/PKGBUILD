@@ -6,8 +6,9 @@ pkgdesc="Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and
 arch=('x86_64')
 url="https://github.com/blackviperxiii-ui/GrokHub"
 license=('MIT')
-# The shell links the system webview and loads the tray library at runtime.
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'hicolor-icon-theme')
+# The shell links the system webview and ALSA (the optional alert chime), and
+# loads the tray library at runtime.
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'alsa-lib' 'hicolor-icon-theme')
 optdepends=(
   'ffmpeg: Imagine video'
   'alsa-utils: Hey Grok mic'

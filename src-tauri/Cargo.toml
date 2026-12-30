@@ -91,6 +91,9 @@ tauri-plugin-window-state = "2.5.0"
 tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-notification = "2.8.0"
 tauri-plugin-autostart = "2.7.0"
+# The optional alert chime (chime.rs) is a tone made in code and played from
+# Rust, so no sound file is ever handed to the notification plugin.
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 # The shell updates itself from its channel's GitHub release (LU-06):
 # `latest.json` points at the AppImage or NSIS installer, minisign-signed with
 # the release key the cabin already trusts.

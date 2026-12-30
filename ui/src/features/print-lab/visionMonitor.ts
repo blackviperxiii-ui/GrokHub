@@ -218,7 +218,7 @@ async function tick(run: Run) {
       if (!active(run)) return;
       const previous = views.get(run.printer)?.status?.alert ?? null;
       update(run, { status, printerState: job.state, error: captureError });
-      if (status.alert && status.alert.id !== previous?.id) notify(run.printer, session, status.alert);
+      if (status.alert && status.alert.id !== previous?.id) announce(session);
     } catch (error) {
       if (fatal(error)) stopVisionMonitor(run.printer, errorText(error));
       else update(run, { printerState: job.state, error: errorText(error) });
@@ -229,17 +229,11 @@ async function tick(run: Run) {
   }
 }
 
-function notify(printer: string, session: string, alert: VisionAlert) {
-  try {
-    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-      new Notification(`Possible print failure on ${printer}`, {
-        body: "Open Print Lab to check the printer. The print continues until you pause it.",
-        tag: `print-vision-${session}-${alert.id}`,
-      });
-    }
-  } catch {
-    // The alert remains visible in Print Lab when the system doesn't support notifications.
-  }
+/** A new alert goes out as a Print Lab notice: the desktop puts it in the
+ * bell and the toasts and sends the OS notification, whatever the browser's
+ * own notification permission says. The alert stays in Print Lab either way. */
+function announce(session: string) {
+  void call<void>("print_lab_vision_notice", { session }).catch(() => undefined);
 }
 
 export async function dismissVisionAlert(printer: string): Promise<void> {

@@ -55,6 +55,10 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
+  /** Settings → General → a failing print alerts in quiet hours and mid-game. */
+  printCriticalAlerts?: boolean;
+  /** Settings → General → Print Lab alerts play a chime. */
+  alertChime?: boolean;
   /** Settings → Appearance → Objectives beside chat. Missing from an older
    * desktop, which reads as off. */
   chatObjectives?: boolean;
@@ -513,6 +517,16 @@ export function setSummonHotkey(on: boolean): Promise<Settings> {
 
 export function setNotifications(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_notifications", { on });
+}
+
+/** Settings → General: a failing print alerts in quiet hours and mid-game. */
+export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_print_critical_alerts", { on });
+}
+
+/** Settings → General: Print Lab alerts play a chime. */
+export function setAlertChime(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_alert_chime", { on });
 }
 
 export function setDockPanels(on: boolean): Promise<Settings> {

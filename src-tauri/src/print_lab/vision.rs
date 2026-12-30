@@ -9,6 +9,7 @@ use nyx_core::creality::Target;
 use nyx_core::print_alerts::vision::{VisionConfig, VisionGuard, VisionJob, VisionStatus};
 use tauri::State;
 
+use super::notice::PrintNotice;
 use super::require_print_lab;
 use crate::ShellState;
 
@@ -156,6 +157,43 @@ pub(crate) async fn print_lab_vision_dismiss(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The alert `id`'s session is showing now, as a notice for the bell, the
+/// toasts and the desktop notification. An ended session or a dismissed
+/// alert has nothing to announce.
+fn alert_notice(dir: &Path, id: &str) -> Result<Option<PrintNotice>, String> {
+    let s = session(dir, id)?;
+    let guard = s.guard.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard
+        .status()
+        .alert
+        .map(|alert| PrintNotice::vision(&s.printer, id, alert.id)))
+}
+
+/// The page saw a new vision alert: announce it like every other Print Lab
+/// alert. The session decides what is announced, never the caller.
+#[tauri::command]
+pub(crate) async fn print_lab_vision_notice(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    session: String,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    let notice = tauri::async_runtime::spawn_blocking(move || alert_notice(&dir, &session))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(notice) = notice {
+        #[cfg(desktop)]
+        crate::os_extras::print_notice(&app, &notice);
+        #[cfg(mobile)]
+        {
+            use tauri::Emitter as _;
+            let _ = app.emit(super::notice::PRINT_NOTICE_EVENT, &notice);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -1,0 +1,198 @@
+//! A Print Lab alert on its way to the bell, the toasts and the desktop
+//! notification. Printer polls and the vision failure guard both build one,
+//! so every alert takes the same road whatever raised it.
+
+use nyx_core::print_alerts::{self as pa, AlertKind, AlertResult};
+use serde::Serialize;
+
+/// The page's event for the bell and the toasts.
+pub const PRINT_NOTICE_EVENT: &str = "print-lab://notice";
+
+/// What happened at the printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrintAlert {
+    /// The printer reported an error.
+    Failed,
+    /// The vision failure guard saw a likely failed print.
+    Vision,
+    /// The printer ran out of filament.
+    Filament,
+    Finished,
+    /// The print stalled: paused and waiting.
+    Paused,
+}
+
+/// How loudly the page shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Priority {
+    Critical,
+    High,
+}
+
+impl PrintAlert {
+    pub fn priority(self) -> Priority {
+        match self {
+            Self::Failed | Self::Vision | Self::Filament => Priority::Critical,
+            Self::Finished | Self::Paused => Priority::High,
+        }
+    }
+
+    /// A failing print is the one alert that may break through quiet hours.
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::Failed | Self::Vision)
+    }
+}
+
+impl From<AlertKind> for PrintAlert {
+    fn from(kind: AlertKind) -> Self {
+        match kind {
+            AlertKind::Finished => Self::Finished,
+            AlertKind::Failed => Self::Failed,
+            AlertKind::Paused => Self::Paused,
+            AlertKind::Filament => Self::Filament,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintNotice {
+    /// One alert, one key: a repeat of the same alert carries the same key.
+    pub key: String,
+    pub alert: PrintAlert,
+    pub priority: Priority,
+    /// The printer's name, for the Open Print Lab link. Empty when unnamed.
+    pub printer: String,
+    pub title: String,
+    pub body: String,
+}
+
+impl PrintNotice {
+    /// A printer poll's alert (finished, failed, paused, out of filament).
+    pub fn from_alert(result: &AlertResult) -> Self {
+        let printer = result.status.name.trim().to_string();
+        let mut body = result.status.progress_line();
+        if let Some(message) = result
+            .status
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            body = format!("{body} · {message}");
+        }
+        let alert = PrintAlert::from(result.kind);
+        Self {
+            key: pa::dedupe_key(&result.printer_key, result.kind),
+            alert,
+            priority: alert.priority(),
+            title: result.kind.title(&printer),
+            printer,
+            body,
+        }
+    }
+
+    /// The vision failure guard's alert `alert_id` in `session`.
+    pub fn vision(printer: &str, session: &str, alert_id: u64) -> Self {
+        let printer = printer.trim().to_string();
+        let name = if printer.is_empty() {
+            "your printer"
+        } else {
+            &printer
+        };
+        Self {
+            key: format!("vision:{session}:{alert_id}"),
+            alert: PrintAlert::Vision,
+            priority: PrintAlert::Vision.priority(),
+            title: format!("Possible print failure on {name}"),
+            body: "Open Print Lab to check the printer. The print continues until you pause it."
+                .into(),
+            printer,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_core::print_alerts::{PrintState, PrinterKind, PrinterStatus};
+
+    fn result(kind: AlertKind, state: PrintState, message: Option<&str>) -> AlertResult {
+        AlertResult {
+            kind,
+            printer_key: "192.168.1.50:7125".into(),
+            status: PrinterStatus {
+                name: "voron".into(),
+                kind: PrinterKind::Moonraker,
+                state,
+                progress_pct: Some(42.0),
+                eta_secs: None,
+                filename: Some("benchy.gcode".into()),
+                message: message.map(str::to_string),
+                camera_path: None,
+            },
+            camera_enabled: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_print_is_a_critical_notice_keyed_like_its_pulse_card() {
+        let failed = result(
+            AlertKind::Failed,
+            PrintState::Error,
+            Some("Thermal runaway"),
+        );
+        let notice = PrintNotice::from_alert(&failed);
+        assert_eq!(notice.key, "192.168.1.50:7125:failed");
+        assert_eq!(notice.alert, PrintAlert::Failed);
+        assert_eq!(notice.priority, Priority::Critical);
+        assert_eq!(notice.printer, "voron");
+        assert_eq!(notice.title, "voron print failed");
+        assert_eq!(
+            notice.body,
+            format!("{} · Thermal runaway", failed.status.progress_line())
+        );
+        assert!(notice.alert.is_failure());
+    }
+
+    #[test]
+    fn finished_and_paused_are_high_and_runout_is_critical_but_not_a_failure() {
+        let pick = |kind, state| PrintNotice::from_alert(&result(kind, state, None));
+        let finished = pick(AlertKind::Finished, PrintState::Complete);
+        assert_eq!(finished.title, "voron finished a print");
+        assert_eq!(finished.priority, Priority::High);
+        assert!(!finished.alert.is_failure());
+        let paused = pick(AlertKind::Paused, PrintState::Paused);
+        assert_eq!(paused.priority, Priority::High);
+        assert_eq!(paused.key, "192.168.1.50:7125:paused");
+        let runout = pick(AlertKind::Filament, PrintState::Filament);
+        assert_eq!(runout.title, "voron needs filament");
+        assert_eq!(runout.priority, Priority::Critical);
+        assert!(!runout.alert.is_failure());
+    }
+
+    #[test]
+    fn a_vision_alert_names_the_printer_and_goes_to_the_page_in_camel_case() {
+        let notice = PrintNotice::vision(" K1 Max ", "vision-3", 7);
+        assert_eq!(notice.key, "vision:vision-3:7");
+        assert_eq!(notice.title, "Possible print failure on K1 Max");
+        assert!(notice.alert.is_failure());
+        assert_eq!(
+            serde_json::to_value(&notice).unwrap(),
+            serde_json::json!({
+                "key": "vision:vision-3:7",
+                "alert": "vision",
+                "priority": "critical",
+                "printer": "K1 Max",
+                "title": "Possible print failure on K1 Max",
+                "body": "Open Print Lab to check the printer. The print continues until you pause it.",
+            })
+        );
+        assert_eq!(
+            PrintNotice::vision("", "vision-1", 1).title,
+            "Possible print failure on your printer"
+        );
+    }
+}

@@ -36,9 +36,12 @@ export function PrintLab({
   startTab,
   importPath,
   initialModel,
+  focusPrinter,
   onOpenChat,
 }: {
   startTab?: PrintLabTab;
+  /** The printer a notification named: its card scrolls into view on Printers. */
+  focusPrinter?: string;
   importPath?: string;
   /** A model already saved in the Print Lab library. */
   initialModel?: string;
@@ -206,7 +209,7 @@ export function PrintLab({
               />
             </Activity>
           )}
-          {tab === "printers" && <PrintersTab />}
+          {tab === "printers" && <PrintersTab focus={focusPrinter} />}
           {tab === "filament" && (
             <FilamentTab
               onOpenClone={(name) => {

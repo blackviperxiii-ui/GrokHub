@@ -15,6 +15,8 @@ import {
   setDockPanels,
   setGrokCliProxy,
   setNotifications,
+  setPrintCriticalAlerts,
+  setAlertChime,
   setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
@@ -812,6 +814,19 @@ export function Settings({
           >
             Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
+        )}
+        {caps.notifications && caps.printLab && (
+          <>
+            <Toggle
+              checked={loaded.printCriticalAlerts !== false}
+              onChange={(on) => void flip(() => setPrintCriticalAlerts(on))}
+            >
+              Alert me about a failing print even in quiet hours or during a game
+            </Toggle>
+            <Toggle checked={loaded.alertChime === true} onChange={(on) => void flip(() => setAlertChime(on))}>
+              Play a chime with Print Lab alerts
+            </Toggle>
+          </>
         )}
       </div>
     );
