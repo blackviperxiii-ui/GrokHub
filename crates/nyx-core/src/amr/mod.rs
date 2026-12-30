@@ -45,6 +45,7 @@
 mod admit;
 mod dream;
 mod dream_model;
+pub(crate) mod edge_orset;
 mod graph;
 mod import;
 mod index;
@@ -2046,6 +2047,7 @@ Glow stays white.
             prefs: vec![],
             chats: vec![],
             attachments: vec![],
+            ..nyx_proto::hub_sync::AmrDelta::default()
         };
         store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
         let exported = store

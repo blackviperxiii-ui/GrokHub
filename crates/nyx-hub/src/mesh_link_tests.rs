@@ -195,6 +195,10 @@ fn sync_as(
         headers: &[],
         min_epoch: *epoch,
         epoch: *epoch,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let replica = Replica {
         config_dir: &me.cfg,
@@ -442,6 +446,10 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
         headers: &[],
         min_epoch: j.epoch,
         epoch: j.epoch,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
     assert_eq!(
@@ -534,6 +542,10 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
         headers: &[],
         min_epoch: c_to_b.epoch,
         epoch: c_to_b.epoch,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
 
