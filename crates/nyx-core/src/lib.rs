@@ -291,6 +291,7 @@ pub mod task;
 pub mod telephony;
 pub mod temporal_memory;
 pub mod test_support;
+pub mod text_quality;
 pub mod thread_tab;
 pub mod tool_engine;
 pub mod tool_tags;
@@ -757,6 +758,11 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
+pub use text_quality::{
+    classify_sensitivity, dedup_key, evaluate, evaluate_with, has_actionable_value, is_echo,
+    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
+    Surface,
+};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,

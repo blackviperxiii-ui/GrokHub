@@ -64,38 +64,12 @@ pub struct LearnedMove {
 }
 
 /// True when `proposal` repeats `source` closely enough to be a quote.
+///
+/// Chips and review still call this. The check lives in [`crate::text_quality`]
+/// so the stronger [`crate::text_quality::is_echo`] gate shares the same
+/// legacy window and substring rules.
 pub fn echoes_source(proposal: &str, source: &str) -> bool {
-    if repeats_words(proposal, source) {
-        return true;
-    }
-    let proposal = norm(proposal);
-    let source = norm(source);
-    let words = source.split_whitespace().count();
-    words >= 3 && source.chars().count() >= 12 && (proposal == source || proposal.contains(&source))
-}
-
-fn norm(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn repeats_words(proposal: &str, source: &str) -> bool {
-    let src = words(source);
-    let prop = words(proposal);
-    if src.len() < 4 || prop.len() < 4 {
-        return false;
-    }
-    src.windows(4)
-        .any(|window| prop.windows(4).any(|part| part == window))
-}
-
-fn words(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 2)
-        .map(|w| w.to_ascii_lowercase())
-        .collect()
+    crate::text_quality::legacy_echoes_source(proposal, source)
 }
 
 /// Read one exchange and say what would have helped. `None` for greetings,
