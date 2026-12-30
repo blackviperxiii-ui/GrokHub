@@ -2847,6 +2847,13 @@ fn chip_row(
         chips::CODE => Vec::new(),
         _ => game_extra,
     };
+    // Only the desktop composer's row has habit chips, and each runs a skill
+    // that is still installed and on.
+    let skills = if surface == chips::COMPOSER && !remote {
+        nyx_agent::harness::weekly_review::cabin_skills(&dir.join("skills"))
+    } else {
+        Vec::new()
+    };
     chips::row(
         dir,
         &state.chip_rows,
@@ -2871,6 +2878,7 @@ fn chip_row(
             quiet_hours: quiet,
             now_ms: local.now_ms,
             extra: &extra,
+            skills: &skills,
             lane: settings.behavior.lane,
             remote,
         },

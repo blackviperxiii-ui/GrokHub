@@ -131,6 +131,10 @@ pub struct Signal {
     /// Measured number, or a Pulse trait vote weight. Other votes use 1.
     #[serde(rename = "v", default = "one", skip_serializing_if = "is_one")]
     pub value: f32,
+    /// Which revision of an AMR card this is about: a short hash of what the
+    /// card says. A belief counts one revision once.
+    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<u32>,
 }
 
 impl Signal {
@@ -140,6 +144,7 @@ impl Signal {
             kind,
             subject,
             value: 1.0,
+            rev: None,
         }
     }
 
@@ -150,6 +155,7 @@ impl Signal {
             kind: Kind::Measured,
             subject,
             value,
+            rev: None,
         }
     }
 }

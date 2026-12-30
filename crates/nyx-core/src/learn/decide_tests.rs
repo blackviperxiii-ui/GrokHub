@@ -850,3 +850,26 @@ fn legacy_utc_budget_day_migrates_without_extra_acts() {
     assert_eq!(s.budget_left(T), ACTS_PER_DAY);
     hub::set_utc_offset_min(0);
 }
+
+#[test]
+fn a_habit_chip_spends_one_of_the_days_changes_however_many_rows_show_it() {
+    let chip = |id: &str| Proposal {
+        area: Area::Chips,
+        ..sure(id)
+    };
+    let mut s = graduated("habit/tidy/evening");
+    let p = chip("habit/tidy/evening");
+    for i in 0..20 {
+        assert_eq!(answer(&mut s, &p, T + i), (Verdict::Act, Reason::Sure));
+    }
+    assert_eq!(s.budget_left(T + 20), ACTS_PER_DAY - 1);
+    // Any other change still counts each time.
+    let mut s = graduated("text-size");
+    for i in 0..2 {
+        assert_eq!(
+            answer(&mut s, &sure("text-size"), T + i),
+            (Verdict::Act, Reason::Sure)
+        );
+    }
+    assert_eq!(s.budget_left(T + 2), ACTS_PER_DAY - 2);
+}

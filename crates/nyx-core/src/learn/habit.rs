@@ -243,11 +243,23 @@ pub fn trial_chip(habit: &Habit, skills: &[SkillMd], score: f32) -> Option<Quick
     Some(chip)
 }
 
+/// Reads [`Habit::chip_id`] back: the skill, the part of the day, the setting.
+fn parse_chip_id(chip_id: &str) -> Option<(&str, Part, bool)> {
+    let (at, skill) = chip_id.strip_prefix(CHIP_PREFIX)?.split_once('-')?;
+    let (part, gaming) = parse_tail(at)?;
+    Some((skill, part, gaming))
+}
+
+/// The belief behind a habit chip's id. `None` for any other chip.
+pub fn chip_subject(chip_id: &str) -> Option<Subject> {
+    let (skill, part, gaming) = parse_chip_id(chip_id)?;
+    subject(skill, part, gaming)
+}
+
 /// The rule behind a habit chip's id, for its tap or hide. `None` for any
 /// other chip.
 pub fn chip_rule(chip_id: &str) -> Option<Subject> {
-    let (at, skill) = chip_id.strip_prefix(CHIP_PREFIX)?.split_once('-')?;
-    let (part, gaming) = parse_tail(at)?;
+    let (skill, part, gaming) = parse_chip_id(chip_id)?;
     Habit {
         skill: skill.to_string(),
         part,
@@ -266,13 +278,26 @@ pub fn chip(habit: &Habit, skills: &[SkillMd], score: f32) -> Option<QuickChip> 
         .find(|s| crate::skill::skill_dir_name(&s.name) == habit.skill)?;
     Some(QuickChip {
         id: habit.chip_id(),
-        label: crate::chips::chip_label(&skill.name.replace('-', " ")),
-        value: crate::skill::skill_use_in_chat_prompt(&skill.slash, &skill.name),
-        kind: ChipKind::Chat,
         score,
         hint: format!("You often run this {}", when(habit.part, habit.gaming)),
-        primary: false,
+        ..skill_chip(skill)
     })
+}
+
+/// What a habit chip for `skill` says and sends, whichever habit it is.
+pub fn skill_chip(skill: &SkillMd) -> QuickChip {
+    QuickChip {
+        id: format!("{CHIP_PREFIX}{}", crate::skill::skill_dir_name(&skill.name)),
+        // Sentence case, like the chips beside it.
+        label: crate::proactive::upper_first(&crate::chips::chip_label(
+            &skill.name.replace('-', " "),
+        )),
+        value: crate::skill::skill_use_in_chat_prompt(&skill.slash, &skill.name),
+        kind: ChipKind::Chat,
+        score: 0.0,
+        hint: String::new(),
+        primary: false,
+    }
 }
 
 /// Raw QA / shell / tool-steering markers that must never enter contextual habits,
@@ -413,6 +438,23 @@ impl ContextHabit {
         })?
     }
 
+    /// Which revision of the card this is: a short hash of what it says. How
+    /// often or when it was seen is not part of it, so a touch or a duplicate
+    /// write keeps the revision.
+    pub fn revision(&self) -> u32 {
+        let said = [
+            &self.category,
+            &self.summary,
+            &self.why_saved,
+            &self.learned,
+            &self.continue_learning,
+        ]
+        .map(|part| part.to_lowercase())
+        .join("\0");
+        let hash = Sha256::digest(said.as_bytes());
+        u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
+    }
+
     /// The core synthesized lesson (`learned` if set, otherwise `summary`).
     pub fn habit_text(&self) -> &str {
         if !self.learned.is_empty() {
@@ -491,20 +533,33 @@ pub fn extract_context_habits(nodes: &[Node], now_ms: u64) -> Vec<ContextHabit> 
 
 /// Convert eligible contextual cards into hashed-id learning [`Signal`]s so
 /// `Beliefs` tracks verified contextual habits and active improvement loops
-/// without ever storing raw user text in signal subjects.
+/// without ever storing raw user text in signal subjects. A sealed card gives
+/// none.
 pub fn context_habit_signals(nodes: &[Node], now_ms: u64) -> Vec<Signal> {
+    let open: Vec<Node> = nodes
+        .iter()
+        .filter(|n| !n.sensitivity.sealed())
+        .cloned()
+        .collect();
     let mut out = Vec::new();
-    for h in extract_context_habits(nodes, now_ms) {
+    for h in extract_context_habits(&open, now_ms) {
+        let rev = Some(h.revision());
+        let mut push = |kind, subject| {
+            out.push(Signal {
+                rev,
+                ..Signal::new(now_ms, kind, subject)
+            });
+        };
         let kind = if h.confidence >= 0.7 {
             Kind::Succeeded
         } else {
             Kind::Used
         };
         if let Some(sub) = h.subject() {
-            out.push(Signal::new(now_ms, kind, sub));
+            push(kind, sub);
         }
         if let Some(loop_sub) = h.loop_subject() {
-            out.push(Signal::new(now_ms, Kind::Used, loop_sub));
+            push(Kind::Used, loop_sub);
         }
     }
     out

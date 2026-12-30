@@ -1185,14 +1185,15 @@ impl AmrStore {
 
     /// Incorporate new evidence only into an eligible inferred card. A
     /// repeated inference cannot reopen a correction or write the metadata
-    /// of a private observation into a less restricted existing card.
+    /// of a private observation into a less restricted existing card. Says
+    /// whether the card took it in.
     pub(super) fn touch_context(
         &self,
         id: &str,
         meta: &ContextMeta,
         sensitivity: Sensitivity,
         now_ms: u64,
-    ) -> Result<u32, AmrError> {
+    ) -> Result<bool, AmrError> {
         self.with_root_lock(|| {
             let mut node = self
                 .live_node(id)
@@ -1202,7 +1203,7 @@ impl AmrStore {
                 || self.superseded_ids().contains(id)
                 || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)
             {
-                return Ok(node.profile.evidence());
+                return Ok(false);
             }
             node.add_evidence(1);
             let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
@@ -1225,7 +1226,7 @@ impl AmrStore {
                 }
             }
             self.rewrite_locked(&node)?;
-            Ok(node.profile.evidence)
+            Ok(true)
         })
     }
 

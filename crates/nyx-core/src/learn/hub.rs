@@ -374,7 +374,7 @@ pub fn mark_wrong(key: &Subject) {
 /// The user's Forget everything.
 pub fn forget_all() -> Result<(), String> {
     match engine() {
-        Some(mut e) => e.forget_all(),
+        Some(mut e) => e.forget_all(crate::now_ms()),
         None => Ok(()),
     }
 }
@@ -576,6 +576,20 @@ pub fn habit_chips(
     chips
 }
 
+/// Whether the habit behind a chip already on the row still counts: the user
+/// did not forget it or mark it wrong since.
+pub fn habit_stands(chip_id: &str) -> bool {
+    let Some(key) = habit::chip_subject(chip_id) else {
+        return false;
+    };
+    read(|e| {
+        e.beliefs()
+            .get(&key)
+            .is_some_and(|b| matches!(b.standing, super::Standing::Live | super::Standing::Pinned))
+    })
+    .unwrap_or(false)
+}
+
 /// Today's experiment, when there is one: a habit the app has seen but is
 /// not sure of, shown once as a chip that says it is a try. Nothing while
 /// learning is paused.
@@ -608,17 +622,33 @@ fn trial_chip(
 }
 
 /// Records hashed contextual habit and active `continue_learning` loop signals
-/// from AMR nodes into the shared learning engine. Raw chat noise is ignored.
+/// from AMR nodes into the shared learning engine. Raw chat noise and sealed
+/// nodes are ignored, and each revision of a node counts once. Returns how
+/// many beliefs it changed.
 pub fn note_context_nodes(nodes: &[crate::amr::Node], now_ms: u64) -> usize {
-    if paused() {
+    let Some(generation) = recording_generation() else {
+        return 0;
+    };
+    let signals = super::sources::context_nodes(nodes, now_ms);
+    if signals.is_empty() {
         return 0;
     }
-    let signals = super::sources::context_nodes(nodes, now_ms);
-    let count = signals.len();
-    if count > 0 {
-        note_all(signals);
+    match engine() {
+        Some(mut e) if recording_generation() == Some(generation) => {
+            signals.into_iter().filter(|s| e.record(s.clone())).count()
+        }
+        _ => 0,
     }
-    count
+}
+
+/// Whether the AMR store at `root` is the running engine's own. False before
+/// [`start`], and for a scratch folder or another config folder.
+pub fn owns_amr(root: &Path) -> bool {
+    let Some(own) = read(|e| e.config_dir().join("amr")) else {
+        return false;
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    own == root || real(&own).is_some_and(|own| real(root) == Some(own))
 }
 
 /// Extracts eligible contextual habits and active learning loops from the AMR
