@@ -322,6 +322,7 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
     if map.remove(hub_id).is_some() {
         let _ = save_sync_cursors(config_dir, &map);
     }
+    nyx_core::sync_gc::forget_peer(config_dir, hub_id);
 }
 
 fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
@@ -1639,6 +1640,10 @@ fn sync_peer_at_endpoint(
         max_auto_blob: defer_large_blobs
             .then_some(nyx_core::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES),
         fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1714,7 +1719,13 @@ fn sync_peer_at_endpoint(
                 .cloned()
                 .unwrap_or_default();
             meta.last_sync_at = Some(now_ms);
-            meta.last_sync_error = None;
+            meta.last_sync_error = if !store.memory_writes() {
+                Some(nyx_core::sync_clock::MEMORY_WRITES_OFF_STATUS.to_string())
+            } else if store.has_sealed_deferred() || run.applied.memory.skipped_locked > 0 {
+                Some(nyx_core::sync_clock::SEALED_LOCKED_STATUS.to_string())
+            } else {
+                None
+            };
             if run.more_pending {
                 meta.sync_state = "syncing".to_string();
                 // Continue after a brief yield; do not report synced yet.

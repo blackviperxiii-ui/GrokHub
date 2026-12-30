@@ -6346,6 +6346,10 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
             #[cfg(desktop)]
+            fleet_service::get_sync_personal_locations,
+            #[cfg(desktop)]
+            fleet_service::set_sync_personal_locations,
+            #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]
             fleet_remote::set_away_from_home,

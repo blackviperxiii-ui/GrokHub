@@ -4,7 +4,7 @@
 //! (the global cursor) and per-item revisions, and removes the JSON copy once
 //! the migration is verified.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,6 +26,53 @@ pub struct ItemMeta {
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node: Option<String>,
+    #[serde(default)]
+    pub origin_rev: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_hlc: Option<crate::sync_clock::Hlc>,
+}
+
+/// Sync-02 fields persisted beside the core rev/digest columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemExtra {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_node: Option<String>,
+    #[serde(default)]
+    origin_rev: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    held_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit_hlc: Option<crate::sync_clock::Hlc>,
+}
+
+impl ItemMeta {
+    fn extra(&self) -> ItemExtra {
+        ItemExtra {
+            origin_node: self.origin_node.clone(),
+            origin_rev: self.origin_rev,
+            held_by: self.held_by.clone(),
+            gone_hlc: self.gone_hlc.clone(),
+            edit_hlc: self.edit_hlc.clone(),
+        }
+    }
+
+    fn with_extra(mut self, extra: ItemExtra) -> Self {
+        self.origin_node = extra.origin_node;
+        self.origin_rev = extra.origin_rev;
+        self.held_by = extra.held_by;
+        self.gone_hlc = extra.gone_hlc;
+        self.edit_hlc = extra.edit_hlc;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +107,8 @@ fn open_db(config_dir: &Path) -> Result<rusqlite::Connection, String> {
             id TEXT PRIMARY KEY NOT NULL,
             rev INTEGER NOT NULL,
             digest TEXT NOT NULL,
-            gone_at_ms INTEGER
+            gone_at_ms INTEGER,
+            extra TEXT
          );
          CREATE INDEX IF NOT EXISTS items_rev ON items(rev);
          CREATE TABLE IF NOT EXISTS chat_resume (
@@ -69,6 +117,23 @@ fn open_db(config_dir: &Path) -> Result<rusqlite::Connection, String> {
          );",
     )
     .map_err(|e| format!("{ITEMS_SQLITE_FILE} schema: {e}"))?;
+    // DBs created before Sync 02 extras: add the column when missing.
+    let has_extra: bool = conn
+        .prepare("PRAGMA table_info(items)")
+        .and_then(|mut s| {
+            let cols = s.query_map([], |r| r.get::<_, String>(1))?;
+            for c in cols {
+                if c? == "extra" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false);
+    if !has_extra {
+        conn.execute("ALTER TABLE items ADD COLUMN extra TEXT", [])
+            .map_err(|e| format!("{ITEMS_SQLITE_FILE} migrate extra: {e}"))?;
+    }
     Ok(conn)
 }
 
@@ -112,13 +177,15 @@ fn write_all_tx(conn: &mut rusqlite::Connection, log: &ItemLog) -> Result<(), St
         &log.applied_sync_resume_generation.to_string(),
     )?;
     for (id, meta) in &log.items {
+        let extra = serde_json::to_string(&meta.extra()).map_err(|e| e.to_string())?;
         tx.execute(
-            "INSERT INTO items(id, rev, digest, gone_at_ms) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO items(id, rev, digest, gone_at_ms, extra) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![
                 id,
                 meta.rev as i64,
                 meta.digest,
-                meta.gone_at_ms.map(|v| v as i64)
+                meta.gone_at_ms.map(|v| v as i64),
+                extra
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -144,23 +211,35 @@ fn read_from_db(conn: &rusqlite::Connection) -> Result<ItemLog, String> {
     let mut items = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, rev, digest, gone_at_ms FROM items")
+            .prepare("SELECT id, rev, digest, gone_at_ms, extra FROM items")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    ItemMeta {
-                        rev: r.get::<_, i64>(1)? as u64,
-                        digest: r.get(2)?,
-                        gone_at_ms: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                    },
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            let (id, meta) = row.map_err(|e| e.to_string())?;
-            items.insert(id, meta);
+            let (id, rev, digest, gone_at_ms, extra_raw) = row.map_err(|e| e.to_string())?;
+            let extra = extra_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<ItemExtra>(s).ok())
+                .unwrap_or_default();
+            items.insert(
+                id,
+                ItemMeta {
+                    rev,
+                    digest,
+                    gone_at_ms,
+                    ..ItemMeta::default()
+                }
+                .with_extra(extra),
+            );
         }
     }
     let mut applied_chat_resume_generations = BTreeMap::new();
@@ -268,6 +347,7 @@ mod tests {
                 rev: 7,
                 digest: "deadbeef".into(),
                 gone_at_ms: None,
+                ..ItemMeta::default()
             },
         );
         log.items.insert(
@@ -276,6 +356,9 @@ mod tests {
                 rev: 42,
                 digest: "cafebabe".into(),
                 gone_at_ms: Some(99),
+                held_by: ["peer-a".into()].into_iter().collect(),
+                edit_hlc: Some(crate::sync_clock::Hlc::from_ms(99, "peer-a")),
+                ..ItemMeta::default()
             },
         );
         log.applied_chat_resume_generations

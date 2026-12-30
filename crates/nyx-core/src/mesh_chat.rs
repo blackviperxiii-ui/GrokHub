@@ -68,6 +68,12 @@ pub struct PendingAttachment {
     pub sha256: String,
     pub size: u64,
     pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_category: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_retry_ms: u64,
 }
 
 /// Outcome of receiving one chunk into `{config_dir}/mesh-blobs/`.
@@ -320,7 +326,76 @@ pub fn sanitize_sync_text(input: &str, config_dir: &Path) -> String {
     let stripped = strip_config_dir_prefix(input, config_dir);
     let normalized = normalize_attach_send_paths(&stripped);
     let shared = crate::redact::redact_for_share(&normalized);
-    redact_mesh_tokens(&shared)
+    let paths = strip_machine_paths(&shared);
+    redact_mesh_tokens(&paths)
+}
+
+/// Strip Windows drive/UNC, `/home/user`, `/Users/user`, `/Volumes`, `file://`,
+/// and workspace roots. Leave `https://` URLs and already-canonical local copies.
+fn strip_machine_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            i += end;
+            continue;
+        }
+        if rest.starts_with("sessions/") {
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            i += end;
+            continue;
+        }
+        if let Some(len) = machine_path_len(rest) {
+            out.push_str("[path]");
+            i += len;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn machine_path_len(s: &str) -> Option<usize> {
+    let prefixes = [
+        "file://",
+        "/home/user/",
+        "/Users/user/",
+        "/Volumes/",
+        "\\\\",
+    ];
+    for p in prefixes {
+        if s.starts_with(p) {
+            if p == "\\\\" {
+                let rest = &s[2..];
+                if !(rest.contains('\\') || rest.contains('/')) {
+                    continue;
+                }
+            }
+            return Some(path_token_len(s));
+        }
+    }
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+    {
+        return Some(path_token_len(s));
+    }
+    None
+}
+
+fn path_token_len(s: &str) -> usize {
+    s.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+        .unwrap_or(s.len())
 }
 
 /// Expand canonical `sessions/<id>/attach/<name>` inside attachment send lines back
@@ -904,15 +979,9 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
             } else {
                 (lh.title.clone(), lh.renamed, lh.title_updated_ms)
             };
-            let local_upd = local.as_ref().map_or(0, |c| c.updated_ms);
-            let model = match (lh.model.is_empty(), rh.model.is_empty()) {
-                (true, false) => rh.model.clone(),
-                (false, true) => lh.model.clone(),
-                _ if (remote.updated_ms, rh.model.as_str()) > (local_upd, lh.model.as_str()) => {
-                    rh.model.clone()
-                }
-                _ => lh.model.clone(),
-            };
+            let _ = remote.updated_ms;
+            // Model stays on this device: ignore remote ChatSyncHeader.model.
+            let model = lh.model.clone();
             let forked_from = match (lh.forked_from.is_empty(), rh.forked_from.is_empty()) {
                 (true, false) => rh.forked_from.clone(),
                 (false, true) => lh.forked_from.clone(),
@@ -932,6 +1001,7 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
         (None, Some(rh)) => {
             let mut h = rh.clone();
             h.id = remote.id.clone();
+            h.model.clear();
             if h.title.trim().is_empty() {
                 h.title = "Chat".to_string();
             }
@@ -1349,6 +1419,9 @@ pub fn add_pending_attachment(config_dir: &Path, rec: &AttachmentSyncRecord) -> 
             sha256: rec.sha256.clone(),
             size: rec.size,
             updated_ms: rec.updated_ms,
+            error_category: String::new(),
+            attempts: 0,
+            next_retry_ms: 0,
         });
     }
     write_pending_locked(config_dir, &list)
@@ -1380,6 +1453,45 @@ pub fn remove_pending_for_session(config_dir: &Path, session_id: &str) -> Result
         write_pending_locked(config_dir, &list)?;
     }
     Ok(())
+}
+
+/// Record a per-blob pull failure and schedule the next retry (1–60s, jittered).
+pub fn note_blob_retry(config_dir: &Path, sha256: &str, category: &str, now_ms: u64) {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut list) = read_pending_locked(config_dir) else {
+        return;
+    };
+    let mut dirty = false;
+    for p in &mut list {
+        if p.sha256 != sha256 {
+            continue;
+        }
+        p.attempts = p.attempts.saturating_add(1);
+        p.error_category = category.to_string();
+        let shift = p.attempts.min(6);
+        let base = 1000u64.saturating_mul(1u64 << shift).min(60_000);
+        let jitter = (now_ms ^ (p.attempts as u64).wrapping_mul(1103515245)) % 500;
+        // First miss retries on the next sync so a dropped chunk can resume at once.
+        p.next_retry_ms = if p.attempts <= 1 {
+            now_ms
+        } else {
+            now_ms.saturating_add(base.saturating_add(jitter).clamp(1000, 60_000))
+        };
+        dirty = true;
+    }
+    if dirty {
+        let _ = write_pending_locked(config_dir, &list);
+    }
+}
+
+/// True when this hash is still waiting and its retry window has not opened.
+pub fn blob_retry_waiting(config_dir: &Path, sha256: &str, now_ms: u64) -> bool {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_pending_locked(config_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|p| p.sha256 == sha256 && p.next_retry_ms > now_ms)
 }
 
 /// Unique blob hashes currently waiting to be pulled for allowed chats only.
@@ -2218,11 +2330,13 @@ mod tests {
         let (ab, changed_ab) = merge_chat(Some(chat_a.clone()), &rec_b);
         let (ba, changed_ba) = merge_chat(Some(chat_b.clone()), &rec_a);
         assert!(changed_ab && changed_ba);
-        assert_eq!(ab.header, ba.header);
+        assert_eq!(ab.header.title, ba.header.title);
         assert_eq!(ab.messages, ba.messages);
         assert_eq!(ab.local_cwd, "/work/a");
         assert_eq!(ba.local_cwd, "/work/b");
         assert_eq!(ab.header.title, "Renamed title");
+        assert_eq!(ab.header.model, "m1");
+        assert_eq!(ba.header.model, "m2");
 
         let (again, changed_again) = merge_chat(Some(ab.clone()), &rec_b);
         assert!(!changed_again);
