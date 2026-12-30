@@ -722,3 +722,166 @@ fn four_color_bands_from_the_ai_bring_their_filaments_and_survive_a_goal() {
     s.select(&registry(), fewer).unwrap();
     assert_eq!(setting(&s, "colorChanges"), json!([[], "preset", null]));
 }
+
+fn nested_star(gap: f64) -> ModelAnalysis {
+    use crate::print3d::model_analysis::{
+        Bridges, FlatUndersides, Joints, Overhangs, Stance, Thin,
+    };
+    ModelAnalysis {
+        size_mm: [28.0, 28.0, 40.0],
+        fits_bed: Some(true),
+        triangles: 96,
+        bodies: 4,
+        filaments: 1,
+        overhangs: Overhangs::default(),
+        flat_undersides: FlatUndersides::default(),
+        bridges: Bridges::default(),
+        stance: Stance {
+            contact_area_mm2: 400.0,
+            smallest_contact_mm2: 16.0,
+            base_width_mm: 4.0,
+            height_mm: 40.0,
+            height_to_base: 10.0,
+            longest_side_mm: 28.0,
+        },
+        thin: Thin::default(),
+        joints: Joints {
+            print_in_place: gap < 0.6,
+            tightest_gap_mm: (gap < 0.6).then_some(gap),
+            bed_islands: 4,
+            smallest_layer1_gap_mm: Some(gap),
+            articulated: true,
+        },
+        sloped_top_area_mm2: 0.0,
+    }
+}
+
+#[test]
+fn quality_auto_keeps_nested_ring_gaps_open() {
+    let mut s = Session::new(&registry(), K2);
+    s.see_shape(nested_star(1.5));
+    let reply = tune(&mut s, json!({"goal": "quality"}));
+    assert_eq!(setting(&s, "brimType")[0], json!("none"));
+    assert!(
+        of(&s.state(&registry()).unwrap(), SettingKey::ElephantFoot)
+            .0
+            .unwrap()
+            >= 0.15
+    );
+    assert_eq!(setting(&s, "calibration")[0], json!(true));
+    let brim = setting(&s, "brimType");
+    let why = brim[2].as_str().unwrap_or("");
+    assert!(
+        why.contains("need to move")
+            || s.state(&registry())
+                .unwrap()
+                .analysis
+                .unwrap()
+                .joints
+                .articulated,
+        "{why} {:?}",
+        reply.applied
+    );
+    assert!(!reply.warnings.iter().any(|w| w.severity == Severity::Block));
+    let ready = s.ready(&registry()).unwrap();
+    assert_eq!(ready.setting(SettingKey::BrimType), Some("none".into()));
+    assert!(ready.first_layer_line_width() > 0.0);
+}
+
+#[test]
+fn a_learned_brim_does_not_fill_articulated_gaps() {
+    let dir = rated("PLA", &["warping"]);
+    with(&dir.0, |s, r| {
+        let mut next = s.selection().clone();
+        next.machine = K2.into();
+        next.process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into();
+        next.printer = Some("Shop".into());
+        next.filaments = vec![SessionFilament {
+            name: PLA.into(),
+            slot: Some("A1".into()),
+            ..SessionFilament::default()
+        }];
+        s.select(r, next)?;
+        s.see_shape(nested_star(1.5));
+        Ok(())
+    })
+    .unwrap();
+    let (_, state) = super::tune(
+        &dir.0,
+        serde_json::from_value(json!({"goal": "quality"})).unwrap(),
+    )
+    .unwrap();
+    let brim = state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::BrimType)
+        .unwrap();
+    assert_eq!(brim.value, Some("none".into()));
+}
+
+#[test]
+fn a_pinned_brim_on_nested_rings_stays_with_a_note() {
+    let mut s = Session::new(&registry(), K2);
+    s.see_shape(nested_star(1.5));
+    edit(&mut s, json!({"brimType": "outer"}));
+    let reply = tune(&mut s, json!({"goal": "quality"}));
+    assert_eq!(setting(&s, "brimType")[0], json!("outer"));
+    assert_eq!(setting(&s, "brimType")[1], json!("user"));
+    assert!(reply
+        .warnings
+        .iter()
+        .any(|w| w.rule == Rule::ArticulatedBrim && w.fix.is_none()));
+    let ready = s.ready(&registry()).unwrap();
+    assert_eq!(ready.setting(SettingKey::BrimType), Some("outer".into()));
+}
+
+#[test]
+fn a_tight_nested_gap_warns_and_still_slices() {
+    let mut s = Session::new(&registry(), K2);
+    s.see_shape(nested_star(0.2));
+    let reply = tune(&mut s, json!({"goal": "quality"}));
+    assert!(reply.warnings.iter().any(|w| w.rule == Rule::Layer1Gaps));
+    assert!(s.ready(&registry()).is_ok());
+    // Auto-Tune raises elephant foot for a tight joint, and the gap warning
+    // stays a reviewable fix rather than a silent extra change.
+    assert_eq!(
+        of(&s.state(&registry()).unwrap(), SettingKey::ElephantFoot).0,
+        Some(0.2)
+    );
+    let warning = reply
+        .warnings
+        .iter()
+        .find(|w| w.rule == Rule::Layer1Gaps)
+        .unwrap();
+    assert!(warning.message.contains("0.2 mm"));
+    assert!(warning.message.contains("first-layer line width"));
+    assert!(!warning.message.to_lowercase().contains("minimum"));
+    assert!(warning.fix.is_some());
+}
+
+#[test]
+fn a_filament_default_brim_stays_off_articulated_parts() {
+    let mut s = Session::new(&registry(), K2);
+    let mut next = s.selection().clone();
+    next.brim = true;
+    s.select(&registry(), next).unwrap();
+    s.see_shape(nested_star(1.5));
+    assert_eq!(
+        s.ready(&registry()).unwrap().setting(SettingKey::BrimType),
+        Some("none".into())
+    );
+}
+
+#[test]
+fn articulated_tpu_still_skips_calibration() {
+    let mut s = Session::new(&registry(), K2);
+    let mut next = s.selection().clone();
+    next.filaments = vec![SessionFilament {
+        name: TPU.into(),
+        ..SessionFilament::default()
+    }];
+    s.select(&registry(), next).unwrap();
+    s.see_shape(nested_star(1.5));
+    tune(&mut s, json!({"goal": "quality"}));
+    assert_eq!(setting(&s, "calibration")[0], json!(false));
+}

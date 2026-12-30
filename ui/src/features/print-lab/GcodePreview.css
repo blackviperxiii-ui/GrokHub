@@ -36,6 +36,25 @@
   background: #17191c;
 }
 
+.gcode-canvas-wrap {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.gcode-gap-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.gcode-gap-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .gcode-layers {
   display: flex;
   gap: 8px;

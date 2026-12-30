@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useGcodePreview } from "@chestnutlabs/gcode-preview-react";
 import type { PlateSummary, ToolpathIR } from "@chestnutlabs/toolpath-core";
-import { FILAMENT_COLORS, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
+import { FILAMENT_COLORS, type GapMark, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
 import { allLayers, moveCount, progressAt, scrub, type ScrubAction, type Selection } from "./layerScrubber";
 import "./GcodePreview.css";
 
@@ -66,6 +66,21 @@ export function formatPrintTime(seconds: number): string {
   if (h > 0) return `${h}h ${m}m ${s}s`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+function Layer1GapOverlay({ ir, marks }: { ir: ToolpathIR; marks: GapMark[] }) {
+  const box = ir.bounds;
+  const width = Math.max(1, box.max.x - box.min.x);
+  const height = Math.max(1, box.max.y - box.min.y);
+  const px = (x: number) => ((x - box.min.x) / width) * 100;
+  const py = (y: number) => (1 - (y - box.min.y) / height) * 100;
+  return (
+    <svg className="gcode-gap-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+      {marks.map((mark, i) => mark.kind === "closed"
+        ? <circle key={i} cx={px(mark.x0)} cy={py(mark.y0)} r="1.8" fill="#ff4d6d" />
+        : <line key={i} x1={px(mark.x0)} y1={py(mark.y0)} x2={px(mark.x1)} y2={py(mark.y1)} stroke="#ff4d6d" strokeWidth="1.4" />)}
+    </svg>
+  );
 }
 
 function hasAnalysis(data: unknown): data is { type: "done"; ir: ToolpathIR; analysis: GcodeAnalysis } {
@@ -155,6 +170,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [selection, setSelection] = useState<Selection>({ lower: 0, upper: 0, move: 0 });
   const [travel, setTravel] = useState(false);
+  const [layer1Gaps, setLayer1Gaps] = useState(false);
   const [workers] = useState(createWorkerBridge);
   const preview = useGcodePreview({
     createWorker: workers.create,
@@ -286,6 +302,22 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
           />
           Show travel moves
         </label>
+        <label className="gcode-check">
+          <input
+            type="checkbox"
+            checked={layer1Gaps}
+            disabled={!loaded}
+            onChange={(event) => {
+              const on = event.target.checked;
+              setLayer1Gaps(on);
+              if (on && analysis) {
+                preview.controls.setLayerRange(0, 0);
+                setSelection({ lower: 0, upper: 0, move: 0 });
+              }
+            }}
+          />
+          Layer 1 gaps
+        </label>
       </div>
 
       {load.kind === "loading" && (
@@ -294,12 +326,16 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
         </p>
       )}
       {load.kind === "error" && <p role="alert">Couldn't preview {file.name}: {load.message}</p>}
+      {layer1Gaps && analysis && <p className="gcode-gap-note">{analysis.layer1Gaps.summary}</p>}
       {load.kind === "ready" && error && error.code !== "E_RENDERER_LOAD" && (
         <p role="alert">Preview: {error.message}</p>
       )}
 
       <div className="gcode-stage" hidden={load.kind === "error"}>
-        <canvas ref={attachCanvas} className="gcode-canvas" aria-label="G-code toolpath" />
+        <div className="gcode-canvas-wrap">
+          <canvas ref={attachCanvas} className="gcode-canvas" aria-label="G-code toolpath" />
+          {layer1Gaps && loaded && <Layer1GapOverlay ir={loaded.ir} marks={loaded.analysis.layer1Gaps.marks} />}
+        </div>
         {analysis && (
           <div className="gcode-layers" role="group" aria-label="Layer range">
             <label>

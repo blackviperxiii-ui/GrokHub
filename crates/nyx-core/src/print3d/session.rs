@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::engines::{self, EngineId};
 use super::learned;
-use super::model_analysis::{analyze, AnalysisSource, ModelAnalysis};
+use super::model_analysis::{analyze_with, layer1_clearance_mm, AnalysisSource, ModelAnalysis};
 use super::plate::PlateMatrix;
 use super::profiles::{
     Capabilities, Overrides, ProfileRegistry, Purpose, ResolvedProfiles, SettingGroup, SettingKey,
@@ -275,6 +275,9 @@ impl Session {
         }
         let mut profiles = base.clone();
         apply(&mut profiles, &Overrides(chosen))?;
+        if self.analysis().is_some_and(|a| a.joints.articulated) {
+            profiles.keep_moving_gaps_open(self.user.contains_key(&SettingKey::BrimType));
+        }
         Ok(profiles)
     }
 
@@ -541,7 +544,9 @@ impl Session {
                 .filter(|(f, fix)| {
                     let mut keys = fix.settings.keys();
                     let blocked = f.severity == Severity::Block;
-                    !fix.settings.is_empty()
+                    // Gap fixes stay a reviewable change; only the brim-off default is automatic.
+                    f.rule != Rule::Layer1Gaps
+                        && !fix.settings.is_empty()
                         && keys
                             .all(|k| !next.user.contains_key(k) && (blocked || !asked.contains(k)))
                 })
@@ -763,6 +768,11 @@ impl Session {
         let bed = registry.build_volume(&s.machine).map(|v| v.size);
         Ok((sources, (files, bed)))
     }
+
+    #[cfg(test)]
+    pub(crate) fn see_shape(&mut self, analysis: ModelAnalysis) {
+        self.measured = Some(((Vec::new(), None), Ok(analysis)));
+    }
 }
 
 /// Whether a slicer gets a setting from Print Lab at all. PrusaSlicer and
@@ -918,7 +928,17 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let result = (!sources.is_empty()).then(|| analyze(&sources, key.1));
+    let clearance = with(config_dir, |session, registry| {
+        let base = session.base(registry)?;
+        let brim = base
+            .setting(SettingKey::BrimWidth)
+            .and_then(|v| v.number())
+            .unwrap_or(5.0);
+        Ok(layer1_clearance_mm(base.nozzle(), brim, 0.15))
+    })
+    .map(|(clearance, _)| clearance)
+    .unwrap_or_else(|_| layer1_clearance_mm(0.4, 5.0, 0.15));
+    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.1, clearance));
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
         if session.to_measure(registry, find)?.1 == key {

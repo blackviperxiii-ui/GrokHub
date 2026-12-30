@@ -1,0 +1,1 @@
+- Print Lab keeps first-layer gaps open on articulated and print-in-place models, so a brim does not fuse the moving parts.

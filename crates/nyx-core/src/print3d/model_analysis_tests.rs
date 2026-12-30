@@ -53,7 +53,13 @@ fn slab(size: Point, at: Point) -> Vec<Triangle> {
 }
 
 fn of(parts: &[Vec<Triangle>]) -> ModelAnalysis {
-    measure(parts, 1, Some([220.0, 220.0, 250.0])).unwrap()
+    measure_with(
+        parts,
+        1,
+        Some([220.0, 220.0, 250.0]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -68,7 +74,16 @@ fn a_cube_asks_for_nothing() {
     assert_eq!(cube.stance.contact_area_mm2, 400.0);
     assert_eq!(cube.stance.height_to_base, 1.0);
     assert_eq!(cube.thin, Thin::default());
-    assert_eq!(cube.joints, Joints::default());
+    assert_eq!(
+        cube.joints,
+        Joints {
+            print_in_place: false,
+            tightest_gap_mm: None,
+            bed_islands: 1,
+            smallest_layer1_gap_mm: None,
+            articulated: false,
+        }
+    );
 }
 
 #[test]
@@ -173,11 +188,79 @@ fn thin_walls_pins_and_joints_are_measured() {
         hinge.joints,
         Joints {
             print_in_place: true,
-            tightest_gap_mm: Some(0.3)
+            tightest_gap_mm: Some(0.3),
+            bed_islands: 2,
+            smallest_layer1_gap_mm: Some(0.3),
+            articulated: true,
         }
     );
-    let apart = [slab([10.0; 3], [0.0; 3]), slab([10.0; 3], [15.0, 0.0, 0.0])];
-    assert_eq!(of(&apart).joints, Joints::default());
+    let apart = [slab([10.0; 3], [0.0; 3]), slab([10.0; 3], [25.0, 0.0, 0.0])];
+    assert_eq!(
+        of(&apart).joints,
+        Joints {
+            print_in_place: false,
+            tightest_gap_mm: None,
+            bed_islands: 2,
+            smallest_layer1_gap_mm: Some(15.0),
+            articulated: false,
+        }
+    );
+}
+
+/// Nested square frames with a tall post, 1.5 mm apart on the first layer.
+fn nested_rings(gap: f64) -> Vec<Vec<Triangle>> {
+    let wall = 2.0;
+    let ring = |outer: f64, at: f64| {
+        let mut part = Vec::new();
+        part.extend(slab([outer, wall, 10.0], [at, at, 0.0]));
+        part.extend(slab([outer, wall, 10.0], [at, at + outer - wall, 0.0]));
+        part.extend(slab([wall, outer - 2.0 * wall, 10.0], [at, at + wall, 0.0]));
+        part.extend(slab(
+            [wall, outer - 2.0 * wall, 10.0],
+            [at + outer - wall, at + wall, 0.0],
+        ));
+        part
+    };
+    let outer = 28.0;
+    let mid_outer = outer - 2.0 * wall - 2.0 * gap;
+    let inner_outer = mid_outer - 2.0 * wall - 2.0 * gap;
+    let post = 4.0;
+    let post_at = (outer - post) / 2.0;
+    vec![
+        ring(outer, 0.0),
+        ring(mid_outer, wall + gap),
+        ring(inner_outer, wall + gap + wall + gap),
+        slab([post, post, 40.0], [post_at, post_at, 0.0]),
+    ]
+}
+
+#[test]
+fn nested_rings_with_wide_layer1_gaps_are_articulated() {
+    let star = of(&nested_rings(1.5));
+    assert_eq!(star.bodies, 4);
+    assert!(!star.joints.print_in_place);
+    assert_eq!(star.joints.bed_islands, 4);
+    assert_eq!(star.joints.smallest_layer1_gap_mm, Some(1.5));
+    assert!(star.joints.articulated);
+    assert!(star.stance.contact_area_mm2 > 100.0);
+    assert!(star.stance.smallest_contact_mm2 < 100.0);
+}
+
+#[test]
+fn a_tight_layer1_gap_stays_under_the_fuse_limit() {
+    let tight = of(&nested_rings(0.2));
+    assert_eq!(tight.joints.smallest_layer1_gap_mm, Some(0.2));
+    assert!(tight.joints.articulated);
+    assert!(tight.joints.smallest_layer1_gap_mm.unwrap() < layer1_fuse_mm(0.4));
+    assert!(tight.joints.smallest_layer1_gap_mm.unwrap() < layer1_expand_fuse_mm(0.5, 0.4));
+}
+
+#[test]
+fn half_the_first_line_width_is_the_expand_fuse() {
+    assert_eq!(layer1_expand_fuse_mm(0.5, 0.4), 0.5);
+    assert_eq!(layer1_expand_fuse_mm(0.0, 0.4), layer1_fuse_mm(0.4));
+    assert!(layer1_fuse_mm(0.4) >= 0.3);
+    assert!(layer1_fuse_mm(0.4) < 0.31);
 }
 
 #[test]

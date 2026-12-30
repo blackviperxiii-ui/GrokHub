@@ -325,6 +325,123 @@ fn parts_that_come_loose_get_a_brim() {
     assert_eq!(message, "The model is 400 × 40 × 40 mm and the printer builds 350 × 350 × 350 mm. Scale it down, turn it or split it.");
 }
 
+fn articulated(gap: f64) -> ModelAnalysis {
+    let mut shape = cube();
+    shape.bodies = 4;
+    shape.stance.contact_area_mm2 = 800.0;
+    shape.stance.smallest_contact_mm2 = 16.0;
+    shape.stance.height_mm = 40.0;
+    shape.stance.height_to_base = 10.0;
+    shape.stance.base_width_mm = 4.0;
+    shape.joints.bed_islands = 4;
+    shape.joints.smallest_layer1_gap_mm = Some(gap);
+    shape.joints.articulated = true;
+    shape.joints.print_in_place = gap < 0.6;
+    if shape.joints.print_in_place {
+        shape.joints.tightest_gap_mm = Some(gap);
+    }
+    shape
+}
+
+#[test]
+fn articulated_parts_keep_the_first_layer_gaps_open() {
+    let plain = job(&[PLA], json!({}));
+    assert_eq!(check(&plain, &[], Some(&articulated(1.5))), []);
+    let tall = {
+        let mut shape = cube();
+        shape.stance.base_width_mm = 8.0;
+        shape.stance.height_to_base = 5.0;
+        shape
+    };
+    assert_eq!(only(check(&plain, &[], Some(&tall))).0, Rule::BedGrip);
+
+    let (rule, severity, message, fix) = only(check(&plain, &[], Some(&articulated(0.2))));
+    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
+    assert_eq!(
+        fix.as_ref().map(|f| f.label.as_str()),
+        Some("Set elephant-foot compensation to 0.2 mm")
+    );
+    let line = plain.first_layer_line_width();
+    assert_eq!(
+        message,
+        format!(
+            "The smallest first-layer gap is 0.2 mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
+        )
+    );
+    assert!(!message.contains("minimum"));
+
+    let pinned = job(&[PLA], json!({"brimType": "outer"}));
+    let (rule, _, message, fix) = only(check(&pinned, &[], Some(&articulated(1.5))));
+    assert_eq!((rule, fix), (Rule::ArticulatedBrim, None));
+    assert_eq!(
+        message,
+        "A brim can fuse the moving parts of this model. The gaps stay open without it."
+    );
+}
+
+#[test]
+fn a_quality_tune_leaves_the_brim_off_articulated_parts() {
+    use super::super::recommend::{recommend, Goal};
+    let capabilities = ProfileRegistry::bundled()
+        .unwrap()
+        .capabilities(K2)
+        .unwrap();
+    let profiles = job(&[PLA], json!({"elephantFoot": 0}));
+    let shape = articulated(1.5);
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &profiles,
+            profiles: &profiles,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&shape),
+        },
+    );
+    assert_eq!(
+        picks
+            .get(&SettingKey::ElephantFoot)
+            .map(|p| p.value.clone()),
+        Some(0.15.into())
+    );
+    let brimmed = job(&[PLA], json!({"brimType": "outer", "elephantFoot": 0}));
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &brimmed,
+            profiles: &brimmed,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&shape),
+        },
+    );
+    assert_eq!(
+        picks.get(&SettingKey::BrimType).map(|p| p.value.clone()),
+        Some("none".into())
+    );
+    assert_eq!(
+        picks.get(&SettingKey::BrimType).map(|p| p.why.as_str()),
+        Some("This model has 4 parts that need to move, so I left the brim off. A brim would fill the 1.5 mm gaps and glue them together.")
+    );
+    let tight = articulated(0.2);
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &profiles,
+            profiles: &profiles,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&tight),
+        },
+    );
+    assert_eq!(
+        picks
+            .get(&SettingKey::ElephantFoot)
+            .map(|p| p.value.clone()),
+        Some(0.2.into())
+    );
+}
+
 #[test]
 fn filaments_of_one_job_stand_the_same_heat() {
     let (rule, severity, message, fix) = only(check(&job(&[PLA, ABS], json!({})), &[], None));

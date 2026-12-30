@@ -25,6 +25,16 @@ const FLAT_DEG: f64 = 80.0;
 pub const BRIDGE_MM: f64 = 10.0;
 /// Two bodies nearer than this are a joint printed in place.
 const JOINT_MM: f64 = 0.6;
+/// First-layer clearance starts at this many nozzle diameters.
+const LAYER1_NOZZLE_CLEARANCE: f64 = 3.0;
+/// Typical brim width used when the job has not named one.
+const DEFAULT_BRIM_MM: f64 = 5.0;
+/// Typical brim-object gap used when the job has not named one.
+const DEFAULT_BRIM_GAP_MM: f64 = 0.15;
+/// Default nozzle when analysis runs without a printer.
+const DEFAULT_NOZZLE_MM: f64 = 0.4;
+/// Faces this close to the first layer still count for island gaps.
+const LAYER1_MM: f64 = 0.3;
 /// How far apart points may be and still be the same one.
 const WELD_MM: f64 = 1e-3;
 /// What still counts as touching the bed.
@@ -122,6 +132,44 @@ pub struct Joints {
     pub print_in_place: bool,
     /// The tightest gap between two bodies.
     pub tightest_gap_mm: Option<f64>,
+    /// Separate pieces that touch the bed.
+    pub bed_islands: usize,
+    /// The tightest first-layer gap between those islands.
+    pub smallest_layer1_gap_mm: Option<f64>,
+    /// Moving parts whose first-layer gaps a brim would fill.
+    pub articulated: bool,
+}
+
+/// How wide a first-layer gap a brim or a nozzle can close.
+pub fn layer1_clearance_mm(nozzle: f64, brim_width: f64, brim_gap: f64) -> f64 {
+    let nozzle = if nozzle > 0.0 {
+        nozzle
+    } else {
+        DEFAULT_NOZZLE_MM
+    };
+    let brim = brim_width.max(0.0) + brim_gap.max(0.0);
+    (LAYER1_NOZZLE_CLEARANCE * nozzle).max(brim)
+}
+
+/// A gap the first layer cannot reliably leave open.
+pub fn layer1_fuse_mm(nozzle: f64) -> f64 {
+    let nozzle = if nozzle > 0.0 {
+        nozzle
+    } else {
+        DEFAULT_NOZZLE_MM
+    };
+    (nozzle * 0.75).max(0.3)
+}
+
+/// Expand each island by half the first-layer line width. If those grown
+/// islands would touch, the measured gap may fuse. Falls back to the nozzle
+/// rule when the job has no first-layer line width.
+pub fn layer1_expand_fuse_mm(first_line_width: f64, nozzle: f64) -> f64 {
+    if first_line_width > 0.0 {
+        first_line_width
+    } else {
+        layer1_fuse_mm(nozzle)
+    }
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -687,11 +735,95 @@ fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
     (thin, joints)
 }
 
-/// Measure parts that are already in place, in millimetres.
-fn measure(
+type Segment = ([f64; 2], [f64; 2]);
+
+fn xy(p: Point) -> [f64; 2] {
+    [p[0], p[1]]
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn closest_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-18 {
+        return a;
+    }
+    let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2;
+    let t = t.clamp(0.0, 1.0);
+    [a[0] + dx * t, a[1] + dy * t]
+}
+
+fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let cross = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+    let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
+}
+
+fn segment_distance(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segments_cross(a, b, c, d) {
+        return 0.0;
+    }
+    [
+        dist2(a, closest_on_segment(a, c, d)),
+        dist2(b, closest_on_segment(b, c, d)),
+        dist2(c, closest_on_segment(c, a, b)),
+        dist2(d, closest_on_segment(d, a, b)),
+    ]
+    .into_iter()
+    .fold(f64::INFINITY, f64::min)
+}
+
+/// First-layer islands and the gaps a brim would fill.
+fn layer1_joints(mesh: &Mesh, bed: f64, clearance: f64, mut joints: Joints) -> Joints {
+    let mut islands: Vec<Vec<Segment>> = vec![Vec::new(); mesh.body_count];
+    let mut on_bed = vec![false; mesh.body_count];
+    for n in 0..mesh.faces.len() {
+        let body = mesh.bodies[n];
+        let corners = mesh.corners(n);
+        if corners.iter().any(|p| p[2] <= bed + BED_MM) {
+            on_bed[body] = true;
+        }
+        if corners.iter().all(|p| p[2] > bed + LAYER1_MM) {
+            continue;
+        }
+        for i in 0..3 {
+            islands[body].push((xy(corners[i]), xy(corners[(i + 1) % 3])));
+        }
+    }
+    let bodies: Vec<usize> = (0..mesh.body_count).filter(|n| on_bed[*n]).collect();
+    joints.bed_islands = bodies.len();
+    let mut least = f64::INFINITY;
+    for (i, a) in bodies.iter().enumerate() {
+        for b in bodies.iter().skip(i + 1) {
+            for &(p, q) in &islands[*a] {
+                for &(r, s) in &islands[*b] {
+                    least = least.min(segment_distance(p, q, r, s));
+                }
+            }
+        }
+    }
+    if least.is_finite() {
+        joints.smallest_layer1_gap_mm = Some(tidy(least));
+    }
+    let close = joints
+        .smallest_layer1_gap_mm
+        .is_some_and(|gap| gap < clearance);
+    joints.articulated = joints.print_in_place || (joints.bed_islands >= 2 && close);
+    joints
+}
+
+fn measure_with(
     parts: &[Vec<Triangle>],
     filaments: usize,
     bed: Option<Point>,
+    clearance: f64,
 ) -> Result<ModelAnalysis, String> {
     let count: usize = parts.iter().map(Vec::len).sum();
     if count > MAX_TRIANGLES {
@@ -721,6 +853,7 @@ fn measure(
         *value = tidy(*value);
     }
     let (thin, joints) = thin_and_joints(&mesh, &tree);
+    let joints = layer1_joints(&mesh, min[2], clearance, joints);
     let sloped = (0..mesh.faces.len())
         .filter(|n| (0.3..0.999).contains(&mesh.normals[*n][2]))
         .map(|n| mesh.areas[n])
@@ -847,6 +980,12 @@ impl ModelAnalysis {
             joints: Joints {
                 print_in_place: self.joints.print_in_place || other.joints.print_in_place,
                 tightest_gap_mm: least(self.joints.tightest_gap_mm, other.joints.tightest_gap_mm),
+                bed_islands: self.joints.bed_islands + other.joints.bed_islands,
+                smallest_layer1_gap_mm: least(
+                    self.joints.smallest_layer1_gap_mm,
+                    other.joints.smallest_layer1_gap_mm,
+                ),
+                articulated: self.joints.articulated || other.joints.articulated,
             },
             sloped_top_area_mm2: tidy(self.sloped_top_area_mm2 + other.sloped_top_area_mm2),
         }
@@ -857,6 +996,19 @@ impl ModelAnalysis {
 /// its own prints them one after another, so each counts by itself. `bed` is
 /// the printer's build volume.
 pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAnalysis, String> {
+    analyze_with(
+        sources,
+        bed,
+        layer1_clearance_mm(DEFAULT_NOZZLE_MM, DEFAULT_BRIM_MM, DEFAULT_BRIM_GAP_MM),
+    )
+}
+
+/// Measure with a first-layer clearance scaled to the nozzle and brim.
+pub fn analyze_with(
+    sources: &[AnalysisSource],
+    bed: Option<Point>,
+    clearance: f64,
+) -> Result<ModelAnalysis, String> {
     let mut plates: Vec<Plate> = vec![Vec::new()];
     let mut filaments = 1;
     for source in sources {
@@ -871,7 +1023,7 @@ pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAn
     let measured: Vec<ModelAnalysis> = plates
         .iter()
         .filter(|plate| !plate.is_empty())
-        .map(|plate| measure(plate, filaments, bed))
+        .map(|plate| measure_with(plate, filaments, bed, clearance))
         .collect::<Result<_, _>>()?;
     measured
         .into_iter()
