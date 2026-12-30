@@ -273,3 +273,43 @@
     --composer-gap: 4px;
   }
 }
+
+/* "Chip hidden · Undo · Don't suggest again" takes no room of its own: over
+   the chat above the composer, or under a page's strip. */
+.chip-hidden-anchor {
+  position: absolute;
+  right: 8px;
+  bottom: calc(100% + 6px);
+  left: 8px;
+  z-index: 31; /* over the +N list */
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.chip-hidden-anchor[data-place="page"] {
+  position: relative;
+  inset: auto;
+  flex: none;
+  align-items: flex-start;
+  height: 0;
+  margin-bottom: calc(-1 * var(--page-gap, 8px));
+}
+
+.chip-hidden-note {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 2px 6px 2px 12px;
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.8125rem;
+  box-shadow: var(--elev-2);
+  pointer-events: auto;
+}

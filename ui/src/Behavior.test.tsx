@@ -19,12 +19,14 @@ import {
   COMPOSER_GLOW_NOTE,
   LANE_NOTE,
   SCHEDULE_NOTE,
+  SEND_REPLY_CHIPS_NOTE,
   SUGGESTIONS_NOTE,
 } from "./Behavior";
 
 const OFF: Shape = {
   autocomplete: false,
   composerGlow: false,
+  sendReplyChips: false,
   suggestions: true,
   quietStart: "",
   quietEnd: "",
@@ -90,6 +92,22 @@ describe("Behavior", () => {
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, lane: "life" });
     expect(await screen.findByText("Suggestions preference saved")).toBeInTheDocument();
     expect(screen.getByLabelText("Suggestions lean toward")).toHaveValue("life");
+  });
+
+  it("a reply's suggestions go in the box first until sending on click is turned on", async () => {
+    api.saveBehavior.mockResolvedValueOnce(page({ sendReplyChips: true }));
+    const { unmount } = render(<Behavior tray />);
+    const toggle = await screen.findByLabelText("Send reply suggestions on click");
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText(SEND_REPLY_CHIPS_NOTE)).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, sendReplyChips: true });
+    await waitFor(() => expect(screen.getByLabelText("Send reply suggestions on click")).toBeChecked());
+    unmount();
+    api.getBehavior.mockResolvedValue(page({ suggestions: false }));
+    render(<Behavior tray />);
+    await screen.findByLabelText("Suggestions");
+    expect(screen.queryByLabelText("Send reply suggestions on click")).toBeNull();
   });
 
   it("hides the lean while suggestions are off, and the web app reads it as text", async () => {
@@ -225,7 +243,7 @@ describe("Behavior", () => {
     expect(screen.getByRole("heading", { name: "Housekeeping (automatic)" })).toBeVisible();
     expect(screen.queryByRole("region", { name: "Action backups" })).toBeNull();
 
-    expect(screen.getAllByRole("switch")).toHaveLength(5);
+    expect(screen.getAllByRole("switch")).toHaveLength(6);
     expect(screen.getAllByRole("combobox")).toHaveLength(2);
     expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("all");
     expect(screen.getByLabelText("Quiet hours start")).toBeVisible();
@@ -241,6 +259,7 @@ describe("Behavior", () => {
       "lane",
       "quietEnd",
       "quietStart",
+      "sendReplyChips",
       "suggestions",
     ]);
     expect(savedBehavior).toEqual({
@@ -249,6 +268,7 @@ describe("Behavior", () => {
       lane: "coding",
       quietEnd: "",
       quietStart: "",
+      sendReplyChips: false,
       suggestions: true,
     });
     expect(await screen.findByText("Sentence autocomplete saved")).toBeVisible();

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomePage, HomeSlot, HomeTile, PulseAct, PulsePage, QuickChip, TileRow, TileView, Xp } from "./api";
@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   pulseAct: vi.fn<(id: string, act: PulseAct) => Promise<PulsePage>>(),
   quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
+  settleHiddenChip: vi.fn<(surface: string, id: string, answer: string) => Promise<boolean>>(),
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
   libraryCover: vi.fn<(appId: number, shape: string) => Promise<string | null>>(),
   homeOpenClip: vi.fn<(index: number) => Promise<void>>(),
@@ -200,6 +201,7 @@ describe("Home", () => {
     api.pulseAct.mockReset().mockResolvedValue({} as PulsePage);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.libraryPlay.mockReset().mockResolvedValue("Starting");
     api.libraryCover.mockReset().mockResolvedValue(null);
     api.homeOpenClip.mockReset().mockResolvedValue();
@@ -830,6 +832,21 @@ describe("Home", () => {
     expect(go.onOpen).toHaveBeenCalledWith("automations");
     expect(go.onAskNow).toHaveBeenCalledTimes(1);
     expect(go.onAsk).not.toHaveBeenCalled();
+  });
+
+  it("Shift+click on Home's chip puts it in Chat's box, and × offers to undo or mute it", async () => {
+    api.getHome.mockResolvedValue(PAGE);
+    api.quickChips.mockResolvedValue([
+      { id: "pred-1", label: "Plan my day", value: "Plan my day", action: "ask", hint: "", primary: true },
+    ]);
+    const go = routes();
+    render(<Home {...go} remote={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Plan my day" }), { shiftKey: true, detail: 1 });
+    expect(go.onAsk).toHaveBeenCalledWith("Plan my day");
+    expect(go.onAskNow).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Plan my day" }));
+    await userEvent.click(screen.getByRole("button", { name: "Don't suggest again" }));
+    await waitFor(() => expect(api.settleHiddenChip.mock.calls).toEqual([["home", "pred-1", "mute"]]));
   });
 
   it("a game's note chip opens the note dialog instead of asking, and Save keeps the note", async () => {

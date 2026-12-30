@@ -74,6 +74,7 @@ const BEHAVIOR = {
     autocomplete: false,
     composerGlow: false,
     suggestions: true,
+    sendReplyChips: false,
     quietStart: "",
     quietEnd: "",
     dailyTokenBudget: 0,

@@ -235,6 +235,10 @@ pub struct ChipMemory {
     /// by reply kind (`plan:go`). See [`crate::reply_chips`].
     #[serde(default)]
     pub reply_picks: BTreeMap<String, u32>,
+    /// Chips hidden with ×, "not now": a hash of the chip or its text, and
+    /// when it may show again (Unix ms). See [`crate::chip_store::snooze_chip`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snoozed: BTreeMap<String, u64>,
 }
 
 /// How often one intent was used, by local hour and weekday.
@@ -273,6 +277,7 @@ impl Default for ChipMemory {
             ranker: crate::chip_rank::ChipRanker::default(),
             trailer_off_at: 0,
             reply_picks: BTreeMap::new(),
+            snoozed: BTreeMap::new(),
         }
     }
 }
@@ -855,7 +860,10 @@ pub fn cabin_pace(input: &ChipInput<'_>) -> CabinPace {
         || (!mode.is_empty() && mode != "chat" && mode != "auto");
     let touring = input.chat.iter().all(|(role, _)| role != "user");
     let drafting = !input.draft.trim().is_empty();
-    let waved_off = guide_dismisses(input.memory) >= 1;
+    let waved_off = guide_dismisses(input.memory) >= 1
+        || guide_chips(input.ai_ready)
+            .iter()
+            .any(|c| crate::chip_store::chip_snoozed(input.memory, c, input.now_ms));
     if touring
         && !familiar
         && !waved_off
@@ -1934,7 +1942,7 @@ pub fn remember_chip_click(
     record_transition(memory, from, key);
 }
 
-/// One dismiss is enough. The chip stays out of later rows, including after a restart.
+/// One "Don't suggest again" is enough. The chip stays out of later rows, including after a restart.
 pub fn chip_dismissed_for_good(memory: &ChipMemory, chip: &QuickChip) -> bool {
     let key = chip_memory_key(chip);
     let value = chip.value.trim();
@@ -1945,6 +1953,8 @@ pub fn chip_dismissed_for_good(memory: &ChipMemory, chip: &QuickChip) -> bool {
     })
 }
 
+/// "Don't suggest again": the chip is muted for good. A × alone only
+/// snoozes it ([`crate::chip_store::snooze_chip`]).
 pub fn remember_chip_dismiss(memory: &mut ChipMemory, chip: &QuickChip, now_ms: u64, hour: u8) {
     let key = chip_memory_key(chip);
     let (label, value) = stored_text(chip);
@@ -2895,6 +2905,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
             !dismissed.contains(&id)
                 && !dismissed.contains(&val)
                 && !chip_dismissed_for_good(input.memory, c)
+                && !crate::chip_store::chip_snoozed(input.memory, c, input.now_ms)
                 && !family_quiet_this_hour(input.memory, &c.id, &c.value, &c.label, input.hour)
                 && !(input.signals.anticheat && touches_the_game(c))
                 && !(input.signals.gaming && waits_while_gaming(c))
@@ -3116,6 +3127,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         !dismissed.contains(&id)
             && !dismissed.contains(&val)
             && !chip_dismissed_for_good(input.memory, c)
+            && !crate::chip_store::chip_snoozed(input.memory, c, input.now_ms)
             && !family_quiet_this_hour(input.memory, &c.id, &c.value, &c.label, input.hour)
             && is_plain_text(&c.value)
             && !is_desk_takeover_chip(c)
@@ -4521,6 +4533,28 @@ mod tests {
             primary: false,
         };
         assert_eq!(quick_chip_intent(&fix), Some("code.fix"));
+    }
+
+    #[test]
+    fn a_snoozed_chip_leaves_the_row_and_comes_back_when_it_ends_or_is_undone() {
+        let mut mem = ChipMemory::default();
+        let has = |mem: &ChipMemory, id: &str, now_ms: u64| {
+            let mut i = input(&[], "", mem, &[], &[]);
+            i.usage_messages = 20;
+            i.now_ms = now_ms;
+            build_quick_chips(i).iter().any(|c| c.id == id)
+        };
+        let mut i = input(&[], "", &mem, &[], &[]);
+        i.usage_messages = 20;
+        let seed = build_quick_chips(i)
+            .into_iter()
+            .find(|c| c.id.starts_with(SEED_PREFIX))
+            .expect("a seed");
+        crate::chip_store::snooze_chip(&mut mem, &seed, 1_000);
+        assert!(!has(&mem, &seed.id, 2_000));
+        assert!(has(&mem, &seed.id, 1_000 + 4 * 60 * 60 * 1000));
+        crate::chip_store::unsnooze_chip(&mut mem, &seed);
+        assert!(has(&mem, &seed.id, 2_000));
     }
 
     #[test]

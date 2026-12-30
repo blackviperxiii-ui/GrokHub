@@ -23,6 +23,7 @@ import {
   type TileView,
 } from "./api";
 import { engineStripChips, QuickChips, useChipRow } from "./Chips";
+import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { errorText } from "./errorText";
 import { ago } from "./ago";
 import { FollowUpRow } from "./Goals";
@@ -654,12 +655,12 @@ export function Home({
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
   const row = useChipRow({ surface: "home" });
 
-  function tapChip(chip: QuickChip) {
+  function tapChip(chip: QuickChip, insert: boolean) {
     row.picked(chip);
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
     } else if (chip.action === "go" && chip.view) go.onOpen(chip.view as View);
-    else if (chip.action === "ask") go.onAskNow(chip.value);
+    else if (chip.action === "ask" && !insert) go.onAskNow(chip.value);
     else go.onAsk(chip.value);
   }
   // The game a "Leave a note" chip opened the note dialog for.
@@ -931,15 +932,16 @@ export function Home({
       <QuickChips
         chips={engineStripChips(row.chips)}
         reserve
-        onTap={(item) => {
+        onTap={(item, { insert }) => {
           const chip = row.chips.find((c) => c.id === item.id);
-          if (chip) tapChip(chip);
+          if (chip) tapChip(chip, insert);
         }}
         onHide={(item) => {
           const chip = row.chips.find((c) => c.id === item.id);
           if (chip) row.hide(chip);
         }}
       />
+      <HiddenChipNote row={row} place="page" />
       {note && (
         <p className="note status--error" role="status">
           {note}{" "}

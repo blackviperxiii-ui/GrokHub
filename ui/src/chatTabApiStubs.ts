@@ -32,6 +32,7 @@ export function chatTabApiStubs() {
           autocomplete: false,
           composerGlow: false,
           suggestions: true,
+          sendReplyChips: false,
           quietStart: "",
           quietEnd: "",
           lane: "coding",

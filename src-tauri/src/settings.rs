@@ -275,6 +275,10 @@ pub struct Behavior {
     /// chips block leaves the chat's rules.
     #[serde(default = "on")]
     pub suggestions: bool,
+    /// A tap on a reply's own suggestion sends it at once. Off, it goes in
+    /// the box to edit first.
+    #[serde(default)]
+    pub send_reply_chips: bool,
     /// Quiet hours for automations, as `HH:MM`. Both empty is none.
     pub quiet_start: String,
     pub quiet_end: String,
@@ -313,6 +317,7 @@ impl Default for Behavior {
             autocomplete: false,
             composer_glow: false,
             suggestions: true,
+            send_reply_chips: false,
             quiet_start: String::new(),
             quiet_end: String::new(),
             lane: Lane::Coding,
@@ -371,6 +376,7 @@ fn lenient_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<Behavior, D::Erro
             .get("suggestions")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        send_reply_chips: flag("sendReplyChips"),
         quiet_start,
         quiet_end,
         lane: Lane::read(text("lane")),
@@ -669,6 +675,7 @@ mod tests {
                 composer_glow: true,
                 // Off round-trips, though a missing value reads as on.
                 suggestions: false,
+                send_reply_chips: true,
                 quiet_start: "22:00".into(),
                 quiet_end: "07:00".into(),
                 lane: Lane::Life,
@@ -1005,7 +1012,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(
             path(&dir),
-            r#"{"model":"grok-5","behavior":{"autocomplete":"yes","composerGlow":"on","suggestions":"nope","quietStart":"bedtime","quietEnd":"07:00","dailyTokenBudget":123,"pauseOverBudget":1,"lane":"travel"}}"#,
+            r#"{"model":"grok-5","behavior":{"autocomplete":"yes","composerGlow":"on","suggestions":"nope","sendReplyChips":"yes","quietStart":"bedtime","quietEnd":"07:00","dailyTokenBudget":123,"pauseOverBudget":1,"lane":"travel"}}"#,
         )
         .expect("write");
         assert_eq!(
@@ -1014,6 +1021,7 @@ mod tests {
                 autocomplete: false,
                 composer_glow: false,
                 suggestions: true,
+                send_reply_chips: false,
                 quiet_start: String::new(),
                 quiet_end: String::new(),
                 lane: Lane::Coding,
@@ -1024,7 +1032,7 @@ mod tests {
         // One bad field leaves the good ones alone, and legacy pauseOverBudget is ignored.
         std::fs::write(
             path(&dir),
-            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","pauseOverBudget":true,"lane":" Life "}}"#,
+            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"sendReplyChips":true,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","pauseOverBudget":true,"lane":" Life "}}"#,
         )
         .expect("write");
         assert_eq!(
@@ -1033,6 +1041,7 @@ mod tests {
                 autocomplete: true,
                 composer_glow: true,
                 suggestions: false,
+                send_reply_chips: true,
                 quiet_start: "23:00".into(),
                 quiet_end: "06:30".into(),
                 lane: Lane::Life,

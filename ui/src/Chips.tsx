@@ -1,12 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { chipOutcome, quickChips, type ChipSurface, type QuickChip, type SessionMode } from "./api";
-import { dialogOpen } from "./chatKeys";
-import { CHIP_ROW_MAX, ChipItem } from "./features/composer-chips/ChipItem";
+import { useEffect, useRef, useState } from "react";
+import {
+  chipOutcome,
+  quickChips,
+  settleHiddenChip,
+  type ChipSurface,
+  type HiddenChipAnswer,
+  type QuickChip,
+  type SessionMode,
+} from "./api";
+import { moveFocusAcross, useSlotKeys, type ChipTap } from "./features/composer-chips/chipKeys";
+import { ChipItem } from "./features/composer-chips/ChipItem";
 import { ComposerChips } from "./features/composer-chips/ComposerChips";
 import { onGameSession } from "./gameSession";
-import { revealItem, usePeek } from "./peek";
 
-export { CHIP_ROW_MAX, HIDE_TIP } from "./features/composer-chips/ChipItem";
+export { HIDE_TIP } from "./features/composer-chips/ChipItem";
+export { CHIP_ROW_MAX, chipSlotOf } from "./features/composer-chips/chipKeys";
 /** How long the box sits still before its row is asked for again. */
 export const DRAFT_SETTLE_MS = 250;
 
@@ -21,20 +29,9 @@ export type StripChip = {
   hideable?: boolean;
 };
 
-/** The chip's tip: why it is here, and its key. */
-export function chipTip(chip: QuickChip, slot: number): string {
-  const why = chip.hint.trim() ? `Why this? ${chip.hint.trim()}` : chip.value;
-  return `${why}  (Alt+${slot + 1})`;
-}
-
-/** The row's key for Alt+1, Alt+2 and Alt+3; layouts that type a symbol
- * with Alt still report the digit key. */
-export function chipSlotOf(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; code: string }): number | null {
-  if (!event.altKey || event.ctrlKey || event.metaKey) return null;
-  const m = /^Digit([1-9])$/.exec(event.code);
-  if (!m) return null;
-  const slot = Number(m[1]) - 1;
-  return slot < CHIP_ROW_MAX ? slot : null;
+/** The chip's tip: why it is here, else what it sends. The row adds its key. */
+export function chipTip(chip: QuickChip): string {
+  return chip.hint.trim() ? `Why this? ${chip.hint.trim()}` : chip.value;
 }
 
 function toStrip(chip: QuickChip): StripChip {
@@ -42,7 +39,7 @@ function toStrip(chip: QuickChip): StripChip {
     id: chip.id,
     label: chip.label,
     primary: chip.primary,
-    title: chipTip(chip, 0),
+    title: chipTip(chip),
     hideable: true,
   };
 }
@@ -69,62 +66,17 @@ export function QuickChips({
   /** Keep one-row height while empty so the first chip does not push content. */
   reserve?: boolean;
   variant?: "default" | "composer";
-  onTap: (chip: StripChip) => void;
+  onTap: (chip: StripChip, tap: ChipTap) => void;
   onHide?: (chip: StripChip) => void;
 }) {
-  const row = useRef<HTMLDivElement>(null);
   const open = chips.length > 0;
-  usePeek(row, "x", chips.length);
-  useLayoutEffect(() => {
-    if (!keys || busy || chips.length === 0) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      const slot = chipSlotOf(event);
-      if (slot === null || !chips[slot] || dialogOpen()) return;
-      event.preventDefault();
-      onTap(chips[slot]);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [keys, busy, chips, onTap]);
+  // The composer has its own: only the chips it has room for take a key.
+  useSlotKeys(chips, variant !== "composer" && keys && !busy, onTap);
 
   if (!open && !reserve) return null;
-  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (
-      event.key !== "ArrowLeft" &&
-      event.key !== "ArrowRight" &&
-      event.key !== "Home" &&
-      event.key !== "End"
-    ) {
-      return;
-    }
-    const list = event.currentTarget;
-    const buttons = Array.from(
-      list.querySelectorAll<HTMLButtonElement>(".quick-chip-item:not([hidden]) > button:not(:disabled)"),
-    );
-    const from = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    if (from < 0 || buttons.length === 0) return;
-    const dir: 1 | -1 = event.key === "ArrowRight" || event.key === "End" ? 1 : -1;
-    const to =
-      event.key === "Home"
-        ? 0
-        : event.key === "End"
-          ? buttons.length - 1
-          : Math.min(Math.max(from + dir, 0), buttons.length - 1);
-    event.preventDefault();
-    if (to === from) return;
-    const next = buttons[to];
-    next.focus({ preventScroll: true });
-    // Every chip in the composer's row is in full view: nothing to reveal.
-    if (variant === "composer") return;
-    const item = next.closest<HTMLElement>(".quick-chip-item");
-    const items = Array.from(list.children) as HTMLElement[];
-    const itemIdx = item ? items.indexOf(item) : -1;
-    if (itemIdx >= 0) revealItem(list, itemIdx, dir, "x");
-  }
-
   if (variant === "composer") {
     return (
-      <ComposerChips chips={chips} label={label} busy={busy} onKeyDown={onKeyDown} onTap={onTap} onHide={onHide} />
+      <ComposerChips chips={chips} label={label} busy={busy} keys={keys} onTap={onTap} onHide={onHide} />
     );
   }
 
@@ -137,27 +89,52 @@ export function QuickChips({
       aria-label={label}
       aria-hidden={!open ? true : undefined}
     >
-      <div ref={row} className="quick-chips-items" onKeyDown={onKeyDown}>
+      <div className="quick-chips-items" onKeyDown={moveFocusAcross}>
         {chips.map((chip, slot) => (
-          <ChipItem key={chip.id} chip={chip} slot={slot} busy={busy} onTap={onTap} onHide={onHide && ((it) => onHide(it))} />
+          <ChipItem key={chip.id} chip={chip} slot={keys ? slot : null} busy={busy} onTap={onTap} onHide={onHide && ((it) => onHide(it))} />
         ))}
       </div>
     </div>
   );
 }
 
-/** Engine chips as strip items (tips include Alt slots). */
+/** Engine chips as strip items. */
 export function engineStripChips(chips: readonly QuickChip[]): StripChip[] {
-  return chips.map((chip, slot) => ({
-    ...toStrip(chip),
-    title: chipTip(chip, slot),
-  }));
+  return chips.map(toStrip);
 }
+
+/** A chip just hidden with ×, while its Undo is on offer. */
+type HiddenChip = {
+  chip: QuickChip;
+  /** Its place in the row, and how many the row had. */
+  at: number;
+  of: number;
+  surface: ChipSurface;
+  chat: string | undefined;
+  /** Set once the shell has hidden it: Undo waits for that. */
+  done: Promise<unknown>;
+  /** Counts hides, so each gets its own note and time. */
+  n: number;
+};
+
+/** An undone chip, back in its place until the row moves on. */
+type RestoredChip = { chip: QuickChip; at: number; of: number; when: string };
+
+function withRestored(rows: QuickChip[], back: RestoredChip | null): QuickChip[] {
+  if (!back) return rows;
+  const others = rows.filter((c) => c.id !== back.chip.id);
+  others.splice(back.at, 0, back.chip);
+  return others.slice(0, Math.max(back.of, back.at + 1));
+}
+
+/** What `useChipRow` gives a page. */
+export type QuickChipState = ReturnType<typeof useChipRow>;
 
 /** A surface's row from the shell's chip engine. It is asked for again when
  * the chat, its box (once typing settles), its mode or `turn` changes; while
- * `busy` or not `active` the row is empty. `picked` and `hide` teach the
- * ranker, and either one asks for a fresh row. */
+ * `busy` or not `active` the row is empty. `picked` teaches the ranker and
+ * `hide` keeps a chip away for a while; either one asks for a fresh row.
+ * `settleHidden` then undoes the hide or makes it final. */
 export function useChipRow({
   surface,
   conversationId,
@@ -217,27 +194,63 @@ export function useChipRow({
     };
   }, []);
 
-  function picked(chip: QuickChip) {
-    setChipsState({ chat: conversationId, rows: [] });
-    void chipOutcome(surface, chip.id, true).then(
-      () => setNonce((n) => n + 1),
-      () => setNonce((n) => n + 1),
-    );
-  }
-
-  function hide(chip: QuickChip) {
-    setChipsState((now) => ({
-      chat: conversationId,
-      rows: now.chat === conversationId ? now.rows.filter((c) => c.id !== chip.id) : [],
-    }));
-    void chipOutcome(surface, chip.id, false).then(
-      () => setNonce((n) => n + 1),
-      () => setNonce((n) => n + 1),
-    );
-  }
+  const hides = useRef(0);
+  const [hidden, setHidden] = useState<HiddenChip | null>(null);
+  const [restored, setRestored] = useState<RestoredChip | null>(null);
+  const when = JSON.stringify([surface, conversationId, draft, mode, turn]);
+  const refresh = () => setNonce((n) => n + 1);
 
   // While a reply runs the strip stays, its chips off (QuickChips `busy`), so
   // the layout does not drop on Send and jump back when the reply ends.
-  const chips = active && chipsState.chat === conversationId ? chipsState.rows : [];
-  return { chips, picked, hide };
+  const chips =
+    active && chipsState.chat === conversationId
+      ? withRestored(chipsState.rows, restored?.when === when ? restored : null)
+      : [];
+
+  function picked(chip: QuickChip) {
+    setChipsState({ chat: conversationId, rows: [] });
+    setRestored(null);
+    setHidden(null);
+    void chipOutcome(surface, chip.id, true).then(refresh, refresh);
+  }
+
+  /** ×: "not now". The chip stays away for a few hours. */
+  function hide(chip: QuickChip) {
+    const n = (hides.current += 1);
+    const done = chipOutcome(surface, chip.id, false).then(refresh, () => {
+      // Not hidden after all: the fresh row still has it.
+      setHidden((now) => (now?.n === n ? null : now));
+      refresh();
+    });
+    const at = chips.findIndex((c) => c.id === chip.id);
+    setHidden({ chip, at: Math.max(at, 0), of: chips.length, surface, chat: conversationId, done, n });
+    setRestored((now) => (now?.chip.id === chip.id ? null : now));
+    setChipsState({ chat: conversationId, rows: chips.filter((c) => c.id !== chip.id) });
+  }
+
+  /** Undo, or "Don't suggest again", for the chip just hidden. */
+  function settleHidden(answer: HiddenChipAnswer) {
+    if (!hidden) return;
+    const { chip, at, of } = hidden;
+    setHidden(null);
+    if (answer === "undo") setRestored({ chip, at, of, when });
+    const failed = () => {
+      // Still hidden: show what the shell has.
+      setRestored((now) => (now?.chip === chip ? null : now));
+      refresh();
+    };
+    void hidden.done
+      .then(() => settleHiddenChip(hidden.surface, chip.id, answer))
+      .then((ok) => (ok ? undefined : failed()), failed);
+  }
+
+  return {
+    chips,
+    picked,
+    hide,
+    hidden: hidden && hidden.surface === surface && hidden.chat === conversationId ? hidden : null,
+    settleHidden,
+    /** The offer to undo ran out: the chip stays hidden for now. */
+    forgetHidden: () => setHidden(null),
+  };
 }

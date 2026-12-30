@@ -2743,8 +2743,9 @@ async fn quick_chips(
     .await
 }
 
-/// A tap (`picked`) or a hide on a chip of the row `surface` last showed.
-/// Teaches the ranker and the habits; the page acts on the tap itself.
+/// A tap (`picked`) or a hide on a chip of the row `surface` last showed. A
+/// tap teaches the ranker and the habits, and the page acts on it itself; a
+/// hide is "not now" ([`settle_hidden_chip`] undoes it or makes it final).
 #[tauri::command]
 async fn chip_outcome(
     app: AppHandle,
@@ -2779,6 +2780,43 @@ async fn chip_outcome_from(
             remote,
         )
         .is_some()
+    })
+    .await
+}
+
+/// Undo or "Don't suggest again" on the chip `surface` just hid.
+#[tauri::command]
+async fn settle_hidden_chip(
+    app: AppHandle,
+    surface: String,
+    id: String,
+    answer: chips::HiddenAnswer,
+    clock: automations::Clock,
+) -> Result<bool, String> {
+    settle_hidden_chip_from(app, surface, id, answer, clock, false).await
+}
+
+/// [`settle_hidden_chip`] for the desktop or, `remote`, a paired browser.
+async fn settle_hidden_chip_from(
+    app: AppHandle,
+    surface: String,
+    id: String,
+    answer: chips::HiddenAnswer,
+    clock: automations::Clock,
+    remote: bool,
+) -> Result<bool, String> {
+    off_main(move || {
+        let state = app.state::<ShellState>();
+        let local = now_clock(clock);
+        chips::settle_hidden(
+            &state.config_dir,
+            &state.chip_rows,
+            &surface,
+            &id,
+            answer,
+            (local.hour as u8, local.now_ms),
+            remote,
+        )
     })
     .await
 }
@@ -4411,6 +4449,14 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "clock")?,
             true,
         ))?),
+        "settle_hidden_chip" => out(block_on(settle_hidden_chip_from(
+            app.clone(),
+            arg(args, "surface")?,
+            arg(args, "id")?,
+            arg(args, "answer")?,
+            arg(args, "clock")?,
+            true,
+        ))?),
         "get_behavior" => out(commands::privacy::get_behavior(state)),
         "get_privacy" => out(block_on(commands::privacy::get_privacy(state))?),
         "get_background" => out(commands::privacy::get_background(state)?),
@@ -5575,6 +5621,7 @@ pub fn run() {
             onboard_identity,
             quick_chips,
             chip_outcome,
+            settle_hidden_chip,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,

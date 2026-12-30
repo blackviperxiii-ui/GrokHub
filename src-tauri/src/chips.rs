@@ -268,6 +268,19 @@ pub struct RowAsk<'a> {
 pub struct Rows {
     ranked: Vec<nyx_core::chip_rank::RankedChip>,
     shown: HashMap<String, Vec<QuickChip>>,
+    /// The chip each row last lost to ×, for Undo and "Don't suggest again".
+    /// Kept after an Undo: the page shows it again before the next row.
+    hidden: HashMap<String, QuickChip>,
+}
+
+/// What the person chose for a chip they had just hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HiddenAnswer {
+    /// Put it back.
+    Undo,
+    /// Don't suggest it again.
+    Mute,
 }
 
 /// The desktop and a paired browser each keep their own last row per
@@ -295,6 +308,11 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     let mut pool = pool(&mem, &ask);
     if ask.surface == CODE {
         nyx_core::swap_in_code_starters(&mut pool, ask.chat.is_empty());
+        // The starters join after the pool dropped the hidden chips.
+        pool.retain(|c| {
+            !nyx_core::chip_snoozed(&mem, c, ask.now_ms)
+                && !nyx_core::chip_dismissed_for_good(&mem, c)
+        });
     }
     // Only the open chat's row leans; Home and the palette stay as ranked.
     if ask.surface == COMPOSER {
@@ -449,8 +467,10 @@ pub fn next_step(dir: &Path, rows: &Mutex<Rows>, surface: &str, now: u64) {
 }
 
 /// A tap or a hide on a chip the page was shown. Only a chip from that
-/// surface's last row counts: the page names it, it can't make one up.
-/// Returns the chip that was picked, for the tap to act on.
+/// surface's last row counts, or the one an Undo put back: the page names
+/// it, it can't make one up. A hide is "not now": the chip stays away for
+/// [`nyx_core::CHIP_SNOOZE_MS`] and teaches nothing until [`settle_hidden`]
+/// says it should. Returns the chip, for the tap to act on.
 pub fn outcome(
     dir: &Path,
     rows: &Mutex<Rows>,
@@ -467,40 +487,88 @@ pub fn outcome(
         .shown
         .get(&key)
         .and_then(|row| row.iter().find(|c| c.id == id))
+        .or_else(|| held.hidden.get(&key).filter(|c| c.id == id))
         .cloned()?;
-    // Anticipation × is rating-neutral: clear the offer only, never teach
-    // chip memory / learn::hub. Accept still raises trust.
-    if nyx_core::anticipation::is_chip_id(id) {
-        if picked {
-            nyx_core::learn::hub::note_all(nyx_core::anticipation::accept_signals(id, now));
+    if !picked {
+        let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mem = nyx_core::load_chip_memory(dir);
+        nyx_core::snooze_chip(&mut mem, &chip, now);
+        let _ = nyx_core::save_chip_memory(dir, &mem);
+        if let Some(row) = held.shown.get_mut(&key) {
+            row.retain(|c| c.id != id);
         }
+        held.hidden.insert(key, chip.clone());
+        return Some(chip);
+    }
+    // An anticipation offer clears and raises trust; it never teaches chip
+    // memory.
+    if nyx_core::anticipation::is_chip_id(id) {
+        nyx_core::learn::hub::note_all(nyx_core::anticipation::accept_signals(id, now));
         let _ = nyx_core::anticipation::update_store(dir, |store| {
             nyx_core::anticipation::dismiss_at(store, id, now);
             Ok(())
         });
         held.shown.remove(&key);
+        held.hidden.remove(&key);
         drop(held);
         return Some(chip);
     }
     let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = held.ranked.clone();
-    nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, picked, now);
-    if picked {
-        nyx_core::remember_chip_click(&mut mem, &chip, None, now, hour);
-        // A live-state chip's label names a game or an app, not a habit.
-        if nyx_core::quick_chip_intent(&chip).is_some() {
-            nyx_core::remember_intent(&mut mem, &chip.label, &chip.value, now, hour, weekday);
-        }
-    } else {
-        nyx_core::remember_chip_dismiss(&mut mem, &chip, now, hour);
+    nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, true, now);
+    nyx_core::remember_chip_click(&mut mem, &chip, None, now, hour);
+    // A live-state chip's label names a game or an app, not a habit.
+    if nyx_core::quick_chip_intent(&chip).is_some() {
+        nyx_core::remember_intent(&mut mem, &chip.label, &chip.value, now, hour, weekday);
     }
     // The row was acted on: the next showing is a new one.
     held.shown.remove(&key);
+    held.hidden.remove(&key);
     // Saved under the lock: a tap and a row never write over each other.
     let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
     Some(chip)
+}
+
+/// Undo or "Don't suggest again" on the chip `surface` just hid. Undo lifts
+/// the snooze and leaves no trace; mute hides it for good and teaches the
+/// ranker. False when `id` is not that chip.
+pub fn settle_hidden(
+    dir: &Path,
+    rows: &Mutex<Rows>,
+    surface: &str,
+    id: &str,
+    answer: HiddenAnswer,
+    (hour, now): (u8, u64),
+    remote: bool,
+) -> bool {
+    let key = shown_key(surface, remote);
+    let mut held = rows.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(chip) = held.hidden.get(&key).filter(|c| c.id == id).cloned() else {
+        return false;
+    };
+    let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mem = nyx_core::load_chip_memory(dir);
+    match answer {
+        HiddenAnswer::Undo => nyx_core::unsnooze_chip(&mut mem, &chip),
+        HiddenAnswer::Mute => {
+            held.hidden.remove(&key);
+            // An anticipation offer closes in its own store, rating-neutral:
+            // it never teaches chip memory or learn::hub.
+            if nyx_core::anticipation::is_chip_id(id) {
+                return nyx_core::anticipation::update_store(dir, |store| {
+                    nyx_core::anticipation::dismiss_at(store, id, now);
+                    Ok(())
+                })
+                .is_ok();
+            }
+            mem.ranker.last = held.ranked.clone();
+            nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, false, now);
+            nyx_core::remember_chip_dismiss(&mut mem, &chip, now, hour);
+        }
+    }
+    nyx_core::save_chip_memory(dir, &mem).is_ok()
 }
 
 /// Whether the reply's chips block goes in the chat's rules now: Settings
@@ -580,6 +648,20 @@ mod tests {
         // reactions.json and must only touch open_loops.json.
         let got = outcome(&dir, &rows, COMPOSER, &id, false, (10, 1, 2_000), false);
         assert_eq!(got.as_ref().map(|c| c.id.as_str()), Some(id.as_str()));
+        assert_eq!(
+            nyx_core::anticipation::load(&dir).loops[0].status,
+            nyx_core::anticipation::LoopStatus::Open,
+            "not now leaves the loop open"
+        );
+        assert!(settle_hidden(
+            &dir,
+            &rows,
+            COMPOSER,
+            &id,
+            HiddenAnswer::Mute,
+            (10, 2_500),
+            false
+        ));
         assert!(!dir.join(nyx_core::reactions::FILE_NAME).exists());
         let after = nyx_core::anticipation::load(&dir);
         assert!(after.dismissed.iter().any(|d| d == &store.loops[0].key));
@@ -886,8 +968,23 @@ mod tests {
             .map(|c| c.id),
             Some("game:note:after:7".to_string())
         );
+        // Nor can it make the desktop's hide final.
+        let mute = |remote| {
+            let id = "game:note:after:7";
+            settle_hidden(
+                &dir,
+                &rows,
+                HOME,
+                id,
+                HiddenAnswer::Mute,
+                (10, 3_000),
+                remote,
+            )
+        };
+        assert!(!mute(true));
+        assert!(mute(false));
         // The log keeps each client's row: the browser's showing left the
-        // desktop's open, and the hide closed the desktop's, not the browser's.
+        // desktop's open, and the mute closed the desktop's, not the browser's.
         let events = nyx_core::load_chip_memory(&dir).events;
         let clients: Vec<_> = events.iter().map(|e| e.client).collect();
         assert_eq!(clients, [ChipClient::App, ChipClient::Web]);
@@ -1107,6 +1204,60 @@ mod tests {
             values,
             vec!["Explain the second step in more detail".to_string()]
         );
+    }
+
+    #[test]
+    fn a_hide_is_not_now_until_undo_or_mute_settles_it() {
+        let dir = temp_dir("settle");
+        let rows = Mutex::new(Rows::default());
+        let ask = |surface, now_ms| RowAsk {
+            surface,
+            chat: &[],
+            draft: "",
+            follow_ups: &[],
+            mode: "chat",
+            ai_ready: true,
+            first_run: false,
+            hour: 10,
+            weekday: 2,
+            quiet_hours: false,
+            now_ms,
+            extra: &[],
+            lane: Lane::Coding,
+            remote: false,
+        };
+        let ids = |row: Vec<Chip>| row.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let hide = |surface, id: &str, now| {
+            outcome(&dir, &rows, surface, id, false, (10, 2, now), false).is_some()
+        };
+        let settle = |surface, id: &str, answer, now| {
+            settle_hidden(&dir, &rows, surface, id, answer, (10, now), false)
+        };
+        for surface in [COMPOSER, CODE] {
+            let first = ids(row(&dir, &rows, ask(surface, 1_000)));
+            let (gone, kept) = (first[0].as_str(), first[1].as_str());
+            let before = nyx_core::load_chip_memory(&dir);
+            // Nothing hidden yet, so there is nothing to settle.
+            assert!(!settle(surface, gone, HiddenAnswer::Mute, 1_500));
+            assert!(hide(surface, gone, 2_000));
+            let mem = nyx_core::load_chip_memory(&dir);
+            assert_eq!((&mem.hits, &mem.events), (&before.hits, &before.events));
+            assert!(!ids(row(&dir, &rows, ask(surface, 3_000))).contains(&gone.to_string()));
+            // Only the chip that was hidden can be settled.
+            assert!(!settle(surface, kept, HiddenAnswer::Mute, 3_500));
+            assert!(settle(surface, gone, HiddenAnswer::Undo, 4_000));
+            assert!(nyx_core::load_chip_memory(&dir).snoozed.is_empty());
+            // Undone, it can be hidden again before the next row, and muted.
+            assert!(hide(surface, gone, 5_000));
+            assert!(settle(surface, gone, HiddenAnswer::Mute, 6_000));
+            assert!(!settle(surface, gone, HiddenAnswer::Undo, 6_500), "final");
+            let mem = nyx_core::load_chip_memory(&dir);
+            assert_eq!(mem.hits.iter().map(|h| h.dismisses).max(), Some(1));
+            // Long after the snooze would have ended it is still gone.
+            let later = 7_000 + 2 * nyx_core::CHIP_SNOOZE_MS;
+            assert!(!ids(row(&dir, &rows, ask(surface, later))).contains(&gone.to_string()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

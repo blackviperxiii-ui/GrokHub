@@ -44,9 +44,13 @@ async function open(page: Page, setup: Setup) {
         const real = next.invoke.bind(next);
         const gone = new Set<string>();
         next.invoke = async (cmd, args) => {
-          const a = (args ?? {}) as { id?: string; picked?: boolean };
+          const a = (args ?? {}) as { id?: string; picked?: boolean; answer?: string };
           if (cmd === "chip_outcome") {
             if (a.picked === false) gone.add(a.id ?? "");
+            return true;
+          }
+          if (cmd === "settle_hidden_chip") {
+            if (a.answer === "undo") gone.delete(a.id ?? "");
             return true;
           }
           if (cmd === "quick_chips") {
@@ -80,7 +84,7 @@ async function open(page: Page, setup: Setup) {
   await bootShell(page, setup.theme);
   await openView(page, "Chat");
   if (setup.wide) await page.addStyleTag({ content: ".chat-side { display: none !important; }" });
-  await expect(page.getByRole("group", { name: "Suggestions" })).toBeVisible();
+  await expect(page.getByRole("toolbar", { name: "Suggestions" })).toBeVisible();
   if (setup.streaming) {
     await box(page).fill("the build failed");
     await box(page).press("Enter");
@@ -246,8 +250,54 @@ test("dismissing every chip never moves the composer, and the rest center again"
     expect(row.form).toEqual(before);
   }
   await page.getByRole("button", { name: "Hide Roast my build" }).click();
-  await expect(page.getByRole("group", { name: "Suggestions" })).toHaveCount(0);
+  await expect(page.getByRole("toolbar", { name: "Suggestions" })).toHaveCount(0);
   expect((await readRow(page)).form).toEqual(before);
+});
+
+for (const [width, height] of [
+  [1280, 800],
+  [1920, 1080],
+  [2560, 1440],
+  [3440, 1440],
+  [600, 800],
+] as const) {
+  test(`${width}x${height}: the Undo note floats over the chat, whole, and moves nothing`, async ({ page }) => {
+    await open(page, { width, height });
+    const before = (await readRow(page)).form;
+    await page.getByRole("button", { name: "Hide Continue" }).click();
+    const note = page.getByRole("group", { name: "Hidden suggestion" });
+    await expect(note).toBeVisible();
+    await page.waitForTimeout(300);
+    const row = await readRow(page);
+    checkRow(row);
+    expect(row.form).toEqual(before);
+    const at = (await note.boundingBox())!;
+    expect(at.x).toBeGreaterThanOrEqual(before.left);
+    expect(at.x + at.width).toBeLessThanOrEqual(before.right);
+    expect(at.y + at.height).toBeLessThanOrEqual(before.top);
+    expect(Math.abs(at.x + at.width / 2 - (before.left + before.right) / 2)).toBeLessThanOrEqual(1);
+    await expect(box(page)).toBeFocused();
+    await note.getByRole("button", { name: "Don't suggest again" }).click({ trial: true });
+    await note.getByRole("button", { name: "Undo" }).click();
+    await expect(note).toHaveCount(0);
+    // Back where it was: first, or under +N where only that much fits.
+    await expect(page.locator(".quick-chips-items .quick-chip-label").first()).toHaveText("Continue");
+    expect((await readRow(page)).form).toEqual(before);
+  });
+}
+
+test("Shift+click and Shift+Enter put a chip in the box and send nothing", async ({ page }) => {
+  await open(page, { width: 1920, height: 1080 });
+  // The stubbed chat already holds a message.
+  const said = await page.locator('[data-role="user"]').allTextContents();
+  await page.getByRole("button", { name: "Continue", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(box(page)).toHaveValue("Continue");
+  await expect(box(page)).toBeFocused();
+  await box(page).fill("");
+  await page.getByRole("button", { name: "Roast my build", exact: true }).focus();
+  await page.keyboard.press("Shift+Enter");
+  await expect(box(page)).toHaveValue("Roast my build");
+  expect(await page.locator('[data-role="user"]').allTextContents()).toEqual(said);
 });
 
 test("chips that lose their room open from +N, on screen, and come back when it widens", async ({ page }) => {

@@ -222,6 +222,7 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Chips read and teach chip memory only; a tap acts on the page.
     "quick_chips",
     "chip_outcome",
+    "settle_hidden_chip",
     // Scoped remote voice push-to-talk and bounded TTS reply audio.
     "transcribe_remote",
     "speak_remote",
@@ -2287,7 +2288,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 124] = [
+        const REVIEWED: [&str; 125] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2394,6 +2395,7 @@ mod tests {
             "set_home_layout",
             "set_memory_retention",
             "set_memory_writes",
+            "settle_hidden_chip",
             "sign_out_connector",
             "slash_hits",
             "speak_remote",

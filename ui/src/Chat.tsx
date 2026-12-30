@@ -81,6 +81,7 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
+import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
 import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
@@ -1738,6 +1739,8 @@ function ChatInner({
   const [autocomplete, setAutocomplete] = useState(false);
   // Settings → Behavior → Composer glow: light around the box while a reply runs here.
   const [glow, setGlow] = useState(false);
+  /** Behavior → Send reply suggestions on click; off, they go in the box first. */
+  const [sendReplyChips, setSendReplyChips] = useState(false);
   /** The ghost suggestion, and the draft it was suggested for. */
   const [ghostFor, setGhostFor] = useState<{ draft: string; text: string } | null>(null);
   const ghostGen = useRef(0);
@@ -1895,10 +1898,12 @@ function ChatInner({
       (page) => {
         setAutocomplete(page.behavior.autocomplete);
         setGlow(page.behavior.composerGlow);
+        setSendReplyChips(page.behavior.sendReplyChips);
       },
       () => {
         setAutocomplete(false);
         setGlow(false);
+        setSendReplyChips(false);
       },
     );
   }, [active]);
@@ -4059,8 +4064,10 @@ function ChatInner({
 
   /** One tap rule per chip (`nyx_core::ChipAction`): Go opens its page;
    * Ask sends its text when the box is empty and adds it to what is typed
-   * otherwise. A follow-up from a plan's reply plans again. */
-  function tapChip(chip: QuickChip) {
+   * otherwise. A reply's own suggestion goes in the box to edit unless
+   * Settings sends it, and `insert` (Shift or Alt held) never sends. A
+   * follow-up from a plan's reply plans again. */
+  function tapChip(chip: QuickChip, insert: boolean) {
     row.picked(chip);
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
@@ -4071,9 +4078,15 @@ function ChatInner({
       return;
     }
     const as = chip.mode === "plan" ? "plan" : undefined;
-    if (draft.trim()) {
+    const typed = draft.trim() !== "";
+    if (typed || insert || (chip.id.startsWith("reply-") && !sendReplyChips)) {
       boxUntyped.current = [...boxUntyped.current, chip.value];
-      setDraft(appendDraft(draft, chip.value));
+      const next = appendDraft(draft, as && !typed ? `/plan ${chip.value}` : chip.value);
+      setDraft(next);
+      window.requestAnimationFrame(() => {
+        composerRef.current?.focus();
+        composerRef.current?.setSelectionRange(next.length, next.length);
+      });
       return;
     }
     touched.current = true;
@@ -4754,6 +4767,9 @@ function ChatInner({
         className={`composer slash-wrap composer-with-chips${glow && busyHere ? " glowing" : ""}`}
         onSubmit={send}
       >
+        {!slashOpen && !mentionOpen && (
+          <HiddenChipNote row={row} place="composer" onSettled={() => composerRef.current?.focus()} />
+        )}
         {slashOpen && (
           <SlashMenu
             hits={slashRows}
@@ -4842,13 +4858,13 @@ function ChatInner({
               chips={stripChips}
               busy={busy || shot.busy}
               keys={active}
-              onTap={(item) => {
+              onTap={(item, { insert }) => {
                 if (item.id.startsWith("shot:")) {
                   shot.onTap(item.id);
                   return;
                 }
                 const chip = row.chips.find((c) => c.id === item.id);
-                if (chip) tapChip(chip);
+                if (chip) tapChip(chip, insert);
               }}
               onHide={(item) => {
                 const chip = row.chips.find((c) => c.id === item.id);

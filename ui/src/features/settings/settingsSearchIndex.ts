@@ -168,9 +168,17 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     id: "behavior-suggestions",
     section: "behavior",
     label: "Suggestions",
-    help: "A few next steps to tap under the chat header, on Home and after replies. They learn from what you pick.",
+    help: "A few next steps to tap in the composer, on Home and after replies. They learn from what you pick.",
     keywords: ["suggestions", "next steps", "chips", "coding", "life"],
     targetText: "Suggestions",
+  },
+  {
+    id: "behavior-send-replies",
+    section: "behavior",
+    label: "Send reply suggestions on click",
+    help: "Send a reply's own suggestions right away, or put them in the box to edit first.",
+    keywords: ["quick chips", "send on click", "edit before send", "insert", "suggestions"],
+    targetText: "Send reply suggestions on click",
   },
   {
     id: "behavior-autocomplete",
