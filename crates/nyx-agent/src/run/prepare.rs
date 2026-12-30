@@ -413,6 +413,12 @@ pub(super) fn prepare_turn_context(
     let ask_at = history.len().saturating_sub(1);
     let mut state =
         super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    if input.depth == 0 {
+        super::zero_tool_guard::seed_action_turn(&mut state, user_text, history);
+        if state.zero_tool_action {
+            state.tools_forced = true;
+        }
+    }
     if input.depth == 0 && !state.gate.readonly_session && !chat_only_turn {
         state
             .edit_verify

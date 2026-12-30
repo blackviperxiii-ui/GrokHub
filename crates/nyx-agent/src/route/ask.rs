@@ -1866,6 +1866,30 @@ pub fn own_words(text: &str) -> &str {
 
 pub fn read(text: &str, cx: &AskContext) -> AskRead {
     let text = own_words(text);
+    if let Some(intent) = super::action_intent::classify(text, &[]) {
+        let forced = match intent.kind {
+            super::action_intent::ActionKind::Agentic => AskKind::Debug,
+            super::action_intent::ActionKind::Coding => AskKind::CodeMulti,
+        };
+        let mut rules = vec![
+            format!("ask:{}", forced.id()),
+            "ask:action_intent".to_string(),
+        ];
+        if intent.inherits_prior {
+            rules.push("ask:action_go_ahead".to_string());
+        }
+        let f = features(text);
+        let d = difficulty(forced, &f, cx);
+        let e = effort(forced, d, &f);
+        return AskRead {
+            kind: forced,
+            stakes: stakes(text),
+            d,
+            effort: e,
+            confidence: 1.0,
+            rules,
+        };
+    }
     let f = features(text);
     let scores = score(&f, cx);
     let mut ranked: Vec<(AskKind, f64)> = scores.into_iter().collect();

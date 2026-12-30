@@ -7,6 +7,7 @@
 //! [`ModelClient`]); a provider you added with your own key (R3b) goes over
 //! [`providers::call_model`], only under its key and your destination grant.
 
+pub mod action_escalate;
 pub mod action_intent;
 pub mod adult;
 pub mod ask;

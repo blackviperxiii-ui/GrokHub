@@ -12,6 +12,7 @@ mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -499,6 +500,18 @@ pub struct TurnKept {
     pub folded: usize,
 }
 
+/// Zero-tool action guard state for one user turn (finalize + escalate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ZeroToolGuard {
+    #[default]
+    Initial,
+    Retried,
+    Escalating,
+    ToolStarted,
+    Clarified,
+    ReportedBlocked,
+}
+
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
 struct TurnState {
     /// Stable for this submitted ask, even when its wire messages are rebuilt.
@@ -602,6 +615,11 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    zero_tool_guard: ZeroToolGuard,
+    /// This turn was classified as a tool-backed action ask.
+    zero_tool_action: bool,
+    /// Models already tried on this turn's zero-tool escalate ladder.
+    tried_escalate_models: Vec<String>,
 }
 
 impl TurnState {
@@ -747,6 +765,9 @@ impl TurnState {
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            zero_tool_guard: ZeroToolGuard::default(),
+            zero_tool_action: false,
+            tried_escalate_models: Vec::new(),
         }
     }
 }

@@ -360,6 +360,14 @@ pub(super) fn execute_tool_batch(
             }
         }
         crate::post_check::note_ran(&mut kept.ran, call, &output);
+        if matches!(
+            state.zero_tool_guard,
+            super::ZeroToolGuard::Initial
+                | super::ZeroToolGuard::Retried
+                | super::ZeroToolGuard::Escalating
+        ) {
+            state.zero_tool_guard = super::ZeroToolGuard::ToolStarted;
+        }
         if !refused && call.name == "run_terminal_command" {
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()

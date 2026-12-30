@@ -154,7 +154,9 @@ pub fn tier_for_turn(
     heavy_skill: bool,
 ) -> LocalTier {
     let tokens = (text.len() as u64).div_ceil(4);
-    let escalated = heavy_skill
+    let action_turn = super::action_intent::classify(text, &[]).is_some();
+    let escalated = action_turn
+        || heavy_skill
         || steer == ladder::Steer::Harder
         || pick.is_some_and(|p| p.moved == ladder::Move::Up)
         || matches!(size, Some(sizing::TaskSize::Long))

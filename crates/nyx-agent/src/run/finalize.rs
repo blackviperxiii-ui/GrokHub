@@ -109,6 +109,18 @@ pub(super) fn handle_empty_reply(
         }
     }
 
+    if let Some(outcome) = super::zero_tool_guard::handle(
+        input,
+        history,
+        user_text,
+        last_assistant,
+        kept,
+        state,
+        on_event,
+    ) {
+        return outcome;
+    }
+
     if input.depth == 0
         && !state.gate.readonly_session
         && !crate::code_guard::is_chat_only(input.conversation_id)
@@ -438,33 +450,36 @@ pub(super) fn handle_empty_reply(
             history.push(cabin_note(crate::drive::HANDBACK_NOTE));
             return EmptyReplyOutcome::ContinueStep;
         }
-        if let Some(verb) = crate::drive::announced_not_done(last_assistant, false) {
-            if !state.announced_noted {
-                state.announced_noted = true;
-                crate::route::ladder::note_low_check();
-                drop_failed_draft(history, on_event, last_assistant);
-                history.push(cabin_note(&format!(
-                    "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
-                )));
-                return EmptyReplyOutcome::ContinueStep;
-            }
-            // The line would fire again. One repair first, while the
-            // goal is unfinished, then the existing status line.
-            if !state.announced_repair && announced_goal_unfinished(input.conversation_id, true) {
-                state.announced_repair = true;
-                crate::route::ladder::note_low_check();
-                drop_failed_draft(history, on_event, last_assistant);
-                if crate::route::live::step_on_device()
-                    || crate::route::local::is_local(input.model)
-                {
-                    state.require_tool_next = true;
+        if !super::zero_tool_guard::skips_announced(state) {
+            if let Some(verb) = crate::drive::announced_not_done(last_assistant, false) {
+                if !state.announced_noted {
+                    state.announced_noted = true;
+                    crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, last_assistant);
+                    history.push(cabin_note(&format!(
+                        "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
+                    )));
+                    return EmptyReplyOutcome::ContinueStep;
                 }
-                history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
-                return EmptyReplyOutcome::ContinueStep;
+                // The line would fire again. One repair first, while the
+                // goal is unfinished, then the existing status line.
+                if !state.announced_repair && announced_goal_unfinished(input.conversation_id, true)
+                {
+                    state.announced_repair = true;
+                    crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, last_assistant);
+                    if crate::route::live::step_on_device()
+                        || crate::route::local::is_local(input.model)
+                    {
+                        state.require_tool_next = true;
+                    }
+                    history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
+                    return EmptyReplyOutcome::ContinueStep;
+                }
+                on_event(LoopEvent::Thought(
+                    crate::drive::UNBACKED_ANNOUNCED_LINE.into(),
+                ));
             }
-            on_event(LoopEvent::Thought(
-                crate::drive::UNBACKED_ANNOUNCED_LINE.into(),
-            ));
         }
     }
     if state.close_continued {

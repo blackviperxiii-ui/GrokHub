@@ -1769,6 +1769,7 @@ fn start_for_turn(
         ctx_tokens,
         coding,
         picture,
+        prior_user: &[],
     });
     let own_cpu =
         super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;

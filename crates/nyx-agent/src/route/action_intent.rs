@@ -72,6 +72,50 @@ pub fn is_zero_tool_promise(reply: &str) -> bool {
 }
 
 /// True for one clarifying question or a plain missing-info line (valid zero-tool end).
+/// Cabin note injected on the first zero-tool action miss (finalize guard).
+pub const ZERO_TOOL_ACTION_NOTE: &str = "The user asked you to do this now. Nothing has run. Call the appropriate tool now as your next step. If the task is a Notion card, look up that card first. If no project folder is attached, check existing projects and use the project-folder tool. If you truly cannot proceed, ask one specific question or state exactly what is missing. Do not reply with another promise.";
+
+/// User-visible strings from history before index `before`, oldest first.
+pub fn prior_user_texts(history: &[crate::InputItem], before: usize) -> Vec<String> {
+    use crate::{ContentPart, InputItem};
+    history
+        .iter()
+        .take(before)
+        .filter_map(|item| {
+            let InputItem::Message { role, content } = item else {
+                return None;
+            };
+            if role != "user" {
+                return None;
+            }
+            let ContentPart::InputText(t) = content.first()? else {
+                return None;
+            };
+            let text = crate::prefix_cache::visible_user_text(t);
+            if is_internal_user_note(text) {
+                return None;
+            }
+            Some(text.to_string())
+        })
+        .collect()
+}
+
+/// Borrowing view of `prior_user_texts` for [`classify`].
+pub fn prior_refs(texts: &[String]) -> Vec<&str> {
+    texts.iter().map(String::as_str).collect()
+}
+
+/// Classify the latest ask using prior user messages in `history`.
+pub fn action_for_turn(
+    user_text: &str,
+    history: &[crate::InputItem],
+    ask_at: usize,
+) -> Option<ActionIntent> {
+    let priors = prior_user_texts(history, ask_at);
+    let refs = prior_refs(&priors);
+    classify(user_text, &refs)
+}
+
 pub fn is_valid_zero_tool_ending(reply: &str) -> bool {
     if is_zero_tool_promise(reply) {
         return false;

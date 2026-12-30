@@ -16083,3 +16083,303 @@ fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
     assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const ACTION_ASK: &str = "Please pick up the Ready card on the board and implement the fix.";
+const ZERO_NOTE: &str = crate::route::action_intent::ZERO_TOOL_ACTION_NOTE;
+
+fn zero_tool_drive(
+    script: &dyn ModelClient,
+    dir: &std::path::Path,
+    conv: &str,
+    ask: &str,
+    gate: Gate,
+    max_turns: u32,
+    model: &str,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+    let input = LoopIn {
+        client: script,
+        workspace: dir,
+        model,
+        effort: None,
+        system: "",
+        conversation_id: conv,
+        max_turns,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate,
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
+    (out, history, events)
+}
+
+/// Zero-tool guard (a): promise → cabin nudge → tool call → success.
+#[test]
+fn zero_tool_action_promise_nudge_then_tool_succeeds() {
+    let dir = workspace("zt-nudge-tool");
+    let conv = format!("zt-nudge-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let script = scripted(vec![
+        turn("I will look up the Notion card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )],
+        ),
+        turn("Card read.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 1);
+    let announced: Vec<_> = user_texts(&history)
+        .into_iter()
+        .filter(|t| t.starts_with("You said you'd"))
+        .collect();
+    assert!(announced.is_empty(), "announced_not_done must defer: {announced:?}");
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (f): after nudge, the next step still offers tools.
+#[test]
+fn zero_tool_action_retry_still_offers_tools() {
+    let dir = workspace("zt-tools-offered");
+    let conv = format!("zt-tools-{}", std::process::id());
+    let script = scripted(vec![
+        turn("I'll implement the fix on the card right now.", Vec::new()),
+        turn("", vec![call("c1", "list_dir", r#"{"path":"."}"#)]),
+        turn("Listed.", Vec::new()),
+    ]);
+    let _rec = ToolListRecord::start();
+    let (out, _, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        6,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let lists = ToolListRecord::lists();
+    assert!(lists.len() >= 2, "{lists:?}");
+    assert!(
+        lists.last().is_some_and(|t| !t.is_empty()),
+        "retry must offer tools: {lists:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (e): escalate ladder exhausted → visible failure, no dangling promise.
+#[test]
+fn zero_tool_action_exhausted_reports_visible_failure() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-exhausted");
+    let conv = format!("zt-exh-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[("grok-4", SourceKind::XaiApi)]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll run the Notion lookup now.", Vec::new()),
+        turn("Starting the card lookup now.", Vec::new()),
+    ]);
+    let (out, history, events) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let visible = visible_reply(&events);
+    assert!(
+        visible.contains("I haven't started"),
+        "expected blocked line, got {visible:?}"
+    );
+    assert!(
+        !crate::route::action_intent::is_zero_tool_promise(&visible),
+        "must not end on another promise: {visible}"
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (b): second promise escalates to a stronger local model, then tools run.
+#[test]
+fn zero_tool_action_escalates_local_model_then_tools() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-escalate");
+    let cfg = dir.join("config");
+    let _guard = crate::perm::ConfigGuard::set(cfg);
+    let conv = format!("zt-esc-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[
+        ("qwen2.5-coder-7b", SourceKind::Local),
+        ("qwen3-coder-30b-a3b", SourceKind::Local),
+    ]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll fetch the card from Notion now.", Vec::new()),
+        turn("Looking up the card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"card.md"}"#,
+            )],
+        ),
+        turn("Done.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        12,
+        "qwen2.5-coder-7b",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        crate::route::escalate::held(&conv).is_some()
+            || history
+                .iter()
+                .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+                .count()
+                == 1,
+        "expected escalate hold or a tool call"
+    );
+    let _turn = crate::route::escalate::TurnScope::begin(&conv);
+    drop(_turn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (h): read-only Ask sessions skip the write/tool force path.
+#[test]
+fn zero_tool_guard_skips_readonly_ask_session() {
+    let dir = workspace("zt-readonly");
+    let conv = format!("zt-ro-{}", std::process::id());
+    let script = said(&["I'll open the Notion card now."]);
+    let mut gate = chat(gate::PermMode::Always, true, false);
+    gate.readonly_session = true;
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        gate,
+        4,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        !note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct CancelSecondCall {
+    inner: Script,
+    n: AtomicUsize,
+}
+
+impl ModelClient for CancelSecondCall {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let step = self.n.fetch_add(1, Ordering::SeqCst);
+        if step >= 1 {
+            cancel.cancel();
+            return Err(ClientError::Cancelled);
+        }
+        self.inner.stream(req, cancel, sink)
+    }
+}
+
+/// Zero-tool guard (g): cancel during retry → no further model steps.
+#[test]
+fn zero_tool_action_stops_when_cancelled_on_retry() {
+    let dir = workspace("zt-cancel");
+    let conv = format!("zt-cancel-{}", std::process::id());
+    let inner = scripted(vec![
+        turn("I'll pull the Notion card now.", Vec::new()),
+        turn("Fetching it now.", Vec::new()),
+    ]);
+    let script = CancelSecondCall {
+        inner,
+        n: AtomicUsize::new(0),
+    };
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::Cancelled);
+    assert_eq!(script.n.load(Ordering::SeqCst), 2);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
