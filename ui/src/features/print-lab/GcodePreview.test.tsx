@@ -252,6 +252,9 @@ describe("G-code preview", () => {
     expect(within(table).getByRole("row", { name: /T0 · PLA/ })).toHaveTextContent("0.20");
     expect(within(table).getByRole("row", { name: /^Total/ })).toHaveTextContent("9m 33s");
 
+    await user.click(screen.getByRole("checkbox", { name: "Layer 1 gaps" }));
+    expect(screen.getByText(/Layer 1 (has one piece|gaps stay open)|brim or skirt/)).toBeVisible();
+
     await user.click(screen.getByRole("button", { name: "Close preview" }));
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(terminated).toBe(created);
