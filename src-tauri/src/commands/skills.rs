@@ -3,8 +3,8 @@
 use tauri::State;
 
 use crate::{
-    capabilities, chat_client, off_main, playbook_draft, playbooks, plugins, skill_install, skills,
-    workspace, ShellState,
+    capabilities, chat_client, off_main, off_main_in_turn, playbook_draft, playbooks, plugins,
+    skill_install, skills, workspace, ShellState,
 };
 
 #[tauri::command]
@@ -15,12 +15,16 @@ pub(crate) async fn get_playbooks(state: State<'_, ShellState>) -> Result<playbo
 
 /// Returns the saved playbook's name with the page.
 #[tauri::command]
-pub(crate) fn save_playbook(
+pub(crate) async fn save_playbook(
     state: State<'_, ShellState>,
     text: String,
 ) -> Result<(String, playbooks::Page), String> {
-    let name = playbooks::save(&state.config_dir, &text)?;
-    Ok((name, playbooks::load(&state.config_dir)))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        let name = playbooks::save(&dir, &text)?;
+        Ok((name, playbooks::load(&dir)))
+    })
+    .await?
 }
 
 /// Writes a playbook from a plain description for the editor to open. Nothing
@@ -50,21 +54,29 @@ pub(crate) async fn cancel_playbook_draft(request_id: String) {
 
 /// Returns the copy's id with the page, so the editor can open it.
 #[tauri::command]
-pub(crate) fn duplicate_playbook(
+pub(crate) async fn duplicate_playbook(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<(String, playbooks::Page), String> {
-    let copy = playbooks::duplicate(&state.config_dir, &id)?;
-    Ok((copy, playbooks::load(&state.config_dir)))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        let copy = playbooks::duplicate(&dir, &id)?;
+        Ok((copy, playbooks::load(&dir)))
+    })
+    .await?
 }
 
 #[tauri::command]
-pub(crate) fn reset_playbook(
+pub(crate) async fn reset_playbook(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<playbooks::Page, String> {
-    playbooks::reset(&state.config_dir, &id)?;
-    Ok(playbooks::load(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        playbooks::reset(&dir, &id)?;
+        Ok(playbooks::load(&dir))
+    })
+    .await?
 }
 
 #[tauri::command]
