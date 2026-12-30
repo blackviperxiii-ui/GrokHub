@@ -33,24 +33,54 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
   const [all, setAll] = useState(false);
   const changed = settings.filter((s) => s.source !== "preset");
   if (changed.length + warnings.length + notes.length === 0 && !error) return null;
+  const sortedWarnings = [...warnings].sort((a, b) => Number(b.severity === "block") - Number(a.severity === "block"));
   /** The person's value goes back to the AI's when there is one. */
   const undo = (s: SettingState) => onRevert([s.key], s.source === "user" && s.recommended ? "ai" : "preset");
   return (
     <section className="slice-session" aria-label="Changed settings">
       {error && <p role="alert">{error}</p>}
       {notes.map((note) => <p key={note} className="slice-note">{note}</p>)}
-      {warnings.map((w) => <SafetyWarning key={w.rule + w.message} finding={w} onFix={onFix} />)}
+      {sortedWarnings.map((w) => <SafetyWarning key={w.rule + w.message} finding={w} onFix={onFix} />)}
       {changed.length > 0 && (
         <ul>
-          {(all ? changed : changed.slice(0, FEW)).map((s) => (
-            <li key={s.key}>
-              <span>
-                <strong>{s.label}</strong> {shown(s.value)}{" "}
-                <span className="slice-note">{s.source === "ai" ? s.why : "Set by you."}</span>
-              </span>
-              <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
-            </li>
-          ))}
+          {(all ? changed : changed.slice(0, FEW)).map((s) => {
+            const hasDiff = s.source === "ai" && s.preset !== undefined && shown(s.preset) !== shown(s.value);
+            const perFil = s.perFilament && s.perFilament.length > 1
+              ? ` (${s.perFilament.map((v, i) => `F${i + 1}: ${shown(v)}`).join(", ")})`
+              : "";
+            const suggested = s.source === "user" && s.recommended ? shown(s.recommended.value) : null;
+            return (
+              <li key={s.key}>
+                <span>
+                  <strong>{s.label}</strong>{" "}
+                  {hasDiff
+                    ? <span className="slice-diff">{shown(s.preset ?? null)} → {shown(s.value)}</span>
+                    : shown(s.value)}
+                  {perFil}{" "}
+                  <span className="slice-note">
+                    {s.source === "ai"
+                      ? s.why
+                      : suggested !== null
+                        ? `Set by you. AI suggests ${suggested}.`
+                        : "Set by you."}
+                  </span>
+                </span>
+                <div className="slice-row-actions">
+                  {suggested !== null && (
+                    <button
+                      type="button"
+                      className="quiet slice-use-ai"
+                      aria-label={`Use AI (${suggested}) for ${s.label}`}
+                      onClick={() => onRevert([s.key], "ai")}
+                    >
+                      Use AI ({suggested})
+                    </button>
+                  )}
+                  <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
       {changed.length > 1 && (

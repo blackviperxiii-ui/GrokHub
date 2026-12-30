@@ -313,7 +313,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
     )?;
     safety::correct_presets(&mut preset);
     let mut profiles = preset.clone();
-    session::apply(&mut profiles, &request.overrides)?;
+    session::apply_for_engine(&mut profiles, engine, &request.overrides)?;
     for (key, value) in &request.overrides.0 {
         session::engine_takes(engine, *key, value)?;
     }
@@ -329,12 +329,22 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             ..FilamentFacts::default()
         })
         .collect();
+    let placed: Vec<session::PlacedModel> = request
+        .layout
+        .iter()
+        .map(|p| session::PlacedModel {
+            model: p.model.clone(),
+            matrix: p.matrix,
+            filament: p.filament,
+        })
+        .collect();
+    let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
         capabilities: &registry.capabilities(&request.machine)?,
-        analysis: None,
+        analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
 

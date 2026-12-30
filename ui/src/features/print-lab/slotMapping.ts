@@ -45,7 +45,7 @@ export function slotNames(system: SlotSystem, count: number): string[] {
 
 /** Whether a material is too soft for a CFS. */
 export function isSoft(material: string): boolean {
-  return material.toUpperCase().includes("TPU");
+  return /\b(?:TPU\w*|TPE\w*|\w*FLEX|NINJAFLEX|(?:7\d|8\d|9[0-8])A)\b/i.test(material);
 }
 
 /** Each filament's slot: the one chosen for it, or the next free one. A soft

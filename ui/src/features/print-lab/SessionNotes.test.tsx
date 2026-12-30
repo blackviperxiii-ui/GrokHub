@@ -38,10 +38,10 @@ describe("SessionNotes", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("lists what the AI changed from the preset with its reason, and leaves preset values out", () => {
+  it("lists what the AI changed from the preset with inline diff and reason, and leaves preset values out", () => {
     const { rows } = notes({ settings: [PRESET, ...AI.slice(0, 2)] });
     expect(screen.getByRole("region", { name: "Changed settings" })).toBeVisible();
-    expect(rows()).toEqual(["Layer height 0.16 Thin layers hide the steps.", "Infill 25 The lid needs it."]);
+    expect(rows()).toEqual(["Layer height 0.2 → 0.16 Thin layers hide the steps.", "Infill 15 → 25 The lid needs it."]);
     expect(screen.queryByText(/Speed/)).toBeNull();
   });
 
@@ -78,8 +78,8 @@ describe("SessionNotes", () => {
 
     await user.click(more);
     expect(rows()).toEqual([
-      "Layer height 0.16 Thin layers hide the steps.", "Infill 25 The lid needs it.", "Supports on The arm hangs in the air.",
-      "Brim outer A tall part needs to hold on.", "Nozzle temperature 215 Cooler strings less.",
+      "Layer height 0.2 → 0.16 Thin layers hide the steps.", "Infill 15 → 25 The lid needs it.", "Supports off → on The arm hangs in the air.",
+      "Brim none → outer A tall part needs to hold on.", "Nozzle temperature 220 → 215 Cooler strings less.",
     ]);
     const fewer = screen.getByRole("button", { name: "Show fewer" });
     expect(fewer).toBe(more);
@@ -109,14 +109,24 @@ describe("SessionNotes", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("undoes the person's value over an AI one back to the AI's, and one with no AI value back to the preset", async () => {
+  it("shows AI suggestion and one-click Use AI on user overrides alongside Undo", async () => {
     const { user, onRevert, rows } = notes({ settings: [OVERRIDDEN, OWN] });
-    expect(rows()).toEqual(["Walls 6 Set by you.", "Prime tower off Set by you."]);
+    expect(rows()).toEqual(["Walls 6 Set by you. AI suggests 4.", "Prime tower off Set by you."]);
+    await user.click(screen.getByRole("button", { name: "Use AI (4) for Walls" }));
+    expect(onRevert).toHaveBeenLastCalledWith(["walls"], "ai");
+    expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Undo Walls" }));
     expect(onRevert).toHaveBeenLastCalledWith(["walls"], "ai");
     await user.click(screen.getByRole("button", { name: "Undo Prime tower" }));
     expect(onRevert).toHaveBeenLastCalledWith(["primeTower"], "preset");
-    expect(onRevert).toHaveBeenCalledTimes(2);
+    expect(onRevert).toHaveBeenCalledTimes(3);
+  });
+
+  it("sorts blocking warnings ahead of warnings", () => {
+    notes({ warnings: [NO_FIX, TOO_HOT] });
+    const items = screen.getAllByText(/is over what this filament takes|can come loose without a brim/);
+    expect(items[0]).toHaveTextContent("300 °C is over what this filament takes.");
+    expect(items[1]).toHaveTextContent("A part this tall can come loose without a brim.");
   });
 
   it("undoes everything back to the preset with Undo all, without asking", async () => {

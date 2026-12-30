@@ -473,3 +473,68 @@ fn a_plate_layout_reaches_the_slicer_with_its_slots_and_overrides() {
     let settings: Value = serde_json::from_str(&kept("project_settings.config")).unwrap();
     assert_eq!(settings["wall_loops"], "4");
 }
+
+#[test]
+fn pre_slice_safety_check_uses_cached_session_analysis_to_block_oversized_model() {
+    let lab = Lab::new("cached-too-big");
+    let stl = "\
+solid huge
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0 400 0
+      vertex 400 0 0
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 400 0 0
+      vertex 0 0 400
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 400
+      vertex 0 400 0
+    endloop
+  endfacet
+  facet normal 1 1 1
+    outer loop
+      vertex 400 0 0
+      vertex 0 400 0
+      vertex 0 0 400
+    endloop
+  endfacet
+endsolid huge
+";
+    fs::write(lab.0.join("print-lab/part.stl"), stl).unwrap();
+    session::with(&lab.0, |s, r| {
+        let mut next = s.selection().clone();
+        next.machine = K2.into();
+        next.process = PROCESS.into();
+        next.model = Some("part.stl".into());
+        next.filaments = vec![session::SessionFilament {
+            name: HYPER.into(),
+            ..session::SessionFilament::default()
+        }];
+        s.select(r, next)
+    })
+    .unwrap();
+    let state = session::measure(&lab.0, &|name| library::library_path(&lab.0, name)).unwrap();
+    assert!(
+        state.analysis.as_ref().is_some_and(|a| a.fits_bed == Some(false)),
+        "expected cached analysis to mark oversized model as not fitting bed: {:?}",
+        state.analysis
+    );
+
+    let mut asked = request();
+    asked["install"] = json!(true);
+    let err = begin(&lab, asked).unwrap_err();
+    assert!(
+        err.contains("cannot fit even rotated") && err.contains("400"),
+        "expected blocking TooBig error, got: {err}"
+    );
+}
+

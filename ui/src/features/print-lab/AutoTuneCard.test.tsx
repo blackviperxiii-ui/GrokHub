@@ -69,10 +69,12 @@ describe("AutoTuneCard", () => {
     expect(go).toBeDisabled();
   });
 
-  it("says why a model couldn't be measured, in place of the pill", () => {
-    const { lines, go } = card({ analysis: null, analysisError: "This model has no shape to measure." });
+  it("says why a model couldn't be measured as a non-blocking alert banner, in place of the pill", () => {
+    const { region, lines, go } = card({ analysis: null, analysisError: "This model has no shape to measure." });
+    expect(within(region).getByRole("alert")).toHaveTextContent(
+      "Model geometry couldn't be measured: This model has no shape to measure. Auto-Tune used material & goal defaults only.",
+    );
     expect(lines()).toEqual([
-      "Couldn't measure this model. This model has no shape to measure.",
       "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
     ]);
     expect(screen.queryByText("Measuring mesh…")).toBeNull();
@@ -92,7 +94,8 @@ describe("AutoTuneCard", () => {
     expect(lines()[1]).toBe("This setup already suits the best finish. Nothing had to change.");
   });
 
-  it("lists what past prints taught, then what the tune had to adjust", () => {
+  it("lists what past prints taught, and puts skipped/adjusted items in a collapsed disclosure", async () => {
+    const user = userEvent.setup();
     const { lines, region } = card({
       settings: TUNED,
       tuned: {
@@ -103,11 +106,13 @@ describe("AutoTuneCard", () => {
     });
     expect(lines().slice(2)).toEqual([
       "Stardust PLA had stringing on a recent print, so this tune allows for it.",
-      "Layer height went from 0.12 to 0.16 mm, the thinnest this nozzle prints.",
-      "Supports stay on for the 62° overhang.",
     ]);
     expect(within(region).getByText(/^Stardust PLA/)).toHaveClass("auto-tune-learned");
-    expect(within(region).getByText(/^Supports stay on/)).not.toHaveClass("auto-tune-learned");
+    const details = region.querySelector<HTMLDetailsElement>("details.auto-tune-skipped")!;
+    expect(details).not.toHaveAttribute("open");
+    await user.click(within(details).getByText("Skipped & adjusted settings (2)"));
+    expect(details).toHaveAttribute("open");
+    expect(within(details).getByText(/^Supports stay on/)).toBeVisible();
   });
 
   it("tunes for the goal on one click, and from the keyboard", async () => {
@@ -162,11 +167,21 @@ describe("AutoTuneCard", () => {
 });
 
 describe("what the card says", () => {
-  it("names everything measured that matters for the print", () => {
+  it("names everything measured that matters for the print using backend thresholds", () => {
     expect(measuredWords({
-      sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 12 },
-      stance: { heightToBase: 4 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
+      sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 30 },
+      stance: { heightToBase: 5 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
     })).toBe("Your model: 300 × 121 × 40 mm, too big for this printer, 3 separate pieces, overhangs up to 62° that hang in the air, tall on a narrow base and walls as thin as 0.8 mm.");
+    // Values below backend thresholds (<= 25 mm², < 5 ratio, >= nozzle * 3) stay quiet.
+    expect(measuredWords({
+      sizeMm: [40, 40, 40], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 60, unsupportedAreaMm2: 25 },
+      stance: { heightToBase: 4.9 }, thin: { thinnestWallMm: 1.2 }, joints: { printInPlace: false },
+    }, 0.4)).toBe("Your model: 40 × 40 × 40 mm and nothing that needs supports.");
+    // 0.6 mm nozzle raises thin-wall threshold to 1.8 mm.
+    expect(measuredWords({
+      sizeMm: [40, 40, 40], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 0, unsupportedAreaMm2: 0 },
+      stance: { heightToBase: 1 }, thin: { thinnestWallMm: 1.5 }, joints: { printInPlace: false },
+    }, 0.6)).toBe("Your model: 40 × 40 × 40 mm, nothing that needs supports and walls as thin as 1.5 mm.");
     expect(measuredWords({ ...CUBE, bodies: 4, joints: { printInPlace: true } }))
       .toBe("Your model: 20 × 20 × 120 mm, joints that print in place and nothing that needs supports.");
   });
