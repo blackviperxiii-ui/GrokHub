@@ -254,7 +254,7 @@ pub(crate) fn polish_final_assistant(
 
 /// Update the history row created from `raw`, or push when this step had none.
 /// Never mutates a prior turn's assistant message.
-fn replace_or_push_this_step_assistant(
+pub(crate) fn replace_or_push_this_step_assistant(
     history: &mut Vec<crate::InputItem>,
     raw: &str,
     text: &str,

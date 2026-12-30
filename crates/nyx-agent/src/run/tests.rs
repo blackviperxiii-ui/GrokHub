@@ -14125,6 +14125,78 @@ fn terminal_untagged_monologue_gets_one_quiet_recovery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn leaked_recovery_does_not_overwrite_previous_turn_assistant() {
+    let dir = workspace("visible-reply-recover-preserve-prev");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+
+    let first = said(&["Previous answer stays."]);
+    let (out1, mut history, _) = run_prompt(
+        &first,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "first ask",
+    );
+    assert_eq!(out1.stop, StopReason::EndTurn);
+    assert!(
+        input_text(&history).contains("Previous answer stays."),
+        "{}",
+        input_text(&history)
+    );
+
+    // Fully leaked final reply (no tool calls) recovers with a status line.
+    // That status must be pushed — never overwrite the prior turn's reply.
+    let second = said(&[TUNEUP_MONOLOGUE]);
+    let input = LoopIn {
+        client: &second,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: "conv",
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let mut events = Vec::new();
+    let out2 = run_loop(&input, &mut history, "second ask", None, &mut |ev| {
+        events.push(ev)
+    });
+    assert_eq!(out2.stop, StopReason::EndTurn);
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Previous answer stays."),
+        "leaked recovery overwrote previous turn reply: {stored}"
+    );
+    assert!(
+        stored.contains(nyx_core::REPLY_RECOVERY_STATUS),
+        "recovery status missing from history: {stored}"
+    );
+    let recovery = events
+        .iter()
+        .filter(|ev| matches!(ev, LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS)))
+        .count();
+    assert_eq!(recovery, 1, "{events:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct FailAfterLeak;
 
 impl ModelClient for FailAfterLeak {

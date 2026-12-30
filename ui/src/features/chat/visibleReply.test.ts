@@ -109,6 +109,12 @@ describe("visibleReply fixture", () => {
     expect(visibleReplyText(once, { requestedWriting: false }).includes("Dear team")).toBe(false);
   });
 
+  it("preserves whitespace-only stream chunks", () => {
+    expect(visibleReplyText("\n")).toBe("\n");
+    expect(visibleReplyText("   ")).toBe("   ");
+    expect(visibleReplyText("")).toBe("");
+  });
+
   it("preserves stream boundary spaces and parameters in code", () => {
     expect(visibleReplyText("Let me ")).toBe("Let me ");
     expect(`${visibleReplyText("Let me ")}${visibleReplyText("check.")}`).toBe("Let me check.");

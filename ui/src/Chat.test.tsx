@@ -1085,6 +1085,27 @@ describe("Chat", () => {
     expect(screen.getByText("read_file")).toBeVisible();
   });
 
+  it("recap keeps a user-requested draft that streaming already showed", () => {
+    const draft =
+      "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    let items: Item[] = [{ kind: "user", text: "Draft an email to the team about the outage." }];
+    items = applyEvent(items, { kind: "text", text: draft });
+    expect(items.some((it) => it.kind === "assistant" && it.text.includes("Dear team"))).toBe(true);
+    items = applyEvent(items, {
+      kind: "recap",
+      body: draft,
+      lines: [],
+      needsYou: [],
+      undo: [],
+      steps: [],
+    });
+    const assistant = items.find((it) => it.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind !== "assistant") return;
+    expect(assistant.text).toContain("Dear team");
+    expect(assistant.text).toContain("Count: ~60 words");
+  });
+
   it("a finished turn does not show an Evidence strip", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -3974,6 +3995,24 @@ describe("Chat history", () => {
       { kind: "user", text: "attach the file" },
       { kind: "assistant", text: "switching to Get self", streaming: false },
     ]);
+  });
+
+  it("itemsFrom never restores raw think tags when the filter strips the answer", () => {
+    const thoughtOnly: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "hi" },
+        { role: "assistant", text: "<think>private reasoning</think>" },
+      ],
+    };
+    const items = itemsFrom(thoughtOnly);
+    expect(JSON.stringify(items)).not.toContain("<think>");
+    expect(JSON.stringify(items)).not.toContain("private reasoning</think>");
+    const assistants = items.filter((it) => it.kind === "assistant");
+    expect(assistants).toHaveLength(0);
+    expect(items.some((it) => it.kind === "thought" && it.text.includes("private reasoning"))).toBe(
+      true,
+    );
   });
 
   it("hides compaction summary, ledger and standing rules on reload", () => {

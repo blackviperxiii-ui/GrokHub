@@ -615,8 +615,12 @@ function classifyFinalBody(body: string, meta: StepMeta): VisibleParts {
 /** Whole-text classification. Independent of chunk boundaries and idempotent. */
 export function classifyVisibleReply(text: string, opts?: StepMeta): VisibleParts {
   const meta = { ...defaultMeta(), ...opts };
-  if (!text.trim()) {
+  // Preserve whitespace-only stream chunks (e.g. a trailing `\n`).
+  if (!text) {
     return { answer: "", thought: "", commentary: "", leaked: false };
+  }
+  if (!text.trim()) {
+    return { answer: text, thought: "", commentary: "", leaked: false };
   }
   const stripped = stripTurnLabelsKeepBlank(text);
   const { shielded, fences } = shieldCode(stripped);

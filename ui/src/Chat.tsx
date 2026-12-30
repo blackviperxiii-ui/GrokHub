@@ -642,14 +642,15 @@ export function itemsFrom(transcript: Transcript): Item[] {
     const parts = classifyVisibleReply(scrubbed, {
       requestedWriting: userRequestedWriting(lastAsk),
     });
-    if (parts.leaked && !parts.answer.trim()) {
+    if (!parts.answer.trim()) {
+      // Never fall back to raw scrubbed text: tagged `<think>` / leaked
+      // monologues would reappear verbatim after the filter stripped them.
       const inner = [parts.thought, parts.commentary].filter((t) => t.trim()).join("\n\n").trim();
       if (!inner) continue;
       out.push({ kind: "thought", text: inner, ...(line.id ? { msgId: line.id } : {}) });
       continue;
     }
-    const text = (parts.answer || scrubbed).trim();
-    if (!text) continue;
+    const text = parts.answer.trim();
     out.push({
       kind: "assistant",
       text,
@@ -849,7 +850,9 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
               i === at && item.kind === "assistant"
                 ? {
                     ...item,
-                    text: visibleReplyText(scrubAssistantText(event.body)),
+                    text: visibleReplyText(scrubAssistantText(event.body), {
+                      requestedWriting: userRequestedWriting(lastUserAsk(items)),
+                    }),
                     // Keep streamBuf aligned with the bubble after Finished
                     // moves onto the recap card.
                     streamBuf: event.body,
@@ -1929,6 +1932,8 @@ function ChatInner({
   const [sides, setSides] = useState<Side[]>([]);
   const sidesRef = useRef(sides);
   sidesRef.current = sides;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const sideN = useRef(0);
   /** Slash lines sent and not yet answered: Enter again starts no second run. */
   const slashing = useRef(new Set<string>());
@@ -3077,7 +3082,11 @@ function ChatInner({
         }
         voiceFor = id;
         voiceRaw += event.text;
-        const visible = visibleReplyText(scrubAssistantText(voiceRaw));
+        const voiceAsk =
+          (onScreen ? itemsRef.current : parkedRuns.current.get(id)?.items) ?? [];
+        const visible = visibleReplyText(scrubAssistantText(voiceRaw), {
+          requestedWriting: userRequestedWriting(lastUserAsk(voiceAsk)),
+        });
         const delta = visible.startsWith(voiceShown) ? visible.slice(voiceShown.length) : visible;
         if (delta) voiceSession.feed(delta, id);
         voiceShown = visible;
@@ -3573,7 +3582,14 @@ function ChatInner({
   };
 
   async function copyReply(msgId: string, text: string) {
-    if (!(await copyText(visibleReplyText(scrubAssistantText(text))))) return;
+    if (
+      !(await copyText(
+        visibleReplyText(scrubAssistantText(text), {
+          requestedWriting: userRequestedWriting(lastUserAsk(items)),
+        }),
+      ))
+    )
+      return;
     void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
   }
 

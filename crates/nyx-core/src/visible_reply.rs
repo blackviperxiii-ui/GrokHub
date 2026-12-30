@@ -162,8 +162,16 @@ impl VisibleReplyFilter {
 
 /// Whole-text classification. Independent of chunk boundaries and idempotent.
 pub fn classify_visible_reply(text: &str, meta: &StepMeta) -> VisibleParts {
-    if text.trim().is_empty() {
+    // Preserve whitespace-only stream chunks (e.g. a trailing `\n`) so per-chunk
+    // scrubbing does not drop them. Empty string stays empty.
+    if text.is_empty() {
         return VisibleParts::default();
+    }
+    if text.trim().is_empty() {
+        return VisibleParts {
+            answer: text.to_string(),
+            ..VisibleParts::default()
+        };
     }
     let stripped = turn_timeline::strip_turn_labels_keep_blank(text);
     // Protect fenced and inline code so think-tag folding and chip scrubbing
@@ -861,6 +869,13 @@ mod tests {
             format!("{}{}", visible_reply_text("Let me "), visible_reply_text("check.")),
             "Let me check."
         );
+        // Trailing newline-only chunks must survive per-chunk scrubbing.
+        assert_eq!(visible_reply_text("\n"), "\n");
+        assert_eq!(
+            crate::scrub_visible_assistant_text("Plug it in.\n"),
+            "Plug it in.\n"
+        );
+        assert_eq!(crate::scrub_visible_assistant_text("\n"), "\n");
     }
 
     #[test]

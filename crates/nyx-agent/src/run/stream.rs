@@ -802,20 +802,12 @@ pub(super) fn stream_and_decode_step(
         let status = nyx_core::REPLY_RECOVERY_STATUS;
         on_event(LoopEvent::Text(status.to_string()));
         visible_parts.answer = status.to_string();
+        // Only replace an assistant row this step actually created. A fully
+        // leaked reply is often never saved, so a blind rposition would
+        // overwrite the previous turn.
+        let raw = last_assistant.clone();
         last_assistant = status.to_string();
-        // History may still hold the raw row; replace with the status.
-        if let Some(idx) = history.iter().rposition(|item| {
-            matches!(item, InputItem::Message { role, .. } if role == "assistant")
-        }) {
-            if let InputItem::Message { content, .. } = &mut history[idx] {
-                *content = vec![ContentPart::InputText(status.to_string())];
-            }
-        } else {
-            history.push(InputItem::Message {
-                role: "assistant".into(),
-                content: vec![ContentPart::InputText(status.to_string())],
-            });
-        }
+        visible_stream::replace_or_push_this_step_assistant(history, &raw, &last_assistant);
     } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
         last_assistant = visible_parts.answer;
     }
