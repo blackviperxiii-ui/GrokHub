@@ -69,7 +69,7 @@ describe("foldReply", () => {
       [4_000, { kind: "text", text: "Dropped." }],
       [5_000, { kind: "draftDropped" }],
     ]);
-    expect(reply.text).toBe("Kept. ");
+    expect(reply.text).toBe("Kept.");
     expect(reply.trace).toHaveLength(1);
   });
 

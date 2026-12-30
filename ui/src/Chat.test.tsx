@@ -1121,7 +1121,7 @@ describe("Chat", () => {
       { kind: "thought", text: "Need a snapshot." },
       { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" },
       { kind: "thought", text: "Now write." },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 
@@ -1138,7 +1138,12 @@ describe("Chat", () => {
       items = applyEvent(items, event);
     }
     expect(items.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Let me write it. Done.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Let me write it. Done.",
+        streamBuf: "Let me write it. Done.",
+        streaming: true,
+      },
     ]);
     expect(items.map((item) => item.kind)).toEqual(["user", "tool", "thought", "assistant", "recap"]);
     expect(items[2]).toEqual({ kind: "thought", text: "Waiting for the model to come back." });
@@ -3366,7 +3371,7 @@ describe("applyEvent", () => {
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     expect(once.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Hey there.", streaming: true },
+      { kind: "assistant", text: "Hey there.", streamBuf: "Hey there.", streaming: true },
     ]);
     let two: Item[] = [
       { kind: "user", text: "hey, what's up" },
@@ -3383,7 +3388,9 @@ describe("applyEvent", () => {
   it("does not collapse a mid-stream append that lacks . ! ?", () => {
     let items: Item[] = [{ kind: "assistant", text: "haha", streaming: true }];
     items = applyEvent(items, { kind: "text", text: "haha" });
-    expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
+    expect(items).toEqual([
+      { kind: "assistant", text: "hahahaha", streamBuf: "hahahaha", streaming: true },
+    ]);
   });
 
   it("folds a failed draft into a thought so one bubble shows only the final attempt", () => {
@@ -3396,7 +3403,12 @@ describe("applyEvent", () => {
       { kind: "user", text: "what is the card?" },
       { kind: "thought", text: "Draft one: I'll check the card.", draft: true },
       { kind: "thought", text: "Look it up this time." },
-      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Final answer: the card is 0.09.",
+        streamBuf: "Final answer: the card is 0.09.",
+        streaming: true,
+      },
     ]);
   });
 
@@ -3444,7 +3456,12 @@ describe("applyEvent", () => {
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
-      { kind: "assistant", text: "It maps names to addresses.", streaming: true },
+      {
+        kind: "assistant",
+        text: "It maps names to addresses.",
+        streamBuf: "It maps names to addresses.",
+        streaming: true,
+      },
       {
         kind: "modelLine",
         text: "Gemma 4 E2B",
@@ -3575,9 +3592,9 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "text", text: "Done." });
     expect(items).toEqual([
       { kind: "user", text: "go" },
-      { kind: "assistant", text: "Looking.", streaming: true },
+      { kind: "assistant", text: "Looking.", streamBuf: "Looking.", streaming: true },
       { kind: "tool", id: "t", title: "read_file", status: "completed", detail: "a.txt" },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 

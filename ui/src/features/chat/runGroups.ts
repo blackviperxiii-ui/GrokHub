@@ -1,5 +1,6 @@
 import type { Item } from "../../Chat";
 import type { ActivityDensity } from "../activity-density/density";
+import { hasLeakSignal, isLeakedAssistantText, visibleReplyText } from "./visibleReply";
 import {
   foldAt,
   isTraceItem,
@@ -97,7 +98,16 @@ function emitUngroupedSegment(
     const item = items[i];
     if (!isTraceItem(item)) {
       if (!hidden.has(i)) {
-        emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, item, rowMsgIds[i]);
+        if (item.kind === "assistant" && isLeakedAssistantText(item.text)) {
+          const shown = visibleReplyText(item.text).trim();
+          if (!shown) {
+            i += 1;
+            continue;
+          }
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, { ...item, text: shown }, rowMsgIds[i]);
+        } else {
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, item, rowMsgIds[i]);
+        }
       }
       i += 1;
       continue;
@@ -235,9 +245,15 @@ export function projectRunRows({
     // minimal row behavior instead of creating an empty activity wrapper.
     if (density === "hide-all" || density === "zen") {
       for (let k = segStart; k <= segEnd; k++) {
-        if (!hidden.has(k)) {
-          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, items[k], rowMsgIds[k]);
+        if (hidden.has(k)) continue;
+        const part = items[k];
+        if (part.kind === "assistant" && isLeakedAssistantText(part.text)) {
+          const shown = visibleReplyText(part.text).trim();
+          if (!shown) continue;
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, { ...part, text: shown }, rowMsgIds[k]);
+          continue;
         }
+        emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, part, rowMsgIds[k]);
       }
       continue;
     }
@@ -253,7 +269,10 @@ export function projectRunRows({
     for (let k = segStart; k <= segEnd; k++) {
       const part = items[k];
       if (part.kind === "assistant") {
-        if (segmentIsLive || k < lastToolIdx) commentaryCandidates.push(k);
+        const leaked = isLeakedAssistantText(part.text);
+        const liveLeak =
+          segmentIsLive && (leaked || (part.streaming && hasLeakSignal(part.text) && !visibleReplyText(part.text).trim()));
+        if (leaked || liveLeak || segmentIsLive || k < lastToolIdx) commentaryCandidates.push(k);
         else finalAssistants.push(k);
       } else if (part.kind === "retry") {
         if (!hidden.has(k)) retries.push(k);
@@ -266,8 +285,15 @@ export function projectRunRows({
     // latest commentary as a closing/partial reply below the group rather than
     // burying it or inventing a summary.
     if (!segmentIsLive && finalAssistants.length === 0 && commentaryCandidates.length > 0 && endedByTerminal) {
-      const lastCommentary = commentaryCandidates.pop();
-      if (lastCommentary !== undefined) finalAssistants.push(lastCommentary);
+      while (commentaryCandidates.length > 0) {
+        const lastCommentary = commentaryCandidates.pop();
+        if (lastCommentary === undefined) break;
+        const line = items[lastCommentary];
+        if (line.kind === "assistant" && !isLeakedAssistantText(line.text)) {
+          finalAssistants.push(lastCommentary);
+          break;
+        }
+      }
     }
 
     const commentarySet = new Set(commentaryCandidates);
@@ -290,13 +316,15 @@ export function projectRunRows({
         traceIndices.push(k);
       } else if (part.kind === "assistant" && commentarySet.has(k)) {
         if (hidden.has(k)) continue;
-        if (!part.text.trim() && !part.unverified?.length) continue;
+        const commentaryText = visibleReplyText(part.text);
+        if (!commentaryText.trim() && !part.unverified?.length) continue;
+        if (isLeakedAssistantText(part.text) && !commentaryText.trim()) continue;
         const msgId = rowMsgIds[k];
         shownEntries.push({
           kind: "commentary",
           itemIndex: k,
           ...(msgId ? { msgId } : {}),
-          text: part.text,
+          text: commentaryText,
           ...(part.streaming ? { streaming: true } : {}),
           ...(part.unverified?.length ? { unverified: part.unverified } : {}),
         });
