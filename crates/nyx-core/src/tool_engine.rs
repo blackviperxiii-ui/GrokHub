@@ -56,6 +56,11 @@ pub fn openscad() -> &'static Tool {
     &crate::print3d::cad::OPENSCAD
 }
 
+/// The managed out-of-process UVtoolsCmd CLI helper tool.
+pub fn uvtools() -> &'static Tool {
+    &crate::print3d::uvtools::UVTOOLS
+}
+
 impl Tool {
     pub fn asset_for(&self, key: &str) -> Option<PlatformAsset> {
         self.builds

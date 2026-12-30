@@ -60,8 +60,27 @@ fn k2(
         ]}),
     );
     fake.ports.web = web(&fake, "F008", "AA:BB:CC:00:11:22");
-    fake.ports.stock = fake.stock(react);
+    // What the printer made of the last spool match.
+    let matched = std::sync::Arc::new(std::sync::Mutex::new(Map::new()));
+    let seen = matched.clone();
+    fake.ports.stock = fake.stock(move |set, state| {
+        if let Some(list) = set.pointer("/colorMatch/list").and_then(Value::as_array) {
+            *seen.lock().unwrap() = list
+                .iter()
+                .map(|row| {
+                    let letter = (b'A' + row["materialId"].as_u64().unwrap() as u8) as char;
+                    let slot = format!("T{}{letter}", row["boxId"]);
+                    (row["id"].as_str().unwrap().to_string(), json!(slot))
+                })
+                .collect();
+        }
+        react(set, state)
+    });
     fake.ports.moonraker = fake.http(move |line, _| match line {
+        "GET /printer/objects/query?box" => {
+            let map = matched.lock().unwrap().clone();
+            Some((200, json!({"result": {"status": {"box": {"map": map}}}})))
+        }
         "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
         "GET /server/files/roots" => Some((
             200,
@@ -93,6 +112,14 @@ fn prints(set: &Value, state: &mut Map<String, Value>) -> bool {
         state.insert("state".into(), json!(5));
     }
     true
+}
+
+/// Every `set` the printer was sent, in order.
+fn sets(fake: &Fake) -> Vec<Value> {
+    fake.heard()
+        .iter()
+        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
+        .collect()
 }
 
 fn ask() -> PreflightAsk {
@@ -458,11 +485,7 @@ fn a_cfs_print_sends_the_match_waits_and_then_starts_once_with_the_self_test_on(
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
     assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
     let path = "/mnt/UDISK/printer_data/gcodes/cube.gcode";
-    let sets: Vec<Value> = fake
-        .heard()
-        .iter()
-        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
-        .collect();
+    let sets = sets(&fake);
     assert_eq!(
         sets,
         [
@@ -493,16 +516,45 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
     };
     let permit = StartPermit::new(receipt(&fake, holder), tapped()).unwrap();
     start(permit, PACE, &GO).unwrap();
-    let start: Value =
-        serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap()).unwrap();
+    // The printer keeps the choice, so it is set first and then the print starts.
     assert_eq!(
-        start,
-        json!({
-            "opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode",
-            "enableSelfTest": 0,
-        })
+        sets(&fake),
+        [
+            json!({"enableSelfTest": 0}),
+            json!({"opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode"}),
+        ]
     );
     assert_eq!(fake.count("colorMatch"), 0);
+}
+
+#[test]
+fn a_file_sliced_with_a_measured_pressure_advance_skips_the_self_test() {
+    let sent = |notes: &str| {
+        let fake = k2("PLA", prints);
+        let gcode = format!("T0\n; filament_type = PLA;PLA\n; filament_notes = {notes}\n");
+        let mut job = JobFacts::from_gcode(gcode.as_bytes()).unwrap().unwrap();
+        // The fake printer holds a file of another size.
+        job.bytes = None;
+        let ask = PreflightAsk {
+            job: Some(job),
+            ..ask()
+        };
+        let permit = StartPermit::new(receipt(&fake, ask), tapped()).unwrap();
+        start(permit, PACE, &GO).unwrap();
+        let start: Value =
+            serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap())
+                .unwrap();
+        start["multiColorPrint"]["enableSelfTest"].clone()
+    };
+    assert_eq!(sent("\"manual pressure advance\";\"\""), json!(0));
+    // Only the second filament was measured, and this file never uses it.
+    assert_eq!(sent("\"\";\"manual pressure advance\""), json!(1));
+    // Bambu Studio writes them with commas and no quotes.
+    assert_eq!(sent("manual pressure advance,\\\"\\\""), json!(0));
+    assert_eq!(sent("\\\"\\\",manual pressure advance"), json!(1));
+    // Commas inside a note don't tell whose it is.
+    assert_eq!(sent("manual pressure advance,dry, 8 h"), json!(1));
+    assert_eq!(sent("\"\";\"dry before use\""), json!(1));
 }
 
 #[test]
@@ -1510,8 +1562,32 @@ fn a_lost_color_match_is_not_retried_and_never_starts_the_print() {
 
 #[test]
 fn two_materials_are_matched_together_before_one_start() {
+    let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
+    let checks = receipt(&fake, ask());
+    let slots = checks.slot_plan().unwrap().slots;
+    assert_eq!(
+        slots.iter().map(|s| s.at.slot_id).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(
+        start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO),
+        Ok(Sent { confirmed: true })
+    );
+    let sets = sets(&fake);
+    assert_eq!(sets.len(), 2);
+    let mapping = sets[0]["colorMatch"]["list"].as_array().unwrap();
+    assert_eq!(mapping.len(), 2);
+    assert_eq!(mapping[0]["id"], "T1A");
+    assert_eq!(mapping[0]["materialId"], 0);
+    assert_eq!(mapping[1]["id"], "T1B");
+    assert_eq!(mapping[1]["materialId"], 1);
+    assert_eq!(sets[1]["multiColorPrint"]["enableSelfTest"], 1);
+    assert!(fake.when("multiColorPrint") >= fake.when("colorMatch") + Duration::from_millis(1450));
+}
+
+fn k2_with_box_map(box_map: Value) -> Fake {
     let mut fake = k2("PLA", prints);
-    fake.ports.moonraker = fake.http(|line, _| match line {
+    fake.ports.moonraker = fake.http(move |line, _| match line {
         "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
         "GET /server/files/roots" => Some((
             200,
@@ -1529,32 +1605,160 @@ fn two_materials_are_matched_together_before_one_start() {
                 }
             }),
         )),
+        "GET /printer/objects/query?box" => Some((
+            200,
+            json!({"result": {"status": {"box": {"map": box_map}}}}),
+        )),
         _ => None,
     });
+    fake
+}
+
+#[test]
+fn box_map_verified_before_multicolor_print() {
+    let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
     let checks = receipt(&fake, ask());
-    let slots = checks.slot_plan().unwrap().slots;
-    assert_eq!(
-        slots.iter().map(|s| s.at.slot_id).collect::<Vec<_>>(),
-        [0, 1]
-    );
     assert_eq!(
         start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO),
         Ok(Sent { confirmed: true })
     );
-    let sets: Vec<Value> = fake
-        .heard()
-        .iter()
-        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
-        .collect();
-    assert_eq!(sets.len(), 2);
-    let mapping = sets[0]["colorMatch"]["list"].as_array().unwrap();
-    assert_eq!(mapping.len(), 2);
-    assert_eq!(mapping[0]["id"], "T1A");
-    assert_eq!(mapping[0]["materialId"], 0);
-    assert_eq!(mapping[1]["id"], "T1B");
-    assert_eq!(mapping[1]["materialId"], 1);
-    assert_eq!(sets[1]["multiColorPrint"]["enableSelfTest"], 1);
-    assert!(fake.when("multiColorPrint") >= fake.when("colorMatch") + Duration::from_millis(1450));
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 1);
+}
+
+#[test]
+fn box_map_mismatch_refuses_multicolor_print_without_retry() {
+    let fake = k2_with_box_map(json!({"T0": "T1C", "T1": "T1B"}));
+    let checks = receipt(&fake, ask());
+    let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+    assert!(err.to_string().contains("box.map"));
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn empty_box_map_refuses_multicolor_print_without_retry() {
+    let fake = k2_with_box_map(json!({}));
+    let checks = receipt(&fake, ask());
+    let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn a_spool_match_that_cannot_be_read_back_starts_nothing() {
+    for (map, says) in [
+        (Value::Null, "didn't say which CFS slots it matched"),
+        (
+            json!({"T0": "T1A", "T1": "--"}),
+            "filament 2 to A2 (got --)",
+        ),
+        (json!({"T0": "T1A", "T1": ""}), "filament 2 to A2 (got --)"),
+        (json!({"T0": "T1A"}), "filament 2 to A2 (got --)"),
+    ] {
+        let fake = k2_with_box_map(map);
+        let checks = receipt(&fake, ask());
+        let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+        assert!(err.to_string().contains(says), "{err}");
+        assert_eq!(fake.count("colorMatch"), 1);
+        assert_eq!(fake.count("multiColorPrint"), 0);
+    }
+}
+
+#[test]
+fn an_unread_slot_is_never_picked_and_cannot_be_chosen() {
+    let fake = k2("PLA", prints);
+    // The first slot still lists the spool before, in a state that isn't known.
+    fake.state.lock().unwrap()["boxsInfo"]["materialBoxs"][1]["materials"][0]["state"] = json!(9);
+    let cfs = snapshot(&fake.target()).unwrap().cfs.unwrap();
+    let a1 = SlotRef {
+        box_id: 1,
+        slot_id: 0,
+    };
+    assert!(cfs.slot(a1).unwrap().unread());
+    let need = ToolNeed {
+        tool: 0,
+        material: Some("PLA".into()),
+        color: Some("#ff0000".into()),
+        grams: Some(1.0),
+        ..ToolNeed::default()
+    };
+    let suggested = suggest_cfs_mapping(&cfs, &[need]);
+    assert_eq!(suggested[0].slot_label.as_deref(), Some("A4"));
+
+    let why = failed(
+        &fake,
+        PreflightAsk {
+            feed: Feed::Slots(vec![(0, a1)]),
+            ..ask()
+        },
+    );
+    assert!(why.contains("A1 (box 1 slot 1) shows ?"), "{why}");
+    assert!(why.contains("left over from the spool before"), "{why}");
+    assert_eq!(fake.count("set "), 0);
+}
+
+#[test]
+fn suggest_cfs_mapping_picks_nearest_color_and_flags_material_mismatch() {
+    let slot = |slot_id: i64, material: &str, color: &str| Slot {
+        at: SlotRef { box_id: 1, slot_id },
+        state: SlotState::Rfid,
+        material: material.into(),
+        name: material.into(),
+        color: Some(color.into()),
+        percent: Some(80.0),
+        min_temp: Some(190.0),
+        max_temp: Some(230.0),
+        selected: false,
+        edit_status: None,
+        vendor: String::new(),
+    };
+    let cfs = Cfs {
+        boxes: vec![MaterialBox {
+            id: 1,
+            kind: BoxKind::Cfs,
+            temp: None,
+            humidity: None,
+            error: None,
+            slots: vec![
+                slot(0, "PLA", "#ff0000"),
+                slot(1, "PLA", "#0000ff"),
+                slot(2, "PETG", "#00ff00"),
+                slot(3, "PLA", "#fe0202"),
+            ],
+        }],
+    };
+    let tools = vec![
+        ToolNeed {
+            tool: 0,
+            material: Some("PLA".into()),
+            color: Some("#f00000".into()),
+            grams: Some(10.0),
+            nozzle_temp: None,
+        },
+        ToolNeed {
+            tool: 1,
+            material: Some("ABS".into()),
+            color: Some("#00f000".into()),
+            grams: Some(15.0),
+            nozzle_temp: None,
+        },
+    ];
+    let suggested = suggest_cfs_mapping(&cfs, &tools);
+    assert_eq!(suggested.len(), 2);
+    // #fe0202 (dist^2 = 204) is closer to #f00000 than #ff0000 (dist^2 = 225).
+    assert_eq!(suggested[0].slot_label.as_deref(), Some("A4"));
+    assert!(suggested[0].material_match);
+    assert!(suggested[0].warning.is_none());
+    assert_eq!(suggested[1].slot_label.as_deref(), Some("A3"));
+    assert!(!suggested[1].material_match);
+    assert!(suggested[1]
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("ABS")));
 }
 
 fn idle_halot() -> Fake {
@@ -1698,4 +1902,364 @@ fn a_halot_start_sends_start_print_once_and_does_not_replay() {
         Err(ControlError::Unknown(_))
     ));
     assert_eq!(fake.count("START_PRINT"), 1);
+}
+
+// --- Live K2 Plus monitor, Moonraker objects, CFS errors & discovery ---
+
+#[test]
+fn format_error_describes_known_cfs_codes_and_falls_back_to_raw_errcode_and_key() {
+    assert_eq!(format_error(&json!({"errcode": 0, "key": 0})), None);
+    assert_eq!(format_error(&json!({"errcode": 0, "key": ""})), None);
+    assert_eq!(format_error(&json!({"id": 1, "type": 0})), None);
+
+    let known = format_error(&json!({"errcode": 2849, "key": "FR2849"})).unwrap();
+    assert!(known.contains("tangle"), "{known}");
+    assert!(known.contains("errcode 2849"), "{known}");
+    assert!(known.contains("key FR2849"), "{known}");
+
+    let unknown_both = format_error(&json!({"errcode": 9412, "key": "CF9412"})).unwrap();
+    assert_eq!(unknown_both, "printer fault: errcode 9412, key CF9412");
+
+    let unknown_code = format_error(&json!({"errcode": 9412})).unwrap();
+    assert_eq!(unknown_code, "printer fault: errcode 9412");
+
+    let unknown_key = format_error(&json!({"key": "CF9999"})).unwrap();
+    assert_eq!(unknown_key, "printer fault: key CF9999");
+
+    let scalar = format_error(&json!(777)).unwrap();
+    assert_eq!(scalar, "printer fault: errcode 777");
+}
+
+#[test]
+fn moonraker_status_parses_chamber_exclude_object_and_box() {
+    let mut fake = Fake::new();
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        l if l.starts_with("GET /printer/objects/query")
+            && l.contains("heater_generic%20chamber_heater")
+            && l.contains("exclude_object")
+            && l.contains("box") =>
+        {
+            Some((
+                200,
+                json!({"result": {"status": {
+                    "webhooks": {"state": "ready"},
+                    "print_stats": {"state": "printing", "filename": "/gcodes/plate.gcode", "info": {"current_layer": 5, "total_layer": 20}},
+                    "display_status": {"progress": 0.25},
+                    "virtual_sdcard": {"progress": 0.24},
+                    "extruder": {"temperature": 215.5, "target": 220.0},
+                    "heater_bed": {"temperature": 59.0, "target": 60.0},
+                    "heater_generic chamber_heater": {"temperature": 41.2, "target": 45.0},
+                    "exclude_object": {
+                        "objects": [{"name": "part_a"}, {"name": "part_b"}],
+                        "excluded_objects": ["part_b"],
+                        "current_object": "part_a"
+                    },
+                    "box": {
+                        "state": "loaded",
+                        "active_slot": "T1A",
+                        "temp": 29.5,
+                        "humidity": 22.0,
+                        "err": {"errcode": 9042, "key": "BX9042"}
+                    }
+                }}}),
+            ))
+        }
+        _ => None,
+    });
+    let snap = snapshot(&fake.target()).unwrap();
+    assert_eq!(snap.fingerprint.bucket, Bucket::Moonraker);
+    assert!(!snap.fingerprint.creality_ws);
+    assert_eq!(
+        snap.telemetry.chamber,
+        Some(Temp {
+            now: 41.2,
+            target: 45.0
+        })
+    );
+    assert_eq!(
+        snap.telemetry.exclude_object,
+        Some(ExcludeObject {
+            objects: vec!["part_a".into(), "part_b".into()],
+            excluded: vec!["part_b".into()],
+            current: Some("part_a".into()),
+        })
+    );
+    assert_eq!(
+        snap.telemetry.box_status,
+        Some(BoxStatus {
+            state: Some("loaded".into()),
+            active_slot: Some("T1A".into()),
+            temp: Some(29.5),
+            humidity: Some(22.0),
+            error: Some("printer fault: errcode 9042, key BX9042".into()),
+        })
+    );
+}
+
+#[test]
+fn k2_plus_snapshot_merges_ws_9999_and_moonraker_7125_objects() {
+    let mut fake = Fake::new();
+    let mut state = idle();
+    state.insert("printLeftTime".into(), json!(360));
+    state.insert("err".into(), json!({"errcode": 9501, "key": "KX9501"}));
+    state.insert(
+        "boxsInfo".into(),
+        json!({"materialBoxs": [{
+            "id": 1, "type": 0, "state": 1,
+            "temp": 31.0, "humidity": 18.0,
+            "err": {"errcode": 9502, "key": "CX9502"},
+            "materials": [slot(0, "PLA", "#0ff0000", 85, 1)]
+        }]}),
+    );
+    *fake.state.lock().unwrap() = state;
+    fake.ports.web = web(&fake, "K2 Plus", "AA:BB:CC:00:11:33");
+    fake.ports.stock = fake.stock(|_, _| true);
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        l if l.starts_with("GET /printer/objects/query") => Some((
+            200,
+            json!({"result": {"status": {
+                "webhooks": {"state": "ready"},
+                "print_stats": {"state": "printing", "filename": "benchy.gcode"},
+                "display_status": {"progress": 0.5},
+                "extruder": {"temperature": 200.0, "target": 210.0},
+                "heater_bed": {"temperature": 60.0, "target": 60.0},
+                "heater_generic chamber_heater": {"temperature": 38.0, "target": 40.0},
+                "exclude_object": {
+                    "objects": [{"name": "obj1"}],
+                    "excluded_objects": [],
+                    "current_object": "obj1"
+                },
+                "box": {"state": "feeding", "active_slot": "1:0"}
+            }}}),
+        )),
+        _ => None,
+    });
+
+    let snap = snapshot(&fake.target()).unwrap();
+    assert_eq!(snap.fingerprint.bucket, Bucket::Moonraker);
+    assert!(snap.fingerprint.creality_ws);
+    assert_eq!(snap.telemetry.eta_secs, Some(360));
+    assert_eq!(snap.telemetry.nozzle.unwrap().now, 27.51);
+    assert_eq!(
+        snap.telemetry.chamber,
+        Some(Temp {
+            now: 38.0,
+            target: 40.0
+        })
+    );
+    assert_eq!(
+        snap.telemetry.message.as_deref(),
+        Some("printer fault: errcode 9501, key KX9501")
+    );
+    assert_eq!(
+        snap.telemetry.exclude_object,
+        Some(ExcludeObject {
+            objects: vec!["obj1".into()],
+            excluded: vec![],
+            current: Some("obj1".into()),
+        })
+    );
+    assert_eq!(
+        snap.telemetry.box_status,
+        Some(BoxStatus {
+            state: Some("feeding".into()),
+            active_slot: Some("1:0".into()),
+            temp: None,
+            humidity: None,
+            error: None,
+        })
+    );
+    let cfs_box = &snap.cfs.unwrap().boxes[0];
+    assert_eq!(cfs_box.temp, Some(31.0));
+    assert_eq!(cfs_box.humidity, Some(18.0));
+    assert_eq!(
+        cfs_box.error.as_deref(),
+        Some("printer fault: errcode 9502, key CX9502")
+    );
+}
+
+#[test]
+fn probe_leads_reports_model_and_bucket_for_reachable_printer() {
+    let fake = k2("PLA", |_, _| true);
+    let found = vec![Found {
+        name: "Creality-K2".into(),
+        ip: std::net::Ipv4Addr::LOCALHOST.into(),
+    }];
+    let probed = probe_leads(found, fake.ports, MAX_DISCOVERED);
+    assert_eq!(probed.len(), 1);
+    assert_eq!(probed[0].name, "Creality-K2");
+    assert_eq!(probed[0].model.as_deref(), Some("F008"));
+    assert_eq!(probed[0].bucket.as_deref(), Some("Moonraker"));
+
+    let closed = probe_leads(
+        vec![Found {
+            name: "Silent".into(),
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        }],
+        Ports {
+            web: 1,
+            moonraker: 1,
+            stock: 1,
+            halot: 1,
+            octoprint: 1,
+        },
+        MAX_DISCOVERED,
+    );
+    assert_eq!(closed[0].model, None);
+    assert_eq!(closed[0].bucket, None);
+}
+
+// --- Halot resin workspace ---
+
+fn halot_confirmed() -> HalotConfirmation {
+    HalotConfirmation {
+        vat_film_plate: true,
+        overwrite: true,
+    }
+}
+
+fn halot_file(name: &str, size: usize) -> std::sync::Arc<HalotFile> {
+    std::sync::Arc::new(HalotFile::new(name.into(), resin(size, [3, 0, 0, 0])).unwrap())
+}
+
+#[test]
+fn halot_workspace_uploads_each_resin_format_with_progress() {
+    for name in ["cube.cxdlp", "cube.cxdlpv4", "cube.CTB"] {
+        let fake = idle_halot();
+        let size = 1024 * 1024 + 16;
+        let draft = HalotDraft::prepare(
+            fake.target(),
+            HalotAction::Upload,
+            Some(halot_file(name, size)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fake.count("START_FILE"), 0);
+        let mut progress = Vec::new();
+        let outcome = draft.run(halot_confirmed(), &mut |sent, total| {
+            progress.push((sent, total))
+        });
+        assert!(outcome.uploaded, "{name}: {:?}", outcome.error);
+        assert_eq!(outcome.error, None);
+        assert_eq!(progress, vec![(0, size), (1024 * 1024, size), (size, size)]);
+        assert_eq!(fake.count("START_FILE"), 1);
+        assert_eq!(fake.count("START_PRINT"), 0);
+    }
+}
+
+#[test]
+fn halot_workspace_requires_safety_and_overwrite_confirmation() {
+    let fake = idle_halot();
+    for confirmation in [
+        HalotConfirmation::default(),
+        HalotConfirmation {
+            vat_film_plate: false,
+            overwrite: true,
+        },
+        HalotConfirmation {
+            vat_film_plate: true,
+            overwrite: false,
+        },
+    ] {
+        let draft = HalotDraft::prepare(
+            fake.target(),
+            HalotAction::UploadAndStart,
+            Some(halot_file("cube.cxdlp", 8)),
+            None,
+        )
+        .unwrap();
+        assert!(draft.checks().iter().any(|c| c.what == "Vat"
+            && c.detail
+                == "The vat has resin, the film is intact, and the last print is off the plate."));
+        let outcome = draft.run(confirmation, &mut |_, _| {});
+        assert!(matches!(outcome.error, Some(ControlError::Refused(_))));
+        assert!(!outcome.uploaded);
+    }
+    assert_eq!(fake.count("START_FILE"), 0);
+    assert_eq!(fake.count("START_PRINT"), 0);
+
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::UploadAndStart,
+        Some(halot_file("cube.cxdlpv4", 8)),
+        None,
+    )
+    .unwrap();
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(outcome.uploaded);
+    assert_eq!(outcome.error, None);
+    assert_eq!(fake.count("START_FILE"), 1);
+    assert_eq!(fake.count("START_PRINT"), 1);
+}
+
+#[test]
+fn halot_workspace_never_starts_or_retries_after_a_failed_upload() {
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("fail_chunk".into(), json!(true));
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::UploadAndStart,
+        Some(halot_file("cube.ctb", 8)),
+        None,
+    )
+    .unwrap();
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(!outcome.uploaded);
+    assert!(matches!(outcome.error, Some(ControlError::Unknown(_))));
+    assert_eq!(fake.count("START_FILE"), 1);
+    assert_eq!(fake.count("chunk "), 1);
+    assert_eq!(fake.count("START_PRINT"), 0);
+}
+
+#[test]
+fn halot_workspace_refuses_changed_printer_state_and_invalid_files() {
+    for name in ["cube.gcode", "../cube.ctb", ".cube.cxdlp", "cube.cxdlp.txt"] {
+        assert!(
+            HalotFile::new(name.into(), vec![1, 2, 3, 4]).is_err(),
+            "{name}"
+        );
+    }
+    assert!(HalotFile::new("tiny.ctb".into(), vec![1, 2, 3]).is_err());
+
+    let fake = idle_halot();
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::Upload,
+        Some(halot_file("cube.cxdlp", 8)),
+        None,
+    )
+    .unwrap();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("printStatus".into(), json!("PRINT_PROCESSING"));
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(matches!(outcome.error, Some(ControlError::Refused(_))));
+    assert_eq!(fake.count("START_FILE"), 0);
+
+    let pause = HalotDraft::prepare(fake.target(), HalotAction::Pause, None, None).unwrap();
+    assert_eq!(
+        pause
+            .run(HalotConfirmation::default(), &mut |_, _| {})
+            .error,
+        None
+    );
+    assert_eq!(fake.count("PRINT_PAUSE"), 1);
+
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("printStatus".into(), json!("PRINT_PAUSE"));
+    assert!(HalotDraft::prepare(fake.target(), HalotAction::Pause, None, None).is_err());
+    let stop = HalotDraft::prepare(fake.target(), HalotAction::Stop, None, None).unwrap();
+    assert_eq!(
+        stop.run(HalotConfirmation::default(), &mut |_, _| {}).error,
+        None
+    );
+    assert_eq!(fake.count("PRINT_STOP"), 1);
 }

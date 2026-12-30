@@ -37,6 +37,8 @@ fn nvidia(vram_mb: u64, free: u64) -> Gpu {
         integrated: false,
         unified: false,
         driver: "580.95.05".into(),
+        device_id: None,
+        gfx: None,
     }
 }
 
@@ -78,6 +80,7 @@ fn gemma_12b(tokenizer: Option<String>) -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -103,6 +106,7 @@ fn gemma_e2b() -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -169,12 +173,17 @@ fn a_drafter_fits_only_beside_a_whole_model_or_on_the_cpu() {
     let meta = gemma_12b(None);
     let e2b = gemma_e2b();
     // 24 GB card: the 12B fits whole at 32k with room for E2B and its cache.
-    let big = machine(vec![nvidia(24_576, 24_000)], 65_536, 48_000);
+    let big = machine(vec![nvidia(24_576, 24_576)], 65_536, 48_000);
     let a = args(&big, &meta, Backend::Cuda, GovState::Normal);
     assert_eq!((a.ngl, a.ctx, a.kv), (49, 32_768, KvType::Q8));
     assert_eq!(autoconfig::kv_mb(&e2b, a.ctx, a.kv), 595);
     assert_eq!(fits(&big, &meta, &a, GovState::Normal, &e2b), Some(true));
-    // With 1 GB less free, E2B's own 595 MB cache tips it over.
+    // At 24,000 MB free both fit, but not with 512 MB to spare.
+    let close = machine(vec![nvidia(24_576, 24_000)], 65_536, 48_000);
+    let c = args(&close, &meta, Backend::Cuda, GovState::Normal);
+    assert_eq!((c.ngl, c.ctx), (49, 32_768));
+    assert_eq!(fits(&close, &meta, &c, GovState::Normal, &e2b), None);
+    // With less free, E2B's own 595 MB cache tips it over.
     let busy = machine(vec![nvidia(24_576, 23_000)], 65_536, 48_000);
     let b = args(&busy, &meta, Backend::Cuda, GovState::Normal);
     assert_eq!((b.ngl, b.ctx), (49, 32_768));
@@ -231,7 +240,7 @@ fn a_drafter_fits_beside_a_moe_with_experts_in_ram() {
             pair.fallback_offload,
             pair.ctx
         ),
-        (31, 31, None, Some((31, Some(24))), 16_384)
+        (31, 31, None, Some((31, Some(25))), 16_384)
     );
     assert_eq!(fits(&card, &moe, &pair, GovState::Normal, &e2b), Some(true));
     // The experts held in RAM must fit there too.
@@ -383,7 +392,7 @@ const G12B_FILE: &str = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-
 const G12B_MTP: &str = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf";
 
 #[test]
-fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_test() {
+fn a_matching_catalog_drafter_loads_only_after_the_speed_test_kept_it() {
     let rig = Rig::new("pair", G12B_FILE, Some((G12B_MTP, VOCAB)));
     let key = format!(
         "{}|{G12B_FILE}|{G12B_MTP}",
@@ -396,10 +405,10 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
         on_gpu: true,
         flags: rig.flags.clone(),
     };
-    // Untested, the pair still loads together; the speed test runs later.
+    // Untested, the model starts alone; the speed test runs later.
     let first = rig.plan(GovState::Normal);
     assert_eq!(first.decision, Decision::NeedsTest);
-    assert_eq!(first.draft, Some(heads.clone()));
+    assert_eq!(first.draft, None);
     assert_eq!(first.key.as_deref(), Some(key));
     assert_eq!(first.name.as_deref(), Some("Gemma 4 E4B draft model"));
     let keep = Verdict {
@@ -407,6 +416,7 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
         acceptance: 0.6,
         gain: 1.3,
         retest_at: None,
+        plain_tok_s: None,
     };
     ld::save_verdict(&rig.dir, key, keep).unwrap();
     let on = rig.plan(GovState::Normal);
@@ -573,7 +583,9 @@ fn the_speed_test_reads_speed_and_acceptance_from_the_server() {
         Ok(Timing {
             tok_s: 42.5,
             drafted: 120,
-            accepted: 78
+            accepted: 78,
+            reply_tokens: 128,
+            context_tokens: 0,
         })
     );
     let bare = fake_server(r#"{"choices":[{"message":{"content":"The sky"}}]}"#, 1);
@@ -625,6 +637,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: Some(4),
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,
@@ -633,7 +646,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
-        mlock: true,
+        load: crate::route::local_load::LoadMode::Locked,
         ple: None,
         rocm_table: false,
         device: None,
@@ -642,6 +655,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     let launches = [
         full(simple),
@@ -673,7 +687,7 @@ fn every_launch_flag_is_live_in(help: &str) {
     let line = crate::route::local_sidecar::llama_args_with_perf(model, "127.0.0.1", 4711, &perf);
     assert_eq!(
         line.join(" "),
-        "-m /m/model.gguf --host 127.0.0.1 --port 4711 --reasoning-format deepseek --jinja -ngl 99 --threads 8 -c 8192 \
+        "-m /m/model.gguf --host 127.0.0.1 --port 4711 --reasoning-format deepseek --jinja -ngl auto --threads 8 -c 8192 \
 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --cache-prompt"
     );
     assert_eq!(not_live(help, &line), Vec::<String>::new());
@@ -742,6 +756,7 @@ fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
         acceptance: 0.6,
         gain: 1.3,
         retest_at: None,
+        plain_tok_s: None,
     };
     ld::save_verdict(&rig.dir, key, keep).unwrap();
     let on = rig.plan(GovState::Normal);
@@ -755,6 +770,7 @@ fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
         tok_s: 30.0,
         drafted: 40,
         accepted: 8,
+        ..Default::default()
     };
     let now = now_secs();
     for _ in 1..ld::LIVE_REPLIES {
@@ -868,6 +884,7 @@ fn a_game_runs_the_pair_on_the_cpu_and_keeps_its_own_speed_test() {
         acceptance: 0.6,
         gain: 1.4,
         retest_at: None,
+        plain_tok_s: None,
     };
     ld::save_verdict(&rig.dir, &key, keep).unwrap();
     let on = at(GAMING_DEVICE);
@@ -899,7 +916,7 @@ fn a_game_runs_the_pair_on_the_cpu_and_keeps_its_own_speed_test() {
 
 #[test]
 fn fits_counts_vision_projector_vram_on_gpu() {
-    let p = machine(vec![nvidia(12_288, 12_000)], 32_768, 24_000);
+    let p = machine(vec![nvidia(16_384, 12_640)], 32_768, 24_000);
     let meta = gemma_12b(None);
     let drafter = GgufMeta {
         block_count: 1,
@@ -939,11 +956,11 @@ fn forget_on_drop_clears_running_status_on_early_exit() {
 }
 
 #[test]
-fn an_untested_pair_waits_for_its_speed_test_unless_it_sits_on_a_gpu_with_memory_to_spare() {
+fn an_untested_pair_waits_for_its_speed_test_and_says_when_it_likely_wont_help() {
     let mut rig = Rig::new("held", G12B_FILE, Some((G12B_MTP, VOCAB)));
     let gpu = rig.plan(GovState::Normal);
     assert_eq!(gpu.decision, Decision::NeedsTest, "64 GB and the GPU");
-    assert!(gpu.draft.is_some());
+    assert_eq!(gpu.draft, None);
     rig.p.ram_mb = LOW_RAM_MB;
     let small = rig.plan(GovState::Normal);
     assert_eq!(
@@ -957,6 +974,7 @@ fn an_untested_pair_waits_for_its_speed_test_unless_it_sits_on_a_gpu_with_memory
         acceptance: 0.6,
         gain: 1.3,
         retest_at: None,
+        plain_tok_s: None,
     };
     ld::save_verdict(&rig.dir, &key, keep).unwrap();
     let tested = rig.plan(GovState::Normal);
@@ -965,6 +983,104 @@ fn an_untested_pair_waits_for_its_speed_test_unless_it_sits_on_a_gpu_with_memory
         tested.draft.is_some(),
         "a passed test drafts on a small machine"
     );
+}
+
+/// The rig with a pair its speed test kept, at 45.14 tok/s alone.
+fn kept_rig(label: &str) -> (Rig, String) {
+    let rig = Rig::new(label, G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let key = rig.plan(GovState::Normal).key.expect("verdict key");
+    let keep = Verdict {
+        keep: true,
+        acceptance: 0.77,
+        gain: 1.2,
+        retest_at: None,
+        plain_tok_s: Some(45.14),
+    };
+    ld::save_verdict(&rig.dir, &key, keep).unwrap();
+    let on = rig.plan(GovState::Normal);
+    assert_eq!(on.decision, Decision::On);
+    assert!(on.draft.is_some());
+    (rig, key)
+}
+
+#[test]
+fn a_measured_regression_disables_the_pair_from_the_test_and_from_live_replies() {
+    let (rig, key) = kept_rig("regress");
+    launched(&rig.plan(GovState::Normal), &rig.dir);
+    let slow = Timing {
+        tok_s: 37.48,
+        drafted: 100,
+        accepted: 77,
+        reply_tokens: 200,
+        context_tokens: 500,
+    };
+    let now = now_secs();
+    for _ in 1..ld::SPEED_REPLIES {
+        assert_eq!(live_verdict(&slow, now), None);
+    }
+    let (_, k, v) = live_verdict(&slow, now).expect("off at the tenth");
+    assert_eq!(k, key);
+    assert_eq!(
+        draft_status().map(|s| s.1),
+        Some(Decision::Off(REGRESSION_OFF))
+    );
+    ld::save_verdict(&rig.dir, &key, v).unwrap();
+    let off = rig.plan(GovState::Normal);
+    assert_eq!(
+        (off.decision, off.draft),
+        (Decision::Off(REGRESSION_OFF), None)
+    );
+    // The speed test's own verdict says the same.
+    let plain = Timing {
+        tok_s: 45.14,
+        ..slow
+    };
+    ld::save_verdict(&rig.dir, &key, ld::judge(&plain, &slow)).unwrap();
+    let off = rig.plan(GovState::Normal);
+    assert_eq!(
+        (off.decision, off.draft),
+        (Decision::Off(REGRESSION_OFF), None)
+    );
+    forget_running();
+}
+
+#[test]
+fn tool_use_turns_a_kept_pair_off_for_a_week_and_outlives_the_app() {
+    let (rig, key) = kept_rig("tools");
+    let now = now_secs();
+    note_tools_in(&rig.dir, now);
+    let off = rig.plan(GovState::Normal);
+    assert_eq!(
+        (off.decision, off.draft, off.key.as_deref()),
+        (Decision::Off(TOOLS_OFF), None, Some(key.as_str()))
+    );
+    // The speed test still measures the pair.
+    set_force(Some(true));
+    let timed = rig.plan(GovState::Normal);
+    set_force(None);
+    assert_eq!(timed.decision, Decision::On);
+    // The benchmark plans the model alone, with no room kept for a drafter,
+    // even while a speed test is on its drafted run.
+    set_force(Some(true));
+    let held = PlainRuns::hold();
+    let paired = || {
+        let device = "NVIDIA GeForce RTX";
+        pairing(&rig.flags, &rig.model, &rig.meta, &rig.dir, device)
+    };
+    let alone = paired();
+    assert!(alone.reserve().is_none());
+    assert!(matches!(alone, Pairing::Unpaired(_)));
+    drop(held);
+    assert!(paired().reserve().is_some());
+    set_force(None);
+    // A new process reads the record back.
+    tools_seen_cache().lock().unwrap().remove(&rig.dir);
+    assert!(tools_seen_within(&rig.dir, now, TOOLS_SECS));
+    assert!(!tools_seen_within(&rig.dir, now + TOOLS_SECS, TOOLS_SECS));
+    // A record from over a week ago no longer counts.
+    std::fs::write(rig.dir.join(TOOLS_FILE), (now - TOOLS_SECS - 1).to_string()).unwrap();
+    tools_seen_cache().lock().unwrap().remove(&rig.dir);
+    assert_eq!(rig.plan(GovState::Normal).decision, Decision::On);
 }
 
 #[test]
@@ -976,6 +1092,7 @@ fn a_verdict_from_another_engine_build_is_not_trusted() {
         acceptance: 0.1,
         gain: 0.8,
         retest_at: None,
+        plain_tok_s: None,
     };
     ld::save_verdict(&rig.dir, &other, keep).unwrap();
     assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
@@ -1016,7 +1133,7 @@ fn mtp_gpu_headroom_counts_f16_cache_even_when_target_uses_quantized_kv() {
         )
     };
     // Actual OS headroom falls between the underestimated Q4 and F16 costs.
-    let mid = on_gpu + quantized + (f16 - quantized) / 2;
+    let mid = on_gpu + quantized + (f16 - quantized) / 2 + ld::ROOM_MARGIN_MB;
     let mut p = rig.p.clone();
     p.gpus[0].free_vram_mb = Some(mid * 100 / 80);
     assert_eq!(
@@ -1024,7 +1141,7 @@ fn mtp_gpu_headroom_counts_f16_cache_even_when_target_uses_quantized_kv() {
         Some(true)
     );
     assert_eq!(make(&p, &rig.a), None);
-    p.gpus[0].free_vram_mb = Some((on_gpu + f16).div_ceil(4) * 5);
+    p.gpus[0].free_vram_mb = Some((on_gpu + f16 + 512).div_ceil(4) * 5);
     assert_eq!(make(&p, &rig.a), Some(true));
     // A missing dedicated reading is not a guarantee; CPU-only remains legal.
     p.gpus[0].free_vram_mb = None;

@@ -18,9 +18,14 @@ pub fn use_real_data_dir() {
     REAL.store(true, Ordering::SeqCst);
 }
 
+/// True for a dev tool that called [`use_real_data_dir`].
+pub(crate) fn uses_real() -> bool {
+    REAL.load(Ordering::SeqCst)
+}
+
 /// A test made this folder: it points `APPDATA` or `HOME` under the temp folder.
 pub(crate) fn is_scratch(path: &Path) -> bool {
-    REAL.load(Ordering::SeqCst) || path.starts_with(std::env::temp_dir())
+    uses_real() || path.starts_with(std::env::temp_dir())
 }
 
 /// `default` when a test made it, else this process's own temp folder, named
@@ -44,7 +49,7 @@ pub(crate) fn stand_in(default: PathBuf) -> PathBuf {
 
 /// One spelling for a folder: links resolved, and one case where case means
 /// nothing.
-fn on_disk(path: &Path) -> PathBuf {
+pub(super) fn on_disk(path: &Path) -> PathBuf {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let path = crate::paths::plain_path(&path);
     if cfg!(windows) {

@@ -372,7 +372,7 @@ function Editor(props: {
       <button type="button" className="quiet" onClick={() => onChange({ ...draft, step: [...steps, blankStep()] })}>
         Add step
       </button>
-      {props.error && <p className="note warn">{props.error}</p>}
+      {props.error && <p className="note warn" role="alert">{props.error}</p>}
       {props.asking && (
         <div ref={askRef}>
           <ConfirmRow
@@ -521,7 +521,7 @@ function Importer(props: {
           </div>
         </div>
       )}
-      {error && <p className="note warn">{error}</p>}
+      {error && <p className="note warn" role="alert">{error}</p>}
     </section>
   );
 }
@@ -648,7 +648,7 @@ export function Workflows() {
       setUndoRemove(null);
       setDraft(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -662,7 +662,7 @@ export function Workflows() {
         {page && <span className="wb-section-meta">{page.rows.length}</span>}
       </div>
       <p className="note">{WORKFLOWS_NOTE}</p>
-      <StatusLine note={note} />
+      <StatusLine note={note} errorRole="alert" />
       {undoRemove && (
         <div className="card-buttons" role="status">
           <span>

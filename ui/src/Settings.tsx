@@ -56,6 +56,7 @@ import { Workflows } from "./Workflows";
 import { Learned } from "./Learned";
 import { Privacy } from "./Privacy";
 import { ErrorReports } from "./features/error-reports/ErrorReports";
+import { SlicerEngines } from "./features/slicer-engines/SlicerEngines";
 import {
   CATEGORY_LABELS,
   SECTION_LABELS,
@@ -183,7 +184,8 @@ export function Settings({
     clear();
   }
 
-  // Runs each time Settings shows.
+  // Runs each time Settings shows, and when a link lands here while it is open.
+  const landed = goTo?.n;
   useEffect(() => {
     if (!shown) return;
     const seq = ++loadSeq.current;
@@ -195,7 +197,7 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
-  }, [fail, shown]);
+  }, [fail, shown, landed]);
 
   function retryLoad() {
     clear();
@@ -574,8 +576,28 @@ export function Settings({
           </button>
         ))}
       </nav>
-      <div className="settings-body" data-single={singleSection ? "true" : undefined}>
-        <div className="settings-pane" ref={pane}>
+      <div className="settings-body" data-single={singleSection ? "true" : undefined} ref={pane}>
+        <aside className="settings-side" data-single={singleSection ? "true" : undefined}>
+          <h2>{CATEGORY_LABELS[category]}</h2>
+          <nav
+            className="settings-nav"
+            aria-label="Settings sections"
+            onKeyDown={(e) => onArrowFocus(e)}
+          >
+            {catSections.map((name) => (
+              <button
+                key={name}
+                type="button"
+                title={SECTION_LABELS[name]}
+                aria-pressed={section === name}
+                onClick={() => open(name)}
+              >
+                {SECTION_LABELS[name]}
+              </button>
+            ))}
+          </nav>
+        </aside>
+        <div className="settings-pane">
           <header className="settings-head">
             <h1>{SECTION_LABELS[section]}</h1>
           </header>
@@ -584,7 +606,11 @@ export function Settings({
               {section === "general" && general()}
               {section === "account" && account()}
               <StatusLine note={note} className="note" />
-              {section === "defaults" && <Defaults settings={loaded} onSaved={setSettings} onToast={emitToast} />}
+              {section === "defaults" && (
+                <div className="settings-cards">
+                  <Defaults settings={loaded} onSaved={setSettings} onToast={emitToast} />
+                </div>
+              )}
               {section === "behavior" && (
                 <Behavior
                   tray={caps.tray}
@@ -630,76 +656,73 @@ export function Settings({
                 <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} getToKnowYou={Boolean(caps.autoSetup)} />
               )}
               {section === "playbooks" && (
-                <>
+                <div className="settings-cards">
                   <Playbooks />
                   {dev.visible && <Workflows />}
-                </>
+                </div>
               )}
               {section === "permissions" && <Permissions />}
               {section === "privacy" && <Privacy />}
               {section === "privacy" && <Learned />}
-              {section === "background" && <Background />}
+              {section === "background" && (
+                <div className="settings-cards">
+                  <Background />
+                </div>
+              )}
               {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
               {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
+              {section === "slicerEngines" && caps.printLab && !caps.remote && <SlicerEngines />}
               {section === "code" && caps.code && dev.visible && <CodeSettings showDeveloper={dev.visible} />}
-              {section === "pulse" && caps.pulse && <Interests />}
-              {section === "pulse" && caps.pulse && <SteamPulseSources />}
-              {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
-              {section === "pulse" && caps.pulse && <KnowMe />}
-              {section === "pulse" && caps.pulse && <PulseWeather onOpenPersonal={onOpenPersonal} />}
-              {section === "pulse" && caps.pulse && <PulseAuto />}
-              {section === "pulse" && caps.pulse && <PcHealth />}
-              {section === "localAi" && caps.localAi && refusalRetry()}
+              {section === "pulse" && caps.pulse && (
+                <>
+                  <div className="settings-cards">
+                    <Interests />
+                    <SteamPulseSources />
+                    {caps.localAi && <LocalModelsSource />}
+                    <KnowMe />
+                    <PulseWeather onOpenPersonal={onOpenPersonal} />
+                    <PcHealth />
+                  </div>
+                  <PulseAuto />
+                </>
+              )}
               {section === "localAi" && caps.localAi && (
                 <LocalAi
                   focus={modelFocus && goToN !== undefined ? { id: modelFocus, n: goToN } : undefined}
                   onOpenStore={onOpenStore}
+                  refusedTasks={refusalRetry()}
                 />
               )}
               {section === "aiModels" && caps.localAi && <AiModels />}
-              {section === "webAccess" && caps.webAccess && <WebAccess />}
+              {section === "webAccess" && caps.webAccess && (
+                <div className="settings-cards">
+                  <WebAccess />
+                </div>
+              )}
               {section === "labs" && caps.plugins && <Labs />}
               {section === "errorReports" && (
-                <ErrorReports
-                  onOpenDiagnostics={
-                    caps.plugins
-                      ? () => {
-                          open("labs");
-                          setJumpTarget((now) => ({ text: "Diagnostics", n: (now?.n ?? 0) + 1 }));
-                        }
-                      : undefined
-                  }
-                />
+                <div className="settings-cards">
+                  <ErrorReports
+                    onOpenDiagnostics={
+                      caps.plugins
+                        ? () => {
+                            open("labs");
+                            setJumpTarget((now) => ({ text: "Diagnostics", n: (now?.n ?? 0) + 1 }));
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
               )}
               {section === "about" && (
-                <>
+                <div className="settings-cards">
                   <About version={loaded.version} />
                   <BackupsPanel />
-                </>
+                </div>
               )}
             </PageBoundary>
           </section>
         </div>
-        <aside className="settings-side" data-single={singleSection ? "true" : undefined}>
-          <h2>{CATEGORY_LABELS[category]}</h2>
-          <nav
-            className="settings-nav"
-            aria-label="Settings sections"
-            onKeyDown={(e) => onArrowFocus(e)}
-          >
-            {catSections.map((name) => (
-              <button
-                key={name}
-                type="button"
-                title={SECTION_LABELS[name]}
-                aria-pressed={section === name}
-                onClick={() => open(name)}
-              >
-                {SECTION_LABELS[name]}
-              </button>
-            ))}
-          </nav>
-        </aside>
       </div>
       {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
@@ -711,24 +734,27 @@ export function Settings({
     if (!caps.desktopControl) {
       if (!onThisComputer && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
       return (
-        <>
+        <div className="settings-cards">
           {onThisComputer}
           {devGroup}
-        </>
+        </div>
       );
     }
     return (
-      <>
-        <Toggle checked={settings?.desktopControl ?? false} onChange={flipDesktopControl} disabled={!settings}>
-          Let {PRODUCT_NAME} control the desktop
-        </Toggle>
-        {settings?.desktopControl && <p className="note warn">{DESKTOP_NOTE}</p>}
-        {globalHalt !== null && <p className="note">{globalHalt ? haltKeysNote() : haltKeysLocal()}</p>}
+      <div className="settings-cards">
+        <div className="settings-group">
+          <h2>Desktop control</h2>
+          <Toggle checked={settings?.desktopControl ?? false} onChange={flipDesktopControl} disabled={!settings}>
+            Let {PRODUCT_NAME} control the desktop
+          </Toggle>
+          {settings?.desktopControl && <p className="note warn">{DESKTOP_NOTE}</p>}
+          {globalHalt !== null && <p className="note">{globalHalt ? haltKeysNote() : haltKeysLocal()}</p>}
+        </div>
         {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
         {devGroup}
-      </>
+      </div>
     );
   }
 
@@ -795,6 +821,7 @@ export function Settings({
   function refusalRetry() {
     return (
       <div className="settings-group" role="group" aria-label="Refused tasks">
+        <h2>Refused tasks</h2>
         <Toggle
           checked={loaded.retryRefusedLocally !== false}
           onChange={(on) => void flip(() => setRetryRefusedLocally(on), "Refused-task retry saved")}
@@ -808,7 +835,7 @@ export function Settings({
 
   function account() {
     return (
-      <>
+      <div className="settings-cards">
         <ProfileSettings
           onProfile={onProfile}
           signedIn={loaded.signedIn ? `${loaded.signedIn.name ?? ""}|${loaded.signedIn.email ?? ""}` : ""}
@@ -825,6 +852,12 @@ export function Settings({
             onToggleCliProxy={(on) => void flip(() => setGrokCliProxy(on))}
             onChange={setSettings}
           />
+        )}
+        {loaded.planUsage && (
+          <div className="settings-group" role="group" aria-label="Your plan">
+            <h2>Your plan</h2>
+            <p className="note">{loaded.planUsage}</p>
+          </div>
         )}
         {loaded.hasApiKey && <PriorityServiceTier />}
         <div className="key">
@@ -855,7 +888,7 @@ export function Settings({
             )}
           </form>
         </div>
-      </>
+      </div>
     );
   }
 }
@@ -906,25 +939,40 @@ function RemoteSettings({
           <span className="settings-title">Settings</span>
         </header>
       )}
-      <div className="settings-pane">
-        <div className="settings">
-          <p className="note">{REMOTE_NOTE}</p>
-          <dl>
-            <dt>xAI API key</dt>
-            <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
-            <dt>Grok sign-in</dt>
-            <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
-            <dt>Version</dt>
-            <dd>{settings.version}</dd>
-          </dl>
-          <h2>{SECTION_LABELS.defaults}</h2>
-          <Defaults settings={settings} readOnly />
-          <h2>{SECTION_LABELS.behavior}</h2>
-          <Behavior tray readOnly />
-          <h2>{SECTION_LABELS.privacy}</h2>
-          <Privacy readOnly />
-          <h2>{SECTION_LABELS.background}</h2>
-          <Background />
+      <div className="settings-body" data-single="true">
+        <div className="settings-pane">
+          <div className="settings">
+            <p className="note">{REMOTE_NOTE}</p>
+            <div className="settings-cards">
+              <section className="settings-group" aria-label={SECTION_LABELS.account}>
+                <h2>{SECTION_LABELS.account}</h2>
+                <dl>
+                  <dt>xAI API key</dt>
+                  <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
+                  <dt>Grok sign-in</dt>
+                  <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
+                  <dt>Version</dt>
+                  <dd>{settings.version}</dd>
+                </dl>
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.defaults}>
+                <h2>{SECTION_LABELS.defaults}</h2>
+                <Defaults settings={settings} readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.behavior}>
+                <h2>{SECTION_LABELS.behavior}</h2>
+                <Behavior tray readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.privacy}>
+                <h2>{SECTION_LABELS.privacy}</h2>
+                <Privacy readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.background}>
+                <h2>{SECTION_LABELS.background}</h2>
+                <Background />
+              </section>
+            </div>
+          </div>
         </div>
       </div>
     </PageShell>
@@ -938,13 +986,14 @@ const SETTING_ROW_SELECTORS = [
   "summary",
   ".chip-group",
   "form",
-  ".settings-group",
-  ".card",
   "li",
   "dt",
   "h2",
   "h3",
   "p",
+  // Whole cards last, so a jump prefers the heading or note it names.
+  ".settings-group",
+  ".card",
 ] as const;
 
 const FOCUSABLE_SELECTOR =
@@ -960,16 +1009,20 @@ function findSettingRow(
   for (const selector of SETTING_ROW_SELECTORS) {
     const candidates = container.querySelectorAll<HTMLElement>(selector);
     for (const el of candidates) {
+      // A loading note goes away, and would take the highlight and focus with it.
+      if (el.matches(".settings-loading")) continue;
       const normalized = (el.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
       const aria = (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim().toLowerCase();
       if (!normalized.includes(needle) && !aria.includes(needle)) continue;
 
       const highlight =
         selector === "label" ? (el.closest<HTMLElement>("form") ?? el) : el;
-      const focusTarget =
-        el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
-        highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
-        highlight;
+      // A card takes focus itself: on its first switch, a second Enter would flip it.
+      const focusTarget = el.matches(".settings-group, .card")
+        ? highlight
+        : (el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+          highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+          highlight);
       if (focusTarget === highlight && !focusTarget.hasAttribute("tabindex") && !focusTarget.matches(FOCUSABLE_SELECTOR)) {
         focusTarget.tabIndex = -1;
       }

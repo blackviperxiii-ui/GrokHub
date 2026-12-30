@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+import stylesCss from "./styles.css?raw";
 import { itemLine, UpdatesDrivers } from "./UpdatesDrivers";
 
 const PAGE: UpdatesPage = {
@@ -293,5 +294,38 @@ describe("Updates & Drivers", () => {
     expect(within(system).queryByText("pkg-7")).toBeNull();
     expect(within(system).queryByText("pkg-8")).toBeNull();
     expect(within(system).getByRole("button", { name: "Show all 8" })).toBeInTheDocument();
+  });
+
+  it("puts every kind in one card grid under the summary, its action on the card's bottom edge", async () => {
+    api.getUpdatesPage.mockResolvedValue({
+      ...PAGE,
+      groups: PAGE.groups.map((g) => (g.kind === "system" ? { ...g, offer: { ...g.offer!, held: "Waits for your game." } } : g)),
+    });
+    const { container } = render(
+      <>
+        <style>{stylesCss}</style>
+        <UpdatesDrivers />
+      </>,
+    );
+    const system = await screen.findByRole("generic", { name: "System" });
+    const grid = system.parentElement!;
+    expect(getComputedStyle(grid).display).toBe("grid");
+    expect(Array.from(grid.children, (el) => el.getAttribute("aria-label"))).toEqual(["Nyx Agent", "Steam games", "System"]);
+    expect(grid.contains(screen.getByRole("button", { name: "Check again" }))).toBe(false);
+    expect(getComputedStyle(system).flexDirection).toBe("column");
+    const foot = system.lastElementChild!;
+    expect(getComputedStyle(foot).marginTop).toBe("auto");
+    // The reason sits above its button, so buttons still line up across cards.
+    expect(foot.textContent).toBe("Waits for your game.Update system");
+    expect(container.querySelector(".wb-skel-card")).toBeNull();
+  });
+
+  it("holds the grid's place with blank cards while it checks", async () => {
+    let answer!: (page: UpdatesPage) => void;
+    api.getUpdatesPage.mockReturnValue(new Promise((done) => (answer = done)));
+    const { container } = render(<UpdatesDrivers />);
+    expect(container.querySelectorAll(".wb-skel-card")).toHaveLength(4);
+    await act(async () => answer(PAGE));
+    expect(container.querySelectorAll(".wb-skel-card")).toHaveLength(0);
   });
 });

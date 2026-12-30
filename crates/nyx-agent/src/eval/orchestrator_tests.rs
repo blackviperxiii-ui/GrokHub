@@ -16,7 +16,11 @@ fn fresh(name: &str) -> PathBuf {
 fn every_task_is_the_size_the_router_gives_its_ask() {
     let count = |size| tasks().iter().filter(|t| t.size == size).count();
     assert_eq!(
-        (count(TaskSize::Short), count(TaskSize::Medium), count(TaskSize::Long)),
+        (
+            count(TaskSize::Short),
+            count(TaskSize::Medium),
+            count(TaskSize::Long)
+        ),
         (4, 2, 3)
     );
     let mut seen = Vec::new();
@@ -24,7 +28,11 @@ fn every_task_is_the_size_the_router_gives_its_ask() {
         assert_eq!(ask_size(t.ask), t.size, "{}", t.id);
         for part in t.parts {
             assert!(super::super::coding::fixture(part).is_some(), "{part}");
-            assert!(t.ask.contains(&format!("src/{}.rs", module(part))), "{}", t.id);
+            assert!(
+                t.ask.contains(&format!("src/{}.rs", module(part))),
+                "{}",
+                t.id
+            );
             assert!(!seen.contains(part), "{part} is in two tasks");
             seen.push(*part);
         }
@@ -82,9 +90,18 @@ fn the_bar_wants_as_many_solves_and_a_cheaper_or_faster_result() {
     assert_eq!(decide(&off, &arm(3, 2, 400, 12_000), 3), Decision::Adopt);
     assert_eq!(decide(&off, &arm(3, 2, 900, 8_000), 3), Decision::Adopt);
     assert_eq!(decide(&off, &arm(3, 3, 900, 8_000), 3), Decision::Adopt);
-    assert!(matches!(decide(&off, &arm(3, 1, 100, 1_000), 3), Decision::Keep(_)));
-    assert!(matches!(decide(&off, &arm(3, 2, 900, 12_000), 3), Decision::Keep(_)));
-    assert!(matches!(decide(&off, &arm(3, 2, 400, 8_000), 2), Decision::Keep(_)));
+    assert!(matches!(
+        decide(&off, &arm(3, 1, 100, 1_000), 3),
+        Decision::Keep(_)
+    ));
+    assert!(matches!(
+        decide(&off, &arm(3, 2, 900, 12_000), 3),
+        Decision::Keep(_)
+    ));
+    assert!(matches!(
+        decide(&off, &arm(3, 2, 400, 8_000), 2),
+        Decision::Keep(_)
+    ));
     assert!(matches!(
         decide(&arm(3, 0, 0, 1), &arm(3, 0, 0, 1), 3),
         Decision::Keep(_)

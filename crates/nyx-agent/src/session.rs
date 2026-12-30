@@ -14,6 +14,8 @@ use std::sync::{Mutex, OnceLock};
 
 use nyx_core::chat_meta::{ReactionEntry, ReactionRow, ReplyRef};
 use nyx_core::cli_history::GrokSession;
+use nyx_core::wire::{Thought, ThoughtSource};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{CancelToken, ContentPart, InputItem, Usage};
@@ -70,7 +72,7 @@ enum Record {
     /// before the item after it. The thoughts of a turn that compacted as it
     /// ran sit just before that compaction and show before the turn's own
     /// items.
-    Thought(String),
+    Thought(Thought),
     /// Emoji reaction event on a message (`removed = true` removes that emoji).
     Reaction {
         entry: ReactionEntry,
@@ -94,6 +96,11 @@ enum Record {
     TurnOpen {
         at: u64,
     },
+    /// A background run's result was saved with this record, in the same atomic replacement.
+    BackgroundDelivery(String),
+    /// Ids of saved tool calls that failed: the output's text alone doesn't
+    /// say. For the chat view only, after the turn it is about.
+    FailedCalls(Vec<String>),
 }
 
 /// What produced an assistant message: ids only.
@@ -115,7 +122,7 @@ pub struct TurnOrigin {
 pub struct TurnThought {
     pub calls: usize,
     pub texts: usize,
-    pub text: String,
+    pub thought: Thought,
 }
 
 /// A turn's tool calls and runs of reply text counted as its events stream,
@@ -131,6 +138,8 @@ pub(crate) struct ThoughtMarks {
     /// A draft just became a thought: new thinking starts its own.
     sealed: bool,
     pub(crate) thoughts: Vec<TurnThought>,
+    /// Ids of the calls that ended in a failure, for [`note_failed_calls`].
+    pub(crate) failed: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -162,25 +171,32 @@ impl ThoughtMarks {
         fresh
     }
 
-    pub(crate) fn thought(&mut self, delta: &str) {
+    pub(crate) fn thought(&mut self, delta: &Thought) {
         self.in_text = false;
         let (calls, texts) = (self.calls.len(), self.texts);
         match self.thoughts.last_mut() {
-            Some(last) if !self.sealed && (last.calls, last.texts) == (calls, texts) => {
-                last.text.push_str(delta)
+            Some(last)
+                if !self.sealed
+                    && (last.calls, last.texts, last.thought.source)
+                        == (calls, texts, delta.source) =>
+            {
+                last.thought.text.push_str(&delta.text)
             }
             _ => self.thoughts.push(TurnThought {
                 calls,
                 texts,
-                text: delta.to_string(),
+                thought: delta.clone(),
             }),
         }
         self.sealed = false;
     }
 
     /// A tool card; true the first time its id shows.
-    pub(crate) fn tool(&mut self, id: &str) -> bool {
+    pub(crate) fn tool(&mut self, id: &str, status: &str) -> bool {
         self.in_text = false;
+        if status == "failed" && !self.failed.iter().any(|f| f == id) {
+            self.failed.push(id.to_string());
+        }
         self.calls.insert(id.to_string())
     }
 
@@ -206,7 +222,7 @@ impl ThoughtMarks {
                 TurnThought {
                     calls: run.calls,
                     texts: run.texts,
-                    text: run.text,
+                    thought: run.text.into(),
                 },
             );
         }
@@ -220,7 +236,7 @@ impl ThoughtMarks {
             }
             crate::LoopEvent::Thought(delta) => self.thought(delta),
             crate::LoopEvent::Tool { id, .. } => {
-                self.tool(id);
+                self.tool(id, "");
             }
             crate::LoopEvent::DraftDropped => self.draft_dropped(),
             crate::LoopEvent::Meter { .. } => self.end_step(),
@@ -276,7 +292,7 @@ pub(crate) fn thoughts_after(saved: &[InputItem], thoughts: &[TurnThought]) -> V
         .map(|t| TurnThought {
             calls: t.calls.saturating_sub(calls),
             texts: t.texts.saturating_sub(texts),
-            text: t.text.clone(),
+            thought: t.thought.clone(),
         })
         .collect()
 }
@@ -298,6 +314,8 @@ const REACTION_RECORD: &str = "reaction";
 const REPLY_LINK_RECORD: &str = "reply_link";
 const TURN_ROUTE_RECORD: &str = "turn_route";
 const TURN_OPEN_RECORD: &str = "turn_open";
+const BACKGROUND_DELIVERY_RECORD: &str = "background_delivery";
+const FAILED_CALLS_RECORD: &str = "failed_calls";
 
 /// Shown in the chat when a turn was mid-save and the process died.
 pub const INTERRUPTED_HERE: &str = "Interrupted here";
@@ -732,6 +750,102 @@ pub fn load_session(id: &str) -> Result<SessionInfo, String> {
     load_locked(id)
 }
 
+/// Create the originating chat when `/bg` is its first command, so the chat
+/// can be reopened and a later deletion can be told apart from a new chat.
+pub fn ensure_background_chat(id: &str, cwd: &str, model: &str, title: &str) -> Result<(), String> {
+    let id = safe_id(id)?;
+    if tombstoned(id) {
+        return Err("This chat was deleted.".into());
+    }
+    touch(id, cwd, model)?;
+    note_title(id, title)?;
+    bump_history();
+    Ok(())
+}
+
+/// What saving a background result did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundSave {
+    Saved,
+    AlreadySaved,
+    ChatDeleted,
+}
+
+/// Save a background result into its chat at most once. The message and its
+/// delivery key go into one write.
+pub fn record_background_result(id: &str, key: &str, text: &str) -> Result<BackgroundSave, String> {
+    let id = safe_id(id)?.to_string();
+    let path = session_file(&id)?;
+    let _lock = file_lock();
+    if tombstoned(&id) || !path.is_file() {
+        return Ok(BackgroundSave::ChatDeleted);
+    }
+    let info = load_locked(&id)?;
+    if info
+        .records
+        .iter()
+        .any(|r| matches!(r, Record::BackgroundDelivery(k) if k == key))
+    {
+        return Ok(BackgroundSave::AlreadySaved);
+    }
+    let item = InputItem::Message {
+        role: "assistant".into(),
+        content: vec![ContentPart::InputText(text.to_string())],
+    };
+    // Replace the whole file so a crash keeps either all three records or none.
+    let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    for value in [
+        record_json(&Record::Item(redact_reply(&id, &item))),
+        usage_json(&Usage::default(), "", Some(nyx_core::now_ms())),
+        record_json(&Record::BackgroundDelivery(key.to_string())),
+    ] {
+        push_line(&mut bytes, &value)?;
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "session path has no parent".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session.jsonl");
+    let tmp = parent.join(format!(".{name}.background.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.set_permissions(permissions)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| err.to_string())?;
+    bump_history();
+    Ok(BackgroundSave::Saved)
+}
+
 /// [`load_session`] for a caller that holds [`file_lock`].
 fn load_locked(id: &str) -> Result<SessionInfo, String> {
     let path = session_file(id)?;
@@ -811,6 +925,18 @@ pub(crate) fn record_turn_with(
     let _ = take_typed_ask(&id);
     bump_history();
     Ok(())
+}
+
+/// Save which of the turn's calls failed, after its items.
+pub(crate) fn note_failed_calls(id: &str, failed: &[String]) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let record = Record::FailedCalls(failed.to_vec());
+    append_lines(
+        safe_id(id)?,
+        format!("{}\n", record_json(&record)).as_bytes(),
+    )
 }
 
 /// Append turn items mid-run without a usage line. When `open` is true, also
@@ -948,7 +1074,7 @@ fn with_thoughts(id: &str, items: &[InputItem], thoughts: &[TurnThought]) -> Vec
         let (call, text) = counted(item);
         if call || text {
             while let Some(thought) = thoughts.next_if(|t| t.calls <= calls && t.texts <= texts) {
-                out.extend(thought_record(id, &thought.text));
+                out.extend(thought_record(id, &thought.thought));
             }
         }
         calls += usize::from(call);
@@ -956,14 +1082,17 @@ fn with_thoughts(id: &str, items: &[InputItem], thoughts: &[TurnThought]) -> Vec
         out.push(Record::Item(redact_reply(id, item)));
     }
     for thought in thoughts {
-        out.extend(thought_record(id, &thought.text));
+        out.extend(thought_record(id, &thought.thought));
     }
     out
 }
 
-fn thought_record(id: &str, text: &str) -> Option<Record> {
-    let text = crate::held::redact(id, text);
-    (!text.trim().is_empty()).then_some(Record::Thought(text))
+fn thought_record(id: &str, thought: &Thought) -> Option<Record> {
+    let thought = Thought {
+        text: crate::held::redact(id, &thought.text),
+        source: thought.source,
+    };
+    (!thought.is_blank()).then_some(Record::Thought(thought))
 }
 
 /// An assistant message, a tool call's arguments and a tool's output with
@@ -1042,7 +1171,7 @@ pub fn record_compacted_turn(
     } else {
         thoughts
             .iter()
-            .filter_map(|t| thought_record(id, &t.text))
+            .filter_map(|t| thought_record(id, &t.thought))
             .collect()
     };
     write_compaction(
@@ -1419,6 +1548,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     crate::session_tools::forget_session(&id);
     crate::held::forget_session(&id);
     crate::lead::set_lead_session(&id, false);
+    crate::free_response_cache::forget_chat(&crate::perm::app_config_dir(), &id);
     bump_history();
     Ok(())
 }
@@ -1700,7 +1830,9 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     out
@@ -1726,10 +1858,15 @@ fn reply_thoughts(records: &[Record], ask: Option<Slot>, reply: &[Slot]) -> Vec<
             .iter()
             .position(usage)
             .map_or(records.len(), |u| last + u);
-        from..end
+        // Which of its calls failed is saved right after its usage.
+        from..records.len().min(end + 2)
     };
     range
-        .filter(|&i| matches!(records[i], Record::Thought(_)))
+        .filter(|&i| match &records[i] {
+            Record::Thought(_) => true,
+            Record::FailedCalls(_) => matches!(reply.first(), Some(Slot::Top(_))),
+            _ => false,
+        })
         .map(Slot::Top)
         .collect()
 }
@@ -1866,7 +2003,9 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     Ok(out)
@@ -1937,7 +2076,9 @@ fn replay(records: &[Record]) -> Replay {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -2110,21 +2251,59 @@ pub fn compacted_messages(info: &SessionInfo) -> usize {
 }
 
 fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
+    shown_rows(info)
+        .into_iter()
+        .filter_map(|row| match row {
+            ShownRow::Message { role, text } => Some((role.to_string(), text)),
+            ShownRow::Thought(thought) => {
+                (thoughts && !thought.is_redacted()).then(|| ("thought".into(), thought.text))
+            }
+            ShownRow::Call {
+                name, arguments, ..
+            } => tools.then(|| ("assistant".into(), format!("Tool {name}\n{arguments}"))),
+            ShownRow::Output { output, .. } => {
+                tools.then(|| ("assistant".into(), format!("Tool result\n{output}")))
+            }
+        })
+        .collect()
+}
+
+/// One thing the chat view shows of a saved turn, in the order it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShownRow {
+    /// `role` is `user` or `assistant`.
+    Message {
+        role: &'static str,
+        text: String,
+    },
+    Thought(Thought),
+    Call {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    Output {
+        call_id: String,
+        output: String,
+        failed: bool,
+    },
+}
+
+/// The saved chat as its view replays it: messages, thoughts, and each tool
+/// call and result where it ran.
+pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
+    let mut rows = Vec::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
                 let text = visible_text(role, content);
-                if text.trim().is_empty() {
-                    continue;
-                }
                 let role = if role == "assistant" {
                     "assistant"
                 } else {
                     "user"
                 };
                 // Harness steering and discarded stubs stay model-only.
-                if nyx_core::hide_from_transcript(role, &text) {
+                if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
                     continue;
                 }
                 let text = if role == "assistant" {
@@ -2132,27 +2311,52 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
                 } else {
                     text
                 };
-                if text.trim().is_empty() {
-                    continue;
+                if !text.trim().is_empty() {
+                    rows.push(ShownRow::Message { role, text });
                 }
-                pairs.push((role.to_string(), text));
             }
             Record::Item(InputItem::FunctionCall {
-                name, arguments, ..
-            }) if tools => {
-                pairs.push(("assistant".into(), format!("Tool {name}\n{arguments}")));
+                call_id,
+                name,
+                arguments,
+            }) => rows.push(ShownRow::Call {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            }),
+            Record::Item(InputItem::FunctionCallOutput { call_id, output }) => {
+                rows.push(ShownRow::Output {
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                    failed: false,
+                });
             }
-            Record::Item(InputItem::FunctionCallOutput { output, .. }) if tools => {
-                pairs.push(("assistant".into(), format!("Tool result\n{output}")));
+            Record::Thought(thought) => rows.push(ShownRow::Thought(thought.clone())),
+            Record::FailedCalls(ids) => {
+                for id in ids {
+                    // The newest result with this id: some models number
+                    // their calls from one again each turn.
+                    let result = rows.iter_mut().rev().find_map(|row| match row {
+                        ShownRow::Output {
+                            call_id, failed, ..
+                        } if call_id == id => Some(failed),
+                        _ => None,
+                    });
+                    if let Some(failed) = result {
+                        *failed = true;
+                    }
+                }
             }
-            Record::Thought(text) if thoughts => pairs.push(("thought".into(), text.clone())),
             _ => {}
         }
     }
     if turn_was_interrupted(info) {
-        pairs.push(("assistant".into(), INTERRUPTED_HERE.into()));
+        rows.push(ShownRow::Message {
+            role: "assistant",
+            text: INTERRUPTED_HERE.into(),
+        });
     }
-    pairs
+    rows
 }
 
 /// A message as the person saw it: a user turn loses the `<cabin-volatile>`
@@ -2537,7 +2741,13 @@ fn parse_record(value: &Value) -> Option<Record> {
             let folded = count("folded");
             Some(Record::Compaction { items, own, folded })
         }
-        THOUGHT_RECORD => Some(Record::Thought(string_field(value, "text"))),
+        THOUGHT_RECORD => Some(Record::Thought(Thought {
+            text: string_field(value, "text"),
+            // One this version doesn't know shows as plain thinking.
+            source: value
+                .get("source")
+                .and_then(|source| ThoughtSource::deserialize(source).ok()),
+        })),
         REACTION_RECORD => Some(Record::Reaction {
             entry: ReactionEntry {
                 message_id: string_field(value, "messageId"),
@@ -2576,6 +2786,15 @@ fn parse_record(value: &Value) -> Option<Record> {
                 arm: opt_string_field(value, "arm"),
             },
         }),
+        FAILED_CALLS_RECORD => Some(Record::FailedCalls(
+            value
+                .get("callIds")?
+                .as_array()?
+                .iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect(),
+        )),
+        BACKGROUND_DELIVERY_RECORD => Some(Record::BackgroundDelivery(string_field(value, "key"))),
         TURN_OPEN_RECORD => Some(Record::TurnOpen {
             at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
         }),
@@ -2593,7 +2812,9 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2628,6 +2849,8 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
                             | Record::TurnOpen { .. }
+                            | Record::BackgroundDelivery(_)
+                            | Record::FailedCalls(_)
                     )
                 });
                 let first_own = items.len() - own;
@@ -2665,7 +2888,13 @@ fn record_json(record: &Record) -> Value {
         Record::Item(item) => item_json(item),
         Record::Usage { usage, meter, at } => usage_json(usage, meter, *at),
         Record::Compaction { items, own, folded } => compaction_json(items, (*own, *folded)),
-        Record::Thought(text) => json!({"type": THOUGHT_RECORD, "text": text}),
+        Record::Thought(thought) => {
+            let mut v = json!({"type": THOUGHT_RECORD, "text": thought.text});
+            if let Some(source) = thought.source {
+                v["source"] = json!(source);
+            }
+            v
+        }
         Record::Reaction { entry, removed } => {
             let mut v = json!({
                 "type": REACTION_RECORD,
@@ -2710,6 +2939,8 @@ fn record_json(record: &Record) -> Value {
             v
         }
         Record::TurnOpen { at } => json!({"type": TURN_OPEN_RECORD, "at": at}),
+        Record::FailedCalls(ids) => json!({"type": FAILED_CALLS_RECORD, "callIds": ids}),
+        Record::BackgroundDelivery(key) => json!({"type": BACKGROUND_DELIVERY_RECORD, "key": key}),
     }
 }
 
@@ -3028,6 +3259,54 @@ mod tests {
         assert_eq!(user_turn_times(&load_session(id).unwrap()), vec![None]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn background_delivery_replaces_the_chat_atomically_and_retries_once() {
+        use std::io::Read;
+        let (_dir, _guard) = isolated("background-atomic");
+        let id = "native-background-atomic";
+        ensure_background_chat(id, "/work", "grok-4.7", "Chat").unwrap();
+        let file = session_file(id).unwrap();
+        let before = fs::read(&file).unwrap();
+        let tmp = file.parent().unwrap().join(format!(
+            ".{}.background.tmp",
+            file.file_name().unwrap().to_str().unwrap()
+        ));
+
+        // A failed write leaves the chat untouched.
+        fs::create_dir(&tmp).unwrap();
+        assert!(record_background_result(id, "bg-key", "Ferry at seven.").is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir(&tmp).unwrap();
+
+        // A crash while writing the replacement leaves only a partial temp file.
+        fs::write(&tmp, b"partial replacement").unwrap();
+        let mut original = fs::File::open(&file).unwrap();
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::Saved
+        );
+        let mut old_contents = Vec::new();
+        original.read_to_end(&mut old_contents).unwrap();
+        assert_eq!(old_contents, before);
+        assert!(!tmp.exists());
+
+        let info = load_session(id).unwrap();
+        assert_eq!(
+            info.records
+                .iter()
+                .filter(|r| matches!(r, Record::BackgroundDelivery(k) if k == "bg-key"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::AlreadySaved
+        );
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after.matches("Ferry at seven.").count(), 1);
+    }
+
     #[test]
     fn compacted_messages_counts_what_compaction_hid() {
         let (_dir, _guard) = isolated("compacted");
@@ -3245,7 +3524,7 @@ mod tests {
         TurnThought {
             calls,
             texts,
-            text: text.into(),
+            thought: text.into(),
         }
     }
 
@@ -3287,7 +3566,7 @@ mod tests {
         marks.text("with that.");
         marks.end_step();
         marks.draft_dropped();
-        marks.thought("Answer it here.");
+        marks.thought(&"Answer it here.".into());
         marks.text("Sure: 42.");
         // A failed draft leaves its stub in the history, which is no reply.
         marks.end_step();
@@ -3300,7 +3579,7 @@ mod tests {
             user("note: check it"),
             assistant("Checked: 42."),
         ];
-        marks.thought("Check it first.");
+        marks.thought(&"Check it first.".into());
         marks.text("Checked: 42.");
         record_turn_with(
             id,
@@ -3326,6 +3605,79 @@ mod tests {
                 ("assistant", "Checked: 42."),
             ])
         );
+    }
+
+    /// Lines from before sources were kept, and from a newer app with one this
+    /// version doesn't know, still show as plain thinking.
+    #[test]
+    fn a_saved_thought_line_reads_back_with_the_source_it_names() {
+        let read = |line: Value| match parse_record(&line) {
+            Some(Record::Thought(thought)) => thought,
+            other => panic!("{other:?}"),
+        };
+        for (line, thought) in [
+            (json!({"type": "thought", "text": "a"}), "a".into()),
+            (
+                json!({"type": "thought", "text": "a", "source": "summary"}),
+                Thought::summary("a"),
+            ),
+            (
+                json!({"type": "thought", "text": "", "source": "redacted"}),
+                Thought::redacted(),
+            ),
+        ] {
+            assert_eq!(read(line.clone()), thought);
+            assert_eq!(record_json(&Record::Thought(thought)), line);
+        }
+        assert_eq!(
+            read(json!({"type": "thought", "text": "a", "source": "later"})),
+            "a".into()
+        );
+    }
+
+    #[test]
+    fn a_failed_call_reads_as_failed_after_a_reload_and_a_reused_id_marks_only_the_newest() {
+        let (_dir, _guard) = isolated("failed-calls");
+        let id = "native-failed-calls";
+        let turn = |ask: &str| {
+            let [call, output] = read_call("c1");
+            let items = [user(ask), call, output, assistant("Done.")];
+            record_turn_with(id, "/work", "m", &items, &[], &Usage::default(), "", ask).unwrap();
+        };
+        turn("first");
+        turn("second");
+        let mut marks = ThoughtMarks::default();
+        marks.tool("c1", "failed");
+        marks.tool("c2", "completed");
+        assert_eq!(marks.failed, ["c1"]);
+        note_failed_calls(id, &marks.failed).unwrap();
+        let info = load_session(id).unwrap();
+        let failed: Vec<bool> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Output { failed, .. } => Some(failed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [false, true]);
+        assert!(
+            !format!("{:?}", info.input()).contains("failed_calls"),
+            "the mark is for the view, not the model"
+        );
+        // Forgetting the failed reply takes its mark, or the older one gets it.
+        assert_eq!(
+            forget_message(
+                id,
+                Forget::Reply {
+                    ask: Some(("second", 0))
+                }
+            )
+            .unwrap(),
+            Forgotten::Removed
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let failed = |row: &ShownRow| matches!(row, ShownRow::Output { failed: true, .. });
+        assert!(!rows.iter().any(failed), "{rows:?}");
     }
 
     #[test]
@@ -5215,7 +5567,10 @@ mod tests {
         assert_eq!(delete_session("shell-linked"), Ok(()));
 
         assert!(!session_file("shell-linked").unwrap().exists());
-        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
         let _ = fs::remove_dir_all(&cfg);
     }
 

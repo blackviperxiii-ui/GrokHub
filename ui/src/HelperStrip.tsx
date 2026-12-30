@@ -10,6 +10,7 @@ import {
   type QueueTask,
   type TaskDetail,
 } from "./api";
+import { usePoll } from "./features/poll/usePoll";
 
 /** Helpers of this chat: a task with a model is a helper, live or ended. */
 function chatHelpers(tasks: QueueTask[]): QueueTask[] {
@@ -139,11 +140,7 @@ function ChatHelperStrip({ conversationId }: { conversationId: string }) {
     };
   }, [conversationId, loadQueue]);
 
-  useEffect(() => {
-    if (!helpers.some((task) => task.live)) return;
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [helpers]);
+  usePoll(() => setNow(Date.now()), { intervalMs: 1000, enabled: helpers.some((task) => task.live) });
 
   const fetchDetail = useCallback(
     (id: string) => {

@@ -1096,6 +1096,9 @@ fn tool_subjects(name: &str) -> Vec<String> {
         "read_file" => &["Read"],
         "search_replace" => &["Edit", "Write", "MultiEdit"],
         "write" => &["Write", "Edit"],
+        "multi_edit" => &["MultiEdit", "Edit", "Write"],
+        "apply_patch" => &["Edit", "Write", "MultiEdit"],
+        "delete_file" | "rename_path" => &["Edit", "Write"],
         "grep" => &["Grep"],
         "list_dir" => &["ListDir", "Glob"],
         "glob" => &["Glob", "ListDir"],
@@ -1417,6 +1420,40 @@ fn credential_name(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::gate::Decision;
+
+    #[test]
+    fn claude_matchers_reach_every_file_change_tool() {
+        let hook = |matcher: &str| Loaded {
+            event: "PreToolUse".into(),
+            matcher: matcher.into(),
+            command: String::new(),
+            kind: Kind::Command,
+            timeout: Duration::from_secs(1),
+            origin: HookOrigin::Project,
+            path: PathBuf::new(),
+            source_dir: PathBuf::new(),
+            env: Vec::new(),
+        };
+        let hits = |matcher: &str, name: &str| {
+            let subjects = tool_subjects(name);
+            let subjects: Vec<&str> = subjects.iter().map(String::as_str).collect();
+            matcher_ok(&hook(matcher), "PreToolUse", &subjects)
+        };
+        for name in [
+            "write",
+            "search_replace",
+            "multi_edit",
+            "apply_patch",
+            "delete_file",
+            "rename_path",
+        ] {
+            assert!(hits("^(Edit|Write)$", name), "{name}");
+            assert!(hits(&format!("^{name}$"), name), "{name}");
+            assert!(!hits("^Bash$", name), "{name}");
+        }
+        assert!(hits("^MultiEdit$", "multi_edit"));
+        assert!(!hits("^MultiEdit$", "delete_file"));
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

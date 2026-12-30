@@ -277,23 +277,38 @@
   gap: var(--space-24);
 }
 
-.settings-page.page-shell .settings-body[data-single="true"] {
-  flex-direction: column;
-  gap: var(--space-8);
-}
-
 .settings-page.page-shell .settings-pane {
-  padding-right: var(--space-12);
+  padding-right: 0;
   padding-bottom: var(--space-32);
 }
 
-.settings-page.page-shell .settings-body[data-single="true"] > .settings-pane {
-  padding-right: 0;
+/* The body scrolls, not the pane, so the scrollbar stays on the window's edge
+   while the section nav holds still beside the settings. */
+.settings-page.page-shell .settings-body {
+  margin-right: calc(-1 * var(--page-bleed, 0px));
+  padding-right: var(--page-bleed, 0px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+@container page (min-width: 721px) {
+  .settings-page.page-shell .settings-body > .settings-pane {
+    min-height: min-content;
+    height: max-content;
+    overflow: visible;
+  }
+
+  .settings-page.page-shell .settings-body > .settings-side {
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    height: 100%;
+  }
 }
 
 .settings-page.page-shell .settings-head {
   position: static;
-  max-width: min(100%, 640px);
   margin-bottom: var(--space-12);
   padding: var(--space-4) 0 0;
   background: transparent;
@@ -309,10 +324,10 @@
 }
 
 .settings-page.page-shell .settings-side {
-  width: clamp(180px, 14rem, 240px);
-  padding-left: var(--space-16);
-  padding-right: var(--space-4);
-  border-left: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
+  width: clamp(200px, 18cqi, 260px);
+  padding-left: 0;
+  padding-right: var(--space-16);
+  border-right: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
   overflow-x: hidden;
   overflow-wrap: anywhere;
 }
@@ -392,41 +407,14 @@
   }
 }
 
-.settings-page.page-shell .settings-side[data-single="true"] {
-  order: -1;
-  flex: none;
-  width: auto;
-  padding-left: 0;
-  padding-right: 0;
-  border-left: 0;
-  overflow: visible;
-}
-
 .settings-page.page-shell .settings-side[data-single="true"] h2 {
   display: none;
 }
 
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav {
-  flex-direction: row;
-  flex-wrap: wrap;
-}
-
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button,
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"] {
-  min-height: 28px;
-  padding: var(--space-4) var(--space-8);
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--font-caption);
-  box-shadow: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
-    background: transparent;
-    color: var(--muted);
-    box-shadow: none;
+/* Stacked above the page, a lone section's row would only repeat its title. */
+@container page (max-width: 720px) {
+  .settings-page.page-shell .settings-side[data-single="true"] {
+    display: none;
   }
 }
 
@@ -434,43 +422,17 @@
    2. Settings content rhythm, section breaks, forms, and controls
    ------------------------------------------------------------------------- */
 
-.settings {
-  gap: var(--space-24);
-  max-width: min(100%, 640px);
-}
-
-.settings > :is(
-  .settings-group,
-  .grok-sign-in,
-  .key,
-  .appearance,
-  .behavior,
-  .privacy,
-  .ai-models,
-  .updates,
-  form,
-  [role="group"]
-) + :is(
-  .settings-group,
-  .grok-sign-in,
-  .key,
-  .appearance,
-  .behavior,
-  .privacy,
-  .ai-models,
-  .updates,
-  form,
-  [role="group"]
-) {
-  padding-top: var(--space-24);
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
+.settings,
+.settings :has(> .settings-cards) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
 }
 
 .settings .settings-group,
 .settings .grok-sign-in,
 .settings .key,
 .settings .appearance,
-.settings .behavior,
 .settings .privacy,
 .settings .updates,
 .settings form {
@@ -487,6 +449,106 @@
 .settings .settings-group,
 .settings form {
   align-items: flex-start;
+}
+
+/* Every section's groups share one grid of equal cards: as many columns as fit,
+   stretched to fill the row. Notes and disclosures that span the page sit
+   outside it, because a spanning child would hold empty columns open. */
+.settings-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(340px, 26cqi, 560px)), 1fr));
+  gap: var(--space-16);
+  width: 100%;
+  min-width: 0;
+  max-width: 1360px;
+}
+
+/* One or two cards stop at a readable width. Three or more fill the page. */
+.settings-cards:has(> :nth-child(3)),
+.settings-cards:has(> .playbooks) {
+  max-width: none;
+}
+
+.settings .settings-cards > * {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.settings .settings-cards input[type="file"] {
+  max-width: 100%;
+}
+
+/* A card whose content has nothing to show yet draws no empty box. */
+.settings .settings-cards > :empty {
+  display: none;
+}
+
+/* A long label wraps before it squeezes its value. On a phone they stack. */
+@media (min-width: 481px) {
+  .settings .settings-cards dl {
+    grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  }
+}
+
+/* Chat cards hug the left at 80%; here they fill their column. */
+.settings .settings-cards .card {
+  align-self: stretch;
+  max-width: 100%;
+}
+
+.settings .settings-cards > * > button {
+  align-self: flex-start;
+}
+
+.settings .settings-cards :is(h2, h3, .card-title):first-child {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+}
+
+/* Short cards that share a column beside a tall one, each at its own height. */
+.settings .settings-cards > .settings-stack {
+  gap: var(--space-16);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings .settings-stack > * {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  width: 100%;
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.settings .settings-cards > details {
+  align-self: start;
+}
+
+/* A panel inside a card reads as a card in a card, so it drops its frame. */
+.settings .settings-cards :is(.local-running, .pulse-auto-item) {
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .settings .note,
@@ -508,13 +570,6 @@
   font-weight: 600;
   color: var(--text);
   margin: var(--space-8) 0 0;
-}
-
-.settings .behavior > h2,
-.settings .privacy > h2 {
-  margin-top: var(--space-8);
-  padding-top: var(--space-24);
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
 }
 
 .settings-empty-state {
@@ -882,8 +937,6 @@ span.profile-avatar {
 .local-ai {
   gap: var(--space-24);
   width: 100%;
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-  padding-top: var(--space-24);
 }
 
 .local-empty-state {
@@ -1094,6 +1147,19 @@ span.profile-avatar {
   flex-direction: column;
   gap: var(--space-16);
   width: 100%;
+}
+
+/* Four cards: one, two or four across, so none is left alone on a row. */
+@container (min-width: 720px) {
+  .settings .ai-models > .settings-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1880px) {
+  .settings .ai-models > .settings-cards {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .ai-models h3 {
@@ -1716,7 +1782,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .share-address {
   margin: 0;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: ui-monospace, monospace;
   overflow-wrap: anywhere;
 }
 
@@ -1746,7 +1812,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .nearby-share-address {
   color: var(--muted);
-  font-size: var(--font-small, 0.85em);
+  font-size: var(--font-caption);
 }
 
 .nearby-empty {
@@ -1771,46 +1837,6 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 .device-glance:focus-visible {
   outline: 2px solid var(--red);
   outline-offset: 2px;
-}
-
-/* -------------------------------------------------------------------------
-   6. BudgetCard
-   ------------------------------------------------------------------------- */
-
-.goal-ask.budget-card {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-8) var(--space-12);
-  padding: var(--space-12) var(--space-16);
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
-  background: var(--panel);
-  box-shadow: var(--elev-1);
-}
-
-.budget-card-copy {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  flex: 1 1 260px;
-  min-width: 0;
-}
-
-.budget-card-eyebrow {
-  font-family: var(--font-family-display);
-  font-size: var(--font-badge);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
-  color: var(--warn-text);
-}
-
-.budget-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-8);
 }
 
 /* -------------------------------------------------------------------------
@@ -1897,10 +1923,6 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 }
 
 @container page (max-width: 720px) {
-  .settings-page.page-shell {
-    overflow-y: auto;
-  }
-
   .settings-page.page-shell .settings-tabs {
     flex-wrap: wrap;
     overflow-x: visible;
@@ -1912,7 +1934,6 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   .settings-page.page-shell .settings-body {
     flex-direction: column;
     gap: var(--space-12);
-    flex: none;
   }
 
   .settings-page.page-shell .settings-pane {
@@ -1923,12 +1944,12 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
   .settings-page.page-shell .settings-side {
     display: block;
-    order: -1;
     width: auto;
     padding-left: 0;
     padding-right: 0;
-    border-left: 0;
-    overflow-x: hidden;
+    border-right: 0;
+    overflow: visible;
+    position: static;
   }
 
   .settings-page.page-shell .settings-side h2 {
@@ -2466,19 +2487,58 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   padding: var(--space-8) var(--space-32) var(--space-8) var(--space-12);
 }
 
-.settings-page.page-shell .persona-overview {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-8);
-  width: 100%;
+.settings-page.page-shell .settings-pane:has(.personality) > :is(.settings-head, .settings) {
   box-sizing: border-box;
-  padding: var(--space-16);
+  padding-inline: max(0px, (100% - 1600px) / 2);
 }
 
-.settings-page.page-shell .persona-overview p,
-.settings-page.page-shell .persona-overview h3 {
-  margin: 0;
+.personality {
+  container: personality / inline-size;
+}
+
+.settings .personality > .settings-cards {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: none;
+}
+
+@container personality (min-width: 1100px) {
+  .settings .personality > .settings-cards {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+}
+
+.settings .settings-cards > .persona-overview {
+  flex-flow: row wrap;
+  align-items: flex-start;
+  align-content: flex-start;
+  gap: var(--space-24);
+}
+
+.persona-thumb {
+  display: block;
+  flex: 0 1 clamp(180px, 24cqi, 420px);
+  min-width: 0;
+  height: auto;
+  aspect-ratio: 1;
+  object-fit: cover;
+  object-position: center 20%;
+  border-radius: var(--radius-md);
+}
+
+.persona-about {
+  flex: 1 1 300px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.persona-about > .card-buttons {
+  margin-top: var(--space-4);
+}
+
+.persona-about > .card-buttons:empty {
+  display: none;
 }
 
 :root[data-theme="light"] .settings-page.page-shell .persona-overview,

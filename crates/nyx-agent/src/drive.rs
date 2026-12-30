@@ -10,13 +10,19 @@
 //! item to done on its say-so. Swapping in new items without finishing any
 //! counts as a re-plan, the same as stopping with nothing new.
 
-use crate::checkpoint::Gaps;
+use crate::brain::Brief;
+use crate::checkpoint::{Dropped, Gaps};
 use crate::session_tools::TodoItem;
 
 /// Re-plans in a row (a stop with no new tool result and the same open items,
 /// or new items added with none finished) before the run ends with the open
 /// items named as blocked.
 pub const STALL_LIMIT: u32 = 3;
+
+/// Times one run is sent back over what its Brief asks of it (done items, a
+/// findings card), counted however much tool work follows each one, so a
+/// list that does not fit the ask cannot hold the run open.
+pub const RUBRIC_LIMIT: u32 = 3;
 
 /// Tools that change the checklist or the session, not the task.
 const SESSION_TOOLS: &[&str] = &[
@@ -57,6 +63,13 @@ pub struct Drive {
     /// The person said go on ("continue"): the checklist the earlier run
     /// left open is this run's work, so it drives from the first stop.
     resumed: bool,
+    /// Sends over the Brief so far, against [`RUBRIC_LIMIT`].
+    rubric_pushes: u32,
+    /// Done items the run dropped by cancelling them.
+    dropped: Dropped,
+    /// Rows already cancelled when the first reminder about the Brief went
+    /// out; `None` before any.
+    cancelled_before: Option<Vec<(String, String)>>,
 }
 
 impl Drive {
@@ -74,6 +87,9 @@ impl Drive {
             unresolved_at: Vec::new(),
             resolved: Vec::new(),
             resumed: false,
+            rubric_pushes: 0,
+            dropped: Dropped::default(),
+            cancelled_before: None,
         }
     }
 
@@ -90,6 +106,61 @@ impl Drive {
     /// The run hasn't changed the list it found, and wasn't told to go on with it.
     fn untouched(&self, now: &[TodoItem]) -> bool {
         !self.resumed && now == self.start.as_slice()
+    }
+
+    /// Notes the Brief's done items this run cancelled. `reply` is the
+    /// reply being checked, or empty mid-run.
+    pub fn note_cancelled(&mut self, brief: Option<&Brief>, now: &[TodoItem], reply: &str) {
+        if self.dropped.all {
+            return;
+        }
+        let is_new = |t: &TodoItem| {
+            t.status == "cancelled"
+                && t.order.is_none()
+                && t.worker.is_none()
+                && !self
+                    .start
+                    .iter()
+                    .any(|s| s.status == "cancelled" && s.id == t.id && s.content == t.content)
+        };
+        let cancelled: Vec<&TodoItem> = now.iter().filter(|t| is_new(t)).collect();
+        let reminded = self.cancelled_before.as_ref().is_some_and(|before| {
+            cancelled.iter().any(|t| {
+                !before
+                    .iter()
+                    .any(|(id, content)| *id == t.id && *content == t.content)
+            })
+        });
+        self.dropped = Dropped::of(brief, &cancelled, reply, reminded);
+    }
+
+    /// The done items this run dropped.
+    pub fn dropped(&self) -> &Dropped {
+        &self.dropped
+    }
+
+    /// Takes what the run dropped off what it still owes.
+    pub fn settle(&self, gaps: &mut Gaps) {
+        gaps.uncovered.retain(|item| !self.dropped.covers(item));
+        if self.dropped.all {
+            gaps.findings = false;
+        }
+    }
+
+    /// Whether a reminder about the Brief has gone out this run.
+    pub fn rubric_pressed(&self) -> bool {
+        self.cancelled_before.is_some()
+    }
+
+    /// Notes a send-back over the Brief's done list, so rows cancelled after
+    /// it read as an answer to that list.
+    pub fn remind(&mut self, now: &[TodoItem]) {
+        self.cancelled_before.get_or_insert_with(|| {
+            now.iter()
+                .filter(|t| t.status == "cancelled")
+                .map(|t| (t.id.clone(), t.content.clone()))
+                .collect()
+        });
     }
 
     /// `now` is the checklist as the model left it; `evidence` counts tool
@@ -165,6 +236,10 @@ impl Drive {
         if open.is_empty() && unproven.is_empty() && gaps.is_empty() {
             return Verdict::End;
         }
+        let only_rubric = open.is_empty()
+            && unproven.is_empty()
+            && gaps.unchecked.is_empty()
+            && gaps.unbacked.is_none();
         let mut left: Vec<String> = open
             .iter()
             .chain(unproven.iter())
@@ -196,6 +271,21 @@ If this needs something {product} can't do yet, I can note it as a feature reque
                 names.join(", "),
                 if names.len() == 1 { "is" } else { "are" }, product = nyx_core::brand::product_name()
             ));
+        }
+        if only_rubric && self.rubric_pushes >= RUBRIC_LIMIT {
+            let names = gaps.names();
+            return Verdict::Blocked(format!(
+                "Not done: {} {} still open. I stopped after asking for {} {RUBRIC_LIMIT} times, so none of it is marked done.",
+                names.join(", "),
+                if names.len() == 1 { "is" } else { "are" },
+                if names.len() == 1 { "it" } else { "them" },
+            ));
+        }
+        if !gaps.uncovered.is_empty() || gaps.findings {
+            self.remind(now);
+        }
+        if only_rubric {
+            self.rubric_pushes += 1;
         }
         let mut note = String::new();
         if self.stalls > 0 {

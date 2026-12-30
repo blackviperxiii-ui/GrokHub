@@ -547,6 +547,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("ptc-test"),
+            live: None,
         }
     }
 

@@ -71,6 +71,24 @@ pub struct Limits {
     pub chamber: Option<f32>,
 }
 
+/// Read-only object tracking reported by Moonraker's `exclude_object`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExcludeObject {
+    pub objects: Vec<String>,
+    pub excluded: Vec<String>,
+    pub current: Option<String>,
+}
+
+/// Read-only filament box summary reported by Moonraker's `box` object.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct BoxStatus {
+    pub state: Option<String>,
+    pub active_slot: Option<String>,
+    pub temp: Option<f32>,
+    pub humidity: Option<f32>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Telemetry {
     pub state: JobState,
@@ -93,6 +111,10 @@ pub struct Telemetry {
     pub thumbnail: Option<String>,
     /// The printer's own code for the filament at the nozzle, as sent.
     pub nozzle_material_status: Option<i64>,
+    /// Read-only `exclude_object` status from Moonraker.
+    pub exclude_object: Option<ExcludeObject>,
+    /// Read-only `box` (CFS) status from Moonraker.
+    pub box_status: Option<BoxStatus>,
 }
 
 impl Telemetry {
@@ -112,6 +134,28 @@ impl Telemetry {
             message: None,
             thumbnail: None,
             nozzle_material_status: None,
+            exclude_object: None,
+            box_status: None,
+        }
+    }
+
+    /// Fill gaps and attach Moonraker-only read models alongside WS `:9999`
+    /// telemetry without overwriting values already reported on the socket.
+    pub(super) fn merge_moonraker(&mut self, mr: Telemetry) {
+        self.exclude_object = mr.exclude_object.or(self.exclude_object.take());
+        self.box_status = mr.box_status.or(self.box_status.take());
+        self.nozzle = self.nozzle.or(mr.nozzle);
+        self.bed = self.bed.or(mr.bed);
+        self.chamber = self.chamber.or(mr.chamber);
+        self.file = self.file.take().or(mr.file);
+        self.progress_pct = self.progress_pct.or(mr.progress_pct);
+        self.layer = self.layer.or(mr.layer);
+        self.layers = self.layers.or(mr.layers);
+        if self.message.is_none() {
+            self.message = mr.message;
+        }
+        if self.state == JobState::Unknown && mr.state != JobState::Unknown {
+            self.state = mr.state;
         }
     }
 }
@@ -161,6 +205,15 @@ pub(super) fn read(target: &Target, fingerprint: Fingerprint) -> Result<Snapshot
     let (telemetry, cfs) = match &target.link {
         Link::Usb { path } => (super::marlin::status(path)?, None),
         Link::Lan { ip, ports } => match fingerprint.bucket {
+            Bucket::Moonraker if fingerprint.creality_ws => {
+                let mut ws = stock::Session::open(*ip, ports.stock)?;
+                let cfs = ws.cfs();
+                let mut tel = ws.telemetry();
+                if let Some(mr) = moonraker::status(*ip, ports.moonraker, key) {
+                    tel.merge_moonraker(mr);
+                }
+                (tel, cfs)
+            }
             _ if fingerprint.creality_ws => {
                 let mut ws = stock::Session::open(*ip, ports.stock)?;
                 let cfs = ws.cfs();

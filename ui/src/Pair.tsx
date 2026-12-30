@@ -1,6 +1,7 @@
 import { errorText } from "./errorText";
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { App } from "./App";
+import { GpuFallbackToast } from "./features/gpu-fallback/GpuFallback";
 import * as transport from "./transport";
 import { inShell, onPairChange, pair, paired } from "./transport";
 import { LOGO_MARK_URL, PRODUCT_NAME } from "./brand";
@@ -154,5 +155,12 @@ export function Pair({ onPaired }: { onPaired: () => void }) {
 export function Root() {
   const [linked, setLinked] = useState(() => inShell() || paired());
   useEffect(() => (inShell() ? undefined : onPairChange(setLinked)), []);
-  return linked ? <App /> : <Pair onPaired={() => setLinked(true)} />;
+  return linked ? (
+    <>
+      <App />
+      <GpuFallbackToast />
+    </>
+  ) : (
+    <Pair onPaired={() => setLinked(true)} />
+  );
 }

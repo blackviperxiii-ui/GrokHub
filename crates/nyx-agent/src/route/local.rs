@@ -43,7 +43,8 @@ use nyx_core::model_registry::{
 
 use super::ladder::PREPARE_HARD;
 use super::policy::class_row;
-use crate::client::{CancelToken, ClientError, TurnOutput, Usage};
+use crate::client::{CancelToken, ClientError, StreamEvent, TurnOutput, Usage};
+use crate::local_harness::{disclosure, hashline, pool, prefix, window};
 
 pub const PROVIDER_LOCAL: &str = "local";
 pub const LOCAL_PREFIX: &str = "local:";
@@ -314,7 +315,7 @@ pub fn hw_tier(config_dir: &std::path::Path) -> Option<&'static str> {
 /// profile and bench cache the way the Local AI page does. Nothing consumes
 /// the result yet (router card 5).
 pub fn hardware_fits(config_dir: &std::path::Path) -> Vec<nyx_core::local_hw_fit::HwFit> {
-    let Some(lp) = super::local_autoconfig::profile() else {
+    let Some(lp) = super::local_autoconfig::launch_profile() else {
         return Vec::new();
     };
     let build = nyx_core::runtime_download::manifest_for_host()
@@ -561,6 +562,9 @@ pub fn no_runtime_msg() -> String {
         if super::local_sidecar::stop_pending() {
             return UNLOADING_MSG.into();
         }
+        if super::local_spec::tools_in_use() && super::local_sidecar::drafting_a_reply() {
+            return OTHER_REPLY_MSG.into();
+        }
         return format!(
             "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
         );
@@ -571,6 +575,9 @@ pub fn no_runtime_msg() -> String {
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
 pub const START_FAILED_HEAD: &str = "The model is on this computer, but it didn't start: ";
 const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Settings.";
+/// A tool request met a server that drafts and is still replying.
+const OTHER_REPLY_MSG: &str =
+    "The on-device model is still writing another reply. Try again in a moment.";
 const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
 
 /// `error` is a local turn's refusal before it reached the server
@@ -1246,10 +1253,7 @@ pub fn starter_card(file_mb: u64) -> ModelCard {
 /// Stable registry id from a file name and a short hash prefix.
 pub fn discovered_model_id(path: &std::path::Path, sha256: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut safe = String::with_capacity(stem.len());
     for c in stem.chars() {
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -1491,12 +1495,13 @@ pub trait LocalRuntime: Send + Sync {
         })
     }
 
-    /// Stream deltas during [`chat_tools`] when the underlying runtime supports live streaming.
+    /// [`Self::chat_tools`] that hands over the words and the thinking as they
+    /// come, on a runtime that can. What it hands over is in the turn too.
     fn chat_tools_stream(
         &self,
         req: &crate::client::ResponsesRequest,
         cancel: &CancelToken,
-        _on_delta: &mut dyn FnMut(&str),
+        _on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         self.chat_tools(req, cancel)
     }
@@ -1598,6 +1603,8 @@ fn ensure_production_runtime_for(
         {
             None
         }
+        // Nor is a call that met a restart without the draft model.
+        Err(e) if e == super::local_sidecar::DROPPING_DRAFT => None,
         Err(e) => {
             set_bootstrap_error(Some(e));
             None
@@ -1811,7 +1818,7 @@ pub fn serve_request(
 fn try_fleet_gpu_streaming(
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
-    on_delta: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
     while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
@@ -1821,11 +1828,9 @@ fn try_fleet_gpu_streaming(
         }
         let mut streamed_from_peer = false;
         let rt = super::local_http::FleetGpuRuntime::new(peer);
-        let res = rt.chat_tools_stream(req, cancel, &mut |delta| {
-            if !delta.is_empty() {
-                streamed_from_peer = true;
-                on_delta(delta);
-            }
+        let res = rt.chat_tools_stream(req, cancel, &mut |ev| {
+            streamed_from_peer |= matches!(ev, StreamEvent::TextDelta(_));
+            on_event(ev);
         });
         match res {
             Ok(turn) => return Ok(turn),
@@ -1905,12 +1910,13 @@ pub(super) fn serve_request_noting(
 }
 
 /// [`serve_request_noting`] that emits `None` when a local cold-start load begins
-/// and `Some(delta)` as remote Fleet GPU text chunks stream in.
+/// and `Some(event)` as the reply streams in: the thinking always, the words
+/// only from a remote Fleet GPU.
 pub(super) fn serve_request_streaming(
     class: &str,
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
-    on_event: &mut dyn FnMut(Option<&str>),
+    on_event: &mut dyn FnMut(Option<StreamEvent>),
 ) -> Result<TurnOutput, ClientError> {
     let (text, picture) = super::live::last_user_text(&req.input);
     let class_norm = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1983,16 +1989,22 @@ pub(super) fn serve_request_streaming(
         || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
             && super::local_sidecar::loaded().is_some()
             && TIERS.contains(&req.model.trim()));
-    let _non_coding =
-        super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
+    let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(
+        !is_code_turn
+            && !local_only_reuse
+            && super::local_swap::chat_avoids_coders(&config_dir, &req.model),
+    );
     let _coding_only =
         super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
     if req.model.trim() == FLEET_GPU_ROUTE_ID {
-        let out = try_fleet_gpu_streaming(req, cancel, &mut |d| on_event(Some(d)));
+        let out = try_fleet_gpu_streaming(req, cancel, &mut |ev| on_event(Some(ev)));
         if !helper && out.is_ok() {
             super::local_live::note_reply(&req.conversation_id, None);
         }
         return out;
+    }
+    if !req.tools.is_empty() || req.text_format.is_some() {
+        super::local_spec::note_tools();
     }
     // After the turn's model choice and surface guards are set, so a switch is
     // the same one the load is about to make. The note is sent before that
@@ -2011,12 +2023,6 @@ pub(super) fn serve_request_streaming(
     // Nyx stays the assistant persona; the loaded device model is identified
     // separately so it can be named truthfully when asked.
     let mut req = req.clone();
-    super::identity::stamp(
-        &mut req.input,
-        live_tier(),
-        super::local_sidecar::model_name(&crate::perm::app_config_dir()).as_deref(),
-        req.effort.as_deref(),
-    );
     // A server without its vision projector (`--mmproj`) refuses any
     // request with a picture in it, and the picture stays in the chat, so
     // each later turn would fail too: unless the launch reads pictures, the
@@ -2038,17 +2044,20 @@ pub(super) fn serve_request_streaming(
     super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
-    // Code tab sessions also keep MCP connectors (Notion Command Center).
+    // Project chats also keep MCP connectors (Notion Command Center).
     // Order 0.109: a Command Center ask puts Notion MCP tools first.
-    if crate::tools::coding::wants_on_device(&req.conversation_id) {
+    let harness_id = if helper {
+        String::new()
+    } else {
+        req.conversation_id.clone()
+    };
+    let machine = crate::local_harness::tier_for(n_ctx);
+    let coding = crate::tools::coding::wants_on_device(&req.conversation_id);
+    if coding {
         if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
             super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
-            crate::slim_profile::apply_slim_local_profile_for_model(
-                &mut req.input,
-                &text,
-                live_tier(),
-            );
+            prefix::slim(&harness_id, &mut req.input, &text, live_tier());
         } else {
             let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
             crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
@@ -2063,20 +2072,45 @@ pub(super) fn serve_request_streaming(
     let can_draw = super::local_image::can_draw_here();
     let ask = crate::brain::is_picture_ask(&text);
     let keep = super::local_image::ready_on_device(&mut req, can_draw, ask);
+    prefix::settle(&mut req.input);
+    prefix::stamp(
+        &mut req.input,
+        live_tier(),
+        super::local_sidecar::model_name(&crate::perm::app_config_dir()).as_deref(),
+        req.effort.as_deref(),
+    );
     // A picture ask this computer can draw: the step must call the picture
     // tool. An engine that refuses a required tool call answers as usual.
     let forced = super::local_image::picture_step(&req, can_draw, ask).then(|| {
         let narrow = super::local_image::only_picture_tool(&req);
-        let (fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        prefix::settle_fit(&mut fitted.input);
         let _force = super::local_image::ForceGuard::set();
+        // Not shown live: when this step fails, the usual one thinks again.
         rt.chat_tools(&fitted, cancel)
     });
     let out = match forced {
         Some(Ok(out)) => Ok(super::local_image::with_picture_call(out, &text)),
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
-            let (fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
-            rt.chat_tools(&fitted, cancel)
+            if !harness_id.is_empty() {
+                if coding {
+                    disclosure::steady(&harness_id, &mut req.tools);
+                } else if !disclosure::disclose(&mut req, &text, machine, keep, own == Own::NewTurn)
+                {
+                    disclosure::release(&harness_id);
+                }
+                if machine.hashline() {
+                    hashline::describe(&mut req.tools);
+                }
+            }
+            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            prefix::settle_fit(&mut fitted.input);
+            if !harness_id.is_empty() {
+                disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);
+                window::note(&harness_id, machine, n_ctx, &fitted);
+            }
+            rt.chat_tools_stream(&fitted, cancel, &mut |ev| on_event(Some(ev)))
         }
     };
     note_task_reply(kind, &out, cancel);
@@ -2180,11 +2214,16 @@ fn serve_within_at(
     if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
         return try_fleet_gpu_within(class, text, effort, cancel);
     }
+    let class = class_row(class).map(|r| r.class).unwrap_or(class);
+    let chat = matches!(class, "chat:quick" | "chat:default" | "desktop:soft");
+    // Every other class answers in JSON.
+    if !chat {
+        super::local_spec::note_tools();
+    }
     let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
-    let class = class_row(class).map(|r| r.class).unwrap_or(class);
-    if matches!(class, "chat:quick" | "chat:default" | "desktop:soft") {
+    if chat {
         let mut deltas = String::new();
         let out = rt
             .chat_stream_at(
@@ -2205,10 +2244,20 @@ fn serve_within_at(
         note_task_reply(kind, &out, cancel);
         return out.map_err(ClientError::Protocol);
     }
-    let answer = if class == "background:summarize" {
-        rt.summarize(text, 60)
-    } else {
-        rt.classify(text, CLASS_LABELS)
+    let ask = |rt: &dyn LocalRuntime| {
+        if class == "background:summarize" {
+            rt.summarize(text, 60)
+        } else {
+            rt.classify(text, CLASS_LABELS)
+        }
+    };
+    let side = (requested_model.is_none() && pool::fits(text))
+        .then(pool::side)
+        .flatten()
+        .and_then(|side| ask(side.as_ref()).ok());
+    let answer = match side {
+        Some(v) => Ok(v),
+        None => ask(rt.as_ref()),
     };
     let v = answer.map_err(ClientError::Protocol)?;
     Ok(TurnOutput {

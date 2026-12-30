@@ -40,6 +40,8 @@ npm run test:pw                 # smoke + axe + screenshot compare
 npm run test:pw:update          # rewrite committed baselines
 ```
 
+`composer-chips.spec.ts` measures the quick chips in the Chat composer from phone to ultrawide, and runs in Chromium too: `npm run test:pw -- composer-chips.spec.ts --project=chromium`.
+
 Baselines live next to the specs as `*-snapshots/`. CI does not run this; proof is local.
 
 ## Other

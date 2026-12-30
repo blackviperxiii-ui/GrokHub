@@ -107,4 +107,14 @@ describe("Inbox", () => {
     expect(needsLine(1)).toBe("1 thing needs a decision");
     expect(needsLine(3)).toBe("3 things need a decision");
   });
+
+  it("a failed answer says why in plain words and puts the row back, ready to answer", async () => {
+    api.decisionInbox.mockResolvedValue([PERMISSION]);
+    api.answerInbox.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)"));
+    render(<Inbox onOpenChat={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /1 thing needs a decision/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+  });
 });

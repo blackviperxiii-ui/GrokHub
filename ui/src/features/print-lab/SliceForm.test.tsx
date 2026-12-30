@@ -1,0 +1,67 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { COMPANION_NAME } from "../../brand";
+import * as api from "./api";
+import * as sliceApi from "./sliceApi";
+import { SliceForm } from "./SliceForm";
+
+vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
+vi.mock("./sliceApi", () => ({ slicerCatalog: vi.fn(), slicerOptions: vi.fn() }));
+
+const K2 = "Creality K2 Plus 0.4 nozzle";
+const CATALOG: sliceApi.SlicerCatalog = {
+  defaultMachine: K2,
+  slicer: "OrcaSlicer",
+  slicerInstalled: false,
+  slicerProblem: null,
+  printers: [{ model: "Creality K2 Plus", machines: [K2] }],
+};
+
+beforeEach(() => {
+  vi.mocked(api.printLabModels).mockResolvedValue([{ name: "part.stl", format: "stl" }]);
+  vi.mocked(sliceApi.slicerCatalog).mockReset().mockResolvedValue(CATALOG);
+  vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+    processes: ["0.20mm Standard"],
+    filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+    process: "0.20mm Standard",
+    filament: "Hyper PLA @K2 Plus-all",
+  });
+});
+
+function form(modelsKey: number, onSlice = vi.fn()) {
+  return <SliceForm candidates={["part.stl"]} modelsKey={modelsKey} busy={false} onSlice={onSlice} />;
+}
+
+describe("SliceForm", () => {
+  it("offers a one-time engine download, then reads Slice once the slicer is installed", async () => {
+    const user = userEvent.setup();
+    const onSlice = vi.fn();
+    const { rerender } = render(form(0, onSlice));
+    const download = await screen.findByRole("button", { name: "Download OrcaSlicer engine & slice" });
+    expect(screen.getByText(`One-time download. The OrcaSlicer engine runs silently inside ${COMPANION_NAME}. Pick another under Slicer engines in Settings.`)).toBeVisible();
+    await user.click(download);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: true }), expect.any(String));
+
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    rerender(form(1, onSlice));
+    const slice = await screen.findByRole("button", { name: "Slice" });
+    expect(screen.queryByText(/One-time download/)).not.toBeInTheDocument();
+    expect(screen.getByText("Slices with OrcaSlicer. Pick another under Slicer engines in Settings.")).toBeVisible();
+    await waitFor(() => expect(slice).toBeEnabled());
+    await user.click(slice);
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: false }), expect.any(String));
+  });
+
+  it("says which added printer presets couldn't be read", async () => {
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, problems: ["acme: Unknown printer model: Acme Box"] });
+    render(form(0));
+    expect(await screen.findByText("Printer presets left out. acme: Unknown printer model: Acme Box")).toBeVisible();
+  });
+
+  it("names CuraEngine once", async () => {
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicer: "CuraEngine" });
+    render(form(0));
+    expect(await screen.findByRole("button", { name: "Download CuraEngine & slice" })).toBeVisible();
+  });
+});

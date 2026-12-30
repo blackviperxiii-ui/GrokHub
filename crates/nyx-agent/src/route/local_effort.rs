@@ -197,11 +197,28 @@ pub fn fetch_thinking(host: &str, port: u16, token: &str, timeout: Duration) -> 
         ..Default::default()
     });
     let resp = agent
-        .get(&format!("http://{url_host}:{port}/props"))
+        .get(&format!(
+            "http://{url_host}:{port}/props{}",
+            if super::local_sidecar::pooled(token) {
+                "?model=chat"
+            } else {
+                ""
+            }
+        ))
         .header("Authorization", &format!("Bearer {token}"))
         .call();
     match resp {
-        Ok(r) if r.status() == 200 => parse_thinking(&r.into_string().unwrap_or_default()),
+        Ok(r) if r.status() == 200 => {
+            let text = r.into_string().unwrap_or_default();
+            if let Ok(props) = serde_json::from_str::<Value>(&text) {
+                crate::prompt::local::remember_startup(
+                    &format!("http://{url_host}:{port}"),
+                    token,
+                    props,
+                );
+            }
+            parse_thinking(&text)
+        }
         _ => Thinking::default(),
     }
 }

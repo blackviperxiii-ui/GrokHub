@@ -456,6 +456,25 @@ fn make_signed(
     }
 }
 
+/// Imagine's signed-in client for one Creative Moments cloud picture.
+#[cfg(desktop)]
+pub(crate) fn creative_client() -> Result<Box<dyn ImagineApi>, String> {
+    let (bearer, _) = bearer()?;
+    Ok(nyx_agent::imagine_client(&bearer))
+}
+
+/// One cloud picture for Creative Moments, saved unchecked into a private
+/// staging folder. It is sent once: a retry would spend more.
+#[cfg(desktop)]
+pub(crate) fn creative_cloud(
+    api: &dyn ImagineApi,
+    prompt: &str,
+    stop: &dyn Fn() -> bool,
+    staging: &Path,
+) -> Result<PathBuf, String> {
+    nyx_agent::creative_cloud_image(prompt, api, stop, staging)
+}
+
 /// Hard link where the disk allows (no second copy), else a copy.
 fn wall_copy(from: &Path, to: &Path) -> bool {
     std::fs::hard_link(from, to).is_ok() || std::fs::copy(from, to).is_ok()

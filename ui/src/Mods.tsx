@@ -117,16 +117,18 @@ function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: (opene
     <li className="mods-row card" aria-current={open || undefined}>
       <ModIcon iconUrl={mod.iconUrl} />
       <div className="mods-row-body">
-        <h3>{mod.name}</h3>
-        {mod.author && <p className="card-status">by {mod.author}</p>}
+        <div className="mods-row-title">
+          <h3>{mod.name}</h3>
+          {mod.author && <span className="mods-author card-status">by {mod.author}</span>}
+        </div>
         {mod.summary && <p className="mods-summary">{mod.summary}</p>}
-        <p className="card-status">
+        <p className="card-status mods-row-meta">
           {shortCount(mod.downloads)} downloads
           {mod.updated > 0 && ` · Updated ${new Date(mod.updated * 1000).toLocaleDateString()}`}
         </p>
       </div>
       <div className="mods-row-actions">
-        <button type="button" onClick={() => void link.open()}>
+        <button type="button" className="quiet" onClick={() => void link.open()}>
           Open page
         </button>
         <button type="button" aria-expanded={open} onClick={(e) => onView(e.currentTarget)}>
@@ -157,15 +159,17 @@ function ForYou({
       <ul>
         {cards.map((s) => (
           <li key={`${s.source}:${s.mod.id}`} className="card">
-            <ModIcon iconUrl={s.mod.iconUrl} />
-            <p className="card-status">{s.gameName}</p>
+            <div className="mods-foryou-head">
+              <ModIcon iconUrl={s.mod.iconUrl} />
+              <p className="card-status mods-foryou-game">{s.gameName}</p>
+            </div>
             <h3>{s.mod.name}</h3>
             <p className="card-status">{s.why}</p>
             <div className="mods-row-actions">
               <button type="button" onClick={(e) => onView(s, e.currentTarget)}>
                 View
               </button>
-              <button type="button" onClick={() => onNotForMe(s)}>
+              <button type="button" className="quiet" onClick={() => onNotForMe(s)}>
                 Not for me
               </button>
             </div>
@@ -379,6 +383,7 @@ export function Mods() {
         <div className="mods-body">
           <nav className="mods-rail" aria-label="Moddable games">
             <div className="mods-rail-head">
+              <span className="mods-rail-title">Games</span>
               <button
                 type="button"
                 className="quiet"
@@ -401,7 +406,7 @@ export function Mods() {
             </ul>
             {view.cant.length > 0 && (
               <div className="mods-cant">
-                <button type="button" aria-expanded={showCant} onClick={() => setShowCant((s) => !s)}>
+                <button type="button" className="quiet" aria-expanded={showCant} onClick={() => setShowCant((s) => !s)}>
                   Can't mod ({view.cant.length})
                 </button>
                 {showCant && (
@@ -421,17 +426,17 @@ export function Mods() {
             <ForYou cards={forYou} onView={viewSuggestion} onNotForMe={(s) => void notForMe(s)} />
             {game && (
               <>
-                <div className="mods-head">
+                <div className="mods-head mods-game-head">
                   <div>
                     <h2>{game.name}</h2>
                     <p className="card-status">{game.modeNote}</p>
                     <StepLine install={install} />
                   </div>
-                  <button type="button" onClick={() => void hideSuggestions(game)}>
+                  <button type="button" className="quiet" onClick={() => void hideSuggestions(game)}>
                     {game.suggestionsHidden ? "Show suggestions for this game" : "Hide suggestions for this game"}
                   </button>
                 </div>
-                <div className="mods-head">
+                <div className="mods-head mods-toolbar">
                   <div className="switch" role="group" aria-label="Mod list">
                     {TABS.map((t) => (
                       <button

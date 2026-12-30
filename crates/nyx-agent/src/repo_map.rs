@@ -7,9 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use ignore::WalkBuilder;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 /// Switch file in the config directory (`enabled = false` turns auto-injection off).
 pub const CONFIG_NAME: &str = "repo_map.toml";
@@ -22,7 +23,6 @@ pub const MIN_TOKEN_BUDGET: usize = 64;
 pub const MAX_TOKEN_BUDGET: usize = 8_192;
 const DEFAULT_MAX_FILES: usize = 400;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_SIG_CHARS: usize = 120;
 
 /// Whether automatic repo-map injection is enabled in `config_dir`.
 /// Defaults to `true` when `repo_map.toml` is absent.
@@ -102,41 +102,7 @@ pub struct RepoMap {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
-    Rust,
-    TypeScript,
-    Tsx,
-    JavaScript,
-    Python,
-    Go,
-}
-
-impl Lang {
-    fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "ts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "py" => Some(Self::Python),
-            "go" => Some(Self::Go),
-            _ => None,
-        }
-    }
-
-    fn ts_language(self) -> Language {
-        match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Go => tree_sitter_go::LANGUAGE.into(),
-        }
-    }
-}
+use crate::code_graph::extract::{definition_at, Lang};
 
 #[derive(Debug, Clone)]
 struct RawSymbol {
@@ -178,14 +144,7 @@ pub fn extract_prompt_hints(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let normalized = tok.replace('\\', "/");
-        if (normalized.contains('/')
-            || normalized.ends_with(".rs")
-            || normalized.ends_with(".ts")
-            || normalized.ends_with(".tsx")
-            || normalized.ends_with(".js")
-            || normalized.ends_with(".jsx")
-            || normalized.ends_with(".py")
-            || normalized.ends_with(".go"))
+        if (normalized.contains('/') || Lang::from_path(Path::new(&normalized)).is_some())
             && seen_files.insert(normalized.clone())
         {
             focus_files.push(normalized);
@@ -251,20 +210,39 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         .token_budget
         .clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let max_files = config.max_files.max(1);
-    let candidates = collect_source_files(root, max_files);
+    let (candidates, total_files) = collect_source_files(root, max_files, &config.focus_files);
+    let notice = (total_files > candidates.len()).then(|| {
+        format!(
+            "Notice: truncated to {} of {} files; focus on a file or directory to see others.\n",
+            candidates.len(),
+            total_files
+        )
+    });
 
     let mut parsed_files = Vec::new();
-    let mut parsers: HashMap<u8, Parser> = HashMap::new();
+    let mut parsers: HashMap<u8, Option<Parser>> = HashMap::new();
+    let mut warnings = Vec::new();
 
     for (rel_path, abs_path, lang) in candidates {
         let Ok(src) = std::fs::read_to_string(&abs_path) else {
             continue;
         };
+        if src.as_bytes().contains(&0) {
+            continue;
+        }
         let parser = parsers.entry(lang as u8).or_insert_with(|| {
             let mut p = Parser::new();
-            let _ = p.set_language(&lang.ts_language());
-            p
+            match p.set_language(&lang.ts_language()) {
+                Ok(()) => Some(p),
+                Err(err) => {
+                    report_language_failure(lang, &err, &mut warnings);
+                    None
+                }
+            }
         });
+        let Some(parser) = parser else {
+            continue;
+        };
         if let Some(parsed) = parse_source(parser, &rel_path, &src, lang) {
             parsed_files.push(parsed);
         }
@@ -275,21 +253,25 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
     let symbols_total = ranked.len();
 
     if ranked.is_empty() {
+        let mut rendered = notice.clone().unwrap_or_default();
+        append_warnings(&mut rendered, &warnings);
         return RepoMap {
-            rendered: String::new(),
+            estimated_tokens: estimate_tokens(&rendered),
+            rendered,
             symbols: ranked,
             files_scanned,
             symbols_total: 0,
             symbols_included: 0,
-            estimated_tokens: 0,
             budget_tokens,
-            truncated: false,
+            truncated: notice.is_some(),
         };
     }
 
-    let (rendered, symbols_included) = render_within_budget(&ranked, budget_tokens);
+    let (mut rendered, symbols_included) =
+        render_within_budget(&ranked, budget_tokens, notice.as_deref().unwrap_or(""));
+    append_warnings(&mut rendered, &warnings);
     let estimated_tokens = estimate_tokens(&rendered);
-    let truncated = symbols_included < symbols_total;
+    let truncated = notice.is_some() || symbols_included < symbols_total;
 
     RepoMap {
         rendered,
@@ -303,7 +285,44 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
     }
 }
 
-fn collect_source_files(root: &Path, max_files: usize) -> Vec<(String, std::path::PathBuf, Lang)> {
+static LOGGED_LANGUAGE_FAILURES: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(Mutex::default);
+
+fn report_language_failure(
+    lang: Lang,
+    err: &tree_sitter::LanguageError,
+    warnings: &mut Vec<String>,
+) {
+    let err = err.to_string();
+    let warning = format!(
+        "repo_map: could not load the {lang:?} parser: {}. Files in this language were skipped.",
+        err.trim_end_matches('.')
+    );
+    let mut logged = LOGGED_LANGUAGE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if logged.insert(lang as u8) {
+        eprintln!("{warning}");
+    }
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+fn append_warnings(rendered: &mut String, warnings: &[String]) {
+    for warning in warnings {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(warning);
+        rendered.push('\n');
+    }
+}
+
+fn collect_source_files(
+    root: &Path,
+    max_files: usize,
+    focus_files: &[String],
+) -> (Vec<(String, std::path::PathBuf, Lang)>, usize) {
     let mut out = Vec::new();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -341,8 +360,9 @@ fn collect_source_files(root: &Path, max_files: usize) -> Vec<(String, std::path
     }
 
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.truncate(max_files);
-    out
+    let total = out.len();
+    crate::code_graph::sampling::sample(root, &mut out, max_files, focus_files);
+    (out, total)
 }
 
 fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> Option<ParsedFile> {
@@ -383,6 +403,10 @@ fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> O
         }
     }
 
+    if root.has_error() && defs.is_empty() {
+        return None;
+    }
+
     for (start, end, ident) in ident_nodes {
         if !def_name_ranges.contains(&(start, end)) {
             refs.insert(ident);
@@ -406,6 +430,8 @@ fn is_ref_identifier_kind(kind: &str) -> bool {
             | "field_identifier"
             | "property_identifier"
             | "shorthand_field_identifier"
+            | "constant"
+            | "name"
     )
 }
 
@@ -466,250 +492,32 @@ fn extract_definition(
     bytes: &[u8],
     lang: Lang,
 ) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    match lang {
-        Lang::Rust => extract_rust_def(node, bytes),
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => extract_js_ts_def(node, bytes),
-        Lang::Python => extract_python_def(node, bytes),
-        Lang::Go => extract_go_def(node, bytes),
-    }
-}
-
-fn extract_rust_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_item" => {
-            if has_ancestor_kind(node, "impl_item") || has_ancestor_kind(node, "trait_item") {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            }
-        }
-        "function_signature_item" => SymbolKind::Method,
-        "struct_item" => SymbolKind::Struct,
-        "enum_item" => SymbolKind::Enum,
-        "trait_item" => SymbolKind::Trait,
-        "impl_item" => SymbolKind::Impl,
-        "type_item" => SymbolKind::Type,
-        "const_item" | "static_item" => SymbolKind::Const,
-        "mod_item" => SymbolKind::Module,
+    let sym = definition_at(node, bytes, lang, None)?;
+    let kind = match sym.kind.as_str() {
+        "function" => SymbolKind::Function,
+        "method" => SymbolKind::Method,
+        "struct" => SymbolKind::Struct,
+        "enum" => SymbolKind::Enum,
+        "trait" => SymbolKind::Trait,
+        "impl" => SymbolKind::Impl,
+        "class" => SymbolKind::Class,
+        "interface" => SymbolKind::Interface,
+        "type" => SymbolKind::Type,
+        "const" => SymbolKind::Const,
+        "module" => SymbolKind::Module,
         _ => return None,
     };
-
-    let (name, range) = if kind == SymbolKind::Impl {
-        let ty = node
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(bytes).ok())
-            .map(str::trim)
-            .unwrap_or("impl");
-        let name = if let Some(tr) = node
-            .child_by_field_name("trait")
-            .and_then(|n| n.utf8_text(bytes).ok())
-            .map(str::trim)
-        {
-            format!("{tr} for {ty}")
-        } else {
-            ty.to_string()
-        };
-        (name, None)
-    } else {
-        let name_node = node.child_by_field_name("name")?;
-        let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-        (name, Some((name_node.start_byte(), name_node.end_byte())))
-    };
-
-    if name.is_empty() {
-        return None;
-    }
-
-    let sig = signature_before_body(node, bytes, &["{", ";"]);
-    let exported = has_child_kind(node, "visibility_modifier");
-    let line = node.start_position().row + 1;
-
+    let range = (sym.name_start < sym.name_end).then_some((sym.name_start, sym.name_end));
     Some((
         RawSymbol {
-            name,
+            name: sym.name,
             kind,
-            signature: sig,
-            line,
-            exported,
+            signature: sym.signature,
+            line: sym.start_line,
+            exported: sym.exported,
         },
         range,
     ))
-}
-
-fn extract_js_ts_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_declaration" | "generator_function_declaration" => SymbolKind::Function,
-        "method_definition" | "method_signature" => SymbolKind::Method,
-        "class_declaration" => SymbolKind::Class,
-        "interface_declaration" => SymbolKind::Interface,
-        "type_alias_declaration" => SymbolKind::Type,
-        "enum_declaration" => SymbolKind::Enum,
-        _ => return None,
-    };
-
-    let name_node = node.child_by_field_name("name")?;
-    let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let exported = node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement");
-    let sig = signature_before_body(node, bytes, &["{", ";"]);
-    let line = node.start_position().row + 1;
-
-    Some((
-        RawSymbol {
-            name,
-            kind,
-            signature: sig,
-            line,
-            exported,
-        },
-        Some((name_node.start_byte(), name_node.end_byte())),
-    ))
-}
-
-fn extract_python_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_definition" => {
-            if has_ancestor_kind(node, "class_definition") {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            }
-        }
-        "class_definition" => SymbolKind::Class,
-        _ => return None,
-    };
-
-    let name_node = node.child_by_field_name("name")?;
-    let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let exported = !name.starts_with('_');
-    let sig = signature_before_body(node, bytes, &[":\n", ":\r\n"]);
-    let sig = sig.trim_end_matches(':').trim().to_string();
-    let line = node.start_position().row + 1;
-
-    Some((
-        RawSymbol {
-            name,
-            kind,
-            signature: sig,
-            line,
-            exported,
-        },
-        Some((name_node.start_byte(), name_node.end_byte())),
-    ))
-}
-
-fn extract_go_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    match node.kind() {
-        "function_declaration" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind: SymbolKind::Function,
-                    signature: signature_before_body(node, bytes, &["{"]),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        "method_declaration" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind: SymbolKind::Method,
-                    signature: signature_before_body(node, bytes, &["{"]),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        "type_spec" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let kind = match node.child_by_field_name("type").map(|n| n.kind()) {
-                Some("struct_type") => SymbolKind::Struct,
-                Some("interface_type") => SymbolKind::Interface,
-                _ => SymbolKind::Type,
-            };
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind,
-                    signature: format!("type {}", signature_before_body(node, bytes, &["{"])),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn has_ancestor_kind(node: Node<'_>, target: &str) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == target {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
-}
-
-fn has_child_kind(node: Node<'_>, target: &str) -> bool {
-    for i in 0..node.child_count() {
-        if node.child(i).is_some_and(|c| c.kind() == target) {
-            return true;
-        }
-    }
-    false
-}
-
-fn signature_before_body(node: Node<'_>, bytes: &[u8], stops: &[&str]) -> String {
-    let Ok(raw) = node.utf8_text(bytes) else {
-        return String::new();
-    };
-    let mut cut = raw.len();
-    for stop in stops {
-        if let Some(pos) = raw.find(stop) {
-            cut = cut.min(pos);
-        }
-    }
-    let slice = raw[..cut].trim();
-    let collapsed: String = slice.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, MAX_SIG_CHARS)
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}...", s[..idx].trim_end()),
-        None => s.to_string(),
-    }
 }
 
 fn rank_symbols(
@@ -877,7 +685,7 @@ fn matches_focus(rel_path: &str, focus_files: &[String]) -> bool {
     })
 }
 
-fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usize) {
+fn render_within_budget(ranked: &[Symbol], budget_tokens: usize, notice: &str) -> (String, usize) {
     let budget_bytes = budget_tokens.saturating_mul(4);
     let mut chosen: Vec<&Symbol> = Vec::new();
     let mut file_order: Vec<&str> = Vec::new();
@@ -894,7 +702,7 @@ fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usi
 
         let body_len = estimate_body_bytes(&file_order, &by_file);
         // Reserve ~88 bytes for `<repo_map ...>\n` and `</repo_map>`.
-        if body_len + 88 > budget_bytes && chosen.len() > 1 {
+        if body_len + 88 + notice.len() > budget_bytes && chosen.len() > 1 {
             // Undo last addition.
             chosen.pop();
             if let Some(vec) = by_file.get_mut(sym.file.as_str()) {
@@ -916,6 +724,7 @@ fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usi
             chosen.len(),
             ranked.len(),
             budget_tokens,
+            notice,
         );
         if estimate_tokens(&rendered) <= budget_tokens || chosen.len() <= 1 {
             return (rendered, chosen.len());
@@ -963,6 +772,7 @@ fn format_map(
     included: usize,
     total: usize,
     budget_tokens: usize,
+    notice: &str,
 ) -> String {
     let mut body = String::new();
     for file in file_order {
@@ -990,10 +800,10 @@ fn format_map(
         included,
         total
     );
-    let total_bytes = approx_header.len() + body.len() + "</repo_map>".len();
+    let total_bytes = notice.len() + approx_header.len() + body.len() + "</repo_map>".len();
     let used_tokens = total_bytes.div_ceil(4);
     format!(
-        "<repo_map tokens=\"{used_tokens}/{budget_tokens}\" files=\"{}\" symbols=\"{included}/{total}\">\n{body}</repo_map>",
+        "{notice}<repo_map tokens=\"{used_tokens}/{budget_tokens}\" files=\"{}\" symbols=\"{included}/{total}\">\n{body}</repo_map>",
         file_order.len()
     )
 }
@@ -1140,6 +950,38 @@ mod tests {
                 "function_declaration",
                 "Epsilon",
             ),
+            (
+                Lang::Java,
+                "public class Zeta {}\n",
+                "class_declaration",
+                "Zeta",
+            ),
+            (
+                Lang::C,
+                "struct Eta { int x; };\n",
+                "struct_specifier",
+                "Eta",
+            ),
+            (Lang::Cpp, "class Theta {};\n", "class_specifier", "Theta"),
+            (
+                Lang::CSharp,
+                "public class Iota {}\n",
+                "class_declaration",
+                "Iota",
+            ),
+            (Lang::Ruby, "def kappa\n  1\nend\n", "method", "kappa"),
+            (
+                Lang::Php,
+                "<?php\nfunction lambda_fn() { return 1; }\n",
+                "function_definition",
+                "lambda_fn",
+            ),
+            (
+                Lang::Bash,
+                "mu_fn() {\n  echo hi\n}\n",
+                "function_definition",
+                "mu_fn",
+            ),
         ];
 
         for &(lang, src, want_kind, want_name) in cases {
@@ -1152,10 +994,17 @@ mod tests {
             assert_eq!(
                 root.kind(),
                 match lang {
-                    Lang::Rust => "source_file",
-                    Lang::TypeScript | Lang::Tsx | Lang::JavaScript => "program",
+                    Lang::Rust | Lang::Go => "source_file",
+                    Lang::TypeScript
+                    | Lang::Tsx
+                    | Lang::JavaScript
+                    | Lang::Ruby
+                    | Lang::Php
+                    | Lang::Bash => "program",
                     Lang::Python => "module",
-                    Lang::Go => "source_file",
+                    Lang::Java => "program",
+                    Lang::C | Lang::Cpp => "translation_unit",
+                    Lang::CSharp => "compilation_unit",
                 },
                 "lang={lang:?}"
             );
@@ -1307,5 +1156,227 @@ mod tests {
         std::fs::write(cfg.join(CONFIG_NAME), "enabled = true\n").unwrap();
         assert!(enabled(&cfg));
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn encoding_language_failures_are_reported_once_per_language() {
+        let mut warnings = Vec::new();
+        for _ in 0..3 {
+            report_language_failure(
+                Lang::Rust,
+                &tree_sitter::LanguageError::NotParseable,
+                &mut warnings,
+            );
+        }
+        report_language_failure(
+            Lang::Go,
+            &tree_sitter::LanguageError::Version(99),
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            warnings[0],
+            "repo_map: could not load the Rust parser: Language cannot be used for parsing. Files in this language were skipped."
+        );
+        assert!(warnings[1].starts_with(
+            "repo_map: could not load the Go parser: Incompatible language version 99."
+        ));
+        let mut rendered = "<repo_map></repo_map>".to_string();
+        append_warnings(&mut rendered, &warnings);
+        assert_eq!(rendered.lines().count(), 3);
+        assert_eq!(rendered.lines().nth(1), Some(warnings[0].as_str()));
+    }
+
+    #[test]
+    fn ranked_file_cap_keeps_focused_and_recent_ui_files_with_notice() {
+        let ws = temp_ws("ranked-cap");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set = |rel: &str, time: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(ws.join(rel))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for i in 0..400 {
+            let rel = format!("crates/a{i:03}.rs");
+            write_file(&ws, &rel, "pub fn backend() {}\n");
+            set(&rel, old);
+        }
+        write_file(&ws, "ui/focused.ts", "export function focused_ui() {}\n");
+        set("ui/focused.ts", old);
+        write_file(&ws, "ui/recent.ts", "export function recent_ui() {}\n");
+        set("ui/recent.ts", std::time::SystemTime::now());
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                focus_files: vec!["ui/focused.ts".into()],
+                token_budget: 8192,
+                ..Default::default()
+            },
+        );
+        let names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(map.files_scanned, 400);
+        assert!(names.contains(&"focused_ui"), "{}", map.rendered);
+        assert!(names.contains(&"recent_ui"), "{}", map.rendered);
+        assert!(map.truncated);
+        assert!(
+            map.rendered.contains("400 of 402 files"),
+            "{}",
+            map.rendered
+        );
+        assert!(estimate_tokens(&map.rendered) <= 8192);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+    #[test]
+    fn ranked_file_cap_uses_git_churn() {
+        let ws = temp_ws("ranked-churn");
+        let git = |args: &[&str]| {
+            let out = nyx_core::git_cmd::git()
+                .current_dir(&ws)
+                .args([
+                    "-c",
+                    "user.name=user",
+                    "-c",
+                    "user.email=user@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        write_file(&ws, "a.rs", "pub fn alpha() {}\n");
+        write_file(&ws, "ui/view.ts", "export function view() {}\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+        write_file(&ws, "ui/view.ts", "export function view() { return 1; }\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "update view"]);
+
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for rel in ["a.rs", "ui/view.ts"] {
+            std::fs::File::options()
+                .write(true)
+                .open(ws.join(rel))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        write_file(&ws, "recent.rs", "pub fn recent() {}\n");
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                max_files: 2,
+                ..Default::default()
+            },
+        );
+        let mut names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["recent", "view"]);
+        assert!(map.rendered.contains("2 of 3 files"), "{}", map.rendered);
+
+        let small = build(
+            &ws,
+            &RepoMapConfig {
+                max_files: 2,
+                token_budget: MIN_TOKEN_BUDGET,
+                ..Default::default()
+            },
+        );
+        assert!(
+            small.rendered.contains("2 of 3 files"),
+            "{}",
+            small.rendered
+        );
+        assert!(estimate_tokens(&small.rendered) <= MIN_TOKEN_BUDGET);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn extracts_js_ts_arrow_export_const_default_and_extra_languages() {
+        let ws = temp_ws("arrow-and-extra");
+        write_file(
+            &ws,
+            "web/api.ts",
+            "const hiddenVal = 1;\nconst localFn = (x: number) => x + 1;\nexport const API_BASE = 'https://example.invalid';\nexport const fetchItem = async (id: string) => localFn(id.length);\nexport default function() { return fetchItem('a'); }\n",
+        );
+        write_file(
+            &ws,
+            "jvm/App.java",
+            "public class AppJava {\n  public void runJava() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "native/core.c",
+            "struct HeaderC { int id; };\nint init_c(void) { return 0; }\n",
+        );
+        write_file(
+            &ws,
+            "native/engine.cpp",
+            "class EngineCpp {\npublic:\n  void tickCpp() {}\n};\n",
+        );
+        write_file(
+            &ws,
+            "dotnet/Service.cs",
+            "public class ServiceCs {\n  public void RunCs() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "scripts/worker.rb",
+            "class WorkerRb\n  def run_rb\n  end\nend\n",
+        );
+        write_file(
+            &ws,
+            "php/index.php",
+            "<?php\nclass ControllerPhp {\n  public function handlePhp() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "scripts/deploy.sh",
+            "#!/usr/bin/env bash\nrun_deploy() {\n  echo ok\n}\n",
+        );
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                token_budget: 4_096,
+                ..Default::default()
+            },
+        );
+        assert_eq!(map.files_scanned, 8, "all 8 language files must be scanned");
+        let names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"hiddenVal"), "{names:?}");
+        for expected in [
+            "localFn",
+            "API_BASE",
+            "fetchItem",
+            "default",
+            "AppJava",
+            "runJava",
+            "HeaderC",
+            "init_c",
+            "EngineCpp",
+            "tickCpp",
+            "ServiceCs",
+            "RunCs",
+            "WorkerRb",
+            "run_rb",
+            "ControllerPhp",
+            "handlePhp",
+            "run_deploy",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::{ContentPart, InputItem};
 use crate::harness::{grant_destination, use_key_store_for, MemoryKeyStore, UserClick};
+use nyx_core::wire::Thought;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -230,6 +231,64 @@ fn stream_sends_a_sanitized_body_and_reads_the_reply() {
 }
 
 #[test]
+fn a_plan_reply_streams_its_thinking_and_keeps_the_sealed_reasoning() {
+    let sse = concat!(
+        r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"Say hi."}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Say hi."}],"encrypted_content":"enc-1"}}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_text.delta","delta":"Hi."}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1},"output":[]}}"#,
+        "\n\n",
+    );
+    let mut seen = Vec::new();
+    let out = fold_sse(
+        Box::new(std::io::Cursor::new(sse)),
+        "gpt-plan",
+        &CancelToken::new(),
+        &mut |ev| match ev {
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => {
+                seen.push(format!("thought:{t}"))
+            }
+            StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert_eq!(out.reasoning, "Say hi.");
+    let (item, wrote) = out.reasoning_items[0].reasoning_of("reasoning").unwrap();
+    assert_eq!(out.reasoning_items.len(), 1);
+    assert_eq!(item["encrypted_content"], "enc-1");
+    assert_eq!(wrote, "chatgpt/gpt-plan");
+    // The plan gets it back; an API key's account couldn't open it.
+    let req = ResponsesRequest {
+        model: "chatgpt/gpt-plan".into(),
+        effort: None,
+        input: vec![
+            out.reasoning_items[0].clone(),
+            InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText("Hi.".into())],
+            },
+        ],
+        conversation_id: "c1".into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let sent = |account: &str| {
+        crate::route::providers::openai_responses_body("gpt-plan", None, &req, false, account)
+            .to_string()
+            .contains("enc-1")
+    };
+    assert!(sent(&account("gpt-plan")));
+    assert!(!sent("gpt-plan"));
+}
+
+#[test]
 fn stream_error_maps_a_plan_usage_code() {
     install_fakes(0);
     save_session(&Session {
@@ -307,4 +366,53 @@ fn plan_calls_never_target_backend_api() {
     let src = include_str!("chatgpt_plan.rs");
     assert!(!src.contains("backend-api"));
     assert!(src.contains("https://api.openai.com/v1/responses"));
+}
+
+/// Signing in to another ChatGPT account must not strand the chats the first
+/// one reasoned in.
+#[test]
+fn a_chat_another_plan_account_reasoned_in_still_gets_an_answer() {
+    install_fakes(0);
+    let dir = temp_dir();
+    install_signed_plan_for_tests(&dir);
+    *TEST_STREAM.lock().unwrap() = Some(
+        concat!(
+            r#"data: {"type":"response.output_text.delta","delta":"Hi."}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1},"output":[]}}"#,
+            "\n\n",
+        )
+        .into(),
+    );
+    let sealed =
+        r#"{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc-other-account"}"#;
+    let say = |role: &str, text: &str| InputItem::Message {
+        role: role.into(),
+        content: vec![ContentPart::InputText(text.into())],
+    };
+    let req = ResponsesRequest {
+        model: "chatgpt/gpt-plan".into(),
+        effort: None,
+        input: vec![
+            say("user", "Hi"),
+            InputItem::reasoning(sealed, "chatgpt/gpt-plan").unwrap(),
+            say("assistant", "Hello."),
+            say("user", "Again"),
+        ],
+        conversation_id: "c1".into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let out = stream_model(
+        &dir,
+        "chatgpt/gpt-plan",
+        None,
+        &req,
+        CALL_DATA,
+        &CancelToken::new(),
+        &mut |_| {},
+    );
+    assert_eq!(out.unwrap().text, "Hi.");
 }

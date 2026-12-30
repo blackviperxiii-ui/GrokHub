@@ -13,7 +13,10 @@ const FIX: FixView = {
   options: [{ kind: "ask", title: "Ask about it", why: "Talk it through.", steps: [] }],
   compare: [],
 };
-vi.mock("./api", () => ({ pulseFix: () => Promise.resolve(FIX) }));
+vi.mock("./api", () => ({
+  pulseFix: () => Promise.resolve(FIX),
+  getAiModels: () => Promise.reject(new Error("no AI models here")),
+}));
 vi.mock("./autoSetupApi", () => ({ autoSetup: () => Promise.resolve(null), TEXT_STEPS: [100, 115, 130, 150] }));
 vi.mock("./onboardApi", async (orig) => {
   const real = await orig<typeof import("./onboardApi")>();

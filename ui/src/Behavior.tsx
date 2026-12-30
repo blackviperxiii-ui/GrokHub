@@ -4,12 +4,15 @@ import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, t
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
 import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import { CreativeMomentsSetting } from "./features/creative-moments/CreativeMoments";
+import { ProactiveDialSetting } from "./features/proactive-conversations/ProactiveConversations";
 import {
   loadActivityDensity,
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { saveStayOpen, useStayOpen } from "./features/trace-tree/prefs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
@@ -66,6 +69,7 @@ export function Behavior({
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const stayOpen = useStayOpen();
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const { error, errorScope, localNotices, notifySaved, runSave } = useSettingSave<"chat" | "notifications">(onToast);
   const pageRef = useRef<BehaviorPage | null>(null);
@@ -184,7 +188,7 @@ export function Behavior({
   }
 
   return (
-    <div className="behavior" role="group" aria-label="Behavior">
+    <div className="behavior settings-cards" role="group" aria-label="Behavior">
       <section className="settings-group" aria-label="Chat & writing">
         <h2>Chat &amp; writing</h2>
         <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on }, "Suggestions saved")}>
@@ -226,6 +230,16 @@ export function Behavior({
           }}
         />
         <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
+        <Toggle
+          checked={stayOpen}
+          onChange={(on) => {
+            saveStayOpen(on);
+            notifySaved("Keep thinking open saved");
+          }}
+        >
+          Keep thinking open
+        </Toggle>
+        <p className="note">Finished thinking stays open instead of folding to one line when the answer starts.</p>
         {dock && (
           <>
             <h3>Pages</h3>
@@ -273,6 +287,8 @@ export function Behavior({
           <button type="submit">Save quiet hours</button>
         </form>
         <p className="note">{SCHEDULE_NOTE}</p>
+        <ProactiveDialSetting />
+        <CreativeMomentsSetting />
         {error && errorScope === "notifications" && (
           <p className="note warn" role="alert">
             {error}

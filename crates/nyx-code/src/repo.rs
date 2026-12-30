@@ -1,4 +1,4 @@
-//! Code tab: a read-only look at the workspace's git repo (branch, changed
+//! Project chat: a read-only look at the workspace's git repo (branch, changed
 //! files, one file's diff) and the app's built-in skills. Nothing here writes
 //! to the repo or edits a skill.
 //!
@@ -30,6 +30,9 @@ pub struct Changed {
     pub status: String,
     /// Staged for the next commit.
     pub staged: bool,
+    /// Latest `/rewind` step backing this file, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_step: Option<u64>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,17 @@ pub(crate) fn git_env(
     args: &[&str],
     env: &[(&str, &OsStr)],
 ) -> Result<(i32, String), String> {
+    let (code, out) = git_bytes(dir, args, env)?;
+    Ok((code, String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// [`git_env`] with the output as git wrote it, for a patch of a file that
+/// isn't UTF-8.
+pub(crate) fn git_bytes(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+) -> Result<(i32, Vec<u8>), String> {
     let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
@@ -84,8 +98,7 @@ pub(crate) fn git_env(
     let out = c
         .output()
         .map_err(|_| "git isn't installed or couldn't start".to_string())?;
-    let code = out.status.code().unwrap_or(-1);
-    Ok((code, String::from_utf8_lossy(&out.stdout).into_owned()))
+    Ok((out.status.code().unwrap_or(-1), out.stdout))
 }
 
 /// `origin`'s URL, if this folder is a repo with that remote.
@@ -165,6 +178,7 @@ pub fn parse_status(out: &str) -> Status {
             path: path.to_string(),
             status: status_word(x, y).into(),
             staged: x != ' ' && x != '?',
+            rewind_step: None,
         });
     }
     st

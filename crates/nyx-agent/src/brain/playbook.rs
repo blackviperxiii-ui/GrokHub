@@ -141,22 +141,40 @@ pub fn load(config_dir: &Path) -> (Vec<Loaded>, Vec<String>) {
         })
         .collect();
     let mut problems = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(playbooks_dir(config_dir))
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(playbooks_dir(config_dir)) {
+        Ok(rd) => {
+            let mut files = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(e) => {
+                        let p = e.path();
+                        if p.extension().is_some_and(|e| e == "toml") {
+                            files.push(p);
+                        }
+                    }
+                    Err(e) => problems.push(format!("Couldn't list a playbook file: {e}")),
+                }
+            }
+            files
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            problems.push(format!("Couldn't read the playbooks folder: {e}"));
+            Vec::new()
+        }
+    };
     files.sort_by_key(|p| p.file_stem().map(|s| s.to_os_string()));
     for path in files {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!("{name}: couldn't read the file: {e}"));
+                continue;
+            }
         };
         let p = match parse(&text) {
             Ok(p) => p,
@@ -209,6 +227,20 @@ pub fn save(config_dir: &Path, text: &str) -> Result<Playbook, String> {
     Ok(p)
 }
 
+/// `base`, or `base-2`, `base-3`, … when a shipped playbook or a file of the
+/// user's already has it, so a new playbook never lands on top of another.
+pub fn free_id(config_dir: &Path, base: &str) -> Result<String, String> {
+    let (all, _) = load(config_dir);
+    let taken = |cand: &str| {
+        all.iter().any(|l| l.playbook.id == cand) || file_for(config_dir, cand).exists()
+    };
+    let base: String = base.chars().take(core_pb::ID_MAX - 3).collect();
+    std::iter::once(base.clone())
+        .chain((2..100).map(|n| format!("{base}-{n}")))
+        .find(|c| !taken(c))
+        .ok_or_else(|| "too many copies".to_string())
+}
+
 /// Copy a playbook to a new id of the user's ("<id>-copy", then "-copy-2", …).
 pub fn duplicate(config_dir: &Path, id: &str) -> Result<Playbook, String> {
     let (all, _) = load(config_dir);
@@ -216,17 +248,7 @@ pub fn duplicate(config_dir: &Path, id: &str) -> Result<Playbook, String> {
         .iter()
         .find(|l| l.playbook.id == id)
         .ok_or_else(|| format!("no playbook `{id}`"))?;
-    let taken = |cand: &str| {
-        all.iter().any(|l| l.playbook.id == cand) || file_for(config_dir, cand).exists()
-    };
-    let base: String = format!("{id}-copy")
-        .chars()
-        .take(core_pb::ID_MAX - 3)
-        .collect();
-    let new_id = std::iter::once(base.clone())
-        .chain((2..100).map(|n| format!("{base}-{n}")))
-        .find(|c| !taken(c))
-        .ok_or("too many copies")?;
+    let new_id = free_id(config_dir, &format!("{id}-copy"))?;
     let name: String = format!("{} (copy)", src.playbook.name)
         .chars()
         .take(core_pb::NAME_MAX)
@@ -850,6 +872,44 @@ mod tests {
             pick_id("do you like games?").as_deref(),
             Some("chat-hangout")
         );
+    }
+
+    #[test]
+    fn game_tuning_needs_a_tuning_ask_not_a_game_night() {
+        let (all, _) = load(&crate::harness::test_dir("playbook-game-tuning-intent"));
+        let pick_id = |text: &str| {
+            let b = crate::brain::classify(
+                &crate::brain::BriefInput {
+                    text,
+                    ..Default::default()
+                },
+                None,
+            );
+            pick(&all, b.intent.as_str(), &b.domain, "linux", &b.mood).map(|p| p.id.clone())
+        };
+        for ask in [
+            "Plan a World of Warcraft night session for Saturday",
+            "Schedule a WoW night session with friends on Friday",
+            "Set up a game night in World of Warcraft",
+            "Set up a WoW session for tonight",
+            "Help me schedule a raid night for wow with my squad",
+            "Play Fortnite with friends this weekend",
+            "World of Warcraft",
+            "Minecraft",
+            "Find a duo tonight",
+        ] {
+            assert_ne!(pick_id(ask).as_deref(), Some("game-tuning"), "{ask}");
+        }
+        for ask in [
+            "Tune World of Warcraft for 120 FPS",
+            "tune wow to hit 120fps",
+            "Optimize Fortnite graphics settings",
+            "Cyberpunk settings for this PC",
+            "How do I get more FPS in Valorant?",
+            "Elden Ring keeps stuttering",
+        ] {
+            assert_eq!(pick_id(ask).as_deref(), Some("game-tuning"), "{ask}");
+        }
     }
 
     fn shipped_one(id: &str) -> Playbook {

@@ -43,8 +43,6 @@ ui/src/browserCompanion.test.ts
 ui/src/browserCompanion.ts
 ui/src/browserMenu.test.ts
 ui/src/browserMenu.ts
-ui/src/BudgetCard.test.tsx
-ui/src/BudgetCard.tsx
 ui/src/BusySlash.test.tsx
 ui/src/ChangeRows.test.tsx
 ui/src/ChangeRows.tsx
@@ -318,7 +316,6 @@ ui/src/Skills.tsx
 ui/src/SlashMenu.test.tsx
 ui/src/SlashMenu.tsx
 ui/src/SourceChips.tsx
-ui/src/spendApi.ts
 ui/src/StatusPills.test.tsx
 ui/src/StatusPills.tsx
 ui/src/SteamPulseSources.test.tsx

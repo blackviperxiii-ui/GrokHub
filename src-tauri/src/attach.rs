@@ -17,7 +17,7 @@ use nyx_core::attach::{
     append_composer, attach_kind, attach_name, attach_send_line, image_pixels_ok,
     pending_item_user_message, pending_item_with_model, png_ihdr_size, validate_pending_path,
     AttachKind, PendingFileRole, PendingItemStatus, PendingValidateIssue, IMAGE_FILE_CAP,
-    PENDING_ATTACH_MAX, TEXT_FILE_CAP,
+    MODEL_FILE_CAP, PENDING_ATTACH_MAX, TEXT_FILE_CAP,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,38 @@ pub enum Kind {
     Text,
     /// A PDF the agent reads.
     Document,
+    /// An STL, 3MF, OBJ or GLB the agent's 3D tools and Print Lab open.
+    Model,
+}
+
+impl Kind {
+    fn of(name: &str) -> Self {
+        match attach_kind(name) {
+            AttachKind::Image => Self::Image,
+            AttachKind::Text => Self::Text,
+            AttachKind::Model => Self::Model,
+            _ => Self::Document,
+        }
+    }
+
+    /// The most bytes a file of this kind may have.
+    fn cap(self) -> u64 {
+        match self {
+            Self::Image => IMAGE_FILE_CAP,
+            Self::Text => TEXT_FILE_CAP as u64,
+            Self::Document => DOC_FILE_CAP,
+            Self::Model => MODEL_FILE_CAP,
+        }
+    }
+
+    fn core(self) -> AttachKind {
+        match self {
+            Self::Image => AttachKind::Image,
+            Self::Text => AttachKind::Text,
+            Self::Document => AttachKind::Doc,
+            Self::Model => AttachKind::Model,
+        }
+    }
 }
 
 /// One file waiting on the composer.
@@ -220,24 +252,14 @@ fn thumb(bytes: &[u8]) -> Option<String> {
 /// The type and size rules, before anything is read: what the file is, or
 /// the cabin's refusal.
 fn check_meta(name: &str, size: u64) -> Result<Kind, String> {
-    let status = validate_pending_path(name, size);
-    let kind = match status {
-        PendingItemStatus::Valid(PendingFileRole::VisionImage) => Kind::Image,
-        PendingItemStatus::Valid(PendingFileRole::Document) => match attach_kind(name) {
-            AttachKind::Text => Kind::Text,
-            _ => Kind::Document,
-        },
+    let kind = match validate_pending_path(name, size) {
+        PendingItemStatus::Valid(_) => Kind::of(name),
         // GIF, WebP, BMP and SVG need a re-encode the shell doesn't do; the
         // composer turns a pasted or dropped one into a PNG first.
         PendingItemStatus::NeedsTranscode => return Err(unsupported(name)),
         other => return Err(refusal(name, other)),
     };
-    let cap = match kind {
-        Kind::Image => IMAGE_FILE_CAP,
-        Kind::Text => TEXT_FILE_CAP as u64,
-        Kind::Document => DOC_FILE_CAP,
-    };
-    if size > cap {
+    if size > kind.cap() {
         return Err(too_large(name));
     }
     Ok(kind)
@@ -257,18 +279,13 @@ fn check_bytes(name: &str, kind: Kind, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn label(kind: Kind, name: &str) -> String {
-    let core = match kind {
-        Kind::Image => AttachKind::Image,
-        Kind::Text => AttachKind::Text,
-        Kind::Document => AttachKind::Doc,
-    };
-    nyx_core::attach::attach_chip_label(core, name)
+    nyx_core::attach::attach_chip_label(kind.core(), name)
 }
 
 fn role(kind: Kind) -> PendingFileRole {
     match kind {
         Kind::Image => PendingFileRole::VisionImage,
-        Kind::Text | Kind::Document => PendingFileRole::Document,
+        Kind::Text | Kind::Document | Kind::Model => PendingFileRole::Document,
     }
 }
 
@@ -404,8 +421,8 @@ impl Trays {
         model_mods: &[&str],
     ) -> Result<Staged, String> {
         let name = safe_name(name);
-        // Base64 is 4 bytes per 3: refuse a body past every cap unread.
-        if data.len() as u64 / 4 * 3 > IMAGE_FILE_CAP + 3 {
+        // Base64 is 4 bytes per 3: refuse a body past its cap unread.
+        if data.len() as u64 / 4 * 3 > Kind::of(&name).cap() + 3 {
             return Err(too_large(&name));
         }
         let bytes = base64::engine::general_purpose::STANDARD
@@ -433,7 +450,7 @@ impl Trays {
         let kind = check_meta(&name, meta.len())?;
         let mut bytes = Vec::new();
         std::fs::File::open(path)
-            .and_then(|f| f.take(IMAGE_FILE_CAP + 1).read_to_end(&mut bytes))
+            .and_then(|f| f.take(kind.cap() + 1).read_to_end(&mut bytes))
             .map_err(|_| format!("{name}: can't open the file"))?;
         // It grew after the size check.
         let kind = check_meta(&name, bytes.len() as u64).and(Ok(kind))?;
@@ -515,14 +532,13 @@ pub fn compose(text: &str, items: &[Staged], model_mods: &[String]) -> Result<Co
         if let Some(note) = model_note(item.kind, &mods) {
             return Err(format!("{}: {note}", item.name));
         }
-        let line = match item.kind {
-            Kind::Image => {
-                images.push(data_url(item)?);
-                attach_send_line(AttachKind::Image, &item.name, &item.path)
-            }
-            Kind::Text => attach_send_line(AttachKind::Text, &item.name, &item.path),
-            Kind::Document => attach_send_line(AttachKind::Doc, &item.name, &item.path),
-        };
+        if item.kind == Kind::Image {
+            images.push(data_url(item)?);
+        }
+        let mut line = attach_send_line(item.kind.core(), &item.name, &item.path);
+        if item.kind == Kind::Model {
+            line.push_str(&format!(" It is {} bytes.", item.bytes));
+        }
         out = append_composer(&out, &line);
     }
     Ok(Composed { text: out, images })
@@ -627,6 +643,52 @@ mod tests {
             trays.stage(&config, "shell-a4", "fake.png", b"hello there friend", BOTH),
             Err("fake.png: file type is not supported".to_string())
         );
+    }
+
+    #[test]
+    fn a_3d_model_is_staged_past_the_picture_cap_and_print_lab_can_import_it() {
+        let config = temp_dir("model");
+        let trays = Trays::default();
+        let big = vec![0u8; IMAGE_FILE_CAP as usize + 1];
+        for name in ["part.stl", "plate.3MF", "toy.obj", "scan.glb"] {
+            let staged = trays
+                .stage(&config, "shell-m1", name, &big, BOTH)
+                .expect("staged");
+            assert_eq!((staged.kind, staged.status), (Kind::Model, None), "{name}");
+            assert_eq!(staged.label, format!("3D model {name}"));
+        }
+        // A file on this computer and the UI's base64 have the same room.
+        let src = config.join("bracket.stl");
+        std::fs::write(&src, &big).expect("write");
+        let staged = trays
+            .stage_path(&config, "shell-m1", &src, BOTH)
+            .expect("staged");
+        let data = base64::engine::general_purpose::STANDARD.encode(&big);
+        trays
+            .stage_base64(&config, "shell-m1", "bracket.stl", &data, BOTH)
+            .expect("staged");
+        let sent = compose(
+            "print this",
+            std::slice::from_ref(&staged),
+            &["text".into()],
+        );
+        assert_eq!(
+            sent.expect("composed").text,
+            format!(
+                "print this\n3D model bracket.stl is on this computer at {}. Use the 3D tools on it, not read_file. It is 8388609 bytes.",
+                staged.path
+            )
+        );
+        let imported = crate::artifacts::import_print_lab_model(&config, &staged.path);
+        assert_eq!(imported.expect("imported").format, "stl");
+        let huge = config.join("huge.stl");
+        let file = std::fs::File::create(&huge).expect("create");
+        file.set_len(MODEL_FILE_CAP + 1).expect("size");
+        assert_eq!(
+            trays.stage_path(&config, "shell-m1", &huge, BOTH),
+            Err("huge.stl: file is too large".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

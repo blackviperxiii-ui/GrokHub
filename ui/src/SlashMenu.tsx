@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { slashHits, type SlashHit } from "./api";
+import { Tooltip } from "./features/floating/Tooltip";
 
 /** Rust's whitespace is JS `\s` without U+FEFF and with U+0085. */
 const RUST_SHELL_LINE = /^(?:(?!\uFEFF)\s|\u0085)*\$ (?:\uFEFF|(?!\u0085)\S)/;
@@ -81,6 +82,7 @@ export function SlashMenu({
           role="option"
           aria-selected={i === at}
           aria-disabled={hit.disabled ? true : undefined}
+          title={hit.disabled ?? undefined}
           className={hit.disabled ? "slash-row off" : "slash-row"}
           onMouseEnter={() => onHover(i)}
           onMouseDown={(e) => {
@@ -89,9 +91,20 @@ export function SlashMenu({
             onPick(hit);
           }}
         >
-          <code>{hit.cmd}</code>
-          <span className="slash-hint">{hit.hint}</span>
-          {hit.disabled && <span className="badge">{hit.disabled}</span>}
+          {hit.disabled ? (
+            <Tooltip label={hit.disabled} placement="top">
+              <span className="slash-row-body">
+                <code>{hit.cmd}</code>
+                <span className="slash-hint">{hit.hint}</span>
+                <span className="badge">{hit.disabled}</span>
+              </span>
+            </Tooltip>
+          ) : (
+            <>
+              <code>{hit.cmd}</code>
+              <span className="slash-hint">{hit.hint}</span>
+            </>
+          )}
         </li>
       ))}
     </ul>

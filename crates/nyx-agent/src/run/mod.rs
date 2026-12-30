@@ -2,6 +2,7 @@
 //! checklist has nothing open ([`crate::drive`]), or at the caller's turn cap
 //! (`max_turns` 0 means none).
 
+mod background_checkpoint;
 mod compact;
 mod events;
 mod finalize;
@@ -9,17 +10,23 @@ mod job_tools;
 mod prepare;
 mod repeats;
 mod stream;
+mod strikes;
 mod tool_exec;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use nyx_core::wire::Thought;
+
 use crate::gate::{Gate, PermitWait};
 use crate::tasks::TaskHub;
 use crate::tools::DesktopOps;
 use crate::{CancelToken, InputItem, ModelClient, Usage};
 
+pub use background_checkpoint::{
+    bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
+};
 #[allow(unused_imports)]
 pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
 pub(crate) use finalize::citation_note;
@@ -37,8 +44,9 @@ use compact::{own_start, settle};
 use events::user_message;
 #[cfg(test)]
 use job_tools::bound_job_tool_set;
+pub(crate) use prepare::holds_outside_text;
 #[cfg(test)]
-use prepare::{holds_outside_text, hosted_for_step, scrub_turn_labels};
+use prepare::{hosted_for_step, scrub_turn_labels};
 #[cfg(test)]
 use repeats::escalate_on_stall;
 #[cfg(test)]
@@ -55,6 +63,23 @@ Reply to the greeting. Offer an automation only when they ask for one.";
 pub const REPEAT_REPLAN: &str = "not run: the same call already ran twice. Stop repeating it. \
 Re-read the goal, say in one line what you tried, then pick a different approach \
 (another tool, another route or a smaller sub-step) and go on.";
+
+/// [`REPEAT_REPLAN`] for a repeat of tool `name`, ending in the one thing to do next.
+pub(crate) fn repeat_refusal(name: &str) -> String {
+    let next = match name {
+        "run_terminal_command" => {
+            "work from the output it already gave, errors included. Run it again only after you change a file it reads"
+        }
+        n if crate::tools::file_ops::is_file_change(n) => {
+            "call read_file on that file to see what it holds now, then make a different edit or go on to the next step"
+        }
+        n if crate::gate::is_readonly(n) || crate::gate::is_web_lookup(n) => {
+            "if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else"
+        }
+        _ => "if it worked, use that result; if it failed, change the arguments or use another tool",
+    };
+    format!("{REPEAT_REPLAN} Next: {next}.")
+}
 /// Told to the user after two searches in one turn come back empty.
 pub const SEARCH_EMPTY_STOP: &str =
     "I stopped searching. Two searches in this turn came back with nothing.";
@@ -226,16 +251,26 @@ limit before they finished. Say continue and I'll go on in smaller steps.";
 /// Shown when a busy model still couldn't answer after the turn's resumes.
 pub const BUSY_GAVE_UP: &str = "The model is too busy to answer right now, so I stopped after several tries. Send it again in a minute, or pick another model.";
 
+/// A turn that ended partway through an answer. The page shows it as a line
+/// under the words that arrived, with a way to go on.
+pub const INTERRUPTED: &str = "The response was interrupted.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     Text(String),
-    Thought(String),
+    Thought(Thought),
     Tool {
         id: String,
         name: String,
         status: String,
         detail: String,
         image: Option<String>,
+    },
+    /// Output a running shell command just wrote, for the open tool row `id`.
+    /// The [`LoopEvent::Tool`] that ends the call carries the whole result.
+    ToolOutput {
+        id: String,
+        chunk: crate::tools::term_text::LiveChunk,
     },
     Usage(Usage),
     /// Context meter for the usage event that follows.
@@ -287,6 +322,11 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// The reply stopped partway. What was shown of it stays. `resuming`: the
+    /// next free model goes on from there.
+    Interrupted {
+        resuming: bool,
+    },
     /// Grounding check on the final reply: cites repo paths that failed verification.
     /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
     Unverified {
@@ -299,6 +339,8 @@ pub enum LoopEvent {
         helper: Option<String>,
         attempt: u32,
         state: RetryPhase,
+        /// How long the wait takes, when that is known.
+        wait_ms: Option<u64>,
     },
 }
 
@@ -379,6 +421,11 @@ impl Default for SteerQueue {
 
 pub trait HaltCheck {
     fn halted(&self) -> bool;
+
+    /// Halted with everything else, not by this chat's own Stop.
+    fn everywhere(&self) -> bool {
+        self.halted()
+    }
 }
 
 pub struct LoopIn<'a> {
@@ -482,6 +529,13 @@ struct TurnState {
     stall: crate::stall::Stall,
     stall_tracker: crate::stall::StallTracker,
     step_model: Option<String>,
+    /// This step's reply came from this computer's model.
+    step_on_device: bool,
+    /// It ran on a free cloud model the router picked.
+    step_on_free: bool,
+    /// A free model stopped partway through an answer in this turn.
+    free_cut: bool,
+    strikes: strikes::Strikes,
     nonstop_guard: Option<crate::code_panel::NonstopGuard>,
     edited_files_in_turn: HashSet<String>,
     pushback: bool,
@@ -513,7 +567,6 @@ struct TurnState {
     last_step_failed: bool,
     missed_mcp_server: Option<String>,
     pushed_unchecked: Vec<String>,
-    casual: bool,
     post_mark: Option<(usize, Option<crate::post_check::Ran>)>,
     post_notes: usize,
     cited: Vec<String>,
@@ -526,6 +579,7 @@ struct TurnState {
     judge_done: bool,
     written_handled: bool,
     edit_verify: crate::edit_verify::EditVerifyState,
+    lsp_diagnostics_seen: std::collections::HashMap<String, std::collections::HashSet<String>>,
     verify_escalated: bool,
     verify_exhausted_noted: bool,
     read_ledger: crate::grounding::ReadLedger,
@@ -630,6 +684,10 @@ impl TurnState {
             stall: crate::stall::Stall::default(),
             stall_tracker: crate::stall::StallTracker::default(),
             step_model: None,
+            step_on_device: false,
+            step_on_free: false,
+            free_cut: false,
+            strikes: strikes::Strikes::default(),
             nonstop_guard,
             edited_files_in_turn: HashSet::new(),
             pushback,
@@ -654,7 +712,6 @@ impl TurnState {
             last_step_failed: false,
             missed_mcp_server: None,
             pushed_unchecked: Vec::new(),
-            casual: input.depth == 0 && crate::route::intent::casual_turn(user_text),
             post_mark: None,
             post_notes: 0,
             cited: Vec::new(),
@@ -665,6 +722,7 @@ impl TurnState {
             judge_done: false,
             written_handled: false,
             edit_verify: crate::edit_verify::EditVerifyState::default(),
+            lsp_diagnostics_seen: std::collections::HashMap::new(),
             verify_escalated: false,
             verify_exhausted_noted: false,
             read_ledger: crate::grounding::ReadLedger::default(),
@@ -841,6 +899,7 @@ pub(crate) fn run_loop_from(
     mut kept: Kept,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
+    let _memory_turn = crate::temporal_memory::TurnScope::begin(input.conversation_id, user_text);
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats
     // saved like that, and on the way out, so no provider ever sees a call
@@ -1119,6 +1178,18 @@ fn run_turn(
                 );
             }
         };
+        // Save before any tool runs, whichever transport answered.
+        if let Err(error) = background_checkpoint::step(input, &turn.text, &turn.calls) {
+            return finish(
+                input,
+                StopReason::Error(error),
+                state.end,
+                state.usage,
+                state.compacted_once,
+                state.disk_at,
+                true,
+            );
+        }
         if turn.calls.is_empty() {
             match finalize::handle_empty_reply(
                 input,
@@ -1150,6 +1221,7 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
+            events::drop_failed_draft(history, on_event, &last_assistant);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;
@@ -1193,6 +1265,18 @@ fn run_turn(
                     );
                 }
             };
+        if let Err(error) = background_checkpoint::check(input) {
+            flush_turn_disk(input, history, &mut state, thoughts, false);
+            return finish(
+                input,
+                StopReason::Error(error),
+                state.end,
+                state.usage,
+                state.compacted_once,
+                state.disk_at,
+                true,
+            );
+        }
         if !input.conversation_id.is_empty() {
             // Check the step off here, before the next model turn, so the
             // plan card crosses it out even when the model batches todo_write.
@@ -1202,6 +1286,12 @@ fn run_turn(
                 on_event(LoopEvent::Todos(rows));
             }
         }
+        finalize::attach_post_edit_lsp_diagnostics(
+            input,
+            history,
+            &kept.ran[step_ran_start.min(kept.ran.len())..],
+            &mut state,
+        );
         if let Some(stop) = repeats::after_tool_batch(
             input,
             history,
@@ -1210,7 +1300,7 @@ fn run_turn(
             batch_schema_repair,
             batch_schema_plain,
             step_ran_start,
-            &kept.ran,
+            kept,
             &mut state,
             on_event,
         ) {

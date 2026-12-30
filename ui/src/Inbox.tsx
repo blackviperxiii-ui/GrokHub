@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { answerInbox, decisionInbox, listChats, type Decision } from "./api";
+import { errorText } from "./errorText";
+import { AgentInbox } from "./features/agent-inbox/AgentInbox";
 import { startPoll } from "./features/poll/startPoll";
 import { ConfirmRow } from "./ui";
 
@@ -19,6 +21,15 @@ export function needsLine(count: number): string {
  * row opens its chat instead, and its Deny cancels the ask. Hard rows
  * never offer Always. */
 export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) {
+  return (
+    <>
+      <DecisionInbox onOpenChat={onOpenChat} />
+      <AgentInbox onOpenChat={onOpenChat} />
+    </>
+  );
+}
+
+function DecisionInbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) {
   const [rows, setRows] = useState<Decision[]>([]);
   const [titles, setTitles] = useState<Record<string, string>>({});
   const [open, setOpen] = useState(false);
@@ -65,7 +76,7 @@ export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) 
       const out = await answerInbox(row.chatId, row.id, row.kind, approve);
       if (out.startsWith("open:")) onOpenChat(out.slice("open:".length));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
       setRows((prev) => (prev.some((r) => rowKey(r) === key) ? prev : [...prev, snapshot]));
     } finally {
       busyRef.current.delete(key);

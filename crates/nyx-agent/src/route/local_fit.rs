@@ -8,7 +8,7 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
-//! 2. System: drop the optional guidance sections, the Code tab's always-on
+//! 2. System: drop the optional guidance sections, project chat's always-on
 //!    skills last. Safety, memory, the cabin rules, the personality and
 //!    AGENTS.md stay.
 //! 3. Older user turns lose the per-turn cabin notes (the newest keeps them).
@@ -61,7 +61,7 @@ pub const SPARE_TOOLS: &[&str] = &[
 ];
 
 /// System sections that are guidance, not safety, dropped in this order.
-/// The Code tab's always-on skills (about 10k tokens) go last, so they stay
+/// Project chat's always-on skills (about 10k tokens) go last, so they stay
 /// whenever cutting the small sections is enough.
 const OPTIONAL_SECTIONS: &[&str] = &[
     "formatting",
@@ -182,8 +182,31 @@ pub fn fit_keeping(
     keep: &[&str],
 ) -> (ResponsesRequest, Fitted) {
     let key = req.conversation_id.as_str();
+    let (out, done, next) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), keep);
+    if !key.is_empty() {
+        let mut m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|(k, _)| k != key);
+        if m.len() >= STICKY_CHATS {
+            m.pop_front();
+        }
+        m.push_back((key.to_string(), next));
+    }
+    (out, done)
+}
+
+/// Whether [`fit`] would get `req` into `n_ctx` with its newest message whole.
+/// It changes neither the request nor what the chat's later turns cut, so the
+/// router can ask it before it picks a side.
+pub fn would_fit(req: &ResponsesRequest, n_ctx: u64) -> bool {
+    let (out, done, _) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), &[]);
+    !done.newest_clipped && request_tokens(&out) <= n_ctx.saturating_sub(reply_reserve(n_ctx))
+}
+
+/// What this chat's earlier turns cut for this window.
+fn prior_cuts(req: &ResponsesRequest, n_ctx: u64) -> Sticky {
+    let key = req.conversation_id.as_str();
     let start = chat_start(&req.input);
-    let prior = (!key.is_empty())
+    (!key.is_empty())
         .then(|| {
             let m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
             m.iter().find(|(k, _)| k == key).map(|(_, s)| s.clone())
@@ -194,17 +217,7 @@ pub fn fit_keeping(
             start,
             n_ctx,
             ..Default::default()
-        });
-    let (out, done, next) = fit_from(req, n_ctx, prior, keep);
-    if !key.is_empty() {
-        let mut m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|(k, _)| k != key);
-        if m.len() >= STICKY_CHATS {
-            m.pop_front();
-        }
-        m.push_back((key.to_string(), next));
-    }
-    (out, done)
+        })
 }
 
 fn fit_from(
@@ -219,17 +232,29 @@ fn fit_from(
     let fits = |out: &ResponsesRequest| request_tokens(out) <= budget;
     if s.tools || !fits(&out) {
         let before = out.tools.len();
-        out.tools.retain(|t| {
+        let extras =
+            crate::local_harness::disclosure::kept_extras(&req.conversation_id, CORE_TOOLS);
+        let extra = |t: &serde_json::Value| {
             t["name"]
                 .as_str()
-                .is_some_and(|name| CORE_TOOLS.contains(&name) || keep.contains(&name))
+                .is_some_and(|n| !keep.contains(&n) && extras.iter().any(|e| e == n))
+        };
+        out.tools.retain(|t| {
+            extra(t)
+                || t["name"]
+                    .as_str()
+                    .is_some_and(|name| CORE_TOOLS.contains(&name) || keep.contains(&name))
         });
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
-            names_only_index(t);
-            if t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
+            names_only_index(t, &[]);
+            if extra(t) || t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
                 required_only(t);
             }
+        }
+        if !extras.is_empty() && !fits(&out) {
+            out.tools.retain(|t| !extra(t));
+            done.tools_cut = true;
         }
         s.tools = true;
     }
@@ -306,7 +331,7 @@ const INDEX_AT: &str = "Full deferred index:\n";
 
 /// `tool_search` with its index cut to the tool names: a small window still
 /// reaches every deferred tool for a fraction of the tokens.
-fn names_only_index(tool: &mut serde_json::Value) {
+pub(crate) fn names_only_index(tool: &mut serde_json::Value, also: &[&str]) {
     if tool["name"].as_str() != Some(crate::tools::registry::TOOL_SEARCH) {
         return;
     }
@@ -321,6 +346,7 @@ fn names_only_index(tool: &mut serde_json::Value) {
         .filter_map(|l| l.split(" — ").next())
         .map(str::trim)
         .filter(|n| !n.is_empty())
+        .chain(also.iter().copied())
         .collect();
     tool["description"] = format!(
         "Search deferred tools by name or toolset, then load_tool_schema. Deferred tools: {}",
@@ -468,6 +494,32 @@ fn cap_agents(input: &mut [InputItem], max_tokens: u64) -> bool {
     true
 }
 
+/// Tokens of the guidance [`fit`] drops before it touches the chat.
+pub fn guidance_tokens(input: &[InputItem]) -> u64 {
+    let mut bytes = 0;
+    for item in input {
+        let InputItem::Message { role, content } = item else {
+            break;
+        };
+        if role != "system" {
+            break;
+        }
+        for part in content {
+            let ContentPart::InputText(text) = part else {
+                continue;
+            };
+            for tag in OPTIONAL_SECTIONS {
+                let close = format!("</{tag}>");
+                bytes += text
+                    .find(&format!("<{tag}>\n"))
+                    .and_then(|start| text[start..].find(&close))
+                    .map_or(0, |len| len + close.len());
+            }
+        }
+    }
+    crate::tokens::estimate_token_bytes(bytes as u64)
+}
+
 /// Remove `<tag>…</tag>` from the leading system messages. True when found.
 fn strip_system_section(input: &mut [InputItem], tag: &str) -> bool {
     let open = format!("<{tag}>\n");
@@ -505,7 +557,7 @@ fn strip_system_section(input: &mut [InputItem], tag: &str) -> bool {
 }
 
 /// Older user turns drop their `<cabin-volatile>` notes; the newest keeps its own.
-fn strip_older_notes(input: &mut [InputItem]) -> bool {
+pub(super) fn strip_older_notes(input: &mut [InputItem]) -> bool {
     let Some(last) = input
         .iter()
         .rposition(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
@@ -534,7 +586,7 @@ fn strip_older_notes(input: &mut [InputItem]) -> bool {
 }
 
 /// The typed words of a stored user turn, without its `<cabin-volatile>` block.
-fn without_notes(text: &str) -> &str {
+pub(super) fn without_notes(text: &str) -> &str {
     use crate::prefix_cache::{WRAPPER_END, WRAPPER_START};
     text.strip_prefix(WRAPPER_START)
         .and_then(|rest| rest.split_once(WRAPPER_END))
@@ -610,7 +662,7 @@ pub(crate) fn chat_recap(history: &[InputItem]) -> String {
     )
 }
 
-fn build_recap(
+pub(super) fn build_recap(
     dropped_slice: &[InputItem],
     first_user_pin: Option<&str>,
     max_tokens: u64,
@@ -790,7 +842,7 @@ fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> u
     dropped
 }
 
-fn note_trimmed(head: &mut Vec<InputItem>) {
+pub(super) fn note_trimmed(head: &mut Vec<InputItem>) {
     if let Some(InputItem::Message { content, .. }) = head.last_mut() {
         if let Some(ContentPart::InputText(text)) = content.first_mut() {
             text.push_str("\n\n");

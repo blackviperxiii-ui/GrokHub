@@ -316,10 +316,10 @@ mod tests {
 
     #[test]
     fn a_pinned_field_beats_the_listing() {
-        let mut p = builtin::get("openrouter/deepseek/deepseek-v4.1-flash-1017").unwrap();
+        let mut p = builtin::get("openrouter/deepseek/deepseek-v4.1-flash-1214").unwrap();
         p.pin = vec!["prompt".into(), "roles".into()];
         let mut meta = ModelMeta {
-            id: "openrouter/deepseek/deepseek-v4.1-flash-1017".into(),
+            id: "openrouter/deepseek/deepseek-v4.1-flash-1214".into(),
             prices: Prices {
                 prompt: Some(9_999),
                 completion: Some(7_777),
@@ -337,7 +337,10 @@ mod tests {
             Some(7_777),
             "not pinned: the listing stays"
         );
-        assert_eq!(meta.card.roles, vec!["bulk", "cheap", "long_context"]);
+        assert_eq!(
+            meta.card.roles,
+            vec!["bulk", "cheap", "cheap_code", "long_context"]
+        );
     }
 
     #[test]
@@ -347,10 +350,11 @@ mod tests {
         assert_eq!(free.card.route, Some(Route::OpenRouterFree));
         assert_eq!(free.card.speed_tps, Some(96));
         assert_eq!(free.card.data_policy.trains, Some(true));
-        let mut paid = ModelMeta::bare("openrouter/deepseek/deepseek-v4.1-flash-1017");
+        let mut paid = ModelMeta::bare("openrouter/deepseek/deepseek-v4.1-flash-1214");
         fill(&mut paid, &[SourceKind::OpenAiCompatible]);
         assert_eq!(paid.card.route, Some(Route::OpenRouterPaid));
-        assert_eq!(paid.card.hosts, Some(40));
+        assert_eq!(paid.card.hosts, None);
+        assert_eq!(paid.prices.prompt, Some(200));
         let mut local = ModelMeta::bare("local:gemma-4-31b");
         fill(&mut local, &[SourceKind::Local]);
         assert_eq!(local.card.route, Some(Route::Local));
@@ -430,22 +434,33 @@ mod tests {
 
     #[test]
     fn the_free_roster_and_probation_rows_are_in_the_table() {
-        let north = bundled_card("openrouter/cohere/north-mini-code:free").unwrap();
+        let flint = bundled_card("openrouter/recursive/flint-v1.1:free").unwrap();
         assert_eq!(
-            (north.data_policy.trains, north.data_policy.retains),
+            (flint.data_policy.trains, flint.data_policy.retains),
             (Some(false), Some(true)),
-            "North Mini Code is the private free option"
         );
-        assert_eq!(north.speed_tps, Some(136));
-        let dots = bundled_card("openrouter/dots-studio/dots-3-note-preview:free").unwrap();
-        assert_eq!(dots.expires.as_deref(), Some("2026-12-31"));
+        let particle = bundled_card("openrouter/particle-ai/particle-1:free").unwrap();
+        assert_eq!(particle.data_policy.trains, Some(true));
+        assert!(
+            !bundled_card("openrouter/z-ai/glm-5.3:free")
+                .unwrap()
+                .probation,
+            "the first free model serves no tryout"
+        );
+        assert!(
+            bundled_card("openrouter/liquid/lfm-3-1.7b:free")
+                .unwrap()
+                .probation
+        );
+        // Retired free models read nothing, and never the paid model's row.
         for id in [
+            "openrouter/cohere/north-mini-code:free",
             "openrouter/thinkingmachines/inkling:free",
             "openrouter/poolside/laguna-s-2.1:free",
             "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
             "openrouter/stealth/crouton-alpha:free",
         ] {
-            assert!(bundled_card(id).unwrap().probation, "{id}");
+            assert_eq!(bundled_card(id), None, "{id}");
         }
         assert_eq!(bundled_card("openrouter/openrouter/auto"), None);
         assert_eq!(bundled_card("grok-4.7-fast"), None);
@@ -575,8 +590,13 @@ mod tests {
 
     #[test]
     fn gone_since_propagates_to_model_card() {
-        let mut gone = ModelMeta::bare("openrouter/cohere/north-mini-code:free");
-        fill(&mut gone, &[SourceKind::OpenAiCompatible]);
+        let p = Profile {
+            key: "v/gone".into(),
+            gone_since: Some("2026-11-26".into()),
+            ..Profile::default()
+        };
+        let mut gone = ModelMeta::bare("openrouter/v/gone");
+        fill_from(&mut gone, &p, false, false);
         assert_eq!(gone.card.gone_since.as_deref(), Some("2026-11-26"));
         let mut live = ModelMeta::bare("grok-4.7");
         fill(&mut live, &[SourceKind::XaiApi]);

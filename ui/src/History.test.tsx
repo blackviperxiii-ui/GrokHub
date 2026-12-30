@@ -51,6 +51,7 @@ vi.mock("./api", async () => {
 vi.mock("./autoSetupApi", () => ({ settingAsk: () => Promise.resolve(null) }));
 
 import { Chat } from "./Chat";
+import stylesCss from "./styles.css?raw";
 import {
   DELETE_ALL_ARM_MS,
   DELETE_ALL_NONE,
@@ -719,6 +720,7 @@ describe("Projects tree, Pinned group and read-only chats", () => {
       title: "Sketch the harbor wall",
       lines: [
         { role: "user", text: "Sketch the harbor wall" },
+        { role: "thought", text: "", source: "redacted" },
         { role: "assistant", text: "Here is a sketch." },
       ],
       earlier: 0,
@@ -740,10 +742,41 @@ describe("Projects tree, Pinned group and read-only chats", () => {
       name: "Sketch the harbor wall (read only)",
     });
     expect(within(view).getByText("Here is a sketch.")).toBeVisible();
+    expect(within(view).getByText("Some thinking was hidden")).toBeVisible();
     expect(api.viewReadOnlyChat).toHaveBeenCalledWith(
       "0198f2a4-7b1c-7d2e-9a3f-5c6d7e8f9a0b",
     );
     expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("lays each group out in a card grid, and an open transcript takes a whole row of it", async () => {
+    api.listChats.mockResolvedValue([TODAY]);
+    api.listReadOnlyChats.mockResolvedValue([
+      { id: "cli-1", title: "Sketch the harbor wall", updated: 0, source: "cli" },
+      { id: "cli-2", title: "Old notes", updated: 0, source: "cli" },
+    ]);
+    api.viewReadOnlyChat.mockResolvedValue({ id: "cli-1", title: "Sketch the harbor wall", lines: [], earlier: 0 });
+    render(
+      <>
+        <style>{stylesCss}</style>
+        <History onOpen={() => {}} onDeleted={() => {}} />
+      </>,
+    );
+    const row = await screen.findByRole("listitem", { name: "Sketch the harbor wall" });
+    const other = screen.getByRole("listitem", { name: "Old notes" });
+    const today = screen.getByRole("listitem", { name: TODAY.title });
+    for (const item of [row, today]) {
+      expect(getComputedStyle(item.parentElement!).display).toBe("grid");
+      expect(getComputedStyle(item.parentElement!).getPropertyValue("--grid-min")).toBe("340px");
+    }
+    const toggle = within(row).getByRole("button", { name: /^Sketch the harbor wall/ });
+    expect(getComputedStyle(row).gridColumnEnd).not.toBe("-1");
+    await userEvent.click(toggle);
+    await screen.findByRole("region", { name: "Sketch the harbor wall (read only)" });
+    expect(getComputedStyle(row).gridColumnEnd).toBe("-1");
+    expect(getComputedStyle(other).gridColumnEnd).not.toBe("-1");
+    await userEvent.click(toggle);
+    expect(getComputedStyle(row).gridColumnEnd).not.toBe("-1");
   });
 
   it("a search lists matching tool steps, and a click opens that chat", async () => {

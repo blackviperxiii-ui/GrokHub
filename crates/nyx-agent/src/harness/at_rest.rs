@@ -525,6 +525,12 @@ pub fn has_sealed_data(config_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when a key was made for this config dir, whether or not the keyring
+/// still has it.
+pub fn had_key(config_dir: &Path) -> bool {
+    stored_key_id(config_dir).is_some() || has_sealed_data(config_dir)
+}
+
 /// The key for reading, or why not. `Ok(None)`: no key exists and nothing
 /// here is sealed, so there is nothing to open (fresh or legacy config).
 /// `None`: the answer isn't ready yet (`wait = false` on a blocking store).
@@ -538,7 +544,7 @@ pub fn read_key(config_dir: &Path, wait: bool) -> Option<Result<Option<Arc<Learn
             _ => Ok(Some(k)),
         },
         Ok(None) => {
-            if stored_key_id(config_dir).is_some() || has_sealed_data(config_dir) {
+            if had_key(config_dir) {
                 Err(Locked::Missing)
             } else {
                 Ok(None)
@@ -571,7 +577,7 @@ pub fn write_key(config_dir: &Path) -> Result<Arc<LearnedKey>, Locked> {
         }
         return Ok(k);
     }
-    if stored_key_id(config_dir).is_some() || has_sealed_data(config_dir) {
+    if had_key(config_dir) {
         return Err(Locked::Missing);
     }
     fs::create_dir_all(config_dir).map_err(|_| Locked::Unwritable)?;

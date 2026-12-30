@@ -14,10 +14,13 @@ export const CHAT_ACTIONS: { action: ChatAction; label: string; hint: string }[]
 /** The same words as the Tasks panel's Review button. */
 export const REVIEW_ASK = "Review the change: start one helper with type review, then tell me what it found.";
 
-/** `/changes`, `/review`, `/test` or `/ship` typed alone. */
+/** `/changes`, `/diff`, `/review`, `/test`, `/ship` or `/commit` typed alone. */
 export function chatActionOf(line: string): ChatAction | null {
-  const m = /^\s*\/(changes|review|test|ship)\s*$/.exec(line);
-  return m ? (m[1] as ChatAction) : null;
+  const m = /^\s*\/(changes|diff|review|test|ship|commit)\s*$/.exec(line);
+  if (!m) return null;
+  if (m[1] === "diff") return "changes";
+  if (m[1] === "commit") return "ship";
+  return m[1] as ChatAction;
 }
 
 /** Names of the failed tests in a run's output: Rust, Vitest or Jest, pytest and Go. */
@@ -134,7 +137,7 @@ export function useRunOnce<T>(key: string, start: RunStart<T>): Run<T> {
 export const NO_TEST_COMMAND = "This project has no test command I can find.";
 
 export async function runTests(conversationId: string): Promise<CodeTestResult> {
-  const plan = await codeTestPlan(null, conversationId);
+  const plan = await codeTestPlan(null, conversationId, true);
   if (!plan.command) throw new Error(NO_TEST_COMMAND);
   return codeTestRun(plan.command, conversationId);
 }

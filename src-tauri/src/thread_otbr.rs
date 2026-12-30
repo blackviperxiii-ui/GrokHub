@@ -340,7 +340,7 @@ pub fn enable(
             Ok(view(config_dir))
         }
         OtbrDecision::SuggestDongle { message, .. } => Err(message),
-        OtbrDecision::NoAction => Err("No USB Thread RCP dongle detected.".into()),
+        OtbrDecision::NoAction => Err("No Thread USB adapter plugged in.".into()),
     }
 }
 
@@ -559,5 +559,14 @@ mod tests {
         assert!(enable(&dir, Some("/dev/ttyACM0"), Some("eth0;id")).is_err());
         assert!(enable(&dir, Some("/dev/ttyACM0\" $(id)"), Some("eth0")).is_err());
         assert!(enable(&dir, Some("/dev/../etc/shadow"), Some("eth0")).is_err());
+    }
+
+    #[test]
+    fn enable_reports_plain_missing_adapter_error() {
+        let dir = std::env::temp_dir().join(format!("gh-otbr-none-{}", std::process::id()));
+        assert_eq!(
+            enable(&dir, None, Some("eth0")),
+            Err("No Thread USB adapter plugged in.".to_string())
+        );
     }
 }

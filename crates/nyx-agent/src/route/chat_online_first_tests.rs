@@ -35,13 +35,13 @@ const LITERAL_CODE_HOLDS_MSG: &str =
 
 static HOLDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct HolderGuard {
+pub(super) struct HolderGuard {
     prev: Option<SidecarHolder>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl HolderGuard {
-    fn set(holder: Option<SidecarHolder>) -> Self {
+    pub(super) fn set(holder: Option<SidecarHolder>) -> Self {
         let lock = HOLDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = local_sidecar::holder();
         match holder {
@@ -61,12 +61,12 @@ impl Drop for HolderGuard {
     }
 }
 
-struct CodeSessionGuard {
+pub(super) struct CodeSessionGuard {
     session: String,
 }
 
 impl CodeSessionGuard {
-    fn set(session: &str) -> Self {
+    pub(super) fn set(session: &str) -> Self {
         let g: code_guard::Guard = Arc::new(|_, _, _| Some(GateDecision::Run));
         code_guard::set(session, Some(g));
         Self {
@@ -81,8 +81,8 @@ impl Drop for CodeSessionGuard {
     }
 }
 
-struct CountingLocalRt {
-    calls: Arc<AtomicUsize>,
+pub(super) struct CountingLocalRt {
+    pub(super) calls: Arc<AtomicUsize>,
 }
 
 impl LocalRuntime for CountingLocalRt {
@@ -179,7 +179,7 @@ fn probe() -> ProbeResult {
     }
 }
 
-fn setup_env(
+pub(super) fn setup_env(
     label: &str,
     with_xai: bool,
     with_or_free: bool,
@@ -234,7 +234,7 @@ fn setup_env(
     dir
 }
 
-fn non_holdout_session(prefix: &str) -> String {
+pub(super) fn non_holdout_session(prefix: &str) -> String {
     let mut s = prefix.to_string();
     while super::guard::in_holdout(&s) {
         s.push('x');
@@ -527,7 +527,7 @@ fn regression_code_tab_with_warm_runtime_keeps_warm_local_coding_first() {
     let d = live::decide(&dir, &call, NOW);
     assert!(
         local::is_local(&d.route.model),
-        "Code tab should still take warm local, got {} rules={:?}",
+        "project chat should still take warm local, got {} rules={:?}",
         d.route.model,
         d.route.rule_ids
     );
@@ -538,6 +538,52 @@ fn regression_code_tab_with_warm_runtime_keeps_warm_local_coding_first() {
             .any(|r| r == "local:coding_first" || r == "size:warm_local"),
         "{:?}",
         d.route.rule_ids
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_busy_machine_sends_warm_local_code_turns_to_the_cloud() {
+    let dir = setup_env("contended-code-warm", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(Some(SidecarHolder::Code));
+    let _code = CodeSessionGuard::set("code-contended");
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })));
+    let call = RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: "grok-4.3",
+        episode: "code-contended",
+        session: "code-contended",
+        text: "rename helper to parse_line",
+        ctx_tokens: 600,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let calm = live::decide(&dir, &call, NOW);
+    assert!(
+        local::is_local(&calm.route.model),
+        "{:?}",
+        calm.route.rule_ids
+    );
+
+    let _busy = super::contention::ForceContendedGuard::set(true);
+    let busy = live::decide(&dir, &call, NOW + 1);
+    assert!(!busy.route.no_route);
+    assert!(
+        !local::is_local(&busy.route.model),
+        "{:?}",
+        busy.route.rule_ids
+    );
+    assert!(
+        busy.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "auto:contended_online"),
+        "{:?}",
+        busy.route.rule_ids
     );
     let _ = std::fs::remove_dir_all(dir);
 }

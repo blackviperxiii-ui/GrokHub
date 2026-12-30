@@ -454,7 +454,7 @@ mod tests {
     use super::*;
 
     fn default_layout() -> HomeLayout {
-        HomeLayout::default()
+        HomeLayout::preset(HomePreset::MissionControl)
     }
 
     #[test]

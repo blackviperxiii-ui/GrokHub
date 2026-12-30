@@ -657,6 +657,17 @@ describe("Devices", () => {
     for (const fn of all) expect(fn).not.toHaveBeenCalled();
   });
 
+  it("says a remembered phone can reconnect until it is forgotten", async () => {
+    const phone = { id: "ph-1", name: "Safari on iPhone", pairedAt: NOW - 60 * MINUTE, lastUsed: NOW - MINUTE };
+    api.getDevices.mockResolvedValue({ ...ON, remembered: [phone] });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const section = await screen.findByRole("region", { name: "Paired browsers section" });
+    const phones = await within(section).findByRole("list", { name: "Remembered phones" });
+    expect(within(phones).getByRole("button", { name: "Forget" })).toBeEnabled();
+    expect(section).toHaveTextContent("Remembered phones can reconnect until you forget them.");
+    expect(section).not.toHaveTextContent("memory only");
+  });
+
   it("says Signing out only while signing out, not while share or Forget runs", async () => {
     const phone = { id: "ph-1", name: "Safari on iPhone", pairedAt: NOW - 60 * MINUTE, lastUsed: NOW - MINUTE };
     api.getDevices.mockResolvedValue({ ...ON, remembered: [phone] });

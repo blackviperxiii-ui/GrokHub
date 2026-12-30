@@ -11,8 +11,9 @@ use super::events::{
 };
 use super::prepare::PreparedRequest;
 use super::{
-    LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
-    BAD_ARGS_TOOL, BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
+    strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
+    BAD_ARGS_TOOL, BUSY_GAVE_UP, INTERRUPTED, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT,
+    TRUNCATED_TOOL,
 };
 
 /// Times one turn picks itself back up after a busy or dropped model.
@@ -52,13 +53,34 @@ fn resume_thought(attempt: u32) -> String {
     }
 }
 
-/// A short, cancellable pause before the step goes again: 2 s, then 5 s.
-fn resume_wait(attempt: u32, cancel: &CancelToken) -> bool {
+/// Upper bound on a resumable step's pause, matching [`crate::retry::MAX_RETRY_BACKOFF`].
+pub(super) const MAX_RESUME_WAIT: std::time::Duration = crate::retry::MAX_RETRY_BACKOFF;
+
+/// How long a resumable step pauses before retrying.
+///
+/// For [`ClientError::RateLimited`] with a positive `retry_after_secs`, honors
+/// the server's hint up to [`MAX_RESUME_WAIT`]. Otherwise pauses 2 s on attempt
+/// 1, then 5 s.
+pub(super) fn resume_wait_duration(attempt: u32, err: &ClientError) -> std::time::Duration {
+    if let ClientError::RateLimited {
+        retry_after_secs: Some(secs),
+        ..
+    } = err
+        && *secs > 0
+    {
+        return std::time::Duration::from_secs(*secs).min(MAX_RESUME_WAIT);
+    }
     let secs = if attempt <= 1 { 2 } else { 5 };
+    std::time::Duration::from_secs(secs)
+}
+
+/// A short, cancellable pause before the step goes again.
+fn resume_wait(attempt: u32, err: &ClientError, cancel: &CancelToken) -> bool {
+    let real_wait = resume_wait_duration(attempt, err);
     let wait = if cfg!(test) {
-        std::time::Duration::from_millis(5)
+        std::time::Duration::from_millis(5).min(real_wait)
     } else {
-        std::time::Duration::from_secs(secs)
+        real_wait
     };
     let slice = std::time::Duration::from_millis(50);
     let start = std::time::Instant::now();
@@ -73,7 +95,7 @@ fn resume_wait(attempt: u32, cancel: &CancelToken) -> bool {
 
 fn rate_wait_note(wait: std::time::Duration) -> String {
     let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-    format!("\n\nGrok is busy right now, trying again in {secs} s.\n\n")
+    format!("\n\nThe model is busy right now, trying again in {secs} s.\n\n")
 }
 
 /// Note one rate-limit wait. The thought keeps the wait in seconds; the
@@ -89,6 +111,7 @@ fn note_rate_retry(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Retrying,
+        wait_ms: None,
     });
 }
 
@@ -106,6 +129,7 @@ fn note_rate_recovered(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Recovered,
+        wait_ms: None,
     });
 }
 
@@ -123,6 +147,7 @@ fn clear_rate_retry(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Cleared,
+        wait_ms: None,
     });
 }
 
@@ -148,23 +173,11 @@ fn record_turn_truncated(conversation_id: &str, reason: Option<&str>, streak: u3
     let _ = crate::harness::append_span(&crate::perm::config_dir(), &span);
 }
 
-/// A casual turn's held thinking, shown once its sentence is done.
-fn flush_thoughts(
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
-    on_event: &mut dyn FnMut(LoopEvent),
-) {
-    let rest = thoughts.as_mut().map(|t| t.finish()).unwrap_or_default();
-    if !rest.is_empty() {
-        on_event(LoopEvent::Thought(rest));
-    }
-}
-
-/// Fold Hermes-style think tags out of a content delta into Thought vs Text.
+/// Fold inline thought tags out of a content delta into Thought vs Text.
 #[allow(clippy::too_many_arguments)]
 fn emit_content_delta(
     text: &str,
     think_tags: &mut nyx_core::ThinkTagFold,
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
     tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
@@ -173,7 +186,6 @@ fn emit_content_delta(
 ) {
     emit_think_tag_out(
         think_tags.push(text),
-        thoughts,
         tool_tags,
         shown,
         held_text,
@@ -184,7 +196,6 @@ fn emit_content_delta(
 
 fn emit_think_tag_out(
     out: nyx_core::ThinkTagOut,
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
     tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
@@ -192,20 +203,11 @@ fn emit_think_tag_out(
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     if !out.thought.is_empty() {
-        match thoughts.as_mut() {
-            Some(t) => {
-                let keep = t.push(&out.thought);
-                if !keep.is_empty() {
-                    on_event(LoopEvent::Thought(keep));
-                }
-            }
-            None => on_event(LoopEvent::Thought(out.thought)),
-        }
+        on_event(LoopEvent::Thought(out.thought.into()));
     }
     if out.body.is_empty() {
         return;
     }
-    flush_thoughts(thoughts, on_event);
     let visible = tool_tags.feed(&out.body);
     if visible.is_empty() {
         return;
@@ -237,9 +239,8 @@ pub(super) fn promote_written_calls(text: &str, offered: &[String]) -> Vec<Funct
     nyx_core::tool_tags::written_calls(text)
         .into_iter()
         .filter(|call| offered.iter().any(|name| name == &call.name))
-        .enumerate()
-        .map(|(i, call)| FunctionCall {
-            call_id: format!("written-{i}"),
+        .map(|call| FunctionCall {
+            call_id: crate::client::fresh_call_id("written-"),
             name: call.name,
             arguments: if call.body.trim().is_empty() {
                 "{}".to_string()
@@ -289,16 +290,14 @@ pub(super) fn stream_and_decode_step(
     let mut shown = String::new();
     let mut held_text = String::new();
     let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
-    let mut thoughts = state
-        .casual
-        .then(|| nyx_core::conversation::CasualThoughts::new(user_text));
-    // Hermes 4 (and similar) put `<think>` in content; fold those into the
+    // Local and compatible models put their thinking in content; fold it into the
     // Thought panel even when the tags split across chunks or never close.
     let mut think_tags = nyx_core::ThinkTagFold::new();
     // The stream sink cannot borrow `state`: the call also reads
     // `state.router_turn_id`. Retry counts move back onto `state` after.
     let mut retry_attempt = state.retry_attempt;
     let mut retry_open = state.retry_open;
+    let _ = crate::route::free_gate::take_cut();
     let streamed = crate::route::live::stream_routed_for_turn(
         input.client,
         &prepared.req,
@@ -308,7 +307,6 @@ pub(super) fn stream_and_decode_step(
                 emit_content_delta(
                     &text,
                     &mut think_tags,
-                    &mut thoughts,
                     &mut tool_tags,
                     &mut shown,
                     &mut held_text,
@@ -316,15 +314,7 @@ pub(super) fn stream_and_decode_step(
                     &mut *on_event,
                 );
             }
-            StreamEvent::ReasoningDelta(text) => match thoughts.as_mut() {
-                Some(t) => {
-                    let keep = t.push(&text);
-                    if !keep.is_empty() {
-                        on_event(LoopEvent::Thought(keep));
-                    }
-                }
-                None => on_event(LoopEvent::Thought(text)),
-            },
+            StreamEvent::ReasoningDelta(text) => on_event(LoopEvent::Thought(text)),
             StreamEvent::RateWait(wait) => {
                 retry_attempt = retry_attempt.saturating_add(1);
                 retry_open = true;
@@ -332,8 +322,9 @@ pub(super) fn stream_and_decode_step(
                     helper: input.agent_id.map(str::to_string),
                     attempt: retry_attempt,
                     state: RetryPhase::Retrying,
+                    wait_ms: Some(wait.as_millis() as u64),
                 });
-                on_event(LoopEvent::Thought(rate_wait_note(wait)));
+                on_event(LoopEvent::Thought(rate_wait_note(wait).into()));
             }
             // An online refusal is answered again on this computer's model:
             // what it streamed leaves the chat, and the step keeps only the
@@ -357,7 +348,6 @@ pub(super) fn stream_and_decode_step(
     state.retry_open = retry_open;
     emit_think_tag_out(
         think_tags.finish(),
-        &mut thoughts,
         &mut tool_tags,
         &mut shown,
         &mut held_text,
@@ -373,7 +363,6 @@ pub(super) fn stream_and_decode_step(
             on_event(LoopEvent::Text(tag_tail));
         }
     }
-    flush_thoughts(&mut thoughts, &mut *on_event);
     if prepared.hold_stream && !held_text.is_empty() {
         on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
     }
@@ -489,11 +478,21 @@ pub(super) fn stream_and_decode_step(
                     content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(&shown))],
                 });
             }
+            // A free model that stopped partway: the next free one goes on
+            // from the words already shown, once a turn.
+            let cut = crate::route::free_gate::take_cut();
+            let partial = !shown.trim().is_empty();
+            let resume = state.resumes < MAX_RESUMES
+                && resumable(&err)
+                && !(cut && std::mem::replace(&mut state.free_cut, true));
+            if partial && (cut || matches!(err, ClientError::FreePool(_))) {
+                on_event(LoopEvent::Interrupted { resuming: resume });
+            }
             // A busy, stalled or dropped model doesn't end the turn: the
             // same step goes again on the next route (the failed model
             // cools down), with every tool result so far, and no "continue"
             // from them.
-            if state.resumes < MAX_RESUMES && resumable(&err) {
+            if resume {
                 state.resumes += 1;
                 // Failover PR 7: the hand-off packet goes in as one
                 // cabin note — who stopped and why, who already failed
@@ -528,8 +527,8 @@ pub(super) fn stream_and_decode_step(
                 if matches!(err, ClientError::RateLimited { .. }) {
                     note_rate_retry(input, state, &mut *on_event);
                 }
-                on_event(LoopEvent::Thought(resume_thought(state.resumes)));
-                if !resume_wait(state.resumes, input.cancel) {
+                on_event(LoopEvent::Thought(resume_thought(state.resumes).into()));
+                if !resume_wait(state.resumes, &err, input.cancel) {
                     clear_rate_retry(input, state, &mut *on_event);
                     return StepOutcome::Stop(StopReason::Cancelled);
                 }
@@ -537,7 +536,12 @@ pub(super) fn stream_and_decode_step(
                 return StepOutcome::RetryStep;
             }
             clear_rate_retry(input, state, &mut *on_event);
-            return StepOutcome::Stop(StopReason::Error(final_error(&err)));
+            let why = if cut && partial {
+                INTERRUPTED.into()
+            } else {
+                final_error(&err)
+            };
+            return StepOutcome::Stop(StopReason::Error(why));
         }
     };
 
@@ -584,6 +588,11 @@ pub(super) fn stream_and_decode_step(
     // xAI's sealed reasoning goes first, as it came: the next request sends it
     // back so the model keeps its working and the prompt cache keeps matching.
     state.step_start = history.len();
+    state.step_on_device =
+        crate::route::live::step_on_device() && !crate::route::local_worker::on_worker();
+    state.step_on_free = !state.step_on_device
+        && input.depth == 0
+        && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text
@@ -691,13 +700,20 @@ pub(super) fn stream_and_decode_step(
         if !parsed_edits.is_empty() {
             match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
                 Ok(()) => {
-                    turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                    turn.calls = crate::text_edit::to_function_calls_in(
+                        Some(input.workspace),
+                        &parsed_edits,
+                    );
                     state.text_edit_retries = 0;
                 }
                 Err(why) => {
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
                         drop_failed_draft(history, on_event, &last_assistant);
+                        if strikes::counts(state) && state.strikes.note_edit_miss(&why) {
+                            let stuck = strikes::EDITS;
+                            strikes::hand_off(input, history, modified_paths, stuck, state);
+                        }
                         history.push(cabin_note(&why));
                         return StepOutcome::RetryStep;
                     }
@@ -728,4 +744,52 @@ fn current_nonstop_where(conversation_id: &str) -> String {
         return format!("task `{}` ({})", active.id, active.content);
     }
     "active coding step".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rate_limited_resume_wait_honors_retry_after_secs_capped() {
+        let short = ClientError::RateLimited {
+            retry_after_secs: Some(9),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &short), Duration::from_secs(9));
+        assert_eq!(resume_wait_duration(2, &short), Duration::from_secs(9));
+
+        let huge = ClientError::RateLimited {
+            retry_after_secs: Some(600),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &huge), MAX_RESUME_WAIT);
+
+        let zero = ClientError::RateLimited {
+            retry_after_secs: Some(0),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &zero), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &zero), Duration::from_secs(5));
+
+        let none = ClientError::RateLimited {
+            retry_after_secs: None,
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &none), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &none), Duration::from_secs(5));
+
+        let server = ClientError::Server {
+            status: 503,
+            message: "busy".into(),
+            retry_after_secs: Some(12),
+        };
+        assert_eq!(resume_wait_duration(1, &server), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &server), Duration::from_secs(5));
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(!resume_wait(1, &short, &cancel));
+    }
 }

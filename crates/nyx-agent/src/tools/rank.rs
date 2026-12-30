@@ -22,6 +22,8 @@ pub struct RankCtx<'a> {
     pub intent_connector: Option<&'a str>,
     pub card_connector: Option<&'a str>,
     pub recent_tools: &'a [String],
+    /// Tools this chat always gets, such as the printer tools in Print Lab's chat.
+    pub pinned_tools: &'a [&'static str],
     pub cap: usize,
 }
 
@@ -32,6 +34,7 @@ impl Default for RankCtx<'_> {
             intent_connector: None,
             card_connector: None,
             recent_tools: &[],
+            pinned_tools: &[],
             cap: TOOL_CAP,
         }
     }
@@ -66,6 +69,11 @@ pub const CORE_TOOLS: &[&str] = &[
     "spawn_subagent",
     "web_search",
     "web_fetch",
+    "remember",
+    "forget",
+    "recall_memory",
+    "pulse_read",
+    "follow_up",
 ];
 
 fn tool_name(tool: &Value) -> Option<&str> {
@@ -89,10 +97,18 @@ fn matches_connector(name: &str, connector: &str) -> bool {
 
 fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
     match kind {
-        SessionKind::Code | SessionKind::Helper => matches!(
-            name,
-            "lsp" | "apply_patch" | "patch" | "subagent_wait" | "session_search"
-        ),
+        SessionKind::Code | SessionKind::Helper => {
+            matches!(
+                name,
+                "lsp"
+                    | "subagent_wait"
+                    | "session_search"
+                    | "multi_edit"
+                    | "apply_patch"
+                    | "delete_file"
+                    | "rename_path"
+            )
+        }
         SessionKind::Chat => {
             matches!(
                 name,
@@ -111,12 +127,13 @@ fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
 
 /// Deduplicate candidates by name and select up to `ctx.cap` tools ordered by tier:
 /// 1. Core tools (never parked)
-/// 2. Intent-named connector tools
-/// 3. Card connector tools
-/// 4. Session-kind preferred tools
-/// 5. Recently used tools in this session
-/// 6. Other MCP (`server__tool`) tools
-/// 7. Remaining candidates
+/// 2. Tools pinned to this chat
+/// 3. Intent-named connector tools
+/// 4. Card connector tools
+/// 5. Session-kind preferred tools
+/// 6. Recently used tools in this session
+/// 7. Other MCP (`server__tool`) tools
+/// 8. Remaining candidates
 ///
 /// A parked MCP tool stays reachable: when no discovery tool is kept,
 /// `search_tool` and `use_tool` join the list past the cap, like core tools.
@@ -133,6 +150,7 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
     }
 
     let mut tier_core = Vec::new();
+    let mut tier_pinned = Vec::new();
     let mut tier_intent = Vec::new();
     let mut tier_card = Vec::new();
     let mut tier_session = Vec::new();
@@ -144,6 +162,8 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
         let name = tool_name(&tool).unwrap_or_default();
         if CORE_TOOLS.contains(&name) {
             tier_core.push(tool);
+        } else if ctx.pinned_tools.contains(&name) {
+            tier_pinned.push(tool);
         } else if ctx
             .intent_connector
             .is_some_and(|conn| matches_connector(name, conn))
@@ -167,6 +187,7 @@ pub fn rank_and_cap(candidates: Vec<Value>, ctx: &RankCtx<'_>) -> RankResult {
 
     let ordered: Vec<Value> = tier_core
         .into_iter()
+        .chain(tier_pinned)
         .chain(tier_intent)
         .chain(tier_card)
         .chain(tier_session)
@@ -244,6 +265,7 @@ mod tests {
                 intent_connector: Some("notion"),
                 card_connector: None,
                 recent_tools: &[],
+                pinned_tools: &[],
                 cap: TOOL_CAP,
             },
         );
@@ -255,6 +277,39 @@ mod tests {
         assert!(kept_names.contains(&"notion__notion-search"));
         assert!(kept_names.contains(&"notion__notion-fetch"));
         assert!(kept_names.contains(&"notion__notion-update-page"));
+    }
+
+    #[test]
+    fn pinned_tools_survive_the_cap_ahead_of_desktop_and_connector_tools() {
+        let mut candidates: Vec<Value> = CORE_TOOLS.iter().map(|name| schema(name)).collect();
+        candidates.extend(super::super::desktop::NAMES.iter().map(|name| schema(name)));
+        candidates.extend((0..30).map(|i| schema(&format!("extra__tool_{i:02}"))));
+        candidates.push(schema("print3d_start"));
+        candidates.push(schema("cad_compile"));
+
+        let kept = |pinned_tools: &[&'static str]| -> Vec<String> {
+            rank_and_cap(
+                candidates.clone(),
+                &RankCtx {
+                    pinned_tools,
+                    ..Default::default()
+                },
+            )
+            .kept
+            .iter()
+            .filter_map(|tool| tool_name(tool).map(str::to_string))
+            .collect()
+        };
+        let plain = kept(&[]);
+        assert!(
+            !plain.iter().any(|name| name == "print3d_start"),
+            "{plain:?}"
+        );
+        let pinned = kept(&["print3d_start", "cad_compile"]);
+        assert_eq!(pinned.len(), 40);
+        for name in ["read_file", "print3d_start", "cad_compile"] {
+            assert!(pinned.iter().any(|kept| kept == name), "{name}: {pinned:?}");
+        }
     }
 
     #[test]
@@ -274,6 +329,7 @@ mod tests {
                 intent_connector: Some("notion"),
                 card_connector: Some("jira"),
                 recent_tools: &recent,
+                pinned_tools: &[],
                 cap: 40,
             },
         );
@@ -367,5 +423,50 @@ mod tests {
         assert_eq!(&names[..3], ["connection_add", "diagnose", "screenshot"]);
         assert_eq!(names[3], "native_00");
         assert_eq!(res.parked.len(), 8);
+    }
+    #[test]
+    fn coding_ranker_prefers_the_file_change_tools_that_exist() {
+        for kind in [SessionKind::Code, SessionKind::Helper] {
+            let candidates = [
+                "patch",
+                "other",
+                "apply_patch",
+                "multi_edit",
+                "delete_file",
+                "rename_path",
+                "lsp",
+                "subagent_wait",
+                "session_search",
+            ]
+            .into_iter()
+            .map(schema)
+            .collect();
+            let res = rank_and_cap(
+                candidates,
+                &RankCtx {
+                    session_kind: kind,
+                    cap: 7,
+                    ..Default::default()
+                },
+            );
+            let kept: Vec<_> = res.kept.iter().filter_map(tool_name).collect();
+            assert_eq!(
+                kept,
+                [
+                    "apply_patch",
+                    "multi_edit",
+                    "delete_file",
+                    "rename_path",
+                    "lsp",
+                    "subagent_wait",
+                    "session_search"
+                ]
+            );
+            assert_eq!(res.parked, ["patch", "other"]);
+        }
+        // Every name preferred for coding is a tool the app ships.
+        for name in ["apply_patch", "multi_edit", "delete_file", "rename_path"] {
+            assert!(super::super::native_schema(name).is_some(), "{name}");
+        }
     }
 }

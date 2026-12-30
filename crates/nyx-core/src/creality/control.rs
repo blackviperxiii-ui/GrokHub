@@ -10,6 +10,7 @@
 //! Nothing is retried. A command whose answer never came is
 //! [`ControlError::Unknown`]: it may have run.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 use super::preflight::{find_file, Plan, Receipt};
 use super::router::{Bucket, Fingerprint};
 use super::telemetry::{JobState, Limits, Snapshot, Telemetry};
-use super::{halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
+use super::{cfs, halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
 
 /// How long a card may wait for its tap. Past it the printer may no longer be
 /// as the card described it.
@@ -125,6 +126,10 @@ pub enum Action {
     },
     /// Raw G-code, one command a line.
     Gcode(String),
+    /// The Creality printer's light (`lightSw`).
+    Light(bool),
+    /// Skip one named object of the current print, through Moonraker.
+    ExcludeObject(String),
 }
 
 /// Leave to run one [`Action`] once.
@@ -134,6 +139,8 @@ pub struct ActionPermit {
     seen: Snapshot,
     action: Action,
     tap: UserTap,
+    /// A card on the Printers tab also requires the printer state it showed.
+    desktop: bool,
 }
 
 impl ActionPermit {
@@ -150,6 +157,7 @@ impl ActionPermit {
             seen,
             action,
             tap,
+            desktop: false,
         })
     }
 }
@@ -255,13 +263,56 @@ pub fn act(
         seen,
         action,
         tap,
+        desktop,
     } = permit;
     tap.check()?;
     let now = recheck(&target, &seen.fingerprint)?;
     same_job(&seen.telemetry, &now.telemetry)?;
+    if desktop {
+        desktop_unchanged(&action, &seen.telemetry, &now.telemetry)?;
+    }
     allowed(&action, &now)?;
     halted(stop)?;
+    if desktop {
+        tap.check()?;
+    }
     let key = target.key.as_deref();
+    if let Action::ExcludeObject(name) = &action {
+        let Link::Lan { ip, ports } = &target.link else {
+            return Err(ControlError::refused(
+                "objects are excluded through Moonraker",
+            ));
+        };
+        let path = moonraker::exclude_object_path(name)?;
+        let mr = moonraker::status(*ip, ports.moonraker, key)
+            .ok_or_else(|| ControlError::not_sent("Moonraker didn't report the print"))?;
+        same_job(&seen.telemetry, &mr)?;
+        if mr.file != seen.telemetry.file {
+            return Err(ControlError::refused(
+                "Moonraker reports a different print. Check the printer and ask again",
+            ));
+        }
+        let fresh = Snapshot {
+            fingerprint: now.fingerprint.clone(),
+            telemetry: mr,
+            cfs: None,
+        };
+        allowed(&action, &fresh)?;
+        halted(stop)?;
+        tap.check()?;
+        http::post(*ip, ports.moonraker, &path, key, None)?;
+        // Read back once; never send the exclusion again to find out.
+        let confirmed = moonraker::status(*ip, ports.moonraker, key).is_some_and(|t| {
+            t.file == seen.telemetry.file
+                && t.exclude_object.is_some_and(|objects| {
+                    objects
+                        .excluded
+                        .iter()
+                        .any(|excluded| excluded.to_uppercase() == name.to_uppercase())
+                })
+        });
+        return Ok(Sent { confirmed });
+    }
     // A failed move must not leave the printer reading later moves as
     // relative ones.
     let jog = matches!(action, Action::Jog { .. });
@@ -286,6 +337,19 @@ pub fn act(
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
         same_job(&seen.telemetry, &ws.telemetry())?;
+        if desktop {
+            // Fill fields the socket left out from the read just before it.
+            let mut latest = ws.telemetry();
+            latest.merge_moonraker(now.telemetry.clone());
+            desktop_unchanged(&action, &seen.telemetry, &latest)?;
+            let fresh = Snapshot {
+                fingerprint: now.fingerprint.clone(),
+                telemetry: latest,
+                cfs: None,
+            };
+            allowed(&action, &fresh)?;
+            tap.check()?;
+        }
         halted(stop)?;
         let sent = act_stock(&mut ws, &action, pace);
         if jog && sent.is_err() {
@@ -311,6 +375,25 @@ pub fn act(
                 Action::Pause => "/printer/print/pause".to_string(),
                 Action::Resume => "/printer/print/resume".to_string(),
                 Action::Cancel => "/printer/print/cancel".to_string(),
+                Action::Temps {
+                    nozzle,
+                    bed,
+                    chamber: Some(chamber),
+                } if desktop => {
+                    let mut lines = Action::Temps {
+                        nozzle,
+                        bed,
+                        chamber: None,
+                    }
+                    .gcode();
+                    lines.push(format!(
+                        "SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET={chamber:.0}"
+                    ));
+                    format!(
+                        "/printer/gcode/script?script={}",
+                        http::encode(&lines.join("\n"))
+                    )
+                }
                 _ => format!(
                     "/printer/gcode/script?script={}",
                     http::encode(&action.gcode().join("\n"))
@@ -382,6 +465,48 @@ pub fn allowed(action: &Action, now: &Snapshot) -> Result<(), ControlError> {
                 return no(format!("a move is up to {MAX_JOG_MM:.0} mm on an axis"));
             }
             state.ready()
+        }
+        Action::Light(_) => {
+            if !now.fingerprint.creality_ws {
+                return no("this printer has no Creality connection for its light".into());
+            }
+            if now.telemetry.light.is_none() {
+                return no("the printer didn't report its light".into());
+            }
+            true
+        }
+        Action::ExcludeObject(name) => {
+            if bucket != Bucket::Moonraker {
+                return no("objects are excluded through Moonraker on this printer".into());
+            }
+            moonraker::exclude_object_path(name)?;
+            let objects =
+                now.telemetry.exclude_object.as_ref().ok_or_else(|| {
+                    ControlError::refused("the printer didn't report any objects")
+                })?;
+            let same = |other: &String| other.to_uppercase() == name.to_uppercase();
+            if !objects.objects.contains(name) {
+                return no(format!("the current print has no object named {name}"));
+            }
+            if objects.excluded.iter().any(same) {
+                return no(format!("{name} is already excluded"));
+            }
+            let remaining = objects
+                .objects
+                .iter()
+                .filter(|object| {
+                    !objects
+                        .excluded
+                        .iter()
+                        .any(|excluded| excluded.to_uppercase() == object.to_uppercase())
+                })
+                .count();
+            if remaining <= 1 {
+                return no(
+                    "this is the last object in the print. Cancel the print to stop it".into(),
+                );
+            }
+            matches!(state, JobState::Printing | JobState::Paused)
         }
         Action::Home(_) => state.ready(),
         Action::Gcode(code) => {
@@ -542,6 +667,8 @@ impl Action {
             // `allowed` turned down anything that is not one plain command a
             // line, before anything is sent.
             Self::Gcode(code) => bare_lines(code),
+            // Sent over their own connections in `act`.
+            Self::Light(_) | Self::ExcludeObject(_) => Vec::new(),
         }
     }
 }
@@ -575,6 +702,12 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
             Axes::Xy => vec![json!({"autohome": "X Y"})],
             Axes::Z => vec![json!({"autohome": "Z"})],
         },
+        Action::Light(on) => vec![json!({"lightSw": u8::from(*on)})],
+        Action::ExcludeObject(_) => {
+            return Err(ControlError::not_sent(
+                "objects are excluded through Moonraker",
+            ))
+        }
         Action::Jog { .. } | Action::Gcode(_) => action
             .gcode()
             .into_iter()
@@ -599,6 +732,7 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
                 bed,
                 chamber,
             } => at(t.nozzle, nozzle) && at(t.bed, bed) && at(t.chamber, chamber),
+            Action::Light(on) => t.light == Some(*on),
             // Nothing in the status says a move ran.
             _ => false,
         }
@@ -693,9 +827,16 @@ pub fn start(
                     })
                 })
                 .collect();
+            let expected_refs: Vec<(u8, SlotRef)> =
+                slots.iter().map(|(tool, slot)| (*tool, slot.at)).collect();
             start_stock(
                 &target,
-                Some(json!({"colorMatch": {"path": path, "list": list}})),
+                Before::Match {
+                    set: json!({"colorMatch": {"path": path, "list": list}}),
+                    expected: &expected_refs,
+                    // Only Moonraker can say what the printer made of it.
+                    read_back: fingerprint.bucket == Bucket::Moonraker,
+                },
                 json!({"multiColorPrint": {"gcode": path, "enableSelfTest": self_test.wire()}}),
                 pace,
                 stop,
@@ -703,8 +844,8 @@ pub fn start(
         }
         Plan::Spool { path, self_test } => start_stock(
             &target,
-            None,
-            json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
+            Before::SelfTest(json!({"enableSelfTest": self_test.wire()})),
+            json!({"opGcodeFile": format!("printprt:{path}")}),
             pace,
             stop,
         ),
@@ -738,9 +879,55 @@ fn tool_id(tool: u8) -> String {
     format!("T{}{}", tool / 4 + 1, char::from(b'A' + tool % 4))
 }
 
+/// Check that Moonraker `box.map` reflects every requested `(tool, SlotRef)`
+/// from `:9999` `colorMatch`. Accepts either `T1A` or `A1` style slot values
+/// and `T1A`, `T0`, or `0` style tool keys (case-insensitive).
+pub(crate) fn verify_box_map(
+    expected: &[(u8, SlotRef)],
+    actual: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let find = |tool: u8| -> Option<&str> {
+        let candidates = [tool_id(tool), format!("T{tool}"), tool.to_string()];
+        actual.iter().find_map(|(k, v)| {
+            candidates
+                .iter()
+                .any(|c| k.eq_ignore_ascii_case(c))
+                .then_some(v.as_str())
+        })
+    };
+    for (tool, slot_ref) in expected {
+        let want_t = slot_ref.t_code();
+        let want_label = slot_ref.label();
+        let found = find(*tool);
+        let ok = found.is_some_and(|val| {
+            val.eq_ignore_ascii_case(&want_t) || val.eq_ignore_ascii_case(&want_label)
+        });
+        if !ok {
+            return Err(format!(
+                "Moonraker box.map did not match filament {} to {want_label} (got {}). Nothing was started",
+                u16::from(*tool) + 1,
+                found.filter(|v| !v.trim().is_empty()).unwrap_or(cfs::UNMAPPED_MARK)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What the printer has to know before the command that starts a print.
+enum Before<'a> {
+    /// The printer keeps the last self-test choice, so it is set every time.
+    SelfTest(Value),
+    /// Which slot feeds each filament, and whether to check it was taken.
+    Match {
+        set: Value,
+        expected: &'a [(u8, SlotRef)],
+        read_back: bool,
+    },
+}
+
 fn start_stock(
     target: &Target,
-    color_match: Option<Value>,
+    before: Before<'_>,
     go: Value,
     pace: Pace,
     stop: &dyn Fn() -> bool,
@@ -750,15 +937,31 @@ fn start_stock(
     };
     let mut ws = stock::Session::open(*ip, ports.stock).map_err(ControlError::not_sent)?;
     ws.clear_fault();
-    if let Some(color_match) = color_match {
-        let lost = |_| ControlError::refused("the connection closed before the print was started");
-        ws.set(color_match).map_err(lost)?;
-        ws.pump(pace.match_to_start, |s| s.fault().is_some())
-            .map_err(|_| lost(ControlError::unknown("")))?;
-        if let Some(fault) = ws.fault() {
-            return Err(ControlError::refused(format!(
-                "the printer turned the spool match down with a {fault}"
-            )));
+    let lost = |_| ControlError::refused("the connection closed before the print was started");
+    match before {
+        Before::SelfTest(set) => ws.set(set).map_err(lost)?,
+        Before::Match {
+            set,
+            expected,
+            read_back,
+        } => {
+            ws.set(set).map_err(lost)?;
+            ws.pump(pace.match_to_start, |s| s.fault().is_some())
+                .map_err(|_| lost(ControlError::unknown("")))?;
+            if let Some(fault) = ws.fault() {
+                return Err(ControlError::refused(format!(
+                    "the printer turned the spool match down with a {fault}"
+                )));
+            }
+            if read_back {
+                let actual = moonraker::box_map(*ip, ports.moonraker, target.key.as_deref())
+                    .ok_or_else(|| {
+                        ControlError::refused(
+                            "the printer didn't say which CFS slots it matched. Nothing was started",
+                        )
+                    })?;
+                verify_box_map(expected, &actual).map_err(ControlError::refused)?;
+            }
         }
     }
     // Someone may have started a print at the printer meanwhile.
@@ -910,10 +1113,10 @@ pub(super) fn plain_name(name: &str) -> bool {
 pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlError> {
     let lower = name.to_ascii_lowercase();
     let gcode = lower.ends_with(".gcode");
-    let resin = lower.ends_with(".cxdlp") || lower.ends_with(".cxdlpv4");
+    let resin = halot::resin_file(name);
     if !plain_name(name) || !(gcode || resin) {
         return Err(ControlError::refused(
-            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode, .cxdlp or .cxdlpv4",
+            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode, .cxdlp, .cxdlpv4 or .ctb",
         ));
     }
     let now = snapshot(target).map_err(ControlError::not_sent)?;
@@ -932,7 +1135,7 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
     if now.fingerprint.bucket == Bucket::Halot {
         if !resin {
             return Err(ControlError::refused(
-                "a Halot printer takes a .cxdlp or .cxdlpv4 file",
+                "a Halot printer takes a .cxdlp, .cxdlpv4 or .ctb file",
             ));
         }
     } else if !gcode {
@@ -977,5 +1180,417 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
         Bucket::Marlin => Err(ControlError::refused(
             "files for this printer can't be sent from here",
         )),
+    }
+}
+
+/// A checked edit waiting for the user's approval. Preparing it writes nothing.
+#[derive(Debug)]
+pub struct MaterialDraft {
+    target: Target,
+    seen: Snapshot,
+    at: SlotRef,
+    before: Slot,
+    edit: super::MaterialEdit,
+    shown: Instant,
+}
+
+impl MaterialDraft {
+    pub fn prepare(
+        target: Target,
+        at: SlotRef,
+        edit: super::MaterialEdit,
+    ) -> Result<Self, ControlError> {
+        let edit = edit.validated().map_err(ControlError::refused)?;
+        if matches!(target.link, Link::Usb { .. }) {
+            return Err(ControlError::refused(
+                "CFS spools are edited over the printer's network connection",
+            ));
+        }
+        let seen = snapshot(&target).map_err(ControlError::not_sent)?;
+        if !seen.fingerprint.creality_ws {
+            return Err(ControlError::refused(
+                "this printer has no Creality connection for the CFS",
+            ));
+        }
+        material_ready(&seen)?;
+        let cfs = seen
+            .cfs
+            .as_ref()
+            .ok_or_else(|| ControlError::refused("the printer didn't report a CFS"))?;
+        let before = super::cfs::editable_slot(cfs, at)
+            .map_err(ControlError::refused)?
+            .clone();
+        material_temps(&edit, seen.telemetry.limits)?;
+        Ok(Self {
+            target,
+            seen,
+            at,
+            before,
+            edit,
+            shown: Instant::now(),
+        })
+    }
+
+    pub fn before(&self) -> &Slot {
+        &self.before
+    }
+
+    pub fn edit(&self) -> &super::MaterialEdit {
+        &self.edit
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn expired(&self) -> bool {
+        self.shown.elapsed() > TAP_TTL
+    }
+
+    /// One tap on the card that showed this draft makes one permit.
+    pub fn approve(self) -> Result<MaterialPermit, ControlError> {
+        let tap = UserTap::on_card(self.shown);
+        tap.check()?;
+        Ok(MaterialPermit { draft: self, tap })
+    }
+}
+
+/// Leave to write one CFS spool once.
+#[derive(Debug)]
+pub struct MaterialPermit {
+    draft: MaterialDraft,
+    tap: UserTap,
+}
+
+fn rfid_read_fault(message: Option<&str>) -> bool {
+    message.is_some_and(|m| {
+        let upper = m.to_ascii_uppercase();
+        upper.contains("2843") || upper.contains("2860")
+    })
+}
+
+fn material_ready(now: &Snapshot) -> Result<(), ControlError> {
+    let t = &now.telemetry;
+    if t.state.ready() {
+        return Ok(());
+    }
+    // An RFID read error is one reason to enter a spool by hand. The write
+    // checks the raw printer state again on its own connection.
+    if t.state == JobState::Error && rfid_read_fault(t.message.as_deref()) {
+        return Ok(());
+    }
+    Err(ControlError::refused(format!(
+        "the printer is {}. Edit CFS spools when it is idle",
+        t.state.label()
+    )))
+}
+
+fn material_temps(edit: &super::MaterialEdit, limits: Limits) -> Result<(), ControlError> {
+    let max = cap(limits.nozzle, HOTTEST.0);
+    if edit.max_temp > f64::from(max) {
+        return Err(ControlError::refused(format!(
+            "the nozzle takes up to {max:.0} °C"
+        )));
+    }
+    Ok(())
+}
+
+fn material_session_ready(ws: &stock::Session) -> Result<(), ControlError> {
+    let n = |key: &str| ws.field(key).and_then(super::telemetry::num);
+    let t = ws.telemetry();
+    if !t.state.ready() {
+        let fault = ws.fault();
+        let idle_with_read_error = t.state == JobState::Error
+            && rfid_read_fault(fault.as_deref())
+            && matches!(n("state"), Some(0.0 | 2.0 | 4.0));
+        if !idle_with_read_error {
+            return Err(ControlError::refused(format!(
+                "the printer is {}. Edit CFS spools when it is idle",
+                t.state.label()
+            )));
+        }
+    }
+    if ws.field("deviceState").is_some() && n("deviceState") != Some(0.0) {
+        return Err(ControlError::refused(
+            "the printer is busy. Edit CFS spools when it is idle",
+        ));
+    }
+    if ws.field("feedState").is_some() && !matches!(n("feedState"), Some(0.0 | 3.0 | 14.0)) {
+        return Err(ControlError::refused(
+            "filament is moving. Edit the spool when it stops",
+        ));
+    }
+    Ok(())
+}
+
+/// Write one approved non-RFID spool over `:9999`, once.
+pub fn modify_material(permit: MaterialPermit, confirm: Duration) -> Result<Sent, ControlError> {
+    let MaterialPermit { draft, tap } = permit;
+    let MaterialDraft {
+        target,
+        seen,
+        at,
+        before,
+        edit,
+        ..
+    } = draft;
+    tap.check()?;
+    let now = recheck(&target, &seen.fingerprint)?;
+    same_job(&seen.telemetry, &now.telemetry)?;
+    material_ready(&now)?;
+    let Link::Lan { ip, ports } = &target.link else {
+        return Err(ControlError::refused("the printer is not on the network"));
+    };
+    let mut ws = stock::Session::open(*ip, ports.stock).map_err(ControlError::not_sent)?;
+    let cfs = ws
+        .cfs()
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report its CFS"))?;
+    same_job(&seen.telemetry, &ws.telemetry())?;
+    material_session_ready(&ws)?;
+    let current = super::cfs::editable_slot(&cfs, at).map_err(ControlError::refused)?;
+    if !super::cfs::same_spool(&before, current) {
+        return Err(ControlError::refused(
+            "the spool changed since the card was up. Check it and edit it again",
+        ));
+    }
+    material_temps(&edit, ws.telemetry().limits)?;
+
+    let n = |v: &Value, key: &str| v.get(key).and_then(super::telemetry::num);
+    let unit = ws
+        .field("boxsInfo")
+        .and_then(|b| b.get("materialBoxs"))
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|b| n(b, "id") == Some(at.box_id as f64)))
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report that CFS unit"))?;
+    let raw = unit
+        .get("materials")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|m| n(m, "id") == Some(at.slot_id as f64)))
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report that CFS slot"))?;
+
+    let mut payload = json!({
+        "boxId": at.box_id,
+        "id": at.slot_id,
+        "vendor": edit.vendor,
+        "type": edit.material,
+        "name": edit.name,
+        "color": edit.wire_color(),
+        // The firmware reads these as text and needs a decimal point.
+        "minTemp": edit.min_temp + 0.00000001,
+        "maxTemp": edit.max_temp + 0.00000001,
+        "editStatus": 1,
+    });
+    // Keep the material library entry only while the filament is the same one.
+    if current.material.eq_ignore_ascii_case(&edit.material)
+        && current.name == edit.name
+        && raw.get("vendor").and_then(Value::as_str).map(str::trim) == Some(edit.vendor.as_str())
+    {
+        if let Some(id) = raw
+            .get("rfid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "0")
+        {
+            payload["rfid"] = json!(id);
+        }
+    }
+    if current.material.eq_ignore_ascii_case(&edit.material) {
+        if let Some(pressure) = n(raw, "pressure").filter(|p| (0.0..=1.0).contains(p)) {
+            payload["pressure"] = json!(pressure);
+        }
+    } else {
+        // A different material must not keep the previous material's library id.
+        payload["rfid"] = json!("0");
+        payload["pressure"] = json!(0.04);
+    }
+    if n(unit, "type") == Some(2.0) {
+        payload["boxType"] = json!(2);
+    }
+
+    tap.check()?;
+    ws.forget("modifyMaterial");
+    ws.forget("boxsInfo");
+    let old_fault = ws.fault();
+    ws.clear_fault();
+    ws.set(json!({"modifyMaterial": payload}))?;
+
+    let waited = ws.pump(confirm, |s| {
+        s.field("modifyMaterial").is_some()
+            || s.fault().is_some_and(|f| Some(&f) != old_fault.as_ref())
+            || s.field("boxsInfo")
+                .and_then(super::Cfs::parse)
+                .and_then(|c| c.slot(at).cloned())
+                .is_some_and(|s| edit.matches(&s))
+    });
+    if let Some(code) = ws.field("modifyMaterial") {
+        match super::telemetry::num(code) {
+            Some(0.0) => {}
+            Some(code) => {
+                return Err(ControlError::refused(format!(
+                    "the printer turned the spool edit down (code {code})"
+                )))
+            }
+            None => {
+                return Err(ControlError::unknown(format!(
+                    "the printer answered the spool edit with {code}"
+                )))
+            }
+        }
+    }
+    if let Some(fault) = ws.fault().filter(|f| Some(f) != old_fault.as_ref()) {
+        return Err(ControlError::unknown(format!(
+            "the printer then reported a {fault}"
+        )));
+    }
+    if waited.is_err() {
+        return Err(ControlError::unknown(
+            "the connection closed after the spool edit was sent",
+        ));
+    }
+    // Read back once; never send the edit again to find out.
+    let pushed = ws
+        .field("boxsInfo")
+        .and_then(super::Cfs::parse)
+        .and_then(|c| c.slot(at).cloned())
+        .is_some_and(|s| edit.matches(&s));
+    let confirmed = pushed
+        || ws
+            .cfs()
+            .and_then(|c| c.slot(at).cloned())
+            .is_some_and(|s| edit.matches(&s));
+    Ok(Sent { confirmed })
+}
+
+/// The Printers tab's card showed this state. A change means asking again.
+fn desktop_unchanged(
+    action: &Action,
+    seen: &Telemetry,
+    now: &Telemetry,
+) -> Result<(), ControlError> {
+    // The light doesn't depend on what the print is doing.
+    if let Action::Light(_) = action {
+        if now.light.is_some() && now.light != seen.light {
+            return Err(ControlError::refused(
+                "the light changed since the card was up. Check the printer and ask again",
+            ));
+        }
+        return Ok(());
+    }
+    if seen.state != now.state || (seen.state.busy() && seen.file != now.file) {
+        return Err(ControlError::refused(format!(
+            "the printer changed since the card was up (now {}). Check it and ask again",
+            now.state.label()
+        )));
+    }
+    Ok(())
+}
+
+/// A control from the Printers tab, waiting for one approval. Preparing it
+/// writes nothing.
+#[derive(Debug)]
+pub struct ControlDraft {
+    target: Target,
+    seen: Snapshot,
+    action: Action,
+    shown: Instant,
+}
+
+impl ControlDraft {
+    /// `shown_state` and `shown_file` are what the Printers tab displayed.
+    pub fn prepare(
+        target: Target,
+        action: Action,
+        shown_state: &str,
+        shown_file: Option<&str>,
+    ) -> Result<Self, ControlError> {
+        if matches!(target.link, Link::Usb { .. }) {
+            return Err(ControlError::refused(
+                "the Printers tab controls printers over the network",
+            ));
+        }
+        let action = match action {
+            Action::Temps {
+                nozzle,
+                bed,
+                chamber,
+            } => Action::Temps {
+                nozzle: nozzle.map(f32::round),
+                bed: bed.map(f32::round),
+                chamber: chamber.map(f32::round),
+            },
+            Action::Jog { .. } | Action::Gcode(_) => {
+                return Err(ControlError::refused(
+                    "that control isn't available on the Printers tab",
+                ))
+            }
+            other => other,
+        };
+        let seen = snapshot(&target).map_err(ControlError::not_sent)?;
+        let t = &seen.telemetry;
+        if t.state.label() != shown_state
+            || ((t.state.busy() || !matches!(action, Action::Light(_)))
+                && t.file.as_deref() != shown_file)
+        {
+            return Err(ControlError::refused(
+                "the printer changed since it was shown. Check it and ask again",
+            ));
+        }
+        allowed(&action, &seen)?;
+        match &action {
+            Action::Temps {
+                nozzle,
+                bed,
+                chamber,
+            } => {
+                for (what, asked, have) in [
+                    ("nozzle", nozzle, t.nozzle),
+                    ("bed", bed, t.bed),
+                    ("chamber", chamber, t.chamber),
+                ] {
+                    if asked.is_some() && have.is_none() {
+                        return Err(ControlError::refused(format!(
+                            "the printer didn't report a {what} heater"
+                        )));
+                    }
+                }
+            }
+            Action::Light(on) if t.light == Some(*on) => {
+                return Err(ControlError::refused(format!(
+                    "the light is already {}",
+                    if *on { "on" } else { "off" }
+                )))
+            }
+            _ => {}
+        }
+        Ok(Self {
+            target,
+            seen,
+            action,
+            shown: Instant::now(),
+        })
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn seen(&self) -> &Snapshot {
+        &self.seen
+    }
+
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    pub fn expired(&self) -> bool {
+        self.shown.elapsed() > TAP_TTL
+    }
+
+    /// One tap on the card that showed this draft makes one permit.
+    pub fn approve(self) -> Result<ActionPermit, ControlError> {
+        let tap = UserTap::on_card(self.shown);
+        let mut permit = ActionPermit::new(self.target, self.seen, self.action, tap)?;
+        permit.desktop = true;
+        Ok(permit)
     }
 }

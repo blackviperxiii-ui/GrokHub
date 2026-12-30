@@ -69,13 +69,18 @@ where
 }
 
 fn ask_server(base_url: &str, token: &str, prompt: &str, cap: Duration) -> Result<String, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 4,
         "temperature": 0,
         "stream": false,
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    let small = super::local_pool::takes(token, prompt);
+    super::local_pool::aim(token, &mut body, small);
+    if !small && let Some(id) = super::local_kv::side_slot(token, true) {
+        body["id_slot"] = serde_json::json!(id);
+    }
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_millis(300),
         read: Some(cap),
@@ -100,13 +105,15 @@ fn ask_server(base_url: &str, token: &str, prompt: &str, cap: Duration) -> Resul
 /// unusable.
 pub fn triage(config_dir: &Path, text: &str) -> Option<TaskClass> {
     let (base_url, token, model) = local_sidecar::idle_endpoint()?;
-    let run_mb = local_swap::catalog_for(&model)?.run_mb;
-    let lightest = local_sidecar::on_disk(config_dir)
-        .iter()
-        .map(|(m, _)| m.run_mb)
-        .min()?;
-    if run_mb > lightest {
-        return None;
+    if !local_sidecar::pooled(&token) {
+        let run_mb = local_swap::catalog_for(&model)?.run_mb;
+        let lightest = local_sidecar::on_disk(config_dir)
+            .iter()
+            .map(|(m, _)| m.run_mb)
+            .min()?;
+        if run_mb > lightest {
+            return None;
+        }
     }
     let prompt = prompt(text);
     run(CAP, move || ask_server(&base_url, &token, &prompt, CAP))

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   call,
+  callBytes,
   clearRememberedToken,
   CODE_REFUSED,
   GAP_EVENT,
@@ -13,6 +14,7 @@ import {
   paired,
   rememberPhone,
   REMEMBERED_TOKEN_KEY,
+  sendBytes,
   subscribe,
   unpair,
   UNREACHABLE,
@@ -438,5 +440,26 @@ describe("transport (web app)", () => {
     await pair(CODE, BASE);
     expect(await rememberPhone()).toBe(false);
     expect(localStorage.length).toBe(0);
+  });
+
+  it("reads a file's bytes from either form the shell sends them in", async () => {
+    const invoke = vi.fn();
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke, transformCallback: () => 0 });
+    const raw = new Uint8Array([0, 128, 255]).buffer;
+    invoke.mockResolvedValueOnce(raw);
+    expect(await callBytes("print_lab_preview", { name: "a.stl" })).toBe(raw);
+    invoke.mockResolvedValueOnce([0, 128, 255]);
+    expect(new Uint8Array(await callBytes("print_lab_preview"))).toEqual(new Uint8Array([0, 128, 255]));
+    invoke.mockResolvedValueOnce({ bytesBase64: "AID/" });
+    await expect(callBytes("print_lab_preview")).rejects.toThrow("can't read");
+  });
+
+  it("sends a file as the whole body of the call, with the rest in headers", async () => {
+    const invoke = vi.fn().mockResolvedValue({ name: "a.stl" });
+    const bytes = new Uint8Array([0, 128, 255]).buffer;
+    await expect(sendBytes("print_lab_import_dropped", bytes, {})).rejects.toThrow("on your computer");
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke, transformCallback: () => 0 });
+    expect(await sendBytes("print_lab_import_dropped", bytes, { "x-file-name": "a.stl" })).toEqual({ name: "a.stl" });
+    expect(invoke).toHaveBeenCalledWith("print_lab_import_dropped", bytes, { headers: { "x-file-name": "a.stl" } });
   });
 });

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "./errorText";
 import { externalUrlOk, openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
 import {
@@ -11,13 +10,14 @@ import {
   type CodeShipAction,
   type CodeShipPlan,
 } from "./api";
+import { StatusLine, useNote } from "./ui";
 
 export const SHIP_TITLE = "Push and PR";
 export const SHIP_NOTE = "Push and Open PR run when you click them, with no confirm.";
 export const SHIP_RULES = "Never pushes main or the default branch, never force-pushes, never deletes a branch.";
-export const SHIP_SKIPS_HOOK = "This repo has a pre-push hook. The Code tab pushes without running it.";
+export const SHIP_SKIPS_HOOK = "This repo has a pre-push hook. Pushes from this chat skip it.";
 export const SHIP_ACTIVITY = "Activity";
-export const SHIP_NO_ACTIVITY = "No pushes or PRs from this tab yet.";
+export const SHIP_NO_ACTIVITY = "No pushes or PRs from this project yet.";
 
 const KIND_LABEL: Record<CodeActivityEntry["kind"], string> = {
   push: "Push",
@@ -32,8 +32,8 @@ const KIND_LABEL: Record<CodeActivityEntry["kind"], string> = {
   review: "Review",
 };
 
-/** The session as the last argument of a call, when there is one: the
- * Code tab's own card calls exactly as it did before there was a session. */
+/** The session as the last argument of a call, when there is one;
+ * with none, the call names no session. */
 function forSession(conversationId?: string): [] | [string] {
   return conversationId === undefined ? [] : [conversationId];
 }
@@ -43,7 +43,7 @@ export function activityTime(ms: number): string {
   return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-/** The Code tab's push, PR and activity section. Every push goes through the guard in the app, and
+/** Project chat's push, PR and activity section. Every push goes through the guard in the app, and
  * nothing asks. `refreshKey` is a counter: a new value reads the plans and the activity list again and
  * keeps the rest. With `conversationId` it is the agent window's Tasks panel: it pushes the commit made
  * there, in that session's folder, after the app's checks. */
@@ -61,7 +61,7 @@ export function CodeShip({
   const [branchName, setBranchName] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadError, setLoadError] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail, clear } = useNote();
   const [output, setOutput] = useState("");
   const [activity, setActivity] = useState<CodeActivityEntry[]>([]);
   const [prevConv, setPrevConv] = useState(conversationId);
@@ -76,7 +76,7 @@ export function CodeShip({
     setPr(null);
     setActivity([]);
     setBranchName("");
-    setNote(null);
+    clear();
     setOutput("");
     setLoadError(false);
   }
@@ -114,33 +114,33 @@ export function CodeShip({
       (err) => {
         if (seqRef.current !== seq) return;
         setLoadError(true);
-        setNote(String(err));
+        fail(err);
       },
     );
     return () => {
       seqRef.current += 1;
     };
-  }, [show, refreshKey, conversationId]);
+  }, [show, fail, refreshKey, conversationId]);
 
   async function start(action: CodeShipAction) {
     if (busy || planningRef.current) return;
     planningRef.current = true;
     setBusy(true);
-    setNote(null);
+    clear();
     setOutput("");
     let handoff = false;
     try {
       const plans = await refresh();
       const plan = action === "push" ? plans.push : plans.pr;
       if (plan.blocked) {
-        setNote(plan.blocked);
+        ok(plan.blocked);
         return;
       }
       handoff = true;
       planningRef.current = false;
       await run(action, plan.command);
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       planningRef.current = false;
       if (!handoff) setBusy(false);
@@ -152,11 +152,11 @@ export function CodeShip({
     setBusy(true);
     try {
       const done = await codeShipRun(action, planned, ...session);
-      setNote(done.summary);
+      ok(done.summary);
       setOutput(done.output);
       onShipped?.();
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
       refresh().catch(() => {});
@@ -168,14 +168,14 @@ export function CodeShip({
     if (!name || busy || branchRef.current || planningRef.current) return;
     branchRef.current = true;
     setBusy(true);
-    setNote(null);
+    clear();
     try {
       const made = await codeNewBranch(name, ...session);
       setBranchName("");
-      setNote(`On ${made} now.`);
+      ok(`On ${made} now.`);
       onShipped?.();
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       branchRef.current = false;
       setBusy(false);
@@ -231,7 +231,7 @@ export function CodeShip({
                 rel="noopener noreferrer"
                 onClick={(e) => {
                   e.preventDefault();
-                  void openExternal(pr.prUrl!).catch((err) => setNote(errorText(err)));
+                  void openExternal(pr.prUrl!).catch(fail);
                 }}
               >
                 PR open: {pr.prUrl}
@@ -244,8 +244,8 @@ export function CodeShip({
               className="quiet"
               onClick={() => {
                 void copyText(pr.prUrl!).then(
-                  (copied) => setNote(copied ? "Copied PR link." : "Can't copy here."),
-                  () => setNote("Can't copy here."),
+                  (copied) => ok(copied ? "Copied PR link." : "Can't copy here."),
+                  () => ok("Can't copy here."),
                 );
               }}
             >
@@ -262,10 +262,10 @@ export function CodeShip({
             type="button"
             className="quiet"
             onClick={() => {
-              setNote(null);
+              clear();
               void refresh().catch((err) => {
                 setLoadError(true);
-                setNote(String(err));
+                fail(err);
               });
             }}
           >
@@ -278,7 +278,7 @@ export function CodeShip({
             className="quiet"
             onClick={() => {
               setOutput("");
-              setNote(null);
+              clear();
             }}
           >
             Clear
@@ -286,11 +286,7 @@ export function CodeShip({
         )}
       </div>
       {push?.skipsHook && !push.blocked && <p className="note">{SHIP_SKIPS_HOOK}</p>}
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+      <StatusLine note={note} className="note" errorRole="alert" />
       {output && (
         <pre className="code-log" tabIndex={0} role="log" aria-label="Push output">
           {output}

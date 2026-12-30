@@ -20,6 +20,21 @@ pub const UNIFIED_PERCENT: u64 = 70;
 pub const MIN_GPU_MB: u64 = 3_072;
 /// Above this budget the 31B tier default counts as T5.
 pub const T5_BUDGET_MB: u64 = 24_576;
+/// Discrete 16 GB+ GPUs routinely report ~16_304 MiB instead of 16_384 MiB.
+/// Allow up to 256 MiB of reporting/headroom tolerance on 16 GB+ GPU budgets.
+pub const GPU_BUDGET_TOLERANCE_MB: u64 = 256;
+pub const GPU_TOLERANCE_FLOOR_MB: u64 = 16_384;
+
+/// Whether `budget` satisfies a model's `min_budget` on `mem`.
+/// Applies `±256 MiB` tolerance only on discrete GPUs with `min >= 16_384 MiB`
+/// so smaller tier boundaries (e.g. `6_143 < 6_144`) stay strict.
+pub fn meets_min_budget(mem: Memory, budget: u64, min: u64) -> bool {
+    if mem == Memory::Gpu && min >= GPU_TOLERANCE_FLOOR_MB {
+        budget.saturating_add(GPU_BUDGET_TOLERANCE_MB) >= min
+    } else {
+        budget >= min
+    }
+}
 
 /// What the CPU can run. llama.cpp's x86 builds need AVX at least; models
 /// marked `needs_avx2` need AVX2.
@@ -163,6 +178,8 @@ pub struct Pick {
     pub reason: String,
     /// The tier default. At most one per machine, never an optional model.
     pub preselected: bool,
+    /// True when a discrete GPU runs part of the model or routed experts from RAM.
+    pub partial_offload: bool,
 }
 
 /// Relative paths under the config directory for cached speed measurements.
@@ -201,6 +218,9 @@ pub struct BenchEntry {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BenchCache {
     entries: BTreeMap<String, BenchEntry>,
+    /// How this device's measured speed compares with the catalog's
+    /// estimates. Never saved with the entries.
+    calibration: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -235,7 +255,10 @@ impl<'de> Deserialize<'de> for BenchCache {
                 _ => None,
             })
             .collect();
-        Ok(BenchCache { entries })
+        Ok(BenchCache {
+            entries,
+            calibration: None,
+        })
     }
 }
 
@@ -250,6 +273,11 @@ impl BenchCache {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Every cached reading, keyed as stored.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &BenchEntry)> {
+        self.entries.iter().map(|(k, e)| (k.as_str(), e))
     }
 
     pub fn scoped_key(machine: &str, model_id: &str, engine_build: Option<u32>) -> String {
@@ -343,6 +371,35 @@ impl BenchCache {
             }
         }
         self.entry(model_id)
+    }
+
+    /// This cache scaling the catalog's estimates for unmeasured models by
+    /// `factor` (1.0 leaves them as published).
+    pub fn with_calibration(mut self, factor: f64) -> Self {
+        self.calibration = (factor.is_finite() && factor > 0.0).then_some(factor);
+        self
+    }
+
+    /// The factor [`Self::with_calibration`] set, for `m` on `p`. A model
+    /// split between the GPU and RAM keeps the catalog's estimate.
+    pub fn calibration_for(&self, p: &Profile, m: &LocalModel) -> f64 {
+        self.calibration
+            .filter(|_| !is_partial_offload(p, m))
+            .unwrap_or(1.0)
+    }
+
+    /// [`speed_here`], calibrated by this device when `m` is unmeasured.
+    pub fn speed(&self, p: &Profile, m: &LocalModel) -> f64 {
+        self.get(m.id)
+            .unwrap_or_else(|| speed_here(p, m, None) * self.calibration_for(p, m))
+    }
+
+    /// The catalog's estimate for `m` on `p`, calibrated and rounded.
+    pub fn estimate(&self, p: &Profile, m: &LocalModel, est: u32) -> u32 {
+        match self.calibration_for(p, m) {
+            1.0 => est,
+            f => (f64::from(est) * f).round() as u32,
+        }
     }
 
     pub fn get(&self, model_id: &str) -> Option<f64> {
@@ -439,6 +496,7 @@ impl FromIterator<(String, BenchEntry)> for BenchCache {
     fn from_iter<T: IntoIterator<Item = (String, BenchEntry)>>(iter: T) -> Self {
         BenchCache {
             entries: iter.into_iter().collect(),
+            calibration: None,
         }
     }
 }
@@ -455,24 +513,43 @@ impl<const N: usize> From<[(String, BenchEntry); N]> for BenchCache {
     }
 }
 
+/// Whether `m` spills weights or routed experts from a discrete GPU into RAM on `p`.
+pub fn is_partial_offload(p: &Profile, m: &LocalModel) -> bool {
+    let (mem, budget) = p.budget();
+    if mem != Memory::Gpu {
+        return false;
+    }
+    let mem_need = if !m.shards.is_empty() || m.kind == crate::local_setup::ModelKind::Big {
+        m.mem_mb.unwrap_or(m.run_mb)
+    } else {
+        m.run_mb
+    };
+    let min_misses = m
+        .min_budget
+        .gpu
+        .is_some_and(|min| !meets_min_budget(mem, budget, min));
+    min_misses || mem_need > budget.saturating_add(GPU_BUDGET_TOLERANCE_MB)
+}
+
 /// Every catalog model but the drafters, scored for `p`, biggest first.
 pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) -> Vec<Pick> {
     let mut picks: Vec<Pick> = catalog
         .iter()
         .filter(|m| m.is_chat())
         .map(|m| {
-            let (bucket, reason) = rate(p, m, bench.entry(m.id));
+            let (bucket, reason) =
+                rate_calibrated(p, m, bench.entry(m.id), bench.calibration_for(p, m));
+            let partial_offload = bucket != Bucket::WontFit && is_partial_offload(p, m);
             Pick {
                 model: m,
                 bucket,
                 reason,
                 preselected: false,
+                partial_offload,
             }
         })
         .collect();
-    let best = recommended_default(&picks, quick_floor(p), |m| {
-        speed_here(p, m, bench.get(m.id))
-    });
+    let best = recommended_default(&picks, quick_floor(p), |m| bench.speed(p, m));
     if let Some(top) = picks.iter_mut().find(|x| Some(x.model.id) == best) {
         top.preselected = true;
     }
@@ -603,7 +680,17 @@ fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str>
         .map(|r| r.id)
 }
 
+#[cfg(test)]
 fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, String) {
+    rate_calibrated(p, m, bench, 1.0)
+}
+
+fn rate_calibrated(
+    p: &Profile,
+    m: &LocalModel,
+    bench: Option<&BenchEntry>,
+    calibration: f64,
+) -> (Bucket, String) {
     let wont_fit = |why: String| (Bucket::WontFit, why);
     match p.simd {
         CpuSimd::NoAvx => {
@@ -660,6 +747,11 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
         Memory::Unified => (m.min_budget.unified, m.tok_s.unified),
         Memory::System => (m.min_budget.cpu, m.tok_s.cpu),
     };
+    let est = if calibration == 1.0 {
+        est
+    } else {
+        (f64::from(est) * calibration).round() as u32
+    };
     let optional = if m.optional {
         crate::brand::filled(" Optional: {product} never picks it for you.")
     } else {
@@ -681,7 +773,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                 Bucket::Slow,
                 format!("Measured {t:.1} tok/s on the CPU here, so it may be slow.{optional}"),
             ),
-            Some(min) if budget < min => (
+            Some(min) if !meets_min_budget(mem, budget, min) => (
                 Bucket::Slow,
                 format!(
                     "Measured {t:.1} tok/s (part runs on the CPU), so it may be slow.{optional}"
@@ -718,7 +810,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                             "Runs on the CPU here at about {est} tok/s, so it may be slow.{optional}"
                         ),
                     ),
-                    Some(min) if budget < min => {
+                    Some(min) if !meets_min_budget(mem, budget, min) => {
                         let tail = if mem == Memory::Gpu {
                             "so part of it runs on the CPU and it may be slow"
                         } else {

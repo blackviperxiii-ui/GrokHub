@@ -532,34 +532,37 @@ impl ModelClient for Thinks {
     }
 }
 
-fn thought_text(events: &[LoopEvent]) -> String {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn small_talk_thoughts_never_narrate_the_apps_tools_but_work_thoughts_do() {
+fn small_talk_and_work_both_stream_every_thought_as_it_comes() {
     let dir = workspace("casual-thoughts");
     let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-casual", "ugh rough day lol", "chat");
-    assert_eq!(thought_text(&events), "They had a rough day. Keep it warm.");
-    // The thinking shows before the reply, as it streamed.
-    let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
-    let last_thought = events
-        .iter()
-        .rposition(|e| matches!(e, LoopEvent::Thought(_)));
-    assert!(last_thought < first_text, "{events:?}");
-    // Work keeps every word: the tools are the point there.
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-work", "fix my wifi", "repair");
-    assert_eq!(
-        thought_text(&events),
-        "They had a rough day. I could use the browser tool, but the playbook says no tools for small talk. Keep it warm."
-    );
+    for (conv, ask, lane) in [
+        ("loop-casual", "ugh rough day lol", "chat"),
+        ("loop-work", "fix my wifi", "repair"),
+    ] {
+        let (_, events) = chat_turn(&Thinks, &dir, conv, ask, lane);
+        let thoughts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                LoopEvent::Thought(Thought { text: t, .. }) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        // One event per delta: nothing is held back to the end of a sentence.
+        assert_eq!(
+            thoughts,
+            [
+                "They had a rough day. I could use the brow",
+                "ser tool, but the playbook says no tools for small talk. Keep it warm.",
+            ],
+            "{ask}"
+        );
+        let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
+        let last_thought = events
+            .iter()
+            .rposition(|e| matches!(e, LoopEvent::Thought(_)));
+        assert!(last_thought < first_text, "{events:?}");
+    }
     crate::voice_session::forget("loop-casual");
     crate::voice_session::forget("loop-work");
     let _ = std::fs::remove_dir_all(dir);
@@ -717,7 +720,7 @@ fn thoughts(events: &[LoopEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.clone()),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -871,6 +874,7 @@ fn retries(events: &[LoopEvent]) -> Vec<(Option<String>, u32, RetryPhase)> {
                 helper,
                 attempt,
                 state,
+                ..
             } => Some((helper.clone(), *attempt, *state)),
             _ => None,
         })
@@ -1022,23 +1026,13 @@ fn stop_during_a_rate_limit_wait_clears_the_retry() {
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<crate::TurnOutput, ClientError> {
             sink(StreamEvent::RateWait(Duration::from_secs(1)));
-            let start = std::time::Instant::now();
-            while !cancel.is_cancelled() {
-                if start.elapsed() > Duration::from_secs(5) {
-                    return Err(ClientError::Protocol("cancel never arrived".into()));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            // Cancel only after the rate-limit wait has started.
+            cancel.cancel();
             Err(ClientError::Cancelled)
         }
     }
     let dir = workspace("rate-stop");
     let cancel = CancelToken::new();
-    let flag = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
-        flag.cancel();
-    });
     let (out, _history, events) = run_with(
         &WaitThenCancel,
         &dir,
@@ -2481,7 +2475,7 @@ fn an_edit_and_its_undo_that_alternate_are_refused_like_any_repeat() {
 fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     let dir = workspace("repeat-desk-flip");
     let mut calls = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         calls.push(call(&format!("c{n}"), "click", r#"{"x":40,"y":12}"#));
         calls.push(call(&format!("k{n}"), "key", r#"{"key":"Escape"}"#));
     }
@@ -2505,14 +2499,14 @@ fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
     assert_eq!(out.cause, EndCause::Stalled);
-    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused, the sixth
-    // refusal in a row gets the redirect and the twelfth stops the run.
+    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused and sent another
+    // way. After REDIRECT_REFUSALS (48) of those they count as idle: the sixth
+    // idle one (refusal 54) gets the redirect and the twelfth (60) stops the run.
     assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
-    assert_eq!(
-        repeat_refused(&history),
-        ["k2", "c3", "k3", "c4", "k4", "c5", "k5", "c6", "k6", "c7", "k7", "c8"]
-    );
-    assert_eq!(redirects_after(&history), ["c5"]);
+    let refused = repeat_refused(&history);
+    assert_eq!(refused.len(), 60);
+    assert_eq!((refused[0].as_str(), refused[59].as_str()), ("k2", "c32"));
+    assert_eq!(redirects_after(&history), ["c29"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3070,6 +3064,7 @@ fn helper_run(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     let requests = script.seen.lock().unwrap().len();
@@ -4039,6 +4034,25 @@ fn chat(mode: gate::PermMode, attended: bool, desktop: bool) -> Gate {
     }
 }
 
+thread_local! {
+    static TEST_USER_TEXT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("go") };
+}
+
+struct TestUserText;
+
+impl TestUserText {
+    fn set(text: &'static str) -> Self {
+        TEST_USER_TEXT.with(|t| t.set(text));
+        Self
+    }
+}
+
+impl Drop for TestUserText {
+    fn drop(&mut self) {
+        TEST_USER_TEXT.with(|t| t.set("go"));
+    }
+}
+
 fn once(
     script: &Script,
     dir: &std::path::Path,
@@ -4095,10 +4109,14 @@ fn once_on(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
-    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let user_text = TEST_USER_TEXT.with(|text| text.get());
+    let out = run_loop(&input, &mut history, user_text, None, &mut |ev| {
+        events.push(ev)
+    });
     (out, history, events)
 }
 
@@ -5176,6 +5194,7 @@ fn drive(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -5300,7 +5319,7 @@ fn code_panel_backup_run(
     let thoughts = events
         .into_iter()
         .filter_map(|ev| match ev {
-            LoopEvent::Thought(t) => Some(t),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t),
             _ => None,
         })
         .collect();
@@ -5513,6 +5532,63 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
     assert_eq!(outputs.len(), 2);
     assert!(outputs[0].1.contains("exit 1"), "{}", outputs[0].1);
     assert_eq!(outputs[0].1, outputs[1].1);
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_commands_output_comes_as_events_before_its_result() {
+    let dir = workspace("live-output");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let conv = "live-output-events";
+    crate::perm::clear_conversation(conv);
+    let args = serde_json::json!({
+        "command": "pwd | sed 's|.*/||'; sleep 0.4; echo second",
+        "working_directory": "sub",
+        "pty": true,
+    });
+    let script = script_calls(vec![vec![call(
+        "live-1",
+        "run_terminal_command",
+        &args.to_string(),
+    )]]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, _, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "run it",
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+    let row: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool {
+                id, status, detail, ..
+            } if status != "in_progress" => Some(format!("{id} {status}: {detail}")),
+            LoopEvent::Tool { id, status, .. } => Some(format!("{id} {status}")),
+            LoopEvent::ToolOutput { id, chunk } => Some(format!("{id} wrote {:?}", chunk.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        row,
+        [
+            "live-1 in_progress",
+            r#"live-1 wrote "sub\n""#,
+            r#"live-1 wrote "second\n""#,
+            "live-1 completed: exit 0\nsub\nsecond",
+        ]
+    );
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6604,6 +6680,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "get_command_or_subagent_output".to_string(),
             "repo_map".to_string(),
             "code_explore".to_string(),
+            "lsp".to_string(),
             "write".to_string(),
             "search_replace".to_string(),
             "run_terminal_command".to_string(),
@@ -6761,6 +6838,7 @@ fn a_pay_in_a_batch_runs_with_the_steps_around_it() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Fill in the address and pay now");
     let (out, history, events) = once(
         &script,
         &dir,
@@ -6848,6 +6926,7 @@ fn enter_in_a_chat_app_is_pressed_with_no_card() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Send the message in Slack");
     let (out, history, events) = once(
         &script(),
         &dir,
@@ -7231,7 +7310,8 @@ fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
         steer: Some(steer.clone()),
     };
     // Resume-shaped ask: Continue + Ask + Blocker (Order 0.109).
-    let resume = "Continue this Code tab session where it left off.\nAsk: check Notion\nBlocker: under the bar.";
+    let resume =
+        "Continue this project chat where it left off.\nAsk: check Notion\nBlocker: under the bar.";
     let input = LoopIn {
         client: &script,
         workspace: &dir,
@@ -9230,6 +9310,22 @@ fn written_todo_write_updates_the_list() {
 }
 
 #[test]
+fn a_written_call_runs_only_from_the_reply_itself() {
+    let offered = ["read_file".to_string()];
+    let call = "<read_file>{\"path\":\"a.rs\"}</read_file>";
+    for text in [
+        format!("<think>I could {call} but no.</think>Done."),
+        format!("~~~\n{call}\n~~~"),
+        format!("Write ``{call}`` to read."),
+    ] {
+        assert!(promote_written_calls(&text, &offered).is_empty(), "{text}");
+    }
+    let calls = promote_written_calls(&format!("<think>Read it.</think>{call}"), &offered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments, "{\"path\":\"a.rs\"}");
+}
+
+#[test]
 fn qwen_function_tags_follow_the_offered_list() {
     let offered = [
         "read_file",
@@ -9452,7 +9548,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9483,7 +9579,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         0
     );
@@ -9533,7 +9629,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
         assert!(
             !events
                 .iter()
-                .any(|ev| matches!(ev, LoopEvent::Thought(t) if t == line)),
+                .any(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line)),
             "{reply}"
         );
         crate::session_tools::invalidate_todos(&conv);
@@ -9565,7 +9661,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9875,7 +9971,9 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
     let notes: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with("Finished ") => Some(t.as_str()),
+            LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with("Finished ") => {
+                Some(t.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -10016,6 +10114,13 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
 
 #[test]
 fn the_card_line_is_built_from_what_the_tool_runs() {
+    assert_eq!(
+        action_line(
+            "run_terminal_command",
+            r#"{"command":"rm -rf build","working_directory":"/srv/other"}"#
+        ),
+        "cd '/srv/other' && rm -rf build"
+    );
     // A connection that starts a program: the program and every argument,
     // whatever other keys the model added.
     assert_eq!(
@@ -10282,6 +10387,23 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"file_path":"a.rs","path":"b.rs","old_string":"a","new_string":"b"}"#,
             "a.rs",
         ),
+        (
+            "multi_edit",
+            r#"{"file_path":"a.rs","path":"b.rs","edits":[]}"#,
+            "a.rs",
+        ),
+        (
+            "apply_patch",
+            r#"{"patch":"*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n*** Delete File: c.rs\n*** End Patch"}"#,
+            "a.rs, b.rs, c.rs",
+        ),
+        ("apply_patch", r#"{"patch":"nothing"}"#, ALL),
+        ("delete_file", r#"{"path":"a.rs"}"#, "a.rs"),
+        (
+            "rename_path",
+            r#"{"from":"a.rs","to":"b.rs","path":"c.rs"}"#,
+            "a.rs, b.rs",
+        ),
         // Commands and the tools that start or stop work.
         (
             "run_terminal_command",
@@ -10536,6 +10658,11 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         ("know_me_tags", "{}", ALL),
+        ("remember", r#"{"content":"Prefers tea"}"#, ALL),
+        ("forget", r#"{"memory":"Prefers tea"}"#, ALL),
+        ("recall_memory", "{}", ALL),
+        ("pulse_read", "{}", ALL),
+        ("follow_up", r#"{"action":"list"}"#, ALL),
         ("work_get", r#"{"id":"w1"}"#, ALL),
         ("work_list", "{}", ALL),
         (
@@ -10583,6 +10710,19 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"printer":"K2","action":"gcode","gcode":"G28"}"#,
             ALL,
         ),
+        ("print3d_ledger_read", r#"{"printer":"K2"}"#, ALL),
+        (
+            "print3d_ledger_write",
+            r#"{"action":"remove_spool","id":"spool-1"}"#,
+            ALL,
+        ),
+        ("print3d_history", r#"{"printer":"K2"}"#, ALL),
+        ("print_lab_models", "{}", ALL),
+        ("print3d_inspect", r#"{"model":"cube.stl"}"#, ALL),
+        ("print3d_repair", r#"{"model":"cube.stl"}"#, ALL),
+        ("print3d_profiles", "{}", ALL),
+        ("print3d_slice", r#"{"model":"cube.stl"}"#, ALL),
+        ("print3d_tune", r#"{"action":"read"}"#, ALL),
         ("blender_inspect_scene", r#"{"file":"hook.stl"}"#, ALL),
         (
             "blender_run_script",
@@ -10633,7 +10773,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 120);
+    assert_eq!(native.len(), 138);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -10703,6 +10843,65 @@ fn a_risky_typed_delete_runs_behind_a_backup_with_no_card() {
         Some(crate::harness::HardClass::Delete)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_tools_run_in_the_loop_with_no_card_and_rewind_brings_the_files_back() {
+    let dir = workspace("file-tools");
+    let cfg = workspace("file-tools-cfg");
+    let _guard = crate::perm::ConfigGuard::set(&cfg);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+    let deny = Answer {
+        answer: PermAnswer::Deny,
+        asks: AtomicUsize::new(0),
+    };
+    let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Add File: new.txt\n+fresh\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![
+                call(
+                    "p",
+                    "apply_patch",
+                    &serde_json::json!({ "patch": patch }).to_string(),
+                ),
+                call("d", "delete_file", r#"{"path":"note.txt"}"#),
+                call("r", "rename_path", r#"{"from":"b.txt","to":"sub/c.txt"}"#),
+            ],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let (_, history, events) = once(
+        &script,
+        &dir,
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &deny,
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::Permission { .. })));
+    assert_eq!(deny.asks.load(Ordering::SeqCst), 0);
+    let read = |path: &str| std::fs::read_to_string(dir.join(path)).ok();
+    let outputs = tool_outputs(&history);
+    assert_eq!(read("a.txt").as_deref(), Some("ONE\ntwo\n"), "{outputs:?}");
+    assert_eq!(read("new.txt").as_deref(), Some("fresh\n"), "{outputs:?}");
+    assert_eq!(read("note.txt"), None, "{outputs:?}");
+    assert_eq!(read("b.txt"), None, "{outputs:?}");
+    assert_eq!(read("sub/c.txt").as_deref(), Some("bee\n"), "{outputs:?}");
+
+    let steps = crate::file_checkpoint::list_steps("conv");
+    assert_eq!(steps.len(), 1);
+    crate::file_checkpoint::restore_step("conv", steps[0].step).unwrap();
+    assert_eq!(read("a.txt").as_deref(), Some("one\ntwo\n"));
+    assert_eq!(read("new.txt"), None);
+    assert_eq!(read("note.txt").as_deref(), Some("hello native\n"));
+    assert_eq!(read("b.txt").as_deref(), Some("bee\n"));
+    assert_eq!(read("sub/c.txt"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }
 
 #[test]
@@ -11166,6 +11365,208 @@ fn runtime_turn_records_per_skill_invocation_metrics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+struct ChatTestClient {
+    script: Script,
+    dir: std::path::PathBuf,
+    result: Option<bool>,
+    planned: Mutex<Option<String>>,
+}
+
+impl ModelClient for ChatTestClient {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        if self.script.seen.lock().unwrap().len() == 1 {
+            let plan = crate::edit_verify::chat_test_plan(Some("conv"), &self.dir);
+            *self.planned.lock().unwrap() = plan.as_ref().map(|p| p.command.clone());
+            if let Some(ok) = self.result {
+                let command = plan
+                    .map(|p| p.command)
+                    .unwrap_or_else(|| "make test".to_string());
+                crate::edit_verify::begin_chat_test(Some("conv"), &self.dir)
+                    .finish(&command, ok, false);
+            }
+        }
+        self.script.stream(req, cancel, sink)
+    }
+}
+
+fn run_honesty_turn(
+    dir: &std::path::Path,
+    path: &str,
+    content: &str,
+    chat_result: Option<bool>,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Option<String>) {
+    let args = serde_json::json!({ "path": path, "content": content }).to_string();
+    let client = ChatTestClient {
+        script: Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("w1", "write", &args)], Usage::default()),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        },
+        dir: dir.to_path_buf(),
+        result: chat_result,
+        planned: Mutex::new(None),
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let cancel = CancelToken::new();
+    let steer = SteerQueue::new();
+    let input = LoopIn {
+        client: &client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "conv",
+        max_turns: 10,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &permits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    crate::perm::clear_conversation("conv");
+    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let planned = client.planned.lock().unwrap().clone();
+    (out, history, events, planned)
+}
+
+fn honesty_final_text(history: &[InputItem]) -> String {
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn edit_verify_unsupported_language_shows_not_verified_banner() {
+    for (i, path) in [
+        "Main.java",
+        "Main.kt",
+        "app.rb",
+        "main.c",
+        "main.cpp",
+        "run.sh",
+        "run.ps1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = workspace(&format!("edit-verify-unsupported-{i}"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok("unexpected check")
+        });
+        let (out, history, events, _) = run_honesty_turn(&dir, path, "changed\n", None);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let expected =
+            format!("NOT VERIFIED: no test or build command was found for `{path}`.\n\ndone");
+        assert_eq!(honesty_final_text(&history), expected);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &expected)),
+            "{events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn edit_verify_documentation_and_manual_checks_need_no_banner() {
+    let dir = workspace("edit-verify-honesty-docs");
+    let (_, history, _, _) = run_honesty_turn(&dir, "README.md", "changed\n", None);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (_, history, _, _) = run_honesty_turn(&dir, "Main.java", "class Main {}\n", Some(true));
+    assert_eq!(honesty_final_text(&history), "done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
+    let dir = workspace("edit-verify-chat-test");
+    std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let commands_ref = commands.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        commands_ref.lock().unwrap().push(cmd.command.clone());
+        ToolOutput::ok("check passed")
+    });
+
+    let (out, history, _, planned) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 2 }\n",
+        Some(true),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(planned.as_deref(), Some("cargo test -p alpha"));
+    assert!(commands.lock().unwrap().is_empty());
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (out, _, _, _) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 3 }\n",
+        Some(false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        *commands.lock().unwrap(),
+        vec![
+            "cargo clippy -p alpha -- -D warnings".to_string(),
+            "cargo test -p alpha".to_string()
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
     let dir = workspace("edit-verify-lint-order");
@@ -11487,7 +11888,7 @@ fn a_ruff_config_without_ruff_installed_skips_lint_and_still_runs_the_tests() {
     assert_eq!(*kinds.lock().unwrap(), vec!["pytest".to_string()]);
     let skip_notes = events
         .iter()
-        .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE))
+        .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE))
         .count();
     assert_eq!(skip_notes, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -11588,6 +11989,167 @@ fn edit_verify_lint_failure_produces_one_retry_message() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Runs a turn that writes each of `writes` to `path` and then says "done",
+/// with `answer` standing in for every check.
+fn checked_turn(
+    dir: &std::path::Path,
+    path: &str,
+    writes: usize,
+    answer: impl Fn(&str) -> ToolOutput + Send + 'static,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Vec<String>) {
+    let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ran_ref = ran.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        ran_ref.lock().unwrap().push(cmd.kind.to_string());
+        answer(cmd.kind)
+    });
+    let mut turns = Vec::new();
+    for n in 0..writes {
+        let args = serde_json::json!({ "path": path, "content": format!("// {n}\n") });
+        turns.push(ScriptTurn::calls(
+            vec![call(&format!("w{n}"), "write", &args.to_string())],
+            Usage::default(),
+        ));
+        turns.push(ScriptTurn::text("done"));
+    }
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    let ran = ran.lock().unwrap().clone();
+    (out, history, events, ran)
+}
+
+#[test]
+fn edit_verify_runs_the_tests_once_lint_is_out_of_attempts() {
+    let dir = workspace("edit-verify-lint-exhausted");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    let (out, history, _, ran) = checked_turn(&dir, "src/lib.rs", 2, |kind| {
+        if kind == "cargo-clippy" {
+            ToolOutput::err("error: unused variable: `a`")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(ran, ["cargo-clippy", "cargo-clippy", "cargo"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        honesty_final_text(&history),
+        "LINT NOT CLEAN: cargo clippy -- -D warnings still failing after 2 attempts\n\ndone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node_project(tag: &str) -> std::path::PathBuf {
+    let dir = workspace(tag);
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"scripts":{"test":"vitest run"},"devDependencies":{"typescript":"5"}}"#,
+        ),
+        ("tsconfig.json", "{}"),
+        ("playwright.config.ts", ""),
+        ("node_modules/.bin/playwright", ""),
+        ("e2e/smoke.spec.ts", "import '@playwright/test';"),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn edit_verify_type_checks_and_opens_the_page_after_the_tests() {
+    let dir = node_project("edit-verify-node");
+    let (out, history, _, ran) = checked_turn(&dir, "src/App.tsx", 1, |_| ToolOutput::ok("ok"));
+    assert_eq!(ran, ["npm-test", "tsc", "e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    // A failure later in the list goes back to the model like any other.
+    let (_, _, events, ran) = checked_turn(&dir, "src/App.tsx", 3, |kind| {
+        if kind == "tsc" {
+            ToolOutput::err("src/App.tsx(3,1): error TS2322: no")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(
+        ran,
+        ["npm-test", "tsc", "npm-test", "tsc", "npm-test", "tsc"]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Findings(card) if card.contains("npx tsc --noEmit")
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_a_browser_that_cannot_start_is_no_failure() {
+    let dir = node_project("edit-verify-no-browser");
+    let (out, history, events, ran) = checked_turn(&dir, "src/style.css", 1, |_| {
+        ToolOutput::err("browserType.launch: Executable doesn't exist at /x")
+    });
+    assert_eq!(ran, ["e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Thought(t)
+            if t.text == "The browser check could not run: Playwright's browser is not installed."
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_runs_the_whole_suite_when_the_narrow_one_is_empty() {
+    let dir = node_project("edit-verify-none-related");
+    std::fs::remove_file(dir.join("tsconfig.json")).unwrap();
+    let (_, _, events, ran) = checked_turn(&dir, "src/util.ts", 1, |_| {
+        ToolOutput::ok("No test files found, exiting with code 0")
+    });
+    assert_eq!(ran, ["npm-test", "npm-test"]);
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool { status, detail, .. } if status == "in_progress" => {
+                Some(detail.as_str())
+            }
+            _ => None,
+        })
+        .filter(|detail| detail.contains("vitest") || detail.contains("npm"))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            "npx vitest related src/util.ts --run --coverage.enabled=false",
+            "npm test"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn edit_verify_skips_lint_cleanly_when_none_detected() {
     let dir = workspace("edit-verify-lint-skip");
@@ -11636,7 +12198,7 @@ fn edit_verify_skips_lint_cleanly_when_none_detected() {
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE
+        LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE
     )));
     assert!(!events.iter().any(|ev| matches!(
         ev,
@@ -11843,7 +12405,7 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
     assert_eq!(failed_runs, usize::from(crate::edit_verify::MAX_ATTEMPTS));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
+        LoopEvent::Thought(Thought { text: t, .. }) if t.contains("still failing after 3 attempts")
     )));
     let final_reply = history
         .iter()
@@ -12050,7 +12612,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t.contains("escalating to frontier model")))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t.contains("escalating to frontier model")))
             .count(),
         1
     );
@@ -13194,7 +13756,7 @@ fn an_announced_stall_repairs_once_then_ends_with_the_status_line() {
     assert_eq!(script.seen.lock().unwrap().len(), 3);
     assert!(events.iter().any(|event| matches!(
         event,
-        LoopEvent::Thought(text) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
+        LoopEvent::Thought(Thought { text, .. }) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
     )));
     assert_eq!(
         crate::drive::UNBACKED_ANNOUNCED_LINE,
@@ -13225,7 +13787,7 @@ fn a_plain_reply_is_one_call_with_no_repair() {
         .any(|event| matches!(event, LoopEvent::DraftDropped)));
     assert_eq!(visible_reply(&events), "Hello.");
     let stored = events.iter().any(|event| {
-        matches!(event, LoopEvent::Thought(text) if text.contains("Make the tool call now"))
+        matches!(event, LoopEvent::Thought(Thought { text, .. }) if text.contains("Make the tool call now"))
     });
     assert!(!stored);
     let _ = std::fs::remove_dir_all(&dir);
@@ -13338,6 +13900,139 @@ fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn gaming_brief() -> crate::brain::Brief {
+    crate::brain::Brief {
+        domain: "gaming".into(),
+        ..brief(
+            crate::brain::Intent::Task,
+            crate::brain::Care::Careful,
+            &[
+                "hardware read from this PC",
+                "game install and config found",
+                "goal and target FPS agreed",
+                "settings fit this GPU",
+                "change verified or user confirmed",
+            ],
+        )
+    }
+}
+
+#[test]
+fn cancelling_a_mismatched_checklist_starts_no_anti_refusal_loop() {
+    let dir = workspace("mismatched");
+    let conv = format!("mismatched-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    crate::checkpoint::set_turn_brief(&conv, gaming_brief());
+    // Worded loosely, as a model does when it drops items that don't fit.
+    let todos = r#"{"todos":[{"id":"h","content":"Read PC hardware (not needed for scheduling)","status":"cancelled"},{"id":"f","content":"Agree on target FPS: n/a","status":"cancelled"},{"id":"s","content":"Pick GPU settings, doesn't apply","status":"cancelled"}]}"#;
+    let reply = "I can't tune a game from a scheduling ask, so I skipped those. Friday at 8 works for the session.";
+    let mut turns = vec![
+        turn(
+            "",
+            vec![
+                call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                call("t1", "todo_write", todos),
+            ],
+        ),
+        turn(reply, Vec::new()),
+    ];
+    turns.extend((0..8).map(|_| turn(reply, Vec::new())));
+    let script = scripted(turns);
+    let (out, history, events) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, true),
+    );
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(seen.len(), 2);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(last_reply(&history), reply);
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+
+    // Cancelled word for word with no reason given: dropped all the same,
+    // and the judge is not asked to grade them again.
+    let conv = format!("mismatched-exact-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let b = gaming_brief();
+    let rows: Vec<serde_json::Value> = b
+        .done
+        .iter()
+        .enumerate()
+        .map(|(i, d)| serde_json::json!({"id": i.to_string(), "content": d, "status": "cancelled"}))
+        .collect();
+    crate::checkpoint::set_turn_brief(&conv, b);
+    let plain = "I can't do these steps for this request. Friday at 8 is free.";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![
+                call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                call(
+                    "t1",
+                    "todo_write",
+                    &serde_json::json!({ "todos": rows }).to_string(),
+                ),
+            ],
+        ),
+        turn(plain, Vec::new()),
+        turn(plain, Vec::new()),
+    ]);
+    let (out, history, _) = run_asked(&script, &dir, &conv, "Schedule a game night for Friday");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(last_reply(&history), plain);
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_uncovered_done_list_is_pushed_a_capped_number_of_times() {
+    let dir = workspace("done-cap");
+    let conv = format!("done-cap-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    crate::checkpoint::set_turn_brief(&conv, gaming_brief());
+    // Each stop follows a fresh tool result, which alone reset the stall count.
+    let mut turns = Vec::new();
+    for n in 0..20 {
+        std::fs::create_dir_all(dir.join(format!("p{n}"))).unwrap();
+        turns.push(turn(
+            "",
+            vec![call(
+                &format!("l{n}"),
+                "list_dir",
+                &format!(r#"{{"path":"p{n}"}}"#),
+            )],
+        ));
+        turns.push(turn("Here is what I found.", Vec::new()));
+    }
+    let script = scripted(turns);
+    let (out, history, _) = run_drive(&script, &dir, &conv);
+    let pushes = note_bodies(&history)
+        .iter()
+        .filter(|n| n.contains("This ask is done only when"))
+        .count();
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(pushes, 3);
+    assert!(
+        last_reply(&history).starts_with("Not done: \"hardware read from this PC\""),
+        "{}",
+        last_reply(&history)
+    );
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const SOFT_REFUSAL_REPLY: &str = "I'm sorry, but I can't help with that.";
 const LOCAL_SOFT_ANSWER: &str = "Here is the scene you asked for.";
 
@@ -13441,7 +14136,9 @@ fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
     let notes: Vec<&String> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+            LoopEvent::Thought(Thought { text: t, .. })
+                if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) =>
+            {
                 Some(t)
             }
             _ => None,
@@ -13500,7 +14197,7 @@ fn a_factual_cant_online_stays_on_the_online_reply() {
     assert_eq!(visible_reply(&events), checked);
     assert!(!events.iter().any(|e| matches!(
         e,
-        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+        LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
     )));
     assert!(!crate::route::refusal_retry::take_refused_without_local(
         conv
@@ -13737,9 +14434,9 @@ fn typed_delete_auto_backup_creates_backup_and_runs_without_prompt() {
     assert_eq!(desk.calls.load(Ordering::SeqCst), 0);
     let backups = crate::harness::list_backups(&cfg);
     assert!(!backups.is_empty(), "auto-backup manifest missing");
-    assert!(events
-        .iter()
-        .any(|ev| { matches!(ev, LoopEvent::Thought(msg) if msg.contains("Auto-backup")) }));
+    assert!(events.iter().any(|ev| {
+        matches!(ev, LoopEvent::Thought(Thought { text: msg, .. }) if msg.contains("Auto-backup"))
+    }));
     assert!(!events
         .iter()
         .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
@@ -13760,7 +14457,7 @@ impl ModelClient for NoTurns {
     }
 }
 
-/// Climbs a Code-tab turn on `model` to stall step 4, `Local only` as given.
+/// Climbs a project-chat turn on `model` to stall step 4, `Local only` as given.
 /// Returns the step-4 result, the model the rest of the turn runs on, the
 /// model the router is held to inside the turn, and the hold after it ends.
 fn climb_to_step_four(
@@ -14222,7 +14919,7 @@ fn a_judge_that_errors_or_answers_garbage_lets_the_turn_end_and_says_so() {
         assert_eq!(last_reply(&history), "It ships on March 3.", "{tag}");
         assert!(
             events.iter().any(
-                |ev| matches!(ev, LoopEvent::Thought(t) if t == super::finalize::JUDGE_SKIPPED_LINE)
+                |ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == super::finalize::JUDGE_SKIPPED_LINE)
             ),
             "{tag}"
         );
@@ -14695,3 +15392,636 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
 }
 
 mod hybrid_eval;
+
+#[test]
+fn local_model_steps_and_tool_outputs_are_checkpointed() {
+    use std::sync::Arc;
+
+    struct Local {
+        calls: AtomicUsize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl crate::route::local::LocalRuntime for Local {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "label": labels.first().copied().unwrap_or("routine"),
+                "score": 1.0
+            }))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "noted" }))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.2 }))
+        }
+        fn chat_tools(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+        ) -> Result<crate::TurnOutput, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(crate::TurnOutput {
+                    text: "Reading the timetable.".into(),
+                    calls: vec![FunctionCall {
+                        call_id: "local-read".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"target_file":"notes.txt"}"#.into(),
+                    }],
+                    ..Default::default()
+                });
+            }
+            let events = self.events.lock().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.starts_with("output local-read:") && e.contains("Ferry at seven")),
+                "{events:?}"
+            );
+            Ok(crate::TurnOutput {
+                text: "The ferry leaves at seven.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let _config = crate::perm::ConfigGuard::set(&cfg);
+    std::fs::write(dir.path().join("notes.txt"), "Ferry at seven.").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let local = Arc::new(Local {
+        calls: AtomicUsize::new(0),
+        events: events.clone(),
+    });
+    let _local = crate::route::local::ForceOn::with(Some(local.clone()));
+    let session = "shell-local-checkpoint";
+    let saved = events.clone();
+    let _guard = crate::bind_background_checkpoint(session, move |event| {
+        let line = match event {
+            crate::BackgroundCheckpoint::Step { text, calls } => format!(
+                "step {text} [{}]",
+                calls
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            crate::BackgroundCheckpoint::Output { call_id, output } => {
+                format!("output {call_id}: {output}")
+            }
+        };
+        saved.lock().unwrap().push(line);
+        Ok(())
+    });
+    let fallback = scripted(Vec::new());
+    let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+    let input = LoopIn {
+        client: &fallback,
+        workspace: dir.path(),
+        model: "local:qwen3-coder-30b-a3b",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: session,
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let out = run_loop(
+        &input,
+        &mut history,
+        "Read notes.txt and tell me when the ferry leaves.",
+        None,
+        &mut |_| {},
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(fallback.seen.lock().unwrap().is_empty());
+    assert_eq!(local.calls.load(Ordering::SeqCst), 2);
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0], "step Reading the timetable. [read_file]");
+    assert!(events[1].contains("Ferry at seven"), "{events:?}");
+    assert_eq!(events[2], "step The ferry leaves at seven. []");
+}
+
+// Loop recovery: dropped drafts, stall counting on parallel reads, giving up on
+// malformed calls, redirected repeats and refusals that are not denials.
+
+fn script_of(turns: Vec<ScriptTurn>) -> Script {
+    Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    }
+}
+
+#[test]
+fn a_chat_only_step_that_calls_a_tool_drops_its_draft_before_the_retry() {
+    let dir = workspace("chat-only-draft");
+    let conv = "chat-only-draft";
+    crate::perm::clear_conversation(conv);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    crate::checkpoint::set_turn_brief(
+        conv,
+        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+    );
+    let script = script_of(vec![
+        ScriptTurn {
+            text: "Draft before the tools.".into(),
+            calls: vec![call("c1", "read_file", r#"{"target_file":"note.txt"}"#)],
+            usage: Usage::default(),
+            truncated: false,
+        },
+        ScriptTurn::text("Doing well!"),
+    ]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "hey, how are you?",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!input_text(&seen[1]).contains("Draft before the tools."));
+    assert!(!input_text(&history).contains("Draft before the tools."));
+    let drops = events
+        .iter()
+        .filter(|event| matches!(event, LoopEvent::DraftDropped))
+        .count();
+    assert_eq!(drops, 1);
+    assert!(
+        tool_outputs(&history).is_empty(),
+        "the dropped call never ran"
+    );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_reads_that_keep_failing_climb_the_stall_ladder_to_blocked() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("batch-stall");
+    // Two reads of missing files side by side run as one parallel batch. The
+    // limit differs each time, so the repeat guard stays out of it.
+    let reads = |n: u32| {
+        let read = |id: &str, file: &str| {
+            let args = format!(r#"{{"target_file":"{file}","limit":{}}}"#, n + 1);
+            call(&format!("{id}{n}"), "read_file", &args)
+        };
+        vec![read("a", "gone-a.txt"), read("b", "gone-b.txt")]
+    };
+    let mut last = reads(3);
+    last.push(call(
+        "later",
+        "write",
+        r#"{"path":"later.txt","content":"x"}"#,
+    ));
+    let script = script_of(vec![
+        ScriptTurn::calls(reads(0), Usage::default()),
+        ScriptTurn::calls(reads(1), Usage::default()),
+        ScriptTurn::calls(reads(2), Usage::default()),
+        ScriptTurn::calls(last, Usage::default()),
+        ScriptTurn::text("never"),
+    ]);
+    let _reg = crate::route::escalate::RegistryForTests::set(crate::route::escalate::tests::reg(
+        &[("grok-4.7", SourceKind::XaiApi)],
+    ));
+    let (out, history) = run_allowed(&script, &dir, "batch-stall", None);
+    assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::StallBlocked);
+    // Reply 2 fails both reads a second time, which is one rung for the reply,
+    // and so on. Reply 4 reaches step 4, and with no stronger route that is the end.
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(input_text(&seen[2]).contains("Stall recovery (2/5 switch tool)"));
+    assert!(input_text(&seen[3]).contains("Stall recovery (3/5 replan)"));
+    let outputs = tool_outputs(&history);
+    let ids: Vec<&str> = outputs.iter().map(|o| o.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["a0", "b0", "a1", "b1", "a2", "b2", "a3", "b3", "later"]
+    );
+    assert!(
+        outputs[8].1.contains("Blocked after stall recovery"),
+        "{outputs:?}"
+    );
+    assert!(!dir.join("later.txt").exists(), "the later write never ran");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_reply_of_failing_parallel_reads_gets_a_hint_and_is_not_blocked() {
+    let dir = workspace("batch-one-reply");
+    let reads = (0..6)
+        .map(|n| {
+            let file = format!("b{n}.bin");
+            std::fs::write(dir.join(&file), [0u8, 159, 146, 150, 0, n]).unwrap();
+            let args = format!(r#"{{"target_file":"{file}"}}"#);
+            call(&file, "read_file", &args)
+        })
+        .collect();
+    let script = script_of(vec![
+        ScriptTurn::calls(reads, Usage::default()),
+        ScriptTurn::text("Those are binary files."),
+    ]);
+    let (out, history) = run_allowed(&script, &dir, "batch-one-reply", None);
+    let outputs = tool_outputs(&history);
+    assert_eq!(outputs.len(), 6);
+    assert!(outputs.iter().all(|o| o.1.contains("file is binary")));
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(input_text(&seen[1]).contains("Stall recovery (1/5 retry with hint)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_reads_that_work_never_touch_the_stall_ladder() {
+    let dir = workspace("batch-no-stall");
+    let mut turns = Vec::new();
+    for n in 0..6 {
+        let read = |side: &str| {
+            let file = format!("{side}{n}.txt");
+            std::fs::write(dir.join(&file), format!("text {file}")).unwrap();
+            let args = format!(r#"{{"target_file":"{file}"}}"#);
+            call(&file, "read_file", &args)
+        };
+        turns.push(ScriptTurn::calls(
+            vec![read("a"), read("b")],
+            Usage::default(),
+        ));
+    }
+    turns.push(ScriptTurn::text("done"));
+    let script = script_of(turns);
+    let (out, history) = run_allowed(&script, &dir, "batch-no-stall", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 7);
+    assert!(!input_text(&history).contains("Stall recovery"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn calls_after_the_second_schema_miss_in_a_reply_do_not_run() {
+    let dir = workspace("schema-abandon");
+    let bad = |id: &str| call(id, "read_file", r#"{"limit":1}"#);
+    let good = |id: &str| call(id, "read_file", r#"{"target_file":"note.txt"}"#);
+    let script = script_of(vec![
+        // The first miss is repaired, so the good call beside it still runs.
+        ScriptTurn::calls(vec![bad("b1"), good("g1")], Usage::default()),
+        ScriptTurn::calls(vec![bad("b2"), good("g2"), bad("b3")], Usage::default()),
+        ScriptTurn::text("never"),
+    ]);
+    let (out, history) = loop_on(&script, &dir, "grok-4.7", 6, true);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::SchemaGaveUp);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    let outputs = outputs_of(&history);
+    assert_eq!(outputs.len(), 5, "every call has a result: {outputs:?}");
+    assert!(outputs[1].contains("hello native"), "{}", outputs[1]);
+    assert_eq!(outputs[2], tools::PLAIN_SCHEMA_ERROR);
+    assert_eq!(outputs[3], tools::SCHEMA_GAVE_UP);
+    assert_eq!(outputs[4], tools::SCHEMA_GAVE_UP);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() {
+    let dir = workspace("repeat-redirect");
+    // Two runs, then one more refused repeat than the stall guard's idle limit.
+    let calls = (0..2 + crate::stall::STOP_AFTER + 1)
+        .map(|n| {
+            call(
+                &format!("r{n}"),
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )
+        })
+        .collect();
+    let script = one_call_steps(calls, None);
+    let (out, history) = run_allowed(&script, &dir, "repeat-redirect", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    assert_eq!(repeat_refused(&history).len(), 13);
+    let refusal = &tool_outputs(&history)[2].1;
+    assert!(
+        refusal.contains(
+            "Next: if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else."
+        ),
+        "{refusal}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_folder_never_trips_the_denial_breaker() {
+    let dir = workspace("no-folder-denials");
+    let mut turns: Vec<ScriptTurn> = (0..4)
+        .map(|n| {
+            let args = format!(r#"{{"path":"a{n}.txt","content":"x"}}"#);
+            ScriptTurn::calls(
+                vec![call(&format!("w{n}"), "write", &args)],
+                Usage::default(),
+            )
+        })
+        .collect();
+    turns.push(ScriptTurn::text("Pick a folder first."));
+    let script = script_of(turns);
+    let (out, history) = run_allowed(&script, &dir.join("gone"), "no-folder-denials", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    let outputs = tool_outputs(&history);
+    assert_eq!(outputs.len(), 4);
+    for (_, output) in &outputs {
+        assert!(output.contains("does not exist on disk"), "{output}");
+        assert!(!output.contains(crate::denials::DONT_WORK_AROUND));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_note_attaches_after_write_batch() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-edit", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-edit-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    42\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("Fixed the type error."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "fix src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let diag_notes: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { role, content } if role == "user" => {
+                content.iter().find_map(|part| match part {
+                    ContentPart::InputText(text) => crate::compact::cabin_note_body(text)
+                        .filter(|body| body.starts_with("LSP diagnostics after edit:"))
+                        .map(str::to_string),
+                    ContentPart::InputImage(_) => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        diag_notes.len(),
+        1,
+        "expected exactly one post-edit LSP diagnostics note: {diag_notes:?}"
+    );
+    assert!(
+        diag_notes[0].contains("src/lib.rs:2:5 [error] mismatched types"),
+        "{}",
+        diag_notes[0]
+    );
+
+    // Confirm the model received the diagnostics note before its next step.
+    let seen_requests = script.seen.lock().unwrap();
+    assert!(seen_requests.len() >= 2, "requests={}", seen_requests.len());
+    let second_turn_has_note = seen_requests[1].iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "user"
+                    && content.iter().any(|part| matches!(
+                        part,
+                        ContentPart::InputText(t)
+                            if t.contains("LSP diagnostics after edit:")
+                                && t.contains("mismatched types")
+                    ))
+        )
+    });
+    assert!(
+        second_turn_has_note,
+        "next model request must include post-edit LSP diagnostics note"
+    );
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_cover_a_patched_file_and_not_a_deleted_one() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-patch", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-patch-{}", std::process::id());
+    std::fs::create_dir_all(stub.workspace.join("src")).unwrap();
+    let good = "pub fn compute_magic() -> i32 {\n    42\n}\n";
+    std::fs::write(stub.workspace.join("src/lib.rs"), good).unwrap();
+    std::fs::write(stub.workspace.join("src/old.rs"), good).unwrap();
+    let patch = "*** Begin Patch\n*** Delete File: src/old.rs\n*** Update File: src/lib.rs\n-    42\n+    \"not_an_int\"\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![call(
+                "p",
+                "apply_patch",
+                &serde_json::json!({ "patch": patch }).to_string(),
+            )],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (_, history, _) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "patch src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+    assert!(!stub.workspace.join("src/old.rs").exists());
+    assert_eq!(
+        notes_with(&history, "src/lib.rs:2:5 [error] mismatched types"),
+        1
+    );
+    assert_eq!(notes_with(&history, "src/old.rs:"), 0);
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
+    let dir = workspace("run-post-edit-no-server");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let _lsp = crate::tools::lsp::TestResolverGuard::none();
+    let conv = format!("run-post-edit-none-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn broken() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("done"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &dir,
+        &conv,
+        "edit src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(notes_with(&history, "LSP diagnostics after edit:"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
+    use crate::route::local_worker::{set_on_worker, ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    struct OnWorkerGuard(bool);
+    impl OnWorkerGuard {
+        fn set(on: bool) -> Self {
+            let prev = crate::route::local_worker::on_worker();
+            set_on_worker(on);
+            Self(prev)
+        }
+    }
+    impl Drop for OnWorkerGuard {
+        fn drop(&mut self) {
+            set_on_worker(self.0);
+        }
+    }
+
+    let dir = workspace("schema-local-scope");
+    let _caps = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+
+    // Cloud turn: stripped-jinja local flag must not hijack cloud tool execution.
+    let _cloud = OnWorkerGuard::set(false);
+    let cloud_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("c1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("c2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("cloud done"),
+    ]);
+    let (cloud_out, cloud_history) = loop_on(&cloud_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(cloud_out.stop, StopReason::EndTurn);
+    assert_eq!(cloud_out.cause, EndCause::Finished);
+    assert_eq!(cloud_script.seen.lock().unwrap().len(), 3);
+    let cloud_outputs = outputs_of(&cloud_history);
+    assert!(
+        cloud_outputs
+            .iter()
+            .all(|o| !o.starts_with(tools::SCHEMA_MISS_START) && *o != tools::PLAIN_SCHEMA_ERROR),
+        "cloud turn should not run local schema_check: {cloud_outputs:?}"
+    );
+    drop(_cloud);
+
+    // Local worker turn: stripped-jinja local flag enforces schema_check.
+    let _local = OnWorkerGuard::set(true);
+    let local_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("l1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("l2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("never"),
+    ]);
+    let (local_out, local_history) = loop_on(&local_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(local_out.stop, StopReason::EndTurn);
+    let local_outputs = outputs_of(&local_history);
+    assert_eq!(
+        local_out.cause,
+        EndCause::SchemaGaveUp,
+        "local_outputs={local_outputs:?} seen={}",
+        local_script.seen.lock().unwrap().len()
+    );
+    assert!(
+        local_outputs[0].starts_with(tools::SCHEMA_MISS_START),
+        "expected local schema_check repair message: {local_outputs:?}"
+    );
+    assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
+    let _ = std::fs::remove_dir_all(&dir);
+}

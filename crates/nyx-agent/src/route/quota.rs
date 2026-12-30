@@ -18,14 +18,16 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::quota::{
-    anthropic_call_ticks, parse_openrouter_key, parse_xai_api_key, QuotaLedger,
+    anthropic_call_ticks, parse_xai_api_key, OpenRouterQuota, OpenRouterState, QuotaLedger,
 };
 use nyx_core::model_registry::store::{load_quota, save_quota};
 use nyx_core::model_registry::Prices;
 
-use crate::client::Usage;
+use crate::client::{CancelToken, Usage};
 
+use super::providers::openrouter::{self, AccountError};
 use super::providers::{self, Provider, ProviderKind};
 use super::sources;
 
@@ -37,8 +39,24 @@ use super::sources;
 /// note overwrite another's, and both share the save's temp file.
 static WRITER: Mutex<()> = Mutex::new(());
 
+/// What routing goes by at `now_ms`: the saved ledger, less a free count from
+/// an earlier day, plus whether you picked "Free — automatic".
+pub fn standing(config_dir: &Path, now_ms: u64) -> QuotaLedger {
+    let mut ledger = load_quota(config_dir);
+    ledger.openrouter.forget_past_day(now_ms);
+    let budget = free_budget::load(config_dir);
+    ledger
+        .openrouter
+        .apply_budget(&budget.snapshot(now_ms), budget.credit_try());
+    ledger.openrouter.free_only = openrouter::free_only(config_dir);
+    ledger
+}
+
 /// Load, change and save the ledger as one step. Returns the saved ledger.
-fn update(config_dir: &Path, change: impl FnOnce(&mut QuotaLedger) -> bool) -> QuotaLedger {
+pub(super) fn update(
+    config_dir: &Path,
+    change: impl FnOnce(&mut QuotaLedger) -> bool,
+) -> QuotaLedger {
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let mut ledger = load_quota(config_dir);
     if change(&mut ledger) {
@@ -49,7 +67,7 @@ fn update(config_dir: &Path, change: impl FnOnce(&mut QuotaLedger) -> bool) -> Q
 
 fn apply_checked_quota(
     ledger: &mut QuotaLedger,
-    openrouter: Option<nyx_core::model_registry::quota::OpenRouterQuota>,
+    openrouter: Option<OpenRouterQuota>,
     xai: Option<nyx_core::model_registry::quota::XaiQuota>,
     now_ms: u64,
 ) -> (bool, bool) {
@@ -58,7 +76,11 @@ fn apply_checked_quota(
     if let Some(read) = openrouter
         && ledger.openrouter.recheck_at_ms <= now_ms
     {
-        ledger.openrouter = read;
+        // The account read says nothing about a pause a call was asked for.
+        ledger.openrouter = OpenRouterQuota {
+            limited_until_ms: ledger.openrouter.limited_until_ms,
+            ..read
+        };
         changed = true;
     }
     if let Some(read) = xai
@@ -81,8 +103,10 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
             if !p.is_openrouter() || !providers::has_key(config_dir, &p.id) {
                 continue;
             }
-            if let Ok(v) = providers::fetch_openrouter_key(config_dir, &p) {
-                openrouter = Some(parse_openrouter_key(&v, now_ms));
+            match read_openrouter(config_dir, &p, true, now_ms) {
+                Some(Ok(read)) => openrouter = Some(read),
+                Some(Err(why)) => note_openrouter_check(config_dir, &why, now_ms),
+                None => {}
             }
         }
     }
@@ -108,6 +132,96 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
     load_quota(config_dir)
 }
 
+/// Read OpenRouter's account now, whether or not a check is due, and keep what
+/// it says. An error leaves the last known state, less what the error itself
+/// says (a refused key, a pause).
+pub fn check_openrouter(config_dir: &Path, p: &Provider, now_ms: u64) -> Result<(), AccountError> {
+    // Another read is under way: what it finds is as fresh as this would be.
+    let Some(read) = read_openrouter(config_dir, p, true, now_ms) else {
+        return Ok(());
+    };
+    let read = read.inspect_err(|why| note_openrouter_check(config_dir, why, now_ms))?;
+    update(config_dir, |ledger| {
+        apply_checked_quota(ledger, Some(read), None, now_ms).0
+    });
+    Ok(())
+}
+
+/// `GET /key`, one at a time in all of the app, and the free day it reports
+/// into the shared budget. `None` when one is under way, or when `now` is
+/// false and the last is under a minute old. Nothing is held meanwhile.
+fn read_openrouter(
+    config_dir: &Path,
+    p: &Provider,
+    now: bool,
+    now_ms: u64,
+) -> Option<Result<OpenRouterQuota, AccountError>> {
+    if !free_budget::change(config_dir, |b| b.begin_sync(now, now_ms)) {
+        return None;
+    }
+    let read = openrouter::saved_account(config_dir, p, now_ms);
+    let day = read.as_ref().ok().and_then(OpenRouterQuota::free_day);
+    let back = super::free_gate::clock::now().max(now_ms);
+    free_budget::change(config_dir, |b| b.end_sync(day, back));
+    Some(read)
+}
+
+/// Bring the free day up to date for the gate: at once after an error, else at
+/// most once a minute. Stop hangs up on it.
+pub(super) fn sync_free_day(
+    config_dir: &Path,
+    p: &Provider,
+    after_error: bool,
+    now_ms: u64,
+    cancel: &CancelToken,
+) {
+    let read = nyx_core::http::with_stop(&cancel.stop_switch(), || {
+        read_openrouter(config_dir, p, after_error, now_ms)
+    });
+    match read {
+        Some(Ok(read)) => {
+            update(config_dir, |ledger| {
+                apply_checked_quota(ledger, Some(read), None, now_ms).0
+            });
+        }
+        Some(Err(why)) if !cancel.is_cancelled() => note_openrouter_check(config_dir, &why, now_ms),
+        _ => {}
+    }
+}
+
+/// "Check again" on an account that owed credit: read the account, and let the
+/// person's next message try it once.
+pub fn retry_credit(config_dir: &Path, p: &Provider, now_ms: u64) -> Result<(), AccountError> {
+    free_budget::change(config_dir, |b| b.allow_credit_try());
+    check_openrouter(config_dir, p, now_ms)
+}
+
+/// A free model answered an account that owed credit. Whether paid models work
+/// again is for the next account read to say.
+pub(super) fn note_credit_back(config_dir: &Path) {
+    update(config_dir, |ledger| {
+        let owed = ledger.openrouter.state == OpenRouterState::Negative;
+        if owed {
+            ledger.openrouter.state = OpenRouterState::FreeOnly;
+        }
+        owed
+    });
+}
+
+fn note_openrouter_check(config_dir: &Path, why: &AccountError, now_ms: u64) {
+    update(config_dir, |ledger| match why {
+        AccountError::Refused => {
+            ledger.note_openrouter_refused();
+            true
+        }
+        AccountError::RateLimited { wait_ms } => {
+            ledger.openrouter.limited_until_ms = now_ms.saturating_add(*wait_ms);
+            true
+        }
+        AccountError::Failed(_) => false,
+    });
+}
+
 /// A provider call failed. OpenRouter account errors stamp a re-read
 /// (and a free model's 402 stands the account Negative); Anthropic's
 /// spend-limit and out-of-credit answers stamp their bench. Other
@@ -127,9 +241,16 @@ pub fn note_provider_error(
     if !p.is_openrouter() && p.kind != ProviderKind::Anthropic {
         return;
     }
+    if p.is_openrouter() && status == 429 && !openrouter::account_limited(body) {
+        return;
+    }
     update(config_dir, |ledger| {
         if p.is_openrouter() {
             ledger.note_openrouter_error(providers::is_free_model(model), status, now_ms);
+            if status == 429 {
+                ledger.openrouter.limited_until_ms =
+                    now_ms.saturating_add(openrouter::pause_ms(headers, now_ms));
+            }
         } else {
             let retry_after = headers
                 .iter()
@@ -318,10 +439,15 @@ mod tests {
             kind: ProviderKind::OpenAiCompatible,
             base_url: "https://openrouter.ai/api/v1".into(),
             added_at: 0,
+            free_only: false,
+            pick: None,
         };
         // Seed a FreeOnly read, then a free model's 402 stands it Negative.
         let seed = QuotaLedger {
-            openrouter: parse_openrouter_key(&json!({"data": {"is_free_tier": true}}), NOON),
+            openrouter: nyx_core::model_registry::quota::parse_openrouter_key(
+                &json!({"data": {"is_free_tier": true}}),
+                NOON,
+            ),
             ..Default::default()
         };
         save_quota(&dir, &seed).unwrap();
@@ -345,6 +471,8 @@ mod tests {
             kind: ProviderKind::Anthropic,
             base_url: "https://api.anthropic.com".into(),
             added_at: 0,
+            free_only: false,
+            pick: None,
         };
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
         note_provider_error(

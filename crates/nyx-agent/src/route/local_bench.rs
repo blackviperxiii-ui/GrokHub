@@ -16,6 +16,7 @@ use nyx_core::local_profile::{Backend, DiskKind, LocalProfile};
 use nyx_core::local_setup::Hardware;
 
 use super::local::{self, ChatMessage, LocalRuntime};
+use super::local_profiler;
 
 /// CI floors for the fake-server path (relative thresholds, not GPU numbers).
 pub const CI_MAX_FIRST_TOKEN_MS: u64 = 5_000;
@@ -373,6 +374,8 @@ pub fn apply_caps(bench: &BenchReport, eval: &EvalReport) {
 pub fn run_cli() -> i32 {
     let dir = crate::perm::app_config_dir();
     local::set_enabled(true);
+    let _plain = super::local_spec::PlainRuns::hold();
+    let _quiet = super::local_history::Quiet::hold();
     let load_start = Instant::now();
     if let Err(e) = super::local_sidecar::ensure_global(&dir) {
         eprintln!("grokhub bench local: {e}");
@@ -397,6 +400,7 @@ pub fn run_cli() -> i32 {
         Ok(bench) => {
             let eval = run_eval(rt.as_ref());
             apply_caps(&bench, &eval);
+            record_speed_test(&dir, &bench, &eval);
             println!("{}", format_full_report(&bench, &eval));
             if eval.pass_rate() + f64::EPSILON < CI_MIN_EVAL_PASS_RATE {
                 eprintln!("eval below pass floor");
@@ -414,6 +418,7 @@ pub fn run_cli() -> i32 {
 /// In-process bench for Settings (uses the live runtime when installed).
 pub fn run_for_ui() -> Result<String, String> {
     local::set_enabled(true);
+    let plain = super::local_spec::PlainRuns::hold();
     let load_start = Instant::now();
     let _ = super::local_sidecar::ensure_global(&crate::perm::app_config_dir());
     let load_ms = load_start.elapsed().as_millis() as u64;
@@ -427,10 +432,15 @@ pub fn run_for_ui() -> Result<String, String> {
         disk_kind: DiskKind::Unknown,
         ram_speed_mhz: None,
     };
+    let _quiet = super::local_history::Quiet::hold();
     let bench = run_bench(rt.as_ref(), &hw, load_ms, "llama-server")?;
     let eval = run_eval(rt.as_ref());
     apply_caps(&bench, &eval);
+    if !cfg!(test) {
+        record_speed_test(&crate::perm::app_config_dir(), &bench, &eval);
+    }
     let report = format_full_report(&bench, &eval);
+    drop(plain);
     // Then the draft model, when there is one: with and without it.
     Ok(
         match super::local_spec::run_bench(&crate::perm::app_config_dir()) {
@@ -438,6 +448,16 @@ pub fn run_for_ui() -> Result<String, String> {
             None => report,
         },
     )
+}
+
+fn record_speed_test(config_dir: &Path, bench: &BenchReport, eval: &EvalReport) {
+    if let Some(running) = super::local_sidecar::loaded() {
+        let _ = super::local_history::record(
+            config_dir,
+            &super::local_history::model_name(&running.model),
+            super::local_history::Run::speed_test(bench, eval),
+        );
+    }
 }
 
 static BENCH_CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -552,7 +572,14 @@ impl ManagedBenchEngine {
     }
 
     pub(crate) fn current(&self, config_dir: &Path) -> bool {
-        Self::capture(&nyx_core::runtime_download::server_path(config_dir)).as_ref() == Some(self)
+        [
+            config_dir.to_path_buf(),
+            nyx_core::rocm_engine::rocm_dir(config_dir),
+        ]
+        .iter()
+        .any(|dir| {
+            Self::capture(&nyx_core::runtime_download::server_path(dir)).as_ref() == Some(self)
+        })
     }
 
     fn scope(&self, machine: &str) -> String {
@@ -567,6 +594,11 @@ impl ManagedBenchEngine {
 /// Benchmarks consumed by real picker/status/routing. Capture the backend
 /// and executable from the same live sidecar and reject split observations.
 pub fn verified_cache(config_dir: &Path, machine: &str) -> BenchCache {
+    let loaded = super::local_sidecar::active_loaded_backend();
+    local_profiler::calibrated(config_dir, measured_cache(config_dir, machine), loaded)
+}
+
+fn measured_cache(config_dir: &Path, machine: &str) -> BenchCache {
     let Some((engine, backend)) = super::local_sidecar::active_bench_engine() else {
         return BenchCache::new();
     };
@@ -627,13 +659,45 @@ fn loopback_base(base: &str) -> bool {
 /// warm-up turn followed by a ~1k-token prompt. Uses server `timings` when
 /// available and falls back to wall-clock timing otherwise.
 pub fn measure_first_load_http(base_url: &str, token: &str) -> Result<FirstLoadSpeed, String> {
-    measure_first_load_http_checked(base_url, token, false, || Ok(()))
+    measure_first_load_http_checked(base_url, token, false, true, || Ok(()))
+}
+
+/// [`measure_first_load_http`] that reads the whole prompt every time, so
+/// repeated runs measure the same work.
+pub(super) fn measure_uncached(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+) -> Result<FirstLoadSpeed, String> {
+    measure_first_load_http_checked(base_url, token, routed, false, || Ok(()))
 }
 
 fn measure_first_load_http_checked(
     base_url: &str,
     token: &str,
     routed: bool,
+    prompt_cache: bool,
+    after_warmup: impl FnOnce() -> Result<(), String>,
+) -> Result<FirstLoadSpeed, String> {
+    measure_within(base_url, token, routed, prompt_cache, 180, after_warmup)
+}
+
+/// [`measure_uncached`] that gives up after `secs` per request.
+pub(super) fn measure_briefly(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+    secs: u64,
+) -> Result<FirstLoadSpeed, String> {
+    measure_within(base_url, token, routed, false, secs, || Ok(()))
+}
+
+fn measure_within(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+    prompt_cache: bool,
+    secs: u64,
     after_warmup: impl FnOnce() -> Result<(), String>,
 ) -> Result<FirstLoadSpeed, String> {
     let base = base_url.trim().trim_end_matches('/');
@@ -644,7 +708,7 @@ fn measure_first_load_http_checked(
     nyx_core::offline::check_url(&url).map_err(String::from)?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
-        read: Some(Duration::from_secs(180)),
+        read: Some(Duration::from_secs(secs)),
         redirects: 0,
         resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
@@ -658,6 +722,9 @@ fn measure_first_load_http_checked(
         });
         if routed {
             body["model"] = json!(super::local_preset::SLOT_CHAT);
+        }
+        if !prompt_cache {
+            body["cache_prompt"] = json!(false);
         }
         body
     };
@@ -786,7 +853,7 @@ pub(crate) fn spawn_first_load_bench(
     if super::local_autoconfig::tune_dir().is_none() {
         return;
     }
-    let Some(profile) = super::local_autoconfig::profile() else {
+    let Some(profile) = super::local_autoconfig::launch_profile() else {
         return;
     };
     let model_id = super::local_autoconfig::catalog_model_for(&model)
@@ -804,7 +871,7 @@ pub(crate) fn spawn_first_load_bench(
         .name("model-first-bench".into())
         .spawn(move || {
             let mut observed = None;
-            let measured = measure_first_load_http_checked(&base_url, &token, routed, || {
+            let measured = measure_first_load_http_checked(&base_url, &token, routed, true, || {
                 let backend = super::local_sidecar::confirm_loaded_backend(&token)
                     .ok_or("the loaded backend is not verified")?;
                 let machine = engine.scope(&measured_machine_key(&profile, backend));
@@ -826,6 +893,14 @@ pub(crate) fn spawn_first_load_bench(
             if let Ok(Some(speed)) =
                 run_first_load_once(&config_dir, &machine, &model_id, engine_build, || Ok(speed))
             {
+                let drafted = super::local_sidecar::loaded()
+                    .and_then(|l| l.launch)
+                    .is_some_and(|a| a.draft.is_some());
+                if let Some(bench) =
+                    super::hardware_profiler::bench_of(&model_id, speed).filter(|_| !drafted)
+                {
+                    super::hardware_profiler::record(&config_dir, bench);
+                }
                 super::local_sidecar::log_first_load_bench(
                     &config_dir,
                     &model_id,
@@ -843,6 +918,7 @@ pub(crate) fn spawn_first_load_bench(
                 {
                     super::local_health::log_to(&config_dir, "slow_split", Some(&why), None);
                 }
+                local_profiler::note_first_load(&config_dir, &profile, backend, &model, speed);
                 let _ = super::local_sidecar::maybe_auto_switch_too_slow(
                     &config_dir,
                     &model,
@@ -1099,10 +1175,22 @@ mod tests {
         let dir = crate::harness::test_dir("bench-cache-write-failed");
         let blocked = dir.join(nyx_core::local_picker::BENCH_CACHE_FILE);
         std::fs::create_dir_all(&blocked).unwrap();
-        let measure = || Ok(FirstLoadSpeed { decode_tok_s: 8.0, prefill_tok_s: Some(25.0) });
-        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).is_err());
+        let measure = || {
+            Ok(FirstLoadSpeed {
+                decode_tok_s: 8.0,
+                prefill_tok_s: Some(25.0),
+            })
+        };
+        assert!(
+            run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure)
+                .is_err()
+        );
         std::fs::remove_dir(&blocked).unwrap();
-        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).unwrap().is_some());
+        assert!(
+            run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure)
+                .unwrap()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

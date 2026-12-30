@@ -26,6 +26,8 @@ use crate::capabilities::Capabilities;
 use crate::settings::ShellSettings;
 use crate::{automations, connectors, history, memory, nyx, pulse};
 
+mod dynamic;
+
 /// A layout file past this is not a layout; Home shows the default.
 const LAYOUT_CAP: u64 = 1024 * 1024;
 /// Rows a list tile shows.
@@ -387,6 +389,18 @@ pub struct IdeaLine {
 pub struct GameLine {
     pub app_id: u32,
     pub name: String,
+    /// Play time and when it was last played, or its install state.
+    pub detail: String,
+}
+
+/// One of today's app objectives, as the Objectives page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodayObjective {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub done: bool,
 }
 
 /// What one tile shows. `View` is any module in the shared tile model.
@@ -395,7 +409,7 @@ pub struct GameLine {
 pub enum Tile {
     #[serde(rename_all = "camelCase")]
     Objectives {
-        mission: Option<Mission>,
+        today: Vec<TodayObjective>,
         xp: Xp,
         /// A follow-up on a goal left a few days, with "Plan it" under it.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -473,6 +487,8 @@ pub struct Page {
     pub glance: Glance,
     /// Desktop-only pairing summary; never send paired channel details to web viewers.
     pub phone: Option<nyx_core::msg_channels::PairedMessageSummary>,
+    /// Home checks for contextual tiles on a short cycle, even while none show.
+    pub dynamic_tiles: bool,
 }
 
 fn slot_key(slot: SlotId) -> &'static str {
@@ -711,12 +727,70 @@ fn up_next_tile(src: &Sources<'_>) -> Tile {
             .games
             .into_iter()
             .take(TILE_ROWS)
-            .map(|g| GameLine {
-                app_id: g.app_id,
-                name: g.name,
+            .map(|g| {
+                let detail = if !g.installed {
+                    "Updating or downloading".to_string()
+                } else if g.last_played == 0 {
+                    "Installed · never played".to_string()
+                } else {
+                    let time = if g.playtime_min < 60 {
+                        format!("{} min", g.playtime_min)
+                    } else {
+                        format!("{:.1} h", g.playtime_min as f64 / 60.0)
+                    };
+                    format!(
+                        "{time} played · last played {}",
+                        nyx_core::pulse::ago_label(g.last_played * 1000, src.clock.now_ms)
+                    )
+                };
+                GameLine {
+                    app_id: g.app_id,
+                    name: g.name,
+                    detail,
+                }
             })
             .collect(),
     }
+}
+
+/// Today's picks on the Objectives page, then the objectives finished today.
+fn today_objectives(src: &Sources<'_>, now: u64) -> Vec<TodayObjective> {
+    use nyx_core::objectives::{self, GoalCard, GoalState};
+    let o = objectives::load(src.config_dir);
+    let offset = src.clock.utc_offset_min();
+    let day = nyx_core::xp::local_day(now, offset);
+    let mut today: Vec<TodayObjective> = objectives::today_picks(&o, now)
+        .into_iter()
+        .filter_map(|p| o.goals.iter().find(|g| g.id == p.id()))
+        .map(|g| {
+            let card = GoalCard::of(g);
+            TodayObjective {
+                id: card.id,
+                title: card.title,
+                detail: card.detail,
+                done: false,
+            }
+        })
+        .collect();
+    today.extend(
+        o.goals
+            .iter()
+            .filter(|g| {
+                g.state == GoalState::Done
+                    && g.done_ms
+                        .is_some_and(|at| nyx_core::xp::local_day(at, offset) == day)
+            })
+            .map(|g| {
+                let card = GoalCard::of(g);
+                TodayObjective {
+                    id: card.id,
+                    title: card.title,
+                    detail: card.detail,
+                    done: true,
+                }
+            }),
+    );
+    today
 }
 
 /// Modules whose live PC/OS probes live in the background warmer rather than
@@ -760,7 +834,7 @@ fn build_slot_tile(
                 }
             };
             Tile::Objectives {
-                mission: obj.mission.clone(),
+                today: today_objectives(src, now),
                 xp: obj.xp.clone(),
                 follow_up: crate::goals::follow_up(src.config_dir, now),
             }
@@ -813,6 +887,7 @@ pub fn layout_page(src: &Sources<'_>) -> Page {
                 tile,
             }
         })
+        .chain(dynamic::slots(src))
         .collect();
     Page {
         preset: layout.preset.clone(),
@@ -825,6 +900,7 @@ pub fn layout_page(src: &Sources<'_>) -> Page {
         } else {
             crate::channels::home_phone_summary(src.config_dir)
         },
+        dynamic_tiles: true,
     }
 }
 
@@ -879,10 +955,14 @@ pub(crate) async fn get_home_slot(
     clock: crate::automations::Clock,
     module: String,
     conversation_id: Option<String>,
+    reroll: Option<bool>,
 ) -> Result<Tile, String> {
     crate::startup_timing::mark_first_invoke("get_home_slot");
     let t0 = std::time::Instant::now();
     let name = module.clone();
+    if reroll == Some(true) && module == "what_to_play" {
+        crate::home_tiles::reroll_what_to_play();
+    }
     let tile = crate::home_read(
         crate::home_args(&state, clock, conversation_id, None),
         move |src| slot_tile(&name, src),
@@ -926,9 +1006,13 @@ mod tests {
         assert_eq!(
             slots,
             vec![
-                (SlotId::Large, "objectives".to_string()),
-                (SlotId::Medium1, "pc_loadout".to_string()),
-                (SlotId::Small1, "up_next".to_string()),
+                (SlotId::Large, "workboard".to_string()),
+                (SlotId::Medium1, "decisions".to_string()),
+                (SlotId::Medium2, "pc_loadout".to_string()),
+                (SlotId::Small1, "objectives".to_string()),
+                (SlotId::Small2, "recent_chats".to_string()),
+                (SlotId::Small3, "automations".to_string()),
+                (SlotId::Small4, "up_next".to_string()),
             ]
         );
         let _ = fs::remove_dir_all(&d);
@@ -967,10 +1051,10 @@ mod tests {
         assert_eq!(layout.version, 2);
         assert_eq!(layout.preset, "streamer");
         assert_eq!(layout.large, "pulse");
-        // An id the catalog dropped falls back to the default's slot (empty).
+        // An id the catalog dropped falls back to the default's slot (PC Rig).
         assert_eq!(
             layout.medium,
-            vec!["recent_chats".to_string(), String::new()]
+            vec!["recent_chats".to_string(), "pc_loadout".to_string()]
         );
         assert_eq!(
             layout.small,
@@ -989,7 +1073,7 @@ mod tests {
             .collect();
         assert_eq!(
             slots,
-            ["large", "medium-1", "small-1", "small-3", "small-4"]
+            ["large", "medium-1", "medium-2", "small-1", "small-3", "small-4"]
         );
         let _ = fs::remove_dir_all(&d);
     }
@@ -1294,7 +1378,7 @@ mod tests {
         let d = dir("edit");
         let cat = catalog(&d);
         assert_eq!(cat.current, HomeLayout::default().pick());
-        assert_eq!(cat.presets.len(), 3);
+        assert_eq!(cat.presets.len(), 4);
         assert!(cat.modules.iter().all(|m| !m.sizes.is_empty()));
         assert!(!d.join(HOME_LAYOUT_FILE).exists(), "reading writes nothing");
 

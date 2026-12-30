@@ -713,6 +713,70 @@ pub fn proactive_candidates(
     out
 }
 
+/// Open loops and repeated workflows that can start a conversation.
+pub fn conversation_candidates(store: &OpenLoopsStore, now_ms: u64) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = store
+        .loops
+        .iter()
+        .filter(|l| {
+            l.status == LoopStatus::Open
+                && now_ms < l.expires_ms
+                && !l.summary.trim().is_empty()
+                && crate::redact::redact_secrets(&l.summary) == l.summary
+                && !store.dismissed.iter().any(|d| d == &l.key)
+                && !store.growth_rejected.contains(&format!("loop:{}", l.key))
+        })
+        .map(|l| {
+            let summary = crate::proactive::outreach::line(&l.summary, 240);
+            let mut c = Candidate::soft(
+                CandidateSource::Anticipation,
+                &format!("continue with {summary}"),
+                &summary,
+                0.8,
+                0.9,
+                "We left this unfinished.",
+            );
+            c.ask = Some(format!(
+                "Want to pick this back up: {}?",
+                summary.trim_end_matches(['.', '?'])
+            ));
+            c
+        })
+        .collect();
+    for pair in &store.workflows {
+        let key = format!(
+            "{}/{}",
+            sanitize_key(&pair.trigger),
+            sanitize_key(&pair.next_step)
+        );
+        if pair.count < ROUTINE_MIN
+            || pair.confidence < 0.7
+            || store.dismissed.contains(&key)
+            || store
+                .growth_rejected
+                .contains(&workflow_growth_key(&pair.trigger, &pair.next_step))
+            || crate::redact::redact_secrets(&pair.next_step) != pair.next_step
+        {
+            continue;
+        }
+        let next = crate::proactive::outreach::line(&pair.next_step, 120);
+        let mut c = Candidate::soft(
+            CandidateSource::Anticipation,
+            &next,
+            &next,
+            0.7,
+            f64::from(pair.confidence),
+            "You repeat this workflow in chat.",
+        );
+        c.ask = Some(format!(
+            "Want to continue with {}?",
+            next.trim_end_matches(['.', '?'])
+        ));
+        out.push(c);
+    }
+    out
+}
+
 /// Room left in a proactive budget (helper for callers).
 pub fn budget_room(budget: &ProactiveBudget, now_ms: u64) -> usize {
     budget.room(now_ms)

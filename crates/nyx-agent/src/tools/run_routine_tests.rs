@@ -60,6 +60,7 @@ fn call(config: &Path, work: &Path, args: Value) -> ToolOutput {
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
     run_in(config, &ctx, &args)
 }

@@ -342,93 +342,117 @@ export function Learned() {
   const empty = view !== null && view.rows.length === 0 && view.singleChips === 0;
 
   return (
-    <div className="interests" role="group" aria-label="What the app learned">
-      <h2>What {PRODUCT_NAME} learned</h2>
-      <p className="note">{LEARNED_NOTE}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
-      {forgottenLoop && (
-        <button
-          type="button"
-          className="quiet"
-          disabled={busy}
-          onClick={() => void runLoop(
-            () => undoForgetMemoryRow(forgottenLoop),
-            "Restored to Personal.",
-            () => setForgottenLoop(null),
-          )}
-        >
-          Undo last forgotten Personal card
-        </button>
-      )}
-      {view?.paused && <p className="note warn">{LEARNED_PAUSED}</p>}
-      {view && (
-        <div className="card-buttons">
-          <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: view.paused ? "resume" : "pause" }, view.paused ? "Learning is back on." : "Learning is paused.")}>
-            {view.paused ? "Resume activity learning" : "Pause activity learning"}
+    <div className="settings-cards interests" role="group" aria-label="What the app learned">
+      <div className="settings-group">
+        <h2>What {PRODUCT_NAME} learned</h2>
+        <p className="note">{LEARNED_NOTE}</p>
+        {note && (
+          <p className="note" role="status">
+            {note}
+          </p>
+        )}
+        {forgottenLoop && (
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() => void runLoop(
+              () => undoForgetMemoryRow(forgottenLoop),
+              "Restored to Personal.",
+              () => setForgottenLoop(null),
+            )}
+          >
+            Undo last forgotten Personal card
           </button>
-        </div>
-      )}
-      <GrowthTimeline
-        beliefs={view?.rows ?? []}
-        personal={loopReadError ? [] : growthPersonal}
-        busy={busy}
-        onBelief={(row, action) => {
-          const kind = action === "pin" ? "always" : action === "wrong" ? "wrong" : "forget";
-          return run({ kind, key: row.key }, kind === "always" ? "Style cue pinned." : kind === "wrong" ? "That cue won’t be used again." : "Style cue forgotten.");
-        }}
-        onPersonal={(row, action) => {
-          if (action === "pin") return runLoop(() => pinMemoryRow(row.id, true), "Personal card pinned.");
-          if (action === "wrong") return runLoop(() => pauseMemoryRow(row.id, true), "Personal card paused. Edit it in Personal to correct it.");
-          return runLoop(() => forgetMemoryRow(row.id), "Forgot Personal card.", () => setForgottenLoop(row.id));
-        }}
-      />
-      {view === null && (
-        viewReadError ? (
+        )}
+        {view?.paused && <p className="note warn">{LEARNED_PAUSED}</p>}
+        {view && (
           <div className="card-buttons">
-            <p className="note" role="status">{viewReadError}</p>
-            <button type="button" className="quiet" disabled={busy} onClick={() => void loadView()}>
-              Try again
+            <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: view.paused ? "resume" : "pause" }, view.paused ? "Learning is back on." : "Learning is paused.")}>
+              {view.paused ? "Resume activity learning" : "Pause activity learning"}
             </button>
           </div>
-        ) : <p className="empty">Loading…</p>
-      )}
-      {empty && <p className="empty">{LEARNED_EMPTY}</p>}
-      {view && view.rows.length > 0 && (
-        <ul className="rows" aria-label="Learned">
-          {view.rows.map((row) => (
-            <li key={row.key} className={row.stage === "wrong" ? "card muted" : "card"} aria-label={row.title}>
-              <div className="card-title">{row.title}</div>
-              <div className="card-status">{row.says}</div>
-              <div className="card-status">{proof(row)}</div>
-              {row.stage !== "wrong" && (
-                <div className="card-buttons">
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "forget", key: row.key }, `Forgot ${row.title}.`)}>
-                    Forget
-                  </button>
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "wrong", key: row.key }, `${row.title} won't be counted or used again.`)}>
-                    That's wrong
-                  </button>
-                  {row.stage !== "pinned" && row.stage !== "measuring" && (
-                    <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "always", key: row.key }, `${row.title} is your rule now.`)}>
-                      Always
+        )}
+        <GrowthTimeline
+          beliefs={view?.rows ?? []}
+          personal={loopReadError ? [] : growthPersonal}
+          busy={busy}
+          onBelief={(row, action) => {
+            const kind = action === "pin" ? "always" : action === "wrong" ? "wrong" : "forget";
+            return run({ kind, key: row.key }, kind === "always" ? "Style cue pinned." : kind === "wrong" ? "That cue won’t be used again." : "Style cue forgotten.");
+          }}
+          onPersonal={(row, action) => {
+            if (action === "pin") return runLoop(() => pinMemoryRow(row.id, true), "Personal card pinned.");
+            if (action === "wrong") return runLoop(() => pauseMemoryRow(row.id, true), "Personal card paused. Edit it in Personal to correct it.");
+            return runLoop(() => forgetMemoryRow(row.id), "Forgot Personal card.", () => setForgottenLoop(row.id));
+          }}
+        />
+        {view === null && (
+          viewReadError ? (
+            <div className="card-buttons">
+              <p className="note" role="status">{viewReadError}</p>
+              <button type="button" className="quiet" disabled={busy} onClick={() => void loadView()}>
+                Try again
+              </button>
+            </div>
+          ) : <p className="empty">Loading…</p>
+        )}
+        {empty && <p className="empty">{LEARNED_EMPTY}</p>}
+        {view && view.rows.length > 0 && (
+          <ul className="rows" aria-label="Learned">
+            {view.rows.map((row) => (
+              <li key={row.key} className={row.stage === "wrong" ? "card muted" : "card"} aria-label={row.title}>
+                <div className="card-title">{row.title}</div>
+                <div className="card-status">{row.says}</div>
+                <div className="card-status">{proof(row)}</div>
+                {row.stage !== "wrong" && (
+                  <div className="card-buttons">
+                    <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "forget", key: row.key }, `Forgot ${row.title}.`)}>
+                      Forget
                     </button>
-                  )}
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
+                    <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "wrong", key: row.key }, `${row.title} won't be counted or used again.`)}>
+                      That's wrong
+                    </button>
+                    {row.stage !== "pinned" && row.stage !== "measuring" && (
+                      <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: "always", key: row.key }, `${row.title} is your rule now.`)}>
+                        Always
+                      </button>
+                    )}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {view && view.singleChips > 0 && (
+          <p className="note">
+            Plus counts for {view.singleChips === 1 ? "1 single quick chip" : `${view.singleChips} single quick chips`}, which rank the chip rows.
+          </p>
+        )}
+        {view && !empty && !confirming && (
+          <div className="card-buttons">
+            <button type="button" className="quiet" disabled={busy} onClick={() => setConfirming(true)}>
+              Clear activity learning…
+            </button>
+          </div>
+        )}
+        {confirming && (
+          <div className="confirm">
+            <p className="note warn">This clears the activity patterns and decision history shown here. It does not erase personal cards, chat history, Pulse preferences, or separate model tuning. It can't be undone.</p>
+            <button type="button" disabled={busy} onClick={() => void run({ kind: "forgetAll" }, "Cleared activity learning.")}>
+              Clear activity learning
+            </button>
+            <button type="button" className="quiet" onClick={() => setConfirming(false)}>
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+      {view && (
+        <div className="settings-group">
+          <Trust trust={view.trust} busy={busy} run={run} />
+        </div>
       )}
-      {view && view.singleChips > 0 && (
-        <p className="note">
-          Plus counts for {view.singleChips === 1 ? "1 single quick chip" : `${view.singleChips} single quick chips`}, which rank the chip rows.
-        </p>
-      )}
-      {view && <Trust trust={view.trust} busy={busy} run={run} />}
       {(view || loops.length > 0 || loopReadError) && (
         <details className="learned-details">
           <summary>Details</summary>
@@ -600,24 +624,6 @@ export function Learned() {
             )}
           </div>
         </details>
-      )}
-      {view && !empty && !confirming && (
-        <div className="card-buttons">
-          <button type="button" className="quiet" disabled={busy} onClick={() => setConfirming(true)}>
-            Clear activity learning…
-          </button>
-        </div>
-      )}
-      {confirming && (
-        <div className="confirm">
-          <p className="note warn">This clears the activity patterns and decision history shown here. It does not erase personal cards, chat history, Pulse preferences, or separate model tuning. It can't be undone.</p>
-          <button type="button" disabled={busy} onClick={() => void run({ kind: "forgetAll" }, "Cleared activity learning.")}>
-            Clear activity learning
-          </button>
-          <button type="button" className="quiet" onClick={() => setConfirming(false)}>
-            Cancel
-          </button>
-        </div>
       )}
     </div>
   );

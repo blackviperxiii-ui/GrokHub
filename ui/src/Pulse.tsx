@@ -30,6 +30,7 @@ import { dialogOpen } from "./chatKeys";
 import { externalUrlOk, openExternal } from "./external";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
+import { PulsePrints } from "./features/pulse-prints/PulsePrints";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
@@ -98,7 +99,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
-type Tab = "feed" | "ideas" | "saved";
+type Tab = "feed" | "ideas" | "saved" | "prints";
 
 /** The Feed instructions sheet: one free-text box, Cancel and Save. */
 function Instructions({
@@ -269,12 +270,16 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
  * chat box (an idea's action, or a post to discuss); nothing runs until it
  * is sent there. */
 export function Pulse({
+  focus,
   onRun,
   onOpenInterests,
   onOpenPersonal,
   onOpenModel,
+  onOpenPrintLab,
   remote = false,
 }: {
+  /** A card or idea another page asked to show. `n` repeats the same item. */
+  focus?: { id: string; n: number };
   /** `conversationId`: the card's own chat, opened (or reopened) first. */
   onRun: (text: string, conversationId?: string) => void;
   /** Settings → Pulse, where interests are added. */
@@ -284,6 +289,8 @@ export function Pulse({
   /** Settings → Local AI's model library, on a catalog model. Left out
    * where local models don't run. */
   onOpenModel?: (id: string) => void;
+  /** Print Lab, showing a model already copied into its library. */
+  onOpenPrintLab?: (name: string) => void;
   /** A paired browser: Add skill stays on the computer. */
   remote?: boolean;
 }) {
@@ -455,6 +462,58 @@ export function Pulse({
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
     }
   }
+
+  const handledFocus = useRef<{ id: string; n: number } | null>(null);
+  const refreshedFocus = useRef<{ id: string; n: number } | null>(null);
+
+  useEffect(() => {
+    if (!focus || !page || handledFocus.current === focus) return;
+    const index = page.feed.findIndex((post) => post.id === focus.id);
+    const idea = page.ideas.some((group) => group.ideas.some((item) => item.id === focus.id));
+    const wanted: Tab | null = index >= 0 ? "feed" : idea ? "ideas" : null;
+    const timer = window.setTimeout(() => {
+      if (!wanted) {
+        // Home may show a card newer than the Pulse page kept in memory.
+        if (refreshedFocus.current !== focus) {
+          refreshedFocus.current = focus;
+          const seq = ++loadSeq.current;
+          void getPulse().then(
+            (next) => {
+              if (!closed.current && seq === loadSeq.current) landed(next);
+            },
+            () => {},
+          );
+        }
+        return;
+      }
+      if (tab !== wanted) {
+        setTab(wanted);
+        return;
+      }
+      if (index >= 0 && index >= shown) {
+        setPaged(index + 1);
+        return;
+      }
+      const root = document.querySelector<HTMLElement>(".page-shell.pulse");
+      if (!root) return;
+      const el = Array.from(root.querySelectorAll<HTMLElement>("[data-card-id], [data-idea-id]")).find(
+        (item) => (wanted === "feed" ? item.dataset.cardId : item.dataset.ideaId) === focus.id,
+      );
+      if (!el) return;
+      handledFocus.current = focus;
+      if (wanted === "feed") {
+        setSelected({ id: focus.id, index });
+        focusCard(focus.id);
+      } else {
+        el.focus({ preventScroll: true });
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // focusCard reads the current DOM; the listed values determine when the target renders.
+  }, [focus, page, tab, shown, landed]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({
@@ -662,6 +721,7 @@ export function Pulse({
     look(POLL_TRIES);
   }
 
+  const hasPrints = page?.feed.some((post) => Boolean(post.print3d)) ?? false;
   const ideaCount = page?.ideas.reduce((n, g) => n + g.ideas.length, 0) ?? 0;
 
   const onFeedKey = useEffectEvent((event: KeyboardEvent) => {
@@ -741,7 +801,7 @@ export function Pulse({
   }, [tab]);
 
   return (
-    <PageShell className="pulse" aria-label="Pulse">
+    <PageShell className={hasPrints || tab === "prints" ? "pulse pulse--prints" : "pulse"} aria-label="Pulse">
       <div className="pulse-head">
         <div className="switch" role="group" aria-label="Pulse view">
           <button type="button" aria-pressed={tab === "feed"} onClick={() => {
@@ -764,6 +824,18 @@ export function Pulse({
           >
             Saved
           </button>
+          {(hasPrints || tab === "prints") && (
+            <button
+              type="button"
+              aria-pressed={tab === "prints"}
+              onClick={() => {
+                setTab("prints");
+                clear();
+              }}
+            >
+              3D Prints
+            </button>
+          )}
         </div>
         {tab === "feed" && (
           <div className="pulse-head-actions">
@@ -837,6 +909,24 @@ export function Pulse({
             {retrying ? "Retrying…" : "Try again"}
           </button>
         </div>
+      )}
+      {page && tab === "prints" && (
+        <PulsePrints
+          posts={page.feed}
+          busy={busy}
+          onLike={(post) => void act(post.id, post.loved ? "unlove" : "love")}
+          onLess={(post) => {
+            void act(post.id, "less", LESS_NOTE).then((okAct) => {
+              if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+            });
+          }}
+          onMute={(post) => {
+            void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+              if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+            });
+          }}
+          onOpenPrintLab={remote ? undefined : onOpenPrintLab}
+        />
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
       {page?.weatherNote && tab === "feed" && (

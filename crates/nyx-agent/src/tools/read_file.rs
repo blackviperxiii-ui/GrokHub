@@ -16,13 +16,13 @@ const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// ([`super::output_budget::current_chars`]) may be lower on small windows.
 const READ_CHARS: usize = 50_000;
 /// A single line longer than this (minified code, a base64 blob) is cut.
-const LINE_CHARS: usize = 2_000;
+const LINE_CHARS: usize = crate::text_edit::READ_LINE_CHARS;
 
 pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "read_file",
-        "description": "Read a text file, or return a PNG or JPEG as an input_image data URL.",
+        "description": "Read a text file or PDF, or return a PNG or JPEG as an input_image.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -47,6 +47,30 @@ fn check_read_size(len: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse an edit whose file, or whose new text, is `len` bytes long when that
+/// is past what `read_file` could show again.
+pub(super) fn check_edit_size(len: u64) -> Result<(), String> {
+    if len > MAX_READ_BYTES {
+        const MB: u64 = 1024 * 1024;
+        return Err(format!(
+            "file is too large to edit ({} MB, limit {} MB). Nothing was changed.",
+            len.div_ceil(MB),
+            MAX_READ_BYTES / MB
+        ));
+    }
+    Ok(())
+}
+
+/// What an edit may replace: nothing yet, or a regular file under the cap.
+pub(super) fn check_edit_target(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => Err("not a regular file".into()),
+        Ok(meta) => check_edit_size(meta.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not read file: {err}")),
+    }
+}
+
 fn check_regular(meta: &Metadata) -> io::Result<()> {
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
@@ -61,7 +85,7 @@ fn read_bounded(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     // Check before opening: special files need not have a meaningful length.
     check_regular(&std::fs::metadata(path)?)?;
     let mut options = OpenOptions::new();
@@ -111,15 +135,27 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if let Some(mime) = image_mime(&bytes) {
         return encode_image(&bytes, mime);
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => return ToolOutput::err("file is binary and not a PNG or JPEG"),
+    let is_pdf = nyx_core::pdf_text::is_pdf(&bytes);
+    let text = if is_pdf {
+        match nyx_core::pdf_text::pages(&bytes) {
+            Ok(pages) => page_lines(&pages),
+            Err(e) => return ToolOutput::err(e.to_string()),
+        }
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => return ToolOutput::err("file is binary and not a PDF, PNG or JPEG"),
+        }
     };
     let offset = u32_field(args, "offset").unwrap_or(1).max(1);
     let limit = u32_field(args, "limit")
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, MAX_LIMIT);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .collect();
     let start = (offset as usize).saturating_sub(1);
     if start >= lines.len() {
         return ToolOutput::ok(format!(
@@ -129,7 +165,11 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     }
     let end = (start + limit as usize).min(lines.len());
     let sparse = crate::diet::current().sparse_line_numbers;
-    let out = numbered_lines(&lines, start, end, sparse);
+    let out = {
+        let _labels = (spooled.is_none() && !is_pdf)
+            .then(|| crate::local_harness::hashline::Labels::for_session(session));
+        numbered_lines(&lines, start, end, sparse)
+    };
     // A saved output reads back as the command's answer did: plain, or
     // fenced when the command fetched from outside.
     if let Some((_, fetched)) = spooled {
@@ -157,11 +197,14 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
 /// and every tenth line; the rest read `|line`.
 pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: bool) -> String {
     let budget = super::output_budget::for_tool(READ_CHARS);
+    let anchors = crate::local_harness::hashline::active();
     let mut out = String::new();
     let mut used = 0usize;
     for (i, line) in lines[start..end].iter().enumerate() {
         let n = start + i + 1;
-        let label = if !sparse || i == 0 || n.is_multiple_of(10) {
+        let label = if anchors {
+            crate::local_harness::hashline::label(n, line)
+        } else if !sparse || i == 0 || n.is_multiple_of(10) {
             n.to_string()
         } else {
             String::new()
@@ -187,6 +230,20 @@ pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: b
         out.push_str(&row);
     }
     out
+}
+
+/// A PDF's text with a line ahead of each page saying which it is, so an
+/// answer can name the page and a scanned one isn't taken for a blank one.
+fn page_lines(pages: &[String]) -> String {
+    let of = pages.len();
+    pages
+        .iter()
+        .enumerate()
+        .map(|(i, text)| match text.is_empty() {
+            true => format!("[page {} of {of}: no text, maybe a scan]\n", i + 1),
+            false => format!("[page {} of {of}]\n{text}\n", i + 1),
+        })
+        .collect()
 }
 
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -309,6 +366,7 @@ mod tests {
 
     #[test]
     fn a_big_file_reads_in_capped_pages_that_reach_the_end() {
+        let _budget = super::super::output_budget::bind(131_072);
         let dir = crate::harness::test_dir("read-capped");
         let body: String = (1..=3000)
             .map(|i| {
@@ -432,6 +490,51 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
         assert!(!img.text.contains("base64,"), "the picture goes once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two pages, the second a picture only. The text is plain in the file;
+    /// packed ones have their tests beside the reader.
+    const PDF: &[u8] = b"%PDF-1.4\n1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj\n\
+        2 0 obj <</Type /Pages /Kids [3 0 R 5 0 R] /Count 2>> endobj\n\
+        3 0 obj <</Type /Page /Contents 4 0 R>> endobj\n\
+        4 0 obj <<>>\nstream\n\
+        BT /F1 12 Tf 72 700 Td (Bed: 60 C) Tj 0 -14 Td (Nozzle: 220 C) Tj ET\n\
+        endstream endobj\n5 0 obj <</Type /Page>> endobj\n\xff\n%%EOF\n";
+
+    #[test]
+    fn a_pdf_reads_as_its_pages_and_an_offset_works_on_them() {
+        let dir = crate::harness::test_dir("read-pdf");
+        fs::write(dir.join("manual.pdf"), PDF).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "manual.pdf"}));
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            out.text,
+            "1|[page 1 of 2]\n2|Bed: 60 C\n3|Nozzle: 220 C\n4|[page 2 of 2: no text, maybe a scan]\n"
+        );
+        let args = json!({"target_file": "manual.pdf", "offset": 3, "limit": 1});
+        assert_eq!(run(&dir, None, &args).text, "3|Nozzle: 220 C\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pdf_with_no_text_and_another_binary_say_why() {
+        let dir = crate::harness::test_dir("read-pdf-scan");
+        let scan = b"%PDF-1.4\n1 0 obj <</Type /Page>> endobj\n%%EOF\n";
+        fs::write(dir.join("scan.pdf"), scan).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "scan.pdf"}));
+        assert!(
+            out.failed && out.text.contains("scanned images"),
+            "{}",
+            out.text
+        );
+        fs::write(dir.join("part.stl"), [0xff_u8; 90]).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "part.stl"}));
+        assert!(
+            out.failed && out.text.contains("file is binary"),
+            "{}",
+            out.text
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

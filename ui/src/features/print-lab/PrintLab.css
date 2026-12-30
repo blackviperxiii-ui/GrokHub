@@ -1,8 +1,194 @@
+.print-lab.page-shell {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-bottom: var(--space-24);
+}
+
+.print-lab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  margin: 0;
+}
+
 .print-lab-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin: 12px 0 16px;
+  gap: var(--space-8);
+}
+
+.print-lab-body {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-16);
+  align-items: start;
+}
+
+@container page (min-width: 860px) {
+  .print-lab-body:has(> .print-lab-chat) {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, clamp(380px, 18cqi, 560px));
+  }
+}
+
+/* The tabs lay out by the room the chat leaves them. */
+.print-lab-body > [role="tabpanel"] {
+  container: print-panel / inline-size;
+  min-width: 0;
+}
+
+.print-lab-chat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  box-sizing: border-box;
+  position: sticky;
+  top: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow-wrap: anywhere;
+  container: print-chat / inline-size;
+  --field-border: color-mix(in srgb, var(--muted) 55%, var(--border));
+  scrollbar-color: var(--field-border) transparent;
+  padding: var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.print-lab-chat-head,
+.print-lab-chat-chips,
+.print-lab-chat-note,
+.print-lab-chat .work-chat-say {
+  flex: none;
+}
+
+.print-lab-chat-note {
+  margin: 0;
+}
+
+.print-lab-chat .work-chat {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.print-lab-chat .work-chat-body {
+  flex: 1 1 0;
+}
+
+.print-lab-chat .work-chat-body:has(.work-chat-log:empty:only-child) {
+  display: flex;
+}
+
+.print-lab-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.print-lab-chat-head h2 {
+  margin: 0;
+  font-size: var(--font-body);
+}
+
+.print-lab-chat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.print-lab-chat .work-chat-lines {
+  flex: 1 1 0;
+  max-height: none;
+  min-height: 0;
+  padding: var(--space-2) var(--space-4) var(--space-4) var(--space-2);
+}
+
+.print-lab-chat button:not(.quiet, .link, .md-link, .place-link, .jump-latest, [role="tab"]) {
+  border-color: var(--border);
+}
+
+.print-lab-chat button.link,
+.print-lab-chat .trace-row {
+  background: none;
+  box-shadow: none;
+}
+
+.print-lab-chat :is(textarea, input) {
+  border-color: var(--field-border);
+  background: var(--bg);
+}
+
+.print-lab-chat :is(textarea, input):focus-visible {
+  border-color: var(--text);
+  outline: 1px solid var(--muted);
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .print-lab-chat button:hover:not(:disabled, .link) {
+    background: var(--hover);
+    box-shadow: none;
+  }
+}
+
+.print-lab-chat-chips .chip {
+  padding: var(--space-2) var(--space-8);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.print-lab-chat .work-chat-say {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-8);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.print-lab-chat .work-chat-say textarea {
+  flex: 1 1 0;
+  min-width: 0;
+  max-height: 30vh;
+  resize: none;
+  field-sizing: content;
+  min-height: 56px;
+}
+
+.print-lab-chat .work-chat-say .card-buttons {
+  flex: none;
+}
+
+.print-lab-chat .work-chat-say button.cta:not(:disabled) {
+  background: var(--raised);
+  border-color: var(--muted);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.print-lab-chat .work-chat-say button.danger:not(:disabled):is(:hover, :not(:hover)) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+
+.print-lab-chat .card {
+  box-shadow: none;
+}
+
+@container print-chat (max-width: 340px) {
+  .print-lab-chat .bubble {
+    padding: var(--space-8) var(--space-12);
+  }
+
+  .print-lab-chat .work-chat-say button {
+    padding: var(--space-8) var(--space-12);
+  }
 }
 
 .print-lab-tabs [aria-selected="true"] {
@@ -12,7 +198,7 @@
 .print-lab-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--space-8);
   align-items: end;
   margin-bottom: 12px;
 }
@@ -25,14 +211,15 @@
 
 .print-lab-fleet {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 640px), 1fr));
+  gap: var(--space-12);
 }
 
 .print-lab-card {
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px;
-  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: var(--space-12);
 }
 
 .print-lab-thumb {
@@ -40,7 +227,7 @@
   width: 100%;
   height: auto;
   margin: 8px 0;
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--surface);
 }
 
 .print-lab-slots {
@@ -56,7 +243,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .print-lab-previews-head h3 {
@@ -66,7 +253,7 @@
 .print-lab-preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 12px;
+  gap: var(--space-12);
   margin: 8px 0 0;
   padding: 0;
   list-style: none;
@@ -76,5 +263,13 @@
   display: block;
   width: 100%;
   height: auto;
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--surface);
+}
+
+.print-lab-mesh-health {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: var(--space-12);
+  margin-bottom: var(--space-12);
 }

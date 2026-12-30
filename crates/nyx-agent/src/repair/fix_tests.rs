@@ -713,6 +713,11 @@ fn an_elevation_prompt_is_typed_into_and_the_value_stays_out_of_the_log() {
     let polkit = serde_json::json!({ "text": "hunter2", "role": "password text", "label": "Authentication is required to restart NetworkManager" });
     let uac = serde_json::json!({ "text": "hunter2", "label": "User Account Control", "field": "Password" });
     for args in [&polkit, &uac] {
+        assert!(matches!(
+            decide(Step::Desk { tool: "type", args }),
+            GateOutcome::Refuse { reason } if reason.contains("cannot be backed up")
+        ));
+        let _ask = crate::harness::provenance::ask_for_test("Enter the password");
         assert_eq!(
             decide(Step::Desk { tool: "type", args }),
             GateOutcome::Allow

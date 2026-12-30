@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { hideBrowserMenu } from "./browserMenu";
 import { ErrorBoundary, installGlobalErrorReporting } from "./features/error-reports/ErrorBoundary";
+import { startPulseModels } from "./features/pulse-models/worker";
 import { registerPwa } from "./pwa";
 import "./styles.css";
 import { Root } from "./Pair";
@@ -13,6 +14,7 @@ applyHostOs();
 hideBrowserMenu(document);
 installGlobalErrorReporting();
 registerPwa();
+startPulseModels();
 
 const root = document.getElementById("root");
 if (root) {

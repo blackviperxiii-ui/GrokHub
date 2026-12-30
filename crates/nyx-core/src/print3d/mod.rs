@@ -5,6 +5,13 @@
 //! - [`painted`] finds those codes in a 3MF, names the filament behind each
 //!   one, and puts them back after an edit.
 //! - [`slicer`] runs the managed, pinned OrcaSlicer CLI out-of-process.
+//! - [`engines`] lists the slicers to choose from and installs them on request.
+//! - [`pipeline`] slices with the chosen engine and packs what it wrote.
+//! - [`estimates`] reads the time, weight, length and cost of a sliced file.
+//! - [`model_analysis`] measures what a model's shape asks of the slicer.
+//! - [`profiles`] holds the presets, every setting and each printer's abilities.
+//! - [`safety`] checks a job's settings before anything slices.
+//! - [`session`] is the live slicer setup the person and the AI both edit.
 //! - [`threemf`] provides native 3MF/STL I/O backed by `lib3mf` (MIT).
 //! - [`mesh_worker`] drives the sealed Python geometry sidecar (`manifold3d` + `trimesh`).
 //!
@@ -13,15 +20,26 @@
 //! slicers that share this code are AGPL.
 
 pub mod cad;
+pub mod engines;
+pub mod estimates;
 pub mod gen3d;
 mod layout;
+mod learned;
 pub mod mesh_worker;
+pub mod model_analysis;
 pub mod paint;
 pub mod painted;
+pub mod pipeline;
+pub mod plate;
 pub mod profiles;
+pub mod recommend;
+pub mod safety;
+pub mod session;
+mod slice_progress;
 pub mod slicer;
 pub mod split;
 pub mod threemf;
+pub mod uvtools;
 
 #[cfg(test)]
 mod cad_tests;
@@ -31,6 +49,8 @@ mod split_tests;
 mod tests;
 #[cfg(test)]
 mod threemf_tests;
+#[cfg(test)]
+mod uvtools_tests;
 
 pub use cad::{
     build_openscad_args, compile_openscad, download_openscad, export_repaired_3mf, find_openscad,
@@ -49,15 +69,26 @@ pub use mesh_worker::{
     BrepCompileRequest, BrepCompileResult, CadCapabilities, MeshCheck, MeshCheckItem, MeshInspect,
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
-pub use profiles::{CrealityProfiles, ResolvedProfiles};
+pub use painted::{extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament};
+pub use profiles::{ProfileRegistry, ResolvedProfiles, WasteReduction};
+pub use slice_progress::SliceProgress;
 pub use slicer::{
     build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired, SliceError,
     SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
 };
 pub use split::{
     split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,
-    SplitPart, SplitRoute, FALLBACK_ORDER, K2_PLUS_BUILD_MM, PLA_DOWEL_CLEARANCE_MM,
+    SplitPart, SplitRoute, FALLBACK_ORDER, PLA_DOWEL_CLEARANCE_MM,
 };
 pub use threemf::{
     read_3mf, read_3mf_bytes, read_stl, stl_to_3mf, write_3mf, BoundsMm, MeshData, ThreeMfInfo,
+};
+pub use uvtools::{
+    build_convert_args, build_extract_layers_args, build_issues_args, build_properties_args,
+    collect_extracted_layers, download_uvtools, find_uvtools, inspect_resin_file,
+    parse_issues_output, parse_properties_output, run_convert, run_extract_layers,
+    run_print_issues, run_print_properties, uvtools_asset_for, uvtools_cli_path, uvtools_installed,
+    validate_uvtools_builds, ConvertResult, ExtractedLayers, IssueCheckOptions, ResinInspection,
+    ResinIssueItem, ResinIssueKind, ResinIssueReport, ResinProperties, UvtoolsBinary, UvtoolsError,
+    UVTOOLS, UVTOOLS_ENV, UVTOOLS_VERSION,
 };

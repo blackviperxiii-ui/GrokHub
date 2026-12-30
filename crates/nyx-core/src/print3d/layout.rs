@@ -2,7 +2,7 @@
 //! places and skips the rest, so a file with a slicer's own attributes, such as
 //! paint, still gets a size.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
@@ -14,6 +14,7 @@ const MAX_NESTING: usize = 32;
 /// Objects and places in one package. Each takes far more memory than its text.
 const MAX_PIECES: usize = 1_000_000;
 const MAX_PLACED_POINTS: usize = 100_000_000;
+const MAX_PROFILE_TRIANGLES: usize = 2_000_000;
 
 type Point = [f64; 3];
 
@@ -46,12 +47,15 @@ struct Placed {
     file: Option<String>,
     object: String,
     at: Transform,
+    /// Off for a build item the file keeps but doesn't print.
+    printable: bool,
 }
 
 #[derive(Default)]
 struct Object {
     vertices: Vec<Point>,
     triangles: usize,
+    faces: Vec<[usize; 3]>,
     parts: Vec<Placed>,
 }
 
@@ -83,7 +87,11 @@ pub(super) struct Layout {
 
 impl Layout {
     /// `budget` caps the inflated size of the parts it reads, in bytes.
-    pub(super) fn read(package: &[u8], mut budget: u64) -> Result<Self, String> {
+    pub(super) fn read(package: &[u8], budget: u64) -> Result<Self, String> {
+        Self::read_with(package, budget, false)
+    }
+
+    pub(super) fn read_with(package: &[u8], mut budget: u64, faces: bool) -> Result<Self, String> {
         let mut archive = open(package)?;
         let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
             Some(rels) => main_model(&rels)?,
@@ -93,7 +101,7 @@ impl Layout {
         let xml = read_named(&mut archive, main, &mut budget)?;
         let mut pieces = 0;
         let xml = xml.ok_or_else(|| broken("it has no model"))?;
-        let main = model_file(main, &xml, &mut pieces)?;
+        let main = model_file(main, &xml, &mut pieces, faces)?;
         // Only the files the model names count. A stray one can't get in the way.
         let mut files = BTreeMap::new();
         let mut wanted = main.part_files();
@@ -102,7 +110,7 @@ impl Layout {
                 continue;
             }
             if let Some(xml) = read_named(&mut archive, &name, &mut budget)? {
-                let file = model_file(&name, &xml, &mut pieces)?;
+                let file = model_file(&name, &xml, &mut pieces, faces)?;
                 wanted.extend(file.part_files());
                 files.insert(name, file);
             }
@@ -145,12 +153,114 @@ impl Layout {
     /// when a part can't be found or never ends, since the rest would measure
     /// too small.
     pub(super) fn bounds(&self) -> Option<(Point, Point)> {
+        self.bounds_of(&self.main.items)
+    }
+
+    /// [`Self::bounds`] of each build item on its own, in file order.
+    pub(super) fn item_bounds(&self) -> Option<Vec<(Point, Point)>> {
+        let items = self.main.items.iter();
+        items
+            .map(|item| self.bounds_of(std::slice::from_ref(item)))
+            .collect()
+    }
+
+    /// Whether the file prints each build item, in file order.
+    pub(super) fn item_printable(&self) -> impl Iterator<Item = bool> {
+        self.main.items.iter().map(|item| item.printable)
+    }
+
+    /// The object each build item places, in file order.
+    pub(super) fn item_objects(&self) -> impl Iterator<Item = &str> {
+        self.main.items.iter().map(|item| item.object.as_str())
+    }
+
+    fn bounds_of(&self, items: &[Placed]) -> Option<(Point, Point)> {
         let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         let mut points = 0;
-        for item in &self.main.items {
+        for item in items {
             self.add(&self.main, item, &IN_PLACE, 0, &mut points, &mut bounds)?;
         }
         bounds.0[0].is_finite().then_some(bounds)
+    }
+
+    /// Every triangle on the bed, transformed, in the file's unit.
+    pub(super) fn placed_triangles(&self) -> Result<Vec<[Point; 3]>, String> {
+        Ok(self.item_triangles()?.concat())
+    }
+
+    /// [`Self::placed_triangles`] of each build item, in file order.
+    pub(super) fn item_triangles(&self) -> Result<Vec<Vec<[Point; 3]>>, String> {
+        self.item_triangles_without(&HashSet::new())
+    }
+
+    /// [`Self::item_triangles`] less some components, each named by its object
+    /// and its own id.
+    pub(super) fn item_triangles_without(
+        &self,
+        skip: &HashSet<(String, String)>,
+    ) -> Result<Vec<Vec<[Point; 3]>>, String> {
+        let mut all = Vec::new();
+        let mut visits = 0;
+        let mut starts = Vec::new();
+        for item in &self.main.items {
+            starts.push(all.len());
+            self.collect(&self.main, item, &IN_PLACE, 0, skip, &mut visits, &mut all)?;
+        }
+        let mut items: Vec<_> = starts.iter().rev().map(|at| all.split_off(*at)).collect();
+        items.reverse();
+        Ok(items)
+    }
+
+    fn collect(
+        &self,
+        from: &ModelFile,
+        placed: &Placed,
+        outer: &Transform,
+        nesting: usize,
+        skip: &HashSet<(String, String)>,
+        visits: &mut usize,
+        out: &mut Vec<[Point; 3]>,
+    ) -> Result<(), String> {
+        let file = match &placed.file {
+            Some(name) => self.files.get(name),
+            None => Some(from),
+        }
+        .ok_or_else(|| broken("a model part is missing"))?;
+        let object = file
+            .objects
+            .get(&placed.object)
+            .ok_or_else(|| broken("a model object is missing"))?;
+        *visits += 1;
+        if nesting > MAX_NESTING
+            || *visits > MAX_PIECES
+            || out.len() + object.faces.len() > MAX_PROFILE_TRIANGLES
+        {
+            return Err(broken("it has too many or endlessly nested parts"));
+        }
+        let at = chain(&placed.at, outer);
+        let det = at[0] * (at[4] * at[8] - at[5] * at[7]) - at[1] * (at[3] * at[8] - at[5] * at[6])
+            + at[2] * (at[3] * at[7] - at[4] * at[6]);
+        for face in &object.faces {
+            let mut tri = [[0.0; 3]; 3];
+            for (i, index) in face.iter().enumerate() {
+                let vertex = object
+                    .vertices
+                    .get(*index)
+                    .ok_or_else(|| broken("a triangle names a missing point"))?;
+                tri[i] = apply(&at, *vertex);
+            }
+            if det < 0.0 {
+                tri.swap(1, 2);
+            }
+            out.push(tri);
+        }
+        for part in &object.parts {
+            if nesting == 0 && skip.contains(&(placed.object.clone(), part.object.clone())) {
+                continue;
+            }
+            self.collect(file, part, &at, nesting + 1, skip, visits, out)?;
+        }
+        Ok(())
     }
 
     fn add(
@@ -185,6 +295,17 @@ impl Layout {
     }
 }
 
+/// The package entry that holds the build items.
+pub(super) fn main_entry(package: &[u8]) -> Result<String, String> {
+    let mut archive = open(package)?;
+    let mut budget = 128 * 1024 * 1024;
+    let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
+        Some(rels) => main_model(&rels)?,
+        None => None,
+    };
+    Ok(main.unwrap_or_else(|| "3D/3dmodel.model".into()))
+}
+
 /// The main model's name, from the package's relationships.
 fn main_model(rels: &str) -> Result<Option<String>, String> {
     let mut reader = quick_xml::Reader::from_str(rels);
@@ -203,7 +324,7 @@ fn main_model(rels: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn model_file(name: &str, xml: &str, pieces: &mut usize) -> Result<ModelFile, String> {
+fn model_file(name: &str, xml: &str, pieces: &mut usize, faces: bool) -> Result<ModelFile, String> {
     let fail = |what: &str| broken(format!("{name}: {what}"));
     let mut file = ModelFile::default();
     let mut open_object: Option<(String, Object)> = None;
@@ -261,6 +382,16 @@ fn model_file(name: &str, xml: &str, pieces: &mut usize) -> Result<ModelFile, St
                 "triangle" => {
                     if let Some((_, object)) = &mut open_object {
                         object.triangles += 1;
+                        if faces {
+                            let corner = |key: &str| {
+                                attr(&tag, key)?
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .ok_or_else(|| fail("a triangle has no corners"))
+                            };
+                            object
+                                .faces
+                                .push([corner("v1")?, corner("v2")?, corner("v3")?]);
+                        }
                     }
                 }
                 "component" => {
@@ -307,5 +438,6 @@ fn placed(tag: &BytesStart<'_>) -> Result<Placed, String> {
         file,
         object: object.into_owned(),
         at,
+        printable: attr(tag, "printable")?.as_deref() != Some("0"),
     })
 }

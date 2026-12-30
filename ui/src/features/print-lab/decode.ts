@@ -1,10 +1,3 @@
-export function decodeBase64(data: string): ArrayBuffer {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes.buffer;
-}
-
 export type ModelFormat = "stl" | "3mf" | "obj" | "glb";
 
 export function asModelFormat(value: string): ModelFormat | null {
@@ -17,4 +10,9 @@ export function asModelFormat(value: string): ModelFormat | null {
     default:
       return null;
   }
+}
+
+/** The format of a model file, from its name. */
+export function modelFormatOf(name: string): ModelFormat | null {
+  return asModelFormat(name.slice(name.lastIndexOf(".") + 1).toLowerCase());
 }

@@ -145,7 +145,7 @@ impl OsHostProvider {
     }
 
     fn host_tier() -> String {
-        super::local_autoconfig::profile()
+        super::local_autoconfig::launch_profile()
             .map(|p| {
                 let build = nyx_core::runtime_download::manifest_for_host()
                     .and_then(|m| nyx_core::local_picker::build_number(&m.version));
@@ -684,6 +684,14 @@ impl ComputeDoor for HostGate {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string);
+        if local_http::structured(&body) {
+            super::local_spec::note_tools();
+            // The restart without the drafter waits for the host's own reply.
+            if super::local_sidecar::drafting_a_reply() {
+                super::local_gov::request_restart();
+                return Err(ComputeRejection::busy(super::local_sidecar::DROPPING_DRAFT));
+            }
+        }
         let upstream = self
             .provider
             .acquire_upstream(requested.as_deref())

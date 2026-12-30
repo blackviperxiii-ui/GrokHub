@@ -13,8 +13,8 @@ use super::mesh_worker::{
     MeshWorkerClient, WorkerLaunch, ENTRY_NAME,
 };
 use super::slicer::{
-    build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError, SliceRequest,
-    ORCA_SLICER,
+    self, build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError,
+    SliceRequest, ORCA_SLICER,
 };
 use super::threemf::{read_3mf, stl_to_3mf, write_3mf, MeshData};
 
@@ -135,6 +135,9 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         arrange: Some(true),
         orient: Some(false),
         allow_rotations: Some(false),
+        convert_unit: false,
+        custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
+        strict: true,
         datadir: Some(PathBuf::from("/data")),
         timeout: Duration::from_secs(30),
     };
@@ -149,6 +152,7 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
             "--slice=0",
             "--arrange=1",
             "--orient=0",
+            "--strict",
             "--allow-rotations=0",
             "--datadir",
             "/data",
@@ -156,6 +160,8 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
             "/cfg/m.json;/cfg/p.json",
             "--load-filaments",
             "/cfg/f1.json;/cfg/f2.json",
+            "--load-custom-gcodes",
+            "/cfg/colors.json",
             "--outputdir",
             "/out",
             "--export-3mf",
@@ -426,6 +432,66 @@ fn fake_slicer_runs_and_cancels_cleanly() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+#[test]
+fn orca_exit_codes_keep_their_sign_on_every_system() {
+    // As written, unsigned from Windows, and cut to 8 bits by Linux and macOS.
+    for code in [-50, 4_294_967_246, 206] {
+        assert_eq!(slicer::signed_exit(code), -50);
+        assert_eq!(
+            slicer::exit_text(code),
+            "no model is fully inside the print volume (code -50)"
+        );
+    }
+    assert_eq!(slicer::signed_exit(4_294_967_295), -1);
+    assert_eq!(slicer::signed_exit(4_294_967_194), -102);
+    assert_eq!(slicer::signed_exit(154), -102);
+    assert_eq!(slicer::signed_exit(0), 0);
+    assert_eq!(slicer::signed_exit(1), 1);
+    // A program ended by a signal, as a shell reports it.
+    assert_eq!(slicer::exit_text(139), "it ended with code 139");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slice_needs_a_zero_result_and_its_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = Scratch::new("orca-gate");
+    let input = tmp.0.join("part.stl");
+    fs::write(&input, unit_tetrahedron_stl()).unwrap();
+    let run = |body: &str| {
+        let script = tmp.0.join("orca");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = tmp.0.join("out");
+        let req = SliceRequest {
+            inputs: vec![input.clone()],
+            output_3mf: out.join("sliced.3mf"),
+            output_dir: Some(out),
+            timeout: Duration::from_secs(10),
+            ..SliceRequest::default()
+        };
+        slice_headless(&script, &req, || false).unwrap_err()
+    };
+    assert_eq!(
+        run("exit 156"),
+        SliceError::Failed {
+            detail: "slicing failed (code -100)".into()
+        }
+    );
+    assert_eq!(
+        run("exit 0"),
+        SliceError::MissingOutput(tmp.0.join("out/sliced.3mf"))
+    );
+    // It ends well, and only the result file tells of the error.
+    assert_eq!(
+        run("while [ \"$1\" != --outputdir ]; do shift; done; echo '{\"return_code\":-51}' > \"$2/result.json\""),
+        SliceError::Failed {
+            detail: "the settings don't work for these models (code -51)".into()
+        }
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fake_mesh_worker_round_trip_and_cancel() {
@@ -584,8 +650,8 @@ fn live_mesh_worker_repair_and_split() {
 
 #[test]
 fn bundled_creality_profiles_prepare_isolated_cli_request() {
-    use super::profiles::CrealityProfiles;
-    let c = CrealityProfiles::bundled().unwrap();
+    use super::profiles::ProfileRegistry;
+    let c = ProfileRegistry::bundled().unwrap();
     let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
     let tmp = Scratch::new("bundled-profiles");
     let dir = tmp.0.join("fresh");
@@ -617,12 +683,12 @@ fn bundled_creality_profiles_prepare_isolated_cli_request() {
 #[test]
 #[ignore = "requires pinned NYX_TEST_ORCA_BIN and NYX_TEST_SAMPLE_STL"]
 fn live_bundled_k2_plus_profile_slice() {
-    use super::profiles::CrealityProfiles;
+    use super::profiles::ProfileRegistry;
     use std::io::Read;
     let bin = PathBuf::from(std::env::var("NYX_TEST_ORCA_BIN").expect("NYX_TEST_ORCA_BIN"));
     let sample = PathBuf::from(std::env::var("NYX_TEST_SAMPLE_STL").expect("NYX_TEST_SAMPLE_STL"));
     let tmp = Scratch::new("bundled-live-orca");
-    let c = CrealityProfiles::bundled().unwrap();
+    let c = ProfileRegistry::bundled().unwrap();
     let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
     let mut req = SliceRequest {
         inputs: vec![sample],
@@ -665,4 +731,23 @@ fn live_bundled_k2_plus_profile_slice() {
         "K2 Plus: {} triangles, {:?}, {:?}",
         done.info.triangle_count, done.info.gcode_entries, done.info.job_facts
     );
+}
+
+#[test]
+fn the_worker_download_asks_the_guard_before_it_connects() {
+    use crate::matter_sidecar::Fetch;
+    let asked = std::sync::Mutex::new(Vec::new());
+    let fetch = super::mesh_worker::HttpFetch(|hop: &str| {
+        asked.lock().unwrap().push(hop.to_string());
+        Err("not sent: the net log is full".to_string())
+    });
+    let url = super::mesh_worker::manifest_for_host().unwrap().asset.url;
+    assert_eq!(
+        fetch.open(&url).unwrap_err(),
+        "not sent: the net log is full"
+    );
+    assert_eq!(*asked.lock().unwrap(), [url]);
+    // A host off the list never gets as far as the guard.
+    assert!(fetch.open("https://example.org/worker.zip").is_err());
+    assert_eq!(asked.lock().unwrap().len(), 1);
 }

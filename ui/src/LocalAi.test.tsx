@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
+  compareLocalEngines: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setLocalPreferred: vi.fn<(preferred: string) => Promise<LocalAiView>>(),
   setLocalDynamic: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -82,9 +83,12 @@ function modelLoadEvent(event: LocalModelLoadEvent) {
 }
 
 vi.mock("./api", () => api);
+const applyMemoryFix = vi.hoisted(() => vi.fn<(fix: string) => Promise<LocalAiView>>());
+vi.mock("./features/memory-fix/memoryFixApi", () => ({ applyMemoryFix }));
 // Download models, voice routing and the wake word have their own tests.
 vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
+vi.mock("./features/route-mode/RouteModeDial", () => ({ RouteModeDial: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
 import {
@@ -758,6 +762,48 @@ describe("LocalAi", () => {
     );
   });
 
+  it("offers one switch for splitting a model, only on a computer with two cards that can share it", async () => {
+    const v = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    const first = render(<LocalAi />);
+    await openAdvanced();
+    const name = "Split a model across graphics cards";
+    expect(screen.queryByRole("switch", { name })).toBeNull();
+    first.unmount();
+
+    api.getLocalAi.mockResolvedValue({ ...v, canSplitGpus: true });
+    api.saveLocalAi.mockResolvedValue({ ...v, canSplitGpus: true });
+    render(<LocalAi />);
+    await openAdvanced();
+    const split = await screen.findByRole("switch", { name });
+    expect(split).toBeChecked();
+    await userEvent.click(split);
+    expect(split).not.toBeChecked();
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(
+      config({ manual: { ...config().manual, splitGpus: false } }),
+    );
+  });
+
+  it("offers NUMA only on a computer with several memory nodes, and saves the choice", async () => {
+    const one = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({ ...one, numaNodes: 1 });
+    const { unmount } = render(<LocalAi />);
+    await openAdvanced();
+    expect(screen.queryByLabelText(/NUMA/)).toBeNull();
+    unmount();
+
+    api.getLocalAi.mockResolvedValue({ ...one, numaNodes: 2 });
+    api.saveLocalAi.mockResolvedValue({ ...one, numaNodes: 2 });
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.selectOptions(await screen.findByLabelText("NUMA (2 memory nodes)"), "distribute");
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(
+      config({ manual: { ...config().manual, numa: "distribute" } }),
+    );
+  });
+
   it("preserves a legacy saved neverUnload value and disables idle unload input", async () => {
     const legacy = {
       ...PROFILES["16 GB GPU"],
@@ -866,6 +912,53 @@ describe("LocalAi", () => {
     );
   });
 
+  it("compares Vulkan and ROCm once per click and shows the engine now in use", async () => {
+    const before = {
+      ...PROFILES["8 GB GPU"],
+      engineCompare: "Using Vulkan. ROCm hasn't been compared yet.",
+    };
+    const line = "Using ROCm: 80 tokens/s, Vulkan 40 tokens/s.";
+    api.getLocalAi.mockResolvedValue(before);
+    let finish: (line: string) => void = () => undefined;
+    api.compareLocalEngines.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<LocalAi />);
+    expect(await screen.findByText(before.engineCompare)).toBeInTheDocument();
+    await userEvent.dblClick(screen.getByRole("button", { name: "Compare Vulkan and ROCm" }));
+    expect(api.compareLocalEngines).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Comparing…" })).toBeDisabled();
+
+    api.getLocalAi.mockResolvedValue({ ...before, engineCompare: line });
+    finish(line);
+    expect(await screen.findByRole("status")).toHaveTextContent(line);
+    expect(screen.queryByText(before.engineCompare)).toBeNull();
+    expect(screen.getByRole("button", { name: "Compare Vulkan and ROCm" })).toBeEnabled();
+  });
+
+  it("shows why a comparison stopped, and no button without a second engine", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["8 GB GPU"],
+      engineCompare: "Using Vulkan. ROCm hasn't been compared yet.",
+    });
+    api.compareLocalEngines.mockRejectedValue(
+      new Error("A game is using the GPU. Compare the engines after it."),
+    );
+    const { unmount } = render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Compare Vulkan and ROCm" }));
+    expect(
+      await screen.findByText("A game is using the GPU. Compare the engines after it."),
+    ).toBeInTheDocument();
+    unmount();
+
+    api.getLocalAi.mockResolvedValue(PROFILES["8 GB GPU"]);
+    render(<LocalAi />);
+    expect(await screen.findByLabelText("Local engine")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Compare Vulkan and ROCm" })).toBeNull();
+  });
+
   it("offers Get engine when the local engine is missing", async () => {
     api.getLocalAi.mockResolvedValue(PROFILES["8 GB GPU"]);
     api.startLocalEngineDownload.mockResolvedValue({
@@ -907,6 +1000,61 @@ describe("LocalAi", () => {
     expect(note).not.toHaveClass("error");
     expect(await screen.findByText(/llama-server is ready at/)).toBeInTheDocument();
     expect(api.getLocalAi).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    {
+      name: "an outdated engine",
+      hint: "Engine outdated: b12977 is installed; update to b13695",
+      outdated: true,
+    },
+    {
+      name: "an engine whose ROCm libraries are missing",
+      hint: "llama-server is ready · its GPU backend can't load without hipblas.dll",
+      outdated: false,
+    },
+  ])("starts replacing $name once when Local AI opens", async ({ hint, outdated }) => {
+    const engine = {
+      ...READY,
+      hint,
+      button: "Update engine b13695 (28 MB)",
+      needsUpdate: true,
+      outdated,
+    };
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine });
+    api.startLocalEngineDownload.mockResolvedValue({
+      ...engine,
+      button: "",
+      progress: {
+        done: 0,
+        total: 32_000_000,
+        verifying: false,
+        line: "Downloading engine b13695: 0 of 32 MB",
+      },
+    });
+    render(<LocalAi />);
+    await waitFor(() => expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1));
+    const panel = await screen.findByLabelText("Local engine");
+    expect(within(panel).getByText(hint)).toBeInTheDocument();
+    expect(await screen.findByText(/Downloading engine b13695/)).toBeInTheDocument();
+
+    engineEvent({
+      state: "ready",
+      progress: null,
+      error: "download failed",
+      message: "download failed",
+    });
+    const update = await screen.findByRole("button", { name: "Update engine b13695 (28 MB)" });
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    await userEvent.click(update);
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a current engine alone when Local AI opens", async () => {
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine: READY });
+    render(<LocalAi />);
+    expect(await screen.findByText(/llama-server is ready at/)).toBeInTheDocument();
+    expect(api.startLocalEngineDownload).not.toHaveBeenCalled();
   });
 
   it("a failed engine download shows its error in the error colour and offers Get engine again", async () => {
@@ -1144,6 +1292,24 @@ describe("LocalAi", () => {
     await userEvent.click(screen.getByRole("button", { name: "Back to Auto" }));
     expect(api.setLocalPreferred).toHaveBeenCalledWith("");
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue(""));
+  });
+
+  it("offers one-click fixes after a model runs out of memory and reports what's left", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const shorter = { fix: "lowerContext" as const, label: "Shorten its memory of the chat to 4096 tokens" };
+    const smaller = { fix: "smallerModel" as const, label: "Use Gemma 4 E2B instead" };
+    const line = "Gemma 4 E4B ran out of memory. Pick a fix and it loads again.";
+    api.getLocalAi.mockResolvedValue({ ...base, memoryFix: { line, fixes: [shorter, smaller] } });
+    applyMemoryFix.mockResolvedValueOnce({ ...base, memoryFix: { line, fixes: [smaller] } });
+    applyMemoryFix.mockResolvedValueOnce(base);
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: shorter.label }));
+    expect(applyMemoryFix).toHaveBeenLastCalledWith("lowerContext");
+    await waitFor(() => expect(screen.queryByRole("button", { name: shorter.label })).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: smaller.label }));
+    expect(applyMemoryFix).toHaveBeenLastCalledWith("smallerModel");
+    expect(await screen.findByText("Fixed: the model is loaded.")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Out of memory fixes" })).toBeNull();
   });
 
   it("renders immediately without loading spinner when reopened with cached hardware view and rescans on Rescan link click", async () => {
@@ -1647,5 +1813,93 @@ describe("LocalAi", () => {
     expect(screen.queryByRole("alertdialog", { name: "About this model" })).toBeNull();
     expect(added()).toEqual([]);
     expect(document.activeElement).toBe(addBtn);
+  });
+
+  it("shows Compiling kernels… while compiling_kernels load step is active", async () => {
+    api.getLocalAi.mockResolvedValue(view([], {}));
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
+    render(<LocalAi />);
+    await waitFor(() => expect(modelLoadEvents.length).toBeGreaterThan(0));
+    modelLoadEvent({
+      phase: "compiling_kernels",
+      model: "Gemma 4 E4B",
+      label: "Compiling kernels…",
+    });
+    expect(await screen.findByText("Compiling kernels…")).toBeInTheDocument();
+  });
+
+  it("shows live model load percentage when progressPct is reported", async () => {
+    api.getLocalAi.mockResolvedValue(view([], {}));
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
+    render(<LocalAi />);
+    await waitFor(() => expect(modelLoadEvents.length).toBeGreaterThan(0));
+    modelLoadEvent({
+      phase: "loading",
+      model: "Gemma 4 E4B",
+      label: "Loading Gemma 4 E4B",
+      progressPct: 42,
+    });
+    expect(await screen.findByText("Loading Gemma 4 E4B (42%)…")).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar");
+    expect(bar).toHaveAttribute("aria-valuenow", "42");
+
+    modelLoadEvent({
+      phase: "installing_engine",
+      model: "",
+      label: "Waiting for local engine install…",
+    });
+    expect(await screen.findByText("Waiting for local engine install…")).toBeInTheDocument();
+  });
+
+  it("renders crash advice action buttons and invokes recovery actions", async () => {
+    const user = userEvent.setup();
+    const base = view([], {});
+    const withAdvice = {
+      ...base,
+      loadError: "GPU backend failed",
+      crashAdvice: {
+        kind: "backendLoadFailed" as const,
+        title: "GPU backend could not load",
+        detail: "Install vulkan-radeon and rescan.",
+        actions: [
+          { kind: "switchToVulkan" as const, label: "Get standard Vulkan engine" },
+          { kind: "rescanHardware" as const, label: "Rescan hardware" },
+          { kind: "runOnCpu" as const, label: "Run on CPU" },
+        ],
+      },
+    };
+    api.getLocalAi.mockResolvedValue(withAdvice);
+    api.saveLocalAi.mockResolvedValue({ ...base, crashAdvice: null, loadError: null });
+    render(<LocalAi />);
+    expect(await screen.findByRole("alert", { name: "GPU backend could not load" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Run on CPU" }));
+    await waitFor(() =>
+      expect(api.saveLocalAi).toHaveBeenCalledWith(
+        expect.objectContaining({
+          manual: expect.objectContaining({ ngl: 0 }),
+        }),
+      ),
+    );
+  });
+
+  it("shows the refused-task switch among its cards, once the PC has been read", async () => {
+    const base = PROFILES["8 GB GPU"];
+    let answer!: (view: typeof base) => void;
+    api.getLocalAi.mockReturnValue(new Promise((done) => (answer = done)));
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(screen.getByText("Reading this PC's hardware…")).toBeInTheDocument();
+    expect(screen.queryByText("Refused tasks card")).toBeNull();
+
+    act(() => answer(base));
+    await waitFor(() => expect(screen.queryByText("Reading this PC's hardware…")).toBeNull());
+    expect(screen.getAllByText("Refused tasks card")).toHaveLength(1);
+    expect(screen.getByText("Refused tasks card").closest(".settings-cards")).not.toBeNull();
+  });
+
+  it("still offers the refused-task switch when the PC can't be read", async () => {
+    api.getLocalAi.mockRejectedValue("No hardware report");
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(await screen.findByText("No hardware report")).toBeInTheDocument();
+    expect(screen.getByText("Refused tasks card")).toBeInTheDocument();
   });
 });

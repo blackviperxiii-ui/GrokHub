@@ -3,8 +3,7 @@
 //! that source's first listing — a new OpenRouter release, a new Claude —
 //! and any model the bundled card table marks `probation` starts a
 //! [`Stage::Trial`]: the scorer keeps it to tiny and short turns, a 5%
-//! canary of low-risk turns hands it real ones, and free models also get
-//! a few small probes a day. Real calls count toward its tally as they
+//! canary of low-risk turns hands it real ones. Real calls count toward its tally as they
 //! fold in from the health log. The refresh judges it: it graduates on
 //! evidence (enough calls, enough of them answered, and its answers
 //! passing checks no less often than its peers'), fails on evidence, and
@@ -33,7 +32,7 @@ pub const RETRY_DAYS: u64 = 14;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
-    /// On tryout: tiny and short turns, the canary and probes only.
+    /// On tryout: tiny and short turns, the canary only.
     #[default]
     Trial,
     /// Passed: an ordinary model from here on.
@@ -72,14 +71,6 @@ pub struct Probation {
     /// Of those, the ones it answered.
     #[serde(default)]
     pub ok: u32,
-    /// Of `calls`, the probes (the rest were real turns).
-    #[serde(default)]
-    pub probes: u32,
-    /// The day key (`YYYY-MM-DD`) of `probes_today`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub probe_day: String,
-    #[serde(default)]
-    pub probes_today: u32,
     /// When it graduated or failed (0 on trial).
     #[serde(default)]
     pub decided_ms: u64,
@@ -134,32 +125,6 @@ impl Probation {
             | CallStatus::FreeUsageExhausted
             | CallStatus::QuotaExhausted
             | CallStatus::NoSubscription => {}
-        }
-    }
-
-    /// Count one probe's outcome (`ok`: it answered and passed its check).
-    pub fn probed(&mut self, ok: bool, day: &str) {
-        if self.stage != Stage::Trial {
-            return;
-        }
-        self.calls += 1;
-        self.probes += 1;
-        if ok {
-            self.ok += 1;
-        }
-        if self.probe_day != day {
-            self.probe_day = day.to_string();
-            self.probes_today = 0;
-        }
-        self.probes_today += 1;
-    }
-
-    /// Probes already sent on `day`.
-    pub fn probes_on(&self, day: &str) -> u32 {
-        if self.probe_day == day {
-            self.probes_today
-        } else {
-            0
         }
     }
 
@@ -334,18 +299,6 @@ mod tests {
         let v = worse.judge(Quality::Unknown, 15 * DAY_MS).unwrap();
         assert_eq!(v.to, Stage::Trial);
         assert_eq!((worse.calls, worse.since_ms), (0, 15 * DAY_MS));
-    }
-
-    #[test]
-    fn probes_count_and_are_tallied_per_day() {
-        let mut p = Probation::start(0);
-        p.probed(true, "2026-11-08");
-        p.probed(false, "2026-11-08");
-        assert_eq!((p.calls, p.ok, p.probes), (2, 1, 2));
-        assert_eq!(p.probes_on("2026-11-08"), 2);
-        assert_eq!(p.probes_on("2026-11-09"), 0);
-        p.probed(true, "2026-11-09");
-        assert_eq!(p.probes_on("2026-11-09"), 1);
     }
 
     #[test]

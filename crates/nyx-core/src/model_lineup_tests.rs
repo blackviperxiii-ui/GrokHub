@@ -252,3 +252,14 @@ fn amd_windows_video_fits_but_isnt_supported_yet() {
         "Fits, but AMD video on Windows isn't supported yet"
     );
 }
+
+#[test]
+fn performance_follows_the_hardware_tiers_model() {
+    let p = pc(&[8_192], 32_768, 500_000);
+    let rows = rows(&p, &BenchCache::new(), |_| false);
+    let t1 = recommend_for_tier(&rows, &p, None, &[], ls::model_by_id(E4B));
+    assert_eq!(id(slot(&t1, Goal::Everyday)), Some(E4B));
+    assert_eq!(id(slot(&t1, Goal::Performance)), None);
+    let t2 = recommend_for_tier(&rows, &p, None, &[], ls::model_by_id(G26));
+    assert_eq!(id(slot(&t2, Goal::Performance)), Some(G26));
+}

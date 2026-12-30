@@ -5,6 +5,7 @@
 //! when a reader finds nothing. The parsers here are pure.
 
 use crate::local_picker::{self, CpuSimd};
+use crate::{gpu_arch, gpu_list};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GpuVendor {
@@ -55,6 +56,12 @@ pub struct Gpu {
     /// Apple Silicon: one pool of unified memory.
     pub unified: bool,
     pub driver: String,
+    /// PCI device id (`0x7550`), when the reader knows it.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// AMD architecture (`gfx1100`) of a discrete card, when known.
+    #[serde(default)]
+    pub gfx: Option<String>,
 }
 
 impl Gpu {
@@ -203,11 +210,9 @@ pub trait ThermalProbe {
     fn thermal(&self) -> Thermal;
 }
 
-/// The readers for one machine. GPU readers run in order (NVML or
-/// `nvidia-smi`, then DRM / DXGI, then Vulkan); the first that finds a
-/// discrete GPU wins (Vulkan reads no VRAM), else the first that finds any. DRM
-/// skips NVIDIA, so a hybrid laptop without `nvidia-smi` still reaches Vulkan
-/// for its card.
+/// The readers for one machine. Every GPU reader runs, best first (NVML or
+/// `nvidia-smi`, then DRM / DXGI, then Vulkan), and [`gpu_list::merge_gpus`]
+/// makes one list of what they find.
 pub struct Probes<'a> {
     pub gpu: &'a [&'a dyn GpuProbe],
     pub cpu: &'a dyn CpuProbe,
@@ -217,18 +222,7 @@ pub struct Probes<'a> {
 }
 
 pub fn profile(p: &Probes) -> LocalProfile {
-    let mut first = Vec::new();
-    let mut gpus = None;
-    for found in p.gpu.iter().map(|g| g.gpus()) {
-        if found.iter().any(|g| g.discrete()) {
-            gpus = Some(found);
-            break;
-        }
-        if first.is_empty() {
-            first = found;
-        }
-    }
-    let gpus = gpus.unwrap_or(first);
+    let gpus = gpu_list::merge_gpus(p.gpu.iter().map(|g| g.gpus()).collect());
     LocalProfile {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -267,7 +261,67 @@ impl DevicePlan {
 /// RX 9070 XT held 13,406 of 16,304 MiB (docs/audits/local-runtime-measured-2026-12.md).
 pub const WINDOWS_DEDICATED_PCT: u64 = 82;
 
+/// Logical prompt batch a launch starts with.
+pub const BATCH_DEFAULT: u32 = 512;
+/// Logical prompt batch on a dedicated GPU with little free memory.
+pub const BATCH_SMALL: u32 = 256;
+/// Logical and physical prompt batches tried on a dedicated GPU in Ramp-up.
+pub const BATCH_LARGE: u32 = 2_048;
+pub const UBATCH_LARGE: u32 = 1_024;
+
+impl CpuInfo {
+    /// Prompt-processing threads without SMT: one per performance core.
+    pub fn batch_threads(&self) -> u32 {
+        self.physical.min(self.p_cores).max(1)
+    }
+}
+
 impl LocalProfile {
+    /// The starting batch for this machine's installed memory, independent
+    /// of what is free right now, so tuning records keep one key.
+    pub fn base_batch(&self, backend: Backend) -> u32 {
+        if backend == Backend::Cpu {
+            return BATCH_DEFAULT;
+        }
+        let plan = self.device_plan();
+        if plan.gpus.is_empty() || plan.unified() {
+            return BATCH_DEFAULT;
+        }
+        let total: u64 = plan.gpus.iter().map(|g| g.vram_mb).sum();
+        if total < 4_096 {
+            BATCH_SMALL
+        } else {
+            BATCH_DEFAULT
+        }
+    }
+
+    /// The starting batch for the memory free now.
+    pub fn batch_size(&self, backend: Backend) -> u32 {
+        let base = self.base_batch(backend);
+        let plan = self.device_plan();
+        if backend != Backend::Cpu
+            && !plan.gpus.is_empty()
+            && !plan.unified()
+            && self.gpu_room_mb() < 4_096
+        {
+            BATCH_SMALL
+        } else {
+            base
+        }
+    }
+
+    /// Whether a dedicated GPU has room to try a larger prompt batch after
+    /// `used_mb` of weights, cache and buffers.
+    pub fn large_batch_fits(&self, backend: Backend, used_mb: u64) -> bool {
+        let plan = self.device_plan();
+        backend != Backend::Cpu
+            && !plan.gpus.is_empty()
+            && !plan.unified()
+            && plan.gpus.iter().all(|g| g.discrete())
+            && self.gpu_room_mb() >= 12_288
+            && self.gpu_room_mb().saturating_sub(used_mb) >= 2_048
+    }
+
     /// VRAM a model can count on in dedicated memory: the plan's GPUs, free
     /// where read and their size where not, capped on Windows at
     /// [`WINDOWS_DEDICATED_PCT`] of each card. Zero on unified memory or
@@ -303,38 +357,21 @@ impl LocalProfile {
     /// Discrete GPUs of the vendor with the most VRAM (one backend), else the
     /// Apple unified GPU. iGPUs are left out: they share RAM.
     pub fn device_plan(&self) -> DevicePlan {
-        let discrete: Vec<&Gpu> = self.gpus.iter().filter(|g| g.discrete()).collect();
-        let vendor = [
-            GpuVendor::Nvidia,
-            GpuVendor::Amd,
-            GpuVendor::Intel,
-            GpuVendor::Other,
-        ]
-        .into_iter()
-        .enumerate()
-        .filter(|(_, v)| discrete.iter().any(|g| g.vendor == *v))
-        .max_by_key(|(idx, v)| {
-            let vram = discrete
-                .iter()
-                .filter(|g| g.vendor == *v)
-                .map(|g| g.vram_mb)
-                .sum::<u64>();
-            (vram, std::cmp::Reverse(*idx))
-        })
-        .map(|(_, v)| v);
-        let gpus: Vec<Gpu> = match vendor {
-            Some(v) => discrete
-                .into_iter()
-                .filter(|g| g.vendor == v)
-                .cloned()
-                .collect(),
-            None => self.gpus.iter().filter(|g| g.unified).cloned().collect(),
-        };
+        let mut gpus = gpu_list::plan_discrete(&self.gpus);
+        if gpus.is_empty() {
+            gpus = self.gpus.iter().filter(|g| g.unified).cloned().collect();
+        }
         let tensor_split = (gpus.len() > 1)
             .then(|| {
-                gpus.iter()
-                    .map(|g| g.free_vram_mb.filter(|&m| m > 0).unwrap_or(g.vram_mb))
-                    .collect::<Vec<_>>()
+                let free: Vec<u64> = gpus
+                    .iter()
+                    .map(|g| g.free_vram_mb.unwrap_or(g.vram_mb))
+                    .collect();
+                if free.iter().any(|&mb| mb > 0) {
+                    free
+                } else {
+                    gpus.iter().map(|g| g.vram_mb).collect()
+                }
             })
             .filter(|weights| weights.iter().sum::<u64>() > 0);
         DevicePlan { gpus, tensor_split }
@@ -407,7 +444,7 @@ impl Backend {
         }
     }
 
-    fn runs_on(self, g: &Gpu) -> bool {
+    pub(crate) fn runs_on(self, g: &Gpu) -> bool {
         match self {
             Backend::Cuda => g.vendor == GpuVendor::Nvidia,
             Backend::Rocm => g.vendor == GpuVendor::Amd && !g.integrated,
@@ -478,6 +515,8 @@ pub fn parse_nvidia_smi_all(text: &str) -> Vec<Gpu> {
                 integrated: false,
                 unified: false,
                 driver: driver.into(),
+                device_id: None,
+                gfx: None,
             })
         })
         .collect()
@@ -500,6 +539,8 @@ pub struct DrmCard {
     pub device: String,
     /// The model as `pci.ids` names it (`Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]`).
     pub pci_name: Option<String>,
+    /// The kernel's `gfx_target_version` for this device (`110001`).
+    pub gfx_target_version: Option<u32>,
 }
 
 /// AMD below this much VRAM is an APU's carve-out, not a card, when the
@@ -587,6 +628,22 @@ fn drm_driver_label(driver: &str) -> String {
     }
 }
 
+/// The architecture of a discrete AMD card: what the kernel reports, else by
+/// PCI id. An iGPU gets none, so nothing picks an engine for it.
+fn discrete_gfx(
+    vendor: GpuVendor,
+    integrated: bool,
+    device: &str,
+    target_version: Option<u32>,
+) -> Option<String> {
+    if vendor != GpuVendor::Amd || integrated {
+        return None;
+    }
+    target_version
+        .and_then(gpu_arch::gfx_from_target_version)
+        .or_else(|| gpu_arch::gfx_from_pci_id(device).map(String::from))
+}
+
 /// GPUs from DRM sysfs. NVIDIA cards are skipped: `nvidia-smi` reads them.
 pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
     const MIB: u64 = 1_024 * 1_024;
@@ -598,7 +655,11 @@ pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
                 GpuVendor::Amd => {
                     let mb = c.vram_total? / MIB;
                     let codename = amd_apu_codename(&c.device);
-                    let apu = codename.is_some() || mb < APU_CARVEOUT_MAX_MB;
+                    let apu = codename.is_some()
+                        || mb < APU_CARVEOUT_MAX_MB
+                        || c.gfx_target_version
+                            .and_then(gpu_arch::gfx_from_target_version)
+                            .is_some_and(|gfx| gpu_arch::apu_only(&gfx));
                     let fallback = match (codename, apu) {
                         (Some(code), _) => format!("AMD Radeon Graphics ({code})"),
                         (None, true) => "AMD Radeon iGPU".into(),
@@ -629,6 +690,8 @@ pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
                 integrated,
                 unified: false,
                 driver: drm_driver_label(&c.driver),
+                device_id: gpu_arch::pci_device_id(&c.device),
+                gfx: discrete_gfx(vendor, integrated, &c.device, c.gfx_target_version),
             })
         })
         .collect()
@@ -642,9 +705,10 @@ fn looks_integrated(name: &str) -> bool {
         || n.contains("microsoft basic")
 }
 
-/// Windows: `Name,Bytes` CSV of each display adapter's 64-bit
+/// Windows: `Name,Bytes,Device` CSV of each display adapter's 64-bit
 /// `HardwareInformation.qwMemorySize` (the registry value DXGI reports as
-/// dedicated memory; WMI's `AdapterRAM` stops at 4 GB).
+/// dedicated memory; WMI's `AdapterRAM` stops at 4 GB) and its hardware id
+/// (`PCI\VEN_1002&DEV_7550`), which may be missing.
 pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
     const MIB: u64 = 1_024 * 1_024;
     csv.lines()
@@ -653,7 +717,15 @@ pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
             if l.is_empty() || l.to_ascii_lowercase().starts_with("\"name\"") {
                 return None;
             }
-            let (name, bytes) = l.rsplit_once(',')?;
+            let (rest, last) = l.rsplit_once(',')?;
+            let unquoted = |s: &str| s.trim().trim_matches('"').trim().to_string();
+            let (name, bytes, device) = match unquoted(last).parse::<u64>() {
+                Ok(_) => (rest, last, None),
+                Err(_) => {
+                    let (name, bytes) = rest.rsplit_once(',')?;
+                    (name, bytes, gpu_arch::pci_device_id(&unquoted(last)))
+                }
+            };
             let name = name.trim().trim_matches('"').trim();
             let bytes: u64 = bytes.trim().trim_matches('"').parse().ok()?;
             if name.is_empty() || name.to_ascii_lowercase().contains("microsoft basic") {
@@ -661,14 +733,20 @@ pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
             }
             let vram_mb = bytes / MIB;
             let integrated = looks_integrated(name) || vram_mb < 1_024;
+            let vendor = GpuVendor::from_name(name);
+            let gfx = device
+                .as_deref()
+                .and_then(|d| discrete_gfx(vendor, integrated, d, None));
             Some(Gpu {
-                vendor: GpuVendor::from_name(name),
+                vendor,
                 name: name.into(),
                 vram_mb: if integrated { 0 } else { vram_mb },
                 free_vram_mb: None,
                 integrated,
                 unified: false,
                 driver: String::new(),
+                device_id: device,
+                gfx,
             })
         })
         .collect()
@@ -696,7 +774,14 @@ pub fn parse_vulkan_summary(text: &str) -> Vec<Gpu> {
                     integrated: false,
                     unified: false,
                     driver: String::new(),
+                    device_id: None,
+                    gfx: None,
                 });
+            }
+            "deviceID" => {
+                if let Some(g) = cur.as_mut() {
+                    g.device_id = gpu_arch::pci_device_id(v);
+                }
             }
             "deviceName" => {
                 if let Some(g) = cur.as_mut() {

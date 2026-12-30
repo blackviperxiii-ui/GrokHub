@@ -235,7 +235,7 @@ describe("Workflows", () => {
 
   it("shows a refused save in the editor", async () => {
     api.saveWorkflow.mockRejectedValue(
-      'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',
+      new Error('Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first'),
     );
     render(<Workflows />);
     await screen.findByRole("list", { name: "All workflows" });
@@ -250,7 +250,8 @@ describe("Workflows", () => {
       await form.findByText(
         'Not saved: step "Clear" is a hard-class action (Delete) and must be marked risky; it still asks you first',
       ),
-    ).toBeVisible();
+    ).toHaveRole("alert");
+    expect(form.getByRole("button", { name: "Save" })).toBeEnabled();
   });
 
   it("imports a shared file with one press, listing its commands and no yes box", async () => {

@@ -1,7 +1,8 @@
 use std::io::{Cursor, Write};
 
+use super::plate::Scratch;
 use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
-use super::threemf::{measure_3mf, read_3mf_bytes};
+use super::threemf::{measure_3mf, read_3mf_bytes, read_obj, MeshData};
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
@@ -173,7 +174,12 @@ fn the_split_check_counts_the_space_between_saved_parts() {
     let route = |name: &str, bytes: &[u8]| {
         let input = dir.join(name);
         std::fs::write(&input, bytes).unwrap();
-        let job = SplitJob::k2_plus(input, dir.join("out"), dir.join("config"));
+        let job = SplitJob::new(
+            input,
+            dir.join("out"),
+            dir.join("config"),
+            crate::test_support::TEST_BED_MM,
+        );
         split_oversized(&job, &mut HostDrivers).unwrap().route
     };
     let part = solid(1, [20.0, 20.0, 20.0]);
@@ -191,4 +197,108 @@ fn the_split_check_counts_the_space_between_saved_parts() {
     );
     assert_eq!(route("plates.3mf", TWO_PLATES), SplitRoute::AlreadyFits);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_obj_file_is_read_with_its_faces_split_into_triangles() {
+    let dir = Scratch::new().unwrap();
+    let read = |text: &str| {
+        let path = dir.0.join("part.obj");
+        std::fs::write(&path, text).unwrap();
+        read_obj(&path)
+    };
+    // A square with texture and normal numbers, then a triangle counted back
+    // from the newest point.
+    let mesh = read("# part\nmtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0.5\nvn 0 0 1\nf 1/1/1 2/2/1 3//1 4\nf -4 -3 -1\n").unwrap();
+    assert_eq!(mesh.name.as_deref(), Some("part"));
+    assert_eq!(mesh.vertices[3], [0.0, 1.0, 0.5]);
+    assert_eq!(mesh.triangles, [[0, 1, 2], [0, 2, 3], [0, 1, 3]]);
+    let long = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 \\\n3\n").unwrap();
+    assert_eq!(long.triangles, [[0, 1, 2]]);
+    assert_eq!(
+        read("v 0 0 0\nv 1 0 0\nf 1 2 3\n").unwrap_err(),
+        "invalid obj, line 3: a face names a missing point"
+    );
+    assert_eq!(
+        read("v 0 0 0\nv 1 zero 0\n").unwrap_err(),
+        "invalid obj, line 2: a point is not three numbers"
+    );
+}
+
+#[test]
+fn an_obj_face_with_a_notch_keeps_its_shape() {
+    let dir = Scratch::new().unwrap();
+    let read = |points: &[[f64; 3]], face: &str| {
+        let path = dir.0.join("face.obj");
+        let points: String = points
+            .iter()
+            .map(|[x, y, z]| format!("v {x} {y} {z}\n"))
+            .collect();
+        std::fs::write(&path, format!("{points}f {face}\n")).unwrap();
+        read_obj(&path)
+    };
+    // Twice the area each triangle covers, summed as arrows: triangles outside
+    // the face or turned over make the plain sum bigger than the arrow's.
+    let areas = |mesh: &MeshData| {
+        let mut arrow = [0.0; 3];
+        let mut plain = 0.0;
+        for t in &mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.vertices[i]);
+            let [u, v] = [b, c].map(|p| [p[0] - a[0], p[1] - a[1], p[2] - a[2]]);
+            let cross = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            plain += cross.iter().map(|v| v * v).sum::<f64>().sqrt();
+            for (sum, part) in arrow.iter_mut().zip(cross) {
+                *sum += part;
+            }
+        }
+        (arrow, plain)
+    };
+    // A U, 3 x 3 with a 1 x 2 notch.
+    let u = [
+        [0.0, 0.0],
+        [3.0, 0.0],
+        [3.0, 3.0],
+        [2.0, 3.0],
+        [2.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 3.0],
+        [0.0, 3.0],
+    ];
+    let flat = u.map(|[x, y]| [x, y, 0.0]);
+    let mesh = read(&flat, "1 2 3 4 5 6 7 8").unwrap();
+    assert_eq!(mesh.triangles.len(), 6);
+    assert_eq!(areas(&mesh), ([0.0, 0.0, 14.0], 14.0));
+    let mesh = read(&flat, "8 7 6 5 4 3 2 1").unwrap();
+    assert_eq!(areas(&mesh), ([0.0, 0.0, -14.0], 14.0));
+    let upright = u.map(|[x, y]| [x, 5.0, y]);
+    let mesh = read(&upright, "4 5 6 7 8 1 2 3").unwrap();
+    assert_eq!(areas(&mesh), ([0.0, -14.0, 0.0], 14.0));
+    // A square with a square hole, joined by a cut walked both ways.
+    let frame = [
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [4.0, 4.0, 0.0],
+        [0.0, 4.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 3.0, 0.0],
+        [3.0, 3.0, 0.0],
+        [3.0, 1.0, 0.0],
+    ];
+    let mesh = read(&frame, "1 2 3 4 1 5 6 7 8 5").unwrap();
+    assert_eq!(areas(&mesh), ([0.0, 0.0, 24.0], 24.0));
+    // Its sides cross, so it has no inside to fill.
+    let crossed = [
+        [0.0, 0.0, 0.0],
+        [4.0, 3.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+    ];
+    assert_eq!(
+        read(&crossed, "1 2 3 4").unwrap_err(),
+        "invalid obj, line 5: a face crosses itself"
+    );
 }

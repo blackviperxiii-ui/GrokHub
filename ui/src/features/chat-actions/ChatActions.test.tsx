@@ -3,7 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as appApi from "../../api";
 import * as api from "./api";
-import { ChatActionBar, ChatActionCard, NO_CHANGES, type ChatActionItem } from "./ChatActions";
+import { NO_CHANGES } from "./ChangesCard";
+import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./ChatActions";
 import {
   awaitReview,
   chatActionOf,
@@ -17,10 +18,20 @@ import {
 
 vi.mock("./api", () => ({
   chatTurnMark: vi.fn(),
-  chatTurnChanges: vi.fn(),
-  chatTurnDiff: vi.fn(),
+  chatRangeChanges: vi.fn(),
+  chatRangeDiff: vi.fn(),
+  chatTurnHunk: vi.fn(),
+  chatTurnUndoAll: vi.fn(),
+  chatRewindSteps: vi.fn(),
+  chatRewindRestore: vi.fn(),
   chatTurnUndo: vi.fn(),
   chatTurnKeep: vi.fn(),
+  chatConflicts: vi.fn(),
+  chatConflictPick: vi.fn(),
+  chatConflictResolved: vi.fn(),
+  chatRevertList: vi.fn(),
+  chatRevertPlan: vi.fn(),
+  chatRevertRun: vi.fn(),
 }));
 
 vi.mock("../../api", () => ({
@@ -61,8 +72,36 @@ const shipBase: appApi.ShipStatus = {
   shipped: null,
 };
 
+function shipPlan(action: appApi.CodeShipAction, over: Partial<appApi.CodeShipPlan> = {}): appApi.CodeShipPlan {
+  return {
+    action,
+    branch: "work/one",
+    command: action === "push" ? "git push origin abcdef0123:refs/heads/work/one" : "gh pr create --base beta",
+    blocked: null,
+    autoBase: "beta",
+    appMade: true,
+    prUrl: null,
+    skipsHook: false,
+    ...over,
+  };
+}
+
+const NONE: api.Conflicts = { operation: null, finish: null, files: [] };
+
+function inConflict(path: string, over: Partial<api.ConflictFile> = {}): api.ConflictFile {
+  return { path, holds: "markers", oursDeleted: false, theirsDeleted: false, blocked: null, ...over };
+}
+
+function merge(...files: api.ConflictFile[]): api.Conflicts {
+  return { operation: "merge", finish: "git merge --continue", files };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(api.chatConflicts).mockReset().mockResolvedValue(NONE);
+  vi.mocked(appApi.codeShipPlan)
+    .mockReset()
+    .mockImplementation((action) => Promise.resolve(shipPlan(action)));
 });
 
 afterEach(() => {
@@ -82,11 +121,15 @@ function queue(extra: Partial<appApi.Queue> = {}): appApi.Queue {
 }
 
 describe("chatActionOf", () => {
-  it("takes only the four words typed alone", () => {
+  it("takes only the four words and /diff, /commit aliases typed alone", () => {
     expect(chatActionOf("/changes")).toBe("changes");
+    expect(chatActionOf("/diff")).toBe("changes");
     expect(chatActionOf("  /review ")).toBe("review");
     expect(chatActionOf("/test")).toBe("test");
     expect(chatActionOf("/ship")).toBe("ship");
+    expect(chatActionOf("/commit")).toBe("ship");
+    expect(chatActionOf("/diff src/app.rs")).toBeNull();
+    expect(chatActionOf("/commit -m hi")).toBeNull();
     expect(chatActionOf("/test src/app.rs")).toBeNull();
     expect(chatActionOf("/shipit")).toBeNull();
     expect(chatActionOf("ship")).toBeNull();
@@ -135,7 +178,7 @@ describe("fix prompts", () => {
 describe("ChatActionBar", () => {
   it("offers the four actions and runs the one pressed", async () => {
     const onRun = vi.fn();
-    render(<ChatActionBar busy={false} onRun={onRun} />);
+    render(<ChatActionBar conversationId={CHAT} busy={false} onRun={onRun} />);
     for (const label of ["Changes", "Review", "Test", "Ship"]) {
       expect(screen.getByRole("button", { name: label })).toBeEnabled();
     }
@@ -143,15 +186,32 @@ describe("ChatActionBar", () => {
     expect(onRun).toHaveBeenCalledWith("test");
   });
 
+  it("counts the files in conflict on Ship, and reads them again after a reply", async () => {
+    vi.mocked(api.chatConflicts).mockResolvedValueOnce(merge(inConflict("a.txt"), inConflict("b.txt")));
+    const { rerender } = render(<ChatActionBar conversationId={CHAT} busy={false} onRun={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Ship 2 conflicts" })).toBeInTheDocument();
+    rerender(<ChatActionBar conversationId={CHAT} busy onRun={vi.fn()} />);
+    rerender(<ChatActionBar conversationId={CHAT} busy={false} onRun={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Ship" })).toBeInTheDocument();
+    expect(api.chatConflicts).toHaveBeenCalledTimes(2);
+  });
+
   it("waits while a reply runs", () => {
-    render(<ChatActionBar busy onRun={vi.fn()} />);
+    render(<ChatActionBar conversationId={CHAT} busy onRun={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Ship" })).toBeDisabled();
+  });
+
+  it("offers Changes without git-only Ship when the project is not a git repo", () => {
+    render(<ChatActionBar conversationId={CHAT} busy={false} isRepo={false} onRun={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Changes" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Ship" })).toBeNull();
+    expect(api.chatConflicts).not.toHaveBeenCalled();
   });
 });
 
 describe("Changes", () => {
   it("lists the files the turn changed and undoes one only after a yes", async () => {
-    vi.mocked(api.chatTurnChanges)
+    vi.mocked(api.chatRangeChanges)
       .mockResolvedValueOnce({ files: [{ path: "src/app.rs", status: "modified", staged: false }], more: false, base: null })
       .mockResolvedValueOnce({ files: [], more: false, base: null });
     vi.mocked(api.chatTurnUndo).mockResolvedValue();
@@ -167,25 +227,25 @@ describe("Changes", () => {
   });
 
   it("shows a file's diff on request", async () => {
-    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+    vi.mocked(api.chatRangeChanges).mockResolvedValue({
       files: [{ path: "a.txt", status: "modified", staged: false }],
       more: false,
       base: null,
     });
-    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     render(<ChatActionCard item={card("changes")} />);
     await userEvent.click(await screen.findByRole("button", { name: "Show" }));
-    expect(api.chatTurnDiff).toHaveBeenCalledWith(CHAT, "a.txt");
+    expect(api.chatRangeDiff).toHaveBeenCalledWith(CHAT, "a.txt", "turn");
     expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
   });
 
   it("drops a file's shown diff once it is kept", async () => {
-    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+    vi.mocked(api.chatRangeChanges).mockResolvedValue({
       files: [{ path: "a.txt", status: "modified", staged: false }],
       more: false,
       base: null,
     });
-    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     vi.mocked(api.chatTurnKeep).mockResolvedValue();
     render(<ChatActionCard item={card("changes")} />);
     await userEvent.click(await screen.findByRole("button", { name: "Show" }));
@@ -477,5 +537,189 @@ describe("Ship", () => {
     expect(await screen.findByText("Nothing to commit.")).toBeInTheDocument();
     expect(screen.getAllByRole("group", { name: "Ship" })).toHaveLength(1);
     expect(appApi.shipStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("says why a push and a pull request won't run before either is clicked", async () => {
+    const dirty = "Files changed since the commit. Commit them, or put them back, before a push.";
+    const first = "Push the commit first: the pull request is opened for it.";
+    vi.mocked(appApi.shipStatus).mockResolvedValue({ ...shipBase, shipped: "abcdef0123" });
+    vi.mocked(appApi.codeShipPlan).mockImplementation((action) =>
+      Promise.resolve(shipPlan(action, { blocked: action === "push" ? dirty : first })),
+    );
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByText(`Push: ${dirty}`)).toBeInTheDocument();
+    expect(screen.getByText(`Open PR: ${first}`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Push" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Open PR" })).toBeDisabled();
+    expect(appApi.codeShipRun).not.toHaveBeenCalled();
+  });
+
+  it("says a reason both share once", async () => {
+    const why = "main is the main or default branch. The app never pushes to it; make a branch first.";
+    vi.mocked(appApi.shipStatus).mockResolvedValue({ ...shipBase, shipped: "abcdef0123" });
+    vi.mocked(appApi.codeShipPlan).mockImplementation((action) => Promise.resolve(shipPlan(action, { blocked: why })));
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByText(why)).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("shows a protected branch and a missing review together, with the way out", async () => {
+    const protectedBranch = "main is the main or default branch. The app never commits to it; make a branch first.";
+    vi.mocked(appApi.shipStatus).mockResolvedValue({
+      ...shipBase,
+      blocked: [protectedBranch, "The change has not been reviewed."],
+      checks: { ...shipBase.checks!, branch: "main", newBranch: true },
+      commit: { ...shipBase.commit!, confirm: null },
+    });
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByText(protectedBranch)).toBeInTheDocument();
+    expect(screen.getByText("The change has not been reviewed.")).toBeInTheDocument();
+    expect(screen.getByLabelText("New branch name")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Commit" })).toBeNull();
+  });
+
+  it("shows a block that appears between the read and the click, and asks nothing", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue({ ...shipBase, shipped: "abcdef0123" });
+    render(<ChatActionCard item={card("ship")} />);
+    const push = await screen.findByRole("button", { name: "Push" });
+    vi.mocked(appApi.codeShipPlan).mockResolvedValue(shipPlan("push", { blocked: "HEAD moved." }));
+    await userEvent.click(push);
+    expect(await screen.findByText("Push: HEAD moved.")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Push work/one?" })).toBeNull();
+  });
+});
+
+describe("Conflicts on Ship", () => {
+  const busyMerge: appApi.ShipStatus = {
+    ...shipBase,
+    blocked: ["The project is in the middle of a merge or rebase."],
+    commit: { ...shipBase.commit!, confirm: null },
+  };
+
+  it("takes the badge off the Ship button once the card settles the last file", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
+    const one = merge(inConflict("a.txt", { holds: "ours" }));
+    vi.mocked(api.chatConflicts).mockResolvedValueOnce(one).mockResolvedValueOnce(one).mockResolvedValue(merge());
+    vi.mocked(api.chatConflictResolved).mockResolvedValue(merge());
+    render(
+      <>
+        <ChatActionBar conversationId={CHAT} busy={false} onRun={vi.fn()} />
+        <ChatActionCard item={card("ship")} />
+      </>,
+    );
+    expect(await screen.findByRole("button", { name: "Ship 1 conflict" })).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "Mark a.txt resolved" }));
+    expect(await screen.findByRole("button", { name: "Ship" })).toBeInTheDocument();
+  });
+
+  it("picks a side with one click, then marks the file resolved", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
+    vi.mocked(api.chatConflicts).mockResolvedValueOnce(merge(inConflict("a.txt")));
+    vi.mocked(api.chatConflictPick).mockResolvedValue({
+      conflicts: merge(inConflict("a.txt", { holds: "theirs" })),
+      kept: null,
+    });
+    vi.mocked(api.chatConflictResolved).mockResolvedValue(merge());
+    vi.mocked(api.chatConflicts).mockResolvedValue(merge());
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByText("1 conflict")).toBeInTheDocument();
+    // Markers are still in the file, so it can't be marked yet.
+    expect(screen.getByRole("button", { name: "Mark a.txt resolved" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Manual" })).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.click(screen.getByRole("button", { name: "Theirs" }));
+    expect(api.chatConflictPick).toHaveBeenCalledWith(CHAT, "a.txt", "theirs");
+    expect(await screen.findByText("holds theirs")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Not now" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Mark a.txt resolved" }));
+    expect(api.chatConflictResolved).toHaveBeenCalledWith(CHAT, "a.txt");
+    expect(await screen.findByText("git merge --continue")).toBeInTheDocument();
+    expect(screen.queryByText("1 conflict")).toBeNull();
+  });
+
+  it("names a deleted side and says where hand edits were kept", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
+    const file = inConflict("a.txt", { holds: "edited", theirsDeleted: true });
+    vi.mocked(api.chatConflicts).mockResolvedValue({ ...merge(file), operation: "rebase" });
+    vi.mocked(api.chatConflictPick).mockResolvedValue({ conflicts: merge(file), kept: "/data/code-undone/1" });
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByText(/Ours is the branch you are rebasing onto/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mark a.txt resolved" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Theirs (deleted)" }));
+    expect(await screen.findByText("Your edited version is kept in /data/code-undone/1.")).toBeInTheDocument();
+  });
+
+  it("waits while a reply runs", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
+    vi.mocked(api.chatConflicts).mockResolvedValue(merge(inConflict("a.txt", { holds: "ours" })));
+    render(<ChatActionCard item={card("ship")} busy />);
+    expect(await screen.findByRole("button", { name: "Ours" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Mark a.txt resolved" })).toBeDisabled();
+  });
+});
+
+describe("Revert on Ship", () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  const plan: api.RevertPlan = {
+    sha: SHA,
+    short: "0123456",
+    subject: "Break the greeting",
+    branch: "work/one",
+    revertCommand: `git revert --no-edit ${SHA}`,
+    pushCommand: "git push --porcelain origin HEAD:refs/heads/work/one",
+    backup: "nyx-backup/work/one-abcdef012345",
+    blocked: null,
+  };
+
+  async function open() {
+    vi.mocked(appApi.shipStatus).mockResolvedValue({ ...shipBase, commit: null });
+    vi.mocked(api.chatRevertList).mockResolvedValue([
+      { sha: SHA, short: "0123456", subject: "Break the greeting", merge: false },
+      { sha: "f".repeat(40), short: "fffffff", subject: "Merge side", merge: true },
+    ]);
+    render(<ChatActionCard item={card("ship")} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Revert a commit" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Revert 0123456" }));
+  }
+
+  it("runs only after a yes that names both commands and the backup", async () => {
+    vi.mocked(api.chatRevertPlan).mockResolvedValue(plan);
+    vi.mocked(api.chatRevertRun).mockResolvedValue({
+      commit: "abc1234",
+      backup: plan.backup,
+      summary: "Reverted 0123456 as new commit abc1234. Pushed work/one to origin.",
+      output: "",
+    });
+    await open();
+    expect(api.chatRevertPlan).toHaveBeenCalledWith(CHAT, SHA);
+    const ask = await screen.findByRole("group", { name: "Revert “Break the greeting” on work/one?" });
+    expect(ask).toHaveTextContent(plan.revertCommand);
+    expect(ask).toHaveTextContent(plan.pushCommand!);
+    expect(ask).toHaveTextContent("kept as nyx-backup/work/one-abcdef012345");
+    expect(api.chatRevertRun).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Revert fffffff" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Revert" }));
+    expect(api.chatRevertRun).toHaveBeenCalledWith(CHAT, plan);
+    expect(
+      await screen.findByText(
+        "Reverted 0123456 as new commit abc1234. Pushed work/one to origin. The branch from before is kept as nyx-backup/work/one-abcdef012345.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says when the revert stays on this computer", async () => {
+    vi.mocked(api.chatRevertPlan).mockResolvedValue({ ...plan, pushCommand: null });
+    await open();
+    expect(await screen.findByText(/It isn't pushed, because this branch has other commits/)).toBeInTheDocument();
+  });
+
+  it("shows why it is blocked and offers no yes", async () => {
+    const why = "Commit or stash your changes first; a revert needs a clean working tree.";
+    vi.mocked(api.chatRevertPlan).mockResolvedValue({ ...plan, blocked: why });
+    await open();
+    expect(await screen.findByText(why)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Revert" })).toBeNull();
   });
 });

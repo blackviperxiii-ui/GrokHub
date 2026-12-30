@@ -28,8 +28,10 @@ export function scrubHeld(items: Item[], value: string): Item[] {
         break;
       case "tool": {
         const [title, status, detail] = [clean(item.title), clean(item.status), clean(item.detail)];
-        if (title !== item.title || status !== item.status || detail !== item.detail) {
-          next = { ...item, title, status, detail };
+        const args = item.args && clean(item.args);
+        const live = item.live && clean(item.live);
+        if (title !== item.title || status !== item.status || detail !== item.detail || args !== item.args || live !== item.live) {
+          next = { ...item, title, status, detail, ...(args ? { args } : {}), ...(live ? { live } : {}) };
         }
         break;
       }

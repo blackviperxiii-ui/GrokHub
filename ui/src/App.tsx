@@ -1,5 +1,16 @@
 import { viewingReply, shouldNotifyReplyFinished } from "./features/chat/replyNotifications";
-import { Activity, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { openProjectPicker } from "./features/projects/ProjectChip";
@@ -7,6 +18,10 @@ import { keyLabel } from "./features/rail/keyLabel";
 import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
+import { answerPlanNudge, type PlanNudge } from "./features/plan-notice/api";
+import { FREE_CLOUD_QUESTION, useFreeCloudNotice } from "./features/free-cloud/useFreeCloudNotice";
+import { announceProviders } from "./features/openrouter/providersChanged";
+import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
 import {
   CORE_ONLY,
   getCapabilities,
@@ -38,6 +53,7 @@ import {
   type Profile,
   type RemoteAlert,
   type SkillInstallPreview,
+  setFreeCloud,
 } from "./api";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
 import { onGameCompanionNotice } from "./gameSession";
@@ -50,9 +66,14 @@ import {
   type ActivityItem,
 } from "./activity";
 import { ActivityDock } from "./ActivityDock";
+import { onCreativePicture } from "./features/creative-moments/api";
+import { CreativeMomentsPrompt } from "./features/creative-moments/CreativeMoments";
+import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
+import { printLabChat } from "./features/print-lab/chatStore";
+import { listenToPrintLab } from "./features/print-lab/printLabEvents";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -60,6 +81,8 @@ import {
   markRead,
   NO_NOTICES,
   pushNotice,
+  removeNotice,
+  pushToastOnly,
   spendAction,
   type Notice,
   type NoticeAction,
@@ -113,10 +136,11 @@ import {
 import { AutoNote, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
-import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
+import { CloseDirtyPrompt } from "./features/unsaved/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
 import { retryableLazy } from "./features/page-boundary/retryableLazy";
+import { focusHomeAnchor, routeHomeDeepLink, type HomeDeepLink } from "./features/home-links/homeDeepLink";
 
 const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
@@ -185,10 +209,10 @@ export function App() {
     dockView: View;
     opened: ReadonlySet<View>;
   }>(() => ({
-    view: "chat",
-    before: "chat",
+    view: "home",
+    before: "home",
     dockView: "chat",
-    opened: new Set(["chat"]),
+    opened: new Set(["home"]),
   }));
   const view = nav.view;
   const before = nav.before;
@@ -219,6 +243,7 @@ export function App() {
   const [printLabJump, setPrintLabJump] = useState<{
     tab: "viewport" | "printers";
     modelPath?: string;
+    libraryModel?: string;
     n: number;
   }>({ tab: "viewport", n: 0 });
   const openPrintLab = useCallback(
@@ -280,6 +305,9 @@ export function App() {
   // Which work card each chat works, from the Workboard's last load.
   const [cardChats, setCardChats] = useState<Record<string, string>>({});
   const [openCard, setOpenCard] = useState<{ id: string; n: number }>();
+  const [pulseFocus, setPulseFocus] = useState<{ id: string; n: number }>();
+  const stopAnchor = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopAnchor.current?.(), []);
   const [desktopOn, setDesktopOn] = useState(false);
   /** The rail's avatar; null until read, or when it can't be. */
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -312,7 +340,8 @@ export function App() {
   const chatShown = dockOn
     ? isDockable(view) && syncedDockLayout.panes.some((pane) => pane.tabs[pane.active] === "chat")
     : view === "chat";
-  const viewedChat = chatShown ? chatSession : undefined;
+  const drawerChat = useSyncExternalStore(printLabChat.subscribe, printLabChat.shownChat);
+  const viewedChat = chatShown ? chatSession : view === "print-lab" ? drawerChat : undefined;
   const viewedChatRef = useRef<string | undefined>(undefined);
   const remoteRef = useRef(Boolean(caps.remote));
   useLayoutEffect(() => {
@@ -332,9 +361,30 @@ export function App() {
   const [memoryRestored, setMemoryRestored] = useState<{ notes: MemoryNotes; n: number } | null>(null);
   const barAway = useHidingBar(palette !== false || (canHalt && recLive));
   useOverscroll();
-  const notify = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => {
-    setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
-  }, []);
+  const homeUndoRef = useRef<Map<string, () => void>>(new Map());
+  const homeUndoSeqRef = useRef(0);
+  const notify = useCallback(
+    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
+      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs));
+    },
+    [],
+  );
+  usePlanNotice(
+    inShell() && !caps.remote,
+    useCallback((nudge: PlanNudge) => {
+      const details: NoticeAction = { kind: "planDetails", label: nudge.primary };
+      const mute: NoticeAction = { kind: "planMute", label: nudge.secondary };
+      setNotices((now) => pushNotice(now, "info", nudge.title, Date.now(), details, "Your plan", undefined, mute));
+    }, []),
+  );
+  useFreeCloudNotice(
+    inShell() && !caps.remote,
+    useCallback(() => {
+      const yes: NoticeAction = { kind: "freeCloudYes", label: "Yes" };
+      const no: NoticeAction = { kind: "freeCloudNo", label: "No" };
+      setNotices((now) => pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), yes, "AI models", undefined, no));
+    }, []),
+  );
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
     (kind: NoticeKind, conversationId: string, words: (name: string) => string, label: string) => {
@@ -460,8 +510,11 @@ export function App() {
   // The palette's Sign in row follows the key and the Grok sign-in, which
   // Settings may have added.
   useEffect(() => {
-    if (palette === "all") getSettings().then((s) => setSignedOut(!s.hasApiKey && !s.signedIn), () => {});
+    if (palette === "all") getSettings().then((s) => setSignedOut(!s.hasApiKey && !s.signedIn && !s.providerReady), () => {});
   }, [palette]);
+  // Print Lab hears nothing while its page is hidden, so its events are kept here.
+  const printLabHere = inShell() && caps.printLab && !caps.remote;
+  useEffect(() => (printLabHere ? listenToPrintLab() : undefined), [printLabHere]);
   // The Activity Dock follows every chat turn, whichever view is open.
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -598,6 +651,16 @@ export function App() {
       stop?.();
     };
   }, [notify]);
+  // A Creative Moments picture landed in a chat that isn't on screen.
+  useEffect(
+    () =>
+      onCreativePicture(({ conversationId: id }) => {
+        if (remoteRef.current || viewedChatRef.current === id) return;
+        const action: NoticeAction = { kind: "chat", label: "Open picture", id };
+        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments");
+      }),
+    [notify],
+  );
   // A game launch companion ping went out: the bell keeps the same line.
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -781,6 +844,12 @@ export function App() {
     setView("chat");
   }
 
+  /** Resume on Workboard or Home: the resume block goes once, as the resume turn's input. */
+  function sendResumed({ prompt, conversationId }: { prompt: string; conversationId: string }) {
+    setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, send: true, conversationId }));
+    setView("chat");
+  }
+
   /** Queue → Run: Chat opens in the job's chat and sends its prompt as a
    * normal turn (the cabin's `start_queued_job`). */
   function runQueued(prompt: string, threadId: string) {
@@ -816,6 +885,12 @@ export function App() {
   /** A saved chat, opened in Chat as History opens one. The web app has no
    * History, so there it switches to the browser's own chat. */
   function openSaved(id: string) {
+    // Chat can't draw a turn it didn't start, and an approval may wait in this one.
+    if (printLabChat.owns(id)) {
+      printLabChat.setOpen(true);
+      setView("print-lab");
+      return;
+    }
     if (caps.remote) setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: id }));
     else setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
     setView("chat");
@@ -831,14 +906,44 @@ export function App() {
       setView("settings");
     }
   }
+  function openHomeLink(link: HomeDeepLink) {
+    stopAnchor.current?.();
+    stopAnchor.current = null;
+    setPulseFocus(undefined);
+    routeHomeDeepLink(link, {
+      openView,
+      openSaved,
+      newChat,
+      focusPulse: (id) => setPulseFocus((now) => ({ id, n: (now?.n ?? 0) + 1 })),
+      openPrintLab,
+      openWorkboard: (id) => setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 })),
+      openSettings: (section, targetText) => run({ kind: "settings", section, targetText }),
+      focusAnchor: (tab, id) => {
+        // Wait for the destination to render before looking for its item.
+        const timer = window.setTimeout(() => {
+          stopAnchor.current = focusHomeAnchor(tab, id);
+        }, 0);
+        stopAnchor.current = () => window.clearTimeout(timer);
+      },
+    });
+  }
+
   /** A Pulse model card's Open in Settings: Local AI, on that model. */
   function openModel(id: string) {
     setGoTo((now) => ({ section: "localAi", n: (now?.n ?? 0) + 1, model: id }));
     setView("settings");
   }
-  function noticeAction(picked: Notice) {
-    const action = picked.action;
-    if (!action) return;
+  function answerPlan(picked: Notice, primary: boolean) {
+    setNotices((now) => removeNotice(now, picked.id));
+    // A lost answer is harmless: the shell already waits 30 days to ask again.
+    answerPlanNudge(primary).catch(() => {});
+  }
+  function clearBell() {
+    const asked = notices.items.find((n) => n.decline?.kind === "planMute");
+    if (asked) answerPlan(asked, false);
+    setNotices(clearNotices);
+  }
+  function noticeAction(picked: Notice, action: NoticeAction) {
     setNotices((now) => spendAction(now, picked.id));
     if (action.kind === "draft") ask(action.text);
     else if (action.kind === "chat") {
@@ -847,6 +952,24 @@ export function App() {
     }
     else if (action.kind === "automations") setView("automations");
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
+    else if (action.kind === "planDetails") {
+      answerPlan(picked, true);
+      run({ kind: "settings", section: "account", targetText: "Your plan" });
+    }
+    else if (action.kind === "planMute") answerPlan(picked, false);
+    else if (action.kind === "freeCloudYes" || action.kind === "freeCloudNo") {
+      setNotices((now) => removeNotice(now, picked.id));
+      setFreeCloud(action.kind === "freeCloudYes").then(announceProviders, (err) =>
+        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models"),
+      );
+    }
+    else if (action.kind === "undoHomeTriage") {
+      const undo = homeUndoRef.current.get(action.id);
+      if (undo) {
+        homeUndoRef.current.delete(action.id);
+        undo();
+      }
+    }
     else if (action.kind === "undoForget") {
       undoForgetMemoryRow(action.id).then(
         (restored) => {
@@ -953,8 +1076,11 @@ export function App() {
               remote={Boolean(caps.remote)}
               onOpen={openView}
               onOpenChat={openSaved}
+              onDeepLink={openHomeLink}
+              printLab={Boolean(caps.printLab && !caps.remote)}
               onAsk={ask}
               onAskNow={askNow}
+              onResumeRun={sendResumed}
               onSettings={(section, failure) => {
                 if (failure) notify("error", failure, undefined, "Home");
                 run({ kind: "settings", section });
@@ -963,6 +1089,17 @@ export function App() {
                 setChannelsFocus((n) => n + 1);
                 openView("connectors");
               }}
+              activity={Object.values(activity)}
+              onUndoToast={(message, onUndo, durationMs) => {
+                const id = `home:${++homeUndoSeqRef.current}`;
+                homeUndoRef.current.set(id, onUndo);
+                const undo: NoticeAction = { kind: "undoHomeTriage", label: "Undo", id };
+                setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
+              }}
+              onErrorToast={(message) => notify("error", message, undefined, "Home")}
+              onClickFailed={(message) =>
+                setNotices((now) => pushToastOnly(now, "error", message, Date.now(), undefined, "Home"))
+              }
             />
           </Page>
         ) : null;
@@ -982,10 +1119,19 @@ export function App() {
         return opened.has("pulse") && caps.pulse ? (
           <Page key="pulse" shown={shown}>
             <Pulse
+              focus={pulseFocus}
               onRun={ask}
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
               onOpenPersonal={() => setView("memory")}
               onOpenModel={caps.localAi ? openModel : undefined}
+              onOpenPrintLab={
+                caps.printLab && !caps.remote
+                  ? (libraryModel) => {
+                      setPrintLabJump((now) => ({ tab: "viewport", libraryModel, n: now.n + 1 }));
+                      setView("print-lab");
+                    }
+                  : undefined
+              }
               remote={Boolean(caps.remote)}
             />
           </Page>
@@ -1003,11 +1149,7 @@ export function App() {
                 openSaved(id);
                 setView("chat");
               }}
-              onResume={({ prompt, conversationId }) => {
-                // The resume block goes once, as the resume turn's input.
-                setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, send: true, conversationId }));
-                setView("chat");
-              }}
+              onResume={sendResumed}
             />
           </Page>
         ) : null;
@@ -1113,6 +1255,8 @@ export function App() {
               key={printLabJump.n}
               startTab={printLabJump.tab}
               importPath={printLabJump.modelPath}
+              initialModel={printLabJump.libraryModel}
+              onOpenChat={openSaved}
             />
           </Page>
         ) : null;
@@ -1191,7 +1335,7 @@ export function App() {
           {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
           <ActivityDock
             items={Object.values(activity)}
-            onOpenChat={() => setView("chat")}
+            onOpenChat={(chat) => (printLabChat.owns(chat) ? openSaved(chat) : setView("chat"))}
             onOpenAutomations={() => setView("automations")}
             cardFor={(chat) => cardChats[chat]}
             onOpenCard={(id) => {
@@ -1232,7 +1376,7 @@ export function App() {
           <NoticeBell
             notices={notices}
             onOpen={() => setNotices(markRead)}
-            onClear={() => setNotices(clearNotices)}
+            onClear={clearBell}
             onAction={noticeAction}
           />
           <button
@@ -1370,7 +1514,13 @@ export function App() {
         />
       )}
       <CloseDirtyPrompt />
-      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
+      {!caps.remote && (
+        <>
+          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
+          <CreativeMomentsPrompt suppressed={modalOpen} />
+        </>
+      )}
+      <ToastStack notices={notices} onAction={(n) => n.action && noticeAction(n, n.action)} suppressed={modalOpen} />
     </div>
   );
 }

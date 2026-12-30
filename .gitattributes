@@ -3,6 +3,9 @@
 # it LF everywhere so both builds send the same prompt bytes.
 crates/nyx-agent/src/prompt_template.md text eol=lf
 
+# The built-in chat skills ship the same way, each under a byte limit.
+crates/nyx-agent/assets/chat-skills/** text eol=lf
+
 # The signed test catalog: its signature covers these exact bytes.
 crates/nyx-core/data/test_catalog/** -text
 

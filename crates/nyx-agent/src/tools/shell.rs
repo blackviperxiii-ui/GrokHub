@@ -3,19 +3,25 @@
 //! `run_terminal_command`. Bash on Unix, PowerShell on Windows.
 //! The child is its own process group or job so a stop kills the whole tree.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use super::term_text::{settle_overwrites, Live, LiveChunk, Waiting};
 use super::ToolOutput;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
 const MARKER: &str = "\n\n... (output truncated) ...\n\n";
 const POLL: Duration = Duration::from_millis(20);
+/// How long a command that is told to stop gets to end by itself.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// The size a command's terminal says it has.
+const PTY_COLS: u16 = 120;
+const PTY_ROWS: u16 = 40;
 
 pub fn schema() -> Value {
     let description = if super::registry::bound_chat_only() {
@@ -32,12 +38,112 @@ pub fn schema() -> Value {
             "properties": {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
-                "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."}
+                "is_background": {"type": "boolean", "description": "Return a task id immediately. Read it with get_command_or_subagent_output."},
+                "working_directory": {"type": "string", "description": "Folder to run in, instead of cd. Default: workspace."},
+                "pty": {"type": "boolean", "description": "Run in a terminal, for programs that need one. No input."}
             },
             "required": ["command"],
             "additionalProperties": false
         }
     })
+}
+
+/// The folder `args` ask to run in, when they name one: absolute, under `~`,
+/// or relative to `workspace`. Any folder on the computer is fine.
+pub(crate) fn working_dir(workspace: &Path, args: &Value) -> Result<Option<PathBuf>, String> {
+    let raw = match args.get("working_directory") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(raw)) => raw.trim(),
+        Some(_) => return Err("working_directory must be a folder path. Nothing ran.".into()),
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let path = crate::harness::backup::resolve_path(raw, Some(workspace));
+    match path.canonicalize() {
+        Ok(path) if path.is_dir() => Ok(Some(path)),
+        Ok(_) => Err(format!(
+            "working_directory `{raw}` is a file, not a folder. Nothing ran."
+        )),
+        Err(err) => Err(format!(
+            "working_directory `{raw}` can't be opened: {err}. Nothing ran."
+        )),
+    }
+}
+
+/// `args`' command as one line that also says where it runs (`cd '<folder>'
+/// && <command>`), so a check that reads commands sees a
+/// `working_directory` the way it sees a typed `cd`.
+pub fn command_with_dir(args: &Value) -> Option<String> {
+    let command = args.get("command")?.as_str()?;
+    let dir = args
+        .get("working_directory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty());
+    let Some(dir) = dir else {
+        return Some(command.to_string());
+    };
+    // `~` only means the home folder outside the quotes.
+    let (home, rest) = match dir.strip_prefix('~') {
+        Some("") => ("~", ""),
+        Some(rest) if rest.starts_with(['/', '\\']) => ("~/", &rest[1..]),
+        _ => ("", dir),
+    };
+    let quoted = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("'{}'", rest.replace('\'', "'\\''"))
+    };
+    Some(format!("cd {home}{quoted} && {command}"))
+}
+
+/// `call` without a `working_directory` that is the workspace itself, so
+/// the checks see a plain command and not a move to another folder.
+pub(crate) fn drop_workspace_dir(
+    workspace: &Path,
+    call: &crate::FunctionCall,
+) -> crate::FunctionCall {
+    let mut call = call.clone();
+    if call.name != "run_terminal_command" {
+        return call;
+    }
+    let Ok(Value::Object(mut args)) = serde_json::from_str(&call.arguments) else {
+        return call;
+    };
+    let here = args.contains_key("working_directory")
+        && match working_dir(workspace, &Value::Object(args.clone())) {
+            Ok(None) => true,
+            Ok(Some(dir)) => workspace.canonicalize().is_ok_and(|ws| ws == dir),
+            Err(_) => false,
+        };
+    if here {
+        args.remove("working_directory");
+        call.arguments = Value::Object(args).to_string();
+    }
+    call
+}
+
+fn wants_pty(args: &Value) -> bool {
+    args.get("pty").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// How a command is started, in the foreground or the background.
+pub(crate) struct Launch<'a> {
+    pub cwd: &'a Path,
+    pub command: &'a str,
+    /// Give it a terminal in place of plain pipes.
+    pub pty: bool,
+}
+
+impl<'a> Launch<'a> {
+    pub(crate) fn new(cwd: &'a Path, command: &'a str, args: &Value) -> Self {
+        Self {
+            cwd,
+            command,
+            pty: wants_pty(args),
+        }
+    }
 }
 
 /// Linux and macOS pass the command as one argument to bash, and the kernel
@@ -62,7 +168,7 @@ pub(crate) fn too_long(command: &str) -> Option<String> {
 
 /// Tools a model sometimes types into the shell as if they were programs
 /// (`bash: web_search: command not found`, then the same call twice more).
-const TOOLS_NOT_COMMANDS: [&str; 7] = [
+const TOOLS_NOT_COMMANDS: [&str; 11] = [
     "web_search",
     "web_fetch",
     "report_findings",
@@ -70,6 +176,10 @@ const TOOLS_NOT_COMMANDS: [&str; 7] = [
     "tool_search",
     "load_tool_schema",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
 ];
 
 /// A plain answer for a command that runs one of the cabin's own tool names
@@ -383,7 +493,7 @@ fn is_http_url(arg: &str) -> bool {
 /// [`run_adoptable`] with no chat and nothing to adopt a slow command, for tests.
 #[cfg(test)]
 pub fn run(workspace: &Path, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
-    run_adoptable(workspace, None, args, stop, None)
+    run_adoptable(workspace, None, args, (stop, &|| false), None, None)
 }
 
 /// What [`run_adoptable`] hands a command that outlived its timeout to: the
@@ -393,19 +503,47 @@ pub fn run(workspace: &Path, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutpu
 /// before.
 pub(crate) type Adopt<'a> = Handover<'a>;
 
+/// Whether to stop the command, and whether everything was halted, which
+/// ends it at once with no time to clean up.
+pub(crate) type StopChecks<'a> = (&'a dyn Fn() -> bool, &'a dyn Fn() -> bool);
+
 /// Where an adopted command's later output goes: its background task.
 pub(crate) type Feed = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// [`run`], with a command that outlives its timeout handed to `adopt` in
 /// place of being killed. The answer then holds the output so far and the
 /// background task's id. `session` is the chat, whose held secrets stay out
-/// of a long output's saved copy.
+/// of a long output's saved copy. `live` gets the output in chunks while the
+/// command runs, on the calling thread.
 pub(crate) fn run_adoptable(
     workspace: &Path,
     session: Option<&str>,
     args: &Value,
-    stop: &dyn Fn() -> bool,
+    stop: StopChecks<'_>,
     adopt: Option<Adopt<'_>>,
+    live: Option<&dyn Fn(LiveChunk)>,
+) -> ToolOutput {
+    run_limited(
+        workspace,
+        session,
+        args,
+        timeout_ms(args),
+        stop,
+        adopt,
+        live,
+    )
+}
+
+/// [`run_adoptable`] with a time limit the app chose, which may be longer
+/// than the one a model can ask for.
+pub(crate) fn run_limited(
+    workspace: &Path,
+    session: Option<&str>,
+    args: &Value,
+    timeout_ms: u64,
+    stop: StopChecks<'_>,
+    adopt: Option<Adopt<'_>>,
+    live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
     let command = args
         .get("command")
@@ -425,26 +563,41 @@ pub(crate) fn run_adoptable(
     if let Some(why) = too_long(&command) {
         return ToolOutput::err(why);
     }
-    let timeout_ms = timeout_ms(args);
     let cwd = match workspace.canonicalize() {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(super::workspace_unavailable_error(workspace, &err)),
+    };
+    let run_in = match working_dir(&cwd, args) {
+        Ok(dir) => dir.unwrap_or_else(|| cwd.clone()),
+        Err(why) => return ToolOutput::err(why),
     };
     // Snapshot the whole workspace before any command that isn't a plain
     // read, so `/rewind step` can undo whatever it did to the tree.
     crate::file_checkpoint::before_shell(&cwd, &command);
     // Long output is cut here, where the workspace is known, and saved whole
     // first.
-    let result = spawn_and_wait(&cwd, &command, timeout_ms, stop, adopt).map(|mut output| {
+    OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
+    let launch = Launch::new(&run_in, &command, args);
+    let result = spawn_and_wait(&launch, timeout_ms, stop, adopt, Live::new(live));
+    let incomplete = OUTPUT_INCOMPLETE.with(|flag| flag.replace(false));
+    let result = result.map(|mut output| {
         let keep = super::spool::Keep {
             workspace: &cwd,
             session,
             outside: false,
         };
-        output.text = cap_output(&output.text, Some(&keep));
+        output.text = if incomplete {
+            let mut text = cap_output(&output.text, None);
+            text.push_str(
+                "\n(part of this output could not be saved to disk; only its beginning and end are shown)",
+            );
+            text
+        } else {
+            cap_output(&output.text, Some(&keep))
+        };
         output
     });
-    let note = crate::package_age::lockfile_hint(&command, &cwd);
+    let note = crate::package_age::lockfile_hint(&command, &run_in);
     match (result, note) {
         (Ok(mut output), Some(note)) => {
             output.text = format!("{}\n{note}", output.text);
@@ -577,6 +730,18 @@ struct CapBuf {
     /// Set once the command was handed to a background task: what arrives
     /// from then on goes there.
     forward: Option<Feed>,
+    /// What arrives also waits here to be shown while the command runs.
+    live: Option<Arc<Waiting>>,
+    /// Keep every byte of a long stream in a temporary file while it runs.
+    keep_full: bool,
+    capture: Option<super::spool::Capture>,
+    capture_failed: bool,
+}
+
+thread_local! {
+    /// Set when the command on this thread lost part of its output because
+    /// the temporary file could not be written or read.
+    static OUTPUT_INCOMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl CapBuf {
@@ -589,6 +754,40 @@ impl CapBuf {
             overflow: false,
             dropped: 0,
             forward: None,
+            live: None,
+            keep_full: false,
+            capture: None,
+            capture_failed: false,
+        }
+    }
+
+    fn full(live: Option<Arc<Waiting>>) -> Self {
+        Self {
+            live,
+            keep_full: true,
+            ..Self::new()
+        }
+    }
+
+    fn record(&mut self, data: &[u8]) {
+        if !self.keep_full || self.capture_failed {
+            return;
+        }
+        let result = if let Some(capture) = self.capture.as_mut() {
+            capture.write(data)
+        } else if self.head.len().saturating_add(data.len()) > Self::KEEP {
+            super::spool::Capture::create().and_then(|mut capture| {
+                capture.write(&self.head)?;
+                capture.write(data)?;
+                self.capture = Some(capture);
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.capture = None;
+            self.capture_failed = true;
         }
     }
 
@@ -597,6 +796,10 @@ impl CapBuf {
             forward(data);
             return;
         }
+        if let Some(live) = &self.live {
+            live.push(data);
+        }
+        self.record(data);
         if !self.overflow {
             let room = Self::KEEP.saturating_sub(self.head.len());
             let n = room.min(data.len());
@@ -621,8 +824,18 @@ impl CapBuf {
         }
     }
 
-    /// Head and tail, with a line between them saying how much fell out.
-    fn bytes(self) -> Vec<u8> {
+    /// The whole stream when it was kept on disk; otherwise head and tail,
+    /// with a line between them saying how much fell out.
+    fn bytes(mut self) -> Vec<u8> {
+        if let Some(capture) = self.capture.take() {
+            match capture.read() {
+                Ok(out) => return out,
+                Err(_) => self.capture_failed = true,
+            }
+        }
+        if self.capture_failed {
+            OUTPUT_INCOMPLETE.with(|flag| flag.set(true));
+        }
         let mut out = self.head;
         if self.dropped > 0 {
             out.extend_from_slice(
@@ -640,12 +853,17 @@ pub(crate) enum WaitPoll {
     Failed(String),
 }
 
+/// Asks a command's process tree to end, ends it by force after
+/// [`STOP_GRACE`], and says which of the two it took.
+pub(crate) type Stopper = Arc<dyn Fn() -> &'static str + Send + Sync>;
+
 /// A command in its own process group or job. Drop kills the tree unless disarmed.
 pub(crate) struct BgProc {
     pub stdout: Option<Box<dyn std::io::Read + Send>>,
     pub stderr: Option<Box<dyn std::io::Read + Send>>,
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kill: std::sync::Arc<dyn Fn() + Send + Sync>,
+    stop: Stopper,
     wait: std::sync::Mutex<Box<dyn FnMut() -> WaitPoll + Send>>,
 }
 
@@ -656,6 +874,21 @@ impl BgProc {
         std::sync::Arc::new(move || {
             if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 kill();
+            }
+        })
+    }
+
+    /// Stops the tree gracefully. [`BgProc::killer`] still ends it at once
+    /// when it runs meanwhile. Once the command itself ended, its id may
+    /// belong to another process, so nothing is signaled.
+    pub(crate) fn stopper(&self) -> Stopper {
+        let stop = Arc::clone(&self.stop);
+        let armed = Arc::clone(&self.armed);
+        Arc::new(move || {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                stop()
+            } else {
+                "the command had already ended, so nothing was signaled"
             }
         })
     }
@@ -674,18 +907,20 @@ impl BgProc {
     }
 }
 
-/// A foreground command's child, as a [`BgProc`] for its new task. Its pipes
-/// stay with the readers the foreground started; they feed the task.
+/// A child in its own process group, as a [`BgProc`]. The pipes of a command
+/// that ran in the foreground stay with the readers it started; they feed
+/// its task.
 #[cfg(unix)]
-fn adopted_child(child: std::process::Child, pgid: i32) -> BgProc {
+fn bg_child(child: std::process::Child, pgid: i32) -> BgProc {
     use std::sync::atomic::AtomicBool;
     let child = Mutex::new(child);
-    let kill: Arc<dyn Fn() + Send + Sync> = Arc::new(move || kill_group(pgid));
     BgProc {
         stdout: None,
         stderr: None,
         armed: Arc::new(AtomicBool::new(pgid > 1)),
-        kill,
+        kill: Arc::new(move || kill_group(pgid)),
+        // The task's own thread polls the child, which reaps it.
+        stop: Arc::new(move || stop_group(pgid, &mut || {}, &|| false)),
         wait: Mutex::new(Box::new(move || {
             let mut child = child.lock().unwrap_or_else(|err| err.into_inner());
             match child.try_wait() {
@@ -697,13 +932,30 @@ fn adopted_child(child: std::process::Child, pgid: i32) -> BgProc {
     }
 }
 
-/// Kill a process that could not be handed over, and wait a moment for it.
-fn kill_and_reap(mut proc: BgProc) {
+/// Stop a process that could not be handed over, and say how it ended.
+fn stop_and_reap(mut proc: BgProc, halted: &dyn Fn() -> bool) -> &'static str {
+    let kill = proc.killer();
+    let mut halt = false;
+    let stop = proc.stopper();
+    let stopping = std::thread::spawn(move || stop());
+    while !stopping.is_finished() {
+        if !halt && halted() {
+            halt = true;
+            kill();
+        }
+        let _ = proc.poll();
+        std::thread::sleep(POLL);
+    }
+    let mut how = stopping.join().unwrap_or_default();
+    if halt {
+        how = ENDED_BY_HALT;
+    }
     proc.kill_tree();
     let deadline = Instant::now() + Duration::from_secs(2);
     while matches!(proc.poll(), WaitPoll::Running) && Instant::now() < deadline {
         std::thread::sleep(POLL);
     }
+    how
 }
 
 impl Drop for BgProc {
@@ -712,10 +964,27 @@ impl Drop for BgProc {
     }
 }
 
-/// Bash for one agent command in its own process group, so a stop kills the
-/// whole tree. On Linux it is also its own session with no terminal, so
-/// `sudo` asks GrokHub's helper ([`crate::sudo_pass`]) through the OS
-/// password dialog, never a terminal nobody is looking at.
+/// Start the child in its own Unix session (and therefore its own process
+/// group whose pgid and sid equal the child's pid). Unifies Linux and macOS so
+/// `live_members` / `signal_tree` catch descendants even if they create child
+/// process groups, and `sudo` never tries to prompt on a hidden terminal.
+#[cfg(unix)]
+fn start_new_session(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe and only changes the child.
+    // The new session's process group id is the child's pid.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Bash for one agent command in its own session and process group, so a stop
+/// kills the whole tree uniformly on Linux and macOS.
 #[cfg(unix)]
 fn bash(cwd: &Path, command: &str) -> std::process::Command {
     use std::process::Stdio;
@@ -732,87 +1001,128 @@ fn bash(cwd: &Path, command: &str) -> std::process::Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid` is async-signal-safe and only changes the child.
-        // The new session's process group id is the child's pid, as before.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    start_new_session(&mut cmd);
     cmd
 }
 
+/// Output of a started command: stdout and stderr, or a terminal's one stream.
 #[cfg(unix)]
-pub(crate) fn spawn_background(cwd: &Path, command: &str) -> Result<BgProc, String> {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
-    if crate::sudo_pass::names_helper(command) {
-        return Err((*crate::sudo_pass::HELPER_REFUSAL).to_string());
-    }
+type Pipes = [Option<Box<dyn std::io::Read + Send>>; 2];
 
-    let mut child = bash(cwd, command)
+#[cfg(unix)]
+fn start(launch: &Launch<'_>) -> Result<(std::process::Child, Pipes), String> {
+    let mut cmd = bash(launch.cwd, launch.command);
+    if launch.pty {
+        let (child, screen) =
+            in_terminal(cmd).map_err(|err| format!("could not start a terminal: {err}"))?;
+        let screen = super::term_text::TermReader::new(screen);
+        return Ok((child, [Some(Box::new(screen)), None]));
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("could not start bash: {err}"))?;
-    let pgid = child.id() as i32;
-    let stdout = child
-        .stdout
-        .take()
-        .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>);
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>);
-    let child = Arc::new(Mutex::new(child));
-    let armed = Arc::new(AtomicBool::new(pgid > 1));
-    let pgid_kill = pgid;
-    let kill: Arc<dyn Fn() + Send + Sync> = Arc::new(move || kill_group(pgid_kill));
-    let wait_child = Arc::clone(&child);
-    let wait: Mutex<Box<dyn FnMut() -> WaitPoll + Send>> = Mutex::new(Box::new(move || {
-        let mut child = wait_child.lock().unwrap_or_else(|err| err.into_inner());
-        match child.try_wait() {
-            Ok(Some(status)) => WaitPoll::Exited(status.code().unwrap_or(1)),
-            Ok(None) => WaitPoll::Running,
-            Err(err) => WaitPoll::Failed(err.to_string()),
+    let stdout = child.stdout.take().map(|pipe| Box::new(pipe) as _);
+    let stderr = child.stderr.take().map(|pipe| Box::new(pipe) as _);
+    Ok((child, [stdout, stderr]))
+}
+
+/// Starts `cmd`, which already makes its own session, with a new terminal as
+/// its input, output and controlling terminal. The file reads what it shows.
+#[cfg(unix)]
+fn in_terminal(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(std::process::Child, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let mut size = libc::winsize {
+        ws_row: PTY_ROWS,
+        ws_col: PTY_COLS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: `openpty` writes two new descriptors, owned from here on. The
+    // name and settings may be null, and `size` outlives the call.
+    let (ours, theirs) = unsafe {
+        let opened = libc::openpty(
+            &mut ours,
+            &mut theirs,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            // Linux takes a const pointer here, macOS a mut one.
+            std::ptr::from_mut(&mut size),
+        );
+        if opened != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-    }));
-    Ok(BgProc {
-        stdout,
-        stderr,
-        armed,
-        kill,
-        wait,
-    })
+        (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    for fd in [&ours, &theirs] {
+        // SAFETY: sets a flag on a descriptor this function owns, so no
+        // other child keeps the terminal open.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    cmd.stdin(theirs.try_clone()?)
+        .stdout(theirs.try_clone()?)
+        .stderr(theirs)
+        .env("TERM", "xterm-256color")
+        // Nobody can press a key, so a pager or a sign-in prompt would wait
+        // until the timeout.
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // SAFETY: `ioctl` is async-signal-safe and only changes the child, whose
+    // input is the terminal by now and which leads its own session.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // `cmd` holds this side's copies of the child's end; dropping it on
+    // return is what lets a read end when the command does.
+    let child = cmd.spawn()?;
+    Ok((child, std::fs::File::from(ours)))
+}
+
+#[cfg(unix)]
+pub(crate) fn spawn_background(launch: &Launch<'_>) -> Result<BgProc, String> {
+    if crate::sudo_pass::names_helper(launch.command) {
+        return Err((*crate::sudo_pass::HELPER_REFUSAL).to_string());
+    }
+    let (child, [stdout, stderr]) = start(launch)?;
+    let pgid = child.id() as i32;
+    let mut proc = bg_child(child, pgid);
+    proc.stdout = stdout;
+    proc.stderr = stderr;
+    Ok(proc)
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_background(cwd: &Path, command: &str) -> Result<BgProc, String> {
-    win::spawn_background(cwd, command)
+pub(crate) fn spawn_background(launch: &Launch<'_>) -> Result<BgProc, String> {
+    win::spawn_background(launch)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn spawn_background(_cwd: &Path, _command: &str) -> Result<BgProc, String> {
+pub(crate) fn spawn_background(_launch: &Launch<'_>) -> Result<BgProc, String> {
     Err("shell is not available on this system".into())
 }
+
+/// How a CLIXML block starts.
+pub(super) const CLIXML_HEAD: &str = "#< CLIXML";
 
 /// Windows PowerShell writes a piped stderr as CLIXML (`#< CLIXML` then
 /// XML records), and a nested `powershell` writes the same into the middle
 /// of the output. The model and the chat need the error text itself: each
 /// block keeps its records' text, decoded, and drops progress records. Text
 /// around the blocks, and output with none, comes back as it was.
-fn plain_stderr(stderr: Vec<u8>) -> Vec<u8> {
-    const HEAD: &str = "#< CLIXML";
+pub(super) fn plain_stderr(stderr: Vec<u8>) -> Vec<u8> {
+    const HEAD: &str = CLIXML_HEAD;
     let text = String::from_utf8_lossy(&stderr);
     if !text.contains(HEAD) {
         return stderr;
@@ -889,6 +1199,17 @@ fn clixml_unescape(raw: &str) -> String {
     String::from_utf16_lossy(&units).replace("\r\n", "\n")
 }
 
+/// Everything a command wrote. In a terminal, a line that was written over
+/// (a progress bar) reads as it last was.
+fn whole_output(stdout: Vec<u8>, stderr: Vec<u8>, pty: bool) -> Vec<u8> {
+    let raw = merge_output(stdout, stderr);
+    if pty {
+        settle_overwrites(&raw)
+    } else {
+        raw
+    }
+}
+
 fn merge_output(stdout: Vec<u8>, stderr: Vec<u8>) -> Vec<u8> {
     let stdout = plain_stderr(stdout);
     let stderr = plain_stderr(stderr);
@@ -912,72 +1233,68 @@ type Handover<'a> = &'a mut dyn FnMut(BgProc) -> Result<(String, Feed), BgProc>;
 
 #[cfg(unix)]
 fn spawn_and_wait(
-    cwd: &Path,
-    command: &str,
+    launch: &Launch<'_>,
     timeout_ms: u64,
-    stop: &dyn Fn() -> bool,
+    (stop, halted): StopChecks<'_>,
     mut handover: Option<Handover<'_>>,
+    mut live: Live<'_>,
 ) -> Result<ToolOutput, String> {
     use std::thread;
 
-    let mut child = bash(cwd, command)
-        .spawn()
-        .map_err(|err| format!("could not start bash: {err}"))?;
+    let (mut child, [stdout, stderr]) = start(launch)?;
     let pgid = child.id() as i32;
     let mut group = Group {
         pgid,
         armed: pgid > 1,
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_buf = Arc::new(Mutex::new(CapBuf::new()));
-    let err_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let out_buf = Arc::new(Mutex::new(CapBuf::full(live.stream())));
+    let err_buf = Arc::new(Mutex::new(CapBuf::full(live.stream())));
     let readers = [
         spawn_reader(stdout, Arc::clone(&out_buf)),
         spawn_reader(stderr, Arc::clone(&err_buf)),
     ];
     let started = Instant::now();
     let limit = Duration::from_millis(timeout_ms);
-    let status = loop {
-        if stop() {
-            kill_group(group.pgid);
-            group.disarm();
+    let stop_child = |child: &mut std::process::Child| {
+        let mut reap = || {
+            let _ = child.try_wait();
+        };
+        let how = stop_group(pgid, &mut reap, halted);
+        // One that can't be ended, such as a root process, is not waited for.
+        if how != NOT_ENDED {
             let _ = child.wait();
-            break StopKind::Killed;
+        }
+        how
+    };
+    let ended = loop {
+        live.tick();
+        if stop() {
+            let how = stop_child(&mut child);
+            group.disarm();
+            break Ended::Killed(how);
         }
         if started.elapsed() >= limit {
             if let Some(handover) = handover.take() {
                 group.disarm();
-                match handover(adopted_child(child, pgid)) {
+                match handover(bg_child(child, pgid)) {
                     Ok((id, feed)) => {
                         let stdout = hand_over(&out_buf, Arc::clone(&feed));
                         let stderr = hand_over(&err_buf, feed);
-                        return Ok(handed_over(timeout_ms, &id, stdout, stderr));
+                        live.finish();
+                        let raw = whole_output(stdout, stderr, launch.pty);
+                        return Ok(handed_over(timeout_ms, &id, &raw));
                     }
-                    Err(proc) => {
-                        kill_and_reap(proc);
-                        let drained = drain_readers(&readers, stop, DRAIN_GRACE);
-                        let mut raw = merge_output(take_buf(&out_buf), take_buf(&err_buf));
-                        if !drained {
-                            raw.extend_from_slice(HELD_OPEN.as_bytes());
-                        }
-                        return Ok(finish(
-                            &format!("timed out after {timeout_ms}ms"),
-                            &raw,
-                            true,
-                        ));
-                    }
+                    Err(proc) => break Ended::TimedOut(stop_and_reap(proc, halted)),
                 }
             }
-            kill_group(group.pgid);
+            let how = stop_child(&mut child);
             group.disarm();
-            let _ = child.wait();
-            break StopKind::TimedOut;
+            break Ended::TimedOut(how);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 group.disarm();
-                break StopKind::Exited(status.code().unwrap_or(1));
+                break Ended::Exited(i64::from(status.code().unwrap_or(1)));
             }
             Ok(None) => thread::sleep(POLL),
             Err(err) => {
@@ -991,16 +1308,13 @@ fn spawn_and_wait(
     // A process that left the group (setsid, a daemon) can keep the pipes open
     // after bash is gone. Wait a moment for the rest of the output, never past
     // Stop, then answer with what arrived.
-    let drained = drain_readers(&readers, stop, DRAIN_GRACE);
-    let mut raw = merge_output(take_buf(&out_buf), take_buf(&err_buf));
-    if !drained {
-        raw.extend_from_slice(HELD_OPEN.as_bytes());
-    }
-    Ok(match status {
-        StopKind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
-        StopKind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
-        StopKind::Killed => finish("killed", &raw, true),
-    })
+    let drained = match ended {
+        Ended::Exited(_) => drain_readers(&readers, stop, DRAIN_GRACE),
+        _ => drain_readers(&readers, &|| false, STOPPED_GRACE),
+    };
+    live.finish();
+    let raw = whole_output(take_buf(&out_buf), take_buf(&err_buf), launch.pty);
+    Ok(ended.output(raw, drained, timeout_ms))
 }
 
 #[cfg(unix)]
@@ -1023,8 +1337,37 @@ fn read_pipe(pipe: Option<impl std::io::Read>) -> Vec<u8> {
 
 /// How long to keep reading after the shell ends, for output still in flight.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// The same after a stop, which already ended everything it could reach.
+#[cfg(unix)]
+const STOPPED_GRACE: Duration = Duration::from_millis(500);
 const HELD_OPEN: &str =
     "\n(a background process still holds this command's output; stopped waiting for it)";
+
+/// How a foreground command's wait ended. A stop also says what it took to
+/// end the process tree.
+enum Ended {
+    Exited(i64),
+    TimedOut(&'static str),
+    Killed(&'static str),
+}
+
+impl Ended {
+    /// The tool's answer. The first line is only the status, which the
+    /// checks after a run read; how a stop went comes last.
+    fn output(self, mut raw: Vec<u8>, drained: bool, timeout_ms: u64) -> ToolOutput {
+        if !drained {
+            raw.extend_from_slice(HELD_OPEN.as_bytes());
+        }
+        let (status, how) = match self {
+            Self::Exited(code) => return finish(&format!("exit {code}"), &raw, code != 0),
+            Self::TimedOut(how) => (format!("timed out after {timeout_ms}ms"), how),
+            Self::Killed(how) => ("killed".to_string(), how),
+        };
+        raw.truncate(raw.trim_ascii_end().len());
+        raw.extend_from_slice(format!("\n({how})").as_bytes());
+        finish(&status, &raw, true)
+    }
+}
 
 fn spawn_reader(
     pipe: Option<impl std::io::Read + Send + 'static>,
@@ -1080,11 +1423,10 @@ fn hand_over(buf: &Mutex<CapBuf>, feed: Feed) -> Vec<u8> {
 
 /// The answer for a command handed to background task `id` at its timeout:
 /// what it wrote so far, and how to follow it.
-fn handed_over(timeout_ms: u64, id: &str, stdout: Vec<u8>, stderr: Vec<u8>) -> ToolOutput {
-    let raw = merge_output(stdout, stderr);
+fn handed_over(timeout_ms: u64, id: &str, raw: &[u8]) -> ToolOutput {
     let mut out = finish(
         &format!("still running after {timeout_ms}ms: moved to the background as task {id}"),
-        &raw,
+        raw,
         false,
     );
     out.text.push_str(&format!(
@@ -1123,12 +1465,148 @@ impl Drop for Group {
     }
 }
 
+/// Ends a process tree at once.
 #[cfg(unix)]
 pub(crate) fn kill_group(pgid: i32) {
-    if pgid > 1 {
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
+    signal_tree(pgid, libc::SIGKILL);
+}
+
+/// Sends `signal` to the group `pgid`, and on Linux and macOS to every other
+/// process of the session it leads, such as the jobs of an interactive shell.
+#[cfg(unix)]
+fn signal_tree(pgid: i32, signal: i32) {
+    if pgid <= 1 {
+        return;
+    }
+    let others = live_members(pgid).into_iter().filter(|m| m.group != pgid);
+    let others: Vec<i32> = others.map(|m| m.pid).collect();
+    // SAFETY: only sends a signal, to processes of the command's own tree.
+    unsafe {
+        libc::kill(-pgid, signal);
+        for pid in others {
+            libc::kill(pid, signal);
         }
+    }
+}
+
+#[cfg(unix)]
+struct Member {
+    pid: i32,
+    group: i32,
+}
+
+/// The processes in the group `pgid` or the session it leads that still run.
+/// `/proc` tells a dead process nobody collected yet from a running one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn live_members(pgid: i32) -> Vec<Member> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let member = |entry: std::fs::DirEntry| {
+        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read(entry.path().join("stat")).ok()?;
+        // `pid (name) state parent group session …`; the name can hold
+        // anything, a `)` too.
+        let after = stat.iter().rposition(|b| *b == b')')? + 1;
+        let rest = String::from_utf8_lossy(&stat[after..]).into_owned();
+        let mut fields = rest.split_ascii_whitespace();
+        let state = fields.next()?;
+        let group: i32 = fields.nth(1)?.parse().ok()?;
+        let session: i32 = fields.next()?.parse().ok()?;
+        let ours = group == pgid || session == pgid;
+        (ours && !matches!(state, "Z" | "X")).then_some(Member { pid, group })
+    };
+    entries.flatten().filter_map(member).collect()
+}
+
+/// A dead process counts until its parent collects it: the caller does that
+/// for its own child, and launchd for the rest.
+#[cfg(target_os = "macos")]
+fn live_members(pgid: i32) -> Vec<Member> {
+    let mut pids = vec![0i32; 4096];
+    let count = loop {
+        let bytes = i32::try_from(std::mem::size_of_val(&pids[..])).unwrap_or(i32::MAX);
+        // SAFETY: writes at most `bytes` bytes of pids into the buffer.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        let count = usize::try_from(count).unwrap_or(0);
+        if count < pids.len() {
+            break count;
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+    let member = |pid: i32| {
+        // SAFETY: both only read a process's ids, and answer -1 when it is gone.
+        let (group, session) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+        (pid > 0 && (group == pgid || session == pgid)).then_some(Member { pid, group })
+    };
+    pids[..count].iter().copied().filter_map(member).collect()
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn live_members(pgid: i32) -> Vec<Member> {
+    // SAFETY: signal 0 only asks if the group has a process.
+    let alive = unsafe { libc::kill(-pgid, 0) } == 0;
+    let member = Member {
+        pid: pgid,
+        group: pgid,
+    };
+    alive.then_some(member).into_iter().collect()
+}
+
+#[cfg(any(unix, windows))]
+const ENDED_BY_HALT: &str = "ended at once by Halt";
+#[cfg(unix)]
+const ENDED_ON_TERM: &str = "stopped with SIGTERM";
+#[cfg(unix)]
+const ENDED_ON_KILL: &str = "still running 2 seconds after SIGTERM, so it was ended with SIGKILL";
+
+#[cfg(unix)]
+const NOT_ENDED: &str =
+    "sent SIGTERM and then SIGKILL, but some of its processes are still running";
+/// How long processes get to be gone after SIGKILL before one counts as
+/// still running, such as one that runs as another user.
+#[cfg(unix)]
+const KILL_SETTLE: Duration = Duration::from_millis(500);
+
+/// Asks the tree of `pgid` to end with SIGTERM, waits up to [`STOP_GRACE`]
+/// for every process of it to go, then ends what is left with SIGKILL.
+/// `reap` collects the direct child, whose exit would otherwise look like a
+/// running process. Once `halted`, SIGKILL comes with no wait. The answer
+/// says which signal it took.
+#[cfg(unix)]
+fn stop_group(pgid: i32, reap: &mut dyn FnMut(), halted: &dyn Fn() -> bool) -> &'static str {
+    let mut halt = halted();
+    if !halt {
+        let deadline = Instant::now() + STOP_GRACE;
+        signal_tree(pgid, libc::SIGTERM);
+        // A paused process only sees SIGTERM once it runs again.
+        signal_tree(pgid, libc::SIGCONT);
+        loop {
+            reap();
+            if live_members(pgid).is_empty() {
+                return ENDED_ON_TERM;
+            }
+            halt = halted();
+            if halt || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    kill_group(pgid);
+    let deadline = Instant::now() + KILL_SETTLE;
+    loop {
+        reap();
+        if live_members(pgid).is_empty() {
+            return if halt { ENDED_BY_HALT } else { ENDED_ON_KILL };
+        }
+        if Instant::now() >= deadline {
+            return NOT_ENDED;
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -1150,7 +1628,6 @@ pub(crate) fn run_hook_command(
     source_dir: &Path,
 ) -> Result<HookProc, String> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     let (program, args) = hook_argv(command, source_dir);
@@ -1159,8 +1636,8 @@ pub(crate) fn run_hook_command(
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    start_new_session(&mut cmd);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -1276,31 +1753,24 @@ pub(crate) fn run_hook_command(
     Err("hooks are not available on this system".into())
 }
 
-#[cfg(unix)]
-enum StopKind {
-    Exited(i32),
-    TimedOut,
-    Killed,
-}
-
 #[cfg(windows)]
 fn spawn_and_wait(
-    cwd: &Path,
-    command: &str,
+    launch: &Launch<'_>,
     timeout_ms: u64,
-    stop: &dyn Fn() -> bool,
+    stop: StopChecks<'_>,
     handover: Option<Handover<'_>>,
+    live: Live<'_>,
 ) -> Result<ToolOutput, String> {
-    win::run(cwd, command, timeout_ms, stop, handover)
+    win::run(launch, timeout_ms, stop, handover, live)
 }
 
 #[cfg(not(any(unix, windows)))]
 fn spawn_and_wait(
-    _cwd: &Path,
-    _command: &str,
+    _launch: &Launch<'_>,
     _timeout_ms: u64,
-    _stop: &dyn Fn() -> bool,
+    _stop: StopChecks<'_>,
     _handover: Option<Handover<'_>>,
+    _live: Live<'_>,
 ) -> Result<ToolOutput, String> {
     Err("shell is not available on this system".into())
 }
@@ -1527,9 +1997,13 @@ mod tests {
         assert!(out.failed);
         assert_eq!(out.text, *crate::sudo_pass::HELPER_REFUSAL);
         assert_eq!(
-            super::spawn_background(&dir, "echo \"$SUDO_ASKPASS\"")
-                .err()
-                .as_deref(),
+            super::spawn_background(&super::Launch::new(
+                &dir,
+                "echo \"$SUDO_ASKPASS\"",
+                &json!({})
+            ))
+            .err()
+            .as_deref(),
             Some(*crate::sudo_pass::HELPER_REFUSAL)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1636,7 +2110,7 @@ mod tests {
             !guard.contains("SilentlyContinue"),
             "errors must not reach $Error"
         );
-        // The same words as the shared check the Code tab and the app use.
+        // The same words as the shared check project chat and the app use.
         assert_eq!(
             nyx_core::open_guard::no_program_message("check_test"),
             "'check_test' is a file with no program to open it; read it with Get-Content or delete it instead."
@@ -1777,13 +2251,14 @@ mod tests {
         assert_eq!(windows_exit_line("exit-long", &command), "exit 5");
     }
 
-    /// A command writes to the person's Downloads folder, outside the
-    /// workspace: nothing fences it in.
+    /// A command writes to a Downloads folder outside the workspace: nothing
+    /// fences it in. The home is this test's own, never the real one.
     #[cfg(windows)]
     #[test]
     fn windows_a_command_writes_to_the_downloads_folder() {
         let dir = scratch("downloads-write");
-        let downloads = nyx_core::user_home().expect("home").join("Downloads");
+        let home = scratch("downloads-write-home");
+        let downloads = home.join("Downloads");
         std::fs::create_dir_all(&downloads).unwrap();
         let name = format!("nyx-shell-write-{}.txt", std::process::id());
         let target = downloads.join(&name);
@@ -1796,7 +2271,7 @@ mod tests {
             std::fs::read_to_string(&target).unwrap().trim(),
             "nyx-wrote-this"
         );
-        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(home);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1818,6 +2293,305 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(elsewhere);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_pty_command_sees_a_console_streams_and_ends_on_stop() {
+        let dir = scratch("win-pty");
+        let seen = std::cell::RefCell::new(String::new());
+        let live = |chunk: super::LiveChunk| seen.borrow_mut().push_str(&chunk.text);
+        let tty = "Write-Output \"redirected=$([Console]::IsOutputRedirected)\"";
+        let args = json!({"command": tty, "pty": true, "timeout": 60000});
+        let out =
+            super::run_adoptable(&dir, None, &args, (&|| false, &|| false), None, Some(&live));
+        assert!(out.text.starts_with("exit 0\n"), "{}", out.text);
+        assert!(out.text.contains("redirected=False"), "{}", out.text);
+        let plain = run(&dir, &json!({"command": tty, "timeout": 60000}), &|| false);
+        assert_eq!(plain.text, "exit 0\nredirected=True");
+
+        seen.borrow_mut().clear();
+        let args = json!({
+            "command": "Write-Output started; Start-Sleep -Seconds 60",
+            "pty": true,
+            "timeout": 60000,
+        });
+        let begun = std::time::Instant::now();
+        let stop = || seen.borrow().contains("started");
+        let out = super::run_adoptable(&dir, None, &args, (&stop, &|| false), None, Some(&live));
+        assert!(out.text.starts_with("killed\n"), "{}", out.text);
+        assert!(out.text.contains("Ctrl+C"), "{}", out.text);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(40));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_background_pty_task_ends_and_keeps_its_output() {
+        let dir = scratch("win-pty-bg");
+        let hub = crate::tasks::TaskHub::new("win-pty-bg");
+        let args = json!({"command": "Write-Output hello", "pty": true});
+        let launch = super::Launch::new(&dir, "Write-Output hello", &args);
+        let id = hub.spawn_for(&dir, &launch, None).unwrap();
+        let read = hub.read_output(&id, 60_000).unwrap();
+        assert!(read.contains("exit_code: 0"), "{read}");
+        assert!(read.contains("hello"), "{read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_working_directory_is_where_the_command_runs() {
+        let dir = scratch("win-cwd");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let args = json!({"command": "(Get-Location).Path", "working_directory": "sub"});
+        let out = run(&dir, &args, &|| false);
+        assert!(out.text.trim_end().ends_with("\\sub"), "{}", out.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_reaches_the_chat_before_the_command_ends() {
+        let dir = scratch("live");
+        // The command only ends once the test saw its first line.
+        let chunks = std::cell::RefCell::new(Vec::new());
+        let live = |chunk: super::LiveChunk| {
+            chunks.borrow_mut().push(chunk.text);
+            std::fs::write(dir.join("seen"), "").unwrap();
+        };
+        let out = super::run_adoptable(
+            &dir,
+            None,
+            &json!({"command": "echo first; until [ -e seen ]; do sleep 0.02; done; echo second", "timeout": 10000}),
+            (&|| false, &|| false),
+            None,
+            Some(&live),
+        );
+        assert_eq!(out.text, "exit 0\nfirst\nsecond");
+        let chunks = chunks.into_inner();
+        assert_eq!(chunks.first().map(String::as_str), Some("first\n"));
+        assert_eq!(chunks.concat(), "first\nsecond\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pty_command_sees_a_terminal_and_a_plain_one_does_not() {
+        let dir = scratch("pty");
+        let command = "test -t 0 && test -t 1 && test -t 2 && echo terminal; stty size; printf '10%%\\r\\033[32m100%%\\033[0m\\n'; (: </dev/tty) && echo controlling";
+        let out = run(&dir, &json!({"command": command, "pty": true}), &|| false);
+        assert_eq!(out.text, "exit 0\nterminal\n40 120\n100%\ncontrolling");
+        let plain = run(
+            &dir,
+            &json!({"command": "test -t 1 && echo terminal"}),
+            &|| false,
+        );
+        assert_eq!(plain.text, "exit 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pty_command_streams_and_its_whole_tree_ends_on_stop() {
+        let dir = scratch("pty-stop");
+        let seen = std::cell::RefCell::new(String::new());
+        let live = |chunk: super::LiveChunk| seen.borrow_mut().push_str(&chunk.text);
+        // `bash -i` gives its job a process group of its own.
+        let out = super::run_adoptable(
+            &dir,
+            None,
+            &json!({"command": "bash --norc -ic 'sleep 60 & echo \"pid $! $$\"; wait'", "pty": true, "timeout": 20000}),
+            (
+                &|| seen.borrow().contains('\n') && seen.borrow().contains("pid "),
+                &|| false,
+            ),
+            None,
+            Some(&live),
+        );
+        assert!(out.failed);
+        assert!(out.text.starts_with("killed\n"), "{}", out.text);
+        let seen = seen.into_inner();
+        let pids = seen.split("pid ").nth(1).unwrap().split_whitespace();
+        let pids: Vec<i32> = pids.take(2).map(|pid| pid.parse().unwrap()).collect();
+        for pid in pids {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!process_alive(pid), "{pid} still alive: {seen}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_asks_first_and_forces_after_two_seconds() {
+        let dir = scratch("stop");
+        let stop_when = |file: &'static str| {
+            let file = dir.join(file);
+            move || file.exists()
+        };
+        let started = Instant::now();
+        let tidy = run(
+            &dir,
+            &json!({"command": "trap 'echo tidied; exit 0' TERM; touch a; while :; do sleep 0.05; done"}),
+            &stop_when("a"),
+        );
+        assert!(tidy.text.starts_with("killed\ntidied\n"), "{}", tidy.text);
+        assert!(
+            tidy.text.ends_with("\n(stopped with SIGTERM)"),
+            "{}",
+            tidy.text
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let started = Instant::now();
+        let deaf = run(
+            &dir,
+            &json!({"command": "trap '' TERM; echo $$ > b; while :; do sleep 0.05; done"}),
+            &stop_when("b"),
+        );
+        let took = started.elapsed();
+        assert_eq!(
+            deaf.text,
+            "killed\n(still running 2 seconds after SIGTERM, so it was ended with SIGKILL)"
+        );
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let pid = std::fs::read_to_string(dir.join("b")).unwrap();
+        assert!(!process_alive(pid.trim().parse().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Halt ends a command that ignores SIGTERM with no wait, also when it
+    /// comes while an ordinary stop still waits.
+    #[cfg(unix)]
+    #[test]
+    fn a_halt_ends_a_command_at_once() {
+        for halt_after in [Duration::ZERO, Duration::from_millis(300)] {
+            let dir = scratch("halt");
+            let ready = dir.join("pid");
+            let stopped = std::cell::Cell::new(None);
+            let stop = || {
+                let written = std::fs::read_to_string(&ready).is_ok_and(|pid| pid.ends_with('\n'));
+                if written && stopped.get().is_none() {
+                    stopped.set(Some(Instant::now()));
+                }
+                written
+            };
+            let halted = || {
+                stopped
+                    .get()
+                    .is_some_and(|at: Instant| at.elapsed() >= halt_after)
+            };
+            let out = super::run_adoptable(
+                &dir,
+                None,
+                &json!({"command": "trap '' TERM; echo $$ > pid; while :; do sleep 0.05; done"}),
+                (&stop, &halted),
+                None,
+                None,
+            );
+            let took = stopped.get().unwrap().elapsed();
+            assert_eq!(out.text, "killed\n(ended at once by Halt)");
+            assert!(took < Duration::from_millis(1500), "{took:?}");
+            let pid = std::fs::read_to_string(&ready).unwrap();
+            assert!(!process_alive(pid.trim().parse().unwrap()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_waits_for_a_child_that_ignores_sigterm_then_forces_it() {
+        let dir = scratch("stop-timeout");
+        // Bash itself ends on SIGTERM; the child it started does not.
+        let out = run(
+            &dir,
+            &json!({"command": "(trap '' TERM; while :; do sleep 0.05; done) & wait", "timeout": 300}),
+            &|| false,
+        );
+        assert_eq!(
+            out.text,
+            "[timeout] Raise the timeout or split the command.\ntimed out after 300ms\n(still running 2 seconds after SIGTERM, so it was ended with SIGKILL)"
+        );
+        assert_eq!(out.error_kind, Some(super::super::ToolErrorKind::Timeout));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_directory_is_where_the_command_runs() {
+        let dir = scratch("cwd");
+        std::fs::create_dir_all(dir.join("in side")).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        let other = scratch("cwd-other");
+        let pwd = |at: &str| {
+            run(
+                &dir,
+                &json!({"command": "pwd", "working_directory": at}),
+                &|| false,
+            )
+        };
+        let shown =
+            |path: &std::path::Path| format!("exit 0\n{}", path.canonicalize().unwrap().display());
+        assert_eq!(pwd("in side").text, shown(&dir.join("in side")));
+        // Outside the workspace is fine: full PC access.
+        assert_eq!(pwd(&other.display().to_string()).text, shown(&other));
+        assert_eq!(pwd(" ").text, shown(&dir));
+        let gone = pwd("nope");
+        assert!(gone.failed);
+        assert!(
+            gone.text
+                .starts_with("working_directory `nope` can't be opened"),
+            "{}",
+            gone.text
+        );
+        assert_eq!(
+            pwd("file").text,
+            "working_directory `file` is a file, not a folder. Nothing ran."
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_working_directory_reads_as_the_cd_it_stands_for() {
+        let line = |args| super::command_with_dir(&args).unwrap();
+        assert_eq!(line(json!({"command": "ls"})), "ls");
+        assert_eq!(
+            line(json!({"command": "ls", "working_directory": "it's here"})),
+            "cd 'it'\\''s here' && ls"
+        );
+        assert_eq!(
+            line(json!({"command": "cat id", "working_directory": "~/.ssh"})),
+            "cd ~/'.ssh' && cat id"
+        );
+        assert_eq!(
+            line(json!({"command": "ls", "working_directory": "~"})),
+            "cd ~ && ls"
+        );
+    }
+
+    #[test]
+    fn a_working_directory_that_is_the_workspace_is_dropped() {
+        let dir = scratch("cwd-same");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let kept = |at: &str| {
+            let call = crate::FunctionCall {
+                call_id: "c".into(),
+                name: "run_terminal_command".into(),
+                arguments: json!({"command": "git status", "working_directory": at}).to_string(),
+            };
+            let args = super::drop_workspace_dir(&dir, &call).arguments;
+            args.contains("working_directory")
+        };
+        assert!(!kept("."));
+        assert!(!kept(&dir.display().to_string()));
+        assert!(kept("sub"));
+        assert!(kept("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2067,6 +2841,86 @@ mod tests {
         assert_eq!(small.bytes(), b"abc");
     }
 
+    #[test]
+    fn a_long_stream_is_written_to_disk_while_it_runs() {
+        let mut buf = super::CapBuf::full(None);
+        let first = vec![b'a'; 96 * 1024];
+        buf.push(&first);
+        assert!(buf.capture.is_none());
+        buf.push(b"middle");
+        let path = buf.capture.as_ref().expect("spooled").path().to_path_buf();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 96 * 1024 + 6);
+        let last = vec![b'z'; 150 * 1024];
+        buf.push(&last);
+        assert_eq!(buf.head.len(), 96 * 1024);
+        assert_eq!(buf.tail.len(), 96 * 1024);
+        let mut expected = first;
+        expected.extend_from_slice(b"middle");
+        expected.extend(last);
+        assert_eq!(buf.bytes(), expected);
+        assert!(!path.exists(), "temporary capture is removed");
+    }
+
+    #[test]
+    fn a_failed_capture_marks_the_output_incomplete() {
+        let mut buf = super::CapBuf::full(None);
+        buf.push(&vec![b'a'; 250 * 1024]);
+        let path = buf.capture.as_ref().unwrap().path().to_path_buf();
+        // A file opened only for reading cannot take more output.
+        buf.capture.as_mut().unwrap().make_read_only_for_test();
+        buf.push(b"more");
+        super::OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
+        let bytes = buf.bytes();
+        assert!(super::OUTPUT_INCOMPLETE.with(|flag| flag.replace(false)));
+        assert!(String::from_utf8_lossy(&bytes).contains("bytes not kept"));
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_past_the_buffer_is_spooled_whole_from_both_streams() {
+        let root = crate::harness::test_dir("shell-spool-full");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        for n in 0..12_000 {
+            stdout.push_str(&format!("stdout line {n:05}\n"));
+        }
+        for n in 0..8_000 {
+            stderr.push_str(&format!("stderr line {n:05}\n"));
+        }
+        assert!(stdout.len() > 192 * 1024 && stderr.len() > 96 * 1024);
+        std::fs::write(ws.join("out.txt"), &stdout).unwrap();
+        std::fs::write(ws.join("err.txt"), &stderr).unwrap();
+        let out = super::run_adoptable(
+            &ws,
+            None,
+            &json!({"command": "cat out.txt; cat err.txt >&2"}),
+            (&|| false, &|| false),
+            None,
+            None,
+        );
+        assert!(!out.failed, "{}", out.text);
+        let path = out
+            .text
+            .split("The whole output is in `")
+            .nth(1)
+            .and_then(|rest| rest.split('`').next())
+            .expect("the marker names the file");
+        let saved = std::fs::read_to_string(path).unwrap();
+        let expected = format!("exit 0\n{}", format!("{stdout}{stderr}").trim());
+        assert_eq!(saved.len(), expected.len());
+        assert!(
+            saved == expected,
+            "saved output differs from the full output"
+        );
+        assert!(!saved.contains("bytes not kept"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_long_output_is_saved_whole_and_read_file_reads_its_middle() {
@@ -2084,6 +2938,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(&session),
+            live: None,
         };
         let short =
             crate::tools::dispatch(&ctx, "run_terminal_command", r#"{"command":"seq 1 3"}"#);
@@ -2093,6 +2948,7 @@ mod tests {
             "a short output is not saved"
         );
 
+        let _budget = super::super::output_budget::bind(131_072);
         let out =
             crate::tools::dispatch(&ctx, "run_terminal_command", r#"{"command":"seq 1 6000"}"#);
         assert!(!out.failed, "{}", out.text);
@@ -2133,6 +2989,76 @@ mod tests {
         assert!(elsewhere.text.contains(&middle.text), "{}", elsewhere.text);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bash_starts_its_own_session_and_kills_child_process_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-sh009-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Verify bash() puts non-PTY commands in their own session (sid == pgid == pid)
+        // uniformly on Unix (Linux and macOS alike), so grandchildren that join a
+        // separate process group still belong to the same session and die on kill_group.
+        let out = super::bash(&dir, "ps -o pid=,pgid=,sid= -p $$")
+            .output()
+            .expect("spawn bash");
+        assert!(out.status.success(), "{:?}", out);
+        let line = String::from_utf8_lossy(&out.stdout);
+        let nums: Vec<i32> = line
+            .split_whitespace()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
+        assert_eq!(nums.len(), 3, "expected pid pgid sid, got: {line:?}");
+        assert_eq!(
+            nums[0], nums[1],
+            "bash must lead its own process group: {line:?}"
+        );
+        assert_eq!(
+            nums[0], nums[2],
+            "bash must lead its own session for unified kill-tree: {line:?}"
+        );
+
+        // Spawn a background shell that starts a child in a new process group (`set -m`)
+        // and verify kill_group terminates the whole session tree.
+        let pidfile = dir.join("sub.pid");
+        let cmd_str = format!("set -m; sleep 30 & echo $! > {}; wait", pidfile.display());
+        let launch = super::Launch::new(&dir, &cmd_str, &json!({}));
+        let mut bg = super::spawn_background(&launch).expect("spawn_background");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sub_pid = 0i32;
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(n) = text.trim().parse::<i32>() {
+                    if n > 1 {
+                        sub_pid = n;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(super::POLL);
+        }
+        assert!(sub_pid > 1, "sub-group child pid was not written");
+
+        bg.kill_tree();
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reap_deadline {
+            let _ = bg.poll();
+            // SAFETY: signal 0 only checks liveness.
+            if unsafe { libc::kill(sub_pid, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(super::POLL);
+        }
+        assert_ne!(
+            unsafe { libc::kill(sub_pid, 0) },
+            0,
+            "sub-group descendant {sub_pid} must be killed with session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(windows)]
@@ -2154,6 +3080,9 @@ mod win {
         STILL_ACTIVE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Console::{
+        ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -2161,12 +3090,21 @@ mod win {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
 
-    use super::{finish, CapBuf, POLL};
+    use super::super::term_text::{Live, TermReader};
+    use super::{CapBuf, Ended, Launch, ENDED_BY_HALT, POLL, PTY_COLS, PTY_ROWS, STOP_GRACE};
+
+    /// A plain Windows process has no signal to answer.
+    const ENDED_BY_JOB: &str = "ended at once with its whole process tree: Windows has no SIGTERM";
+    const ENDED_ON_CTRL_C: &str = "stopped with Ctrl+C";
+    const ENDED_AFTER_CTRL_C: &str =
+        "still running 2 seconds after Ctrl+C, so its whole process tree was ended";
 
     /// After the job is ended, how long its pipes get to close.
     const LEFTOVER_GRACE: Duration = Duration::from_millis(500);
@@ -2178,7 +3116,8 @@ mod win {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<super::HookProc, String> {
-        let mut child = JobChild::spawn_io(cwd, command, stdin, env)?;
+        let mut child =
+            JobChild::spawn_io(cwd, command, stdin, env, [CapBuf::new(), CapBuf::new()])?;
         let started = Instant::now();
         let timed_out = loop {
             if started.elapsed() >= timeout {
@@ -2252,19 +3191,24 @@ mod win {
     }
 
     pub fn run(
-        cwd: &Path,
-        command: &str,
+        launch: &Launch<'_>,
         timeout_ms: u64,
-        stop: &dyn Fn() -> bool,
+        (stop, halted): super::StopChecks<'_>,
         mut handover: Option<super::Handover<'_>>,
+        mut live: Live<'_>,
     ) -> Result<super::ToolOutput, String> {
-        let mut child = JobChild::spawn_io(cwd, command, &[], &[])?;
+        let bufs = [CapBuf::full(live.stream()), CapBuf::full(live.stream())];
+        let mut child = if launch.pty {
+            JobChild::spawn_pty(launch, bufs)?
+        } else {
+            JobChild::spawn_io(launch.cwd, launch.command, &[], &[], bufs)?
+        };
         let started = Instant::now();
         let limit = Duration::from_millis(timeout_ms);
-        let kind = loop {
+        let ended = loop {
+            live.tick();
             if stop() {
-                child.kill();
-                break Kind::Killed;
+                break Ended::Killed(child.stop(halted));
             }
             if started.elapsed() >= limit {
                 if let Some(handover) = handover.take() {
@@ -2273,40 +3217,251 @@ mod win {
                         Ok((id, feed)) => {
                             let stdout = super::hand_over(&out_buf, Arc::clone(&feed));
                             let stderr = super::hand_over(&err_buf, feed);
-                            return Ok(super::handed_over(timeout_ms, &id, stdout, stderr));
+                            live.finish();
+                            let raw = super::whole_output(stdout, stderr, launch.pty);
+                            return Ok(super::handed_over(timeout_ms, &id, &raw));
                         }
                         Err(proc) => {
-                            super::kill_and_reap(proc);
-                            let raw = super::merge_output(
+                            let how = super::stop_and_reap(proc, halted);
+                            live.finish();
+                            let raw = super::whole_output(
                                 super::take_buf(&out_buf),
                                 super::take_buf(&err_buf),
+                                launch.pty,
                             );
-                            return Ok(finish(
-                                &format!("timed out after {timeout_ms}ms"),
-                                &raw,
-                                true,
-                            ));
+                            return Ok(Ended::TimedOut(how).output(raw, true, timeout_ms));
                         }
                     }
                 }
-                child.kill();
-                break Kind::TimedOut;
+                break Ended::TimedOut(child.stop(halted));
             }
             match child.poll() {
                 Poll::Running => thread::sleep(POLL),
-                Poll::Exited(code) => break Kind::Exited(code),
+                Poll::Exited(code) => break Ended::Exited(i64::from(code)),
                 Poll::Failed(err) => {
                     child.kill();
                     return Err(err);
                 }
             }
         };
-        let raw = child.output(stop);
-        Ok(match kind {
-            Kind::Exited(code) => finish(&format!("exit {code}"), &raw, code != 0),
-            Kind::TimedOut => finish(&format!("timed out after {timeout_ms}ms"), &raw, true),
-            Kind::Killed => finish("killed", &raw, true),
-        })
+        let (stdout, stderr, drained) = child.output_split(stop);
+        live.finish();
+        let raw = super::whole_output(stdout, stderr, launch.pty);
+        Ok(ended.output(raw, drained, timeout_ms))
+    }
+
+    /// A pseudo console (ConPTY) and the end that types into it. The console
+    /// host only lets go of the output pipe once the console is closed, so
+    /// whoever sees the command end closes it.
+    struct Console {
+        host: Mutex<Option<HPCON>>,
+        keys: Mutex<File>,
+    }
+
+    impl Console {
+        fn press_ctrl_c(&self) {
+            let mut keys = self.keys.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = std::io::Write::write_all(&mut *keys, b"\x03");
+        }
+
+        /// Closing waits until the output was read, so a reader must still
+        /// run or be gone.
+        fn close(&self) {
+            let host = self
+                .host
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+            if let Some(host) = host {
+                // SAFETY: made by `CreatePseudoConsole`, and closed only here.
+                unsafe { ClosePseudoConsole(host) };
+            }
+        }
+    }
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    /// Stops a command that runs in `job` and says how: Ctrl+C first where
+    /// it has a console, then the whole job. Once `halted`, the job at once.
+    ///
+    /// # Safety
+    /// `job` and `process` are open handles, or null.
+    unsafe fn stop_job(
+        job: HANDLE,
+        process: HANDLE,
+        console: Option<&Console>,
+        halted: &dyn Fn() -> bool,
+    ) -> &'static str {
+        let mut how = if halted() {
+            ENDED_BY_HALT
+        } else {
+            ENDED_BY_JOB
+        };
+        if let Some(console) = console.filter(|_| how != ENDED_BY_HALT) {
+            console.press_ctrl_c();
+            let deadline = Instant::now() + STOP_GRACE;
+            let step = u32::try_from(POLL.as_millis()).unwrap_or(1);
+            how = loop {
+                if unsafe { WaitForSingleObject(process, step) } == WAIT_OBJECT_0 {
+                    break ENDED_ON_CTRL_C;
+                }
+                if halted() {
+                    break ENDED_BY_HALT;
+                }
+                if Instant::now() >= deadline {
+                    break ENDED_AFTER_CTRL_C;
+                }
+            };
+        }
+        unsafe { end_job(job, console) };
+        how
+    }
+
+    /// Ends every process of `job`, then the console they drew on.
+    ///
+    /// # Safety
+    /// `job` is an open handle, or null.
+    unsafe fn end_job(job: HANDLE, console: Option<&Console>) {
+        if !job.is_null() {
+            unsafe { TerminateJobObject(job, 1) };
+        }
+        if let Some(console) = console {
+            console.close();
+        }
+    }
+
+    /// A PowerShell command in its own job with a console, and what the
+    /// console shows. Its handles are in the guard.
+    fn start_pty(launch: &Launch<'_>) -> Result<(SpawnGuard, Console, File), String> {
+        let mut guard = SpawnGuard::blank();
+        // SAFETY: every handle made here is owned by `guard` or `console`,
+        // and every pointer outlives the call it is passed to.
+        unsafe {
+            guard.job = new_job()?;
+            (guard.stdin_read, guard.stdin_write) = make_pipe()?;
+            (guard.stdout_read, guard.stdout_write) = make_pipe()?;
+            for handle in [
+                guard.stdin_read,
+                guard.stdin_write,
+                guard.stdout_read,
+                guard.stdout_write,
+            ] {
+                hide_inherit(handle)?;
+            }
+            let size = COORD {
+                X: PTY_COLS as i16,
+                Y: PTY_ROWS as i16,
+            };
+            let mut host: HPCON = std::mem::zeroed();
+            let made =
+                CreatePseudoConsole(size, guard.stdin_read, guard.stdout_write, 0, &mut host);
+            if made < 0 {
+                return Err(format!("could not start a terminal: error {made:#x}"));
+            }
+            // The console host has its own copies of these two.
+            close(&mut guard.stdin_read);
+            close(&mut guard.stdout_write);
+            let console = Console {
+                host: Mutex::new(Some(host)),
+                keys: Mutex::new(take_file(&mut guard.stdin_write)),
+            };
+            let screen = take_file(&mut guard.stdout_read);
+
+            let mut bytes = 0usize;
+            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes);
+            // Pointer-sized items keep the list aligned.
+            let mut list = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+            let attributes = list.as_mut_ptr().cast();
+            if InitializeProcThreadAttributeList(attributes, 1, 0, &mut bytes) == 0 {
+                return Err(os_err("could not set up a terminal"));
+            }
+            let set = UpdateProcThreadAttribute(
+                attributes,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                host as *const core::ffi::c_void,
+                std::mem::size_of::<HPCON>(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            if set == 0 {
+                let err = os_err("could not set up a terminal");
+                DeleteProcThreadAttributeList(attributes);
+                return Err(err);
+            }
+            let exe = powershell_exe();
+            let mut cmdline = wide(&ps_command_line(&exe, launch.command, &[])?);
+            let app = wide(&exe);
+            let dir = wide(&super::plain_dir(&launch.cwd.display().to_string()));
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.StartupInfo.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).unwrap_or(0);
+            // Null handles make the child open the console's, not inherit
+            // whatever this process has.
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.lpAttributeList = attributes;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let env_block = env_wide(&[
+                ("PAGER".to_string(), "cat".to_string()),
+                ("GIT_PAGER".to_string(), "cat".to_string()),
+                ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            ]);
+            let mut flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+            let env_ptr = env_block_ptr(&env_block, &mut flags);
+            let created = CreateProcessW(
+                app.as_ptr(),
+                cmdline.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                env_ptr,
+                dir.as_ptr(),
+                &si.StartupInfo,
+                &mut pi,
+            );
+            let failed = (created == 0).then(|| os_err("could not start PowerShell"));
+            DeleteProcThreadAttributeList(attributes);
+            if let Some(err) = failed {
+                return Err(err);
+            }
+            guard.process = pi.hProcess;
+            guard.thread = pi.hThread;
+            if AssignProcessToJobObject(guard.job, guard.process) == 0 {
+                return Err(os_err("could not assign job"));
+            }
+            if ResumeThread(guard.thread) == u32::MAX {
+                return Err(os_err("could not resume process"));
+            }
+            Ok((guard, console, screen))
+        }
+    }
+
+    /// A job that ends its processes with it.
+    unsafe fn new_job() -> Result<HANDLE, String> {
+        unsafe {
+            let mut job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                return Err(os_err("could not create job"));
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
+                u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
+            );
+            if set == 0 {
+                let err = os_err("could not set job limits");
+                close(&mut job);
+                return Err(err);
+            }
+            Ok(job)
+        }
     }
 
     /// `CreateProcessW` with inherited handles.
@@ -2337,12 +3492,6 @@ mod win {
         }
     }
 
-    enum Kind {
-        Exited(u32),
-        TimedOut,
-        Killed,
-    }
-
     enum Poll {
         Running,
         Exited(u32),
@@ -2362,6 +3511,7 @@ mod win {
         readers: Vec<thread::JoinHandle<()>>,
         out_buf: Arc<Mutex<CapBuf>>,
         err_buf: Arc<Mutex<CapBuf>>,
+        console: Option<Console>,
     }
 
     impl JobChild {
@@ -2370,37 +3520,11 @@ mod win {
             command: &str,
             stdin: &[u8],
             env: &[(String, String)],
+            bufs: [CapBuf; 2],
         ) -> Result<Self, String> {
-            let mut child = Self {
-                job: ptr::null_mut(),
-                process: ptr::null_mut(),
-                thread: ptr::null_mut(),
-                stdout_read: ptr::null_mut(),
-                stderr_read: ptr::null_mut(),
-                stdout_write: ptr::null_mut(),
-                stderr_write: ptr::null_mut(),
-                stdin_read: ptr::null_mut(),
-                stdin_write: ptr::null_mut(),
-                readers: Vec::new(),
-                out_buf: Arc::new(Mutex::new(CapBuf::new())),
-                err_buf: Arc::new(Mutex::new(CapBuf::new())),
-            };
+            let mut child = Self::blank(bufs);
             unsafe {
-                child.job = CreateJobObjectW(ptr::null(), ptr::null());
-                if child.job.is_null() {
-                    return Err(os_err("could not create job"));
-                }
-                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let set = SetInformationJobObject(
-                    child.job,
-                    JobObjectExtendedLimitInformation,
-                    &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
-                    u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
-                );
-                if set == 0 {
-                    return Err(os_err("could not set job limits"));
-                }
+                child.job = new_job()?;
                 let (stdout_read, stdout_write) = make_pipe()?;
                 let (stderr_read, stderr_write) = make_pipe()?;
                 let (stdin_read, stdin_write) = make_pipe()?;
@@ -2467,11 +3591,51 @@ mod win {
             Ok(child)
         }
 
+        fn blank([out, err]: [CapBuf; 2]) -> Self {
+            Self {
+                job: ptr::null_mut(),
+                process: ptr::null_mut(),
+                thread: ptr::null_mut(),
+                stdout_read: ptr::null_mut(),
+                stderr_read: ptr::null_mut(),
+                stdout_write: ptr::null_mut(),
+                stderr_write: ptr::null_mut(),
+                stdin_read: ptr::null_mut(),
+                stdin_write: ptr::null_mut(),
+                readers: Vec::new(),
+                out_buf: Arc::new(Mutex::new(out)),
+                err_buf: Arc::new(Mutex::new(err)),
+                console: None,
+            }
+        }
+
+        fn spawn_pty(launch: &Launch<'_>, bufs: [CapBuf; 2]) -> Result<Self, String> {
+            let (mut guard, console, screen) = start_pty(launch)?;
+            let mut child = Self::blank(bufs);
+            child.job = std::mem::replace(&mut guard.job, ptr::null_mut());
+            child.process = std::mem::replace(&mut guard.process, ptr::null_mut());
+            child.thread = std::mem::replace(&mut guard.thread, ptr::null_mut());
+            child.console = Some(console);
+            child.readers = vec![super::spawn_reader(
+                Some(TermReader::new(screen)),
+                Arc::clone(&child.out_buf),
+            )];
+            Ok(child)
+        }
+
+        /// [`stop_job`], and a moment for the process to be gone.
+        fn stop(&mut self, halted: &dyn Fn() -> bool) -> &'static str {
+            // SAFETY: the handles are open until `self` drops.
+            unsafe {
+                let how = stop_job(self.job, self.process, self.console.as_ref(), halted);
+                let _ = WaitForSingleObject(self.process, 2_000);
+                how
+            }
+        }
+
         fn kill(&mut self) {
             unsafe {
-                if !self.job.is_null() {
-                    TerminateJobObject(self.job, 1);
-                }
+                end_job(self.job, self.console.as_ref());
                 if !self.process.is_null() {
                     let _ = WaitForSingleObject(self.process, 2_000);
                 }
@@ -2518,16 +3682,8 @@ mod win {
             let thread = std::mem::replace(&mut self.thread, ptr::null_mut());
             let out_buf = Arc::clone(&self.out_buf);
             let err_buf = Arc::clone(&self.err_buf);
-            (bg_proc(job, process, thread, None, None), out_buf, err_buf)
-        }
-
-        fn output(self, stop: &dyn Fn() -> bool) -> Vec<u8> {
-            let (stdout, stderr, drained) = self.output_split(stop);
-            let mut raw = super::merge_output(stdout, stderr);
-            if !drained {
-                raw.extend_from_slice(super::HELD_OPEN.as_bytes());
-            }
-            raw
+            let console = self.console.take();
+            (bg_proc(job, process, thread, console), out_buf, err_buf)
         }
 
         /// What the command wrote, and whether every reader reached the end.
@@ -2539,6 +3695,9 @@ mod win {
             close(&mut self.stderr_write);
             close(&mut self.stdin_write);
             close(&mut self.stdin_read);
+            if self.console.is_some() {
+                unsafe { end_job(self.job, self.console.as_ref()) };
+            }
             let mut drained = super::drain_readers(&self.readers, stop, super::DRAIN_GRACE);
             if !drained {
                 unsafe {
@@ -2564,9 +3723,7 @@ mod win {
     impl Drop for JobChild {
         fn drop(&mut self) {
             unsafe {
-                if !self.job.is_null() {
-                    TerminateJobObject(self.job, 1);
-                }
+                end_job(self.job, self.console.as_ref());
                 if !self.process.is_null() {
                     TerminateProcess(self.process, 1);
                 }
@@ -2692,6 +3849,7 @@ mod win {
         job: usize,
         process: usize,
         thread: usize,
+        console: Option<Console>,
     }
 
     unsafe impl Send for WinProc {}
@@ -2734,6 +3892,14 @@ mod win {
                 stdin_write: ptr::null_mut(),
             }
         }
+
+        /// The started command as a [`super::BgProc`] with no pipes yet.
+        fn into_bg(mut self, console: Option<Console>) -> super::BgProc {
+            let job = std::mem::replace(&mut self.job, ptr::null_mut());
+            let process = std::mem::replace(&mut self.process, ptr::null_mut());
+            let thread = std::mem::replace(&mut self.thread, ptr::null_mut());
+            bg_proc(job, process, thread, console)
+        }
     }
 
     impl Drop for SpawnGuard {
@@ -2758,26 +3924,19 @@ mod win {
         }
     }
 
-    pub(super) fn spawn_background(cwd: &Path, command: &str) -> Result<super::BgProc, String> {
+    pub(super) fn spawn_background(launch: &Launch<'_>) -> Result<super::BgProc, String> {
+        let (cwd, command) = (launch.cwd, launch.command);
+        if launch.pty {
+            let (guard, console, screen) = start_pty(launch)?;
+            let mut proc = guard.into_bg(Some(console));
+            proc.stdout = Some(Box::new(TermReader::new(screen)));
+            return Ok(proc);
+        }
         let env: &[(String, String)] = &[];
         let env_block = env_wide(env);
         let mut guard = SpawnGuard::blank();
         unsafe {
-            guard.job = CreateJobObjectW(ptr::null(), ptr::null());
-            if guard.job.is_null() {
-                return Err(os_err("could not create job"));
-            }
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set = SetInformationJobObject(
-                guard.job,
-                JobObjectExtendedLimitInformation,
-                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
-                u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
-            );
-            if set == 0 {
-                return Err(os_err("could not set job limits"));
-            }
+            guard.job = new_job()?;
             let (stdout_read, stdout_write) = make_pipe()?;
             let (stderr_read, stderr_write) = make_pipe()?;
             let (stdin_read, stdin_write) = make_pipe()?;
@@ -2822,17 +3981,10 @@ mod win {
         }
         let stdout = take_file(&mut guard.stdout_read);
         let stderr = take_file(&mut guard.stderr_read);
-        let job = std::mem::replace(&mut guard.job, ptr::null_mut());
-        let process = std::mem::replace(&mut guard.process, ptr::null_mut());
-        let thread = std::mem::replace(&mut guard.thread, ptr::null_mut());
-        drop(guard);
-        Ok(bg_proc(
-            job,
-            process,
-            thread,
-            Some(Box::new(stdout) as Box<dyn std::io::Read + Send>),
-            Some(Box::new(stderr) as Box<dyn std::io::Read + Send>),
-        ))
+        let mut proc = guard.into_bg(None);
+        proc.stdout = Some(Box::new(stdout));
+        proc.stderr = Some(Box::new(stderr));
+        Ok(proc)
     }
 
     /// A [`super::BgProc`] that owns `job`, `process` and `thread`.
@@ -2840,8 +3992,7 @@ mod win {
         job: HANDLE,
         process: HANDLE,
         thread: HANDLE,
-        stdout: Option<Box<dyn std::io::Read + Send>>,
-        stderr: Option<Box<dyn std::io::Read + Send>>,
+        console: Option<Console>,
     ) -> super::BgProc {
         use std::sync::atomic::AtomicBool;
 
@@ -2849,6 +4000,7 @@ mod win {
             job: job as usize,
             process: process as usize,
             thread: thread as usize,
+            console,
         });
         let armed = Arc::new(AtomicBool::new(shared.job != 0));
         let kill_proc = Arc::clone(&shared);
@@ -2857,6 +4009,15 @@ mod win {
             if !job.is_null() {
                 TerminateJobObject(job, 1);
             }
+        });
+        let stop_proc = Arc::clone(&shared);
+        let stop: super::Stopper = Arc::new(move || unsafe {
+            stop_job(
+                stop_proc.job as HANDLE,
+                stop_proc.process as HANDLE,
+                stop_proc.console.as_ref(),
+                &|| false,
+            )
         });
         let wait_proc = Arc::clone(&shared);
         let wait: Mutex<Box<dyn FnMut() -> super::WaitPoll + Send>> =
@@ -2876,14 +4037,20 @@ mod win {
                 if code == STILL_ACTIVE as u32 {
                     super::WaitPoll::Running
                 } else {
+                    if let Some(console) = &wait_proc.console {
+                        // What is left on it goes with the shell, and the
+                        // task's reader reaches the end.
+                        end_job(wait_proc.job as HANDLE, Some(console));
+                    }
                     super::WaitPoll::Exited(i32::try_from(code).unwrap_or(1))
                 }
             }));
         super::BgProc {
-            stdout,
-            stderr,
+            stdout: None,
+            stderr: None,
             armed,
             kill,
+            stop,
             wait,
         }
     }

@@ -52,7 +52,7 @@ function Tab({ shown }: { shown: boolean }) {
 /** Let every answer already on its way land before looking at the page. */
 const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)));
 
-describe("Code tab → Push and PR", () => {
+describe("Project chat → Push and PR", () => {
   beforeEach(() => {
     api.codeShipPlan.mockReset();
     api.codeShipRun.mockReset();
@@ -98,7 +98,7 @@ describe("Code tab → Push and PR", () => {
     expect(api.codeActivity.mock.calls.every((call) => call[0] === "shell-c1")).toBe(true);
   });
 
-  it("on the Code tab the calls name no session, as before", async () => {
+  it("with no session the calls name none", async () => {
     render(<CodeShip />);
     await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
     expect(api.codeShipPlan.mock.calls.slice(0, 2)).toEqual([["push"], ["pr"]]);
@@ -110,7 +110,7 @@ describe("Code tab → Push and PR", () => {
     api.codeShipPlan.mockResolvedValue(plan("push", { skipsHook: true }));
     render(<CodeShip />);
     expect(await screen.findByText(SHIP_SKIPS_HOOK)).toBeInTheDocument();
-    expect(SHIP_SKIPS_HOOK).toBe("This repo has a pre-push hook. The Code tab pushes without running it.");
+    expect(SHIP_SKIPS_HOOK).toBe("This repo has a pre-push hook. Pushes from this chat skip it.");
   });
 
   it("says nothing about hooks when the repo has none", async () => {
@@ -314,13 +314,13 @@ describe("Code tab → Push and PR", () => {
     );
     rerender(<CodeShip refreshKey={1} />);
     await userEvent.click(await screen.findByRole("link", { name: `PR open: ${prUrl}` }));
-    expect(await screen.findByRole("status")).toHaveTextContent("No browser configured");
+    expect(await screen.findByRole("alert")).toHaveTextContent("No browser configured");
   });
 
   it("retries failed initial load and lets Clear dismiss push output", async () => {
     api.codeShipPlan.mockRejectedValueOnce(new Error("git busy"));
     render(<CodeShip />);
-    expect(await screen.findByRole("status")).toHaveTextContent("git busy");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^git busy$/);
 
     api.codeShipPlan.mockImplementation((action) => Promise.resolve(plan(action)));
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -332,5 +332,26 @@ describe("Code tab → Push and PR", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.queryByRole("log", { name: "Push output" })).toBeNull();
+  });
+
+  it("a push that throws says why in plain words and the buttons work again", async () => {
+    api.codeShipRun.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)"));
+    render(<CodeShip />);
+    await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByRole("button", { name: "Push code/fix" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "Push code/fix" }));
+    expect(await screen.findByText("Pushed code/fix to origin.")).toHaveRole("status");
+  });
+
+  it("a refused branch says why, keeps the name and can be tried again", async () => {
+    api.codeNewBranch.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)"));
+    render(<CodeShip />);
+    await screen.findByRole("button", { name: "Push code/fix" });
+    await userEvent.type(screen.getByLabelText("New branch"), "code/two");
+    await userEvent.click(screen.getByRole("button", { name: "Make branch" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByLabelText("New branch")).toHaveValue("code/two");
+    expect(screen.getByRole("button", { name: "Make branch" })).toBeEnabled();
   });
 });

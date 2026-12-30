@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,15 @@ const canvas = vi.hoisted(() => ({ hasWebGl: true }));
 
 vi.mock("./api", () => ({
   printLabModels: vi.fn(),
+  printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
+  printLabInspectMesh: vi.fn((name: string, build: [number, number, number]) => Promise.resolve({
+    model: name, build_volume_mm: build, ok: true, checks: [],
+    inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+      overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
+  })),
+  printLabCancelMeshInspection: vi.fn(() => Promise.resolve()),
+  printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
@@ -47,11 +55,115 @@ describe("Viewport", () => {
       { name: "bracket.stl", format: "stl" },
       { name: "broken.stl", format: "stl" },
     ]);
-    vi.mocked(api.printLabPreview).mockImplementation((name) =>
-      Promise.resolve({ name: name ?? "sample", format: "stl", bytesBase64: "" }),
+    vi.mocked(api.printLabPreview).mockImplementation(() =>
+      Promise.resolve(new ArrayBuffer(0)),
     );
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it("checks a saved model against the full K2 Plus volume and loads the repaired copy", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(300, 20, 20).mesh);
+    vi.mocked(api.printLabInspectMesh).mockResolvedValueOnce({
+      model: "bracket.stl", build_volume_mm: [350, 350, 350], ok: false, checks: [],
+      inspection: { is_watertight: false, is_winding_consistent: false, surface_area_mm2: 200,
+        overhang_area_ratio: 0.25, needs_supports: true, fits_build_volume: true },
+    });
+    vi.mocked(api.printLabRepairMesh).mockResolvedValue({ name: "bracket-repaired.stl", format: "stl" });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    expect(await screen.findByText(/Not watertight/)).toBeVisible();
+    expect(screen.getByText(/Overhang area: 25.0%/)).toHaveTextContent("50.0 mm²");
+    expect(api.printLabInspectMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350], false, expect.any(String));
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" }, { name: "bracket-repaired.stl", format: "stl" },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Repair copy" }));
+    expect(api.printLabRepairMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350]);
+    expect(await screen.findByText(/Saved bracket-repaired.stl. The original model is unchanged/)).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Open bracket-repaired.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(api.printLabPreview).toHaveBeenCalledWith("bracket-repaired.stl");
+  });
+
+  it("offers an explicit first-use mesh check after the worker is missing", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabInspectMesh).mockRejectedValueOnce(new Error("the mesh repair tool is not installed"));
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    const check = await screen.findByRole("button", { name: "Check mesh" });
+    await user.click(check);
+    expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], true, expect.any(String));
+    expect(await screen.findByText(/Overhang area:/)).toBeVisible();
+  });
+
+  it("cancels an obsolete inspection on switching models and on leaving Print Lab", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabCancelMeshInspection).mockClear();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    let finishOld = (_: api.MeshHealth) => {};
+    vi.mocked(api.printLabInspectMesh)
+      .mockReturnValueOnce(new Promise((resolve) => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { unmount } = render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    await waitFor(() => expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], false, expect.any(String)));
+    const first = vi.mocked(api.printLabInspectMesh).mock.lastCall![3];
+    await user.click(await screen.findByRole("button", { name: "Open broken.stl" }));
+    await waitFor(() => expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("broken.stl", [350, 350, 350], false, expect.any(String)));
+    const second = vi.mocked(api.printLabInspectMesh).mock.lastCall![3];
+    expect(first).not.toBe(second);
+    expect(api.printLabCancelMeshInspection).toHaveBeenCalledWith(first);
+    await act(async () => {
+      finishOld({ model: "bracket.stl", build_volume_mm: [350,350,350], ok: true, checks: [],
+        inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+          overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true } });
+    });
+    expect(screen.queryByText(/Overhang area:/)).not.toBeInTheDocument();
+    unmount();
+    expect(api.printLabCancelMeshInspection).toHaveBeenCalledWith(second);
+  });
+
+  it("does not switch models or claim a copy if repair fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabRepairMesh).mockRejectedValueOnce(new Error("The repaired mesh isn't watertight. Nothing was saved."));
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    const repair = await screen.findByRole("button", { name: "Repair copy" });
+    await waitFor(() => expect(repair).toBeEnabled());
+    await user.click(repair);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was saved.");
+    expect(screen.getByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(/The original model is unchanged/)).not.toBeInTheDocument();
+    expect(repair).toBeEnabled();
+  });
+
+  it("expands the 3D view to fill the window and goes back with the button or Escape, on the same canvas", async () => {
+    const user = userEvent.setup();
+    const showPopover = vi.fn();
+    HTMLElement.prototype.showPopover = showPopover;
+    try {
+      vi.mocked(loadMesh).mockResolvedValueOnce(boxModel(20, 20, 20).mesh);
+      render(<Viewport />);
+      const scene = await screen.findByTestId("scene");
+      const expand = screen.getByRole("button", { name: "Expand" });
+      expect(expand).toHaveAttribute("aria-pressed", "false");
+      await user.click(expand);
+      expect(showPopover).toHaveBeenCalledTimes(1);
+      // jsdom hides every popover, because it has no top layer to show one in.
+      const exit = screen.getByRole("button", { name: "Exit full view", hidden: true });
+      expect(exit).toHaveAttribute("aria-pressed", "true");
+      await user.click(exit);
+      expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-pressed", "false");
+      await user.click(screen.getByRole("button", { name: "Expand" }));
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-pressed", "false");
+      expect(screen.getByTestId("scene")).toBe(scene);
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+    }
+  });
 
   it("frees a model when another one is picked and when the page closes", async () => {
     const user = userEvent.setup();
@@ -62,7 +174,7 @@ describe("Viewport", () => {
     expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
     expect(sample.freed).toEqual([]);
 
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText(/Bounding box 40 × 50 × 60 mm/)).toBeVisible();
     expect(sample.freed).toEqual(["geometry", "material"]);
     expect(bracket.freed).toEqual([]);
@@ -91,7 +203,7 @@ describe("Viewport", () => {
     render(<Viewport />);
     expect(await screen.findByTestId("scene")).toBeInTheDocument();
 
-    await user.selectOptions(await screen.findByLabelText("Model file"), "broken.stl");
+    await user.click(await screen.findByRole("button", { name: "Open broken.stl" }));
     expect(screen.getByRole("status")).toHaveTextContent("Loading the 3D viewport…");
     expect(screen.queryByTestId("scene")).not.toBeInTheDocument();
     expect(screen.queryByText(/Bounding box/)).not.toBeInTheDocument();
@@ -111,7 +223,7 @@ describe("Viewport", () => {
     render(<Viewport />);
     expect(await screen.findByRole("alert")).toHaveTextContent("3D rendering is unavailable on this device.");
     expect(screen.getByText("Bounding box 20 × 20 × 20 mm. Fits the K2 Plus 350 mm cube.")).toBeVisible();
-    expect(screen.getByLabelText("Model file")).toBeEnabled();
+    expect(screen.getByRole("searchbox", { name: "Search models" })).toBeEnabled();
   });
 
   it("measures the model again when it is turned", async () => {
@@ -136,7 +248,7 @@ describe("Viewport", () => {
     vi.mocked(loadMesh).mockResolvedValueOnce(boxModel(20, 20, 20).mesh).mockResolvedValueOnce(parts);
     render(<Viewport />);
     expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText("Bounding box 330 × 20 × 20 mm. As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
@@ -159,7 +271,7 @@ describe("Viewport", () => {
     await user.click(importBtn);
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(alertSpy).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("Model file")).toHaveValue("bracket.stl");
+    expect(await screen.findByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("shows an inline alert instead of window.alert when Open folder fails and clears it on success", async () => {

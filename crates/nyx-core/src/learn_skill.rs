@@ -336,64 +336,19 @@ pub fn write_learned_skill(skills_dir: &Path, draft: &LearnDraft) -> Result<Path
     Ok(path)
 }
 
-/// Pull readable strings out of a PDF's content streams. Good enough for
-/// text-heavy docs; scanned-image PDFs return an error.
+/// The text of a PDF. A scanned one has none and returns an error.
 pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
-    if bytes.len() < 8 || !bytes.starts_with(b"%PDF") {
-        return Err("Not a PDF file.".into());
-    }
-    let raw = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut i = 0;
-    let chars: Vec<char> = raw.chars().collect();
-    while i < chars.len() {
-        if chars[i] == '(' {
-            i += 1;
-            let mut piece = String::new();
-            while i < chars.len() {
-                let c = chars[i];
-                if c == ')' {
-                    break;
-                }
-                if c == '\\' && i + 1 < chars.len() {
-                    let n = chars[i + 1];
-                    match n {
-                        'n' => piece.push('\n'),
-                        'r' => piece.push('\r'),
-                        't' => piece.push('\t'),
-                        '(' | ')' | '\\' => piece.push(n),
-                        _ => piece.push(n),
-                    }
-                    i += 2;
-                    continue;
-                }
-                piece.push(c);
-                i += 1;
-            }
-            let t = piece.trim();
-            if t.chars().count() >= 2
-                && t.chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
-                    .count()
-                    * 2
-                    >= t.chars().count()
-            {
-                if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                    out.push(' ');
-                }
-                out.push_str(t);
-            }
-        }
-        i += 1;
-    }
-    let out = out.trim().to_string();
-    if out.chars().count() < 20 {
-        return Err(
-            "Could not read text from that PDF (it may be scanned images). Nothing was saved."
-                .into(),
-        );
-    }
-    Ok(out)
+    use crate::pdf_text::{pages, PdfError};
+    let text = pages(bytes)
+        .map(|pages| pages.join("\n\n").trim().to_string())
+        .and_then(|text| match text.chars().count() {
+            0..20 => Err(PdfError::NoText),
+            _ => Ok(text),
+        });
+    text.map_err(|e| match e {
+        PdfError::NotPdf => e.to_string(),
+        PdfError::Locked | PdfError::NoText => format!("{e} Nothing was saved."),
+    })
 }
 
 /// Read text files under a confined folder (or a single file). Skips binaries.

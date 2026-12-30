@@ -211,6 +211,29 @@ pub fn is_free_model(id: &str) -> bool {
     id.ends_with(":free") || id == OPENROUTER_FREE_ROUTER || id.ends_with("/openrouter/free")
 }
 
+/// A model that answers something other than a chat (a safety classifier,
+/// an embedding or rerank model): Auto never adds it to its pool. Matched on
+/// whole words of the id (`llama-guard-4`, `text-embedding-3`), so
+/// `vanguard-70b` stays a chat model; the router also leaves out a model
+/// whose listing says it answers in something other than text.
+pub fn utility_model(id: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "safety",
+        "guard",
+        "moderation",
+        "embed",
+        "embedding",
+        "embeddings",
+        "rerank",
+        "reranker",
+        "shield",
+        "shieldgemma",
+    ];
+    id.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| WORDS.contains(&w))
+}
+
 /// The registry id of a model on a provider you added: `<provider>/<model>`.
 /// xAI ids never have a `/`, so the two can't collide.
 pub fn provider_model_id(provider: &str, model: &str) -> String {
@@ -307,6 +330,20 @@ fn listed_efforts(row: &Value) -> Option<Vec<String>> {
                     .and_then(|e| e.get("levels").or(Some(e))),
             )
         })
+        .or_else(|| anthropic_efforts(caps?.get("effort")?))
+}
+
+/// Anthropic's own form: `{"supported": true, "low": {"supported": true}, …}`.
+/// Its `max` is left out: the app's top level is `xhigh`, and a step up to
+/// `max` would go out as an `xhigh` the model may not take.
+fn anthropic_efforts(effort: &Value) -> Option<Vec<String>> {
+    let takes = |v: &Value| v["supported"] == true;
+    let levels: Vec<String> = ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .filter(|level| takes(effort) && takes(&effort[*level]))
+        .map(str::to_string)
+        .collect();
+    (!levels.is_empty()).then_some(levels)
 }
 
 /// An OpenAI-compatible `/models` listing (OpenRouter and the like), ids as
@@ -611,6 +648,20 @@ mod tests {
         assert!(!serde_json::to_string(&ModelMeta::bare("grok-4.7"))
             .unwrap()
             .contains("reasoning"));
+    }
+
+    #[test]
+    fn anthropic_efforts_are_read_from_its_nested_form() {
+        let body = r#"{"data":[
+            {"id":"claude-sonnet-4-6","capabilities":{"effort":{"supported":true,
+                "low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},
+                "xhigh":{"supported":false},"max":{"supported":true}}}},
+            {"id":"claude-haiku-4-5","capabilities":{"effort":{"supported":false,"low":{"supported":false}}}}
+        ]}"#;
+        let got = parse_anthropic_catalog("anthropic", body).unwrap();
+        let efforts = got[0].efforts.as_deref().unwrap();
+        assert_eq!(efforts, ["low", "medium", "high"]);
+        assert_eq!(got[1].efforts, None);
     }
 
     #[test]

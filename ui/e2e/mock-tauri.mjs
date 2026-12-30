@@ -41,9 +41,32 @@ export function capabilities() {
     autoSetup: false,
     code: true,
     mods: true,
+    printLab: true,
     windowControls: true,
   };
 }
+
+const slicerEngine = (id, name, source, offeredVersion, over = {}) => ({
+  id, name, licence: "AGPL-3.0", sourceUrl: `https://github.com/${source}`, default: false, offeredVersion,
+  canInstall: true, origin: null, path: null, version: null, size: null, health: null, refusal: null, update: false,
+  customPath: null, customMissing: false, job: null, ...over,
+});
+const healthy = (version) => ({ ok: true, version, detail: null });
+const SLICER_ENGINES = [
+  slicerEngine("orca-slicer", "OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4", {
+    default: true, origin: "managed", path: "/home/user/.config/nyx-agent/bin/orcaslicer/orca-slicer", version: "2.4.0",
+    size: 201_214_456, health: healthy("2.4.0"), update: true,
+  }),
+  slicerEngine("creality-print", "Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3"),
+  slicerEngine("prusa-slicer", "PrusaSlicer", "prusa3d/PrusaSlicer", null, {
+    origin: "found", path: "/var/lib/flatpak/exports/bin/com.prusa3d.PrusaSlicer", version: "2.9.8", health: healthy("2.9.8"),
+  }),
+  slicerEngine("bambu-studio", "Bambu Studio", "bambulab/BambuStudio", "02.09.02.65", {
+    origin: "found", path: "/home/user/Applications/Bambu_Studio_ubuntu-24.04.AppImage", version: "02.08.00.50",
+    size: 188_743_680, health: { ok: false, version: null, detail: "error while loading shared libraries: libwebkit2gtk-4.1.so.0" },
+  }),
+  slicerEngine("cura-engine", "CuraEngine", "Ultimaker/CuraEngine", "5.14.1"),
+];
 
 const BEHAVIOR = {
   closeToTray: true,
@@ -157,6 +180,279 @@ function homeView(over) {
   };
 }
 
+/** What Home's Command Center reads: a full set of zones, so layout checks
+ * measure the real page and not its error card. */
+const HOME_CENTER = {
+  version: 1,
+  updatedAtMs: 1_750_000_000_000,
+  stale: false,
+  payload: {
+    needsAttention: {
+      total: 3,
+      counts: { decisions: 1, workboard: 1, openLoops: 0, helperQuestions: 0, printerAlerts: 1 },
+      items: [
+        {
+          id: "decision_inbox:1",
+          source: "decision_inbox",
+          title: "Allow file write",
+          detail: "Approval waiting",
+          severity: "normal",
+          targetView: "chat",
+          targetId: "shot-chat",
+          createdAtMs: null,
+          actions: [
+            { id: "allow", label: "Allow", kind: "approve", risk: "confirm" },
+            { id: "deny", label: "Deny", kind: "deny", risk: "low" },
+          ],
+        },
+        {
+          id: "printer_alert:1",
+          source: "printer_alert",
+          title: "Printer filament runout",
+          detail: "42% done",
+          severity: "high",
+          targetView: "print-lab",
+          targetId: "printer-1",
+          createdAtMs: 1_750_000_000_000,
+          actions: [{ id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" }],
+        },
+        {
+          id: "workboard:1",
+          source: "workboard",
+          title: "Deploy check paused",
+          detail: "Paused",
+          severity: "normal",
+          targetView: "chat",
+          targetId: "shot-chat",
+          createdAtMs: 1_750_000_000_000,
+          actions: [{ id: "resume", label: "Resume run", kind: "resume", risk: "low" }],
+        },
+      ],
+    },
+    live: { activeCount: 0, printers: [], bgRuns: { liveCount: 0, jobs: [] }, routines: [] },
+    whatsNew: {
+      items: ["new", "updated", "idea", "new"].map((badge, i) => ({
+        id: `news-${i}`,
+        badge,
+        source: badge === "idea" ? "idea" : "pulse",
+        title: `Example update ${i + 1}`,
+        summary: "A short summary that takes up to two lines in its card before it is cut off.",
+        ago: `${i + 1}h ago`,
+        targetView: "pulse",
+        targetId: null,
+        risk: "low",
+      })),
+      pulsePosts: [],
+      ideas: [],
+      appUpdate: {
+        version: "1.0.0",
+        channel: "beta",
+        updatable: true,
+        phase: "idle",
+        targetVersion: null,
+        downloadPct: null,
+        note: null,
+        checkFailed: null,
+      },
+      updatesTile: { headline: "Up to date", caption: "", detail: null, tone: "normal", checked: true, waitingCount: 0 },
+      modelDrops: [],
+    },
+    quickActions: ["New chat", "Run tune-up", "Open Workboard", "Check updates"].map((label, i) => ({
+      id: `quick-${i}`,
+      label,
+      description: "",
+      targetView: "chat",
+      targetId: null,
+      actionKind: "nav",
+      risk: "low",
+      badgeCount: null,
+      enabled: true,
+    })),
+  },
+};
+
+/** One busy K2 Plus with four CFS slots, a Halot, a small ledger and a few
+ * models, so layout checks measure Print Lab with its panels filled. */
+const num = (min, max, unit = "", whole = false) => ({ type: "number", min, max, whole, unit });
+const pick = (...values) => ({ type: "choice", choices: values.map((value) => ({ value, label: value })) });
+const PRINT_LAB_SETTINGS = [
+  ["quality", "Quality & Layers", [["layerHeight", "Layer height", num(0.05, 0.6, "mm")], ["ironing", "Ironing", pick("none", "top")]]],
+  ["strength", "Strength & Infill", [["walls", "Walls", num(1, 20, "", true)], ["infill", "Infill", num(0, 100, "%")], ["infillPattern", "Infill pattern", pick("gyroid", "grid", "cubic")]]],
+  ["supports", "Supports & Bed Adhesion", [["supports", "Supports", { type: "toggle" }], ["supportStyle", "Support style", pick("normal", "tree", "organic")], ["brimType", "Brim", pick("none", "outer", "ears")]]],
+  ["surface", "Surface & Seams", [["seam", "Seam position", pick("aligned", "back", "random")]]],
+  ["speed", "Speed & Anti-Stringing", [["outerWallSpeed", "Outer wall speed", num(5, 1000, "mm/s")], ["retraction", "Retraction", num(0, 10, "mm")]]],
+  ["temperature", "Temperatures & Cooling", [["nozzleTemp", "Nozzle temperature", num(150, 350, "°C", true)], ["bedTemp", "Bed temperature", num(0, 120, "°C", true)], ["chamberTemp", "Chamber temperature", num(0, 60, "°C", true)]]],
+  ["fit", "Dimensional Fit", [["holeGrowth", "Hole growth", num(-1, 1, "mm")]]],
+  ["multicolor", "Multicolor & Waste", [["primeTower", "Prime tower", { type: "toggle" }]]],
+].map(([group, label, settings]) => ({ group, label, settings: settings.map(([key, name, kind]) => ({ key, label: name, kind })) }));
+
+// The desktop lists every setting. One nothing changed has no value of its own.
+const allSettings = (changed) => PRINT_LAB_SETTINGS.flatMap(({ group, settings }) => settings.map(({ key, label }) =>
+  changed.find((s) => s.key === key) ?? { key, label, group, value: null, source: "preset" }));
+
+const PRINT_LAB = {
+  fleet: { printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }] },
+  telemetry: {
+    name: "K2 Plus",
+    reachable: true,
+    error: null,
+    model: "K2 Plus",
+    bucket: "Moonraker",
+    state: "printing",
+    file: "plate.gcode",
+    progressPct: 35,
+    etaSecs: 4200,
+    layer: 12,
+    layers: 40,
+    nozzle: { now: 210, target: 220 },
+    bed: { now: 59, target: 60 },
+    chamber: { now: 38, target: 40 },
+    thumbnail: null,
+    slots: ["#d23b3b", "#2f7de1", "#e8e8e8", "#1f1f1f"].map((color, slotId) => ({
+      boxId: 1,
+      slotId,
+      state: "rfid",
+      material: "PLA",
+      name: "Hyper PLA",
+      color,
+      percent: 80 - slotId * 15,
+      selected: slotId === 0,
+    })),
+    k2Plus: true,
+    calibrationDefault: true,
+    message: null,
+    excludeObject: { objects: ["cube_1", "cube_2"], excluded: [], current: "cube_1" },
+    boxStatus: { state: "ready", activeSlot: "T1A", temp: 27, humidity: 32, error: null },
+    boxes: [{ id: 1, kind: "cfs", temp: 27, humidity: 32, error: null }],
+    sampledAtMs: 1_750_000_000_000,
+  },
+  models: ["cube.stl", "bracket.3mf", "vase.stl"].map((name) => ({
+    name,
+    format: name.split(".")[1],
+    size: 120_000,
+    modified: 1_750_000_000_000,
+  })),
+  // A 40 mm tetrahedron, as an STL.
+  preview: [
+    "solid s",
+    ...[
+      [[0, 0, 0], [0, 40, 0], [40, 0, 0]],
+      [[0, 0, 0], [40, 0, 0], [0, 0, 40]],
+      [[0, 0, 0], [0, 0, 40], [0, 40, 0]],
+      [[40, 0, 0], [0, 40, 0], [0, 0, 40]],
+    ].map(
+      (points) =>
+        `facet normal 0 0 0\nouter loop\n${points.map((v) => `vertex ${v.join(" ")}`).join("\n")}\nendloop\nendfacet`,
+    ),
+    "endsolid s",
+  ].join("\n"),
+  catalog: {
+    defaultMachine: "K2 Plus 0.4 nozzle",
+    slicer: "OrcaSlicer",
+    slicerInstalled: true, slicerProblem: null,
+    printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
+    settings: PRINT_LAB_SETTINGS,
+  },
+  options: {
+    hasCfs: true,
+    processes: ["0.20mm Standard"],
+    volume: { machine: "K2 Plus 0.4 nozzle", model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
+    filaments: [{ name: "Hyper PLA", material: "PLA", brim: false }],
+    process: "0.20mm Standard",
+    filament: "Hyper PLA",
+  },
+  // The AI changed three settings, the person one, and one needs a fix.
+  session: {
+    state: {
+      revision: 1, machine: "K2 Plus 0.4 nozzle", filaments: [{ name: "Hyper PLA", pressureAdvance: null, slot: null, loaded: null }],
+      settings: allSettings([
+        { key: "layerHeight", label: "Layer height", group: "quality", value: 0.24, source: "ai", preset: 0.2, why: "Thicker layers finish sooner." },
+        { key: "walls", label: "Walls", group: "strength", value: 6, source: "user", preset: 2, recommended: { value: 2, why: "Two walls print faster." } },
+        { key: "infill", label: "Infill", group: "strength", value: 10, source: "ai", preset: 15, why: "Light infill is enough for a part nobody loads." },
+        { key: "supports", label: "Supports", group: "supports", value: true, source: "preset" },
+        { key: "brimType", label: "Brim", group: "supports", value: "ears", source: "ai", preset: "none", why: "The part is 9 times taller than its base, so mouse ears hold it down." },
+        { key: "chamberTemp", label: "Chamber temperature", group: "temperature", value: 50, source: "user", preset: 0 },
+      ]),
+      warnings: [{
+        rule: "chamberTemp", severity: "block", settings: ["chamberTemp"],
+        message: "A 50 °C chamber is too warm for PLA. It softens in the hotend and jams.",
+        fix: { label: "Set the chamber to 35 °C", settings: { chamberTemp: 35 } },
+      }],
+      capabilities: { hasCfs: true, hasCalibrationToggle: true, hasChamberTemp: true, hasAuxFan: true },
+      analysis: {
+        sizeMm: [40, 40, 40], fitsBed: true, bodies: 1,
+        overhangs: { steepestDeg: 62, unsupportedAreaMm2: 84 },
+        stance: { heightToBase: 1 }, thin: { thinnestWallMm: 1.6 }, joints: { printInPlace: false },
+      },
+    },
+  },
+  halotPrinters: {
+    printers: [{ id: "saved:Resin", name: "Resin", address: "192.168.1.60", model: null, saved: true }],
+    unreachable: 0,
+  },
+  halotStatus: {
+    state: "idle",
+    stateLabel: "idle",
+    file: null,
+    progressPct: null,
+    layer: null,
+    layers: null,
+    etaSecs: null,
+    error: null,
+    busy: false,
+    uploaded: null,
+    upload: null,
+    result: null,
+    canUpload: true,
+    canPause: false,
+    canStop: false,
+  },
+  uvtools: { available: true, version: "5.0.0", managed: true, path: null },
+  filament: {
+    spools: ["#d23b3b", "#2f7de1"].map((color, slotId) => ({
+      id: `spool-${slotId}`,
+      name: "Hyper PLA",
+      vendor: "Example",
+      material: "PLA",
+      color,
+      grams: 640 - slotId * 200,
+      capacity: 1000,
+      printer: "K2 Plus",
+      slot: { boxId: 1, slotId },
+      tag: { kind: "byHand" },
+    })),
+    resins: [
+      { id: "grey", name: "", vendor: "", kind: "Standard", color: "#808080", ml: 700, capacity: 1000, printer: "" },
+    ],
+  },
+  history: {
+    jobs: ["cube", "bracket", "vase"].map((name, i) => ({
+      key: `job-${i}`,
+      name,
+      end: "finished",
+      cause: null,
+      started: 1_750_000_000 - i * 90_000,
+      ended: 1_750_003_600 - i * 90_000,
+      printSecs: 3600,
+      fileKept: true,
+      spent: [
+        {
+          tool: 0,
+          material: "PLA",
+          color: "#d23b3b",
+          grams: 12.5,
+          from: "slicer",
+          taken: { spool: "spool-0", grams: 12.5, atMs: 1 },
+          byHand: false,
+        },
+      ],
+    })),
+    totals: { jobs: 3, printSecs: 10_800, filamentMm: 5000 },
+    untracked: [],
+    error: null,
+  },
+};
+
 /** Mission Control with the tiles the shell fills (same shape as Home.test.tsx). */
 const HOME = {
   preset: "mission_control",
@@ -174,20 +470,11 @@ const HOME = {
       tile: {
         kind: "objectives",
         xp: XP,
-        mission: {
-          conversationId: "shot-chat",
-          title: "Diamond by Sunday",
-          status: "active",
-          done: 1,
-          total: 3,
-          canAccept: false,
-          accepted: false,
-          steps: [
-            { id: "1", text: "Aim routine 12/20", status: "verified" },
-            { id: "2", text: "Three ranked wins", status: "attempted" },
-            { id: "3", text: "Review one replay", status: "attempted" },
-          ],
-        },
+        today: [
+          { id: "1", title: "Aim routine 12/20", detail: "Done", done: true },
+          { id: "2", title: "Three ranked wins", detail: "0 / 3", done: false },
+          { id: "3", title: "Review one replay", detail: "0 / 1", done: false },
+        ],
       },
     },
     {
@@ -406,6 +693,29 @@ const EMPTY_AI_MODELS = {
     searxngProblem: "",
     braveKeySet: false,
   },
+  openrouter: {
+    connection: "disconnected",
+    pause: null,
+    offline: false,
+    freeOnly: false,
+    pick: null,
+    roster: [],
+    rosterReadMs: 0,
+    paid: [],
+    paidReady: false,
+    retain: false,
+    freeCloud: true,
+    freeLimit: null,
+    freeRemaining: null,
+    today: null,
+    freeModels: 0,
+    freeContext: null,
+    savedAnswers: { on: true, kept: 0, savedThisWeek: 0 },
+    stale: false,
+    dataPolicy: "",
+    keysPage: "https://openrouter.ai/settings/keys",
+    keychainHelp: "Nyx Agent can't reach this computer's keychain, where it keeps keys, so nothing was saved. Start or unlock your keyring (GNOME Keyring or KWallet), then try again.",
+  },
   status: "",
 };
 const EMPTY_LOCAL_AI = {
@@ -566,6 +876,9 @@ export function initScript(theme = "ops-dark") {
     chips: QUICK_CHIPS,
     codeChips: CODE_CHIPS,
     home: HOME,
+    homeCenter: HOME_CENTER,
+    printLab: PRINT_LAB,
+    slicerEngines: SLICER_ENGINES,
     behavior: BEHAVIOR,
     memory: EMPTY_MEMORY,
     privacy: EMPTY_PRIVACY,
@@ -640,8 +953,17 @@ export function initScript(theme = "ops-dark") {
     }
     function reply(cmd, args) {
       switch (cmd) {
-        case "plugin:event|listen":
+        case "plugin:event|listen": {
+          const event = args && args.event;
+          const handler = args && args.handler;
+          if (event && handler != null) {
+            if (!window.__GROKHUB_LISTENERS__) window.__GROKHUB_LISTENERS__ = {};
+            const list = window.__GROKHUB_LISTENERS__[event] || [];
+            list.push(handler);
+            window.__GROKHUB_LISTENERS__[event] = list;
+          }
           return 1;
+        }
         case "plugin:event|unlisten":
         case "plugin:event|emit":
         case "plugin:event|emit-to":
@@ -732,6 +1054,8 @@ export function initScript(theme = "ops-dark") {
         case "reset_playbook":
         case "delete_playbook":
           return fix.playbooks;
+        case "cancel_playbook_draft":
+          return null;
         case "workflow_library":
         case "workflow_save":
         case "workflow_reset":
@@ -835,8 +1159,40 @@ export function initScript(theme = "ops-dark") {
         case "get_learned":
         case "learned_act":
           return fix.learned;
-        case "openrouter_sign_in_status":
+        case "chatgpt_sign_in_status":
           return { waiting: null };
+        case "openrouter_sign_in_status":
+          return fix.openrouterSignIn ?? { waiting: null, code: null };
+        case "start_openrouter_sign_in":
+        case "start_openrouter_code_sign_in":
+          return { url: "https://openrouter.ai/auth?code_challenge=c&code_challenge_method=S256&key_label=Nyx%20Agent", opened: true, why: "" };
+        case "wait_openrouter_sign_in":
+          return new Promise(() => {});
+        case "stop_openrouter_sign_in":
+          return null;
+        case "free_requests":
+          return fix.aiModels.openrouter.today;
+        case "local_model_ready":
+          return Boolean(window.__GROKHUB_LOCAL_READY__);
+        case "finish_openrouter_code_sign_in":
+        case "connect_openrouter_key":
+        case "disconnect_openrouter":
+        case "check_openrouter":
+        case "pick_openrouter_model":
+        case "refresh_openrouter_models":
+        case "set_openrouter_retain":
+          return fix.aiModels;
+        case "set_free_cloud":
+          fix.aiModels.openrouter.freeCloud = args.on;
+          return structuredClone(fix.aiModels);
+        case "set_reuse_saved_answers":
+          fix.aiModels.openrouter.savedAnswers.on = args.on;
+          return structuredClone(fix.aiModels);
+        case "clear_saved_answers":
+          fix.aiModels.openrouter.savedAnswers.kept = 0;
+          return structuredClone(fix.aiModels);
+        case "ask_free_cloud":
+          return window.__GROKHUB_FREE_CLOUD_ASK__ || "never";
         case "get_ai_models":
         case "add_ai_provider":
         case "allow_ai_provider":
@@ -844,6 +1200,66 @@ export function initScript(theme = "ops-dark") {
         case "save_web_search":
         case "save_brave_key":
           return fix.aiModels;
+        case "get_route_mode":
+        case "set_route_mode": {
+          const mode = (args && args.mode) || (window.__GROKHUB_ROUTE_MODE__ || "auto");
+          if (args && args.mode) window.__GROKHUB_ROUTE_MODE__ = args.mode;
+          return {
+            mode,
+            effective: mode,
+            forced: false,
+            forcedWhy: null,
+            cloudReady: true,
+            frontierReady: true,
+            offline: false,
+            resourcesFree: true,
+          };
+        }
+        case "note_route_override": {
+          const mode = window.__GROKHUB_ROUTE_MODE__ || "auto";
+          return {
+            mode,
+            effective: mode,
+            forced: false,
+            forcedWhy: null,
+            cloudReady: true,
+            frontierReady: true,
+            offline: false,
+            resourcesFree: true,
+          };
+        }
+        case "send_chat": {
+          const conversationId = (args && args.conversationId) || "shot-chat";
+          const text = (args && args.text) || "";
+          const emit = (event) => {
+            const list = (window.__GROKHUB_LISTENERS__ && window.__GROKHUB_LISTENERS__["chat://event"]) || [];
+            if (!window.__TAURI_INTERNALS__) return;
+            for (const handler of list) {
+              window.__TAURI_INTERNALS__.runCallback(handler, {
+                event: "chat://event",
+                id: handler,
+                payload: { conversationId, event },
+              });
+            }
+          };
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              emit({ kind: "text", text: text ? ("Got it: " + text) : "Got it." });
+              emit(
+                window.__GROKHUB_MODEL_LINE__ || {
+                  kind: "modelLine",
+                  text: "Gemma 4 E2B",
+                  model: "Gemma 4 E2B",
+                  place: "local",
+                  reason: "local:default",
+                  why: "Ran on this computer.",
+                },
+              );
+              emit({ kind: "done", stop: "end_turn" });
+              resolve("end_turn");
+            }, 40);
+          });
+        }
         case "get_local_ai":
         case "save_local_ai":
         case "reset_local_ai":
@@ -1134,6 +1550,75 @@ export function initScript(theme = "ops-dark") {
         case "get_home_layout":
         case "home_view":
           return fix.home;
+        case "get_home_center":
+        case "get_home_center_snapshot":
+          return fix.homeCenter;
+        case "print_lab_fleet":
+          return fix.printLab.fleet;
+        case "print_lab_telemetry":
+          return fix.printLab.telemetry;
+        case "print_lab_models":
+          return fix.printLab.models;
+        case "print_lab_preview":
+          return new TextEncoder().encode(fix.printLab.preview).buffer;
+        case "print_lab_slicer_catalog":
+          return fix.printLab.catalog;
+        case "print_lab_slicer_options":
+          return fix.printLab.options;
+        case "print_lab_slice_status":
+          return null;
+        case "print_lab_session_sync":
+        case "print_lab_session_edit":
+        case "print_lab_session_revert":
+        case "print_lab_session_tune":
+        case "print_lab_session_fix":
+          return fix.printLab.session;
+        case "print_lab_filament":
+          return fix.printLab.filament;
+        case "print_lab_print_history":
+          return fix.printLab.history;
+        case "print_lab_uvtools_status":
+          return fix.printLab.uvtools;
+        case "slicer_engines_list":
+        case "slicer_engines_redetect":
+        case "slicer_engine_install":
+        case "slicer_engine_cancel":
+        case "slicer_engine_remove":
+        case "slicer_engine_set_default":
+        case "slicer_engine_set_path":
+        case "slicer_engine_browse": {
+          const all = fix.slicerEngines;
+          const one = all.find((e) => e.id === args?.id);
+          const gone = { origin: null, path: null, version: null, size: null, health: null, refusal: null, update: false };
+          if (cmd === "slicer_engine_set_default") for (const e of all) e.default = e === one;
+          if (cmd === "slicer_engine_remove") Object.assign(one, gone);
+          if (cmd === "slicer_engine_cancel") one.job = null;
+          if (cmd === "slicer_engine_install") {
+            one.job = { state: "running", canCancel: true, step: "downloading", done: 0, total: 209_715_200 };
+          }
+          if (cmd === "slicer_engine_set_path") {
+            const custom = args.path ? { origin: "custom", path: args.path, health: { ok: true, version: null, detail: null } } : gone;
+            Object.assign(one, custom, { customPath: args.path || null });
+          }
+          if (cmd === "slicer_engines_list") {
+            for (const e of all.filter((x) => x.job)) {
+              e.job.done += 41_943_040;
+              if (e.job.done > e.job.total) {
+                const version = e.offeredVersion ?? "2.9.8";
+                const path = ["/home/user/.config/nyx-agent/bin/slicers", e.id, version, e.name].join("/");
+                Object.assign(e, { job: null, origin: "managed", path, version, size: e.job.total, refusal: null, update: false });
+                e.health = { ok: true, version, detail: null };
+              }
+            }
+          }
+          return structuredClone(all);
+        }
+        case "halot_printers":
+          return fix.printLab.halotPrinters;
+        case "halot_status":
+          return fix.printLab.halotStatus;
+        case "print_lab_trash":
+          return emptyList;
         case "get_home_slot": {
           const found = fix.home.slots.find((s) => s.module === args.module);
           return found ? found.tile : null;

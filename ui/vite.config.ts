@@ -102,6 +102,7 @@ export default defineConfig(({ command, mode }) => {
     // the toast tests read the toast sheet, and Settings.provider-form.test.ts reads Settings.css.
     css: {
       include: [
+        /\.css\?raw$/,
         /styles\.css/,
         /nyx-desk\.css/,
         /Toasts\.css/,
@@ -111,6 +112,10 @@ export default defineConfig(({ command, mode }) => {
         /Team\.css/,
         /Automations\.css/,
         /run-phase\.css/,
+        /home-tiles-visuals\.css/,
+        /PrintLab\.css/,
+        /PrintersTab\.css/,
+        /route-mode\.css/,
       ],
     },
     // Workers stay up between files, so each loads vitest, jsdom and the

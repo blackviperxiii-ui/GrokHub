@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::tools::shell::{spawn_background, WaitPoll};
+use crate::tools::print3d::prepare::SlicedFiles;
+use crate::tools::shell::{spawn_background, Launch, WaitPoll};
 use crate::CancelToken;
 
 const RING_CAP: usize = 1024 * 1024;
@@ -22,6 +23,9 @@ pub const MONITOR_CAP_MS: u64 = 10 * 60 * 60 * 1000;
 const WAIT_CAP_MS: u64 = 120_000;
 /// The most tasks one output read waits on.
 pub(crate) const JOIN_MAX: usize = 8;
+/// Who wrote a file a background command left in Print Lab.
+const TASK_TOOL: &str = "background-task";
+
 /// After an adopted command ends, how long its foreground readers get to
 /// pass on the last of its output before the finished notice is written.
 const ADOPTED_SETTLE: Duration = Duration::from_millis(200);
@@ -146,6 +150,11 @@ struct TaskSlot {
     read_at: AtomicU64,
     phase: Mutex<Phase>,
     kill: Arc<dyn Fn() + Send + Sync>,
+    /// A command's graceful stop. Helpers have none.
+    stop: Option<crate::tools::shell::Stopper>,
+    /// Set once the graceful stop began, so the end it brings is a kill and
+    /// not an exit.
+    stopping: AtomicBool,
     /// Set when this task was started by a monitor. Halt stops it with the rest.
     owned_by_monitor: bool,
     /// Subagent id that started this command or child agent. Cancel of that agent kills it.
@@ -276,6 +285,8 @@ struct HubInner {
     /// finish notice would only repeat it.
     joined: HashSet<String>,
     halted: bool,
+    /// Everything was halted, not only this session.
+    halted_everywhere: bool,
     pending_usage: crate::Usage,
 }
 
@@ -358,6 +369,7 @@ impl TaskHub {
                 notices: VecDeque::new(),
                 joined: HashSet::new(),
                 halted: false,
+                halted_everywhere: false,
                 pending_usage: crate::Usage::default(),
             }),
             nonce: crate::work::random_base36(12),
@@ -379,30 +391,44 @@ impl TaskHub {
 
     /// A new user turn may start tasks again. Processes killed by Halt stay dead.
     pub fn reopen(&self) {
-        self.lock().halted = false;
+        let mut hub = self.lock();
+        hub.halted = false;
+        hub.halted_everywhere = false;
+    }
+
+    /// Whether Halt stopped everything. The chat's own Stop halts its hub
+    /// too, but leaves a running command time to clean up.
+    pub(crate) fn is_halted_everywhere(&self) -> bool {
+        self.lock().halted_everywhere
+    }
+
+    pub(crate) fn mark_halted_everywhere(&self) {
+        self.lock().halted_everywhere = true;
     }
 
     pub fn spawn(self: &Arc<Self>, cwd: &Path, command: &str) -> Result<String, String> {
-        self.spawn_owned(cwd, command, false, None)
+        self.spawn_owned(cwd, &plain(cwd, command), false, None)
     }
 
-    pub fn spawn_for(
+    /// Start `launch` as a background task of `workspace`, which may be
+    /// another folder than the one it runs in.
+    pub(crate) fn spawn_for(
         self: &Arc<Self>,
-        cwd: &Path,
-        command: &str,
+        workspace: &Path,
+        launch: &Launch<'_>,
         owner: Option<&str>,
     ) -> Result<String, String> {
-        self.spawn_owned(cwd, command, false, owner.map(str::to_string))
+        self.spawn_owned(workspace, launch, false, owner.map(str::to_string))
     }
 
     fn spawn_owned(
         self: &Arc<Self>,
-        cwd: &Path,
-        command: &str,
+        workspace: &Path,
+        launch: &Launch<'_>,
         owned_by_monitor: bool,
         owner: Option<String>,
     ) -> Result<String, String> {
-        let command = command.trim().to_string();
+        let command = launch.command.trim().to_string();
         if command.is_empty() {
             return Err("command is required".into());
         }
@@ -412,9 +438,12 @@ impl TaskHub {
         if self.is_halted() {
             return Err("halted".into());
         }
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|err| crate::tools::workspace_unavailable_error(cwd, &err))?;
+        let canonical = |dir: &Path| {
+            dir.canonicalize()
+                .map_err(|err| crate::tools::workspace_unavailable_error(dir, &err))
+        };
+        let workspace = canonical(workspace)?;
+        let cwd = canonical(launch.cwd)?;
         let id = {
             let mut hub = self.lock();
             if hub.halted {
@@ -423,16 +452,20 @@ impl TaskHub {
             hub.seq = hub.seq.saturating_add(1);
             format!("t{}", hub.seq)
         };
-        let proc = spawn_background(&cwd, &command)?;
+        let proc = spawn_background(&Launch {
+            cwd: &cwd,
+            command: &command,
+            pty: launch.pty,
+        })?;
         if self.is_halted() {
             proc.kill_tree();
             return Err("halted".into());
         }
-        self.watch(&id, proc, command, &cwd, owned_by_monitor, owner);
+        self.watch(&id, proc, command, &workspace, owned_by_monitor, owner);
         Ok(id)
     }
 
-    /// Track `proc`, run in `cwd`, as task `id` and supervise it until it ends.
+    /// Track `proc`, a command of the workspace `cwd`, as task `id` and supervise it until it ends.
     fn watch(
         self: &Arc<Self>,
         id: &str,
@@ -448,6 +481,8 @@ impl TaskHub {
             read_at: AtomicU64::new(0),
             phase: Mutex::new(Phase::Running),
             kill: proc.killer(),
+            stop: Some(proc.stopper()),
+            stopping: AtomicBool::new(false),
             owned_by_monitor,
             owner,
             agent: false,
@@ -462,7 +497,12 @@ impl TaskHub {
         let notice_hub = Arc::clone(self);
         let task_id = id.to_string();
         let watched = Arc::clone(&slot);
-        thread::spawn(move || supervise(proc, watched, notice_hub, task_id));
+        // The tool that started the command answers before it ends.
+        let sliced = SlicedFiles::before(TASK_TOOL);
+        thread::spawn(move || {
+            supervise(proc, watched, notice_hub, task_id);
+            sliced.announce(TASK_TOOL);
+        });
         slot
     }
 
@@ -593,6 +633,8 @@ impl TaskHub {
             read_at: AtomicU64::new(0),
             phase: Mutex::new(Phase::Running),
             kill,
+            stop: None,
+            stopping: AtomicBool::new(false),
             owned_by_monitor: false,
             owner,
             agent: true,
@@ -878,9 +920,12 @@ impl TaskHub {
     pub fn kill(&self, id: &str) -> Result<String, String> {
         let slot = self.lock().tasks.get(id).cloned();
         if let Some(slot) = slot {
-            kill_slot(&slot);
+            let how = stop_slot(&slot);
             self.mark();
-            return Ok(format!("killed {id}"));
+            return Ok(match how {
+                Some(how) => format!("killed {id}\n({how})"),
+                None => format!("killed {id}"),
+            });
         }
         if self.stop_monitor(id) {
             self.mark();
@@ -906,7 +951,7 @@ impl TaskHub {
             Some(text) => Some(regex::Regex::new(text).map_err(|err| format!("pattern: {err}"))?),
         };
         let launched = if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
-            Some(self.spawn_owned(cwd, &command, true, None)?)
+            Some(self.spawn_owned(cwd, &plain(cwd, &command), true, None)?)
         } else {
             None
         };
@@ -1100,6 +1145,30 @@ impl TaskHub {
     }
 }
 
+/// The folder and command of a task that names nothing else.
+fn plain<'a>(cwd: &'a Path, command: &'a str) -> Launch<'a> {
+    Launch {
+        cwd,
+        command,
+        pty: false,
+    }
+}
+
+/// Stops a task somebody asked to stop. A running command first gets the
+/// chance to end by itself, and the answer says how it ended.
+fn stop_slot(slot: &TaskSlot) -> Option<&'static str> {
+    let running = matches!(
+        *slot.phase.lock().unwrap_or_else(|err| err.into_inner()),
+        Phase::Running
+    );
+    let how = slot.stop.as_ref().filter(|_| running).map(|stop| {
+        slot.stopping.store(true, Ordering::SeqCst);
+        stop()
+    });
+    kill_slot(slot);
+    how
+}
+
 fn kill_slot(slot: &TaskSlot) {
     let mut phase = slot.phase.lock().unwrap_or_else(|err| err.into_inner());
     if matches!(*phase, Phase::Running) {
@@ -1128,7 +1197,10 @@ fn format_output(slot: &TaskSlot, phase: Phase, session: &str) -> String {
             session: Some(session),
             outside: true,
         });
-    let mut body = crate::tools::shell::cap_output(&String::from_utf8_lossy(&bytes), keep.as_ref());
+    // Only output that still holds everything since the last read is saved
+    // as the whole output.
+    let saved_from = if truncated { None } else { keep.as_ref() };
+    let mut body = crate::tools::shell::cap_output(&String::from_utf8_lossy(&bytes), saved_from);
     // What the task printed is outside data. A subagent's result that our
     // own code fenced whole is kept as written; the run reading it has still
     // read outside text if the helper's run did.
@@ -1183,6 +1255,9 @@ fn supervise(
             WaitPoll::Running => thread::sleep(POLL),
             WaitPoll::Exited(code) => {
                 proc.disarm();
+                if slot.stopping.load(Ordering::SeqCst) {
+                    break Phase::Killed;
+                }
                 break Phase::Exited(code);
             }
             WaitPoll::Failed(err) => {
@@ -1400,6 +1475,83 @@ pub fn hub_for(session_id: &str) -> Arc<TaskHub> {
     hub
 }
 
+impl TaskHub {
+    pub(crate) fn has_task_or_monitor(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner.tasks.contains_key(id) || inner.monitors.contains_key(id)
+    }
+}
+
+/// Kill a background task or monitor when the caller has no direct `TaskHub`
+/// handle (for example, tool dispatch with `ctx.tasks == None`).
+///
+/// When `session` is provided, checks that session's registered hub and any
+/// linked child (`/bg`) sessions so unrelated chats stay isolated. When no
+/// session is given, kills the task only if it resolves unambiguously to a
+/// single registered hub.
+pub fn kill_without_hub(session: Option<&str>, id: &str) -> Result<String, String> {
+    let session = session.filter(|s| !s.is_empty());
+    if let Some(session_id) = session {
+        let (own_hub, child_hubs) = {
+            let world = lock_world();
+            let own = world.hubs.get(session_id).cloned();
+            let mut children = Vec::new();
+            let mut visited = HashSet::new();
+            visited.insert(session_id.to_string());
+            let mut stack: Vec<String> =
+                world.children.get(session_id).cloned().unwrap_or_default();
+            while let Some(cur) = stack.pop() {
+                if !visited.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(hub) = world.hubs.get(&cur) {
+                    children.push(Arc::clone(hub));
+                }
+                if let Some(kids) = world.children.get(&cur) {
+                    for kid in kids {
+                        stack.push(kid.clone());
+                    }
+                }
+            }
+            (own, children)
+        };
+
+        if let Some(hub) = own_hub
+            && hub.has_task_or_monitor(id)
+        {
+            return hub.kill(id);
+        }
+
+        let mut matches: Vec<Arc<TaskHub>> = child_hubs
+            .into_iter()
+            .filter(|hub| hub.has_task_or_monitor(id))
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("{UNKNOWN_ID_OPENS} `{id}`")),
+            1 => matches.pop().unwrap().kill(id),
+            _ => Err(format!(
+                "Task `{id}` matches multiple linked background sessions; specify a session or TaskHub"
+            )),
+        };
+    }
+
+    let hubs: Vec<Arc<TaskHub>> = {
+        let world = lock_world();
+        world.hubs.values().cloned().collect()
+    };
+    let mut matches: Vec<Arc<TaskHub>> = hubs
+        .into_iter()
+        .filter(|hub| hub.has_task_or_monitor(id))
+        .collect();
+    match matches.len() {
+        0 => Err(format!("{UNKNOWN_ID_OPENS} `{id}`")),
+        1 => matches.pop().unwrap().kill(id),
+        _ => Err(format!(
+            "Task `{id}` matches multiple sessions; specify a session or TaskHub"
+        )),
+    }
+}
+
 /// Remember a `/bg` engine so Halt and session delete stop it with the parent.
 pub fn link_child(parent: &str, child: &str) {
     if parent.is_empty() || child.is_empty() || parent == child {
@@ -1436,8 +1588,17 @@ pub fn halt_session(session_id: &str) {
 /// foreground and `/bg` alike. A later user turn reopens its own hub.
 pub fn halt_all_sessions() {
     for id in live_session_ids() {
-        halt_session(&id);
+        halt_with_everything(&id);
     }
+}
+
+/// [`halt_session`] for a session that ends because everything does.
+fn halt_with_everything(id: &str) {
+    let hub = lock_world().hubs.get(id).cloned();
+    if let Some(hub) = hub {
+        hub.mark_halted_everywhere();
+    }
+    halt_session(id);
 }
 
 /// Every session with a task hub or a registered cancel token.
@@ -1711,6 +1872,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 1,
                 state: crate::RetryPhase::Retrying,
+                wait_ms: None,
             },
         );
         assert_eq!(hub.retry("s1"), "retrying");
@@ -1720,6 +1882,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 1,
                 state: crate::RetryPhase::Recovered,
+                wait_ms: None,
             },
         );
         assert_eq!(hub.retry("s1"), "recovered");
@@ -1729,6 +1892,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 2,
                 state: crate::RetryPhase::Retrying,
+                wait_ms: None,
             },
         );
         hub.note_end("s1", &crate::Usage::default());
@@ -1888,8 +2052,14 @@ mod tests {
         let (command, timeout) = first_then_second();
         let args = serde_json::json!({"command": command, "timeout": timeout});
         let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
-        let out =
-            crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt));
+        let out = crate::tools::shell::run_adoptable(
+            &dir,
+            None,
+            &args,
+            (&|| false, &|| false),
+            Some(&mut adopt),
+            None,
+        );
         assert!(!out.failed, "{}", out.text);
         assert!(
             out.text.contains("moved to the background as task t1"),
@@ -1916,6 +2086,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_task_asks_first_then_forces_and_says_which() {
+        let dir = scratch("kill-how");
+        let hub = TaskHub::new("kill-how");
+        let start = |command: &str, file: &str| {
+            let id = hub.spawn(&dir, command).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join(file).exists() && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+            id
+        };
+        let tidy = start(
+            "trap 'echo tidied; exit 0' TERM; touch a; while :; do sleep 0.05; done",
+            "a",
+        );
+        assert_eq!(
+            hub.kill(&tidy).unwrap(),
+            format!("killed {tidy}\n(stopped with SIGTERM)")
+        );
+        let read = hub.read_output(&tidy, 5_000).unwrap();
+        assert!(read.contains("status: killed"), "{read}");
+
+        let deaf = start("trap '' TERM; touch b; while :; do sleep 0.05; done", "b");
+        let started = Instant::now();
+        assert_eq!(
+            hub.kill(&deaf).unwrap(),
+            format!("killed {deaf}\n(still running 2 seconds after SIGTERM, so it was ended with SIGKILL)")
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_command_runs_in_its_folder_with_a_terminal() {
+        let dir = scratch("launch");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let hub = TaskHub::new("launch");
+        let launch = Launch {
+            cwd: &sub,
+            command: "test -t 1 && echo terminal; pwd",
+            pty: true,
+        };
+        let id = hub.spawn_for(&dir, &launch, None).unwrap();
+        let read = hub.read_output(&id, 10_000).unwrap();
+        let sub = sub.canonicalize().unwrap();
+        assert!(
+            read.contains(&format!("terminal\n{}\n", sub.display())),
+            "{read}"
+        );
+        assert!(read.contains("exit_code: 0"), "{read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chat's Stop and Halt, on a command that cleans up on SIGTERM and
+    /// runs through the tool the way a turn runs it.
+    /// Bash's own note about its ended `sleep` goes to stderr, left out here.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_command_may_clean_up_and_a_halted_one_may_not() {
+        let dir = scratch("stop-or-halt");
+        type End = fn(&str);
+        let ends: [(&str, End, &str); 2] = [
+            (
+                "stop",
+                halt_session,
+                "killed\ntidied\n(stopped with SIGTERM)",
+            ),
+            (
+                "halt",
+                halt_with_everything,
+                "killed\n(ended at once by Halt)",
+            ),
+        ];
+        for (tag, end, expected) in ends {
+            let session = format!("native-{tag}-command-{}", std::process::id());
+            let hub = hub_for(&session);
+            let ready = dir.join(tag);
+            let ended = std::cell::Cell::new(false);
+            let stop = || {
+                if !ended.get() && ready.exists() {
+                    ended.set(true);
+                    end(&session);
+                }
+                ended.get()
+            };
+            let ctx = crate::tools::ToolCtx {
+                workspace: &dir,
+                desktop: None,
+                stop: &stop,
+                tasks: Some(Arc::clone(&hub)),
+                owner: None,
+                session: Some(&session),
+                live: None,
+            };
+            let command = format!(
+                "exec 2>/dev/null; trap 'echo tidied; exit 0' TERM; touch {tag}; while :; do sleep 0.05; done"
+            );
+            let args = serde_json::json!({ "command": command });
+            let out = crate::tools::dispatch(&ctx, "run_terminal_command", &args.to_string());
+            assert_eq!(out.text, expected);
+            hub.reopen();
+            assert!(!hub.is_halted_everywhere());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_halted_session_still_kills_a_command_past_its_timeout() {
         let dir = scratch("adopt-halted");
@@ -1928,8 +2208,14 @@ mod tests {
         let args = serde_json::json!({"command": command, "timeout": timeout});
         let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
         let started = Instant::now();
-        let out =
-            crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt));
+        let out = crate::tools::shell::run_adoptable(
+            &dir,
+            None,
+            &args,
+            (&|| false, &|| false),
+            Some(&mut adopt),
+            None,
+        );
         assert!(out.failed, "{}", out.text);
         assert!(
             out.text.contains(&format!("timed out after {timeout}ms")),
@@ -1966,6 +2252,7 @@ mod tests {
         // The whole read is saved in the config folder, pinned here.
         let cfg = scratch("chatty-cfg");
         let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _budget = crate::tools::output_budget::bind(131_072);
         let hub = TaskHub::new("chatty");
         remember(&hub);
         let id = hub
@@ -2374,8 +2661,12 @@ mod tests {
         let fg = hub
             .register_agent(None, "foreground", no_kill(), "grok-code-fast")
             .unwrap();
-        hub.spawn_for(&dir, "sleep 60 & echo $! > fg.pid; wait", Some(&fg))
-            .unwrap();
+        hub.spawn_for(
+            &dir,
+            &plain(&dir, "sleep 60 & echo $! > fg.pid; wait"),
+            Some(&fg),
+        )
+        .unwrap();
         let fg_pid = wait_pid(&dir.join("fg.pid"));
 
         // Background helper command (no owner).
@@ -2384,8 +2675,12 @@ mod tests {
         let bg_pid = wait_pid(&dir.join("bg.pid"));
 
         // Worktree helper: another command owned by the foreground agent.
-        hub.spawn_for(&dir, "sleep 60 & echo $! > wt.pid; wait", Some(&fg))
-            .unwrap();
+        hub.spawn_for(
+            &dir,
+            &plain(&dir, "sleep 60 & echo $! > wt.pid; wait"),
+            Some(&fg),
+        )
+        .unwrap();
         let wt_pid = wait_pid(&dir.join("wt.pid"));
 
         crate::session_tools::set_todos_in_cache(

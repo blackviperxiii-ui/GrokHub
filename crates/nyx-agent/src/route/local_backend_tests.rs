@@ -14,6 +14,8 @@ fn rtx() -> LocalProfile {
             integrated: false,
             unified: false,
             driver: "580.95.05".into(),
+            device_id: None,
+            gfx: None,
         }],
         cpu: CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
         ram_mb: 32_768,

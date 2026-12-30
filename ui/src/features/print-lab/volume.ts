@@ -6,6 +6,20 @@ export interface BoundsMm {
   z: number;
 }
 
+export interface BuildVolume {
+  machine: string;
+  model: string;
+  min: [number, number];
+  size: [number, number, number];
+}
+
+export const DEFAULT_BUILD_VOLUME: BuildVolume = {
+  machine: "Creality K2 Plus 0.4 nozzle",
+  model: "K2 Plus",
+  min: [0, 0],
+  size: [K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM],
+};
+
 /** Turning a model by 90° leaves rounding error in its size, so a model that is
  * exactly as big as the volume needs this much slack. */
 const ROUNDING_MM = 0.001;

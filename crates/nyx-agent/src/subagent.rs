@@ -757,7 +757,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             explore: spec.explore && !spec.review,
             code: !chat_only,
             dynamic: crate::route::local_task::dynamic(&cfg_dir),
-            device_ready: crate::subagent_policy::device_ready(),
+            device_ready: crate::subagent_policy::device_ready()
+                && (local_only || !crate::route::contention::holds_back()),
             local_only,
             loaded,
             bench: &bench,
@@ -1336,6 +1337,10 @@ struct HubHalt {
 impl HaltCheck for HubHalt {
     fn halted(&self) -> bool {
         self.hub.is_halted()
+    }
+
+    fn everywhere(&self) -> bool {
+        self.hub.is_halted_everywhere()
     }
 }
 
@@ -2586,6 +2591,7 @@ mod tests {
             helper: Some("s1".into()),
             attempt: 1,
             state: crate::RetryPhase::Retrying,
+            wait_ms: None,
         }));
         assert!(!forwardable(&LoopEvent::Thought("busy".into())));
     }

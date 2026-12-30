@@ -5,18 +5,50 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use base64::Engine;
 use nyx_core::blender::view::{shots, status, Shots, Status};
-use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
-use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
-use serde::{Deserialize, Serialize};
+use nyx_core::creality::{
+    BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
+};
+use nyx_core::print3d::{session, split_on_host, SplitJob, SplitOutcome};
+use serde::Serialize;
+use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/camera.rs"]
+pub(crate) mod camera;
+#[path = "print_lab/context.rs"]
+pub(crate) mod context;
+#[path = "print_lab/file_cache.rs"]
+mod file_cache;
+#[path = "print_lab/fleet.rs"]
+pub(crate) mod fleet;
+#[path = "print_lab/ledger.rs"]
+pub(crate) mod ledger;
+#[path = "print_lab/library.rs"]
+pub(crate) mod library;
+#[path = "print_lab/mesh_jobs.rs"]
+mod mesh_jobs;
+#[path = "print_lab/plate.rs"]
+pub(crate) mod plate;
+#[path = "print_lab/resin.rs"]
+pub(crate) mod resin;
+#[path = "print_lab/send.rs"]
+pub(crate) mod send;
+#[path = "print_lab/slice.rs"]
+pub(crate) mod slice;
+#[path = "print_lab/state.rs"]
+pub(crate) mod state;
+#[path = "print_lab/trash.rs"]
+pub(crate) mod trash;
+#[path = "print_lab/vision.rs"]
+pub(crate) mod vision;
+
 pub const MODELS_DIR: &str = "print-lab";
-pub const LEDGER_FILE: &str = "print-lab-filament.json";
-const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest model or slice Print Lab opens. Chat attachments keep their own,
+/// smaller cap.
+const PREVIEW_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -52,6 +84,36 @@ pub struct SlotView {
     pub color: Option<String>,
     pub percent: Option<f32>,
     pub selected: bool,
+    #[serde(flatten)]
+    pub details: nyx_core::creality::SlotDetails,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludeObjectView {
+    pub objects: Vec<String>,
+    pub excluded: Vec<String>,
+    pub current: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxStatusView {
+    pub state: Option<String>,
+    pub active_slot: Option<String>,
+    pub temp: Option<f32>,
+    pub humidity: Option<f32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfsBoxView {
+    pub id: i64,
+    pub kind: String,
+    pub temp: Option<f32>,
+    pub humidity: Option<f32>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -75,6 +137,13 @@ pub struct TelemetryView {
     pub slots: Vec<SlotView>,
     pub k2_plus: bool,
     pub calibration_default: bool,
+    pub message: Option<String>,
+    pub exclude_object: Option<ExcludeObjectView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<bool>,
+    pub box_status: Option<BoxStatusView>,
+    pub boxes: Vec<CfsBoxView>,
+    pub sampled_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,34 +151,17 @@ pub struct TelemetryView {
 pub struct ModelFile {
     pub name: String,
     pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Last modified, in milliseconds since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    /// The `splits/<stem>` folder this part belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_of: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewAsset {
-    pub name: String,
-    pub format: String,
-    pub bytes_base64: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilamentSpool {
-    pub id: String,
-    pub material: String,
-    pub color: String,
-    pub grams: f32,
-    pub printer: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilamentLedger {
-    #[serde(default)]
-    pub spools: Vec<FilamentSpool>,
-}
-
-fn require_print_lab() -> Result<(), String> {
+pub(crate) fn require_print_lab() -> Result<(), String> {
     capabilities::needs(capabilities::current().print_lab, "Print Lab")
 }
 
@@ -156,9 +208,56 @@ fn slots_of(cfs: Option<&Cfs>) -> Vec<SlotView> {
                 color: slot.color.clone(),
                 percent: slot.percent,
                 selected: slot.selected,
+                details: slot.into(),
             })
         })
         .collect()
+}
+
+fn boxes_of(cfs: Option<&Cfs>) -> Vec<CfsBoxView> {
+    let Some(cfs) = cfs else {
+        return Vec::new();
+    };
+    cfs.boxes
+        .iter()
+        .map(|unit| CfsBoxView {
+            id: unit.id,
+            kind: match unit.kind {
+                BoxKind::Cfs => "cfs",
+                BoxKind::SpoolHolder => "spool_holder",
+                BoxKind::Unknown => "unknown",
+            }
+            .to_string(),
+            temp: unit.temp,
+            humidity: unit.humidity,
+            error: unit.error.clone(),
+        })
+        .collect()
+}
+
+fn exclude_object_view(value: Option<ExcludeObject>) -> Option<ExcludeObjectView> {
+    value.map(|eo| ExcludeObjectView {
+        objects: eo.objects,
+        excluded: eo.excluded,
+        current: eo.current,
+    })
+}
+
+fn box_status_view(value: Option<BoxStatus>) -> Option<BoxStatusView> {
+    value.map(|b| BoxStatusView {
+        state: b.state,
+        active_slot: b.active_slot,
+        temp: b.temp,
+        humidity: b.humidity,
+        error: b.error,
+    })
+}
+
+fn now_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
 }
 
 fn temp_view(temp: Option<nyx_core::creality::Temp>) -> Option<TempView> {
@@ -181,7 +280,11 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         nozzle,
         bed,
         chamber,
+        message,
         thumbnail,
+        exclude_object,
+        light,
+        box_status,
         ..
     } = snap.telemetry;
     TelemetryView {
@@ -203,6 +306,12 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         slots: slots_of(snap.cfs.as_ref()),
         k2_plus,
         calibration_default: k2_plus,
+        message,
+        exclude_object: exclude_object_view(exclude_object),
+        light: light.filter(|_| snap.fingerprint.creality_ws),
+        box_status: box_status_view(box_status),
+        boxes: boxes_of(snap.cfs.as_ref()),
+        sampled_at_ms: now_ms(),
     }
 }
 
@@ -226,6 +335,12 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         slots: Vec::new(),
         k2_plus,
         calibration_default: k2_plus,
+        message: None,
+        exclude_object: None,
+        light: None,
+        box_status: None,
+        boxes: Vec::new(),
+        sampled_at_ms: None,
     }
 }
 
@@ -249,7 +364,14 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
         ));
     }
     match nyx_core::creality::snapshot(&target) {
-        Ok(snap) => Ok(telemetry_from_snapshot(&found, snap)),
+        Ok(snap) => {
+            let state = snap.telemetry.state;
+            // A fault can sit over a paused print, so it doesn't end one.
+            if state.busy() || state.ready() {
+                ledger::saw(config_dir, &found, &target, state.busy());
+            }
+            Ok(telemetry_from_snapshot(&found, snap))
+        }
         Err(error) => Ok(unreachable(&found, k2_plus, error)),
     }
 }
@@ -258,9 +380,20 @@ fn models_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(MODELS_DIR)
 }
 
-pub(crate) fn format_of(path: &Path) -> Option<&'static str> {
+/// A 3D model's format. G-code has none: there is no shape to edit in it.
+pub(crate) fn mesh_format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     MODEL_EXTS.iter().copied().find(|allowed| *allowed == ext)
+}
+
+/// The format of a file the library keeps: a model, or G-code to print.
+fn format_of(path: &Path) -> Option<&'static str> {
+    let gcode = || {
+        path.extension()?
+            .eq_ignore_ascii_case("gcode")
+            .then_some("gcode")
+    };
+    mesh_format(path).or_else(gcode)
 }
 
 fn safe_model_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -276,7 +409,7 @@ fn safe_model_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("That model path isn't allowed.".into());
     }
     if format_of(candidate).is_none() {
-        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+        return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
     }
     let root = models_dir(config_dir);
     let path = root.join(candidate);
@@ -310,11 +443,9 @@ pub fn list_models(config_dir: &Path) -> Result<Vec<ModelFile>, String> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        files.push(ModelFile {
-            name: name.to_string(),
-            format: format.to_string(),
-        });
+        files.push(library::model_file(name.to_string(), format, &path, None));
     }
+    library::index_splits(&dir, &mut files)?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }
@@ -346,13 +477,27 @@ fn cube_stl() -> Vec<u8> {
     out
 }
 
+/// Check that a model is a regular file Print Lab may open.
+fn check_model_file(path: &Path, cap: u64) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err(format!(
+            "That model is not a regular file under {} MiB.",
+            cap / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 /// Read a regular model with a hard cap even if it grows during the read.
 pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    read_capped(path, PREVIEW_MAX_BYTES)
+}
+
+/// [`read_model_bytes`] with the caller's own cap.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
-    if !meta.is_file() || meta.len() > PREVIEW_MAX_BYTES {
-        return Err("That model is not a regular file under 32 MiB.".into());
-    }
+    check_model_file(path, cap)?;
     let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
     if !file
         .metadata()
@@ -362,38 +507,30 @@ pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Err("That model is not a regular file.".into());
     }
     let mut bytes = Vec::new();
-    file.take(PREVIEW_MAX_BYTES + 1)
+    file.take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Couldn't read the model.")?;
-    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+    if bytes.len() as u64 > cap {
         return Err("That model is too large to preview.".into());
     }
     Ok(bytes)
 }
 
-pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAsset, String> {
-    let (file_name, format, bytes) = match name.map(str::trim).filter(|n| !n.is_empty()) {
-        None => ("cube.stl".to_string(), "stl".to_string(), cube_stl()),
-        Some(name) => {
-            let path = safe_model_path(config_dir, name)?;
-            let format = format_of(&path)
-                .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ and GLB files.".to_string())?
-                .to_string();
-            let bytes = read_model_bytes(&path)?;
-            (name.to_string(), format, bytes)
-        }
+/// The bytes of a saved model, or of the sample cube. The window knows the name
+/// it asked for, so nothing else travels with them.
+pub fn preview_bytes(config_dir: &Path, name: Option<&str>) -> Result<Vec<u8>, String> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(cube_stl());
     };
-    Ok(PreviewAsset {
-        name: file_name,
-        format,
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    let path = safe_model_path(config_dir, name)?;
+    format_of(&path).ok_or("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.")?;
+    read_model_bytes(&path)
 }
 
-/// Copy a regular STL/3MF/OBJ/GLB under 32 MiB into the Print Lab folder.
+/// Copy a regular STL/3MF/OBJ/GLB/G-code file under 128 MiB into the Print Lab folder.
 pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
     let Some(format) = format_of(src) else {
-        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+        return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
     };
     let name = src
         .file_name()
@@ -410,10 +547,7 @@ pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> 
     let dir = models_folder(config_dir)?;
     let dest = dir.join(name);
     std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save the model: {e}"))?;
-    Ok(ModelFile {
-        name: name.to_string(),
-        format: format.to_string(),
-    })
+    Ok(library::model_file(name.to_string(), format, &dest, None))
 }
 
 fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -423,7 +557,7 @@ fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Err("That model is not a regular file.".into());
     }
     if meta.len() > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
     if !file
@@ -438,7 +572,7 @@ fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|_| "Couldn't read the model.")?;
     if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     Ok(bytes)
 }
@@ -448,15 +582,6 @@ pub fn models_folder(config_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("The Print Lab models folder can't be opened: {e}"))?;
     Ok(dir)
-}
-
-pub fn filament_ledger(config_dir: &Path) -> Result<FilamentLedger, String> {
-    match std::fs::read_to_string(config_dir.join(LEDGER_FILE)) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|_| "The filament ledger can't be read.".to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FilamentLedger::default()),
-        Err(e) => Err(format!("The filament ledger can't be read: {e}")),
-    }
 }
 
 #[tauri::command]
@@ -480,6 +605,87 @@ pub(crate) async fn print_lab_telemetry(
         .map_err(|e| e.to_string())?
 }
 
+/// The current Print Lab state. Reads only; never opens a USB printer.
+#[tauri::command]
+pub(crate) async fn print_lab_context(
+    state: State<'_, ShellState>,
+    request: Option<context::ContextRequest>,
+) -> Result<context::ContextReply, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || context::read(&dir, &request.unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Availability and version of out-of-process `UVtoolsCmd`.
+#[tauri::command]
+pub(crate) async fn print_lab_uvtools_status(
+    state: State<'_, ShellState>,
+) -> Result<resin::UvtoolsStatusView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::uvtools_status(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Inspect a selected resin file for properties, islands, and suction cups via `UVtoolsCmd`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_inspect(
+    state: State<'_, ShellState>,
+    file_id: String,
+) -> Result<resin::ResinInspectionView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::inspect_file(&dir, &file_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Extract resin layer PNG previews using `UVtoolsCmd extract --content Layers`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_extract_layers(
+    state: State<'_, ShellState>,
+    file_id: String,
+) -> Result<resin::ResinLayersView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::extract_layers(&dir, &file_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Read one extracted resin layer PNG (0-based index) as base64 along with layer issues.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_layer(
+    state: State<'_, ShellState>,
+    file_id: String,
+    layer: usize,
+) -> Result<resin::ResinLayerImage, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::read_layer_png(&dir, &file_id, layer))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Convert a selected resin file into another Halot-compatible format via `UVtoolsCmd convert`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_convert(
+    state: State<'_, ShellState>,
+    file_id: String,
+    target_format: String,
+) -> Result<resin::ConvertResinResult, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        resin::convert_file(&dir, &file_id, &target_format)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn print_lab_models(
     state: State<'_, ShellState>,
@@ -495,26 +701,51 @@ pub(crate) async fn print_lab_models(
 pub(crate) async fn print_lab_preview(
     state: State<'_, ShellState>,
     name: Option<String>,
-) -> Result<PreviewAsset, String> {
+) -> Result<Response, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || preview_asset(&dir, name.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || preview_bytes(&dir, name.as_deref()))
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn print_lab_filament(
-    state: State<'_, ShellState>,
-) -> Result<FilamentLedger, String> {
-    require_print_lab()?;
-    let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || filament_ledger(&dir))
-        .await
-        .map_err(|e| e.to_string())?
+        .map(Response::new)
 }
 
 pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
+
+/// Sent after an agent tool saves a repaired or sliced copy in Print Lab.
+pub const OUTPUT_EVENT: &str = "print-lab://output-written";
+
+/// Sent with the newest slice each time its progress or state changes.
+pub const SLICE_EVENT: &str = "print-lab://slice-progress";
+
+/// The live slicer setup, after every change by the person or the AI.
+pub const SESSION_EVENT: &str = "print-lab://slicer-session";
+
+/// Sent after an agent tool changes the printers, a print or the ledger.
+pub const CHANGED_EVENT: &str = "print-lab://changed";
+
+/// Connect the agent's Print Lab tools to this window and to the slicer installer.
+pub(crate) fn register_agent_tools(app: &AppHandle) {
+    let handle = app.clone();
+    nyx_agent::set_print_lab_output_observer(std::sync::Arc::new(move |output| {
+        let _ = handle.emit(OUTPUT_EVENT, output);
+    }));
+    let handle = app.clone();
+    nyx_agent::set_print_lab_change_observer(std::sync::Arc::new(move |change| {
+        let _ = handle.emit(CHANGED_EVENT, change);
+    }));
+    let config = app.state::<ShellState>().config_dir.clone();
+    let handle = app.clone();
+    session::set_observer(move |state| {
+        let _ = handle.emit(SESSION_EVENT, state);
+    });
+    nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, id, stop| {
+        if dir != config {
+            return Err("Slicers can only be installed in this app's settings folder.".into());
+        }
+        crate::slicer_engines::ensure_installed(dir, id, stop, &mut |_| {}).map(|_| ())
+    }));
+}
 
 /// Fetch the mesh repair tool when this install does not already have it.
 #[tauri::command]
@@ -535,7 +766,12 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     }
     nyx_core::print3d::mesh_worker::ensure_installed(
         config_dir,
-        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &nyx_core::print3d::mesh_worker::HttpFetch(|hop: &str| {
+            nyx_agent::harness::guard_quiet(
+                config_dir,
+                &nyx_agent::harness::EgressReq::new(hop, &[]),
+            )
+        }),
         &mut |progress| {
             let _ = app.emit(MESH_WORKER_EVENT, progress);
         },
@@ -543,7 +779,88 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     .map(|_| ())
 }
 
-/// Split a Print Lab model that exceeds the K2 Plus build volume.
+fn validate_mesh_request(dir: &Path, name: &str, build: [f64; 3]) -> Result<(), String> {
+    if !build.iter().all(|d| d.is_finite() && *d > 0.0) {
+        return Err("Printer build volume must have three positive finite dimensions.".into());
+    }
+    let path = library::library_path(dir, name)?;
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > PREVIEW_MAX_BYTES {
+        return Err("This model is too large to inspect in the viewport.".into());
+    }
+    Ok(())
+}
+
+static MESH_INSPECTIONS: mesh_jobs::InspectionJobs = mesh_jobs::InspectionJobs::new();
+
+#[tauri::command]
+pub(crate) fn print_lab_cancel_mesh_inspection(request_id: String) -> Result<(), String> {
+    require_print_lab()?;
+    MESH_INSPECTIONS.cancel(request_id);
+    Ok(())
+}
+
+/// Inspect the saved model, not a temporary viewport transform. Installation
+/// is opt-in; an already installed worker runs without another download.
+#[tauri::command]
+pub(crate) async fn print_lab_inspect_mesh(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    name: String,
+    build_volume_mm: [f64; 3],
+    install: bool,
+    request_id: String,
+) -> Result<serde_json::Value, String> {
+    require_print_lab()?;
+    let ticket = MESH_INSPECTIONS.begin(request_id)?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ticket.run(|stop| {
+            validate_mesh_request(&dir, &name, build_volume_mm)?;
+            if install {
+                ensure_mesh_worker(&app, &dir)?;
+            }
+            nyx_agent::inspect_print_lab_model(&dir, &name, build_volume_mm, 45.0, stop)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Repair is deliberately a new STL copy: the original, including any paint
+/// and per-part data, stays in the library.
+#[tauri::command]
+pub(crate) async fn print_lab_repair_mesh(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    name: String,
+    build_volume_mm: [f64; 3],
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = MESH_INSPECTIONS.repair_gate();
+        validate_mesh_request(&dir, &name, build_volume_mm)?;
+        ensure_mesh_worker(&app, &dir)?;
+        let result = nyx_agent::repair_print_lab_model(
+            &dir,
+            &name,
+            build_volume_mm,
+            "stl",
+            &|| false,
+            false,
+            Some(PREVIEW_MAX_BYTES),
+        )?;
+        let saved = result["saved"]
+            .as_str()
+            .ok_or("Repair didn't return a saved model.")?;
+        let path = library::library_path(&dir, saved)?;
+        Ok(library::model_file(saved.to_string(), "stl", &path, None))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Split a Print Lab model that exceeds the build volume of the printer in use.
 #[tauri::command]
 pub(crate) async fn print_lab_split(
     app: AppHandle,
@@ -675,8 +992,8 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let output_dir = models_dir(config_dir).join("splits").join(stem);
-    let mut job = SplitJob::k2_plus(input, output_dir, config_dir.to_path_buf());
-    job.build_volume_mm = K2_PLUS_BUILD_MM;
+    let build = session::build_volume(config_dir)?;
+    let job = SplitJob::new(input, output_dir, config_dir.to_path_buf(), build);
     let outcome = split_on_host(&job)?;
     match outcome.not_split() {
         Some(why) => Err(why),
@@ -688,6 +1005,7 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
 mod tests {
     use super::*;
     use nyx_core::creality::{FleetPrinter, Ports};
+    use tauri::ipc::{InvokeResponseBody, IpcResponse};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -726,7 +1044,7 @@ mod tests {
 
     #[test]
     fn snapshot_supplies_active_print_layer_eta_and_temperatures() {
-        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, Temp};
+        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, MaterialBox, Temp};
         let snapshot = Snapshot {
             fingerprint: Fingerprint {
                 bucket: Bucket::CrealityOs,
@@ -752,11 +1070,32 @@ mod tests {
                 chamber: None,
                 limits: Limits::default(),
                 light: None,
-                message: None,
+                message: Some("printer fault: errcode 9042, key BX9042".into()),
                 thumbnail: None,
                 nozzle_material_status: None,
+                exclude_object: Some(ExcludeObject {
+                    objects: vec!["a".into(), "b".into()],
+                    excluded: vec!["b".into()],
+                    current: Some("a".into()),
+                }),
+                box_status: Some(BoxStatus {
+                    state: Some("feeding".into()),
+                    active_slot: Some("1:0".into()),
+                    temp: Some(29.0),
+                    humidity: Some(20.0),
+                    error: None,
+                }),
             },
-            cfs: None,
+            cfs: Some(Cfs {
+                boxes: vec![MaterialBox {
+                    id: 1,
+                    kind: BoxKind::Cfs,
+                    slots: Vec::new(),
+                    temp: Some(30.0),
+                    humidity: Some(19.0),
+                    error: Some("printer fault: key CF99".into()),
+                }],
+            }),
         };
         let view = telemetry_from_snapshot("K2", snapshot);
         assert_eq!(view.state.as_deref(), Some("printing"));
@@ -764,6 +1103,19 @@ mod tests {
         assert_eq!(view.eta_secs, Some(123));
         assert_eq!(view.nozzle.unwrap().target, 215.0);
         assert!(view.reachable);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("printer fault: errcode 9042, key BX9042")
+        );
+        assert_eq!(view.exclude_object.unwrap().excluded, vec!["b".to_string()]);
+        assert_eq!(view.box_status.unwrap().active_slot.as_deref(), Some("1:0"));
+        assert_eq!(view.boxes.len(), 1);
+        assert_eq!(view.boxes[0].kind, "cfs");
+        assert_eq!(
+            view.boxes[0].error.as_deref(),
+            Some("printer fault: key CF99")
+        );
+        assert!(view.sampled_at_ms.is_some());
     }
 
     #[test]
@@ -788,14 +1140,10 @@ mod tests {
     #[test]
     fn preview_rejects_parent_paths_and_serves_the_cube() {
         let dir = temp_dir("preview");
-        assert!(preview_asset(&dir, Some("../secret.stl")).is_err());
-        let cube = preview_asset(&dir, None).unwrap();
-        assert_eq!(cube.name, "cube.stl");
-        assert_eq!(cube.format, "stl");
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(cube.bytes_base64)
-            .unwrap();
-        assert_eq!(&bytes[80..84], &12u32.to_le_bytes());
+        assert!(preview_bytes(&dir, Some("../secret.stl")).is_err());
+        let cube = preview_bytes(&dir, None).unwrap();
+        assert_eq!(cube.len(), 684);
+        assert_eq!(&cube[80..84], &12u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -805,31 +1153,30 @@ mod tests {
         let models = dir.join(MODELS_DIR);
         std::fs::create_dir_all(&models).unwrap();
         std::fs::write(models.join("part.stl"), cube_stl()).unwrap();
+        let modified = std::fs::metadata(dir.join(MODELS_DIR).join("part.stl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let listed = list_models(&dir).unwrap();
         assert_eq!(
             listed,
             vec![ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }]
         );
-        let preview = preview_asset(&dir, Some("part.stl")).unwrap();
-        assert_eq!(preview.name, "part.stl");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_missing_filament_ledger_is_empty() {
-        let dir = temp_dir("ledger");
-        assert!(filament_ledger(&dir).unwrap().spools.is_empty());
-        std::fs::write(
-            dir.join(LEDGER_FILE),
-            r##"{"spools":[{"id":"a","material":"PLA","color":"#112233","grams":800,"printer":"K2 Plus"}]}"##,
-        )
-        .unwrap();
-        let ledger = filament_ledger(&dir).unwrap();
-        assert_eq!(ledger.spools[0].material, "PLA");
-        assert_eq!(ledger.spools[0].grams, 800.0);
+        // The reply is the file itself, not a JSON string of it.
+        let reply = Response::new(preview_bytes(&dir, Some("part.stl")).unwrap());
+        let InvokeResponseBody::Raw(sent) = reply.body().unwrap() else {
+            panic!("the preview was sent as JSON");
+        };
+        assert_eq!(sent, cube_stl());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -927,11 +1274,21 @@ mod tests {
         let good = src_dir.join("part.stl");
         std::fs::write(&good, cube_stl()).unwrap();
         let imported = import_model(&dir, &good).unwrap();
+        let modified = std::fs::metadata(dir.join(MODELS_DIR).join("part.stl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         assert_eq!(
             imported,
             ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }
         );
         assert_eq!(
@@ -942,7 +1299,10 @@ mod tests {
             list_models(&dir).unwrap(),
             vec![ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }]
         );
 
@@ -950,7 +1310,7 @@ mod tests {
         std::fs::write(&bad, b"not a model").unwrap();
         assert_eq!(
             import_model(&dir, &bad).unwrap_err(),
-            "Print Lab opens STL, 3MF, OBJ and GLB files."
+            "Print Lab opens STL, 3MF, OBJ, GLB and G-code files."
         );
 
         let huge = src_dir.join("huge.stl");
@@ -960,7 +1320,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             import_model(&dir, &huge).unwrap_err(),
-            "That model is over 32 MiB."
+            "That model is over 128 MiB."
         );
         assert!(!dir.join(MODELS_DIR).join("huge.stl").exists());
         assert!(!dir.join(MODELS_DIR).join("notes.txt").exists());

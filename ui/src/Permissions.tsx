@@ -90,131 +90,135 @@ export function Permissions() {
 
   return (
     <div className="permissions" role="group" aria-label="Permissions">
-      <h2>Command rules</h2>
-      <p className="note">{RULES_NOTE}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
-      <form className="labs-row" onSubmit={(e) => void addRule(e)}>
-        <label>
-          Rule
-          <input value={rule} placeholder={RULE_HINT} onChange={(e) => setRule(e.target.value)} />
-        </label>
-        <div className="chip-group" role="group" aria-label="Rule action">
-          {KINDS.map((k) => (
-            <button
-              key={k.value}
-              type="button"
-              className="chip"
-              aria-pressed={kind === k.value}
-              onClick={() => setKind(k.value)}
-            >
-              {k.label}
-            </button>
-          ))}
-        </div>
-        <button type="submit" disabled={busy || !rule.trim()}>
-          Add rule
-        </button>
-      </form>
-      <p className="note">Saved for every project.</p>
-      {page && page.rules.length === 0 && <p className="empty">No saved rules.</p>}
-      {page && page.rules.length > 0 && (
-        <ul className="rows" aria-label="Saved rules">
-          {page.rules.map((r, i) => (
-            <li key={`${i}-${r.rule}`} className="card" aria-label={`${LABEL[r.action]} ${r.rule}`}>
-              <div className="card-title">
-                <span className={`badge rule-${r.action}`}>{LABEL[r.action]}</span> <code>{r.rule}</code>
-              </div>
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={busy}
-                  onClick={() => void run(() => removePermissionRule(i, r.rule), `Removed ${r.rule}.`)}
-                >
-                  Remove
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-      {page && page.imported.length > 0 && (
-        <>
-            <p className="note">
-              From .claude/settings.json. Read only.{page.folderTrusted ? "" : ` ${UNTRUSTED_RULES}`}
+      <div className="settings-cards">
+        <div className="settings-group">
+          <h2>Command rules</h2>
+          <p className="note">{RULES_NOTE}</p>
+          {note && (
+            <p className="note" role="status">
+              {note}
             </p>
-            <ul className="rows" aria-label="Project rules">
-              {page.imported.map((r, i) => (
+          )}
+          <form className="labs-row" onSubmit={(e) => void addRule(e)}>
+            <label>
+              Rule
+              <input value={rule} placeholder={RULE_HINT} onChange={(e) => setRule(e.target.value)} />
+            </label>
+            <div className="chip-group" role="group" aria-label="Rule action">
+              {KINDS.map((k) => (
+                <button
+                  key={k.value}
+                  type="button"
+                  className="chip"
+                  aria-pressed={kind === k.value}
+                  onClick={() => setKind(k.value)}
+                >
+                  {k.label}
+                </button>
+              ))}
+            </div>
+            <button type="submit" disabled={busy || !rule.trim()}>
+              Add rule
+            </button>
+          </form>
+          <p className="note">Saved for every project.</p>
+          {page && page.rules.length === 0 && <p className="empty">No saved rules.</p>}
+          {page && page.rules.length > 0 && (
+            <ul className="rows" aria-label="Saved rules">
+              {page.rules.map((r, i) => (
                 <li key={`${i}-${r.rule}`} className="card" aria-label={`${LABEL[r.action]} ${r.rule}`}>
                   <div className="card-title">
                     <span className={`badge rule-${r.action}`}>{LABEL[r.action]}</span> <code>{r.rule}</code>
                   </div>
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy}
+                      onClick={() => void run(() => removePermissionRule(i, r.rule), `Removed ${r.rule}.`)}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
-        </>
-      )}
-      {hub && (
-        <section aria-label="Paired computers">
-          <h2>Paired computers</h2>
-          <p className="note">{HUB_GRANT_NOTE}</p>
-          {hub.status && (
-            <p className="note" role="status">
-              {hub.status}
-            </p>
           )}
-          <div className="chip-group" role="group" aria-label="Paired computers send">
-            <button
-              type="button"
-              className="chip"
-              aria-pressed={hub.everyTime}
-              disabled={busy}
-              onClick={() => void setHubGrant(true)}
-            >
-              {ALLOW_EVERY_TIME}
-            </button>
-            <button
-              type="button"
-              className="chip"
-              aria-pressed={!hub.everyTime}
-              disabled={busy}
-              onClick={() => void setHubGrant(false)}
-            >
-              {ASK_EACH_TIME}
-            </button>
+          {page && page.imported.length > 0 && (
+            <>
+                <p className="note">
+                  From .claude/settings.json. Read only.{page.folderTrusted ? "" : ` ${UNTRUSTED_RULES}`}
+                </p>
+                <ul className="rows" aria-label="Project rules">
+                  {page.imported.map((r, i) => (
+                    <li key={`${i}-${r.rule}`} className="card" aria-label={`${LABEL[r.action]} ${r.rule}`}>
+                      <div className="card-title">
+                        <span className={`badge rule-${r.action}`}>{LABEL[r.action]}</span> <code>{r.rule}</code>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+            </>
+          )}
+        </div>
+        {hub && (
+          <section aria-label="Paired computers">
+            <h2>Paired computers</h2>
+            <p className="note">{HUB_GRANT_NOTE}</p>
+            {hub.status && (
+              <p className="note" role="status">
+                {hub.status}
+              </p>
+            )}
+            <div className="chip-group" role="group" aria-label="Paired computers send">
+              <button
+                type="button"
+                className="chip"
+                aria-pressed={hub.everyTime}
+                disabled={busy}
+                onClick={() => void setHubGrant(true)}
+              >
+                {ALLOW_EVERY_TIME}
+              </button>
+              <button
+                type="button"
+                className="chip"
+                aria-pressed={!hub.everyTime}
+                disabled={busy}
+                onClick={() => void setHubGrant(false)}
+              >
+                {ASK_EACH_TIME}
+              </button>
+            </div>
+          </section>
+        )}
+        {page && page.grants.length > 0 && (
+          <div className="settings-group">
+            <h2>Remembered commands</h2>
+            <p className="note">{GRANTS_NOTE}</p>
+            <ul className="rows" aria-label="Remembered commands">
+              {page.grants.map((g) => (
+                <li key={g} className="card" aria-label={g}>
+                  <div className="card-title">
+                    <code>{g}</code>
+                  </div>
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy}
+                      onClick={() => void run(() => forgetGrant(g), `Forgot ${g}.`)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           </div>
-        </section>
-      )}
-      {page && page.grants.length > 0 && (
-        <>
-        <h2>Remembered commands</h2>
-        <p className="note">{GRANTS_NOTE}</p>
-        <ul className="rows" aria-label="Remembered commands">
-          {page.grants.map((g) => (
-            <li key={g} className="card" aria-label={g}>
-              <div className="card-title">
-                <code>{g}</code>
-              </div>
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={busy}
-                  onClick={() => void run(() => forgetGrant(g), `Forgot ${g}.`)}
-                >
-                  Remove
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        </>
-      )}
-      <Scopes />
+        )}
+        <Scopes />
+      </div>
     </div>
   );
 }

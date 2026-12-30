@@ -17,6 +17,7 @@ use super::paint::{HighForm, Paint, State};
 
 const PALETTE_ENTRY: &str = "Metadata/project_settings.config";
 const PARTS_ENTRY: &str = "Metadata/model_settings.config";
+const SLICE_INFO_ENTRY: &str = "Metadata/slice_info.config";
 const PAINT: &str = "paint_color";
 /// Inflated size of everything read from one package, so a small archive
 /// can't expand without bound.
@@ -63,9 +64,209 @@ pub struct Applied {
     pub stripped: Vec<PartId>,
 }
 
+/// One `<filament>` row from `Metadata/slice_info.config`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlicedFilament {
+    /// 1-based filament number as slicers write it.
+    pub id: u16,
+    pub material: Option<String>,
+    pub color: Option<String>,
+    pub used_g: Option<f32>,
+    pub used_m: Option<f32>,
+}
+
+/// Combined filament view from `paint_color`, `model_settings.config`,
+/// `project_settings.config`, and `slice_info.config`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaintedFilament {
+    /// 1-based filament number as slicers write it.
+    pub index: u16,
+    /// 0-based tool index used by G-code and Creality `colorMatch`.
+    pub tool: u8,
+    pub color: Option<String>,
+    pub material: Option<String>,
+    pub used_g: Option<f32>,
+    pub used_m: Option<f32>,
+    pub painted_triangles: u32,
+    pub from_paint: bool,
+    pub from_slice_info: bool,
+}
+
+/// Summary of the filaments referenced by a 3MF package.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaintedSummary {
+    pub filaments: Vec<PaintedFilament>,
+    pub has_paint_color: bool,
+    pub has_slice_info: bool,
+    pub prediction_s: Option<f64>,
+}
+
+impl PaintedSummary {
+    /// Convert summary entries into `creality::ToolNeed` records for preflight
+    /// and auto-mapping.
+    pub fn to_tool_needs(&self) -> Vec<crate::creality::ToolNeed> {
+        self.filaments
+            .iter()
+            .map(|f| crate::creality::ToolNeed {
+                tool: f.tool,
+                material: f.material.clone(),
+                color: f.color.as_deref().map(|c| c.to_ascii_lowercase()),
+                grams: f.used_g,
+                nozzle_temp: None,
+            })
+            .collect()
+    }
+}
+
 impl Painted {
     pub fn read(package: &[u8]) -> Result<Painted, String> {
         Self::read_within(package, INFLATED_MAX)
+    }
+
+    /// Read a combined summary of `paint_color` usage, default object/part
+    /// extruders, `project_settings.config` palette/materials, and
+    /// `Metadata/slice_info.config` filament estimates.
+    pub fn read_summary(package: &[u8]) -> Result<PaintedSummary, String> {
+        Self::read_summary_within(package, INFLATED_MAX)
+    }
+
+    fn read_summary_within(package: &[u8], mut budget: u64) -> Result<PaintedSummary, String> {
+        let mut archive = open(package)?;
+        let (palette, materials) = match read_named(&mut archive, PALETTE_ENTRY, &mut budget)? {
+            Some(json) => project_settings(&json)?,
+            None => (Vec::new(), Vec::new()),
+        };
+        let defaults = match read_named(&mut archive, PARTS_ENTRY, &mut budget)? {
+            Some(xml) => defaults(&xml)?,
+            None => BTreeMap::new(),
+        };
+        let (has_slice_info, prediction_s, sliced) =
+            match read_named(&mut archive, SLICE_INFO_ENTRY, &mut budget)? {
+                Some(xml) => {
+                    let (pred, filaments) = parse_slice_info(&xml)?;
+                    (true, pred, filaments)
+                }
+                None => (false, None, Vec::new()),
+            };
+        let mut models = Vec::new();
+        for index in 0..archive.len() {
+            let name = entry_name(&mut archive, index)?;
+            if is_model(&name) {
+                let xml = read_entry(&mut archive, index, &mut budget)?;
+                models.push((name, xml));
+            }
+        }
+        let (_, parts) = parts(&models)?;
+
+        let mut painted_counts: BTreeMap<u16, u32> = BTreeMap::new();
+        let mut has_paint_color = false;
+        for triangles in parts.values() {
+            for triangle in triangles {
+                if let Some(paint) = &triangle.paint {
+                    let slots = paint.filament_slots();
+                    if !slots.is_empty() {
+                        has_paint_color = true;
+                        for slot in slots {
+                            *painted_counts.entry(slot).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut default_slots: BTreeSet<u16> = BTreeSet::new();
+        for state in defaults.values() {
+            if let Some(slot) = state.slot() {
+                default_slots.insert(slot);
+            }
+        }
+
+        let mut sliced_by_id: BTreeMap<u16, SlicedFilament> = BTreeMap::new();
+        for item in sliced {
+            sliced_by_id
+                .entry(item.id)
+                .and_modify(|existing| {
+                    if existing.material.is_none() {
+                        existing.material = item.material.clone();
+                    }
+                    if existing.color.is_none() {
+                        existing.color = item.color.clone();
+                    }
+                    existing.used_g = match (existing.used_g, item.used_g) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (a, b) => a.or(b),
+                    };
+                    existing.used_m = match (existing.used_m, item.used_m) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (a, b) => a.or(b),
+                    };
+                })
+                .or_insert(item);
+        }
+
+        let mut indices: BTreeSet<u16> = BTreeSet::new();
+        indices.extend(painted_counts.keys().copied());
+        indices.extend(default_slots.iter().copied());
+        indices.extend(sliced_by_id.keys().copied());
+        if indices.is_empty() {
+            for i in 1..=palette.len() {
+                if let Ok(slot) = u16::try_from(i) {
+                    indices.insert(slot);
+                }
+            }
+        }
+
+        let mut filaments = Vec::new();
+        for index in indices {
+            if index == 0 {
+                continue;
+            }
+            let Ok(tool) = u8::try_from(index - 1) else {
+                continue;
+            };
+            let zero_idx = usize::from(index - 1);
+            let slice_entry = sliced_by_id.get(&index);
+            let color = slice_entry
+                .and_then(|s| s.color.clone())
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| {
+                    palette
+                        .get(zero_idx)
+                        .cloned()
+                        .filter(|c| !c.trim().is_empty())
+                });
+            let material = slice_entry
+                .and_then(|s| s.material.clone())
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| {
+                    materials
+                        .get(zero_idx)
+                        .cloned()
+                        .filter(|m| !m.trim().is_empty())
+                });
+            let painted_triangles = painted_counts.get(&index).copied().unwrap_or(0);
+            filaments.push(PaintedFilament {
+                index,
+                tool,
+                color,
+                material,
+                used_g: slice_entry.and_then(|s| s.used_g),
+                used_m: slice_entry.and_then(|s| s.used_m),
+                painted_triangles,
+                from_paint: painted_triangles > 0 || default_slots.contains(&index),
+                from_slice_info: slice_entry.is_some(),
+            });
+        }
+
+        Ok(PaintedSummary {
+            filaments,
+            has_paint_color,
+            has_slice_info,
+            prediction_s,
+        })
     }
 
     fn read_within(package: &[u8], mut budget: u64) -> Result<Painted, String> {
@@ -225,6 +426,33 @@ pub(super) fn broken(e: impl std::fmt::Display) -> String {
     format!("The 3MF can't be read: {e}")
 }
 
+/// Extract `Metadata/plate_1.gcode` (or the first `Metadata/plate_*.gcode`)
+/// from a sliced `.gcode.3mf` archive, bounded by `INFLATED_MAX`.
+pub fn extract_plate_gcode(package: &[u8]) -> Result<Option<(String, Vec<u8>)>, String> {
+    let mut archive = open(package)?;
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for index in 0..archive.len() {
+        let name = entry_name(&mut archive, index)?;
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("metadata/plate_") && lower.ends_with(".gcode") {
+            candidates.push((index, name.to_string()));
+        }
+    }
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    let Some((index, name)) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    let file = archive.by_index(index).map_err(broken)?;
+    let mut bytes = Vec::new();
+    file.take(INFLATED_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(broken)?;
+    if bytes.len() as u64 > INFLATED_MAX {
+        return Err("The sliced G-code inside the 3MF is too large to read safely.".into());
+    }
+    Ok(Some((name, bytes)))
+}
+
 pub(super) fn open(package: &[u8]) -> Result<Archive<'_>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(package)).map_err(broken)?;
     // Entries that share bytes would grow each time they are copied out.
@@ -275,15 +503,81 @@ fn read_entry(archive: &mut Archive<'_>, index: usize, budget: &mut u64) -> Resu
     String::from_utf8(bytes).map_err(|_| broken(format!("{name} is not UTF-8")))
 }
 
-fn palette(json: &str) -> Result<Vec<String>, String> {
+fn project_settings(json: &str) -> Result<(Vec<String>, Vec<String>), String> {
     #[derive(serde::Deserialize)]
     struct Project {
         #[serde(default)]
         filament_colour: Vec<String>,
+        #[serde(default)]
+        filament_type: Vec<String>,
     }
     serde_json::from_str::<Project>(json)
-        .map(|p| p.filament_colour)
+        .map(|p| (p.filament_colour, p.filament_type))
         .map_err(|e| broken(format!("{PALETTE_ENTRY}: {e}")))
+}
+
+fn palette(json: &str) -> Result<Vec<String>, String> {
+    project_settings(json).map(|(colors, _)| colors)
+}
+
+fn parse_number(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// Clean-room reader for `Metadata/slice_info.config` `<metadata key="prediction">`
+/// and `<filament id type color used_g used_m>` entries.
+fn parse_slice_info(xml: &str) -> Result<(Option<f64>, Vec<SlicedFilament>), String> {
+    let mut reader = quick_xml::Reader::from_str(xml.trim_start_matches('\u{feff}'));
+    let mut prediction_s: Option<f64> = None;
+    let mut filaments = Vec::new();
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| broken(format!("{SLICE_INFO_ENTRY}: {e}")))?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let get = |key: &str| -> Result<Option<String>, String> {
+                    attr(tag, key).map(|v| {
+                        v.map(|s| {
+                            quick_xml::escape::unescape(&s)
+                                .map_or_else(|_| s.to_string(), Into::into)
+                        })
+                    })
+                };
+                match tag.local_name().as_ref() {
+                    "metadata" => {
+                        if get("key")?.as_deref() == Some("prediction") {
+                            if let Some(value) = get("value")?.and_then(|v| parse_number(&v)) {
+                                prediction_s = Some(prediction_s.map_or(value, |p| p + value));
+                            }
+                        }
+                    }
+                    "filament" => {
+                        let id = get("id")?
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .filter(|id| *id > 0);
+                        if let Some(id) = id {
+                            filaments.push(SlicedFilament {
+                                id,
+                                material: get("type")?.filter(|s| !s.trim().is_empty()),
+                                color: get("color")?.filter(|s| !s.trim().is_empty()),
+                                used_g: get("used_g")?
+                                    .and_then(|s| parse_number(&s))
+                                    .map(|g| g as f32),
+                                used_m: get("used_m")?
+                                    .and_then(|s| parse_number(&s))
+                                    .map(|m| m as f32),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((prediction_s, filaments))
 }
 
 pub(super) fn attr<'t>(

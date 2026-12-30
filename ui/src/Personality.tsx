@@ -85,67 +85,72 @@ export function Personality({
 
   return (
     <div className="personality" role="group" aria-label="Personality">
-      <section className="card persona-overview" aria-label={COMPANION_NAME}>
-        {tiles.nyx && <NyxCard className="persona-thumb" url={tiles.nyx.url} path={tiles.nyx.path} />}
-        <h3>{COMPANION_NAME}</h3>
-        <p className="note">{PERSONALITY_NOTE}</p>
-        {nyx && <p className="card-detail-line plain">{nyx.description}</p>}
-        <div className="card-buttons">
-          {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds</button>}
-          {onOpenGrowth && <button type="button" className="quiet personality-link" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
-          {getToKnowYou && (
-            <button type="button" className="quiet personality-link" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
-              {RUN_GET_TO_KNOW}
-            </button>
-          )}
-        </div>
-      </section>
-
-      {page === null && (loadError ? (
-        <div role="alert">
-          <p className="note">Couldn't read personality settings: {loadError}</p>
-          <button type="button" className="quiet" onClick={() => { setLoadError(null); setAttempt((n) => n + 1); }}>Try again</button>
-        </div>
-      ) : <p className="empty">Loading personality settings…</p>)}
-
-      {page && (
-        <>
-          <Toggle checked={page.explicit} disabled={busy} onChange={(on) =>
-            void run(() => setExplicitPersonalities(on), on ? "Adults-only on." : "Adults-only off.")
-          }>
-            {ADULTS_ONLY}
-          </Toggle>
-          <p className="note">{ADULTS_ONLY_HINT}</p>
-        </>
-      )}
-      {ageCheck && (
-        <div className="card age-check" role="group" aria-label="Age check">
-          <p className="note">{AGE_CHECK}</p>
-          <p className="note">{AGE_CHANGES}</p>
-          <div className="card-buttons">
-            <button type="button" disabled={busy} onClick={() => void run(confirmAdult, "Adults-only on.")}>{AGE_YES}</button>
-            <button type="button" className="quiet" disabled={busy} onClick={() => setAgeCheck(false)}>{AGE_NO}</button>
+      <div className="settings-cards">
+        <section className="card persona-overview" aria-label={COMPANION_NAME}>
+          {tiles.nyx && <NyxCard className="persona-thumb" url={tiles.nyx.url} path={tiles.nyx.path} />}
+          <div className="persona-about">
+            <h3>{COMPANION_NAME}</h3>
+            <p className="note">{PERSONALITY_NOTE}</p>
+            {nyx && <p className="card-detail-line plain">{nyx.description}</p>}
+            <div className="card-buttons">
+              {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds</button>}
+              {onOpenGrowth && <button type="button" className="quiet personality-link" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
+              {getToKnowYou && (
+                <button type="button" className="quiet personality-link" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
+                  {RUN_GET_TO_KNOW}
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      )}
-      {page?.explicit && (
-        <fieldset className="channel heat">
-          <legend>{HEAT}</legend>
-          {HEAT_DIAL.map((stop) => (
-            <label key={stop.value}>
-              <input
-                type="radio"
-                name="quip-heat"
-                checked={page.heat === stop.value || (page.heat === "clean" && stop.value === "cheeky")}
-                disabled={busy}
-                onChange={() => void run(() => setQuipHeat(stop.value), `Heat: ${stop.label}`)}
-              />
-              {stop.label}
-            </label>
-          ))}
-          <p className="note">{HEAT_HINT}</p>
-        </fieldset>
-      )}
+        </section>
+
+        {page === null && (loadError ? (
+          <div role="alert">
+            <p className="note">Couldn't read personality settings: {loadError}</p>
+            <button type="button" className="quiet" onClick={() => { setLoadError(null); setAttempt((n) => n + 1); }}>Try again</button>
+          </div>
+        ) : <p className="empty">Loading personality settings…</p>)}
+
+        {page && (
+          <div className="settings-group">
+            <h2>Tone</h2>
+            <Toggle checked={page.explicit} disabled={busy} onChange={(on) =>
+              void run(() => setExplicitPersonalities(on), on ? "Adults-only on." : "Adults-only off.")
+            }>
+              {ADULTS_ONLY}
+            </Toggle>
+            <p className="note">{ADULTS_ONLY_HINT}</p>
+          {ageCheck && (
+            <div className="card age-check" role="group" aria-label="Age check">
+              <p className="note">{AGE_CHECK}</p>
+              <p className="note">{AGE_CHANGES}</p>
+              <div className="card-buttons">
+                <button type="button" disabled={busy} onClick={() => void run(confirmAdult, "Adults-only on.")}>{AGE_YES}</button>
+                <button type="button" className="quiet" disabled={busy} onClick={() => setAgeCheck(false)}>{AGE_NO}</button>
+              </div>
+            </div>
+          )}
+          {page?.explicit && (
+            <fieldset className="channel heat">
+              <legend>{HEAT}</legend>
+              {HEAT_DIAL.map((stop) => (
+                <label key={stop.value}>
+                  <input
+                    type="radio"
+                    name="quip-heat"
+                    checked={page.heat === stop.value || (page.heat === "clean" && stop.value === "cheeky")}
+                    disabled={busy}
+                    onChange={() => void run(() => setQuipHeat(stop.value), `Heat: ${stop.label}`)}
+                  />
+                  {stop.label}
+                </label>
+              ))}
+              <p className="note">{HEAT_HINT}</p>
+            </fieldset>
+          )}
+          </div>
+        )}
+      </div>
       {note && <p className="note" role="status">{note}</p>}
     </div>
   );

@@ -1,5 +1,5 @@
 .active-print-card { overflow-y: auto; }
-.active-print-detail { font-size: var(--font-sm, 0.8rem); }
+.active-print-detail { font-size: var(--font-body); }
 .active-print-detail p { margin: var(--space-4) 0; }
 .active-print-detail progress { width: 100%; }
 .active-print-detail + .active-print-detail { border-top: 1px solid var(--line); padding-top: var(--space-8); margin-top: var(--space-8); }

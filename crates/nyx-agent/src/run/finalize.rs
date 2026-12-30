@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::{ContentPart, InputItem};
 
 use super::events::{
-    cabin_note, drop_failed_draft, drop_refused_draft, stop_for_halt, stop_with_note, take_steers,
+    cabin_note, drop_failed_draft, drop_refused_draft, halted_everywhere, stop_for_halt,
+    stop_with_note, take_steers,
 };
 use super::{LoopEvent, LoopIn, StopReason};
 
@@ -111,6 +112,15 @@ pub(super) fn handle_empty_reply(
     if input.depth == 0
         && !state.gate.readonly_session
         && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        state
+            .edit_verify
+            .apply_manual_checks(input.workspace, &kept.modified_paths);
+    }
+
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
         && state.edit_verify.needs_verify()
     {
         match run_edit_verification(
@@ -145,10 +155,18 @@ pub(super) fn handle_empty_reply(
                 state.edit_verify.attempts(),
             ),
         };
-        let banner = crate::edit_verify::exhausted_banner(&command, attempts);
+        let mut banner = crate::edit_verify::exhausted_banner(&command, attempts);
+        if let Some(lint) = state.edit_verify.lint_banner() {
+            banner = format!("{banner}\n\n{lint}");
+        }
         prepend_banner(history, on_event, last_assistant, banner);
         on_event(LoopEvent::Findings(
-            crate::edit_verify::exhausted_findings_card(&command, &output, attempts),
+            crate::edit_verify::exhausted_findings_card(
+                &command,
+                &output,
+                attempts,
+                state.edit_verify.ledger().artifacts(),
+            ),
         ));
         return EmptyReplyOutcome::Finish(
             StopReason::VerificationExhausted { command, attempts },
@@ -165,8 +183,19 @@ pub(super) fn handle_empty_reply(
     // An online model refused the task in words: the same request runs
     // again on this computer's model, once, and the task stays there. A
     // capability refusal while a tool existed gets its own send-back to the
-    // same model below instead.
+    // same model below instead. Cancelling the Brief's done items as a poor
+    // fit for the ask is no refusal, nor is saying so once the run was sent
+    // back over them.
+    let rubric_doubt = match state.drive.as_mut() {
+        Some(drive) => {
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            drive.note_cancelled(state.brief.as_ref(), &todos, last_assistant);
+            drive.dropped().any() || drive.rubric_pressed()
+        }
+        None => false,
+    };
     if input.depth == 0
+        && !rubric_doubt
         && !state.refusal_retried
         && !(!state.capability_refus_noted
             && crate::post_check::capability_refusal_finding(
@@ -235,7 +264,7 @@ pub(super) fn handle_empty_reply(
     // existed is dropped and sent back once with the tool index. Hard-limit
     // refusals (money, send, credentials, hard floor, attended-only repair)
     // are left alone.
-    if input.depth == 0 && !state.capability_refus_noted {
+    if input.depth == 0 && !state.capability_refus_noted && !rubric_doubt {
         let offered = offered_tool_names(&state.last_tools);
         let index = crate::tools::registry::deferred_index();
         if let Some(finding) =
@@ -307,9 +336,21 @@ pub(super) fn handle_empty_reply(
     }
     let mut drive_blocked = false;
     if let Some(drive) = state.drive.as_mut() {
-        let todos = crate::session_tools::todos_for(input.conversation_id);
-        let gaps =
+        let self_update =
+            crate::session_tools::self_update::active(input.conversation_id) && input.depth == 0;
+        // A plan kept from an earlier task does not drive a self-update.
+        let todos = if self_update {
+            Vec::new()
+        } else {
+            crate::session_tools::todos_for(input.conversation_id)
+        };
+        let mut gaps =
             crate::checkpoint::Gaps::of(state.brief.as_ref(), &todos, state.evidence, &kept.fresh);
+        if self_update {
+            gaps.uncovered.clear();
+        }
+        drive.settle(&mut gaps);
+        let dropped = drive.dropped().all;
         match drive.check_with(&todos, state.evidence, &gaps) {
             crate::drive::Verdict::Push(note) => {
                 // A push that only lists open todos is the checklist, not a
@@ -354,7 +395,7 @@ pub(super) fn handle_empty_reply(
                         crate::brain::Intent::Task | crate::brain::Intent::Repair
                     )
                 });
-                if let Some(text) = change
+                if let Some(text) = (change && !dropped)
                     .then(|| crate::drive::unbacked_done(last_assistant, state.evidence))
                     .flatten()
                 {
@@ -489,19 +530,52 @@ pub(super) fn handle_empty_reply(
     // Last of the checks that can send the run back, so it grades the
     // answer that would go out.
     if !state.judge_done {
-        if let Some(outcome) = run_judge(input, history, last_assistant, kept, state, drive_blocked, on_event)
-        {
+        if let Some(outcome) = run_judge(
+            input,
+            history,
+            last_assistant,
+            kept,
+            state,
+            drive_blocked,
+            on_event,
+        ) {
             return outcome;
         }
     }
     // The reply may state only results whose row is verified: every ordered
     // helper's row that is not goes on top of it.
+    let mut final_reply = last_assistant.to_string();
+    // The judge may already have put an unmet-criteria banner on the reply.
+    if let Some(InputItem::Message { role, content }) = history.last()
+        && role == "assistant"
+        && !last_assistant.trim().is_empty()
+    {
+        let text: String = content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                ContentPart::InputImage(_) => None,
+            })
+            .collect();
+        if text != last_assistant && text.ends_with(&format!("\n\n{}", last_assistant.trim())) {
+            final_reply = text;
+        }
+    }
     let unverified: Vec<String> = crate::order_check::take_unverified(input.conversation_id)
         .into_iter()
         .filter(|line| !last_assistant.contains(line.as_str()))
         .collect();
     if !unverified.is_empty() {
-        prepend_banner(history, on_event, last_assistant, unverified.join("\n"));
+        let banner = unverified.join("\n");
+        prepend_banner(history, on_event, last_assistant, banner.clone());
+        if !last_assistant.trim_start().starts_with(&banner) {
+            let trimmed = last_assistant.trim();
+            final_reply = if trimmed.is_empty() {
+                banner
+            } else {
+                format!("{banner}\n\n{trimmed}")
+            };
+        }
     }
     if unread_line {
         stop_with_note(
@@ -509,16 +583,57 @@ pub(super) fn handle_empty_reply(
             on_event,
             crate::post_check::NOTHING_READ_LINE.into(),
         );
+        final_reply = format!(
+            "{}\n\n{}",
+            final_reply.trim_end(),
+            crate::post_check::NOTHING_READ_LINE
+        );
     }
     if !crate::code_guard::is_chat_only(input.conversation_id) {
+        let mut capture = |event: LoopEvent| {
+            if let LoopEvent::Unverified {
+                replaced_text: Some(ref replacement),
+                ..
+            } = event
+            {
+                final_reply = replacement.clone();
+            }
+            on_event(event);
+        };
         finalize_grounding(
             last_assistant,
             input.workspace,
             state.heavy_skill_active,
             &state.read_ledger,
             history,
-            on_event,
+            &mut capture,
         );
+    }
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        // Include a Chat Test that finished while the closing checks ran.
+        state
+            .edit_verify
+            .apply_manual_checks(input.workspace, &kept.modified_paths);
+        let mut banners = Vec::new();
+        let is_code = |p: &String| crate::edit_verify::is_code_path(p);
+        let paths = if kept.modified_paths.iter().any(is_code) {
+            &kept.modified_paths[..]
+        } else {
+            state.edit_verify.edited_paths()
+        };
+        if state.edit_verify.untested()
+            && paths.iter().any(is_code)
+            && crate::edit_verify::detect_command(input.workspace, paths).is_none()
+        {
+            banners.push(crate::edit_verify::no_detector_banner(paths));
+        }
+        banners.extend(state.edit_verify.lint_banner());
+        if !banners.is_empty() {
+            prepend_banner(history, on_event, &final_reply, banners.join("\n\n"));
+        }
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
 }
@@ -540,7 +655,10 @@ fn run_judge(
     blocked: bool,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<EmptyReplyOutcome> {
-    let criteria = crate::judge::criteria(state.brief.as_ref());
+    let mut criteria = crate::judge::criteria(state.brief.as_ref());
+    if let Some(drive) = state.drive.as_ref() {
+        criteria.retain(|item| !drive.dropped().covers(item));
+    }
     if blocked
         || criteria.is_empty()
         || crate::code_guard::is_chat_only(input.conversation_id)
@@ -587,6 +705,9 @@ fn run_judge(
             None
         }
         crate::judge::Verdict::Unmet(unmet) => {
+            if let Some(drive) = state.drive.as_mut() {
+                drive.remind(&crate::session_tools::todos_for(input.conversation_id));
+            }
             crate::route::ladder::note_low_check();
             drop_failed_draft(history, on_event, last_assistant);
             history.push(cabin_note(&crate::judge::send_back_note(&unmet)));
@@ -665,230 +786,256 @@ fn run_edit_verification(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> VerifyStep {
     // Order 0.13: auto-lint before the test/check step.
-    let lint_cmd = crate::edit_verify::detect_lint(input.workspace, modified_paths);
-    let mut skip_test_after_lint = false;
-    if let Some(ref lint) = lint_cmd {
-        let lint_id = format!("edit-lint-{}", state.edit_verify.attempts() + 1);
-        on_event(LoopEvent::Tool {
-            id: lint_id.clone(),
-            name: "edit_lint".into(),
-            status: "in_progress".into(),
-            detail: lint.command.clone(),
-            image: None,
-        });
-        let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let lint_out = crate::edit_verify::run_verify(
-            input.workspace,
-            Some(input.conversation_id),
-            lint,
-            &stop,
-        );
-        on_event(LoopEvent::Tool {
-            id: lint_id,
-            name: "edit_lint".into(),
-            status: if lint_out.failed {
-                "failed".into()
-            } else {
-                "completed".into()
-            },
-            detail: lint_out.text.clone(),
-            image: None,
-        });
-        if input.cancel.is_cancelled() {
-            return VerifyStep::Stop(StopReason::Cancelled);
-        }
-        if stop_for_halt(input) {
-            return VerifyStep::Stop(StopReason::Halted);
-        }
-        let ran_args = serde_json::json!({ "command": lint.command }).to_string();
-        ran.push(crate::post_check::Ran::new(
-            "run_terminal_command",
-            &ran_args,
-            !lint_out.failed,
-            &lint_out.text,
-            lint_out.error_kind,
-        ));
-        if lint_out.failed {
-            // Lint failures share MAX_ATTEMPTS with the test step.
-            let outcome = state
-                .edit_verify
-                .record_result(&lint.command, false, &lint_out.text);
-            let on_local =
-                crate::route::live::step_on_device() || crate::route::local::is_local(input.model);
-            crate::edit_verify::sync_local_verify_flag(&outcome, on_local);
-            match outcome {
-                crate::edit_verify::VerifyOutcome::Passed { .. } => {}
-                crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                    if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
-                        crate::route::ladder::note_low_check();
-                        drop_failed_draft(history, on_event, last_assistant);
-                        history.push(cabin_note(&note));
-                        return VerifyStep::ContinueStep;
-                    }
-                }
-                crate::edit_verify::VerifyOutcome::Exhausted {
-                    command,
-                    output,
-                    attempts,
-                } => {
-                    if on_local
-                        && !state.verify_escalated
-                        && !crate::code_panel::session_local_only(input.conversation_id)
-                        && !nyx_core::offline::enabled()
-                    {
-                        let note = crate::edit_verify::escalation_note_with_delta(
-                            &command,
-                            &output,
-                            attempts,
-                            state.edit_verify.defect_delta(),
-                        );
-                        state.verify_escalated = true;
-                        state.edit_verify.reset_attempts_for_escalation();
-                        on_event(LoopEvent::Thought(format!(
-                            "Local verification (`{}`) failed after {attempts} \
-                             attempts — escalating to frontier model.",
-                            lint.label
-                        )));
-                        drop_failed_draft(history, on_event, last_assistant);
-                        history.push(cabin_note(&note));
-                        return VerifyStep::ContinueStep;
-                    }
-                    on_event(LoopEvent::Thought(format!(
-                        "Verification (`{}`) still failing after {attempts} \
-                         attempts.",
-                        lint.label
-                    )));
-                    if !state.verify_exhausted_noted {
-                        state.verify_exhausted_noted = true;
-                        drop_failed_draft(history, on_event, last_assistant);
-                        history.push(cabin_note(&crate::edit_verify::exhausted_note(
-                            &command, &output, attempts,
-                        )));
-                        return VerifyStep::ContinueStep;
-                    }
-                    // Exhausted without escalate: end the turn; do not run tests.
-                    skip_test_after_lint = true;
-                }
+    if let Some(lint) = crate::edit_verify::detect_lint(input.workspace, modified_paths) {
+        let out = match run_check(input, state, "edit_lint", &lint, on_event) {
+            Ok(out) => out,
+            Err(stop) => return VerifyStep::Stop(stop),
+        };
+        note_check(ran, &lint, &out);
+        let outcome = state
+            .edit_verify
+            .record_lint(&lint.command, !out.failed, &out.text);
+        if out.failed {
+            if send_back(
+                input,
+                history,
+                last_assistant,
+                &lint,
+                &outcome,
+                state,
+                on_event,
+            ) {
+                return VerifyStep::ContinueStep;
             }
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Lint (`{}`) is still failing, so the tests run without it.",
+                    lint.label
+                )
+                .into(),
+            ));
         }
-        // Lint passed: do not mark verified yet — run the test step next.
     } else {
-        on_event(LoopEvent::Thought(
-            crate::edit_verify::LINT_SKIP_NOTE.to_string(),
-        ));
+        state.edit_verify.clear_lint();
+        if modified_paths
+            .iter()
+            .any(|p| crate::edit_verify::is_code_path(p))
+        {
+            on_event(LoopEvent::Thought(
+                crate::edit_verify::LINT_SKIP_NOTE.into(),
+            ));
+        }
+    }
+    if !state.edit_verify.untested() {
+        return VerifyStep::Proceed;
     }
 
-    if !skip_test_after_lint
-        && let Some(cmd) = crate::edit_verify::detect_command(input.workspace, modified_paths)
-    {
-        let verify_id = format!("edit-verify-{}", state.edit_verify.attempts() + 1);
-        on_event(LoopEvent::Tool {
-            id: verify_id.clone(),
-            name: "edit_verify".into(),
-            status: "in_progress".into(),
-            detail: cmd.command.clone(),
-            image: None,
-        });
-        let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let verify_out = crate::edit_verify::run_verify(
-            input.workspace,
-            Some(input.conversation_id),
+    let mut passed: Option<String> = None;
+    for check in crate::edit_verify::plan_edit_checks(input.workspace, modified_paths) {
+        let mut cmd = check.command;
+        let mut out = match run_check(input, state, "edit_verify", &cmd, on_event) {
+            Ok(out) => out,
+            Err(stop) => return VerifyStep::Stop(stop),
+        };
+        if let Some(full) = check.full
+            && crate::edit_verify::scope::chose_nothing(&cmd, &out.text)
+        {
+            on_event(LoopEvent::Thought(
+                format!(
+                    "`{}` found no test for these edits, so the full suite runs.",
+                    cmd.label
+                )
+                .into(),
+            ));
+            cmd = full;
+            out = match run_check(input, state, "edit_verify", &cmd, on_event) {
+                Ok(out) => out,
+                Err(stop) => return VerifyStep::Stop(stop),
+            };
+        }
+        if out.failed
+            && cmd.kind == "e2e"
+            && let Some(why) = crate::edit_verify::e2e::could_not_start(&out.text)
+        {
+            on_event(LoopEvent::Thought(
+                format!("The browser check could not run: {why}.").into(),
+            ));
+            continue;
+        }
+        note_check(ran, &cmd, &out);
+        if !out.failed {
+            passed.get_or_insert(cmd.command);
+            continue;
+        }
+        let outcome = state
+            .edit_verify
+            .record_result(&cmd.command, false, &out.text);
+        if send_back(
+            input,
+            history,
+            last_assistant,
             &cmd,
-            &stop,
-        );
-        on_event(LoopEvent::Tool {
-            id: verify_id,
-            name: "edit_verify".into(),
-            status: if verify_out.failed {
-                "failed".into()
-            } else {
-                "completed".into()
-            },
-            detail: verify_out.text.clone(),
-            image: None,
-        });
-        if input.cancel.is_cancelled() {
-            return VerifyStep::Stop(StopReason::Cancelled);
+            &outcome,
+            state,
+            on_event,
+        ) {
+            return VerifyStep::ContinueStep;
         }
-        if stop_for_halt(input) {
-            return VerifyStep::Stop(StopReason::Halted);
-        }
-        let ran_args = serde_json::json!({ "command": cmd.command }).to_string();
-        ran.push(crate::post_check::Ran::new(
-            "run_terminal_command",
-            &ran_args,
-            !verify_out.failed,
-            &verify_out.text,
-            verify_out.error_kind,
-        ));
-        let outcome =
-            state
-                .edit_verify
-                .record_result(&cmd.command, !verify_out.failed, &verify_out.text);
-        let on_local =
-            crate::route::live::step_on_device() || crate::route::local::is_local(input.model);
-        crate::edit_verify::sync_local_verify_flag(&outcome, on_local);
-        match outcome {
-            crate::edit_verify::VerifyOutcome::Passed { .. } => {}
-            crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
-                    crate::route::ladder::note_low_check();
-                    drop_failed_draft(history, on_event, last_assistant);
-                    history.push(cabin_note(&note));
-                    return VerifyStep::ContinueStep;
-                }
-            }
-            crate::edit_verify::VerifyOutcome::Exhausted {
-                command,
-                output,
-                attempts,
-            } => {
-                if on_local
-                    && !state.verify_escalated
-                    && !crate::code_panel::session_local_only(input.conversation_id)
-                    && !nyx_core::offline::enabled()
-                {
-                    let note = crate::edit_verify::escalation_note_with_delta(
-                        &command,
-                        &output,
-                        attempts,
-                        state.edit_verify.defect_delta(),
-                    );
-                    state.verify_escalated = true;
-                    state.edit_verify.reset_attempts_for_escalation();
-                    on_event(LoopEvent::Thought(format!(
-                        "Local verification (`{}`) failed after {attempts} \
-                         attempts — escalating to frontier model.",
-                        cmd.label
-                    )));
-                    drop_failed_draft(history, on_event, last_assistant);
-                    history.push(cabin_note(&note));
-                    return VerifyStep::ContinueStep;
-                }
-                on_event(LoopEvent::Thought(format!(
+        if let crate::edit_verify::VerifyOutcome::Exhausted {
+            command,
+            output,
+            attempts,
+        } = outcome
+        {
+            on_event(LoopEvent::Thought(
+                format!(
                     "Verification (`{}`) still failing after {attempts} attempts.",
                     cmd.label
+                )
+                .into(),
+            ));
+            if !state.verify_exhausted_noted {
+                state.verify_exhausted_noted = true;
+                drop_failed_draft(history, on_event, last_assistant);
+                history.push(cabin_note(&crate::edit_verify::exhausted_note(
+                    &command, &output, attempts,
                 )));
-                if !state.verify_exhausted_noted {
-                    state.verify_exhausted_noted = true;
-                    drop_failed_draft(history, on_event, last_assistant);
-                    history.push(cabin_note(&crate::edit_verify::exhausted_note(
-                        &command, &output, attempts,
-                    )));
-                    return VerifyStep::ContinueStep;
-                }
+                return VerifyStep::ContinueStep;
             }
         }
+        return VerifyStep::Proceed;
+    }
+    if let Some(command) = passed {
+        let outcome = state.edit_verify.record_result(&command, true, "");
+        crate::edit_verify::sync_local_verify_flag(&outcome, on_local(input));
     }
     VerifyStep::Proceed
+}
+
+fn on_local(input: &LoopIn<'_>) -> bool {
+    crate::route::live::step_on_device() || crate::route::local::is_local(input.model)
+}
+
+/// Runs one check with its tool card. `Err` is a cancel or halt during it.
+fn run_check(
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    name: &str,
+    cmd: &crate::edit_verify::VerifyCommand,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Result<crate::tools::ToolOutput, StopReason> {
+    let id = format!(
+        "{}-{}",
+        name.replace('_', "-"),
+        state.edit_verify.next_run()
+    );
+    let mut card = |status: &str, detail: &str| {
+        on_event(LoopEvent::Tool {
+            id: id.clone(),
+            name: name.into(),
+            status: status.into(),
+            detail: detail.into(),
+            image: None,
+        });
+    };
+    card("in_progress", &cmd.command);
+    let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+    let out = crate::edit_verify::run_verify(
+        input.workspace,
+        Some(input.conversation_id),
+        cmd,
+        (&stop, &|| halted_everywhere(input)),
+    );
+    card(if out.failed { "failed" } else { "completed" }, &out.text);
+    if input.cancel.is_cancelled() {
+        return Err(StopReason::Cancelled);
+    }
+    if stop_for_halt(input) {
+        return Err(StopReason::Halted);
+    }
+    Ok(out)
+}
+
+fn note_check(
+    ran: &mut Vec<crate::post_check::Ran>,
+    cmd: &crate::edit_verify::VerifyCommand,
+    out: &crate::tools::ToolOutput,
+) {
+    ran.push(crate::post_check::Ran::new(
+        "run_terminal_command",
+        &serde_json::json!({ "command": cmd.command }).to_string(),
+        !out.failed,
+        &out.text,
+        out.error_kind,
+    ));
+}
+
+/// Returns a failed check to the model: to the same one while it has attempts
+/// left, then once from this computer's model to an online one. `false` when
+/// neither is left.
+fn send_back(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    last_assistant: &str,
+    cmd: &crate::edit_verify::VerifyCommand,
+    outcome: &crate::edit_verify::VerifyOutcome,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> bool {
+    let local = on_local(input);
+    crate::edit_verify::sync_local_verify_flag(outcome, local);
+    let note = match outcome {
+        crate::edit_verify::VerifyOutcome::Passed { .. } => return false,
+        crate::edit_verify::VerifyOutcome::Failed { .. } => {
+            let Some(note) = state.edit_verify.failure_note_with_delta(outcome) else {
+                return false;
+            };
+            crate::route::ladder::note_low_check();
+            note
+        }
+        crate::edit_verify::VerifyOutcome::Exhausted {
+            command,
+            output,
+            attempts,
+        } => {
+            if !local
+                || state.verify_escalated
+                || crate::code_panel::session_local_only(input.conversation_id)
+                || nyx_core::offline::enabled()
+            {
+                return false;
+            }
+            let note = crate::edit_verify::escalation_note_with_delta(
+                command,
+                output,
+                *attempts,
+                state.edit_verify.defect_delta(),
+            );
+            state.verify_escalated = true;
+            state.edit_verify.reset_attempts_for_escalation();
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Local verification (`{}`) failed after {attempts} \
+                     attempts — escalating to frontier model.",
+                    cmd.label
+                )
+                .into(),
+            ));
+            note
+        }
+    };
+    drop_failed_draft(history, on_event, last_assistant);
+    history.push(cabin_note(&note));
+    true
 }
 
 /// The announce verb is still unbacked, or the session todo list has open rows.
 fn announced_goal_unfinished(conversation_id: &str, verb_unbacked: bool) -> bool {
     verb_unbacked
-        || crate::session_tools::todos_for(conversation_id)
-            .iter()
-            .any(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+        || (!crate::session_tools::self_update::active(conversation_id)
+            && crate::session_tools::todos_for(conversation_id)
+                .iter()
+                .any(|t| matches!(t.status.as_str(), "pending" | "in_progress")))
 }
 
 /// LO-51: tool calls the model wrote into its reply as text. A findings card
@@ -1004,5 +1151,50 @@ fn finalize_grounding(
             paths: report.unverified,
             replaced_text: None,
         });
+    }
+}
+
+/// Attaches a capped cabin note with newly introduced LSP diagnostics (<= 3 s)
+/// for files successfully written in the tool batch that just ran. Skips when
+/// the turn is read-only, chat-only, cancelled, halted, wrote no files, or no
+/// language server is available.
+pub(super) fn attach_post_edit_lsp_diagnostics(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    step_ran: &[crate::post_check::Ran],
+    state: &mut super::TurnState,
+) {
+    if state.gate.readonly_session
+        || crate::code_guard::is_chat_only(input.conversation_id)
+        || input.cancel.is_cancelled()
+        || stop_for_halt(input)
+    {
+        return;
+    }
+    let mut edited: Vec<String> = Vec::new();
+    for ran in step_ran {
+        if !ran.ok {
+            continue;
+        }
+        let args = serde_json::from_str(&ran.args).unwrap_or_default();
+        for (path, leaves) in crate::tools::file_ops::changes(&ran.name, &args) {
+            // A deleted or moved file has nothing left to check there.
+            if leaves == crate::tools::file_ops::Leaves::File && !edited.contains(&path) {
+                edited.push(path);
+            }
+        }
+    }
+    if edited.is_empty() {
+        return;
+    }
+    let session = (!input.conversation_id.is_empty()).then_some(input.conversation_id);
+    if let Some(note) = crate::tools::lsp::post_edit_diagnostics(
+        input.workspace,
+        session,
+        &edited,
+        crate::tools::lsp::POST_EDIT_DIAGNOSTICS_BUDGET,
+        &mut state.lsp_diagnostics_seen,
+    ) {
+        history.push(cabin_note(&note));
     }
 }

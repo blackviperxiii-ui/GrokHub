@@ -26,8 +26,16 @@ pub const CHAT_FILE_TOOLS: &[&str] = &[
     "search_replace",
 ];
 
-/// Repo and review-flow tools reserved for Code sessions and explicit
-/// workspace jobs, never offered to or runnable from normal Chat.
+/// Read-only code navigation tools offered up front to project-bound Chat
+/// (including read-only sessions), while remaining refused in plain unattached
+/// Chat (`code_guard::is_chat_only`).
+pub const PROJECT_NAV_TOOLS: &[&str] = &["repo_map", "code_explore", "lsp"];
+
+/// Repo and review-flow tools reserved for project-bound Chat, Code sessions,
+/// and explicit workspace jobs; never offered to or runnable from plain
+/// unattached Chat (`code_guard::is_chat_only`). Note: attaching a project to
+/// Chat clears `chat_only` and sets `is_project_chat`, which allows read-only
+/// navigation ([`PROJECT_NAV_TOOLS`]) up front.
 pub const CODE_ONLY_TOOLS: &[&str] = &[
     "merge_subagent_work",
     "merge_work",
@@ -49,9 +57,16 @@ pub const PC_TOOLS: &[&str] = &[
     "monitor",
 ];
 
-/// True when `name` is a repo or review-flow tool excluded from normal Chat.
+/// True when `name` is a repo or review-flow tool excluded from plain
+/// unattached Chat (`code_guard::is_chat_only`).
 pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
+}
+
+/// True when `name` is a read-only project navigation tool allowed in
+/// project-bound Chat (including read-only sessions).
+pub fn is_project_nav_tool(name: &str) -> bool {
+    PROJECT_NAV_TOOLS.contains(&name.trim())
 }
 
 /// Refusal text when a normal Chat session attempts a code-only tool.
@@ -212,7 +227,7 @@ pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
             }
         }
         // Strict coding sets omit MCP from `all_defs`; when `with_mcp` is on
-        // (Code tab), append connector tools from the full schema list.
+        // (project chat), append connector tools from the full schema list.
         if set.mcp {
             for tool in schemas_for(gate) {
                 let name = tool["name"].as_str().unwrap_or("");
@@ -291,6 +306,10 @@ const BACKGROUND_TOOLS: &[&str] = &[
     "spawn_subagent",
     "write",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
     "run_terminal_command",
     "web_fetch",
     "web_search",
@@ -480,6 +499,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch_for_job(
             &ctx,
@@ -513,5 +533,46 @@ mod tests {
         assert!(!BACKGROUND_TOOLS.contains(&"merge_subagent_work"));
         assert!(!ToolSet::background().allows("merge_subagent_work"));
         assert!(ToolSet::FULL.allows("merge_subagent_work"));
+    }
+
+    #[test]
+    fn project_chat_allows_readonly_nav_tools_while_plain_chat_refuses_them() {
+        let project_session = "nav-017-project-chat";
+        let plain_session = "nav-017-plain-chat";
+        crate::code_guard::set_project_chat(project_session, true);
+        crate::code_guard::set_chat_only(project_session, false);
+        crate::code_guard::set_project_chat(plain_session, false);
+        crate::code_guard::set_chat_only(plain_session, true);
+
+        let readonly_gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: true,
+            attended: true,
+            desktop: false,
+        };
+
+        crate::tools::registry::begin_turn(project_session);
+        let project_schemas = schemas_for(&readonly_gate);
+        let project_names = names(&project_schemas);
+        for nav in PROJECT_NAV_TOOLS {
+            assert!(is_project_nav_tool(nav));
+            assert!(
+                project_names.contains(nav),
+                "project Chat (readonly) should offer `{nav}`: {project_names:?}"
+            );
+        }
+
+        crate::tools::registry::begin_turn(plain_session);
+        let plain_schemas = schemas_for(&readonly_gate);
+        let plain_names = names(&plain_schemas);
+        for nav in PROJECT_NAV_TOOLS {
+            assert!(
+                !plain_names.contains(nav),
+                "plain Chat must not offer `{nav}`: {plain_names:?}"
+            );
+        }
+
+        crate::code_guard::set_project_chat(project_session, false);
+        crate::code_guard::set_chat_only(plain_session, false);
     }
 }

@@ -24,6 +24,22 @@ const PACE: Pace = Pace {
     quiet: Duration::from_millis(300),
 };
 
+thread_local! {
+    static CHANGES: RefCell<Vec<PrintLabChange>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record(change: &PrintLabChange) {
+    CHANGES.with(|changes| changes.borrow_mut().push(change.clone()));
+}
+
+/// What the desktop was told to read again, by tool, since the last look.
+pub(super) fn changes() -> Vec<(String, Area)> {
+    CHANGES.with(|changes| {
+        let seen = changes.borrow_mut().drain(..).collect::<Vec<_>>();
+        seen.into_iter().map(|c| (c.tool, c.area)).collect()
+    })
+}
+
 type State = Arc<Mutex<Map<String, Value>>>;
 
 /// A saved printer called K2, on a loopback port, with a chat to use it from.
@@ -161,6 +177,7 @@ impl Bed {
             tasks: None,
             owner,
             session: Some(&self.session),
+            live: None,
         }
     }
 
@@ -231,6 +248,7 @@ fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
 
     let out = bed.call(&person, START, json!({}));
     assert_eq!(out.text, "K2 started cube.gcode.");
+    assert_eq!(changes().last(), Some(&(START.to_string(), Area::Prints)));
     assert_eq!(bed.told(), ["colorMatch", "multiColorPrint"]);
     assert_eq!(bed.start()["enableSelfTest"], json!(1));
     let card = &person.asked()[0];
@@ -290,12 +308,15 @@ fn a_failed_or_unclear_start_is_never_sent_again() {
     let bed = Bed::new("replay", "PLA", false);
     let person = Person::presses("Start print");
     assert!(!bed.check().failed);
+    changes();
     let out = bed.call(&person, START, json!({}));
     assert!(
         out.text.contains("Never start it again to find out"),
         "{}",
         out.text
     );
+    // It may have gone through, so the desktop looks at the printer again.
+    assert_eq!(changes(), [(START.to_string(), Area::Prints)]);
     // The same call again finds its checks spent.
     let again = bed.call(&person, START, json!({}));
     assert!(again.failed && again.text.contains("no fresh checks"));
@@ -631,6 +652,7 @@ fn a_saved_name_moves_to_another_address_only_on_a_tap() {
         no.asked(),
         ["Point k2 at another printer?\n\n• Now: 127.0.0.1\n• New: 127.0.0.2"]
     );
+    assert_eq!(changes(), []);
     let saved = Fleet::load(&bed.dir).unwrap();
     assert_eq!(saved.printers[0].name, "K2");
 }
@@ -720,6 +742,7 @@ fn a_routine_never_runs_a_printer_whoever_approved_it() {
 fn taps_are_made_only_here() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut makers = Vec::new();
+    let mut send_paths = Vec::new();
     let mut dirs = vec![
         crates.to_path_buf(),
         crates.parent().unwrap().join("src-tauri/src"),
@@ -732,14 +755,96 @@ fn taps_are_made_only_here() {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 if text.contains("UserTap::on_card(") {
-                    makers.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    if name == "send.rs" {
+                        send_paths.push(path.clone());
+                    }
+                    makers.push(name);
                 }
             }
         }
     }
     makers.sort();
-    // The other two are tests: this file, and the core's.
-    assert_eq!(makers, ["print3d.rs", "print3d_tests.rs", "tests.rs"]);
+    // control.rs makes taps for the Printers tab's CFS and printer control cards.
+    // preflight.rs makes taps for the Halot resin card.
+    // send.rs makes taps for the Print Lab Send panel's approval card.
+    // print3d_tests.rs and tests.rs are tests.
+    assert_eq!(
+        makers,
+        [
+            "control.rs",
+            "preflight.rs",
+            "print3d.rs",
+            "print3d_tests.rs",
+            "send.rs",
+            "tests.rs",
+        ]
+    );
+
+    // In control.rs, only the two approval methods that consume a draft make a tap.
+    let control = std::fs::read_to_string(crates.join("nyx-core/src/creality/control.rs")).unwrap();
+    let mut owner = "";
+    let mut function = "";
+    let mut approved_by = Vec::new();
+    for line in control.lines() {
+        if let Some(rest) = line.strip_prefix("impl ") {
+            owner = rest.trim_end_matches(" {");
+        } else if line.starts_with("pub fn ") || line.starts_with("fn ") {
+            owner = "";
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("pub fn ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            .or_else(|| trimmed.strip_prefix("pub(super) fn "))
+            .or_else(|| trimmed.strip_prefix("fn "))
+        {
+            function = rest.split(['(', '<']).next().unwrap_or("");
+        }
+        for _ in line.matches("UserTap::on_card(") {
+            approved_by.push(format!("{owner}::{function}"));
+        }
+    }
+    assert_eq!(
+        approved_by,
+        ["MaterialDraft::approve", "ControlDraft::approve"]
+    );
+
+    let preflight =
+        std::fs::read_to_string(crates.join("nyx-core/src/creality/preflight.rs")).unwrap();
+    let (before, halot) = preflight
+        .split_once("impl HalotDraft {")
+        .expect("HalotDraft implementation");
+    assert_eq!(before.matches("UserTap::on_card(").count(), 0);
+    let (_, run) = halot.split_once("pub fn run(").expect("HalotDraft::run");
+    assert_eq!(halot.matches("UserTap::on_card(").count(), 3);
+    assert_eq!(run.matches("UserTap::on_card(").count(), 3);
+
+    // The Send panel makes one tap only after consuming the pending card.
+    let send_path = crates
+        .parent()
+        .unwrap()
+        .join("src-tauri/src/print_lab/send.rs");
+    assert_eq!(send_paths, std::slice::from_ref(&send_path));
+    let send = std::fs::read_to_string(send_path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let (before, approval) = send
+        .split_once("\nfn approve_print_with_pace(")
+        .expect("approve_print_with_pace");
+    let (approval, after) = approval
+        .split_once("\n}\n")
+        .expect("end of approve_print_with_pace");
+    assert_eq!(before.matches("UserTap::on_card(").count(), 0);
+    assert_eq!(after.matches("UserTap::on_card(").count(), 0);
+    assert_eq!(approval.matches("UserTap::on_card(").count(), 1);
+    let (consume, permit) = approval
+        .split_once("UserTap::on_card(")
+        .expect("Send panel approval tap");
+    assert!(consume.contains("lock(&PENDING_STARTS)"));
+    assert!(consume.contains("map.remove(&card_id)"));
+    assert!(consume.contains(".ok_or("));
+    assert!(permit.starts_with("pending.shown)"));
 }
 
 /// Each operation is otherwise valid for the reported state. A decline,
@@ -819,3 +924,6 @@ fn an_unconfirmed_control_is_not_replayed_without_a_new_tap() {
         assert_eq!(bed.told(), ["pause"]);
     }
 }
+
+#[path = "print3d_ledger_tests.rs"]
+mod ledger_tests;

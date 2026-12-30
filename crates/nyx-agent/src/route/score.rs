@@ -607,9 +607,7 @@ fn tool_reliability_score(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
 /// One candidate's weighed score for this task.
 pub fn evaluate(rec: &ModelRecord, ctx: &ScoreCtx<'_>, credential: Credential) -> f64 {
     let (wq, ws, wr, wc, wk) = weights(ctx);
-    let base = wq * quality(rec, ctx)
-        + ws * speed(rec)
-        + wr * reliability(rec, ctx.now_ms)
+    let base = wq * quality(rec, ctx) + ws * speed(rec) + wr * reliability(rec, ctx.now_ms)
         - wc * (1.0 - cost_score(rec, ctx, credential))
         - wk * risk(rec, ctx);
     // Light blend of tool reliability when the turn needs tools.
@@ -1025,11 +1023,10 @@ mod tests {
             &[SourceKind::OpenAiCompatible],
         );
         assert_eq!(bar(&free, &c), Some("score:long:free"));
-        let mut probation = rec(
-            "openrouter/thinkingmachines/inkling:free",
+        let probation = rec(
+            "openrouter/liquid/lfm-3-1.7b:free",
             &[SourceKind::OpenAiCompatible],
         );
-        probation.meta.card.gone_since = None;
         let medium = ctx(&quota, Some(TaskSize::Medium));
         assert_eq!(bar(&probation, &medium), Some("score:probation"));
         // …but a probation model may still take a short turn.
@@ -1189,12 +1186,13 @@ mod tests {
     #[test]
     fn an_expiring_model_is_barred_inside_the_stop_window() {
         let quota = QuotaLedger::default();
-        // dots-3-note-preview leaves 2026-12-31; at NOW (2027-01) it is gone.
-        let dots = rec(
-            "openrouter/dots-studio/dots-3-note-preview:free",
+        // It leaves 2026-12-31; at NOW (2027-01) it is gone.
+        let mut dots = rec(
+            "openrouter/z-ai/glm-5.3:free",
             &[SourceKind::OpenAiCompatible],
         );
-        assert_eq!(dots.meta.card.expires.as_deref(), Some("2026-12-31"));
+        assert_ne!(bar(&dots, &ctx(&quota, None)), Some("score:expiring"));
+        dots.meta.card.expires = Some("2026-12-31".into());
         let c = ctx(&quota, Some(TaskSize::Short));
         assert_eq!(bar(&dots, &c), Some("score:expiring"));
         // Back in November it was outside the 14-day window and routable.
@@ -1606,7 +1604,9 @@ mod tests {
             "tiny ask must prefer fast/cheap Haiku over Opus: {out:?} {rules:?}"
         );
         assert!(
-            rules.iter().any(|r| r == "score:small_fast" || r == "score:fit" || r == "score:ladder"),
+            rules
+                .iter()
+                .any(|r| r == "score:small_fast" || r == "score:fit" || r == "score:ladder"),
             "{rules:?}"
         );
     }

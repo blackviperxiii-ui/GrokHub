@@ -56,6 +56,7 @@ pub fn stop_rule(err: &ClientError) -> &'static str {
             401 | 403 => "handoff:auth",
             _ => "handoff:outage",
         },
+        ClientError::FreeModelBusy { .. } | ClientError::FreePool(_) => "handoff:limit",
         ClientError::IdleTimeout => "handoff:stall",
         ClientError::Refused { .. } => "handoff:refused",
         ClientError::Disconnect | ClientError::CutOff(_) => "handoff:dropped",

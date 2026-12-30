@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nyx_agent::perm::ConfigGuard;
-use nyx_agent::{InputItem, SessionInfo};
+use nyx_agent::{SessionInfo, ShownRow};
+use nyx_core::wire::ThoughtSource;
 use nyx_core::ProjectNode;
 use serde::Serialize;
 
@@ -52,7 +53,8 @@ pub enum Role {
     #[default]
     User,
     Assistant,
-    /// Tool steps are not replayed as cards; one muted line names them.
+    /// A run of tool steps: the text names them, [`Line::steps`] says what
+    /// each one did.
     Tools,
     /// The model's thinking, saved where it was shown above the reply.
     Thought,
@@ -63,6 +65,12 @@ pub enum Role {
 pub struct Line {
     pub role: Role,
     pub text: String,
+    /// On a `Thought` line, how the provider gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ThoughtSource>,
+    /// A `Tools` line's steps, in the order they ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ToolStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +79,46 @@ pub struct Line {
     pub reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<nyx_core::chat_meta::ReactionEntry>,
+    /// A Creative Moments picture shared with this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+}
+
+/// One tool call a reopened chat shows again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStep {
+    pub call_id: String,
+    pub name: String,
+    /// The call's arguments, cut at [`ARGUMENTS_CAP`].
+    pub arguments: String,
+    /// What the tool gave back, cut at [`OUTPUT_CAP`].
+    pub output: String,
+    pub status: StepStatus,
+}
+
+/// The live card's words for how a call ended, plus a call with no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStatus {
+    /// It gave a result. A chat saved before failures were kept says this of
+    /// a failed call too.
+    Completed,
+    Failed,
+    /// The chat stopped before its result was saved.
+    Unfinished,
+}
+
+/// Characters of a call's arguments a reopened chat gets.
+pub const ARGUMENTS_CAP: usize = 400;
+/// Characters of a tool's result a reopened chat gets.
+pub const OUTPUT_CAP: usize = 1_000;
+
+fn preview(text: &str, cap: usize) -> String {
+    match text.char_indices().nth(cap) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
 }
 
 /// A saved chat as the Chat page shows it.
@@ -235,18 +283,8 @@ pub fn search(config_dir: &Path, query: &str) -> Vec<ChatRow> {
 
 /// The transcript's lines: user and assistant messages and the model's
 /// thoughts as they were shown, and each run of tool steps folded into one
-/// `Tools` line naming them.
+/// `Tools` line that names them and holds what each one did.
 pub fn lines(info: &SessionInfo) -> Vec<Line> {
-    // `transcript_pairs` writes a tool call as "Tool {name}\n{arguments}" and
-    // its output as "Tool result\n{output}"; the names come from the input.
-    let tools: Vec<String> = info
-        .input()
-        .into_iter()
-        .filter_map(|item| match item {
-            InputItem::FunctionCall { name, .. } => Some(name),
-            _ => None,
-        })
-        .collect();
     let mut out: Vec<Line> = Vec::new();
     let assign_ids = info.id.starts_with(PREFIX);
     let mut msg_idx: usize = 0;
@@ -259,45 +297,91 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             None
         }
     };
-    for (role, text) in nyx_agent::shown_pairs(info) {
-        if role == "thought" {
-            out.push(Line {
+    for row in nyx_agent::shown_rows(info) {
+        match row {
+            ShownRow::Thought(thought) => out.push(Line {
                 role: Role::Thought,
-                text,
+                text: thought.text,
+                source: thought.source,
                 ..Line::default()
-            });
-            continue;
-        }
-        let assistant = role == "assistant";
-        let call = tools
-            .iter()
-            .find(|name| assistant && text.starts_with(&format!("Tool {name}\n")));
-        let result = assistant && text.starts_with("Tool result\n");
-        match (call, result) {
-            (Some(name), _) => match out.last_mut() {
-                Some(Line {
-                    role: Role::Tools,
-                    text,
-                    ..
-                }) => {
-                    text.push_str(", ");
-                    text.push_str(name);
+            }),
+            ShownRow::Call {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let step = ToolStep {
+                    call_id,
+                    name: name.clone(),
+                    arguments: preview(&arguments, ARGUMENTS_CAP),
+                    output: String::new(),
+                    status: StepStatus::Unfinished,
+                };
+                match out.last_mut() {
+                    Some(line) if line.role == Role::Tools => {
+                        line.text.push_str(", ");
+                        line.text.push_str(&name);
+                        line.steps.push(step);
+                    }
+                    _ => out.push(Line {
+                        role: Role::Tools,
+                        text: name,
+                        steps: vec![step],
+                        ..Line::default()
+                    }),
                 }
-                _ => out.push(Line {
-                    role: Role::Tools,
-                    text: name.clone(),
-                    ..Line::default()
-                }),
-            },
-            (None, true) => {}
-            (None, false) if assistant => {
+            }
+            ShownRow::Output {
+                call_id,
+                output,
+                failed,
+            } => {
+                // The newest call with this id: some models number their
+                // calls from one again each turn.
+                let step = out
+                    .iter_mut()
+                    .rev()
+                    .flat_map(|line| line.steps.iter_mut().rev())
+                    .find(|step| step.call_id == call_id);
+                if let Some(step) = step {
+                    step.output = preview(&output, OUTPUT_CAP);
+                    step.status = if failed {
+                        StepStatus::Failed
+                    } else {
+                        StepStatus::Completed
+                    };
+                }
+            }
+            ShownRow::Message {
+                role: "assistant",
+                text,
+            } => {
                 // Discarded stubs and leaked steering never become History lines.
                 if nyx_core::hide_from_transcript("assistant", &text) {
                     continue;
                 }
-                let text = nyx_core::scrub_visible_assistant_text(
-                    &nyx_core::objectives::without_markers(&nyx_core::split_chip_trailer(&text).0),
+                let creative = nyx_core::creative_moments::parse_message(&text).and_then(
+                    |(caption, picture)| {
+                        let media = nyx_agent::session_media_dir(&info.id).ok()?;
+                        let path = Path::new(picture);
+                        let name = path.file_name()?.to_str()?;
+                        (path.parent() == Some(media.as_path())
+                            && name.starts_with("creative-")
+                            && name.ends_with(".png"))
+                        .then(|| (caption.to_string(), picture.to_string()))
+                    },
                 );
+                let (text, picture) = match creative {
+                    Some((caption, picture)) => (caption, Some(picture)),
+                    None => (
+                        nyx_core::scrub_visible_assistant_text(
+                            &nyx_core::objectives::without_markers(
+                                &nyx_core::split_chip_trailer(&text).0,
+                            ),
+                        ),
+                        None,
+                    ),
+                };
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -306,14 +390,24 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                     role: Role::Assistant,
                     // The reply's chips block was never shown.
                     text,
+                    picture,
                     ..Line::default()
                 });
             }
-            (None, false) => {
+            ShownRow::Message { text, .. } => {
                 if nyx_core::hide_from_transcript("user", &text) {
                     continue;
                 }
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
+                // The automatic Print Lab snapshot is for the model; the person
+                // sees the message they sent.
+                let hidden;
+                let clean = if crate::turns::is_print_lab_chat(&info.id) {
+                    hidden = crate::turns::without_print_lab(clean);
+                    hidden.as_str()
+                } else {
+                    clean
+                };
                 if clean.trim().is_empty() {
                     continue;
                 }
@@ -620,6 +714,11 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
     for id in &gone {
         crate::chat_zoom::forget(config_dir, id);
     }
+    crate::bg_runs::durable::forget_chats(config_dir, &gone);
+    #[cfg(desktop)]
+    crate::proactive::conversations::chats_deleted(config_dir, &gone);
+    #[cfg(desktop)]
+    crate::creative_moments::chats_deleted(config_dir, &gone);
     crate::claude_chat::forget_chats(config_dir, &gone);
     crate::turns::forget_marks(config_dir, &gone);
     let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,7 +751,11 @@ pub fn forget(
         (false, Some(text)) => nyx_agent::Forget::Ask { text, later },
         (false, None) => return Err(NO_MESSAGE.into()),
     };
-    Ok(nyx_agent::forget_message(id, what)? == nyx_agent::Forgotten::Removed)
+    let gone = nyx_agent::forget_message(id, what)? == nyx_agent::Forgotten::Removed;
+    if gone {
+        nyx_agent::free_response_cache::forget_chat(config_dir, id);
+    }
+    Ok(gone)
 }
 
 /// Delete message… with no message named.
@@ -1069,9 +1172,11 @@ mod tests {
     use super::*;
     use crate::agent::{Route, Session, SessionMode};
     use nyx_agent::{
-        AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, ModelClient,
-        PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
+        AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem,
+        ModelClient, PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
+    use nyx_core::test_support::files_root::pin_home;
+    use nyx_core::wire::Thought;
     use nyx_core::ProjectKind;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -1221,6 +1326,22 @@ mod tests {
         }
     }
 
+    /// The `Tools` line for [`Model`]'s one `read_file` call on `a.txt`.
+    fn read_step(shown: &Transcript, says: &str) -> Line {
+        let output = &shown.lines[1].steps[0].output;
+        assert!(output.contains(says), "{output}");
+        Line {
+            steps: vec![ToolStep {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"a.txt"}"#.into(),
+                output: output.clone(),
+                status: StepStatus::Completed,
+            }],
+            ..line(Role::Tools, "read_file")
+        }
+    }
+
     fn msg(id: &str, role: Role, text: &str) -> Line {
         Line {
             id: Some(id.into()),
@@ -1248,7 +1369,7 @@ mod tests {
             shown.lines,
             vec![
                 msg("m-0", Role::User, "what does a.txt say?"),
-                line(Role::Tools, "read_file"),
+                read_step(&shown, "a typo here"),
                 line(Role::Thought, "The text is on line 1."),
                 msg("m-1", Role::Assistant, "It says: a typo here."),
             ]
@@ -1273,6 +1394,77 @@ mod tests {
         assert!(
             sent.iter().all(|t| !t.contains("line 1")),
             "the thought never goes back to the model: {sent:?}"
+        );
+    }
+
+    /// Thinks in a summary, says that more was hidden, then answers.
+    struct Summarizes;
+
+    impl ModelClient for Summarizes {
+        fn stream(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            sink(StreamEvent::ReasoningDelta(Thought::summary("Rain is ")));
+            sink(StreamEvent::ReasoningDelta(Thought::summary("likely <")));
+            sink(StreamEvent::ReasoningDelta(Thought::redacted()));
+            sink(StreamEvent::TextDelta("Take a coat.".into()));
+            Ok(TurnOutput {
+                text: "Take a coat.".into(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_summary_and_hidden_thinking_are_marked_live_and_when_the_chat_reopens() {
+        let (config, workspace) = (temp_dir("source-cfg"), temp_dir("source-ws"));
+        let id = "shell-history-thought-source";
+        let session = Session::spawn_with(id, config.clone(), no_desktop);
+        let route = Route {
+            client: Arc::new(Summarizes),
+            auth_kind: AuthKind::ApiKey,
+            workspace,
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let page = Arc::clone(&seen);
+        let ran = session.prompt(
+            "do I need a coat?",
+            Vec::new(),
+            route,
+            Box::new(move |event| {
+                let event = serde_json::to_value(event).expect("json");
+                if event["kind"] == "thought" {
+                    page.lock().expect("page").push(event);
+                }
+            }),
+        );
+        assert_eq!(ran, Ok("end_turn".to_string()));
+        assert_eq!(
+            *seen.lock().expect("page"),
+            [
+                serde_json::json!({"kind": "thought", "text": "Rain is ", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "likely ", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "<", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "", "source": "redacted"}),
+            ]
+        );
+        let shown = load(&config, id, LOAD_CAP).expect("load");
+        assert_eq!(
+            serde_json::to_value(&shown.lines[1..3]).expect("json"),
+            serde_json::json!([
+                {"role": "thought", "text": "Rain is likely <", "source": "summary"},
+                {"role": "thought", "text": "", "source": "redacted"},
+            ])
         );
     }
 
@@ -1484,13 +1676,83 @@ mod tests {
             Model::new("It says alpha.", true),
             "read a.txt",
         );
+        let shown = load(&config, id, LOAD_CAP).expect("load");
         assert_eq!(
-            load(&config, id, LOAD_CAP).expect("load").lines,
+            shown.lines,
             vec![
                 msg("m-0", Role::User, "read a.txt"),
-                line(Role::Tools, "read_file"),
+                read_step(&shown, "alpha"),
                 msg("m-1", Role::Assistant, "It says alpha."),
             ]
+        );
+    }
+
+    #[test]
+    fn a_reopened_chat_says_which_step_failed_and_what_it_said() {
+        let (config, workspace) = (temp_dir("failed-cfg"), temp_dir("failed-ws"));
+        let id = "shell-history-failed-step";
+        // There is no a.txt to read.
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::thinking("The folder holds no a.txt.", "The file is missing."),
+            "read a.txt",
+        );
+        let shown = load(&config, id, LOAD_CAP).expect("load");
+        let roles: Vec<Role> = shown.lines.iter().map(|l| l.role).collect();
+        assert_eq!(
+            roles,
+            [Role::User, Role::Tools, Role::Thought, Role::Assistant]
+        );
+        let step = &shown.lines[1].steps[0];
+        assert_eq!(step.status, StepStatus::Failed);
+        assert!(!step.output.is_empty());
+        let sent = serde_json::to_value(&shown.lines[1]).expect("json");
+        assert_eq!(sent["steps"][0]["callId"], "call-1");
+        assert_eq!(sent["steps"][0]["status"], "failed");
+    }
+
+    #[test]
+    fn a_long_result_is_cut_and_a_call_that_never_finished_says_so() {
+        let row = |call: &str, output: Option<String>| {
+            let mut input = vec![InputItem::FunctionCall {
+                call_id: call.into(),
+                name: "read_file".into(),
+                arguments: "é".repeat(401),
+            }];
+            input.extend(output.map(|output| InputItem::FunctionCallOutput {
+                call_id: call.into(),
+                output,
+            }));
+            input
+        };
+        let config = temp_dir("cut-cfg");
+        let _config = ConfigGuard::set(&config);
+        let id = "shell-history-cut";
+        let items = [row("c1", Some("é".repeat(1_001))), row("c2", None)].concat();
+        nyx_agent::record_turn(
+            id,
+            "/work",
+            "m",
+            &items,
+            &nyx_agent::Usage::default(),
+            "none",
+            "read them",
+        )
+        .expect("saved");
+        let lines = lines(&nyx_agent::load_session(id).expect("load"));
+        let steps = &lines
+            .iter()
+            .find(|l| l.role == Role::Tools)
+            .expect("tools")
+            .steps;
+        assert_eq!(steps[0].arguments, format!("{}…", "é".repeat(400)));
+        assert_eq!(steps[0].output, format!("{}…", "é".repeat(1_000)));
+        assert_eq!(steps[0].status, StepStatus::Completed);
+        assert_eq!(
+            (steps[1].output.as_str(), steps[1].status),
+            ("", StepStatus::Unfinished)
         );
     }
 
@@ -1640,6 +1902,7 @@ mod tests {
         use crate::slash::Op;
         use crate::slash_ops::run;
         let (config, workspace) = (temp_dir("pin-cfg"), temp_dir("pin-ws"));
+        let _home = pin_home(&config.join("home"));
         let (older, newer) = ("shell-history-pin-a", "shell-history-pin-b");
         turn(
             older,
@@ -1695,6 +1958,7 @@ mod tests {
         use crate::slash::{Effect, Op};
         use crate::slash_ops::run;
         let (config, workspace) = (temp_dir("del-cfg"), temp_dir("del-ws"));
+        let _home = pin_home(&config.join("home"));
         let id = "shell-history-del";
         turn(id, &config, &workspace, Model::new("Ok.", false), "first");
         run(Op::Rename("Pier light".into()), &ctx(&config, id)).expect("rename");
@@ -1726,6 +1990,7 @@ mod tests {
         use crate::slash::Op;
         use crate::slash_ops::{run, Ctx};
         let (config, workspace) = (temp_dir("ctx-cfg"), temp_dir("ctx-ws"));
+        let _home = pin_home(&config.join("home"));
         let id = "shell-history-ctx";
         turn(
             id,
@@ -1813,6 +2078,7 @@ mod tests {
         use crate::slash::{Effect, Op};
         use crate::slash_ops::run;
         let config = temp_dir("rw-cfg");
+        let _home = pin_home(&config.join("home"));
         let work = temp_dir("rw-ws");
         let id = "shell-history-rewind";
         let file = work.join("notes.txt");
@@ -1820,7 +2086,11 @@ mod tests {
         {
             let _config = ConfigGuard::set(&config);
             nyx_agent::begin_step(id).expect("step");
-            nyx_agent::before_write(&file);
+            nyx_agent::before_write(&file).expect("copy");
+            // A newer step that saved nothing: the filesystem root is never walked.
+            nyx_agent::begin_step(id).expect("step");
+            let root = work.ancestors().last().expect("root");
+            nyx_agent::before_shell(root, "make");
         }
         std::fs::write(&file, "after").expect("edit");
         let list_text = applied_text(run(Op::RewindList, &ctx(&config, id)).expect("list"));
@@ -1830,6 +2100,10 @@ mod tests {
             panic!("expected a question");
         };
         assert!(prompt.contains("notes.txt"), "{prompt}");
+        assert!(
+            prompt.contains("Step 2 can't be undone: a shell command's changes"),
+            "{prompt}"
+        );
         assert_eq!(yes, "/rewind files yes");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "after");
         applied_text(run(Op::RewindFiles { yes: true }, &ctx(&config, id)).expect("restore"));

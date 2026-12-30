@@ -13,6 +13,7 @@ use nyx_core::Typed;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::print_lab::context::{self as print_context, ContextReply, ContextRequest};
 use crate::{agent, ShellState, CHAT_EVENT};
 
 /// A side answer runs under `<chat>~side-<n>`. The on-device router reads
@@ -43,7 +44,7 @@ const MARKS_KEPT: usize = 256;
 static MARKS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Which words of one message of a chat the person typed, for a message
-/// some of which they didn't type (a Workboard card's message, a Code tab
+/// some of which they didn't type (a Workboard card's message, a project chat
 /// Resume, a message after a Focus help line or a Pulse card's report, a
 /// fix button's prompt sent from the box). It holds no words: the
 /// message's hash and size ([`as_sent`]) and where the typed words sit in
@@ -319,6 +320,7 @@ pub async fn side_chat(
     ask: Option<String>,
     so_far: Option<String>,
     untyped: Option<Vec<String>>,
+    print_lab_view: Option<ContextRequest>,
 ) -> Result<String, String> {
     if !side_of(&side_id, &conversation_id) {
         return Err("That side answer isn't for this chat.".into());
@@ -326,6 +328,7 @@ pub async fn side_chat(
     if question.as_str().trim().is_empty() {
         return Err("Type a message first.".into());
     }
+    remember_print_lab(&state.config_dir, &conversation_id, print_lab_view);
     let typed = question.without(&untyped.unwrap_or_default());
     // A side answer would run on the app's own models, not the plan the
     // person picked for this chat.
@@ -432,13 +435,125 @@ pub fn tell_main(
         intent::note_correction(&state.config_dir, &question, true, TurnRoute::Steer);
     }
     let text = intent::tell_main_text(&question, &answer);
-    let steered = state
+    let session = state
         .chats
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&conversation_id)
-        .is_some_and(|session| session.steer(&text));
+        .cloned();
+    let steered = session.is_some_and(|session| {
+        if is_print_lab_chat(&conversation_id) {
+            session.busy()
+                && session.steer(&with_print_lab(
+                    &state.config_dir,
+                    &conversation_id,
+                    None,
+                    text.clone(),
+                ))
+        } else {
+            session.steer(&text)
+        }
+    });
     Told { text, steered }
+}
+
+/// The last selection each config folder's Print Lab page sent, for side
+/// questions, steering and turns the app starts itself.
+static PRINT_LAB_VIEWS: Mutex<Option<HashMap<PathBuf, ContextRequest>>> = Mutex::new(None);
+
+pub(crate) fn is_print_lab_chat(conversation_id: &str) -> bool {
+    conversation_id.trim_start().starts_with("shell-printlab-")
+}
+
+/// Remember the selection a Print Lab message was sent with.
+pub(crate) fn remember_print_lab(
+    config_dir: &Path,
+    conversation_id: &str,
+    view: Option<ContextRequest>,
+) {
+    if !is_print_lab_chat(conversation_id) {
+        return;
+    }
+    if let Some(view) = view {
+        PRINT_LAB_VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(config_dir.to_path_buf(), view);
+    }
+}
+
+pub(crate) fn print_lab_view(config_dir: &Path, conversation_id: &str) -> Option<ContextRequest> {
+    is_print_lab_chat(conversation_id).then(|| {
+        PRINT_LAB_VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|views| views.get(config_dir))
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+/// `message` without the Print Lab context the app attached after it.
+pub(crate) fn without_print_lab(message: &str) -> String {
+    nyx_core::at_context::without_print_lab(message)
+}
+
+pub(crate) fn attach_print_lab(message: &str, context: &ContextReply) -> String {
+    let original = without_print_lab(message);
+    let json = serde_json::to_string(context)
+        .unwrap_or_else(|_| "{\"print_lab_context\":{\"schema_version\":1}}".to_string());
+    // JSON escapes keep the data intact while nothing in it can close the
+    // fence, start a line or name a file reference.
+    let mut safe = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => safe.push_str("\\u003c"),
+            '>' => safe.push_str("\\u003e"),
+            '&' => safe.push_str("\\u0026"),
+            '@' => safe.push_str("\\u0040"),
+            '`' => safe.push_str("\\u0060"),
+            '\u{2028}' => safe.push_str("\\u2028"),
+            '\u{2029}' => safe.push_str("\\u2029"),
+            c => safe.push(c),
+        }
+    }
+    let header = format!("\n\n{}\n", nyx_core::ATTACHED_CONTEXT_HEADER);
+    let mut out = original.trim_end().to_string();
+    out.push_str("\n\n");
+    if !original.contains(&header) {
+        out.push_str(nyx_core::ATTACHED_CONTEXT_HEADER);
+        out.push('\n');
+    }
+    out.push_str(nyx_core::at_context::PRINT_LAB_LEAD);
+    out.push_str(&nyx_agent::fence_print_lab_context(&safe));
+    out
+}
+
+/// Attach fresh Print Lab context to a message of a Print Lab chat. Other
+/// chats, and the local maintenance commands, stay as they are.
+pub(crate) fn with_print_lab(
+    config_dir: &Path,
+    conversation_id: &str,
+    view: Option<&ContextRequest>,
+    message: String,
+) -> String {
+    if !is_print_lab_chat(conversation_id)
+        || matches!(message.trim(), "/compact" | "/flush" | "/dream")
+    {
+        return message;
+    }
+    let fallback;
+    let view = match view {
+        Some(view) => view,
+        None => {
+            fallback = print_lab_view(config_dir, conversation_id).unwrap_or_default();
+            &fallback
+        }
+    };
+    let context = print_context::for_chat(config_dir, view);
+    attach_print_lab(&message, &context)
 }
 
 #[cfg(test)]

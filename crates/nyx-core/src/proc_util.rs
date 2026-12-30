@@ -4,6 +4,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long an automation `checkCommand` may run before it is treated as a skip.
@@ -60,13 +61,31 @@ pub fn command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 /// child becomes one cabin error instead of a looping system dialog.
 pub fn hide_windows_console(cmd: &mut Command) {
     silence_windows_hard_errors();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    no_window(cmd);
+}
+
+/// The Windows process creation flag that starts a program with no console.
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Where Windows process creation flags are set.
+pub(crate) trait CreationFlags {
+    fn set_creation_flags(&mut self, flags: u32);
+}
+
+impl CreationFlags for Command {
+    fn set_creation_flags(&mut self, flags: u32) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
     }
-    let _ = cmd;
+}
+
+pub(crate) fn no_window(cmd: &mut impl CreationFlags) {
+    cmd.set_creation_flags(CREATE_NO_WINDOW);
 }
 
 /// Process-wide: do not show Windows critical-error / missing-DLL dialogs.
@@ -353,6 +372,18 @@ pub fn capture_cancellable(
     cap: u64,
     cancelled: impl Fn() -> bool,
 ) -> CaptureOutcome {
+    capture_tapped(cmd, timeout, cap, cancelled, None)
+}
+
+/// [`capture_cancellable`] that also sends every chunk of stdout and stderr to
+/// `tap` as it arrives. `cancelled` runs often enough to read the other end.
+pub fn capture_tapped(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancelled: impl Fn() -> bool,
+    tap: Option<Sender<Vec<u8>>>,
+) -> CaptureOutcome {
     if cancelled() {
         return CaptureOutcome::Cancelled;
     }
@@ -378,8 +409,8 @@ pub fn capture_cancellable(
         let _ = child.wait();
         return CaptureOutcome::SpawnFailed("child stderr unavailable".into());
     };
-    let stdout = drain_capped(stdout_pipe, cap);
-    let stderr = drain_capped(stderr_pipe, cap);
+    let stdout = drain_tapped(stdout_pipe, cap, tap.clone());
+    let stderr = drain_tapped(stderr_pipe, cap, tap);
     let start = Instant::now();
     let status = loop {
         if cancelled() {
@@ -424,16 +455,33 @@ pub fn capture_cancellable(
     })
 }
 
-fn drain_capped<R: Read + Send + 'static>(
+fn drain_capped<R: Read + Send + 'static>(pipe: R, cap: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    drain_tapped(pipe, cap, None)
+}
+
+fn drain_tapped<R: Read + Send + 'static>(
     mut pipe: R,
     cap: u64,
+    tap: Option<Sender<Vec<u8>>>,
 ) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut pipe).take(cap).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-        let _ = tx.send(buf);
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let room = usize::try_from(cap).unwrap_or(usize::MAX) - kept.len();
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+            if let Some(tap) = &tap {
+                let _ = tap.send(chunk[..n].to_vec());
+            }
+        }
+        let _ = tx.send(kept);
     });
     rx
 }

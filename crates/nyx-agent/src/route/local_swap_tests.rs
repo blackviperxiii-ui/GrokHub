@@ -55,6 +55,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         start: None,
         secs_since_use: u64::MAX,
         load_ms_per_gb: None,
+        tier_model: None,
     }
 }
 
@@ -258,6 +259,25 @@ fn with_room(room: local_scale::Room) -> Scale {
         room: Some(room),
         ..Scale::default()
     }
+}
+
+#[test]
+fn a_hard_task_steps_up_no_further_than_the_hardware_tiers_model() {
+    let disk = disk();
+    let home = file(SMALL);
+    let hard = Now {
+        need: Need::Hard,
+        scale: with_room(free_room()),
+        tier_model: Some(m(MID)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(hard),
+        Plan::Load {
+            model: file(MID),
+            stand_in: Some(StandIn::Performance)
+        }
+    );
 }
 
 #[test]
@@ -2656,8 +2676,9 @@ fn removed_flash_next_shards_no_longer_match_catalog_for() {
         "orphaned Flash-Next shards stay out of the catalog Auto pool"
     );
 
-    // A remaining single-file Big row still joins on_disk / with_own when complete.
-    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    // A single-file row still joins on_disk / with_own when complete.
+    let m =
+        nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
     let path = nyx_core::model_download::final_path(&dir, m);
     std::fs::write(&path, b"gguf").unwrap();
     let found = on_disk(std::slice::from_ref(&dir));

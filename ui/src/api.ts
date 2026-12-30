@@ -1,5 +1,7 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
+import type { FreeRequests } from "./features/openrouter-free/api";
+import type { PulsePrint } from "./features/pulse-prints/api";
 import {
   call as invoke,
   convertFileSrc,
@@ -10,6 +12,8 @@ import {
   type UnlistenFn,
 } from "./transport";
 import { announcePersonalWrite } from "./features/memory/personalChanges";
+import type { MemoryFixOffer } from "./features/memory-fix/memoryFixApi";
+import { printLabViewFor } from "./features/print-lab/contextView";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
@@ -27,6 +31,8 @@ export interface Settings {
   hasApiKey: boolean;
   /** Signed in with Grok: who, when xAI said. */
   signedIn?: SignedIn | null;
+  /** An added provider can answer chats, so no xAI sign-in is needed. */
+  providerReady?: boolean;
   /** The folder picked in Settings, empty for the default. */
   workspace: string;
   /** The folder the agent actually works in. */
@@ -55,6 +61,9 @@ export interface Settings {
   /** Settings → Account under a live Grok sign-in: the SuperGrok pool's room,
    * or that xAI's plan gate refused the sign-in. */
   planNote?: string | null;
+  /** Settings → Account → Your plan: this week's work your plan's models
+   * couldn't cover. Null when there is none. */
+  planUsage?: string | null;
   /** Settings → Behavior → Dockable panels: the main pages as tabs in panes. */
   dockPanels: boolean;
   /** The dock's pane layout, kept in shell.json. */
@@ -68,6 +77,8 @@ export interface Settings {
   retryRefusedLocally?: boolean;
   /** Billing team / blocked status line from returned xAI metadata only. */
   billingNote?: string | null;
+  /** Settings → Defaults warning when prefix_cache.toml sets old_notes = "every_turn". */
+  prefixCacheWarning?: string | null;
 }
 
 /** One pane of the dock (src-tauri/src/settings.rs `DockPane`). */
@@ -116,7 +127,7 @@ export interface Capabilities {
   remote?: boolean;
   /** Auto setup: the first-run window, Settings → Auto setup, text size. */
   autoSetup?: boolean;
-  /** The Code tab: this computer's repos (desktops). */
+  /** Project chat: this computer's repos (desktops). */
   code?: boolean;
   /** The Mods page: this computer's moddable games (desktops). */
   mods?: boolean;
@@ -187,24 +198,34 @@ export interface TodoWire {
   verification?: { checks?: string[]; verdict: string };
 }
 
+/** What a thought holds: a cloud model's summary, a local model's own words,
+ * or nothing, because the provider hid them. */
+export type ThoughtSource = "summary" | "raw" | "redacted";
+
 export type ChatEvent =
   | { kind: "text"; text: string }
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
+  /** The reply stopped partway. `resuming`: the next free model goes on by itself. */
+  | { kind: "interrupted"; resuming: boolean }
   /** The model's thinking as it streams; never part of the reply. */
-  | { kind: "thought"; text: string }
+  | { kind: "thought"; text: string; source?: ThoughtSource }
   | {
       kind: "tool";
       id: string;
       title: string;
       status: string;
+      /** The call's arguments while it runs, then its output. */
       detail: string;
       /** The picture file a finished image_generate or image_edit made; read it with `chatPicture`. */
       picture?: string;
       /** The video file a finished video_generate/edit/extend made; read it with `chatMedia`. */
       video?: string;
     }
+  /** Output a running shell command just wrote, for the open tool row `id`.
+   * The tool event that ends the call brings the whole result. */
+  | { kind: "toolOutput"; id: string; chunk: string }
   | {
       kind: "permission";
       id: string;
@@ -283,7 +304,19 @@ export type ChatEvent =
    * under-bar marker, optional non-routing warning. `model` is the id that
    * answered; the chat shows the badge on the first reply and when it changes.
    * Before Done; never saved. */
-  | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
+  | {
+      kind: "modelLine";
+      text: string;
+      model?: string;
+      underBar?: boolean;
+      warning?: string;
+      /** `local`, `free` (a free cloud model) or `cloud`. */
+      place?: string;
+      reason?: string;
+      why?: string;
+      /** Paid model tokens the turn is estimated to have saved. */
+      savedTokens?: number;
+    }
   /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
   | {
       kind: "unverified";
@@ -294,7 +327,7 @@ export type ChatEvent =
   | { kind: "unsteered"; texts: string[] }
   /** A background helper finished; the idle chat is starting a turn to read it. */
   | { kind: "awake" }
-  /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
+  /** Project chat local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
       id: string;
@@ -321,6 +354,8 @@ export type ChatEvent =
       helper?: string;
       attempt: number;
       state: "retrying" | "recovered" | "cleared";
+      /** How long the wait takes, when that is known. */
+      waitMs?: number;
     }
   /** Session token totals for the turn. Zero means the engine reported none. Never saved as reply text. */
   | {
@@ -546,6 +581,7 @@ export function sendChat(
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...printLabViewFor(conversationId),
   });
 }
 
@@ -646,6 +682,7 @@ export function sideChat(
     ask,
     soFar,
     ...(untyped.length ? { untyped } : {}),
+    ...printLabViewFor(conversationId),
   });
 }
 
@@ -802,6 +839,12 @@ export function voiceReplyHush(): Promise<void> {
   return invoke<void>("voice_reply_hush");
 }
 
+/** A reply already in the chat, cut into pieces for `voiceSpeak`: no thoughts,
+ * code or markdown. The desktop app only. */
+export function voicePieces(text: string): Promise<string[]> {
+  return invoke<string[]>("voice_pieces", { text });
+}
+
 /** One piece of the reply as speech, in the chat's voice, with the engine
  * `conversationId` needs (bounded on the phone companion). */
 export function voiceSpeak(text: string, conversationId?: string | null): Promise<Spoken> {
@@ -940,7 +983,7 @@ export function steerChat(
   conversationId: string,
   text: string,
 ): Promise<boolean> {
-  return invoke<boolean>("steer_chat", { conversationId, text });
+  return invoke<boolean>("steer_chat", { conversationId, text, ...printLabViewFor(conversationId) });
 }
 
 export function loadHeldFollowups(conversationId: string): Promise<string[]> {
@@ -1039,15 +1082,31 @@ export interface DeleteAllResult {
  * "thought": the model's thinking, saved where it was shown. */
 export type LineRole = "user" | "assistant" | "tools" | "thought";
 
+/** One tool call in a saved chat. `arguments` and `output` are cut short.
+ * "unfinished": the chat stopped before the tool gave a result. */
+export interface ToolStep {
+  callId: string;
+  name: string;
+  arguments: string;
+  output: string;
+  status: "completed" | "failed" | "unfinished";
+}
+
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  /** What each tool of a "tools" line did, in order. */
+  steps?: ToolStep[];
+  /** On a "thought" line. */
+  source?: ThoughtSource;
   unverified?: string[];
   id?: string;
   replyTo?: ReplyRef;
   reactions?: ReactionEntry[];
   model?: string;
   route?: string;
+  /** A Creative Moments picture shared with this message. */
+  picture?: string;
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */
@@ -2076,6 +2135,8 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** Details for a card in the 3D Prints section. */
+  print3d?: PulsePrint;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -3097,7 +3158,12 @@ export interface MissionPage {
 }
 
 export type HomeTile =
-  | { kind: "objectives"; mission: Mission | null; xp: Xp; followUp?: FollowUp }
+  | {
+      kind: "objectives";
+      today: { id: string; title: string; detail: string; done: boolean }[];
+      xp: Xp;
+      followUp?: FollowUp;
+    }
   | { kind: "streak"; xp: Xp }
   | {
       kind: "recentChats";
@@ -3114,7 +3180,7 @@ export type HomeTile =
       idea: { id: string; title: string; action: string; skill: boolean } | null;
     }
   | { kind: "personality"; name: string; picture: string | null }
-  | { kind: "upNext"; games: { appId: number; name: string }[] }
+  | { kind: "upNext"; games: { appId: number; name: string; detail?: string }[] }
   | { kind: "error"; message: string }
   /** Any other module, in the shared tile model. */
   | { kind: "view"; view: TileView };
@@ -3126,8 +3192,9 @@ export type TileState =
 /** What a tile, row or button does; Home maps it onto its routes. */
 export type TileAction =
   | { kind: "ask"; ask: string }
+  | { kind: "draftIdea"; id: string; text: string }
   | { kind: "openChat"; id: string }
-  | { kind: "nav"; page: string }
+  | { kind: "nav"; page: string; entityId?: string; anchorId?: string }
   | { kind: "settings"; section: string }
   | { kind: "runPlaybook"; id: string }
   | { kind: "review"; id: string }
@@ -3179,6 +3246,8 @@ export interface HomeSlot {
 }
 
 export interface HomePage {
+  /** Contextual tiles are checked every few seconds, even while none are shown. */
+  dynamicTiles?: boolean;
   /** Desktop-only summary; absent from older shells. */
   phone?: { app: string; lastDoneMs: number | null; problem: boolean } | null;
   preset: string;
@@ -3202,8 +3271,13 @@ export function getHomeLayout(conversationId?: string): Promise<HomePage> {
   return invoke<HomePage>("get_home_layout", { clock: wallClock(), conversationId });
 }
 
-export function getHomeSlot(module: string, conversationId?: string): Promise<HomeTile> {
-  return invoke<HomeTile>("get_home_slot", { clock: wallClock(), module, conversationId });
+export function getHomeSlot(module: string, conversationId?: string, reroll?: boolean): Promise<HomeTile> {
+  return invoke<HomeTile>("get_home_slot", {
+    clock: wallClock(),
+    module,
+    conversationId,
+    ...(reroll ? { reroll: true } : {}),
+  });
 }
 
 export function uiReady(mark?: string, uiMs?: number): Promise<void> {
@@ -3342,8 +3416,13 @@ export interface LocalManual {
   ngl: number | null;
   ctx: number | null;
   threads: number | null;
+  nCpuMoe?: number | null;
+  /** Off keeps a model on the biggest graphics card. Missing means on. */
+  splitGpus?: boolean;
   /** "auto", "q8" or "q4". */
   kv: string;
+  /** "auto", "distribute" or "isolate". */
+  numa?: string;
   idleMinutes: number;
   neverUnload: boolean;
   allowApps: string[];
@@ -3434,6 +3513,8 @@ export interface LocalEngineInfo {
   sizeLabel: string;
   hint: string;
   button: string;
+  needsUpdate?: boolean;
+  outdated?: boolean;
   progress: LocalEngineProgress | null;
   error: string | null;
 }
@@ -3466,7 +3547,11 @@ export interface LocalAiView {
   };
   /** What hardware detection couldn't see. */
   limits: string[];
+  /** Two or more graphics cards can share a model. */
+  canSplitGpus?: boolean;
   maxThreads: number;
+  /** NUMA nodes with CPUs; the NUMA setting shows above 1. */
+  numaNodes?: number;
   engine: LocalEngineInfo;
   draftOffer: LocalDraftOffer | null;
   /** Offers for every catalog model still missing its draft pair. */
@@ -3483,12 +3568,20 @@ export interface LocalAiView {
   forcedLabel: string | null;
   /** Last failed preferred-model load; cleared on Auto or a good load. */
   loadError: string | null;
+  /** One-click fixes for the last model that ran out of memory. */
+  memoryFix?: MemoryFixOffer | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
   /** Active unload/load step when a model transition is in progress. */
   loadingStep?: LocalModelLoadEvent | null;
+  /** Vulkan or ROCm, and why; only on a computer that can compare them. */
+  engineCompare?: string | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
+  /** Actionable recovery buttons for the last load/crash error. */
+  crashAdvice?: import("./features/local-crash/types").CrashAdvice | null;
+  /** Structured Local Doctor report. */
+  doctor?: import("./features/local-crash/types").DoctorSummary | null;
 }
 
 /** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
@@ -3537,9 +3630,16 @@ export type LocalDrafterEvent = {
 };
 
 export type LocalModelLoadEvent = {
-  phase: "unloading" | "loading" | "idle";
+  phase:
+    | "unloading"
+    | "loading"
+    | "compiling_kernels"
+    | "warming_up"
+    | "installing_engine"
+    | "idle";
   model: string;
   label: string;
+  progressPct?: number | null;
 };
 
 /** Reads the hardware profile (uses disk cache when fresh). */
@@ -3739,13 +3839,26 @@ export function listHfGgufFiles(repo: string): Promise<HfGgufFile[]> {
   return invoke<HfGgufFile[]>("list_hf_gguf_files", { repo });
 }
 
-/** Downloads into the models folder and registers the file in Auto only. */
+/**
+ * Downloads into the models folder and registers the file in Auto only.
+ * A split GGUF brings every one of its parts.
+ */
 export function downloadHfGguf(repo: string, path: string): Promise<string> {
   return invoke<string>("download_hf_gguf", { repo, path });
 }
 
+/** Progress lines of the running Hugging Face download. */
+export function onHfDownloadEvent(handler: (line: string) => void): Promise<UnlistenFn> {
+  return subscribe<string>("hf-download", handler);
+}
+
 export function runLocalSpeedTest(): Promise<string> {
   return invoke<string>("run_local_speed_test");
+}
+
+/** Times the model on Vulkan and ROCm and keeps the faster engine. */
+export function compareLocalEngines(): Promise<string> {
+  return invoke<string>("compare_local_engines");
 }
 
 export function startLocalEngineDownload(): Promise<LocalEngineInfo> {
@@ -4567,6 +4680,23 @@ export function savePlaybook(text: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("save_playbook", { text });
 }
 
+/** A playbook written from a plain description. It is not saved. */
+export interface PlaybookDraft {
+  name: string;
+  text: string;
+  /** Why Save would refuse it as it stands. */
+  problem: string | null;
+}
+
+/** `requestId` is what `cancelPlaybookDraft` stops. */
+export function draftPlaybook(requestId: string, description: string): Promise<PlaybookDraft> {
+  return invoke<PlaybookDraft>("draft_playbook", { requestId, description });
+}
+
+export function cancelPlaybookDraft(requestId: string): Promise<void> {
+  return invoke("cancel_playbook_draft", { requestId });
+}
+
 /** The copy's id, then the page. */
 export function duplicatePlaybook(id: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("duplicate_playbook", { id });
@@ -5324,7 +5454,7 @@ export interface QueueTask {
   retry?: string;
 }
 
-/** A to-do as the Code tab's Tasks panel shows it. */
+/** A to-do as project chat's Tasks panel shows it. */
 export type TodoState = "planned" | "running" | "needsYou" | "review" | "notMerged" | "done" | "failed";
 
 /** A to-do Grok wrote in the chat: "pending", "in_progress", "completed" or "cancelled". */
@@ -6411,7 +6541,7 @@ export function runUpdateOffer(offer: UpdateOffer): Promise<string> {
   return invoke<string>("run_update_offer", { offer });
 }
 
-/** Code tab: one changed file in the workspace's repo. */
+/** Project chat: one changed file in the workspace's repo. */
 export interface CodeChanged {
   path: string;
   status:
@@ -6423,6 +6553,8 @@ export interface CodeChanged {
     | "conflict"
     | "changed";
   staged: boolean;
+  /** Latest `/rewind` step backing this file, if any. */
+  rewindStep?: number;
 }
 
 export interface CodeDiff {
@@ -6444,7 +6576,7 @@ export interface CodeProjectRule {
   kind: string;
 }
 
-/** Code tab: one project on the project bar. */
+/** One project in the project list. */
 export interface CodeProject {
   id: string;
   name: string;
@@ -6464,7 +6596,7 @@ export interface CodeProject {
   rules?: CodeProjectRule[];
 }
 
-/** Code tab: every project in the list, and the open folder ("" when none is). */
+/** Project chat: every project in the list, and the open folder ("" when none is). */
 export interface CodeProjects {
   bound: string;
   projects: CodeProject[];
@@ -6486,7 +6618,7 @@ export interface CodeRangeChanges {
   base: string | null;
 }
 
-/** Code tab: the test command to show. A run needs no confirm. */
+/** Project chat: the test command to show. A run needs no confirm. */
 export interface CodeTestPlan {
   command: string;
   /** The test command last run in this project. */
@@ -6505,8 +6637,12 @@ export interface CodeTestResult {
 }
 
 /** With `conversationId`, for the folder that session works in. */
-export function codeTestPlan(command?: string | null, conversationId?: string): Promise<CodeTestPlan> {
-  return invoke<CodeTestPlan>("code_test_plan", { command: command ?? null, conversationId: conversationId ?? null });
+export function codeTestPlan(command?: string | null, conversationId?: string, shared = false): Promise<CodeTestPlan> {
+  return invoke<CodeTestPlan>("code_test_plan", {
+    command: command ?? null,
+    conversationId: conversationId ?? null,
+    ...(shared ? { shared: true } : {}),
+  });
 }
 
 /** With `conversationId`, in the folder that session works in. */
@@ -6554,7 +6690,7 @@ export interface CodeShipped {
   summary: string;
 }
 
-/** One line of the Code tab's activity log. */
+/** One line of project chat's activity log. */
 export interface CodeActivityEntry {
   tsMs: number;
   kind:
@@ -6582,7 +6718,7 @@ export interface CodeActivityEntry {
 
 /** The session a push card belongs to: the agent window's Tasks panel,
  * which pushes the commit made there and works in that session's folder.
- * Left out, the Code tab's own card. */
+ * Left out, the app's own folder. */
 function forSession(conversationId?: string): { conversationId?: string } {
   return conversationId === undefined ? {} : { conversationId };
 }
@@ -6624,7 +6760,7 @@ export function saveCodeShip(
   return invoke<CodeShipSettings>("save_code_ship", { ship });
 }
 
-/** One board the Code tab picker can select. */
+/** One board the picker in Settings → Code can select. */
 export interface BoardPick {
   id: string;
   title: string;
@@ -6651,7 +6787,7 @@ export interface BoardStartedCard {
   closed: boolean;
 }
 
-/** Code tab board watcher for the open project. `enabled` defaults off. */
+/** Project chat board watcher for the open project. `enabled` defaults off. */
 export interface BoardWatchView {
   enabled: boolean;
   projectId: string;
@@ -6769,7 +6905,77 @@ export interface AiModelsView {
   tableBuiltAt: number;
   locked: string;
   webSearch: AiWebSearch;
+  openrouter: OpenRouterView;
   status: string;
+}
+
+/** One free OpenRouter model (`Listed` in crates/nyx-agent/src/route/free_roster.rs). */
+export interface OpenRouterFreeModel {
+  id: string;
+  name: string;
+  tools: boolean;
+  vision: boolean;
+  /** null: nobody says. */
+  trains: boolean | null;
+  retains: boolean | null;
+  /** Its place in the automatic order, from 1; null when it isn't in it. */
+  place: number | null;
+  note: "accountPrivacy" | "appPrivacy" | "resting" | "degraded" | "alias" | null;
+}
+
+export interface OpenRouterPaidModel {
+  id: string;
+  /** USD per million tokens. */
+  priceIn: number;
+  priceOut: number;
+}
+
+/** Free models' answers kept on this computer for tasks that repeat (crates/nyx-agent/src/free_response_cache.rs). */
+export interface SavedAnswers {
+  on: boolean;
+  /** How many are kept now. */
+  kept: number;
+  /** Free requests they saved in the last seven days. */
+  savedThisWeek: number;
+}
+
+/** The OpenRouter section (src-tauri/src/openrouter_account.rs). Never a key or a code. */
+export interface OpenRouterView {
+  connection: "disconnected" | "notAllowed" | "connected" | "reconnect" | "keychainOff";
+  /** What stops free models right now on a connection that is fine. */
+  pause: "rateLimited" | "dailyCap" | "noCredit" | null;
+  offline: boolean;
+  /** Only free models may answer, anywhere in the app. */
+  freeOnly: boolean;
+  /** The model picked, by OpenRouter's own id. */
+  pick: string | null;
+  /** The free models, the automatic order first. */
+  roster: OpenRouterFreeModel[];
+  /** When OpenRouter's list of free models was last read; 0 is never. */
+  rosterReadMs: number;
+  paid: OpenRouterPaidModel[];
+  /** The account has credit a paid model can use. */
+  paidReady: boolean;
+  /** Auto may answer with a free cloud model to save cost. */
+  freeCloud: boolean;
+  /** Free models that keep prompts, but don't train on them, may answer. */
+  retain: boolean;
+  freeLimit: number | null;
+  freeRemaining: number | null;
+  /** How today's free requests stand. Null until OpenRouter is connected. */
+  today: FreeRequests | null;
+  /** 0 just after connecting, while the list loads. */
+  freeModels: number;
+  /** Tokens every model of the automatic order can hold; null until the list is read. */
+  freeContext: number | null;
+  savedAnswers: SavedAnswers;
+  /** The account was read long enough ago to read again. */
+  stale: boolean;
+  /** "", "zdr" or "allow": which of OpenRouter's providers may see chats. */
+  dataPolicy: string;
+  keysPage: string;
+  /** Why nothing could be saved, in this computer's own words. */
+  keychainHelp: string;
 }
 
 export function getAiModels(): Promise<AiModelsView> {
@@ -6831,28 +7037,83 @@ export interface OpenRouterSignIn {
   why: string;
 }
 
-/** Opens OpenRouter's sign-in page, or hands back the one that waits. The key it brings back is saved like a pasted one. */
+/** Opens OpenRouter's sign-in page, or hands back the one that waits. */
 export function startOpenRouterSignIn(): Promise<OpenRouterSignIn> {
   return invoke<OpenRouterSignIn>("start_openrouter_sign_in");
 }
 
-/** Waits for the browser sign-in to end: the page with the key saved, or why it wasn't. */
+/** Waits for the browser sign-in to end: the page with OpenRouter connected, or why it isn't. */
 export function waitOpenRouterSignIn(): Promise<AiModelsView> {
   return invoke<AiModelsView>("wait_openrouter_sign_in");
 }
 
-/** What a page that just loaded picks up: a sign-in that waits. */
+/** What a page that just loaded picks up: a sign-in that waits for the browser, or for its code. */
 export interface OpenRouterSignInStatus {
   waiting: OpenRouterSignIn | null;
+  code: OpenRouterSignIn | null;
 }
 
 export function openRouterSignInStatus(): Promise<OpenRouterSignInStatus> {
   return invoke<OpenRouterSignInStatus>("openrouter_sign_in_status");
 }
 
-/** Stops a browser sign-in that waits; its wait ends with `OPENROUTER_STOPPED`. */
+/** Stops a sign-in that waits, for the browser or for its code. */
 export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
+}
+
+/** Opens OpenRouter's page that shows a code, for a browser that can't come back to this computer. */
+export function startOpenRouterCodeSignIn(): Promise<OpenRouterSignIn> {
+  return invoke<OpenRouterSignIn>("start_openrouter_code_sign_in");
+}
+
+/** Trades the pasted code in and connects OpenRouter. */
+export function finishOpenRouterCodeSignIn(code: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("finish_openrouter_code_sign_in", { code });
+}
+
+/** Connects OpenRouter with a key you have, once OpenRouter knows it. */
+export function connectOpenRouterKey(key: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("connect_openrouter_key", { key });
+}
+
+/** Removes OpenRouter's key and permission and what was read about the account. */
+export function disconnectOpenRouter(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("disconnect_openrouter");
+}
+
+/** Reads the OpenRouter account again. Asks nothing of a model. */
+export function checkOpenRouter(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("check_openrouter");
+}
+
+/** Who answers: "auto", "free" (Free — automatic) or an OpenRouter model id. */
+export function pickOpenRouterModel(choice: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("pick_openrouter_model", { choice });
+}
+
+/** Reads OpenRouter's list of free models, with `due` only when it is four hours old. */
+export function refreshOpenRouterModels(due: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("refresh_openrouter_models", { due });
+}
+
+export function setOpenRouterRetain(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_openrouter_retain", { on });
+}
+
+/** Keep free models' answers to tasks that repeat, or stop. */
+export function setReuseSavedAnswers(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_reuse_saved_answers", { on });
+}
+
+/** Drops the answers kept for tasks that repeat. */
+export function clearSavedAnswers(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("clear_saved_answers");
+}
+
+/** Whether Auto may answer with free cloud models to save cost. */
+export function setFreeCloud(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_free_cloud", { on });
 }
 
 export interface ChatGptPlanModel {

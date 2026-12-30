@@ -6,7 +6,7 @@ use nyx_core::board_watch::{BoardCard, BoardProvider, BoardState, ClaimProof, Pr
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// One board the Code tab can offer in the picker.
+/// One board Settings → Code can offer in the picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardPick {

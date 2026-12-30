@@ -23,7 +23,7 @@
 .code-ship {
   margin-block-start: 0;
   padding-block-start: var(--space-12);
-  border-block-start: 1px solid var(--code-sep);
+  border-block-start: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
@@ -41,12 +41,12 @@
 
 .code-activity {
   gap: 0;
-  border-block-start: 1px solid var(--code-sep);
+  border-block-start: 1px solid var(--border);
 }
 
 .code-activity-row {
   border: none;
-  border-block-end: 1px solid var(--code-sep);
+  border-block-end: 1px solid var(--border);
   border-radius: 0;
   padding: var(--space-8) var(--space-4);
 }
@@ -69,7 +69,7 @@
 .code-settings > .code-settings {
   margin-block-start: var(--space-8);
   padding-block-start: var(--space-16);
-  border-block-start: 1px solid var(--code-sep);
+  border-block-start: 1px solid var(--border);
 }
 
 .code-settings h3 {
@@ -81,7 +81,7 @@
 
 .code-settings fieldset.channel {
   border: none;
-  border-inline-start: 2px solid var(--code-sep-strong);
+  border-inline-start: 2px solid color-mix(in srgb, var(--border) 82%, var(--text) 18%);
   border-radius: 0;
   padding: var(--space-4) 0 var(--space-4) var(--space-12);
   margin: 0;
@@ -168,7 +168,7 @@
   text-transform: uppercase;
   color: var(--muted);
   padding-block-end: var(--space-4);
-  border-block-end: 1px solid var(--code-sep);
+  border-block-end: 1px solid var(--border);
 }
 
 .change-rows-item {
@@ -176,7 +176,7 @@
   flex-direction: column;
   gap: var(--space-8);
   padding: var(--space-8) 0;
-  border-block-end: 1px solid var(--code-sep);
+  border-block-end: 1px solid var(--border);
 }
 
 .change-rows-item:last-child {
@@ -185,12 +185,12 @@
 
 .sessions-board .board-column {
   background: color-mix(in srgb, var(--panel) 45%, transparent);
-  border: 1px solid var(--code-sep);
+  border: 1px solid var(--border);
 }
 
 .sessions-board .card.board-card.sessions-tile {
   box-shadow: none;
-  border-color: var(--code-sep);
+  border-color: var(--border);
 }
 
 .sessions-board .card.board-card.sessions-tile:focus-within {
@@ -291,6 +291,13 @@
   background: color-mix(in srgb, var(--steel) 10%, transparent);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.diff-hunk-actions {
+  display: inline-flex;
+  gap: var(--space-8);
+  margin-inline-start: var(--space-8);
+  white-space: nowrap;
 }
 
 .diff-num {

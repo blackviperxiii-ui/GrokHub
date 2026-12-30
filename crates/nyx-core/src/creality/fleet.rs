@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Link, Ports, Target};
-use crate::print_alerts::{self, PrintAlertsLedger, PrinterKind};
+use crate::print_alerts::{self, PrintAlertsLedger, PrinterKind, SavedPrinter};
 
 pub const FLEET_FILE: &str = "creality-fleet.json";
 
@@ -53,6 +53,40 @@ impl Fleet {
         self.printers.push(printer);
     }
 
+    /// Remove a saved printer by name, ignoring case.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.printers.len();
+        self.printers.retain(|p| !p.name.eq_ignore_ascii_case(name));
+        self.printers.len() != before
+    }
+
+    /// Remove a printer from `creality-fleet.json` and, when present, the
+    /// print-alerts ledger so it disappears from [`Self::known`].
+    pub fn remove_known(config_dir: &Path, name: &str) -> Result<bool, String> {
+        let target = name.trim();
+        let mut fleet = Self::load(config_dir)?;
+        let mut removed = fleet.remove(target);
+        if removed {
+            fleet.save(config_dir)?;
+        }
+        let ledger_path = config_dir.join(print_alerts::LEDGER_FILE);
+        if let Ok(text) = std::fs::read_to_string(&ledger_path) {
+            if let Ok(mut ledger) = serde_json::from_str::<PrintAlertsLedger>(&text) {
+                let before = ledger.printers.len();
+                ledger.printers.retain(|id, saved| {
+                    !id.eq_ignore_ascii_case(target)
+                        && !saved.name.trim().eq_ignore_ascii_case(target)
+                });
+                if ledger.printers.len() != before {
+                    let bytes = serde_json::to_vec_pretty(&ledger).map_err(|e| e.to_string())?;
+                    crate::work_file::write_private_atomic(&ledger_path, &bytes)?;
+                    removed = true;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Every printer Nyx knows by name, with what it needs to reach it.
     pub fn known(&self, config_dir: &Path) -> Vec<(String, Target)> {
         let ledger = std::fs::read_to_string(config_dir.join(print_alerts::LEDGER_FILE))
@@ -60,6 +94,44 @@ impl Fleet {
             .and_then(|t| serde_json::from_str::<PrintAlertsLedger>(&t).ok())
             .unwrap_or_default();
         self.with_alert_printers(&ledger)
+    }
+
+    /// The [`Self::known`] name of a print alert's printer, so Home can send its
+    /// controls directly. `None` unless the name leads to exactly that printer:
+    /// a control must never reach a different one.
+    pub fn alert_printer(&self, config_dir: &Path, alert_key: &str) -> Option<String> {
+        let ledger = std::fs::read_to_string(config_dir.join(print_alerts::LEDGER_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<PrintAlertsLedger>(&t).ok())?;
+        let ip_of = |saved: &SavedPrinter| Some(saved.endpoint.parse::<SocketAddr>().ok()?.ip());
+        let alert = ledger.printers.get(alert_key)?;
+        let at = alert.endpoint.parse::<SocketAddr>().ok()?;
+        // Two servers on one address share one fleet entry.
+        if ledger
+            .printers
+            .values()
+            .filter(|p| ip_of(p) == Some(at.ip()))
+            .count()
+            > 1
+        {
+            return None;
+        }
+        let known = self.with_alert_printers(&ledger);
+        // The address alone isn't enough: one computer can serve several printers.
+        let same = |t: &Target| match &t.link {
+            Link::Lan { ip, ports } => {
+                let port = match alert.kind {
+                    PrinterKind::Moonraker => ports.moonraker,
+                    PrinterKind::OctoPrint => ports.octoprint,
+                };
+                *ip == at.ip() && port == at.port()
+            }
+            Link::Usb { .. } => false,
+        };
+        let (name, _) = known.iter().find(|(_, t)| same(t))?;
+        // Controls look a printer up by name, and the first match wins.
+        let (_, first) = known.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+        same(first).then(|| name.clone())
     }
 
     fn with_alert_printers(&self, ledger: &PrintAlertsLedger) -> Vec<(String, Target)> {
@@ -104,7 +176,6 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::print_alerts::SavedPrinter;
 
     fn lan(ip: &str) -> Link {
         Link::Lan {
@@ -162,6 +233,99 @@ mod tests {
         assert_eq!(ports.octoprint, 8080);
         assert_eq!(ports.stock, 9999);
         assert!(!format!("{target:?}").contains("fake-key"));
+    }
+
+    #[test]
+    fn remove_known_clears_fleet_and_print_alert_entries() {
+        let dir = tempfile_dir("fleet-remove");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "K2 Plus".into(),
+            link: lan("192.168.1.40"),
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+
+        let mut ledger = PrintAlertsLedger::default();
+        ledger.printers.insert(
+            "shop".into(),
+            SavedPrinter {
+                endpoint: "192.168.1.50:7125".into(),
+                kind: PrinterKind::Moonraker,
+                name: "Corner K1".into(),
+                enabled: true,
+                api_key: None,
+            },
+        );
+        std::fs::write(
+            dir.join(print_alerts::LEDGER_FILE),
+            serde_json::to_vec_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+
+        assert!(Fleet::remove_known(&dir, "k2 plus").unwrap());
+        assert!(Fleet::load(&dir).unwrap().printers.is_empty());
+        assert!(Fleet::remove_known(&dir, "corner k1").unwrap());
+        assert!(Fleet::load(&dir).unwrap().known(&dir).is_empty());
+        assert!(!Fleet::remove_known(&dir, "missing").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_alert_printer_resolves_only_to_a_name_that_leads_back_to_it() {
+        let dir = tempfile_dir("fleet-alert-printer");
+        let saved = |endpoint: &str, name: &str| {
+            let printer = SavedPrinter {
+                endpoint: endpoint.into(),
+                kind: PrinterKind::Moonraker,
+                name: name.into(),
+                enabled: true,
+                api_key: None,
+            };
+            (endpoint.to_string(), printer)
+        };
+        let ledger = PrintAlertsLedger {
+            printers: [
+                saved("192.168.1.40:7125", "Alert name"),
+                saved("192.168.1.50:7125", "Bench"),
+                // Same name as the fleet's printer at another address.
+                saved("192.168.1.60:7125", "big one"),
+                // Two servers on one computer.
+                saved("192.168.1.70:5000", "Left"),
+                saved("192.168.1.70:5001", "Right"),
+                // Another server on the computer of the fleet's "Rack".
+                saved("192.168.1.80:7126", "Rack two"),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join(print_alerts::LEDGER_FILE),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "Big one".into(),
+            link: lan("192.168.1.40"),
+            key: None,
+        });
+
+        fleet.put(FleetPrinter {
+            name: "Rack".into(),
+            link: lan("192.168.1.80"),
+            key: None,
+        });
+
+        let name = |key: &str| fleet.alert_printer(&dir, key);
+        assert_eq!(name("192.168.1.40:7125").as_deref(), Some("Big one"));
+        assert_eq!(name("192.168.1.50:7125").as_deref(), Some("Bench"));
+        assert_eq!(name("192.168.1.60:7125"), None);
+        assert_eq!(name("192.168.1.70:5000"), None);
+        assert_eq!(name("192.168.1.80:7126"), None);
+        assert_eq!(name("192.168.1.99:7125"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tempfile_dir(tag: &str) -> std::path::PathBuf {

@@ -6,7 +6,10 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use nyx_core::wire::{Thought, ThoughtSource};
+
 use crate::run::LoopEvent;
+use crate::tools::term_text::LiveChunk;
 
 /// Values shorter than this aren't held: replacing them would mangle words.
 const MIN_CHARS: usize = 4;
@@ -128,6 +131,10 @@ pub(crate) struct Shown {
     session: String,
     text: Stream,
     thought: Stream,
+    /// The source of the thinking in `thought`.
+    thought_source: Option<ThoughtSource>,
+    /// The running command's output, one text for each of its pipes.
+    output: [Stream; 2],
     /// Where the thoughts go among the turn's calls and runs of reply text.
     pub(crate) marks: crate::session::ThoughtMarks,
 }
@@ -138,6 +145,8 @@ impl Shown {
             session: session.to_string(),
             text: Stream::default(),
             thought: Stream::default(),
+            thought_source: None,
+            output: Default::default(),
             marks: crate::session::ThoughtMarks::default(),
         }
     }
@@ -164,9 +173,29 @@ impl Shown {
             LoopEvent::Thought(delta) => {
                 self.flush_text(&held, &mut out);
                 self.marks.thought(&delta);
-                let text = self.thought.push(&held, &delta);
+                if delta.source != self.thought_source {
+                    self.flush_thought(&held, &mut out);
+                    self.thought_source = delta.source;
+                }
+                let shown = Thought {
+                    text: self.thought.push(&held, &delta.text),
+                    source: delta.source,
+                };
+                if !shown.text.is_empty() || shown.is_redacted() {
+                    out.push(LoopEvent::Thought(shown));
+                }
+            }
+            LoopEvent::ToolOutput { id, chunk } => {
+                self.flush_all(&held, &mut out);
+                let stream = &mut self.output[chunk.pipe.min(1)];
+                if chunk.cut {
+                    // What waits may be the start of a value whose end is gone.
+                    *stream = Stream::default();
+                }
+                let text = stream.push(&held, &chunk.text);
                 if !text.is_empty() {
-                    out.push(LoopEvent::Thought(text));
+                    let chunk = LiveChunk { text, ..chunk };
+                    out.push(LoopEvent::ToolOutput { id, chunk });
                 }
             }
             LoopEvent::Tool {
@@ -177,7 +206,9 @@ impl Shown {
                 image,
             } => {
                 self.flush_all(&held, &mut out);
-                self.marks.tool(&id);
+                // The row's own result replaces what still waits.
+                self.output = Default::default();
+                self.marks.tool(&id, &status);
                 out.push(LoopEvent::Tool {
                     id,
                     name: nyx_core::redact_held_secrets(&name, &held),
@@ -218,7 +249,10 @@ impl Shown {
     fn flush_thought(&mut self, held: &[String], out: &mut Vec<LoopEvent>) {
         let rest = self.thought.flush(held);
         if !rest.is_empty() {
-            out.push(LoopEvent::Thought(rest));
+            out.push(LoopEvent::Thought(Thought {
+                text: rest,
+                source: self.thought_source,
+            }));
         }
     }
 }
@@ -311,6 +345,126 @@ mod tests {
         }
     }
 
+    /// What waits on a held value belongs to the thinking it came with, and a
+    /// mark with no words still gets through.
+    #[test]
+    fn thinking_from_another_source_starts_its_own_thought() {
+        let chat = "held-thought-source";
+        hold_secret(chat, TOKEN);
+        let mut shown = Shown::new(chat);
+        let mut page = Vec::new();
+        for thought in [
+            Thought::summary("Use "),
+            Thought::summary("sk-abc"),
+            "Loading the model.".into(),
+            Thought::redacted(),
+            Thought::redacted(),
+            Thought::summary(TOKEN),
+        ] {
+            page.extend(shown.pass(LoopEvent::Thought(thought)));
+        }
+        page.extend(shown.finish());
+        assert_eq!(
+            page,
+            [
+                Thought::summary("Use "),
+                Thought::summary("sk-abc"),
+                "Loading the model.".into(),
+                Thought::redacted(),
+                Thought::redacted(),
+                Thought::summary("[redacted]"),
+            ]
+            .map(LoopEvent::Thought)
+        );
+        let kept: Vec<Thought> = shown
+            .marks
+            .thoughts
+            .into_iter()
+            .map(|t| t.thought)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                Thought::summary("Use sk-abc"),
+                "Loading the model.".into(),
+                Thought::redacted(),
+                Thought::summary(TOKEN),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_running_commands_output_loses_held_values_split_across_chunks() {
+        let chat = "held-live-output";
+        hold_secret(chat, TOKEN);
+        let mut shown = Shown::new(chat);
+        let chunk = |text: &str| LoopEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: LiveChunk {
+                text: text.into(),
+                pipe: 0,
+                cut: false,
+            },
+        };
+        let mut page = shown.pass(chunk("key sk-abcdefghij"));
+        page.extend(shown.pass(chunk("klmnopqrstuv\nsk-abc")));
+        page.extend(shown.pass(tool("call-1", "done")));
+        // What waited belongs to the ended row, never to the next one.
+        page.extend(shown.pass(chunk("next")));
+        assert_eq!(
+            page,
+            vec![
+                chunk("key "),
+                chunk("[redacted]\n"),
+                tool("call-1", "done"),
+                chunk("next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn live_output_never_shows_a_held_value_in_pieces() {
+        let chat = "held-live-pieces";
+        hold_secret(chat, TOKEN);
+        let seen = |chunks: &[(usize, bool, &str)]| {
+            let mut shown = Shown::new(chat);
+            let mut page = String::new();
+            for (pipe, cut, text) in chunks {
+                let event = LoopEvent::ToolOutput {
+                    id: "call-1".into(),
+                    chunk: LiveChunk {
+                        text: (*text).into(),
+                        pipe: *pipe,
+                        cut: *cut,
+                    },
+                };
+                for event in shown.pass(event) {
+                    if let LoopEvent::ToolOutput { chunk, .. } = event {
+                        page.push_str(&chunk.text);
+                    }
+                }
+            }
+            page
+        };
+        // stderr writes while stdout is half way through the value.
+        assert_eq!(
+            seen(&[
+                (0, false, "key sk-abcdefghijkl"),
+                (1, false, "warn\n"),
+                (0, false, "mnopqrstuv\n"),
+            ]),
+            "key warn\n[redacted]\n"
+        );
+        // The second half was dropped with a flood of output.
+        assert_eq!(
+            seen(&[
+                (0, false, "key sk-abcdefghijkl"),
+                (0, true, "\nlast line\n")
+            ]),
+            "key \nlast line\n"
+        );
+    }
+
     #[test]
     fn a_prompts_events_lose_held_values_and_keep_its_thoughts_by_tool_call() {
         let chat = "held-shown-prompt";
@@ -332,7 +486,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 LoopEvent::Text(t) => format!("text:{t}"),
-                LoopEvent::Thought(t) => format!("thought:{t}"),
+                LoopEvent::Thought(t) => format!("thought:{}", t.text),
                 LoopEvent::Tool { detail, .. } => format!("tool:{detail}"),
                 other => format!("{other:?}"),
             })
@@ -353,7 +507,7 @@ mod tests {
             .marks
             .thoughts
             .iter()
-            .map(|t| (t.calls, t.texts, t.text.as_str()))
+            .map(|t| (t.calls, t.texts, t.thought.text.as_str()))
             .collect();
         assert_eq!(
             kept,
@@ -387,7 +541,7 @@ mod tests {
             .marks
             .thoughts
             .iter()
-            .map(|t| (t.calls, t.texts, t.text.as_str()))
+            .map(|t| (t.calls, t.texts, t.thought.text.as_str()))
             .collect();
         assert_eq!(kept, vec![(0, 0, "Plan."), (0, 2, "Again.")]);
     }

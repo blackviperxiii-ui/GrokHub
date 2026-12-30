@@ -5,10 +5,10 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    blender, cad, code_explore, connections, control, desktop, glob, grep, home_assistant,
-    list_dir, local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file,
-    repo_map, run_routine, save_routine, search_replace, session_search, shell, show_panel,
-    web_fetch, web_search, write,
+    apply_patch, blender, cad, code_explore, connections, control, desktop, file_ops, glob, grep,
+    home_assistant, list_dir, local_ai, lsp, media, models_check, mods, multi_edit, preference,
+    print3d, ptc, read_file, repo_map, run_routine, save_routine, search_replace, session_search,
+    shell, show_panel, web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -108,7 +108,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 32] = [
+    static DEFS: [ToolDef; 37] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -153,28 +153,28 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: repo_map::NAME,
-            blurb: "Ranked tree-sitter symbol map of the workspace",
+            blurb: "Symbol map (not Kotlin/Swift/Dart/Zig)",
             defer: true,
             schema: repo_map::schema,
             visible: always,
         },
         ToolDef {
             name: code_explore::NAME,
-            blurb: "Local code graph: definition, callers, callees, and impact",
+            blurb: "Code graph: defs/callers/outline (not Kotlin/Swift/Dart/Zig)",
             defer: true,
             schema: code_explore::schema,
             visible: always,
         },
         ToolDef {
             name: lsp::NAME,
-            blurb: "LSP diagnostics, definition, references, and hover via an installed language server",
+            blurb: "Diagnostics, definition, references and hover from a language server",
             defer: true,
             schema: lsp::schema,
             visible: always,
         },
         ToolDef {
             name: session_search::NAME,
-            blurb: "Search earlier chats for something said, no model call",
+            blurb: "Search earlier chats for something said",
             defer: true,
             schema: session_search::schema,
             visible: always,
@@ -230,7 +230,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: local_ai::STATUS,
-            blurb: "Diagnose the local model by reading its own folders",
+            blurb: "Diagnose the local model",
             defer: true,
             schema: local_ai::status_schema,
             visible: always,
@@ -244,7 +244,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: mods::SEARCH,
-            blurb: "Search mods for a game on its sanctioned sources",
+            blurb: "Search a game's sanctioned mod sources",
             defer: true,
             schema: mods::search_schema,
             visible: mods_on,
@@ -300,17 +300,52 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::STATUS,
-            blurb: "Read a 3D printer's status and filament slots",
+            blurb: "Read a printer's status and filament slots",
             defer: true,
             schema: print3d::status_schema,
             visible: print3d_on,
         },
         ToolDef {
             name: print3d::PREFLIGHT,
-            blurb: "Check that a 3D print can start",
+            blurb: "Check a 3D print can start",
             defer: true,
             schema: print3d::preflight_schema,
             visible: print3d_on,
+        },
+        ToolDef {
+            name: print3d::ledger::READ,
+            blurb: "Read filament and resin stock",
+            defer: true,
+            schema: print3d::ledger::read_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: print3d::ledger::HISTORY,
+            blurb: "Read a printer's past prints and failures",
+            defer: true,
+            schema: print3d::ledger::history_schema,
+            visible: print3d_on,
+        },
+        ToolDef {
+            name: print3d::prepare::MODELS,
+            blurb: "List Print Lab models and split parts",
+            defer: true,
+            schema: print3d::prepare::models_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: print3d::prepare::INSPECT,
+            blurb: "Check a model's mesh and size",
+            defer: true,
+            schema: print3d::prepare::inspect_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: print3d::prepare::PROFILES,
+            blurb: "List slicer presets",
+            defer: true,
+            schema: print3d::prepare::profiles_schema,
+            visible: always,
         },
         ToolDef {
             name: blender::INSPECT,
@@ -340,7 +375,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 48] = [
+    static DEFS: [ToolDef; 56] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -360,6 +395,34 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Replace text in a workspace file",
             defer: false,
             schema: search_replace::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::MULTI_EDIT,
+            blurb: "Several replacements in one file",
+            defer: true,
+            schema: multi_edit::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::APPLY_PATCH,
+            blurb: "Apply a patch across files",
+            defer: true,
+            schema: apply_patch::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::DELETE_FILE,
+            blurb: "Delete one file",
+            defer: true,
+            schema: file_ops::delete_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::RENAME_PATH,
+            blurb: "Rename or move one file",
+            defer: true,
+            schema: file_ops::rename_schema,
             visible: not_readonly,
         },
         ToolDef {
@@ -583,21 +646,21 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::UPLOAD,
-            blurb: "Copy a sliced file to a 3D printer",
+            blurb: "Send a sliced file to a printer",
             defer: true,
             schema: print3d::upload_schema,
             visible: print3d_action_on,
         },
         ToolDef {
             name: print3d::START,
-            blurb: "Start a checked 3D print on the person's tap",
+            blurb: "Start a checked 3D print",
             defer: true,
             schema: print3d::start_schema,
             visible: print3d_action_on,
         },
         ToolDef {
             name: print3d::CONTROL,
-            blurb: "Pause, stop, heat or move a 3D printer on the person's tap",
+            blurb: "Pause, stop, heat or move a printer",
             defer: true,
             schema: print3d::control_schema,
             visible: print3d_action_on,
@@ -624,22 +687,50 @@ pub fn action_defs() -> &'static [ToolDef] {
             visible: blender_here,
         },
         ToolDef {
+            name: print3d::ledger::WRITE,
+            blurb: "Edit filament stock or clone a slice",
+            defer: true,
+            schema: print3d::ledger::write_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: print3d::prepare::REPAIR,
+            blurb: "Repair a Print Lab model copy",
+            defer: true,
+            schema: print3d::prepare::repair_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: print3d::prepare::SLICE,
+            blurb: "Slice a Print Lab model",
+            defer: true,
+            schema: print3d::prepare::slice_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: print3d::tune::TUNE,
+            blurb: "Tune live slicer settings",
+            defer: true,
+            schema: print3d::tune::tune_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
             name: cad::COMPILE,
-            blurb: "Compile parametric CAD and export watertight 3MF",
+            blurb: "Compile parametric CAD to a 3MF",
             defer: true,
             schema: cad::compile_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: cad::GEN3D,
-            blurb: "Generate local 3D mesh via ComfyUI ROCm and repair",
+            blurb: "Generate a local 3D mesh via ComfyUI",
             defer: true,
             schema: cad::gen3d_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: cad::REPAIR_EXPORT,
-            blurb: "Repair a mesh and export verified watertight 3MF",
+            blurb: "Repair a mesh to a watertight 3MF",
             defer: true,
             schema: cad::repair_export_schema,
             visible: not_readonly,
@@ -744,12 +835,62 @@ fn board_cards_def() -> &'static ToolDef {
     &DEF
 }
 
+/// Memory, Pulse, and follow-up tools are always sent with their full schemas.
+pub fn workhorse_defs() -> &'static [ToolDef] {
+    static DEFS: [ToolDef; 5] = [
+        ToolDef {
+            name: "remember",
+            blurb: "Remember a fact or temporary event",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("remember"),
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: "forget",
+            blurb: "Forget a saved memory and its derived claims",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("forget"),
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: "recall_memory",
+            blurb: "Read saved memories",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("recall_memory"),
+            visible: always,
+        },
+        ToolDef {
+            name: "pulse_read",
+            blurb: "Read Pulse items",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("pulse_read"),
+            visible: always,
+        },
+        ToolDef {
+            name: "follow_up",
+            blurb: "Set or list local reminders and follow-ups",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("follow_up"),
+            visible: not_readonly,
+        },
+    ];
+    &DEFS
+}
+
 pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
     read_defs()
         .iter()
         .chain(action_defs())
         .chain(desktop_tail_defs())
         .chain(std::iter::once(board_cards_def()))
+        .chain(workhorse_defs())
+}
+
+/// Navigation tools offered up front to a Chat with a project attached.
+pub(crate) fn offers_project_navigation(session: &str, name: &str) -> bool {
+    matches!(name, "repo_map" | "code_explore" | "lsp")
+        && crate::code_guard::is_project_chat(session)
+        && !crate::code_guard::is_chat_only(session)
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

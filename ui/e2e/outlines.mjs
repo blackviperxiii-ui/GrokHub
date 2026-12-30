@@ -20,7 +20,7 @@ export function sweep() {
     return [r, g, b, a / 255];
   };
   for (const el of document.querySelectorAll("body *")) {
-    if (el.closest(".cm-editor, .xterm, svg")) continue;
+    if (el.closest("svg")) continue;
     const box = el.getBoundingClientRect();
     if (box.width < 2 || box.height < 2) continue;
     const cs = getComputedStyle(el);

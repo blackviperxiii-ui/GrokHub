@@ -101,7 +101,7 @@ pub fn run_unattended(spec: UnattendedRun) -> UnattendedDone {
     let image = spec.image;
     let _ = engine.prompt(spec.prompt.as_str(), image.as_deref(), &mut |ev| match ev {
         AcpEvent::Text(text) => done.text.push_str(&text),
-        AcpEvent::Thought(text) => done.thought.push_str(&text),
+        AcpEvent::Thought(thought) => done.thought.push_str(&thought.text),
         AcpEvent::Permission(_) => done.permission_cards = done.permission_cards.saturating_add(1),
         AcpEvent::Elicit(_) => done.elicit_cards = done.elicit_cards.saturating_add(1),
         AcpEvent::Err(err) => done.error = err,

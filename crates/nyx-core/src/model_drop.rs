@@ -3,13 +3,15 @@
 //! opened or read. For a new model it measures the size (STL, OBJ or 3MF),
 //! finds the installed slicers, and offers one-taps. Starting a print goes through the agent, on its rails.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::chips::{ChipKind, QuickChip};
 use crate::print3d::threemf::measure_3mf;
 
-pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "step", "stp"];
+pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "glb", "step", "stp"];
 /// Larger models get no preview; the card still offers the one-taps.
 pub const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Triangles drawn for a preview; bigger meshes are sampled.
@@ -76,6 +78,157 @@ pub fn scan_new(dir: &Path, seen: &mut BTreeSet<String>, first: bool) -> Vec<Mod
     out
 }
 
+/// A model file and the folder whose Model Pack it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedModel {
+    pub file: ModelFile,
+    /// The first-level folder below the scan root. `None` for a loose file.
+    pub pack_dir: Option<PathBuf>,
+}
+
+/// A folder that could not be fully scanned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+/// Every model under Downloads and the configured folders, including files
+/// already seen. Symbolic links and hidden subfolders are not followed.
+pub fn scan_folders(
+    downloads: Option<&Path>,
+    configured: &[PathBuf],
+) -> (Vec<ScannedModel>, Vec<ScanError>) {
+    let mut files: BTreeMap<PathBuf, ScannedModel> = BTreeMap::new();
+    let mut errors: Vec<ScanError> = Vec::new();
+    let mut visited = BTreeSet::new();
+    let roots = downloads
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(configured.iter().cloned());
+    for root in roots {
+        let root = match root.canonicalize() {
+            Ok(root) => crate::paths::plain_path(&root),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(ScanError {
+                        path: root.clone(),
+                        message: e.to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+        let mut pending = vec![(root.clone(), None::<PathBuf>, 0usize)];
+        while let Some((dir, pack, depth)) = pending.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    errors.push(ScanError {
+                        path: dir.clone(),
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries.into_iter().rev() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if kind.is_dir() {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if depth >= 16 {
+                        errors.push(ScanError {
+                            path: path.clone(),
+                            message: "folder nesting is too deep".into(),
+                        });
+                        continue;
+                    }
+                    let pack = pack.clone().unwrap_or_else(|| path.clone());
+                    pending.push((path, Some(pack), depth + 1));
+                } else if kind.is_file() && is_model(&name) {
+                    if let Ok(meta) = entry.metadata() {
+                        files.insert(
+                            path.clone(),
+                            ScannedModel {
+                                file: ModelFile {
+                                    path,
+                                    name,
+                                    bytes: meta.len(),
+                                },
+                                pack_dir: pack.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (files.into_values().collect(), errors)
+}
+
+/// One entry in the model index: a single file or a multi-part folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelEntry {
+    Single {
+        model: Box<crate::pulse_models::IndexedModel>,
+    },
+    Pack {
+        name: String,
+        folder: PathBuf,
+        models: Vec<crate::pulse_models::IndexedModel>,
+    },
+}
+
+/// Group folders holding two or more model files into one Model Pack.
+pub fn group_models(models: Vec<crate::pulse_models::IndexedModel>) -> Vec<ModelEntry> {
+    let mut packs: BTreeMap<PathBuf, Vec<crate::pulse_models::IndexedModel>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for model in models {
+        match model.pack_dir.clone() {
+            Some(dir) => packs.entry(dir).or_default().push(model),
+            None => out.push(ModelEntry::Single {
+                model: Box::new(model),
+            }),
+        }
+    }
+    for (folder, mut models) in packs {
+        models.sort_by(|a, b| a.path.cmp(&b.path));
+        if models.len() == 1 {
+            out.extend(models.pop().map(|model| ModelEntry::Single {
+                model: Box::new(model),
+            }));
+        } else {
+            let name = folder
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| folder.to_string_lossy().to_string());
+            out.push(ModelEntry::Pack {
+                name,
+                folder,
+                models,
+            });
+        }
+    }
+    out
+}
+
 type Tri = [[f32; 3]; 3];
 
 /// A model's triangles: millimetres for STL, and the file's own numbers for OBJ,
@@ -108,9 +261,18 @@ impl Mesh {
 
 /// Binary or ASCII STL.
 pub fn parse_stl(bytes: &[u8]) -> Option<Mesh> {
+    parse_stl_limited(bytes, usize::MAX).ok().flatten()
+}
+
+/// Parse an STL, rejecting it before allocating more than `limit` triangles.
+pub(crate) fn parse_stl_limited(bytes: &[u8], limit: usize) -> Result<Option<Mesh>, String> {
+    let too_many = || "the model has too many triangles to profile".to_string();
     if bytes.len() >= 84 {
-        let count = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
-        if bytes.len() == 84 + count * 50 {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        if bytes.len() as u64 == 84 + count as u64 * 50 {
+            if count > limit {
+                return Err(too_many());
+            }
             let f = |at: usize| {
                 f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
             };
@@ -121,17 +283,31 @@ pub fn parse_stl(bytes: &[u8]) -> Option<Mesh> {
                     [v(0), v(1), v(2)]
                 })
                 .collect();
-            return Some(Mesh { tris });
+            return Ok(Some(Mesh { tris }));
         }
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let verts: Vec<[f32; 3]> = text
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let mut tris = Vec::new();
+    let mut current = [[0.0; 3]; 3];
+    let mut n = 0;
+    for vertex in text
         .lines()
         .filter_map(|l| l.trim().strip_prefix("vertex "))
         .filter_map(three)
-        .collect();
-    let tris: Vec<Tri> = verts.as_chunks::<3>().0.to_vec();
-    (!tris.is_empty()).then_some(Mesh { tris })
+    {
+        current[n] = vertex;
+        n += 1;
+        if n == 3 {
+            if tris.len() >= limit {
+                return Err(too_many());
+            }
+            tris.push(current);
+            n = 0;
+        }
+    }
+    Ok((!tris.is_empty()).then_some(Mesh { tris }))
 }
 
 fn three(s: &str) -> Option<[f32; 3]> {
@@ -141,6 +317,11 @@ fn three(s: &str) -> Option<[f32; 3]> {
 
 /// Wavefront OBJ: `v` and `f` lines, polygons fanned into triangles.
 pub fn parse_obj(text: &str) -> Option<Mesh> {
+    parse_obj_limited(text, usize::MAX).ok().flatten()
+}
+
+/// Parse an OBJ, stopping before more than `limit` triangles are allocated.
+pub(crate) fn parse_obj_limited(text: &str, limit: usize) -> Result<Option<Mesh>, String> {
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let mut tris = Vec::new();
     for line in text.lines() {
@@ -148,20 +329,32 @@ pub fn parse_obj(text: &str) -> Option<Mesh> {
         if let Some(rest) = line.strip_prefix("v ") {
             verts.extend(three(rest));
         } else if let Some(rest) = line.strip_prefix("f ") {
-            let idx: Vec<usize> = rest
-                .split_whitespace()
-                .filter_map(|t| {
+            let mut first = None;
+            let mut previous = None;
+            for t in rest.split_whitespace() {
+                let index = (|| {
                     let i: i64 = t.split('/').next()?.parse().ok()?;
                     let i = if i < 0 { verts.len() as i64 + i } else { i - 1 };
                     usize::try_from(i).ok().filter(|i| *i < verts.len())
-                })
-                .collect();
-            for k in 1..idx.len().saturating_sub(1) {
-                tris.push([verts[idx[0]], verts[idx[k]], verts[idx[k + 1]]]);
+                })();
+                let Some(index) = index else {
+                    continue;
+                };
+                match (first, previous) {
+                    (None, _) => first = Some(index),
+                    (Some(_), None) => previous = Some(index),
+                    (Some(a), Some(b)) => {
+                        if tris.len() >= limit {
+                            return Err("the model has too many triangles to profile".into());
+                        }
+                        tris.push([verts[a], verts[b], verts[index]]);
+                        previous = Some(index);
+                    }
+                }
             }
         }
     }
-    (!tris.is_empty()).then_some(Mesh { tris })
+    Ok((!tris.is_empty()).then_some(Mesh { tris }))
 }
 
 /// The size of a model file from its bytes: millimetres for STL and 3MF, and the

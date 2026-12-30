@@ -6,18 +6,61 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use serde::Serialize;
 
+use super::{probe, Link, Ports, Target};
 use crate::print_alerts::{discover_lan_printers, is_lan_ip};
 
 /// Long enough for a printer on Wi-Fi to answer twice.
 pub const SCAN_WINDOW: Duration = Duration::from_secs(3);
+/// Cap how many discovered leads are probed in one pass.
+pub const MAX_DISCOVERED: usize = 8;
 /// Asks every device for the service types it offers.
 const EVERY_TYPE: &str = "_services._dns-sd._udp.local.";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Found {
     pub name: String,
     pub ip: IpAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Discovered {
+    pub name: String,
+    pub ip: IpAddr,
+    pub model: Option<String>,
+    pub bucket: Option<String>,
+}
+
+/// Read-only probe of up to `max` discovered leads in parallel. Unrecognized
+/// leads remain listed with `model` and `bucket` set to `None`.
+pub fn probe_leads(mut found: Vec<Found>, ports: Ports, max: usize) -> Vec<Discovered> {
+    found.truncate(max);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = found
+            .into_iter()
+            .map(|lead| {
+                s.spawn(move || {
+                    let target = Target {
+                        link: Link::Lan { ip: lead.ip, ports },
+                        key: None,
+                    };
+                    let (model, bucket) = match probe(&target) {
+                        Ok(fp) => (fp.model, Some(fp.bucket.label().to_string())),
+                        Err(_) => (None, None),
+                    };
+                    Discovered {
+                        name: lead.name,
+                        ip: lead.ip,
+                        model,
+                        bucket,
+                    }
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+    })
 }
 
 /// Whether an mDNS service type is a Creality printer's. Each one makes up

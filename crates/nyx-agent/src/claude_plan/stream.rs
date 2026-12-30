@@ -11,8 +11,10 @@
 
 use std::collections::HashMap;
 
-use nyx_core::wire::{AcpEvent, GrokUsage, ToolCard};
+use nyx_core::wire::{AcpEvent, GrokUsage, Thought, ToolCard};
 use serde_json::Value;
+
+use crate::route::providers::claude_thought;
 
 /// A tool row's input summary and output stay this short, like native rows.
 const SUMMARY_CHARS: usize = 200;
@@ -50,6 +52,8 @@ pub struct Stream {
     /// A delta came for the message being written, so its whole text is a repeat.
     text_streamed: bool,
     thought_streamed: bool,
+    /// The model writing the message, as its first event names it.
+    model: Option<String>,
     outcome: Outcome,
     headroom: Option<Headroom>,
     /// A reading came since the host last took one.
@@ -69,6 +73,7 @@ impl Stream {
             tools: HashMap::new(),
             text_streamed: false,
             thought_streamed: false,
+            model: None,
             outcome: Outcome::Running,
             headroom: None,
             headroom_fresh: false,
@@ -160,6 +165,7 @@ impl Stream {
             "message_start" => {
                 self.text_streamed = false;
                 self.thought_streamed = false;
+                self.model = event["message"]["model"].as_str().map(str::to_string);
                 Vec::new()
             }
             "content_block_delta" => {
@@ -175,7 +181,7 @@ impl Stream {
                     "thinking_delta" => {
                         self.thought_streamed = true;
                         non_empty(str_at(delta, "thinking"))
-                            .map(AcpEvent::Thought)
+                            .map(|t| AcpEvent::Thought(claude_thought(self.model.as_deref(), &t)))
                             .into_iter()
                             .collect()
                     }
@@ -201,8 +207,13 @@ impl Stream {
                     out.extend(non_empty(str_at(block, "text")).map(AcpEvent::Text));
                 }
                 "thinking" if main && !self.thought_streamed => {
-                    out.extend(non_empty(str_at(block, "thinking")).map(AcpEvent::Thought));
+                    let model = msg["message"]["model"].as_str();
+                    out.extend(
+                        non_empty(str_at(block, "thinking"))
+                            .map(|t| AcpEvent::Thought(claude_thought(model, &t))),
+                    );
                 }
+                "redacted_thinking" if main => out.push(AcpEvent::Thought(Thought::redacted())),
                 "tool_use" => {
                     let id = str_at(block, "id").to_string();
                     let name = str_at(block, "name").to_string();
@@ -538,6 +549,22 @@ mod tests {
             r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"msg_1","content":[{"type":"text","text":"2"}]}}"#,
         ]);
         assert_eq!(events, vec![AcpEvent::Text("2".into())]);
+    }
+
+    #[test]
+    fn a_summary_and_hidden_thinking_are_marked_streamed_or_whole() {
+        let streamed = [
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-opus-5-6"}}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Look."}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-6","content":[{"type":"thinking","thinking":"Look."}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-6","content":[{"type":"redacted_thinking","data":"sealed"}]}}"#,
+        ];
+        let want = vec![
+            AcpEvent::Thought(Thought::summary("Look.")),
+            AcpEvent::Thought(Thought::redacted()),
+        ];
+        assert_eq!(run(&streamed).0, want);
+        assert_eq!(run(&streamed[2..]).0, want);
     }
 
     #[test]
