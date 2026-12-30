@@ -150,7 +150,7 @@ export function Behavior({
 
   function enqueueSave(
     build: (base: BehaviorPage) => { closeToTray: boolean; next: Shape },
-    done: string,
+    done: string | null,
     scope: "chat" | "notifications",
     syncQuiet = false,
   ) {
@@ -168,7 +168,7 @@ export function Behavior({
     return run;
   }
 
-  function change(over: Partial<Shape>, done: string) {
+  function change(over: Partial<Shape>, done: string | null) {
     void enqueueSave(
       (base) => ({ closeToTray: base.closeToTray, next: { ...base.behavior, ...over } }),
       done,
@@ -203,7 +203,7 @@ export function Behavior({
           <>
             <Toggle
               checked={b.sendReplyChips}
-              onChange={(on) => change({ sendReplyChips: on }, "Reply suggestions saved")}
+              onChange={(on) => change({ sendReplyChips: on }, null)}
             >
               Send reply suggestions on click
             </Toggle>

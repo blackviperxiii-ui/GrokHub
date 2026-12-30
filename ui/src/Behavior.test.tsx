@@ -103,6 +103,11 @@ describe("Behavior", () => {
     await userEvent.click(toggle);
     expect(api.saveBehavior).toHaveBeenLastCalledWith(true, { ...OFF, sendReplyChips: true });
     await waitFor(() => expect(screen.getByLabelText("Send reply suggestions on click")).toBeChecked());
+    // The switch itself shows it was saved; only a failure says more.
+    expect(screen.queryByText(/saved/i)).toBeNull();
+    api.saveBehavior.mockRejectedValueOnce(new Error("settings file is locked"));
+    await userEvent.click(screen.getByLabelText("Send reply suggestions on click"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("settings file is locked");
     unmount();
     api.getBehavior.mockResolvedValue(page({ suggestions: false }));
     render(<Behavior tray />);

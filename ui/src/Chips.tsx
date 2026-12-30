@@ -177,11 +177,20 @@ export function useChipRow({
     };
   }, [wanted, surface, conversationId, draft, mode, turn, nonce]);
 
+  const [restored, setRestored] = useState<RestoredChip | null>(null);
+  const when = JSON.stringify([surface, conversationId, draft, mode, turn]);
+  // Gone for good once the row moves on: coming back to the same draft asks
+  // for a fresh row, which may offer the chip itself.
+  if (restored && restored.when !== when) setRestored(null);
+
   // A game starting or closing changes the note offers: ask again.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let live = true;
-    void onGameSession(() => setNonce((n) => n + 1)).then(
+    void onGameSession(() => {
+      setRestored(null);
+      setNonce((n) => n + 1);
+    }).then(
       (off) => {
         if (live) unlisten = off;
         else off();
@@ -196,15 +205,13 @@ export function useChipRow({
 
   const hides = useRef(0);
   const [hidden, setHidden] = useState<HiddenChip | null>(null);
-  const [restored, setRestored] = useState<RestoredChip | null>(null);
-  const when = JSON.stringify([surface, conversationId, draft, mode, turn]);
   const refresh = () => setNonce((n) => n + 1);
 
   // While a reply runs the strip stays, its chips off (QuickChips `busy`), so
   // the layout does not drop on Send and jump back when the reply ends.
   const chips =
     active && chipsState.chat === conversationId
-      ? withRestored(chipsState.rows, restored?.when === when ? restored : null)
+      ? withRestored(chipsState.rows, restored)
       : [];
 
   function picked(chip: QuickChip) {

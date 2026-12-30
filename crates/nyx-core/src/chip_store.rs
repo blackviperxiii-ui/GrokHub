@@ -70,6 +70,10 @@ pub struct ChipEvent {
     /// Unix ms of the person's first step (a message) after the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<u64>,
+    /// × was pressed on this row, so the row that takes its place says
+    /// nothing about it. A pick or a mute still can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_aside: bool,
 }
 
 impl ChipEvent {
@@ -243,6 +247,19 @@ pub fn snooze_chip(mem: &mut ChipMemory, chip: &QuickChip, now: u64) {
     }
 }
 
+/// × left `client`'s row on `surface` a chip short: the fresh row that
+/// follows must not count it as passed over.
+pub fn set_row_aside(mem: &mut ChipMemory, surface: &str, client: ChipClient) {
+    if let Some(row) = mem
+        .events
+        .iter_mut()
+        .rev()
+        .find(|e| e.is_on(surface, client))
+    {
+        row.set_aside = true;
+    }
+}
+
 /// Undo on a hidden chip: it may show again at once.
 pub fn unsnooze_chip(mem: &mut ChipMemory, chip: &QuickChip) {
     for key in snooze_keys(chip) {
@@ -332,7 +349,7 @@ pub(crate) fn shown_signals(
         .iter()
         .rev()
         .find(|e| e.is_on(surface, client))
-        .filter(|e| e.outcome.is_none())
+        .filter(|e| e.outcome.is_none() && !e.set_aside)
     {
         let shown = prev.shown.clone();
         crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
@@ -608,6 +625,35 @@ mod tests {
         unsnooze_chip(&mut mem, &brief);
         assert_eq!(mem, ChipMemory::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_set_aside_is_not_passed_over_but_a_mute_still_teaches() {
+        let (a, b) = (chip("seed-a", "a"), chip("seed-b", "b"));
+        let row = [a.clone(), b.clone()];
+        let app = ChipClient::App;
+        let replace = |mem: &mut ChipMemory| {
+            let told = shown_signals(mem, "home", app, &row[1..], 2_000);
+            let ignored = told
+                .iter()
+                .filter(|s| s.kind == crate::learn::Kind::Ignored)
+                .count();
+            (ignored, mem.ranker.rows)
+        };
+        let mut left = ChipMemory::default();
+        shown_signals(&mut left, "home", app, &row, 1_000);
+        assert_eq!(replace(&mut left), (3, 1), "two chips and their surface");
+
+        let mut mem = ChipMemory::default();
+        shown_signals(&mut mem, "home", app, &row, 1_000);
+        set_row_aside(&mut mem, "home", app);
+        assert_eq!(replace(&mut mem), (0, 0));
+        outcome_signals(&mut mem, "home", app, &a, false, 3_000);
+        assert!(matches!(
+            mem.events[0].outcome,
+            Some(ChipOutcome::Dismissed { slot: 0, .. })
+        ));
+        assert_eq!(mem.ranker.rows, 1);
     }
 
     #[test]

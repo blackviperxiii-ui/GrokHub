@@ -493,6 +493,7 @@ pub fn outcome(
         let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut mem = nyx_core::load_chip_memory(dir);
         nyx_core::snooze_chip(&mut mem, &chip, now);
+        nyx_core::set_row_aside(&mut mem, surface, client(remote));
         let _ = nyx_core::save_chip_memory(dir, &mem);
         if let Some(row) = held.shown.get_mut(&key) {
             row.retain(|c| c.id != id);
@@ -1241,8 +1242,11 @@ mod tests {
             assert!(!settle(surface, gone, HiddenAnswer::Mute, 1_500));
             assert!(hide(surface, gone, 2_000));
             let mem = nyx_core::load_chip_memory(&dir);
-            assert_eq!((&mem.hits, &mem.events), (&before.hits, &before.events));
+            assert_eq!(mem.hits, before.hits);
             assert!(!ids(row(&dir, &rows, ask(surface, 3_000))).contains(&gone.to_string()));
+            // Nor does the row that takes its place count the last as ignored.
+            let mem = nyx_core::load_chip_memory(&dir);
+            assert_eq!(mem.ranker.rows, before.ranker.rows);
             // Only the chip that was hidden can be settled.
             assert!(!settle(surface, kept, HiddenAnswer::Mute, 3_500));
             assert!(settle(surface, gone, HiddenAnswer::Undo, 4_000));

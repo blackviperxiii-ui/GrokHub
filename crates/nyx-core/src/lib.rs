@@ -459,7 +459,7 @@ pub use chip_health::{
 pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX};
 pub use chip_store::{
     chip_log_key, chip_snoozed, chip_store_path, load_chip_memory, log_chip_outcome,
-    log_chips_shown, migrate_chip_memory, save_chip_memory, snooze_chip, unsnooze_chip, ChipClient,
+    log_chips_shown, migrate_chip_memory, save_chip_memory, set_row_aside, snooze_chip, unsnooze_chip, ChipClient,
     ChipEvent, ChipOutcome, ShownChip, CHIP_LOG_MAX, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{

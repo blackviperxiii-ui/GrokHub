@@ -397,6 +397,29 @@ describe("useChipRow", () => {
     expect(note()).not.toBeNull();
   });
 
+  it("an undone chip leaves with its context: a game session, or a draft typed and cleared", async () => {
+    const [one, two, three] = [chip("a", "One"), chip("b", "Two"), chip("c", "Three")];
+    const undoOne = async () => {
+      api.quickChips.mockResolvedValue([one, two]);
+      const view = render(<Harness />);
+      const hideOne = await screen.findByRole("button", { name: "Hide One" });
+      api.quickChips.mockResolvedValue([two, three]);
+      await userEvent.click(hideOne);
+      await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+      expect(labels()).toEqual(["One", "Two"]);
+      return view;
+    };
+    const game = await undoOne();
+    act(() => session.heard.forEach((fn) => fn()));
+    await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+    game.unmount();
+
+    const typed = await undoOne();
+    typed.rerender(<Harness draft="hello" />);
+    typed.rerender(<Harness draft="" />);
+    await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+  });
+
   it("Undo waits for the hide it takes back", async () => {
     let hid = (_: boolean) => {};
     api.chipOutcome.mockReturnValue(new Promise((r) => (hid = r)));
