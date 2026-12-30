@@ -1,1 +1,0 @@
-- Print Lab: when no printers are saved yet, the Send panel lets you scan your local network, add a found printer, and keep sending without leaving the slicer. A link to Printers & CFS stays for manual setup.

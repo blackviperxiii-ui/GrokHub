@@ -1,1 +1,0 @@
-- Local AI: live prefill and decode speed, time to first token, and a chart of VRAM, RAM and GPU use while a local model runs.

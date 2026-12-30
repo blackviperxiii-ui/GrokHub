@@ -1,1 +1,0 @@
-- Errors in Chat, chat tabs, Workflows, Playbooks, the inboxes, Push and PR, and the related Settings cards now read as plain sentences, without technical prefixes. If taking a Pulse idea from Home fails, a toast says why.

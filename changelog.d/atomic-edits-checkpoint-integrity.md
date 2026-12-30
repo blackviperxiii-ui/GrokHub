@@ -1,3 +1,0 @@
-- File edits and `/rewind` restores now replace a file whole or not at all, so a crash mid-write can't leave a cut file.
-- An edit is refused when its undo copy can't be saved, or when the file or its new text is over 16 MB.
-- `/rewind step` says when a checkpoint is partial and names what it could not save.

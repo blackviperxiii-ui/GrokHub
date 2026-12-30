@@ -1,1 +1,0 @@
-- Print Lab: the Halot Resin tab uploads .cxdlp, .cxdlpv4 and .ctb files with progress, and starts, pauses or stops a resin print after confirmation.

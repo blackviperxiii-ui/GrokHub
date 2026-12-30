@@ -1,1 +1,0 @@
-- Creative Moments: cloud pictures no longer stop at a hidden daily or monthly spending limit.

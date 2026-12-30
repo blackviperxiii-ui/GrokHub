@@ -1,1 +1,0 @@
-- Chat no longer shows a plan card over the message box. The plan notice now arrives once in Notifications with Details and Not now, and Settings → Account shows the details under Your plan.
