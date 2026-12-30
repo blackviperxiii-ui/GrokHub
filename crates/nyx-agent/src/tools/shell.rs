@@ -783,7 +783,6 @@ pub(crate) fn run_limited(
     // first.
     OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
     let launch = Launch::new(&run_in, &command, args);
-    let used_default = run_in == cwd;
     let result = spawn_and_wait(&launch, timeout_ms, stop, adopt, Live::new(live));
     let incomplete = OUTPUT_INCOMPLETE.with(|flag| flag.replace(false));
     let result = result.map(|mut output| {
