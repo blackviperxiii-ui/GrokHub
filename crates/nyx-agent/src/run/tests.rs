@@ -14263,8 +14263,8 @@ fn providers_keep_reasoning_separate_and_filter_content_leaks() {
         (
             "openai_reasoning",
             "Rank the fixes.",
-            "I'll draft the reply. Count: ~60 words. Sentence 1: Hello. Final reply: Disk is fine.",
-            Some("Disk is fine."),
+            "I'll draft the reply. Count: ~60 words. Sentence 1: Hello. Let me call report_findings.",
+            None,
         ),
         (
             "anthropic_thinking_delta",
