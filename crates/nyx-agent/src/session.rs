@@ -1874,6 +1874,45 @@ fn reply_thoughts(records: &[Record], ask: Option<Slot>, reply: &[Slot]) -> Vec<
         .collect()
 }
 
+/// Pair each Kept compaction item to the Top record it stands for, using the
+/// same newest-first occurrence matching as [`replay`]. Earlier duplicates
+/// map to earlier Tops; later duplicates map to later Tops.
+fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
+    let Some(Record::Compaction { items, own, .. }) = records.get(comp_i) else {
+        return HashMap::new();
+    };
+    let first_own = items.len() - *own;
+    let since = records[..comp_i]
+        .iter()
+        .rposition(|r| matches!(r, Record::Usage { .. }))
+        .map_or(0, |u| u + 1);
+    let mut map = HashMap::new();
+    let pair_region = |kept_js: &[usize], range: std::ops::Range<usize>, map: &mut HashMap<usize, usize>| {
+        let tops: Vec<usize> = records[range.clone()]
+            .iter()
+            .enumerate()
+            .filter_map(|(off, rec)| matches!(rec, Record::Item(_)).then_some(range.start + off))
+            .collect();
+        let mut left = tops.len();
+        for &j in kept_js.iter().rev() {
+            let Some(target) = items.get(j) else {
+                continue;
+            };
+            if let Some(pos) = tops[..left].iter().rposition(|&ti| {
+                matches!(&records[ti], Record::Item(item) if shows_same(item, target))
+            }) {
+                map.insert(j, tops[pos]);
+                left = pos;
+            }
+        }
+    };
+    let prior: Vec<usize> = (0..first_own).collect();
+    let own_js: Vec<usize> = (first_own..items.len()).collect();
+    pair_region(&prior, 0..since, &mut map);
+    pair_region(&own_js, since..comp_i, &mut map);
+    map
+}
+
 fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
     let mut kept: Vec<(usize, Vec<usize>)> = Vec::new();
     for slot in doomed {
@@ -1885,50 +1924,16 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
         }
     }
     // Display keeps the original Top lines across compaction. When a Kept
-    // copy is forgotten from the model context, drop the one Top line that
-    // stands for that same instance — never every Top with the same text.
+    // copy is forgotten, drop the Top that stands for that same occurrence
+    // (occurrence-aligned), never every Top with the same text and never the
+    // wrong duplicate.
     let mut also_top: Vec<usize> = Vec::new();
-    let mut claimed: HashSet<usize> = HashSet::new();
     for &(comp_i, ref js) in &kept {
-        let Some(Record::Compaction { items, own, .. }) = records.get(comp_i) else {
-            continue;
-        };
-        let first_own = items.len() - *own;
-        let since = records[..comp_i]
-            .iter()
-            .rposition(|r| matches!(r, Record::Usage { .. }))
-            .map_or(0, |u| u + 1);
-        // Newest doomed Kept index first so later duplicates claim later Tops.
-        let mut js_desc = js.clone();
-        js_desc.sort_unstable_by(|a, b| b.cmp(a));
-        for j in js_desc {
-            let Some(target) = items.get(j) else {
-                continue;
-            };
-            // Own tail: only mid-turn Tops written just before this compaction.
-            // Kept prior: only completed-turn Tops before that region.
-            let range = if j >= first_own {
-                since..comp_i
-            } else {
-                0..since
-            };
-            let Some(ti) = records[range.clone()].iter().enumerate().rev().find_map(
-                |(off, rec)| {
-                    let ti = range.start + off;
-                    match rec {
-                        Record::Item(item)
-                            if shows_same(item, target) && !claimed.contains(&ti) =>
-                        {
-                            Some(ti)
-                        }
-                        _ => None,
-                    }
-                },
-            ) else {
-                continue;
-            };
-            claimed.insert(ti);
-            also_top.push(ti);
+        let paired = kept_to_top_map(records, comp_i);
+        for &j in js {
+            if let Some(&ti) = paired.get(&j) {
+                also_top.push(ti);
+            }
         }
     }
     for (i, js) in kept {
@@ -3560,11 +3565,92 @@ mod tests {
             .input()
             .iter()
             .filter_map(user_text)
-            .filter(|t| squash(t) == "continue")
+            .filter(|t| {
+                let s = squash(t);
+                s == "continue" || wraps(&s, "continue")
+            })
             .collect();
         assert!(
             input_asks.is_empty(),
             "model no longer sees the forgotten kept ask: {input_asks:?}"
+        );
+    }
+
+    #[test]
+    fn forgetting_earlier_duplicate_ask_after_compaction_keeps_the_later_one() {
+        let (_dir, _guard) = isolated("dup-continue-earlier");
+        let id = "native-dup-continue-earlier";
+        let first = [user("continue"), assistant("Step one done.")];
+        let second = [user("continue"), assistant("Step two done.")];
+        write_timed(id, &[(&first, 1_000), (&second, 2_000)]);
+        // Compaction keeps both "continue" asks (and their replies).
+        let summary = summary_of("Two continues.");
+        let kept = [
+            summary,
+            first[0].clone(),
+            first[1].clone(),
+            second[0].clone(),
+            second[1].clone(),
+        ];
+        record_compaction(id, "/work", "grok-4.7", &kept, &Usage::default(), "").unwrap();
+        assert_eq!(
+            message_pairs(&load_session(id).unwrap())
+                .into_iter()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>(),
+            [
+                "continue
+[image]".to_string(),
+                "continue
+[image]".to_string(),
+            ]
+        );
+        // Forget the earlier "continue" (later=1 from the end of model asks).
+        let what = Forget::Ask {
+            text: "continue",
+            later: 1,
+        };
+        assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
+        let info = load_session(id).unwrap();
+        let pairs = message_pairs(&info);
+        let asks: Vec<_> = pairs
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(
+            asks,
+            ["continue
+[image]".to_string()],
+            "later continue must survive: {asks:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step two done."),
+            "later reply stays: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step one done."),
+            "earlier reply stays (ask-only forget): {pairs:?}"
+        );
+        // Model still has the later kept continue, not the earlier one.
+        let input_asks: Vec<_> = info
+            .input()
+            .iter()
+            .filter_map(user_text)
+            .filter(|t| {
+                let s = squash(t);
+                s == "continue" || wraps(&s, "continue")
+            })
+            .collect();
+        assert_eq!(
+            input_asks.len(),
+            1,
+            "exactly one continue left in model input: {input_asks:?}"
         );
     }
 
