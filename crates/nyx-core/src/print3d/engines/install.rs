@@ -763,7 +763,7 @@ fn reason(out: &Captured) -> String {
 }
 
 /// The first dotted number: `PrusaSlicer-2.9.8+linux` is `2.9.8`.
-pub(super) fn parse_version(text: &str) -> Option<String> {
+pub(crate) fn parse_version(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_digit() && c != '.')
         .map(|p| p.trim_matches('.'))
         .find(|p| p.contains('.') && !p.contains(".."))

@@ -1085,6 +1085,18 @@ export function initScript(theme = "ops-dark") {
             };
           }
           return { summary: "Signed in as octo (Robin Lee) · 3 public repos", repos: [] };
+        case "get_github_readiness":
+        case "ensure_github_readiness":
+          return {
+            state: "ready",
+            summary: "GitHub connected · Git identity & push ready",
+            git: { state: "ready", message: "Git is installed." },
+            gh: { state: "ready", message: "GitHub CLI is signed in." },
+            identity: { state: "ready", message: "Git identity is set." },
+            push: { state: "ready", message: "HTTPS push credentials are ready." },
+            details: [],
+            checking: false,
+          };
         case "get_hooks":
           return fix.hooks;
         case "set_hooks_trust": {

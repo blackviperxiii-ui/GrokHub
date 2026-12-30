@@ -33,7 +33,9 @@ use install::{Health, Mark};
 
 use super::slicer::{ORCA_SLICER, ORCA_VERSION};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineId {
     #[default]

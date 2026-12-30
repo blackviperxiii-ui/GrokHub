@@ -54,9 +54,7 @@ impl SelfTest {
     /// smear, or the person opted out: they said no, or the file uses a
     /// pressure advance they measured.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
-        let soft = materials
-            .iter()
-            .any(|m| m.to_ascii_uppercase().contains("TPU"));
+        let soft = materials.iter().any(|m| crate::print3d::safety::is_soft(m));
         if soft || opt_out {
             Self::Off
         } else {

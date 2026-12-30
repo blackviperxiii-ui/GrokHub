@@ -353,9 +353,25 @@ fn hashline_edits_replace_labeled_lines() {
     assert!(!edit(&format!("2:{}", hashline::tag("second two")), "").failed);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "start\nthree\n");
 
+    // Every tier reads and edits by labels, the largest included.
     editing(id, Tier::T3);
-    let plain = call(&ws, id, "read_file", json!({"target_file": "a.txt"}));
-    assert!(plain.text.starts_with("1|start"), "{}", plain.text);
+    let labeled = call(&ws, id, "read_file", json!({"target_file": "a.txt"}));
+    assert_eq!(
+        labeled.text,
+        format!(
+            "1:{}|start\n2:{}|three\n",
+            hashline::tag("start"),
+            hashline::tag("three")
+        )
+    );
+    // A chat that is not on this device reads plain line numbers.
+    let plain = call(
+        &ws,
+        "harness-hashline-off",
+        "read_file",
+        json!({"target_file": "a.txt"}),
+    );
+    assert_eq!(plain.text, "1|start\n2|three\n");
 }
 
 #[test]

@@ -2077,6 +2077,9 @@ pub(super) fn serve_request_streaming(
     };
     let machine = crate::local_harness::tier_for(n_ctx);
     let coding = crate::tools::coding::wants_on_device(&req.conversation_id);
+    // The cached network state, never a probe: an offline turn spends no
+    // window on web or connector tools it can't reach.
+    let offline = crate::tools::coding::offline();
     if coding {
         if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
@@ -2089,6 +2092,9 @@ pub(super) fn serve_request_streaming(
                 crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
             }
             crate::tools::coding::apply_lean_prompt(&mut req.input);
+        }
+        if offline {
+            crate::tools::coding::drop_unreachable_mcp(&mut req.tools);
         }
     }
     // A picture ask, or a computer that can draw, keeps the picture tool
@@ -2107,7 +2113,7 @@ pub(super) fn serve_request_streaming(
     // tool. An engine that refuses a required tool call answers as usual.
     let forced = super::local_image::picture_step(&req, can_draw, ask).then(|| {
         let narrow = super::local_image::only_picture_tool(&req);
-        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep, coding, offline);
         prefix::settle_fit(&mut fitted.input);
         let _force = super::local_image::ForceGuard::set();
         // Not shown live: when this step fails, the usual one thinks again.
@@ -2128,7 +2134,7 @@ pub(super) fn serve_request_streaming(
                     hashline::describe(&mut req.tools);
                 }
             }
-            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep, coding, offline);
             prefix::settle_fit(&mut fitted.input);
             if !harness_id.is_empty() {
                 disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);

@@ -161,6 +161,7 @@ mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
 pub mod github;
+pub mod github_readiness;
 pub mod home_assistant;
 pub mod home_matter;
 pub mod hook_command;
@@ -3687,11 +3688,28 @@ async fn get_github(state: State<'_, ShellState>) -> Result<github::View, String
 /// Save the GitHub token to the keyring; empty removes it.
 #[tauri::command]
 async fn save_github_token(
+    app: AppHandle,
     state: State<'_, ShellState>,
     token: String,
 ) -> Result<github::View, String> {
     let dir = state.config_dir.clone();
-    off_main(move || github::save_token(&dir, &token)).await?
+    let trimmed = token.trim().to_string();
+    let view = off_main({
+        let dir = dir.clone();
+        let token = trimmed.clone();
+        move || github::save_token(&dir, &token)
+    })
+    .await??;
+    if trimmed.is_empty() {
+        github_readiness::discard();
+        let _ = app.emit(
+            github_readiness::CHANGED_EVENT,
+            github_readiness::get(&dir),
+        );
+    } else if view.token_set {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(view)
 }
 
 /// Who am I or List repos: one read-only call to api.github.com.
@@ -5992,6 +6010,8 @@ pub fn run() {
             get_github,
             save_github_token,
             run_github,
+            commands::github_readiness::get_github_readiness,
+            commands::github_readiness::ensure_github_readiness,
             get_hooks,
             set_hooks_trust,
             scopes::get_scopes,

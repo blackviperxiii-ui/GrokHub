@@ -43,7 +43,7 @@ struct Ledger {
 }
 
 /// One line, no tags that could close the ledger early.
-fn one_line(text: &str, max: usize) -> String {
+pub(super) fn one_line(text: &str, max: usize) -> String {
     let flat = text
         .split_whitespace()
         .collect::<Vec<_>>()

@@ -549,10 +549,10 @@ pub use hands::{
     PYATSPI_MISSING,
 };
 pub use harness_view::{
-    hide_from_transcript, is_blocked_harness_instruction, is_discarded_attempt_text,
-    is_harness_steering_text, plain_tool_words, scrub_assistant_tool_ids,
-    scrub_blocked_harness_instruction, scrub_visible_assistant_text, strip_harness_steering,
-    DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
+    hide_from_transcript, is_blocked_harness_instruction, is_compaction_artifact_text,
+    is_discarded_attempt_text, is_harness_steering_text, plain_tool_words,
+    scrub_assistant_tool_ids, scrub_blocked_harness_instruction, scrub_visible_assistant_text,
+    strip_harness_steering, DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
 };
 pub use heartbeat::{
     heartbeat_acts, heartbeat_due, next_heartbeat_wait_ms, HeartbeatAct, HEARTBEAT_MS,
