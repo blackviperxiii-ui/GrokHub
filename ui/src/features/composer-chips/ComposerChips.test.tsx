@@ -202,6 +202,26 @@ describe("quick chips in the composer", () => {
     expect(button("Bravo chip abcd")).toHaveFocus();
   });
 
+  it("scrolls the focused overflow chip into view when End moves past the list", async () => {
+    const scrolled: HTMLElement[] = [];
+    const was = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this);
+    };
+    try {
+      size.toolbar = ROOM_1;
+      render(<Composer start={[...THREE, { id: "d", label: "Delta chip abc" }]} />);
+      await userEvent.click(more(3));
+      scrolled.length = 0;
+      await userEvent.keyboard("{End}");
+      const last = button("Hide Delta chip abc");
+      expect(last).toHaveFocus();
+      expect(scrolled).toContain(last);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = was;
+    }
+  });
+
   it("dismissing from the list keeps it open and focused until it is empty", async () => {
     size.toolbar = ROOM_1;
     const onHide = vi.fn();

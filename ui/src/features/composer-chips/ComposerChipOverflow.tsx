@@ -7,6 +7,11 @@ import { ChipItem } from "./ChipItem";
 const stopsOf = (list: HTMLElement) =>
   Array.from(list.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
 
+const reveal = (el: HTMLElement) => {
+  el.focus({ preventScroll: true });
+  el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+};
+
 /** `+N` and the list it opens above the composer: the chips with no room in
  * the row. Mounted only while there are any, so it closes when all fit. */
 export function ComposerChipOverflow({
@@ -42,7 +47,8 @@ export function ComposerChipOverflow({
     };
     place();
     if (!opened.current) {
-      list.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+      const first = list.current?.querySelector<HTMLElement>("button:not(:disabled)");
+      if (first) reveal(first);
       opened.current = true;
     }
     window.addEventListener("resize", place);
@@ -66,7 +72,7 @@ export function ComposerChipOverflow({
             : Math.max(fromAt - 1, 0);
     event.preventDefault();
     if (to === fromAt) return;
-    buttons[to].focus({ preventScroll: true });
+    reveal(buttons[to]);
   }
 
   return (
