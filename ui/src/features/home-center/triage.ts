@@ -1,9 +1,19 @@
-import { answerInbox, pulseAct, workboardResume } from "../../api";
+import { answerInbox, pulseAct, workboardResume, type BoardResume } from "../../api";
+import { newConversationId } from "../../Chat";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
+import { printLabTelemetry } from "../print-lab/api";
+import {
+  approvePrinterControl,
+  controlResultText,
+  discardPrinterControl,
+  preparePrinterControl,
+  type PrinterControl,
+} from "../print-lab/printerControlsApi";
 import {
   dismissHomeOpenLoop,
   type AttentionItem,
   type ItemAction,
+  type LivePrinter,
   type WhatsNewItem,
 } from "./api";
 import { attentionDeepLink } from "./deepLink";
@@ -15,31 +25,63 @@ export const UNDO_TOAST_MS = 6_000;
 const SEEN_KEY = "grokhub.home.seenUpdates.v1";
 const MAX_SEEN = 1_000;
 
-const CONFIRM_KINDS = new Set([
-  "approve",
-  "printerControl",
-  "resume",
-  "destructive",
-  "spend",
-  "externalSend",
-]);
+const CONFIRM_KINDS = new Set(["approve", "destructive", "spend", "externalSend"]);
+
+/** Safe to run on the click, whatever risk a snapshot from an older version gives them. */
+const ONE_CLICK_KINDS = new Set(["nav", "open", "openChat", "resume"]);
+
+const PRINTER_CONTROLS: Record<string, { control: PrinterControl; ask: string; working: string }> = {
+  printer_pause: {
+    control: { kind: "pause" },
+    ask: "Pause the current print job",
+    working: "Pausing the print…",
+  },
+  printer_resume: {
+    control: { kind: "resume" },
+    ask: "Resume the paused print job",
+    working: "Resuming the print…",
+  },
+  printer_cancel: {
+    control: { kind: "cancel" },
+    ask: "Cancel the current print job",
+    working: "Canceling the print…",
+  },
+};
+
+/** What an action did. Only one that really went through is "Confirmed". */
+export interface ActionOutcome {
+  heading: string;
+  message: string;
+}
 
 export interface ConfirmSpec {
   title: string;
   summary: string;
   consequence: string;
   confirmLabel: string;
+  /** The confirm button after a failure; the same label again without it. */
+  retryLabel?: string;
   cancelLabel: string;
   tone: "danger" | "warn";
-  run: () => Promise<string>;
+  run: () => Promise<ActionOutcome>;
 }
 
 export interface TriageDeps {
   onAskNow: (text: string) => void;
   onDeepLink: (link: HomeDeepLink) => void;
+  /** Sends a resumed run's prompt in its chat. */
+  onResumeRun: (run: Pick<BoardResume, "conversationId" | "prompt">) => void;
+  /** Print Lab is on here, so its printer controls work. */
+  printLab: boolean;
+  /** The printers as Home shows them now. */
+  printers: LivePrinter[];
 }
 
 export function isConfirmAction(action: ItemAction): boolean {
+  if (ONE_CLICK_KINDS.has(action.kind)) return false;
+  if (action.kind === "printerControl") {
+    return action.id !== "printer_pause" && action.id !== "printer_resume";
+  }
   return action.risk === "confirm" || CONFIRM_KINDS.has(action.kind);
 }
 
@@ -54,6 +96,88 @@ function rawAttentionId(item: AttentionItem): string {
 
 function rawWhatsNewCardId(item: WhatsNewItem): string {
   return item.id.replace(/^(pulse|idea|model_drop):/, "");
+}
+
+function directPrinter(item: AttentionItem, deps: TriageDeps): string | null {
+  return deps.printLab ? (item.controlPrinter ?? null) : null;
+}
+
+/** The file Home shows this printer working on, when it shows one. */
+function shownFile(printer: string, deps: TriageDeps): string | null {
+  const live = deps.printers.find((p) => p.name === printer);
+  return live?.active ? live.file : null;
+}
+
+/** Sends one control the way Print Lab does. Without a direct control, asks Chat. */
+async function controlPrinter(
+  item: AttentionItem,
+  action: ItemAction,
+  deps: TriageDeps,
+): Promise<ActionOutcome> {
+  const spec = PRINTER_CONTROLS[action.id];
+  if (!spec) throw new Error("Home can't send that control. Use Print Lab instead.");
+  const printer = directPrinter(item, deps);
+  if (!printer) {
+    deps.onAskNow(`${spec.ask} on ${item.targetId || item.title}.`);
+    return {
+      heading: "Asked in Chat",
+      message: "Asked in Chat. Nothing has gone to the printer yet.",
+    };
+  }
+
+  const cancel = spec.control.kind === "cancel";
+  const shown = cancel ? shownFile(printer, deps) : null;
+  const telemetry = await printLabTelemetry(printer);
+  if (!telemetry.reachable) {
+    throw new Error(
+      `Nothing was sent: ${printer} isn't answering. Check that it's on and connected to your network.`,
+    );
+  }
+  // The sheet named this print, so never stop a different one.
+  if (shown !== null && telemetry.file !== shown) {
+    throw new Error(
+      `Nothing was sent: ${printer} is no longer printing ${shown}. Close this and check the printer.`,
+    );
+  }
+  const card = await preparePrinterControl(printer, telemetry, spec.control);
+  if (card.tier !== 1 && !cancel) {
+    void discardPrinterControl(card.id).catch(() => undefined);
+    throw new Error("Nothing was sent: this control needs a confirmation. Use Print Lab instead.");
+  }
+  const { confirmed } = await approvePrinterControl(card.id);
+  return {
+    heading: confirmed ? "Confirmed" : "Sent, not confirmed yet",
+    message: controlResultText(printer, card.confirm, confirmed),
+  };
+}
+
+async function resumeRun(item: AttentionItem, deps: TriageDeps): Promise<ActionOutcome> {
+  // The run's own chat wins; the new one is for a run without a chat in this app.
+  const started = await workboardResume(rawAttentionId(item), newConversationId());
+  if (started.background) {
+    return { heading: "Resumed", message: "Resumed in the background from where it left off." };
+  }
+  deps.onResumeRun({ conversationId: started.conversationId, prompt: started.prompt });
+  return { heading: "Resumed", message: "Resumed in Chat from where it left off." };
+}
+
+/** What a one-click action runs, or null for an action handled another way. */
+export function directAction(
+  item: AttentionItem,
+  action: ItemAction,
+  deps: TriageDeps,
+): { working: string; run: () => Promise<ActionOutcome> } | null {
+  if (isConfirmAction(action)) return null;
+  if (action.kind === "resume") {
+    return { working: "Resuming the run…", run: () => resumeRun(item, deps) };
+  }
+  if (action.kind === "printerControl") {
+    return {
+      working: PRINTER_CONTROLS[action.id]?.working ?? "Working…",
+      run: () => controlPrinter(item, action, deps),
+    };
+  }
+  return null;
 }
 
 export function buildConfirmSpec(
@@ -75,84 +199,35 @@ export function buildConfirmSpec(
       run: async () => {
         if (!chatId) throw new Error("Missing conversation for this decision.");
         await answerInbox(chatId, rawId, "permission", true);
-        return `Allowed: ${item.title}`;
+        return { heading: "Confirmed", message: `Allowed: ${item.title}` };
       },
     };
   }
 
-  if (action.kind === "resume") {
-    return {
-      title: "Resume paused run?",
-      summary: item.title,
-      consequence: "The paused workboard run will continue from where it stopped.",
-      confirmLabel: "Resume paused run",
-      cancelLabel: "Keep paused",
-      tone: "warn",
-      run: async () => {
-        if (!chatId) throw new Error("Missing conversation for this paused run.");
-        await workboardResume(rawId, chatId);
-        return `Resumed: ${item.title}`;
-      },
-    };
-  }
-
-  if (action.kind === "printerControl") {
-    const target = item.targetId || item.title;
-    if (action.id === "printer_cancel") {
+  if (action.id === "printer_cancel") {
+    const printer = directPrinter(item, deps);
+    if (!printer) {
       return {
-        title: "Cancel active print?",
+        title: "Ask Chat to cancel the print?",
         summary: item.title,
-        consequence: "This sends a request to stop the print job on the printer. Progress cannot be resumed.",
-        confirmLabel: "Cancel print job",
+        consequence:
+          "Print Lab can't control this printer directly, so the request goes to Chat. A canceled print can't be resumed.",
+        confirmLabel: "Ask in Chat to cancel",
         cancelLabel: "Keep printing",
         tone: "danger",
-        run: async () => {
-          deps.onAskNow(`Cancel the current print job on ${target}.`);
-          return `Sent cancel request for ${item.title}`;
-        },
+        run: () => controlPrinter(item, action, deps),
       };
     }
-    if (action.id === "printer_resume") {
-      return {
-        title: "Resume paused print?",
-        summary: item.title,
-        consequence: "This sends a request to heat up and resume printing on the physical printer.",
-        confirmLabel: "Resume print on printer",
-        cancelLabel: "Keep paused",
-        tone: "warn",
-        run: async () => {
-          deps.onAskNow(`Resume the paused print job on ${target}.`);
-          return `Sent resume request for ${item.title}`;
-        },
-      };
-    }
+    const file = shownFile(printer, deps);
     return {
-      title: "Pause active print?",
+      title: "Cancel active print?",
       summary: item.title,
-      consequence: "This sends a request to pause the active print job on the physical printer.",
-      confirmLabel: "Pause print on printer",
+      consequence: `${printer} stops ${file ?? "its current print"} for good. It can't be resumed.`,
+      confirmLabel: "Cancel print job",
+      retryLabel: "Try again",
       cancelLabel: "Keep printing",
-      tone: "warn",
-      run: async () => {
-        deps.onAskNow(`Pause the current print job on ${target}.`);
-        return `Sent pause request for ${item.title}`;
-      },
-    };
-  }
-
-  if (action.kind === "openChat") {
-    return {
-      title: "Review sensitive action in chat?",
-      summary: item.title,
-      consequence: "This item requires full review before anything runs. Nothing is approved yet.",
-      confirmLabel: "Open in chat to review",
-      cancelLabel: "Stay on Home",
-      tone: "warn",
-      run: async () => {
-        const link = attentionDeepLink(item);
-        if (link) deps.onDeepLink(link);
-        return "Opened in chat for review.";
-      },
+      tone: "danger",
+      run: () => controlPrinter(item, action, deps),
     };
   }
 
@@ -177,7 +252,7 @@ export function buildConfirmSpec(
     run: async () => {
       const link = attentionDeepLink(item);
       if (link) deps.onDeepLink(link);
-      return `Opened to complete: ${item.title}`;
+      return { heading: "Opened", message: `Opened to complete: ${item.title}` };
     },
   };
 }

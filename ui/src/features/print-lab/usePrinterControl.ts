@@ -3,6 +3,7 @@ import { errorText } from "../../errorText";
 import type { TelemetryView } from "./api";
 import {
   approvePrinterControl,
+  controlResultText,
   discardPrinterControl,
   preparePrinterControl,
   type PrinterControl,
@@ -56,11 +57,7 @@ export function usePrinterControl(printer: string, disabled: boolean, onChanged:
   async function send(card: PrinterControlCard) {
     try {
       const result = await approvePrinterControl(card.id);
-      setNotice(
-        result.confirmed
-          ? `${printer} confirmed: ${card.confirm}.`
-          : `${card.confirm} was sent, but ${printer} hasn't confirmed it. Check the printer before sending another control.`,
-      );
+      setNotice(controlResultText(printer, card.confirm, result.confirmed));
     } finally {
       onChanged();
     }

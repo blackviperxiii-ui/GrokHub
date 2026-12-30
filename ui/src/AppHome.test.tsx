@@ -41,6 +41,7 @@ const api = vi.hoisted(() => {
     getHomeLayout: vi.fn<() => Promise<HomePage>>(),
     getHomeSlot: vi.fn<(module: string) => Promise<HomePage["slots"][number]["tile"]>>(),
     uiReady: vi.fn(() => Promise.resolve()),
+    workboardResume: vi.fn<(id: string, chat: string) => Promise<unknown>>(),
     pulseAct: vi.fn(() => Promise.resolve({})),
     homeCatalog: vi.fn(),
     setHomeLayout: vi.fn(),
@@ -440,6 +441,36 @@ describe("Home triage and the Notifications drawer", () => {
       quickActions: [],
     },
   } as HomeCenterSnapshot;
+
+  it("Resume run on a paused run sends its prompt in Chat", async () => {
+    clearHomeSnapshotCache();
+    window.localStorage.clear();
+    const run = {
+      ...SNAPSHOT.payload.needsAttention.items[0]!,
+      id: "workboard:wb-1",
+      source: "workboard",
+      title: "Deploy check",
+      targetView: "workboard",
+      targetId: "wb-1",
+      actions: [{ id: "resume", label: "Resume run", kind: "resume", risk: "low" }],
+    };
+    api.getCapabilities.mockReset().mockResolvedValue({ ...DESKTOP, pulse: true });
+    api.getHomeLayout.mockReset().mockResolvedValue(PAGE);
+    api.quickChips.mockReset().mockResolvedValue([]);
+    api.workboardResume.mockReset().mockResolvedValue({
+      conversationId: "shell-run",
+      prompt: "Pick up where you left off.",
+      background: false,
+    });
+    homeCenter.getHomeCenter.mockReset().mockResolvedValue({
+      ...SNAPSHOT,
+      payload: { ...SNAPSHOT.payload, needsAttention: { ...SNAPSHOT.payload.needsAttention, items: [run] } },
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Resume run" }));
+    expect(await screen.findByText("Sends Pick up where you left off.")).toBeInTheDocument();
+    expect(api.workboardResume).toHaveBeenCalledWith("wb-1", "shell-new");
+  });
 
   it("Dismiss and Mark all seen show a toast with Undo but leave the drawer empty", async () => {
     clearHomeSnapshotCache();

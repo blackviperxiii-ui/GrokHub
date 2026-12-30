@@ -844,6 +844,12 @@ export function App() {
     setView("chat");
   }
 
+  /** Resume on Workboard or Home: the resume block goes once, as the resume turn's input. */
+  function sendResumed({ prompt, conversationId }: { prompt: string; conversationId: string }) {
+    setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, send: true, conversationId }));
+    setView("chat");
+  }
+
   /** Queue → Run: Chat opens in the job's chat and sends its prompt as a
    * normal turn (the cabin's `start_queued_job`). */
   function runQueued(prompt: string, threadId: string) {
@@ -1074,6 +1080,7 @@ export function App() {
               printLab={Boolean(caps.printLab && !caps.remote)}
               onAsk={ask}
               onAskNow={askNow}
+              onResumeRun={sendResumed}
               onSettings={(section, failure) => {
                 if (failure) notify("error", failure, undefined, "Home");
                 run({ kind: "settings", section });
@@ -1142,11 +1149,7 @@ export function App() {
                 openSaved(id);
                 setView("chat");
               }}
-              onResume={({ prompt, conversationId }) => {
-                // The resume block goes once, as the resume turn's input.
-                setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, send: true, conversationId }));
-                setView("chat");
-              }}
+              onResume={sendResumed}
             />
           </Page>
         ) : null;

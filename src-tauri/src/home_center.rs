@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nyx_core::anticipation::{self, LoopStatus};
+use nyx_core::creality::Fleet;
 use nyx_core::home::updates::{Drivers, Found, Sources as UpdateSources};
 use nyx_core::home::Tone;
 use nyx_core::model_drop;
@@ -86,6 +87,10 @@ pub struct AttentionItem {
     pub severity: String,
     pub target_view: String,
     pub target_id: Option<String>,
+    /// The Print Lab name a printer alert's controls go to. `None` when Print
+    /// Lab can't reach that printer, so the controls go through Chat.
+    #[serde(default)]
+    pub control_printer: Option<String>,
     pub created_at_ms: Option<u64>,
     pub actions: Vec<ItemAction>,
 }
@@ -351,12 +356,21 @@ fn control_label(control: &str) -> String {
     }
 }
 
+/// Only stopping a print asks first; pause and resume can be taken back.
+fn control_risk(control: &str) -> &'static str {
+    match control {
+        "pause" | "resume" => "low",
+        _ => "confirm",
+    }
+}
+
 fn build_needs_attention(
     config_dir: &Path,
     decisions: Vec<Decision>,
     helper_ids: &HashSet<String>,
     raw_cards: &[UpdateCard],
     wb: Option<&WorkboardPage>,
+    print_lab_enabled: bool,
     now_ms: u64,
 ) -> (NeedsAttentionSection, HashSet<String>) {
     let mut counts = AttentionCounts::default();
@@ -374,7 +388,7 @@ fn build_needs_attention(
         };
         let actions = if dec.kind == "permission" {
             if dec.hard {
-                vec![action("open_chat", "Open in chat", "openChat", "confirm")]
+                vec![action("open_chat", "Open in chat", "openChat", "low")]
             } else {
                 vec![
                     action("allow", "Allow", "approve", "confirm"),
@@ -404,11 +418,17 @@ fn build_needs_attention(
             severity: if dec.hard { "high" } else { "normal" }.to_string(),
             target_view: "chat".to_string(),
             target_id: Some(dec.chat_id),
+            control_printer: None,
             created_at_ms: None,
             actions,
         });
     }
 
+    let fleet = if print_lab_enabled {
+        Fleet::load(config_dir).ok()
+    } else {
+        None
+    };
     for card in raw_cards {
         if card.status == UpdateStatus::Dismissed || card.pulse.snoozed_until > now_ms {
             continue;
@@ -439,7 +459,7 @@ fn build_needs_attention(
                     &format!("printer_{ctrl}"),
                     &control_label(ctrl),
                     "printerControl",
-                    "confirm",
+                    control_risk(ctrl),
                 ));
             }
         }
@@ -456,6 +476,9 @@ fn build_needs_attention(
                 meta.map(|m| m.printer_key.clone())
                     .unwrap_or_else(|| card.id.clone()),
             ),
+            control_printer: meta
+                .zip(fleet.as_ref())
+                .and_then(|(m, f)| f.alert_printer(config_dir, &m.printer_key)),
             created_at_ms: Some(card.created_at),
             actions,
         });
@@ -490,7 +513,7 @@ fn build_needs_attention(
                 };
                 let mut actions = vec![action("review", "Review", "open", "low")];
                 if card.can_resume {
-                    actions.push(action("resume", "Resume run", "resume", "confirm"));
+                    actions.push(action("resume", "Resume run", "resume", "low"));
                 }
                 items.push(AttentionItem {
                     id: format!("workboard:{}", card.id),
@@ -500,6 +523,7 @@ fn build_needs_attention(
                     severity: severity.to_string(),
                     target_view: target_view.to_string(),
                     target_id,
+                    control_printer: None,
                     created_at_ms: Some(card.updated_ms),
                     actions,
                 });
@@ -525,6 +549,7 @@ fn build_needs_attention(
             severity: "normal".to_string(),
             target_view: "chat".to_string(),
             target_id: Some(open_loop.key),
+            control_printer: None,
             created_at_ms: Some(open_loop.opened_ms),
             actions: vec![
                 action("continue", "Continue", "open", "low"),
@@ -1102,6 +1127,7 @@ pub fn collect_with(config_dir: &Path, now_ms: u64, inputs: LiveInputs<'_>) -> H
         &inputs.helper_ids,
         &raw_cards,
         wb.as_ref(),
+        inputs.print_lab_enabled,
         now_ms,
     );
     let live = collect_live_section(
@@ -1211,7 +1237,7 @@ pub(crate) async fn dismiss_home_open_loop(
 mod tests {
     use super::*;
     use nyx_core::anticipation::{OpenLoop, OpenLoopsStore};
-    use nyx_core::creality::{Fleet, FleetPrinter, Link, Ports};
+    use nyx_core::creality::{FleetPrinter, Link, Ports};
     use nyx_core::home::updates::UpdateItem;
     use nyx_core::model_drop::{ModelFile, ModelOffer};
     use nyx_core::print_alerts::{AlertKind, AlertResult, PrintState, PrinterKind, PrinterStatus};
@@ -1510,6 +1536,132 @@ mod tests {
         assert_eq!(lab.target_view, "print-lab");
         assert_eq!(lab.badge_count, Some(1));
         assert!(lab.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only Allow and Cancel print ask first, and a printer's controls name the
+    /// saved printer they go to only while Print Lab can reach it.
+    #[test]
+    fn only_allow_and_cancel_print_ask_first() {
+        use nyx_core::print_alerts::{PrintAlertsLedger, SavedPrinter};
+        let dir = tmp_dir("one-click");
+        let now = 1_750_000_000_000u64;
+        let mut paused = BoardCard::new("Deploy check", "", "");
+        paused.status = BoardStatus::Blocked;
+        paused.run = true;
+        write_board(&dir, vec![paused]);
+
+        let key = "192.168.1.50:7125";
+        let mut ledger = PrintAlertsLedger::default();
+        ledger.printers.insert(
+            key.into(),
+            SavedPrinter {
+                endpoint: key.into(),
+                kind: PrinterKind::Moonraker,
+                name: "Bench".into(),
+                enabled: true,
+                api_key: None,
+            },
+        );
+        std::fs::write(
+            dir.join(print_alerts::LEDGER_FILE),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let alert = |state, kind| {
+            print_alerts::alert_card(
+                &AlertResult {
+                    kind,
+                    printer_key: key.into(),
+                    status: PrinterStatus {
+                        name: "Bench".into(),
+                        kind: PrinterKind::Moonraker,
+                        state,
+                        progress_pct: None,
+                        eta_secs: None,
+                        filename: None,
+                        message: None,
+                        camera_path: None,
+                    },
+                    camera_enabled: false,
+                },
+                now - 500,
+            )
+        };
+        let cards = vec![
+            alert(PrintState::Paused, AlertKind::Paused),
+            alert(PrintState::Printing, AlertKind::Filament),
+        ];
+        std::fs::write(
+            dir.join("updates.json"),
+            serde_json::to_string(&cards).unwrap(),
+        )
+        .unwrap();
+
+        let decision = |id: &str, hard| Decision {
+            id: id.into(),
+            kind: "permission".into(),
+            chat_id: "chat-1".into(),
+            what: "Run script".into(),
+            hard,
+        };
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let items = |print_lab_enabled| {
+            collect_with(
+                &dir,
+                now,
+                LiveInputs {
+                    decisions: vec![decision("d1", false), decision("d2", true)],
+                    helper_ids: HashSet::new(),
+                    bg_jobs: Vec::new(),
+                    updates_sources: None,
+                    update_phase: UpdatePhase::Idle,
+                    print_lab_enabled,
+                    pulse_enabled: false,
+                    telemetry_reader: &fake_telemetry,
+                },
+            )
+            .payload
+            .needs_attention
+            .items
+        };
+
+        let on = items(true);
+        let mut risks: Vec<(&str, &str)> = on
+            .iter()
+            .flat_map(|i| &i.actions)
+            .filter(|a| {
+                matches!(
+                    a.kind.as_str(),
+                    "approve" | "printerControl" | "resume" | "openChat"
+                )
+            })
+            .map(|a| (a.label.as_str(), a.risk.as_str()))
+            .collect();
+        risks.sort_unstable();
+        risks.dedup();
+        assert_eq!(
+            risks,
+            [
+                ("Allow", "confirm"),
+                ("Cancel print", "confirm"),
+                ("Open chat", "low"),
+                ("Open in chat", "low"),
+                ("Pause print", "low"),
+                ("Resume print", "low"),
+                ("Resume run", "low"),
+            ]
+        );
+        let names = |items: &[AttentionItem]| -> Vec<Option<String>> {
+            items
+                .iter()
+                .filter(|i| i.source == "printer_alert")
+                .map(|i| i.control_printer.clone())
+                .collect()
+        };
+        assert_eq!(names(&on), [Some("Bench".into()), Some("Bench".into())]);
+        assert_eq!(names(&items(false)), [None, None]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
