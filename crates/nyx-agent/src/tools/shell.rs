@@ -98,6 +98,97 @@ pub fn command_with_dir(args: &Value) -> Option<String> {
     Some(format!("cd {home}{quoted} && {command}"))
 }
 
+/// Package-manager names whose Windows install puts a `.ps1` shim ahead of
+/// the `.cmd` one; PowerShell's execution policy then blocks the bare name.
+const CMD_SHIMS: &[&str] = &["npm", "npx", "pnpm", "yarn", "corepack"];
+
+/// Rewrite bare `npm` / `npx` / `pnpm` / `yarn` / `corepack` to the matching
+/// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Leaves paths that
+/// already name an extension alone. Does not change the user's execution
+/// policy.
+pub(crate) fn prefer_cmd_shims(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 16);
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')') {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => {
+                    quote = None;
+                    i += 1;
+                }
+                Some(_) => i += 1,
+                None if b == b'"' || b == b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                None if b.is_ascii_whitespace()
+                    || matches!(b, b';' | b'|' | b'&' | b'(' | b')') =>
+                {
+                    break;
+                }
+                None => i += 1,
+            }
+        }
+        let word = &command[start..i];
+        if let Some(shim) = bare_cmd_shim(word) {
+            out.push_str(shim);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn bare_cmd_shim(word: &str) -> Option<&'static str> {
+    let bare = word.trim_matches(|c| matches!(c, '"' | '\''));
+    if bare.contains(['/', '\\']) || bare.contains('.') {
+        return None;
+    }
+    let lower = bare.to_ascii_lowercase();
+    CMD_SHIMS.iter().find_map(|name| {
+        (lower == *name).then_some(match *name {
+            "npm" => "npm.cmd",
+            "npx" => "npx.cmd",
+            "pnpm" => "pnpm.cmd",
+            "yarn" => "yarn.cmd",
+            "corepack" => "corepack.cmd",
+            _ => unreachable!(),
+        })
+    })
+}
+
+/// Hint naming the `.cmd` form when PowerShell still blocked a script shim.
+fn execution_policy_hint(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    if !(lower.contains("running scripts is disabled")
+        || lower.contains("cannot be loaded because running scripts")
+        || lower.contains("unauthorizedaccess"))
+    {
+        return None;
+    }
+    for name in CMD_SHIMS {
+        let ps1 = format!("{name}.ps1");
+        if lower.contains(&ps1) || body.contains(name) {
+            return Some(format!(
+                "PowerShell blocked `{name}.ps1`. Run `{name}.cmd` instead (execution policy was not changed)."
+            ));
+        }
+    }
+    Some(
+        "PowerShell blocked a `.ps1` shim. Run the matching `.cmd` form instead (execution policy was not changed)."
+            .into(),
+    )
+}
+
 /// `call` without a `working_directory` that is the workspace itself, so
 /// the checks see a plain command and not a move to another folder.
 pub(crate) fn drop_workspace_dir(
@@ -545,15 +636,22 @@ pub(crate) fn run_limited(
     adopt: Option<Adopt<'_>>,
     live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
-    let command = args
+    let raw_command = args
         .get("command")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    if command.is_empty() {
+    if raw_command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    // On Windows, prefer `.cmd` shims over blocked `.ps1` ones. Elsewhere the
+    // rewrite is a no-op for paths that already name an extension; still safe.
+    let command = if cfg!(windows) {
+        prefer_cmd_shims(&raw_command)
+    } else {
+        raw_command.clone()
+    };
     if crate::sudo_pass::names_helper(&command) {
         return ToolOutput::err(*crate::sudo_pass::HELPER_REFUSAL);
     }
@@ -578,6 +676,7 @@ pub(crate) fn run_limited(
     // first.
     OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
     let launch = Launch::new(&run_in, &command, args);
+    let used_default = run_in == cwd;
     let result = spawn_and_wait(&launch, timeout_ms, stop, adopt, Live::new(live));
     let incomplete = OUTPUT_INCOMPLETE.with(|flag| flag.replace(false));
     let result = result.map(|mut output| {
@@ -598,7 +697,7 @@ pub(crate) fn run_limited(
         output
     });
     let note = crate::package_age::lockfile_hint(&command, &run_in);
-    match (result, note) {
+    let mut output = match (result, note) {
         (Ok(mut output), Some(note)) => {
             output.text = format!("{}\n{note}", output.text);
             output
@@ -606,7 +705,14 @@ pub(crate) fn run_limited(
         (Ok(output), None) => output,
         (Err(err), Some(note)) => ToolOutput::err(format!("{err}\n{note}")),
         (Err(err), None) => ToolOutput::err(err),
+    };
+    let _ = used_default;
+    if output.failed {
+        if let Some(hint) = execution_policy_hint(&output.text) {
+            output.text = format!("{}\n{hint}", output.text);
+        }
     }
+    output
 }
 
 fn timeout_ms(args: &Value) -> u64 {
@@ -2086,6 +2192,34 @@ mod tests {
             super::ps_script("cargo test"),
             format!("{expected}{}{epilogue}", super::PS_OPEN_GUARD)
         );
+    }
+
+    #[test]
+    fn bare_package_managers_prefer_cmd_shims() {
+        assert_eq!(super::prefer_cmd_shims("npm --version"), "npm.cmd --version");
+        assert_eq!(super::prefer_cmd_shims("npx --version"), "npx.cmd --version");
+        assert_eq!(
+            super::prefer_cmd_shims("cargo --version; npm --version; yarn -v"),
+            "cargo --version; npm.cmd --version; yarn.cmd -v"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("pnpm install && corepack prepare"),
+            "pnpm.cmd install && corepack.cmd prepare"
+        );
+        assert_eq!(super::prefer_cmd_shims("npm.cmd -v"), "npm.cmd -v");
+        assert_eq!(
+            super::prefer_cmd_shims(r"C:\tools\npm.ps1 -v"),
+            r"C:\tools\npm.ps1 -v"
+        );
+    }
+
+    #[test]
+    fn execution_policy_hint_names_the_cmd_form() {
+        let body = r"npx : File C:\Program Files\nodejs\npx.ps1 cannot be loaded because running scripts is disabled on this system.";
+        let hint = super::execution_policy_hint(body).expect("hint");
+        assert!(hint.contains("npx.cmd"), "{hint}");
+        assert!(hint.contains("execution policy was not changed"), "{hint}");
+        assert_eq!(super::execution_policy_hint("exit 0\nok"), None);
     }
 
     #[test]
