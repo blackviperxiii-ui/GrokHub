@@ -3136,6 +3136,156 @@ fn windows_dedicated_budget_disables_engine_fit_at_launch() {
 }
 
 #[test]
+fn windows_cards_without_a_free_reading_split_by_their_vram() {
+    let split = |free: [Option<u64>; 2]| {
+        let mut p = mixed_cards();
+        p.os = "windows";
+        for (g, free) in p.gpus.iter_mut().zip(free) {
+            g.free_vram_mb = free;
+        }
+        let a = autoconfig(
+            &p,
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            // The user's own layer count sends a split even with no room.
+            &Overrides {
+                ngl: Some(49),
+                ..Default::default()
+            },
+            None,
+        );
+        let args = a.to_args();
+        let at = args.iter().position(|x| x == "--tensor-split");
+        at.map(|i| args[i + 1].clone())
+    };
+    assert_eq!(split([None, None]).as_deref(), Some("24576,12288"));
+    assert_eq!(split([Some(20_000), None]).as_deref(), Some("20000,12288"));
+    assert_eq!(split([Some(0), Some(0)]).as_deref(), Some("24576,12288"));
+    // A full card beside a free one still takes no layers.
+    assert_eq!(split([Some(0), Some(12_000)]).as_deref(), Some("0,12000"));
+}
+
+#[test]
+fn the_rocm_table_override_follows_the_profiles_os_not_the_hosts() {
+    let plan = |os, backend, ple: Option<PathBuf>| {
+        let p = LocalProfile {
+            os,
+            ..amd_16gb_desktop()
+        };
+        let beside = Beside {
+            ple,
+            ..Default::default()
+        };
+        let o = Overrides::default();
+        let a = autoconfig_beside(&p, &dense_4b(), backend, GovState::Normal, &o, beside);
+        let sent = a.to_args().iter().any(|x| x == "per_layer_token_embd=CPU");
+        (a.rocm_table, sent)
+    };
+    let ple = || Some(PathBuf::from("ple.gguf"));
+    assert_eq!(plan("windows", Backend::Rocm, ple()), (true, true));
+    assert_eq!(plan("linux", Backend::Rocm, ple()), (false, false));
+    assert_eq!(plan("windows", Backend::Vulkan, ple()), (false, false));
+    assert_eq!(plan("windows", Backend::Rocm, None), (false, false));
+}
+
+#[test]
+fn a_gpu_that_shares_ram_counts_its_layers_against_the_free_ram() {
+    let load = |vendor, backend, (integrated, unified), free_ram_mb| {
+        let p = machine(
+            vec![Gpu {
+                integrated,
+                unified,
+                ..gpu(vendor, "Shared-memory GPU", 16_384, None)
+            }],
+            65_536,
+            Some(free_ram_mb),
+            CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+        );
+        // Half of a 12B's layers on the GPU, the rest on the CPU.
+        let o = Overrides {
+            ngl: Some(24),
+            ctx: Some(4_096),
+            ..Default::default()
+        };
+        let a = autoconfig(&p, &dense_12b(), backend, GovState::Normal, &o, None);
+        assert_eq!((a.ngl, a.placement), (24, Placement::Split));
+        a.load
+    };
+    let (unified, igpu, card) = ((false, true), (true, false), (false, false));
+    for (vendor, backend) in [
+        (GpuVendor::Amd, Backend::Vulkan),
+        (GpuVendor::Amd, Backend::Rocm),
+        (GpuVendor::Intel, Backend::Sycl),
+    ] {
+        for shared in [unified, igpu] {
+            // The CPU's half fits 6 GB, both halves together don't.
+            assert_eq!(load(vendor, backend, shared, 6_000), LoadMode::Mmap);
+            assert_eq!(load(vendor, backend, shared, 20_000), LoadMode::Auto);
+            assert_eq!(load(vendor, backend, shared, 50_000), LoadMode::Locked);
+        }
+        // A card with its own memory leaves that RAM alone.
+        assert_eq!(load(vendor, backend, card, 6_000), LoadMode::Auto);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_vulkan_split_keeps_every_card_when_the_engine_has_another_gpu_backend() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_probe();
+    let root = crate::harness::test_dir("nyx-vulkan-split");
+    let bin = root.join("llama-server");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: Test Radeon A (16384 MiB, 16000 MiB free)\\n  Vulkan1: Test Radeon B (8192 MiB, 8000 MiB free)\\n'\nelse\n  printf '%s\\n' --device --tensor-split --split-mode --parallel\nfi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // CUDA can't drive these cards, so the launch plans on Vulkan.
+    std::fs::write(root.join("libggml-vulkan.so"), b"").unwrap();
+    std::fs::write(root.join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let radeon = |name: &str, mb, free| gpu(GpuVendor::Amd, name, mb, Some(free));
+    let plan = |gpus: Vec<Gpu>| {
+        let cpu = CpuInfo::new(16, 8, 0, CpuSimd::Avx2);
+        set_profile(machine(gpus, 32_768, Some(24_000), cpu), root.join("local"));
+        set_state(GovState::Normal);
+        let a = planned_as(&bin, &model, None, false, None)
+            .expect("plans")
+            .args;
+        assert_eq!(a.backend, Backend::Vulkan);
+        a
+    };
+
+    let two = plan(vec![
+        radeon("Test Radeon A", 16_384, 16_000),
+        radeon("Test Radeon B", 8_192, 8_000),
+    ]);
+    assert_eq!(two.tensor_split, Some(vec![16_000, 8_000]));
+    assert_eq!(two.device, None);
+    // What the engine starts with: both cards, in its own order.
+    let mut argv = two.to_args();
+    let options = ["--device", "--tensor-split", "--split-mode"]
+        .map(String::from)
+        .into();
+    pin_launch(&bin, &mut argv, Some(&two), false, &options);
+    let argv = argv.join(" ");
+    assert!(argv.contains("--device Vulkan0,Vulkan1"), "{argv}");
+    assert!(argv.contains("--tensor-split 16000,8000"), "{argv}");
+
+    // One card is still pinned, so the engine leaves the other backend alone.
+    let one = plan(vec![radeon("Test Radeon A", 16_384, 16_000)]);
+    assert_eq!(one.tensor_split, None);
+    assert_eq!(one.device.as_deref(), Some("Vulkan0"));
+
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn only_the_expected_loaded_backend_and_exact_arm_supply_timing() {
     use crate::route::local_tune::{self as tune, Arm, Tag};
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
