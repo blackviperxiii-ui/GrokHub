@@ -202,8 +202,22 @@ impl PeerLink for HttpPeerLink<'_> {
             .and_then(|v| {
                 v.get("missingBlobs").and_then(Value::as_array).map(|arr| {
                     arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
+                        .filter_map(|item| {
+                            if let Some(s) = item.as_str() {
+                                return Some(nyx_core::mesh_sync::MissingBlob::sha(s));
+                            }
+                            let sha = item.get("sha256")?.as_str()?.to_string();
+                            let offset = item.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                            let bitmap = item
+                                .get("bitmap")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some(nyx_core::mesh_sync::MissingBlob {
+                                sha256: sha,
+                                offset,
+                                bitmap,
+                            })
+                        })
                         .collect::<Vec<_>>()
                 })
             })

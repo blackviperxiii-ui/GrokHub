@@ -339,7 +339,36 @@ impl PeerLink for Direct<'_> {
         let report = apply_page(&self.peer.store, &self.peer.dir, &page.delta, self.now)?;
         self.pushed.push(page.delta.clone());
         Ok(PushReceipt {
-            missing_blobs: report.missing_blobs,
+            missing_blobs: report
+                .missing_blobs
+                .into_iter()
+                .map(|sha| {
+                    let (offset, bitmap) = mesh_chat::pending_blob_hashes(&self.peer.dir)
+                        .into_iter()
+                        .find(|h| h == &sha)
+                        .map(|_| {
+                            let len = mesh_chat::partial_blob_len(&self.peer.dir, &sha);
+                            // Prefer bitmap resume when present.
+                            if let Some(manifest) =
+                                crate::mesh_blob_index::load_manifest(&self.peer.dir, &sha)
+                            {
+                                crate::mesh_blob_index::resume_offset(
+                                    &self.peer.dir,
+                                    &sha,
+                                    manifest.total_size,
+                                )
+                            } else {
+                                (len, None)
+                            }
+                        })
+                        .unwrap_or((0, None));
+                    MissingBlob {
+                        sha256: sha,
+                        offset,
+                        bitmap,
+                    }
+                })
+                .collect(),
         })
     }
 

@@ -1888,8 +1888,9 @@ impl AmrStore {
         if !self.is_initialized() {
             self.init()?;
         }
-        if had_existing_state {
+        if had_existing_state && crate::mesh_sync_pass::take_amr_backup_slot() {
             summary.backup_dir = Some(self.create_sync_backup(now_ms)?);
+            crate::mesh_sync_pass::note_amr_backup();
         }
 
         let mut index_dirty = false;

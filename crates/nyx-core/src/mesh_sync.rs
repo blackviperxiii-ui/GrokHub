@@ -37,8 +37,10 @@ use crate::hub_sync::{
 };
 use crate::mesh_chat::{self, ParsedChat};
 
-/// Item-log file in the config directory.
+/// Legacy item-log file (migrated to SQLite on first open).
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
+/// Compact WAL SQLite item log.
+pub const ITEMS_SQLITE_FILE: &str = "mesh-sync-items.sqlite";
 
 /// Plaintext JSON budget for one page. Matches the order of Syncthing's index
 /// batches (250 KiB) and keeps a sealed, base64 page well under 1 MiB.
@@ -170,27 +172,53 @@ struct LiveItems {
 
 static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
 
-fn items_path(config_dir: &Path) -> PathBuf {
-    config_dir.join(ITEMS_FILE)
-}
-
 fn skills_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("skills")
 }
 
 fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
-    match fs::read_to_string(items_path(config_dir)) {
-        Ok(raw) if raw.trim().is_empty() => Ok(ItemLog::default()),
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{ITEMS_FILE}: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ItemLog::default()),
-        Err(e) => Err(format!("{ITEMS_FILE}: {e}")),
-    }
+    crate::mesh_item_log::read_item_log(config_dir).map(|log| ItemLog {
+        cursor: log.cursor,
+        items: log
+            .items
+            .into_iter()
+            .map(|(k, m)| {
+                (
+                    k,
+                    ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest,
+                        gone_at_ms: m.gone_at_ms,
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: log.applied_sync_resume_generation,
+        applied_chat_resume_generations: log.applied_chat_resume_generations,
+    })
 }
 
 fn write_item_log(config_dir: &Path, log: &ItemLog) -> Result<(), String> {
-    fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let body = serde_json::to_vec_pretty(log).map_err(|e| e.to_string())?;
-    crate::work_file::write_private_atomic(&items_path(config_dir), &body)
+    let converted = crate::mesh_item_log::ItemLog {
+        cursor: log.cursor,
+        items: log
+            .items
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    crate::mesh_item_log::ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest.clone(),
+                        gone_at_ms: m.gone_at_ms,
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: log.applied_sync_resume_generation,
+        applied_chat_resume_generations: log.applied_chat_resume_generations.clone(),
+    };
+    crate::mesh_item_log::write_item_log(config_dir, &converted)
 }
 
 fn digest(parts: &[&[u8]]) -> String {
@@ -1122,7 +1150,17 @@ pub fn apply_page(
         }
     }
     if report.chats_applied > 0 || report.chats_deleted > 0 {
-        mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
+        // Only defer FTS for the device that owns this sync pass. Direct-test
+        // and hub apply_page calls for a *peer* config_dir must rebuild now.
+        if crate::mesh_sync_pass::in_pass_for(config_dir) {
+            crate::mesh_sync_pass::mark_fts_full_rebuild();
+            for chat in &delta.chats {
+                crate::mesh_sync_pass::mark_fts_dirty_session(&chat.id);
+            }
+        } else {
+            mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
+            crate::mesh_sync_pass::note_fts_update();
+        }
     }
     Ok(report)
 }
@@ -1218,12 +1256,34 @@ pub struct PulledPage {
     pub more: bool,
 }
 
+/// One blob the receiver still needs, with an optional resume offset/bitmap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingBlob {
+    pub sha256: String,
+    #[serde(default)]
+    pub offset: u64,
+    /// Base64 chunk bitmap from an upgraded peer; absent for legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap: Option<String>,
+}
+
+impl MissingBlob {
+    pub fn sha(sha256: impl Into<String>) -> Self {
+        Self {
+            sha256: sha256.into(),
+            offset: 0,
+            bitmap: None,
+        }
+    }
+}
+
 /// Receipt returned by a peer after accepting a pushed page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushReceipt {
     /// Content-addressed attachment hashes referenced in the page that the
     /// peer does not yet have locally and expects via [`PeerLink::push_blob_chunk`].
-    pub missing_blobs: Vec<String>,
+    pub missing_blobs: Vec<MissingBlob>,
 }
 
 /// The wire to one peer. HTTP+E2EE in the app; direct calls in tests.
@@ -1283,6 +1343,15 @@ pub fn sync_with_peer(
     page_bytes: usize,
     save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
 ) -> Result<SyncRun, MeshError> {
+    let catchup = cursors.pulled.amr == 0
+        && cursors.pulled.items == 0
+        && cursors.pushed.amr == 0
+        && cursors.pushed.items == 0;
+    let pass = crate::mesh_sync_pass::SyncPassGuard::begin(me.config_dir, catchup);
+    // One scan at the start of the pass; later export_page calls reuse the
+    // on-disk item log without a full attachment re-hash when the scan cache hits.
+    let _ = refresh_items(me.config_dir, now_ms).map_err(MeshError::Failed)?;
+    pass.mark_refresh_done();
     let mut run = SyncRun::default();
     let chunk_bytes =
         page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
@@ -1350,30 +1419,68 @@ pub fn sync_with_peer(
             break;
         }
         let receipt = link.push(&page)?;
-        for sha256 in receipt.missing_blobs {
-            let mut offset = 0u64;
+        for missing in receipt.missing_blobs {
+            let mut offset = missing.offset;
             let mut unavailable = false;
-            while let Some(chunk) =
-                mesh_chat::read_local_blob_chunk(me.config_dir, &sha256, offset, chunk_bytes)
-                    .map_err(MeshError::Failed)?
-            {
-                let raw_len = base64::engine::general_purpose::STANDARD
-                    .decode(chunk.data_b64.trim())
-                    .map_err(|_| MeshError::Failed("invalid local blob chunk".into()))?
-                    .len() as u64;
-                let total = chunk.total_size;
-                match link.push_blob_chunk(&chunk) {
-                    Ok(()) => {
-                        offset = offset.saturating_add(raw_len);
-                        if offset >= total || raw_len == 0 {
-                            break;
+            // Upgraded peers may ask for non-contiguous chunks via bitmap; walk
+            // missing bits when present, else sequential from offset.
+            let mut next_offsets: Vec<u64> = Vec::new();
+            if let Some(b64) = missing.bitmap.as_deref() {
+                if let Some(bitmap) = crate::mesh_blob_index::ChunkBitmap::from_base64(b64) {
+                    // Need total size from a local probe.
+                    if let Ok(Some(probe)) = mesh_chat::read_local_blob_chunk(
+                        me.config_dir,
+                        &missing.sha256,
+                        0,
+                        mesh_chat::MIN_BLOB_CHUNK_BYTES,
+                    ) {
+                        let n = crate::mesh_blob_index::chunk_count(probe.total_size);
+                        for i in 0..n {
+                            if !bitmap.get(i) {
+                                next_offsets.push(
+                                    (i as u64)
+                                        * mesh_chat::BLOB_CHUNK_BYTES as u64,
+                                );
+                            }
                         }
                     }
-                    Err(MeshError::Unavailable(_)) => {
-                        unavailable = true;
-                        break;
+                }
+            }
+            if next_offsets.is_empty() {
+                next_offsets.push(offset);
+            }
+            for start in next_offsets {
+                offset = start;
+                while let Some(chunk) = mesh_chat::read_local_blob_chunk(
+                    me.config_dir,
+                    &missing.sha256,
+                    offset,
+                    chunk_bytes,
+                )
+                .map_err(MeshError::Failed)?
+                {
+                    let raw_len = base64::engine::general_purpose::STANDARD
+                        .decode(chunk.data_b64.trim())
+                        .map_err(|_| MeshError::Failed("invalid local blob chunk".into()))?
+                        .len() as u64;
+                    let total = chunk.total_size;
+                    match link.push_blob_chunk(&chunk) {
+                        Ok(()) => {
+                            offset = offset.saturating_add(raw_len);
+                            // Sequential within this requested offset run.
+                            if missing.bitmap.is_some() || offset >= total || raw_len == 0 {
+                                break;
+                            }
+                        }
+                        Err(MeshError::Unavailable(_)) => {
+                            unavailable = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                }
+                if unavailable {
+                    break;
                 }
             }
             if unavailable {
