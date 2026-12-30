@@ -1296,7 +1296,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let mut events = Vec::new();
         let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));

@@ -198,6 +198,52 @@ export interface TodoWire {
   verification?: { checks?: string[]; verdict: string };
 }
 
+/** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
+export type PlanOriginWire = "user" | "nyx" | "legacy_unknown";
+
+/** Lifecycle of one plan record (`nyx_core::wire::PlanState`). */
+export type PlanStateWire =
+  | "active"
+  | "waiting"
+  | "completed"
+  | "stopped"
+  | "retired"
+  | "dismissed";
+
+/** How the owning run was started (`nyx_core::wire::PlanTrigger`). */
+export type PlanTriggerWire =
+  | "composer"
+  | "voice"
+  | "remote_user"
+  | "background"
+  | "proactive"
+  | "routine"
+  | "follow_up"
+  | "helper"
+  | "workflow"
+  | "migration";
+
+/** Backend-stamped metadata for one agent plan (`nyx_core::wire::PlanMeta`). */
+export interface PlanMeta {
+  planId: string;
+  conversationId: string;
+  runId: string;
+  activeRunId: string;
+  origin: PlanOriginWire;
+  trigger?: PlanTriggerWire;
+  state: PlanStateWire;
+  createdMs: number;
+  updatedMs: number;
+  finishedMs?: number;
+  revision: number;
+  boardCardId?: string;
+}
+
+export interface SendChatPlanCtx {
+  planOrigin?: PlanOriginWire;
+  planTrigger?: PlanTriggerWire;
+}
+
 /** What a thought holds: a cloud model's summary, a local model's own words,
  * or nothing, because the provider hid them. */
 export type ThoughtSource = "summary" | "raw" | "redacted";
@@ -346,6 +392,7 @@ export type ChatEvent =
   | {
       kind: "todos";
       todos: TodoWire[];
+      plan?: PlanMeta;
     }
   /** A rate-limit wait on the lead turn, or on a helper when `helper` is set.
    * Never saved as reply text. `state` is retrying, recovered, or cleared. */
@@ -572,6 +619,7 @@ export function sendChat(
   attachments: string[] = [],
   untyped: string[] = [],
   replyTo?: ReplyRef | null,
+  plan?: SendChatPlanCtx,
 ): Promise<string> {
   return invoke<string>("send_chat", {
     conversationId,
@@ -581,8 +629,15 @@ export function sendChat(
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...(plan?.planOrigin ? { planOrigin: plan.planOrigin } : {}),
+    ...(plan?.planTrigger ? { planTrigger: plan.planTrigger } : {}),
     ...printLabViewFor(conversationId),
   });
+}
+
+/** Persist Mark done for one user-origin plan in this chat. */
+export function sessionMarkPlanDone(conversationId: string, planId: string): Promise<PlanMeta> {
+  return invoke<PlanMeta>("session_mark_plan_done", { conversationId, planId });
 }
 
 export function toggleMessageReaction(
@@ -5540,6 +5595,8 @@ export interface HelperWork {
 
 export interface Queue {
   todos: QueueTodo[];
+  /** Chat projection metadata for the active user plan, when any. */
+  plan?: PlanMeta;
   tasks: QueueTask[];
   /** The chat's helper work, also after a relaunch, when it has no tasks. */
   work?: HelperWork[];

@@ -104,6 +104,35 @@ describe("TodoPlan", () => {
     expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
   });
 
+  it("renders a collapsed done summary with Mark done and expandable steps", () => {
+    const doneTodos = TODOS.map((t) => ({ ...t, status: "completed" }));
+    const onMarkDone = vi.fn();
+    const { rerender } = render(
+      <TodoPlan
+        todos={doneTodos}
+        surface="pill"
+        planState="completed"
+        summaryLabel="✓ Plan done · 3/3"
+        onMarkDone={onMarkDone}
+      />,
+    );
+    expect(screen.getByTestId("todo-plan-summary")).toBeVisible();
+    expect(screen.queryByRole("checkbox", { name: "Inspect codebase" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+    expect(onMarkDone).toHaveBeenCalledTimes(1);
+    rerender(
+      <TodoPlan
+        todos={doneTodos}
+        surface="pill"
+        planState="completed"
+        summaryLabel="✓ Plan done · 3/3"
+        onMarkDone={onMarkDone}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "✓ Plan done · 3/3" }));
+    expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
+  });
+
   it("keeps a completed plan on the Chat rail until Mark done", () => {
     const doneTodos = TODOS.map((t) => ({ ...t, status: "completed" }));
     const onCommentPlan = vi.fn();

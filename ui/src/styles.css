@@ -13290,6 +13290,27 @@ fieldset.channel label {
   justify-content: center;
 }
 
+.todo-plan-summary {
+  display: grid;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.todo-plan-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-plan-summary-toggle {
+  font: inherit;
+  text-align: left;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;

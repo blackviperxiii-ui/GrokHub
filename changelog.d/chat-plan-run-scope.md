@@ -1,0 +1,1 @@
+- Chat: Agent plans show only for the user run that owns them; Nyx and finished plans stay on Workboards.

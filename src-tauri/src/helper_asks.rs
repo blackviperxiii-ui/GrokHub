@@ -307,6 +307,7 @@ fn wake_idle(app: &AppHandle) {
                 attachments: Vec::new(),
                 clock: None,
                 print_lab_view: None,
+                plan: nyx_agent::PlanRunCtx::nyx(nyx_core::wire::PlanTrigger::Helper),
             };
             let settings = crate::current(&state);
             let _ = crate::chat_turn(app.clone(), &state, chat.clone(), turn, settings).await;

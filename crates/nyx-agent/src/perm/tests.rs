@@ -956,7 +956,8 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, crate::run::StopReason::EndTurn);
@@ -1006,7 +1007,8 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history2 = Vec::new();
     let out2: LoopOut = run_loop(&input2, &mut history2, "go", None, &mut |_| {});
     assert_eq!(out2.stop, crate::run::StopReason::EndTurn);
@@ -1064,7 +1066,8 @@ fn always_allow_loop_runs_every_step_and_never_asks() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "scan my computer", None, &mut |_| {});
     let outputs: Vec<String> = history
@@ -2264,7 +2267,8 @@ fn a_chat_with_permission_rules_reads_back_a_long_outputs_cut_lines() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "count to 6000", None, &mut |_| {});
     let output_of = |id: &str| {

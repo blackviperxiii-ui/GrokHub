@@ -839,8 +839,14 @@ export function App() {
   }
 
   /** A task the person typed and ran on another page: Chat opens and sends it. */
-  function askNow(text: string) {
-    setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true }));
+  function askNow(text: string, plan?: import("./api").SendChatPlanCtx) {
+    setPrefill((now) => ({
+      text,
+      n: (now?.n ?? 0) + 1,
+      send: true,
+      planOrigin: plan?.planOrigin,
+      planTrigger: plan?.planTrigger,
+    }));
     setView("chat");
   }
 

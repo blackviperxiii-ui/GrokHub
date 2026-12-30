@@ -875,6 +875,31 @@ mod tests {
     }
 
     #[test]
+    fn wow_goal_follow_up_is_chat_hangout_not_game_tuning() {
+        let (all, _) = load(&crate::harness::test_dir("playbook-wow-vibe"));
+        let wow = "Help me pick a night this week for my next World of Warcraft session. My goal there: Just vibing.";
+        let playbook_ask = crate::brain::ask_without_goal_appendix(wow);
+        let b = crate::brain::classify(
+            &crate::brain::BriefInput {
+                text: playbook_ask,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(crate::brain::decide_no_playbook_todos(wow, &b));
+        let picked = crate::brain::playbook::pick(
+            &all,
+            b.intent.as_str(),
+            &b.domain,
+            crate::brain::playbook::host_os(),
+            &b.mood,
+        )
+        .map(|p| p.id);
+        assert_eq!(picked.as_deref(), Some("chat-hangout"));
+        assert_ne!(picked.as_deref(), Some("game-tuning"));
+    }
+
+    #[test]
     fn game_tuning_needs_a_tuning_ask_not_a_game_night() {
         let (all, _) = load(&crate::harness::test_dir("playbook-game-tuning-intent"));
         let pick_id = |text: &str| {

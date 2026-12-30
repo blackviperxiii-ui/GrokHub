@@ -2041,7 +2041,8 @@ mod scope_tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         crate::run_loop(
             &input,
