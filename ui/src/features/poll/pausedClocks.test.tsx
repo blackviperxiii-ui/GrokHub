@@ -172,7 +172,6 @@ const CLOCKS: Clock[] = [
         remote={false}
         printLab
         onDeepLink={() => {}}
-        onAsk={() => {}}
         onAskNow={() => {}}
         onResumeRun={() => {}}
         onReload={() => {}}

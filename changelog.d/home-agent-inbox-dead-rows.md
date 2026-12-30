@@ -1,0 +1,1 @@
+- Home and Agent Inbox: rows with nowhere to go are plain text instead of dead buttons and J/K skips them, a paused background task says in plain words that the AI model isn't reachable, and an error stays visible after the last task is gone.

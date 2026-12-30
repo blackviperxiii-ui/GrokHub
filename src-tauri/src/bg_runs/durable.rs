@@ -31,6 +31,10 @@ static DELIVERY: Mutex<()> = Mutex::new(());
 static WAITING: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Why a queued run was paused, in the words the Agent Inbox shows.
+const MODEL_UNREACHABLE: &str =
+    "Paused — the AI model isn't reachable right now. Resume when it's back.";
+
 fn log(error: &str) {
     eprintln!("{error}");
 }
@@ -459,10 +463,13 @@ pub(super) fn pump_with(config: &Path, client: Result<ClientRef, String>) {
                 }
             }
             Err(e) => {
-                let message = format!("Paused because the model is unavailable: {e}");
+                log(&format!(
+                    "Paused background task {} because the model is unavailable: {e}",
+                    run.id
+                ));
                 if let Err(e) = store.update(run.id, |r| {
                     r.status = Status::Paused;
-                    r.result = message;
+                    r.result = MODEL_UNREACHABLE.into();
                     Ok(())
                 }) {
                     log(&e);

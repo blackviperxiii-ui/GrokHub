@@ -104,6 +104,12 @@
   border-radius: var(--radius-sm);
 }
 
+.home-attention-jump.plain,
+.home-digest-jump.plain {
+  cursor: default;
+  font-weight: 500;
+}
+
 .home-attention-title {
   font-weight: 600;
   min-width: 0;

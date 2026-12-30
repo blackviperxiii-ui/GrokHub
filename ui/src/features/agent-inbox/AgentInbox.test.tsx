@@ -115,4 +115,21 @@ describe("AgentInbox", () => {
     expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
     expect(screen.getByText("Read the schedule")).toBeVisible();
   });
+
+  it("announces an error that arrives as the last task disappears", async () => {
+    data = [run(1, "Read the schedule", "done", { result: "Seven.", delivered: true })];
+    render(<AgentInbox onOpenChat={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /Agent Inbox/ }));
+    transport.call.mockImplementation(async (command) => {
+      if (command === "agent_inbox_action") {
+        data = [];
+        throw new Error("Could not save the background task list.");
+      }
+      return data;
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByText("Read the schedule")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(/^Could not save the background task list\.$/);
+    expect(screen.queryByRole("button")).toBeNull();
+  });
 });

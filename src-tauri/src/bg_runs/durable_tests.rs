@@ -285,6 +285,38 @@ fn restart_resumes_read_only_runs_and_pauses_interrupted_side_effects() {
 }
 
 #[test]
+fn a_run_paused_without_a_model_gives_a_plain_reason() {
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("no-model"), Dir::new("no-model-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    let id = seed(&store, "shell-no-model", "find the ferry time", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Queued;
+            Ok(())
+        })
+        .unwrap();
+
+    durable::pump_with(
+        &cfg.0,
+        Err("error sending request for url (http://127.0.0.1:8080/v1)".into()),
+    );
+
+    let inbox = durable::inbox(&cfg.0).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].status, Status::Paused);
+    assert_eq!(
+        inbox[0].result,
+        "Paused — the AI model isn't reachable right now. Resume when it's back."
+    );
+    super::clear_for_test();
+}
+
+#[test]
 fn repeating_an_active_task_in_the_same_chat_starts_one_run() {
     struct Blocked {
         release: Mutex<std::sync::mpsc::Receiver<()>>,

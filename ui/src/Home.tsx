@@ -988,7 +988,6 @@ export function Home({
           remote={remote}
           printLab={printLab}
           onDeepLink={(link) => openLink(go, link)}
-          onAsk={go.onAsk}
           onAskNow={go.onAskNow}
           onResumeRun={go.onResumeRun}
           onReload={reload}

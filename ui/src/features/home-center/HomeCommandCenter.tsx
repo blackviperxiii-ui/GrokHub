@@ -46,6 +46,7 @@ import {
   formatEta,
   isConfirmAction,
   isNavAction,
+  needsLink,
   markSeen,
   readSeen,
   seenKeyOf,
@@ -96,7 +97,6 @@ export interface HomeCommandCenterProps {
   remote: boolean;
   printLab: boolean;
   onDeepLink: (link: HomeDeepLink) => void;
-  onAsk: (text: string) => void;
   onAskNow: (text: string) => void;
   /** Sends a resumed run's prompt in its chat. */
   onResumeRun: TriageDeps["onResumeRun"];
@@ -123,9 +123,10 @@ interface ShortcutCandidate {
   link: HomeDeepLink;
 }
 
-function visibleAttentionActions(item: AttentionItem): ItemAction[] {
-  const nonNav = item.actions.filter((a) => !isNavAction(a) || isConfirmAction(a));
-  const list = nonNav.length > 0 ? nonNav : item.actions;
+function visibleAttentionActions(item: AttentionItem, hasLink: boolean): ItemAction[] {
+  const usable = hasLink ? item.actions : item.actions.filter((a) => !needsLink(a));
+  const nonNav = usable.filter((a) => !isNavAction(a) || isConfirmAction(a));
+  const list = nonNav.length > 0 ? nonNav : usable;
   return list.slice(0, 3);
 }
 
@@ -409,7 +410,7 @@ export function HomeCommandCenter({
     [scheduleReversible],
   );
 
-  /** Scoped Home triage hotkeys: J/K move between rows; 1–3 trigger inline action pills. */
+  /** Scoped Home triage hotkeys: J/K move between rows that open something; 1–3 trigger inline action pills. */
   const onTriageKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (isEditableTarget(event.target)) return;
@@ -424,21 +425,18 @@ export function HomeCommandCenter({
         document.activeElement instanceof HTMLElement
           ? document.activeElement.closest<HTMLElement>("[data-triage-row]")
           : null;
-      const currentIdx = activeRow
-        ? jumps.findIndex((btn) => btn.closest("[data-triage-row]") === activeRow)
-        : -1;
       const down = key === "j" || key === "J";
-      const targetIdx =
-        currentIdx < 0
-          ? down
-            ? 0
-            : jumps.length - 1
-          : down
-            ? Math.min(currentIdx + 1, jumps.length - 1)
-            : Math.max(currentIdx - 1, 0);
+      // Focus can sit on an action in a row without a jump, so step from the row, not the jump.
+      const rows = Array.from(section.querySelectorAll<HTMLElement>("[data-triage-row]"));
+      const from = activeRow ? rows.indexOf(activeRow) : down ? -1 : rows.length;
+      const rowOf = (btn: HTMLElement) => rows.findIndex((row) => row.contains(btn));
+      const next = down
+        ? jumps.find((btn) => rowOf(btn) > from)
+        : jumps.filter((btn) => rowOf(btn) < from).pop();
+      const target = next ?? jumps.find((btn) => rowOf(btn) === from);
       event.preventDefault();
-      jumps[targetIdx]?.focus();
-      jumps[targetIdx]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      target?.focus();
+      target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       return;
     }
 
@@ -701,8 +699,14 @@ export function HomeCommandCenter({
               <ul className="home-attention-list">
                 {visibleAttention.map((item) => {
                   const jumpLink = attentionDeepLink(item);
-                  const actions = visibleAttentionActions(item);
+                  const actions = visibleAttentionActions(item, jumpLink !== null);
                   const status = rowStatus[item.id];
+                  const text = (
+                    <>
+                      <span className="home-attention-title">{item.title}</span>
+                      {item.detail && <span className="home-attention-detail">{item.detail}</span>}
+                    </>
+                  );
                   return (
                     <li
                       key={item.id}
@@ -713,17 +717,18 @@ export function HomeCommandCenter({
                         className={`home-severity-dot ${item.severity === "high" ? "high" : "normal"}`}
                         aria-hidden="true"
                       />
-                      <button
-                        type="button"
-                        data-triage-jump="true"
-                        className="home-attention-jump"
-                        onClick={() => {
-                          if (jumpLink) openTrackedLink(jumpLink, item.title);
-                        }}
-                      >
-                        <span className="home-attention-title">{item.title}</span>
-                        {item.detail && <span className="home-attention-detail">{item.detail}</span>}
-                      </button>
+                      {jumpLink ? (
+                        <button
+                          type="button"
+                          data-triage-jump="true"
+                          className="home-attention-jump"
+                          onClick={() => openTrackedLink(jumpLink, item.title)}
+                        >
+                          {text}
+                        </button>
+                      ) : (
+                        <div className="home-attention-jump plain">{text}</div>
+                      )}
                       <div className="home-attention-actions">
                         {actions.map((action, actionIdx) => (
                           <button
@@ -865,22 +870,29 @@ export function HomeCommandCenter({
                 const jumpLink = whatsNewDeepLink(item);
                 const canSnooze =
                   item.source === "pulse" || item.source === "idea" || item.source === "model_drop";
+                const text = (
+                  <>
+                    <span className="home-digest-title">{item.title}</span>
+                    {item.summary && <span className="home-digest-summary">{item.summary}</span>}
+                  </>
+                );
                 return (
                   <li key={item.id} className="home-digest-card">
                     <div className="home-digest-top">
                       <span className={`home-badge badge-${item.badge}`}>{badgeText}</span>
                       {item.ago && <span className="home-digest-ago">{item.ago}</span>}
                     </div>
-                    <button
-                      type="button"
-                      className="home-digest-jump"
-                      onClick={() => {
-                        if (jumpLink) openTrackedLink(jumpLink, item.title);
-                      }}
-                    >
-                      <span className="home-digest-title">{item.title}</span>
-                      {item.summary && <span className="home-digest-summary">{item.summary}</span>}
-                    </button>
+                    {jumpLink ? (
+                      <button
+                        type="button"
+                        className="home-digest-jump"
+                        onClick={() => openTrackedLink(jumpLink, item.title)}
+                      >
+                        {text}
+                      </button>
+                    ) : (
+                      <div className="home-digest-jump plain">{text}</div>
+                    )}
                     <div className="home-digest-actions">
                       {canSnooze && (
                         <button

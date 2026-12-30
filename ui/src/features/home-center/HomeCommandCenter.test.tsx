@@ -348,7 +348,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={onDeepLink}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -418,7 +417,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -444,7 +442,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -480,7 +477,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={onReload}
@@ -508,7 +504,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -659,7 +654,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -791,7 +785,6 @@ describe("HomeCommandCenter", () => {
           remote={false}
           printLab={printLab}
           onDeepLink={on.deepLink}
-          onAsk={vi.fn()}
           onAskNow={on.askNow}
           onResumeRun={on.resumeRun}
           onReload={on.reload}
@@ -1013,7 +1006,6 @@ describe("HomeCommandCenter", () => {
         remote={false}
         printLab={true}
         onDeepLink={vi.fn()}
-        onAsk={vi.fn()}
         onAskNow={vi.fn()}
         onResumeRun={vi.fn()}
         onReload={vi.fn()}
@@ -1067,7 +1059,6 @@ describe("HomeCommandCenter", () => {
           remote={false}
           printLab={true}
           onDeepLink={vi.fn()}
-          onAsk={vi.fn()}
           onAskNow={vi.fn()}
           onResumeRun={vi.fn()}
           onReload={vi.fn()}
@@ -1107,5 +1098,75 @@ describe("HomeCommandCenter", () => {
     await user.keyboard("j1");
     expect(newChatBtn).toHaveFocus();
     expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("shows rows with nowhere to go as plain text and J/K steps past them", async () => {
+    const user = userEvent.setup();
+    const onDeepLink = vi.fn<(link: HomeDeepLink) => void>();
+    const { payload } = sampleSnapshot();
+    const [first, , third] = payload.needsAttention.items;
+    // A newer backend can send a source and view this window does not know yet.
+    const unknown = {
+      ...first!,
+      id: "future:f-1",
+      source: "future",
+      title: "Something new",
+      targetView: "not_a_view",
+      targetId: null,
+      actions: [
+        { id: "open", label: "Open", kind: "open", risk: "low" },
+        { id: "wipe", label: "Wipe", kind: "destructive", risk: "confirm" },
+        { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+      ],
+    } as unknown as (typeof payload.needsAttention.items)[number];
+    const news = {
+      ...payload.whatsNew.items[0]!,
+      id: "future:n-1",
+      source: "future",
+      title: "Unknown news",
+      targetView: "not_a_view",
+    } as unknown as (typeof payload.whatsNew.items)[number];
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot({
+          needsAttention: { ...payload.needsAttention, items: [first!, unknown, third!] },
+          whatsNew: { ...payload.whatsNew, items: [news] },
+        })}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const row = screen.getByText("Something new").closest("li")!;
+    expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Dismiss"]);
+    const card = screen.getByText("Unknown news").closest("li")!;
+    expect(within(card).getAllByRole("button").map((b) => b.textContent)).toEqual(["Dismiss"]);
+    await user.click(screen.getByText("Something new"));
+    await user.click(screen.getByText("Unknown news"));
+    expect(onDeepLink).not.toHaveBeenCalled();
+
+    const attention = within(screen.getByRole("region", { name: "Needs attention" }));
+    const above = attention.getByRole("button", { name: /^Allow file write/ });
+    const below = attention.getByRole("button", { name: /^Deploy check paused/ });
+    above.focus();
+    await user.keyboard("j");
+    expect(below).toHaveFocus();
+    await user.keyboard("k");
+    expect(above).toHaveFocus();
+
+    // From an action inside the plain row, J and K go to its neighbours.
+    const dismiss = within(row).getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+    await user.keyboard("j");
+    expect(below).toHaveFocus();
+    dismiss.focus();
+    await user.keyboard("k");
+    expect(above).toHaveFocus();
   });
 });
