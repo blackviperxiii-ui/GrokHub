@@ -1,0 +1,1 @@
+- Auto judges casual chat by the local model you pinned, lets a pinned coding model chat, and keeps the whole chat for questions about what was said earlier.

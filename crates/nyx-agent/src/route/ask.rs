@@ -1776,8 +1776,9 @@ const RESUME_HEAD: &str = "Resuming workboard card ";
 const SKILL_HEAD: &str = "Active skill ";
 const SKILL_LAST: &str = "\n## Verify";
 
-/// The ask is about the chat as a whole ("recap this conversation"), so an
-/// answer from a trimmed one would be wrong.
+/// The ask is about the chat as a whole ("recap this conversation") or about
+/// something said back in it ("what did I say first?"), so an answer from a
+/// trimmed one would be wrong.
 pub(super) fn needs_whole_chat(text: &str) -> bool {
     const WHOLE: &[&str] = &[
         "this chat",
@@ -1808,8 +1809,34 @@ pub(super) fn needs_whole_chat(text: &str) -> bool {
         "look back",
         "list ",
     ];
+    const BACK: &[&str] = &[
+        "did i say",
+        "did i tell you",
+        "did i ask",
+        "did i mention",
+        "did you say",
+        "did you tell me",
+        "did we say",
+        "did we talk about",
+        "did we discuss",
+        "did we decide",
+        "i said earlier",
+        "i told you earlier",
+        "you said earlier",
+        "we talked about earlier",
+        "we discussed earlier",
+        "start of this c",
+        "start of our c",
+        "start of the c",
+        "beginning of this c",
+        "beginning of our c",
+        "beginning of the c",
+        "my first message",
+        "my first question",
+    ];
     let text = own_words(text).to_lowercase();
-    WHOLE.iter().any(|w| text.contains(w)) && READ.iter().any(|w| text.contains(w))
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    has(BACK) || (has(WHOLE) && has(READ))
 }
 
 /// The words the user typed: `text` without a leading resume or skill block.
