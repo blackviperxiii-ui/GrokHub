@@ -270,9 +270,9 @@ pub use session::{
 pub use plan_migration::migrate_sessions as migrate_plan_sessions;
 pub use plan_run::{begin_run as begin_plan_run, end_run as end_plan_run, PlanRunCtx};
 pub use session_tools::{
-    cancel_open_todos, chat_plan_for, mark_plan_done, match_workflow, seed_from_card,
-    seed_from_workflow, seed_session_from_card, seed_session_from_workflow, set_todo_status,
-    todos_for, StoredPlan, TodoItem,
+    cancel_open_todos, chat_plan_for, chat_projection, mark_plan_done, match_workflow,
+    retire_finished_for_chat, seed_from_card, seed_from_workflow, seed_session_from_card,
+    seed_session_from_workflow, set_todo_status, todos_for, StoredPlan, TodoItem,
 };
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,

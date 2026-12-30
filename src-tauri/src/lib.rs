@@ -1330,6 +1330,8 @@ fn maybe_handle_bench_turn_to_disk(
     Ok(Some(outcome.message))
 }
 
+/// `plan_origin` / `plan_trigger` come from the UI (`user` or `nyx`). Missing
+/// origin → user for composer sends (attachment-only / voice still count as user).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_chat(
@@ -1343,8 +1345,6 @@ async fn send_chat(
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     print_lab_view: Option<print_lab::context::ContextRequest>,
-    /// Explicit run origin from the UI: `user` or `nyx`. Missing → user for
-    /// composer sends (attachment-only / voice still count as user).
     plan_origin: Option<String>,
     plan_trigger: Option<String>,
 ) -> Result<String, String> {
@@ -1761,10 +1761,10 @@ pub(crate) async fn chat_turn(
                     }
                 }
                 // Nyx-origin plan updates stay on Workboards; Chat drops them.
-                let forward = match &event {
-                    agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat() => false,
-                    _ => true,
-                };
+                let forward = !matches!(
+                    &event,
+                    agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
+                );
                 if forward {
                     let _ = app.emit(
                         CHAT_EVENT,
@@ -2470,6 +2470,8 @@ pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
     drop_worker(state, conversation_id);
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
+    // Leaving Chat retires finished user plans so reopen never restores them.
+    let _ = nyx_agent::retire_finished_for_chat(conversation_id);
     if current(state).last_chat == conversation_id {
         set_last_chat(state, "");
     }

@@ -939,6 +939,8 @@ pub(crate) fn run_loop_from(
         let mut plan = input.plan.clone();
         plan.ensure_run_id();
         crate::plan_run::begin_run(input.conversation_id, plan);
+        let continuation = crate::brain::is_go_on(user_text);
+        let _ = crate::session_tools::prepare_user_turn(input.conversation_id, continuation);
     }
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats

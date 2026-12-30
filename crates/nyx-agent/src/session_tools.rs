@@ -255,13 +255,7 @@ pub fn todos_for(session: &str) -> Vec<TodoItem> {
         .unwrap_or_default()
 }
 
-/// Current run plan for emit/re-emit decisions.
-#[allow(dead_code)]
-pub(crate) fn current_emit_plan(session: &str) -> Option<StoredPlan> {
-    current_plan(session)
-}
-
-/// User-origin plan Chat may show, if any.
+/// User-origin plan Chat may show during the current view, if any.
 pub fn chat_plan_for(session: &str) -> Option<StoredPlan> {
     if session.is_empty() {
         return None;
@@ -274,8 +268,8 @@ pub fn chat_plan_for(session: &str) -> Option<StoredPlan> {
     })
 }
 
-/// Projection Chat/queue should return: never Nyx, legacy, retired, or dismissed.
-#[allow(dead_code)]
+/// Queue / reopen projection: never Nyx, legacy, retired, dismissed, or a
+/// finished plan that only belonged to the previous view.
 pub fn chat_projection(session: &str) -> Option<StoredPlan> {
     let plan = chat_plan_for(session)?;
     if plan.meta.state.hidden_on_load() {
@@ -398,12 +392,6 @@ fn persist_sidecar(session: &str, file: &SidecarFile) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn persist_todos(session: &str, items: &[TodoItem]) {
-    // Legacy helper: write items into the current run's plan (or create one).
-    let _ = upsert_current_rows(session, items, false);
-}
-
 fn parse_sidecar_raw(raw: &str) -> Option<SidecarFile> {
     let value: Value = serde_json::from_str(raw).ok()?;
     if value.is_array() {
@@ -508,9 +496,7 @@ fn load_sidecar(session: &str) -> SidecarFile {
         return empty;
     };
     let rows = replay_todos(&info.input());
-    let file = if rows.is_empty() {
-        SidecarFile::default()
-    } else if self_update::saved_self_update(session, &rows) {
+    let file = if rows.is_empty() || self_update::saved_self_update(session, &rows) {
         SidecarFile::default()
     } else {
         // Legacy history without a sidecar: keep rows for the agent (todos_for)
@@ -545,11 +531,6 @@ fn load_sidecar(session: &str) -> SidecarFile {
     };
     let _ = persist_sidecar(session, &file);
     file
-}
-
-#[allow(dead_code)]
-fn load_todos(session: &str) -> Vec<TodoItem> {
-    todos_for(session)
 }
 
 fn run_ctx_for(session: &str) -> PlanRunCtx {
@@ -716,7 +697,6 @@ pub fn mark_plan_done(session: &str, plan_id: &str) -> Result<PlanMeta, String> 
 }
 
 /// Retire Chat-visible finished plans so a later load does not restore them.
-#[allow(dead_code)]
 pub fn retire_finished_for_chat(session: &str) -> Result<(), String> {
     if session.is_empty() {
         return Ok(());
@@ -807,6 +787,15 @@ pub fn finalize_plan_for_stop(
     Some(out)
 }
 
+fn plan_has_open_rows(plan: &StoredPlan) -> bool {
+    plan.todos.iter().any(|t| {
+        !matches!(
+            State::parse(&t.status),
+            Some(State::Completed | State::Cancelled)
+        )
+    })
+}
+
 /// Attach a continuation run to an unfinished user plan, or retire an
 /// unrelated previous user plan from Chat.
 pub fn prepare_user_turn(session: &str, continuation: bool) -> Result<(), String> {
@@ -830,6 +819,15 @@ pub fn prepare_user_turn(session: &str, continuation: bool) -> Result<(), String
                 plan.meta.bump();
                 changed = true;
             }
+            // A normal stop left open rows as Stopped; "continue" reattaches
+            // that unfinished plan instead of retiring it.
+            PlanState::Stopped if continuation && plan_has_open_rows(plan) => {
+                plan.meta.state = PlanState::Active;
+                plan.meta.active_run_id = ctx.run_id.clone();
+                plan.meta.finished_ms = None;
+                plan.meta.bump();
+                changed = true;
+            }
             PlanState::Active | PlanState::Waiting if !continuation => {
                 plan.meta.state = PlanState::Retired;
                 plan.meta.finished_ms = Some(nyx_core::now_ms());
@@ -837,6 +835,8 @@ pub fn prepare_user_turn(session: &str, continuation: bool) -> Result<(), String
                 changed = true;
             }
             PlanState::Completed | PlanState::Stopped => {
+                // Finished plans (including Stopped on a non-continue turn)
+                // leave Chat; never revive Completed.
                 plan.meta.state = PlanState::Retired;
                 plan.meta.bump();
                 changed = true;
@@ -2953,6 +2953,89 @@ mod tests {
             finalize_plan_for_stop(&session, "end_turn").is_none(),
             "finished plan must not transition again"
         );
+        plan_run::end_run(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_continue_reattaches_stopped_unfinished_plan() {
+        let (dir, _guard) = plan_cfg("continue-reattach");
+        let session = plan_session("cont");
+        let first = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Still open", "in_progress"),
+            &mut |_| {},
+        );
+        let plan_id = current_plan(&session).unwrap().meta.plan_id.clone();
+        let stopped =
+            finalize_plan_for_stop(&session, "end_turn").expect("unfinished → stopped");
+        assert_eq!(stopped.meta.state, PlanState::Stopped);
+        assert_eq!(stopped.meta.plan_id, plan_id);
+        plan_run::end_run(&session);
+
+        let next = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        let next_id = next.run_id.clone();
+        plan_run::begin_run(&session, next);
+        prepare_user_turn(&session, true).unwrap();
+        let live = current_plan(&session).expect("reattached plan");
+        assert_eq!(live.meta.plan_id, plan_id);
+        assert_eq!(live.meta.state, PlanState::Active);
+        assert_eq!(live.meta.active_run_id, next_id);
+        assert_ne!(live.meta.active_run_id, first.run_id);
+        assert_eq!(chat_plan_for(&session).unwrap().meta.plan_id, plan_id);
+
+        todo_write(
+            &session,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}).to_string(),
+            &mut |_| {},
+        );
+        assert_eq!(current_plan(&session).unwrap().meta.plan_id, plan_id);
+        assert_eq!(todos_for(&session)[0].status, "completed");
+        plan_run::end_run(&session);
+
+        // A different conversation never sees this plan.
+        let other = plan_session("other-chat");
+        let _ = user_run(&other);
+        assert!(chat_plan_for(&other).is_none());
+        plan_run::end_run(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scope_unrelated_turn_retires_stopped_plan() {
+        let (dir, _guard) = plan_cfg("unrelated-retire");
+        let session = plan_session("retire-stop");
+        let _first = user_run(&session);
+        todo_write(
+            &session,
+            &todo_json("1", "Left open", "pending"),
+            &mut |_| {},
+        );
+        let plan_id = current_plan(&session).unwrap().meta.plan_id.clone();
+        assert_eq!(
+            finalize_plan_for_stop(&session, "end_turn")
+                .unwrap()
+                .meta
+                .state,
+            PlanState::Stopped
+        );
+        plan_run::end_run(&session);
+
+        let next = plan_run::PlanRunCtx::user(PlanTrigger::Composer);
+        plan_run::begin_run(&session, next);
+        prepare_user_turn(&session, false).unwrap();
+        assert!(
+            chat_plan_for(&session).is_none(),
+            "unrelated turn must retire the stopped plan from Chat"
+        );
+        let file = load_sidecar(&session);
+        let retired = file
+            .plans
+            .iter()
+            .find(|p| p.meta.plan_id == plan_id)
+            .expect("plan kept on disk");
+        assert_eq!(retired.meta.state, PlanState::Retired);
         plan_run::end_run(&session);
         let _ = std::fs::remove_dir_all(&dir);
     }

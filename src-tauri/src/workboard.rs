@@ -1184,13 +1184,14 @@ pub fn upsert_run_plan(
         new.status = status;
         new.rank = end_rank(cards, col);
         if waiting || stopped {
-            let mut checkpoint = nyx_core::Checkpoint::default();
-            checkpoint.blocker = if waiting {
-                "Waiting on you".into()
-            } else {
-                "Plan stopped".into()
-            };
-            new.checkpoint = Some(checkpoint);
+            new.checkpoint = Some(nyx_core::Checkpoint {
+                blocker: if waiting {
+                    "Waiting on you".into()
+                } else {
+                    "Plan stopped".into()
+                },
+                ..Default::default()
+            });
         }
         nyx_core::work_run::mirror_todo_rows(&mut new, todos, now);
         let id = new.id.clone();

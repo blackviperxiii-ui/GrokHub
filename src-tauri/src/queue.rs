@@ -529,14 +529,8 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
     let now_ms = nyx_core::now_ms();
     let needs_you = crate::helper_asks::needs_you(conversation_id);
     let working = crate::helper_asks::in_turn(conversation_id);
-    // Chat projection: only a user-origin visible plan; never Nyx/legacy/retired.
-    let chat_plan = nyx_agent::chat_plan_for(conversation_id).and_then(|plan| {
-        if plan.meta.state.hidden_on_load() {
-            None
-        } else {
-            Some(plan)
-        }
-    });
+    // Chat projection: only an active/waiting user plan; never Nyx/legacy/finished.
+    let chat_plan = nyx_agent::chat_projection(conversation_id);
     let plan_meta = chat_plan.as_ref().map(|p| p.meta.clone());
     let todo_rows = chat_plan
         .map(|p| p.todos)
