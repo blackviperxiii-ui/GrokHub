@@ -372,12 +372,16 @@ fn a_saved_project_keeps_its_paint_and_places_and_loses_its_old_slice() {
 fn turning_a_setting_off_takes_what_the_project_saved_of_it() {
     const HEIGHTS: &str = "Metadata/layer_heights_profile.txt";
     const CHANGES: &str = "Metadata/custom_gcode_per_layer.xml";
-    let saved = saved_project(&[[40.0, 50.0]], "", None);
-    let saved = repack(&saved, HEIGHTS, "object_id=1|0;0.2;10;0.1");
-    let saved = repack(&saved, CHANGES, "<custom_gcodes_per_layer/>");
-    let kept = |settings: serde_json::Value| {
+    let foreign = saved_project(&[[40.0, 50.0]], "", None);
+    let foreign = repack(&foreign, HEIGHTS, "object_id=1|0;0.2;10;0.1");
+    let foreign = repack(&foreign, CHANGES, "<custom_gcodes_per_layer/>");
+    let native_model = entry(&foreign, "3D/3dmodel.model")
+        .unwrap()
+        .replace("SomeSlicer-1.2", "OrcaSlicer-2.5.4");
+    let saved = repack(&foreign, "3D/3dmodel.model", &native_model);
+    let kept = |bytes: &[u8], settings: serde_json::Value| {
         let mut bench = Bench::new(&[HYPER], &[]);
-        bench.add("saved.3MF", &saved);
+        bench.add("saved.3MF", bytes);
         let settings = serde_json::from_value(settings).unwrap();
         bench.profiles.override_settings(&settings).unwrap();
         let project = job::project(&bench.job(), "OrcaSlicer-2.5.4").unwrap();
@@ -390,10 +394,11 @@ fn turning_a_setting_off_takes_what_the_project_saved_of_it() {
     };
     let model = "MODELS/saved.3MF".to_string();
     let job = "DIR/job.3mf".to_string();
-    assert_eq!(kept(json!({})), (true, true, model));
-    let even = kept(json!({"adaptiveLayers": false}));
+    assert_eq!(kept(&saved, json!({})), (true, true, model));
+    assert_eq!(kept(&foreign, json!({})), (true, true, job.clone()));
+    let even = kept(&saved, json!({"adaptiveLayers": false}));
     assert_eq!(even, (false, true, job.clone()));
-    let plain = kept(json!({"colorChanges": []}));
+    let plain = kept(&saved, json!({"colorChanges": []}));
     assert_eq!(plain, (true, false, job));
 }
 
@@ -1670,4 +1675,530 @@ fn a_four_color_banded_job_hands_orcaslicer_its_heights() {
             {"print_z": 15.0, "type": "ToolChange", "extruder": 4, "color": "", "extra": ""},
         ]})
     );
+}
+
+#[test]
+fn packing_a_sliced_project_replaces_old_gcode_instead_of_duplicating_it() {
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    let project = saved_project(&[[0.0, 0.0]], "", None);
+    let scratch = Scratch::new().unwrap();
+    let from = scratch.0.join("gcode");
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("plate_1.gcode"), b"G1 X9 ; fresh slice\n").unwrap();
+    let output = scratch.0.join("out.gcode.3mf");
+    pack::pack(&project, &from, &profiles(K2, 1), &output).unwrap();
+
+    let bytes = fs::read(&output).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        names.push(archive.by_index(i).unwrap().name().unwrap().to_string());
+    }
+    let unique: BTreeSet<_> = names.iter().cloned().collect();
+    assert_eq!(names.len(), unique.len(), "duplicate zip names: {names:?}");
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case("Metadata/plate_1.gcode"))
+            .count(),
+        1
+    );
+    let gcode = entry(&bytes, "Metadata/plate_1.gcode").unwrap();
+    assert!(gcode.contains("fresh slice"), "{gcode}");
+    assert!(!gcode.contains("an old slice"), "{gcode}");
+    let info = entry(&bytes, "Metadata/slice_info.config").unwrap();
+    assert!(info.contains("<plate>"), "{info}");
+    assert_ne!(info, "<config/>");
+    let leftovers: Vec<_> = fs::read_dir(&scratch.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}
+
+/// Build a valid 3MF fixture like Creality Print 7.3.4's `Knife 2.3mf`.
+fn creality_knife_3mf(cut_distance: &str, multicolor_gcode: bool) -> Vec<u8> {
+    use std::io::Write;
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>"#;
+    let base = saved_project(&[[130.0, 130.0]], "", None);
+    let model = entry(&base, "3D/3dmodel.model")
+        .unwrap()
+        .replace("SomeSlicer-1.2", "Creality_Print-V7.3.4.6465");
+    let start_gcode = if multicolor_gcode {
+        "G28\nM190 S50\nM109 S220\n{if multicolor_method}G1 X10{endif}\n"
+    } else {
+        "G28\nM190 S50\nM109 S220\n"
+    };
+    let project_cfg = json!({
+        "from": "project",
+        "printer_settings_id": "Creality K2 0.4 nozzle",
+        "print_settings_id": "0.20mm Standard @Creality K2 0.4 nozzle",
+        "filament_settings_id": ["Generic PLA @Creality K2-all"],
+        "retraction_distances_when_cut": [cut_distance],
+        "filament_map_mode": "AutoForSaving",
+        "curr_bed_type": "Epoxy Resin Plate",
+        "flush_into_skeleton": "1",
+        "machine_start_gcode": start_gcode,
+    });
+    let model_cfg = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <object id="1">
+    <metadata key="name" value="Knife"/>
+    <metadata key="extruder" value="1"/>
+    <metadata type="object" key="wall_loops" value="5"/>
+    <part id="1" subtype="normal_part">
+      <metadata key="name" value="Knife_part"/>
+    </part>
+  </object>
+  <plate>
+    <metadata key="plater_id" value="1"/>
+    <metadata key="plater_name" value=""/>
+    <metadata key="locked" value="false"/>
+    <model_instance>
+      <metadata key="object_id" value="1"/>
+      <metadata key="instance_id" value="0"/>
+    </model_instance>
+  </plate>
+</config>"#;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, body) in [
+        ("[Content_Types].xml", content_types.to_string()),
+        ("_rels/.rels", RELS.to_string()),
+        ("3D/3dmodel.model", model),
+        (
+            "Metadata/project_settings.config",
+            serde_json::to_string_pretty(&project_cfg).unwrap(),
+        ),
+        ("Metadata/creality.config", "<creality/>".to_string()),
+        ("Metadata/model_settings.config", model_cfg.to_string()),
+    ] {
+        zip.start_file(name, opts).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn sanitizer_clamps_cut_distances_applies_enum_fallbacks_and_drops_unknown_keys() {
+    for (input, want, changed) in [("30", "18", true), ("28", "18", true), ("18", "18", false)] {
+        let mut map = serde_json::Map::new();
+        map.insert("retraction_distances_when_cut".into(), json!([input]));
+        map.insert(
+            "change_filament_gcode".into(),
+            json!("G1 E-{retraction_distances_when_cut[previous_extruder]}"),
+        );
+        let mut repairs = Vec::new();
+        let did_change =
+            sanitize::sanitize_map(EngineId::OrcaSlicer, &mut map, false, &mut repairs);
+        assert_eq!(did_change, changed, "input={input}");
+        assert_eq!(map["retraction_distances_when_cut"], json!([want]));
+        if changed {
+            assert_eq!(
+                map["change_filament_gcode"],
+                json!(format!("G1 E-{{{input}}}"))
+            );
+            assert_eq!(repairs.len(), 1);
+            assert_eq!(
+                sanitize::format_repair_note(&repairs).as_deref(),
+                Some(
+                    format!(
+                        "Adjusted 1 setting for the slicer: retraction distance when cut {input} → 18 mm"
+                    )
+                    .as_str()
+                )
+            );
+        } else {
+            assert!(repairs.is_empty());
+            assert_eq!(sanitize::format_repair_note(&repairs), None);
+        }
+    }
+
+    // Multi-extruder profile with distinct per-extruder cut distances keeps each
+    // extruder's configured distance in `change_filament_gcode` rather than
+    // collapsing every slot to the first out-of-range value.
+    let mut multi = serde_json::Map::new();
+    multi.insert("retraction_distances_when_cut".into(), json!(["12", "30"]));
+    multi.insert(
+        "change_filament_gcode".into(),
+        json!("G1 E-{retraction_distances_when_cut[previous_extruder]}\nM8200 R E-[retraction_distances_when_cut[previous_extruder]]"),
+    );
+    let mut multi_repairs = Vec::new();
+    assert!(sanitize::sanitize_map(
+        EngineId::OrcaSlicer,
+        &mut multi,
+        false,
+        &mut multi_repairs
+    ));
+    assert_eq!(multi["retraction_distances_when_cut"], json!(["12", "18"]));
+    assert_eq!(
+        multi["change_filament_gcode"],
+        json!("G1 E-{(previous_extruder == 0 ? 12 : 30)}\nM8200 R E-{(previous_extruder == 0 ? 12 : 30)}")
+    );
+    assert_eq!(
+        sanitize::format_repair_note(&multi_repairs).as_deref(),
+        Some("Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm")
+    );
+
+    let mut map = serde_json::Map::new();
+    map.insert("filament_map_mode".into(), json!("AutoForSaving"));
+    map.insert("curr_bed_type".into(), json!("Epoxy Resin Plate"));
+    map.insert("flush_into_skeleton".into(), json!("1"));
+    map.insert("renamed_from".into(), json!("Old Preset"));
+    let mut repairs = Vec::new();
+    assert!(sanitize::sanitize_map(
+        EngineId::OrcaSlicer,
+        &mut map,
+        true,
+        &mut repairs
+    ));
+    assert_eq!(map["filament_map_mode"], json!("Auto For Flush"));
+    assert_eq!(map["curr_bed_type"], json!("High Temp Plate"));
+    assert!(!map.contains_key("flush_into_skeleton"));
+    assert!(!map.contains_key("renamed_from"));
+    let keys: Vec<&str> = repairs.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["flush_into_skeleton", "filament_map_mode", "curr_bed_type"]
+    );
+}
+
+#[test]
+fn passthrough_and_foreign_3mfs_are_both_sanitized_without_touching_originals() {
+    // 1. Foreign Creality Print 7.3.4 3MF rebuilds via project(), stripping creality.config
+    // and foreign custom G-code while keeping geometry, plates and per-object overrides.
+    let knife = creality_knife_3mf("30", true);
+    let mut bench = Bench::new(&[HYPER], &[]);
+    bench.add("Knife 2.3mf", &knife);
+    let dir = bench.scratch.0.join("job-foreign");
+    fs::create_dir_all(&dir).unwrap();
+    let plan = adapter(EngineId::OrcaSlicer)
+        .plan(&bench.job(), Path::new("engine"), &dir)
+        .unwrap();
+    assert_eq!(fs::read(&bench.models[0].path).unwrap(), knife);
+    let rebuilt = fs::read(dir.join("job.3mf")).unwrap();
+    assert_eq!(entry(&rebuilt, "Metadata/creality.config"), None);
+    let model = entry(&rebuilt, "3D/3dmodel.model").unwrap();
+    assert!(model.contains(r#"<metadata name="Application">OrcaSlicer-2.5.4</metadata>"#));
+    let parts = entry(&rebuilt, "Metadata/model_settings.config").unwrap();
+    assert!(parts.contains(r#"key="wall_loops" value="5""#), "{parts}");
+    let settings: serde_json::Value =
+        serde_json::from_str(&entry(&rebuilt, "Metadata/project_settings.config").unwrap())
+            .unwrap();
+    assert!(!settings["machine_start_gcode"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("multicolor_method"));
+    assert!(plan
+        .repairs
+        .iter()
+        .any(|r| r.key == "retraction_distances_when_cut"
+            && r.old_value == "30"
+            && r.new_value == "18 mm"));
+
+    // 2. Native OrcaSlicer 3MF on pass-through path with embedded 30 + AutoForSaving
+    // writes a sanitized copy in `dir` and leaves the user's file untouched.
+    let mut native = creality_knife_3mf("30", false);
+    let orca_model = entry(&native, "3D/3dmodel.model")
+        .unwrap()
+        .replace("Creality_Print-V7.3.4.6465", "OrcaSlicer-2.5.4");
+    native = repack(&native, "3D/3dmodel.model", &orca_model);
+    // Remove creality.config so it is a pure native OrcaSlicer 3MF.
+    let clean_native = {
+        use std::io::Write;
+        let mut src = zip::ZipArchive::new(std::io::Cursor::new(&native)).unwrap();
+        let mut dst = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..src.len() {
+            let f = src.by_index_raw(i).unwrap();
+            if f.name().unwrap() != "Metadata/creality.config" {
+                dst.raw_copy_file(f).unwrap();
+            }
+        }
+        let _ = Write::flush(&mut dst);
+        dst.finish().unwrap().into_inner()
+    };
+    let mut bench2 = Bench::new(&[HYPER], &[]);
+    bench2.add("native.3mf", &clean_native);
+    let dir2 = bench2.scratch.0.join("job-native");
+    fs::create_dir_all(&dir2).unwrap();
+    let plan2 = adapter(EngineId::OrcaSlicer)
+        .plan(&bench2.job(), Path::new("engine"), &dir2)
+        .unwrap();
+    assert_eq!(fs::read(&bench2.models[0].path).unwrap(), clean_native);
+    let copy = fs::read(dir2.join("sanitized-0.3mf")).unwrap();
+    let copy_cfg: serde_json::Value =
+        serde_json::from_str(&entry(&copy, "Metadata/project_settings.config").unwrap()).unwrap();
+    assert_eq!(copy_cfg["retraction_distances_when_cut"], json!(["18"]));
+    assert_eq!(copy_cfg["filament_map_mode"], json!("Auto For Flush"));
+    assert!(plan2
+        .repairs
+        .iter()
+        .any(|r| r.key == "retraction_distances_when_cut"));
+}
+
+#[test]
+fn error_parser_and_last_words_keep_param_and_custom_gcode_detail_lines() {
+    let windows_out = "Slic3r::CLI::run found error, exit\nParam values in 3mf/config error:\nretraction_distances_when_cut: 30 not in range [10, 18]\n";
+    let words = run::last_words(windows_out).unwrap();
+    assert!(
+        words.contains("retraction_distances_when_cut: 30 not in range [10, 18]"),
+        "{words}"
+    );
+    let why = run::reason(windows_out).unwrap();
+    assert!(
+        why.contains("retraction_distances_when_cut: 30 not in range [10, 18]"),
+        "{why}"
+    );
+
+    let linux_out = "warning: /home/user/Knife 2.3mf: value \"AutoForSaving\" for filament_map_mode is not valid, using \"Auto For Flush\" instead\nParam values in 3mf/config error: \nretraction_distances_when_cut: 30 not in range [10, 18]\nrun found error, return -18, exit...\n";
+    let issues = sanitize::parse_slicer_issues(linux_out);
+    assert_eq!(
+        issues,
+        vec![
+            sanitize::SlicerIssue::InvalidValue {
+                key: "filament_map_mode".into(),
+                value: "AutoForSaving".into(),
+                fallback: Some("Auto For Flush".into()),
+                is_warning: true,
+            },
+            sanitize::SlicerIssue::OutOfRange {
+                key: "retraction_distances_when_cut".into(),
+                value: "30".into(),
+                min: 10.0,
+                max: 18.0,
+            },
+        ]
+    );
+    let readable = sanitize::format_readable_error(
+        "OrcaSlicer",
+        &SliceError::Failed {
+            detail: words.clone(),
+        },
+        Some(linux_out),
+    );
+    assert_eq!(
+        readable,
+        "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm."
+    );
+
+    let gcode_out = "Failed to generate G-code for invalid custom G-code.\n\nmachine_start_gcode Parsing error at line 4: Not a variable name\n{if multicolor_method}G1 X10{endif}\n    ^\n\nPlease check the custom G-code or use the default custom G-code.\nrun found error, return -100, exit...\n";
+    let gcode_words = run::last_words(gcode_out).unwrap();
+    assert!(
+        gcode_words.contains("machine_start_gcode Parsing error at line 4: Not a variable name"),
+        "{gcode_words}"
+    );
+    assert!(
+        gcode_words.contains("{if multicolor_method}G1 X10{endif}"),
+        "{gcode_words}"
+    );
+    let gcode_readable = sanitize::format_readable_error(
+        "OrcaSlicer",
+        &SliceError::Failed {
+            detail: gcode_words,
+        },
+        Some(gcode_out),
+    );
+    assert_eq!(
+        gcode_readable,
+        "The slicer rejected custom G-code in 'Machine start G-code' at line 4: Not a variable name — {if multicolor_method}G1 X10{endif}."
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validation_failure_retries_at_most_once_and_preserves_full_details_when_unrepairable() {
+    use std::os::unix::fs::PermissionsExt;
+    let screen = Screen {
+        present: true,
+        xvfb: None,
+    };
+
+    // 1. Retry succeeds on the second call once `wall_loops` is clamped into [1, 20].
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench
+        .profiles
+        .process
+        .insert("wall_loops".into(), json!("99"));
+    let calls = bench.scratch.0.join("calls");
+    let program = bench.scratch.0.join("orca-retry-ok");
+    let script = format!(
+        r##"#!/usr/bin/env python3
+import json, pathlib, sys, zipfile
+calls = pathlib.Path({calls:?})
+n = int(calls.read_text()) + 1 if calls.exists() else 1
+calls.write_text(str(n))
+args = sys.argv[1:]
+settings = args[args.index("--load-settings") + 1].split(";")
+proc = json.loads(pathlib.Path(settings[1]).read_text())
+if int(proc["wall_loops"]) > 20:
+    sys.stderr.write("Param values in 3mf/config error:\nwall_loops: " + str(proc["wall_loops"]) + " not in range [1, 20]\n")
+    sys.stdout.write("Slic3r::CLI::run found error, exit\n")
+    sys.exit(238)
+out_dir = pathlib.Path(args[args.index("--outputdir") + 1])
+out_file = out_dir / args[args.index("--export-3mf") + 1]
+with zipfile.ZipFile(out_file, "w") as z:
+    z.writestr("Metadata/plate_1.gcode", "; total layer number: 10\nG1 X1 E1\n")
+    z.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="120"/><metadata key="weight" value="2.50"/><filament id="1" type="PLA" color="#F2754E" used_m="0.80" used_g="2.50"/></plate></config>')
+"##
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let done = slice_on_detailed(
+        &screen,
+        EngineId::OrcaSlicer,
+        &program,
+        &bench.job(),
+        &bench.scratch.0.join("job-ok"),
+        &bench.scratch.0.join("done.gcode.3mf"),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "2");
+    assert_eq!(done.plates.len(), 1);
+    assert_eq!(
+        done.repair_note.as_deref(),
+        Some("Adjusted 1 setting for the slicer: walls 99 → 20")
+    );
+
+    // 2. Unrepairable parameter failure retries once (2 total runs, never loops)
+    // and surfaces readable error + full raw stderr.
+    let calls_fail = bench.scratch.0.join("calls-fail");
+    let program_fail = bench.scratch.0.join("orca-retry-fail");
+    let fail_script = format!(
+        r#"#!/usr/bin/env python3
+import pathlib, sys
+calls = pathlib.Path({calls_fail:?})
+n = int(calls.read_text()) + 1 if calls.exists() else 1
+calls.write_text(str(n))
+sys.stderr.write("Param values in 3mf/config error:\nretraction_distances_when_cut: 30 not in range [10, 18]\n")
+sys.stdout.write("Slic3r::CLI::run found error, exit\n")
+sys.exit(238)
+"#
+    );
+    fs::write(&program_fail, fail_script).unwrap();
+    fs::set_permissions(&program_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    let failed = slice_on_detailed(
+        &screen,
+        EngineId::OrcaSlicer,
+        &program_fail,
+        &bench.job(),
+        &bench.scratch.0.join("job-fail"),
+        &bench.scratch.0.join("never.gcode.3mf"),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(fs::read_to_string(&calls_fail).unwrap(), "2");
+    assert_eq!(
+        failed.readable("OrcaSlicer"),
+        "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm."
+    );
+    let raw = failed.raw_output.unwrap();
+    assert!(raw.contains("Param values in 3mf/config error:"), "{raw}");
+    assert!(
+        raw.contains("retraction_distances_when_cut: 30 not in range [10, 18]"),
+        "{raw}"
+    );
+}
+
+/// Real OrcaSlicer 2.5.4 CLI integration test on a Creality Print 7.3.4 K2 0.4
+/// 3MF with `retraction_distances_when_cut = 30`, `filament_map_mode = AutoForSaving`,
+/// and `{if multicolor_method}` custom G-code. Runs automatically whenever
+/// `NYX_TEST_ORCA_BIN` is set or OrcaSlicer is installed on the host.
+#[test]
+fn orcaslicer_cli_slices_creality_print_73_3mf_with_multicolor_gcode_and_cut_30() {
+    let Some(program) = std::env::var_os("NYX_TEST_ORCA_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let host = crate::print3d::engines::detect::Host::current()?;
+            let cfg = crate::paths::config_dir();
+            crate::print3d::engines::resolve(&cfg, &host, EngineId::OrcaSlicer).map(|r| r.path)
+        })
+    else {
+        return;
+    };
+
+    for machine in ["Creality K2 0.4 nozzle", K2] {
+        let scratch = Scratch::new().unwrap();
+        let knife_bytes = creality_knife_3mf("30", true);
+        let model_path = scratch.0.join("Knife 2.3mf");
+        fs::write(&model_path, &knife_bytes).unwrap();
+        let resolved = profiles(machine, 1);
+        let job = SliceJob {
+            models: vec![JobModel {
+                path: model_path.clone(),
+                filament: None,
+                transform: None,
+            }],
+            profiles: &resolved,
+            plate: 0,
+            arrange: None,
+            orient: false,
+            timeout: Duration::from_secs(180),
+        };
+        let out = scratch.0.join("Knife 2-sliced.gcode.3mf");
+        let outcome = slice_detailed(
+            EngineId::OrcaSlicer,
+            &program,
+            &job,
+            &scratch.0.join("job"),
+            &out,
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap_or_else(|f| {
+            panic!(
+                "{machine}: {} ({:?})",
+                f.readable("OrcaSlicer"),
+                f.raw_output
+            )
+        });
+
+        assert_eq!(fs::read(&model_path).unwrap(), knife_bytes);
+        assert_eq!(outcome.plates.len(), 1);
+        assert!(outcome.plates[0].layers.unwrap_or(0) >= 40);
+        assert!(outcome.plates[0].prediction_s.unwrap_or(0.0) > 10.0);
+        assert!(outcome
+            .repairs
+            .iter()
+            .any(|r| r.key == "retraction_distances_when_cut"
+                && r.old_value == "30"
+                && r.new_value == "18 mm"));
+        assert!(outcome
+            .repair_note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("retraction distance when cut 30 → 18 mm"));
+
+        let sliced_bytes = fs::read(&out).unwrap();
+        let gcode = entry(&sliced_bytes, "Metadata/plate_1.gcode").unwrap();
+        assert!(!gcode.contains("multicolor_method"));
+        let layer2 = gcode.split(";LAYER_CHANGE").nth(2).unwrap_or_default();
+        let inner = layer2
+            .split(";TYPE:Inner wall")
+            .nth(1)
+            .and_then(|s| s.split(";TYPE:").next())
+            .unwrap_or_default();
+        let inner_extrusions = inner
+            .lines()
+            .filter(|l| l.starts_with("G1 ") && l.contains(" E"))
+            .count();
+        assert_eq!(
+            inner_extrusions, 16,
+            "{machine}: per-object wall_loops=5 override should produce 4 inner wall loops (16 moves)"
+        );
+    }
 }

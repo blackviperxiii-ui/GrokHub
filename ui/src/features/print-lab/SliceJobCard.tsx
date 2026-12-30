@@ -1,5 +1,6 @@
 import { duration } from "./duration";
 import type { SliceJob } from "./sliceApi";
+import { SlicerErrorDetails } from "./StudioFlow";
 
 function grams(value: number | null): string {
   return value === null ? "Unknown" : `${value.toFixed(1)} g`;
@@ -20,7 +21,14 @@ export function SliceJobCard({ job, stopping, onStop }: {
   stopping: boolean;
   onStop: (id: number) => void;
 }) {
-  if (job.state === "failed") return <p role="alert">Couldn't slice {job.model}: {job.error}</p>;
+  if (job.state === "failed") {
+    return (
+      <div className="slice-job-failed">
+        <p role="alert">Couldn&apos;t slice {job.model}: {job.error}</p>
+        {job.details && <SlicerErrorDetails details={job.details} />}
+      </div>
+    );
+  }
   if (job.state === "stopped") return <p role="status">Stopped slicing {job.model}. Nothing was saved.</p>;
   if (job.state === "running") {
     return (
@@ -40,6 +48,7 @@ export function SliceJobCard({ job, stopping, onStop }: {
   return (
     <section className="slice-job" aria-label="Slice estimate">
       <p role="status">Saved {job.saved} with {job.slicer}. The original {job.model} is unchanged.</p>
+      {job.repairNote && <p className="slice-note">{job.repairNote}</p>}
       <p>Print time: {job.predictionS === null ? "unknown" : duration(job.predictionS)}</p>
       {job.layers.length === 1 && <p>Layers: {job.layers[0]}</p>}
       {job.layers.length > 1 && <p>Layers on each plate: {job.layers.join(", ")}</p>}

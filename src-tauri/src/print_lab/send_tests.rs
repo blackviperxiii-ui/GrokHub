@@ -74,8 +74,17 @@ const SAMPLE_GCODE: &[u8] = b"\
 ; filament used [g] = 10.0, 15.0\n\
 T0\nG1 X10 Y10\nT1\nG1 X20 Y20\n";
 
+/// Four filaments, of which only the second and fourth print.
+const SPARSE_GCODE: &[u8] = b"\
+; filament_type = PLA;PETG;PLA;PLA\n\
+; filament_colour = #FF0000;#00FF00;#FFFFFF;#0000FF\n\
+; filament used [g] = 0.0, 15.0, 0.0, 10.0\n\
+T1\nG1 X10 Y10\nT3\nG1 X20 Y20\n";
+
 struct MockK2 {
     ports: Ports,
+    /// What the printer reports about itself on `:9999`.
+    state: Arc<Mutex<Map<String, Value>>>,
     heard: Arc<Mutex<Vec<String>>>,
     uploads: Arc<Mutex<Vec<(String, usize)>>>,
 }
@@ -192,12 +201,15 @@ impl MockK2 {
                         .and_then(|s| s.split('"').next())
                         .unwrap_or("bird.gcode")
                         .to_string();
-                    mr_uploads
-                        .lock()
-                        .unwrap()
-                        .push((name.clone(), SAMPLE_GCODE.len()));
-                    *uploaded_size.lock().unwrap() = Some(SAMPLE_GCODE.len());
-                    json!({"result": {"item": {"path": name, "size": SAMPLE_GCODE.len()}}})
+                    let size = text
+                        .split("filename=\"")
+                        .nth(1)
+                        .and_then(|s| s.split("\r\n\r\n").nth(1))
+                        .and_then(|s| s.split("\r\n--").next())
+                        .map_or(0, str::len);
+                    mr_uploads.lock().unwrap().push((name.clone(), size));
+                    *uploaded_size.lock().unwrap() = Some(size);
+                    json!({"result": {"item": {"path": name, "size": size}}})
                 } else if url == "/server/info" {
                     json!({"result": {"klippy_state": "ready"}})
                 } else if url == "/server/files/roots" {
@@ -240,6 +252,7 @@ impl MockK2 {
                 halot: 1,
                 octoprint: 1,
             },
+            state,
             heard,
             uploads,
         }
@@ -492,5 +505,106 @@ fn a_print_without_a_readable_slot_for_every_filament_sends_nothing() {
     assert!(
         unread.contains("left over from the spool before"),
         "{unread}"
+    );
+}
+
+/// Ask for a print with no slots chosen, so preflight picks them.
+fn prepare_auto(
+    dir: &TempDir,
+    file: &str,
+    printer: &str,
+    use_spool_holder: bool,
+) -> Result<SendApprovalCard, String> {
+    prepare_print_with_pace(
+        &dir.0,
+        SendPrepareRequest {
+            file: file.into(),
+            printer: printer.into(),
+            mappings: Vec::new(),
+            use_spool_holder,
+            skip_self_test: false,
+            waste: WasteReduction::default(),
+        },
+    )
+}
+
+#[test]
+fn a_printer_that_is_not_ready_is_refused_before_anything_is_uploaded() {
+    let refused = |report: Value, use_spool_holder| {
+        let dir = TempDir::new("not-ready");
+        let mock = MockK2::start(json!({"T0": "T1A", "T1": "T1B"}));
+        mock.save_in_fleet(&dir.0);
+        dir.write_file("bird.gcode", SAMPLE_GCODE);
+        let Value::Object(report) = report else {
+            unreachable!()
+        };
+        mock.state.lock().unwrap().extend(report);
+        let why = prepare_auto(&dir, "bird.gcode", "K2 Plus", use_spool_holder).unwrap_err();
+        assert_eq!(mock.uploads.lock().unwrap().len(), 0);
+        assert_eq!(mock.count("set "), 0);
+        why
+    };
+    for use_spool_holder in [false, true] {
+        assert_eq!(
+            refused(json!({"state": 1}), use_spool_holder),
+            "K2 Plus is printing, so nothing was uploaded."
+        );
+        assert_eq!(
+            refused(json!({"state": 5}), use_spool_holder),
+            "K2 Plus is paused, so nothing was uploaded."
+        );
+        assert_eq!(
+            refused(json!({"withSelfTest": 50}), use_spool_holder),
+            "K2 Plus is getting ready, so nothing was uploaded."
+        );
+        let fault = refused(
+            json!({"err": {"errcode": 2835, "key": 2835}}),
+            use_spool_holder,
+        );
+        assert!(
+            fault.starts_with("K2 Plus is reporting a fault, so nothing was uploaded."),
+            "{fault}"
+        );
+        assert!(fault.contains("CFS filament cutter fault"), "{fault}");
+    }
+}
+
+#[test]
+fn an_auto_mapped_job_keeps_the_tool_numbers_the_file_uses() {
+    let dir = TempDir::new("sparse");
+    let mock = MockK2::start(json!({"T1": "T1B", "T3": "T1D"}));
+    mock.save_in_fleet(&dir.0);
+    dir.write_file("sparse.gcode", SPARSE_GCODE);
+
+    let card = prepare_auto(&dir, "sparse.gcode", "K2 Plus", false).unwrap();
+    assert!(card.can_start, "{card:?}");
+    let mappings: Vec<(u8, &str, &str)> = card
+        .mappings
+        .iter()
+        .map(|m| (m.tool, m.tool_id.as_str(), m.slot_label.as_str()))
+        .collect();
+    assert_eq!(mappings, [(1, "T1B", "A2"), (3, "T1D", "A4")]);
+    assert_eq!(mock.uploads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_printer_is_found_by_name_in_any_case() {
+    let dir = TempDir::new("name-case");
+    let mock = MockK2::start(json!({"T0": "T1A", "T1": "T1B"}));
+    mock.save_in_fleet(&dir.0);
+
+    let (name, target) = target_for(&dir.0, "k2 pLUS").unwrap();
+    assert_eq!(name, "K2 Plus");
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        target.link,
+        Link::Lan {
+            ip,
+            ports: mock.ports
+        }
+    );
+    assert_eq!(
+        target_for(&dir.0, "K2 Plu").unwrap_err(),
+        "Unknown printer: K2 Plu"
     );
 }

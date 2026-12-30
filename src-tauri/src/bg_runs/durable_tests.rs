@@ -428,3 +428,79 @@ fn finishing_a_workboard_resume_starts_the_queued_inbox_run() {
     wait_until(|| !super::any_live());
     super::clear_for_test();
 }
+
+/// Answers nothing until it is cancelled.
+#[cfg(desktop)]
+struct Hangs;
+
+#[cfg(desktop)]
+impl ModelClient for Hangs {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        cancel: &CancelToken,
+        _sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(ClientError::Cancelled)
+    }
+}
+
+#[cfg(desktop)]
+#[test]
+fn halt_stops_running_queued_resumed_and_job_runs() {
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("halt"), Dir::new("halt-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    super::start(
+        cfg.0.clone(),
+        Arc::new(Hangs),
+        "grok-4.7".into(),
+        ws.0.clone(),
+        "read the harbor log",
+        false,
+        RunOrigin::Window,
+    )
+    .unwrap();
+    let running = store.list().unwrap()[0].id;
+    let job = super::start_job("Slice boat", |cancel| {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("cancelled".into())
+    })
+    .unwrap();
+    let resumed = crate::run_resume::hold_for_test(&cfg.0, "halt-card");
+    let queued = seed(&store, "shell-halt", "find the ferry time", &ws);
+    store
+        .update(queued, |r| {
+            r.status = Status::Queued;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(super::live_count(), 2);
+    assert!(!crate::run_resume::stop_asked_for_test("halt-card"));
+
+    let (busy, _) = crate::halt_work(&cfg.0, &Mutex::new(std::collections::HashMap::new()));
+
+    assert_eq!(busy, Vec::<String>::new());
+    assert!(crate::run_resume::stop_asked_for_test("halt-card"));
+    // Queued work is over at once; nothing starts it as the slots free up.
+    assert_eq!(store.get(queued).unwrap().status, Status::Stopped);
+    wait_until(|| !super::any_live());
+    let ended = store.get(running).unwrap();
+    assert_eq!(
+        (ended.status, ended.stop_requested),
+        (Status::Stopped, true)
+    );
+    assert_eq!(super::job_phase(job.id()), Some(super::BgJobPhase::Stopped));
+    assert_eq!(store.get(queued).unwrap().status, Status::Stopped);
+    drop(resumed);
+    super::clear_for_test();
+}

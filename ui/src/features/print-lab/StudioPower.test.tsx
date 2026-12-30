@@ -277,6 +277,69 @@ describe("the one-click run", () => {
     expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
     expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
   });
+
+  it("shows the inline repair note when Prepare to print sanitized incompatible 3MF settings, and dismisses cleanly", async () => {
+    const repairNote = "Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm";
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalled());
+    act(() => progress({
+      ...DONE,
+      repairNote,
+      repairs: [{
+        key: "retraction_distances_when_cut",
+        label: "Retraction distance when cut",
+        oldValue: "30",
+        newValue: "18 mm",
+        reason: "clamped to slicer CLI range [10..18]",
+      }],
+    }));
+    const card = await screen.findByRole("group", { name: "Approve print start" });
+    expect(card).toBeVisible();
+    expect(stage().getByText(repairNote)).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+
+    await user.click(stage().getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+  });
+
+  it("shows the readable slicer error with expandable Details and Copy when repair is not possible", async () => {
+    const rawStderr = [
+      'warning: /home/user/Knife 2.3mf: value "AutoForSaving" for filament_map_mode is not valid, using "Auto For Flush" instead',
+      "Param values in 3mf/config error:",
+      "retraction_distances_when_cut: 30 not in range [10, 18]",
+    ].join("\n");
+    const { user, go } = await open();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+
+    act(() => progress({
+      id: 4,
+      model: "Knife 2.3mf",
+      state: "failed",
+      error: "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+      details: rawStderr,
+    }));
+
+    expect(await stage().findByRole("alert")).toHaveTextContent(
+      "Stopped before the print. The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+    );
+    expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await user.click(stage().getByText("Details"));
+    const log = stage().getByRole("region", { name: "Raw slicer output" });
+    expect(log).toHaveTextContent("retraction_distances_when_cut: 30 not in range [10, 18]");
+
+    await user.click(stage().getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith(rawStderr);
+    expect(await stage().findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await user.click(stage().getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+  });
 });
 
 describe("the Auto-Tune card while the app measures", () => {
@@ -494,6 +557,46 @@ describe("the stopped strip", () => {
     expect(screen.getByLabelText("Full error text").textContent).toBe(line);
   });
 
+  it("copies the reason and the slicer's raw output together, and keeps the raw output's own Copy and the repair note", async () => {
+    const raw = "Param values in 3mf/config error:\nretraction_distances_when_cut: 30 not in range [10, 18]";
+    const reason = "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.";
+    const on = { onCancel: vi.fn(), onRetry: vi.fn(), onDismiss: vi.fn() };
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    render(<StudioFlow flow={{ kind: "stopped", id: 1, reason, details: raw, repairNote: "Adjusted 1 setting for the slicer." }} percent={null} {...on} />);
+    expect(screen.getByRole("alert").textContent).toBe(`Stopped before the print. ${reason}`);
+    expect(screen.getByText("Adjusted 1 setting for the slicer.")).toBeVisible();
+    // A short reason has nothing to unfold. The raw output has its own fold.
+    expect(screen.queryByText("Full error")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Copy error" }));
+    expect(writeText).toHaveBeenLastCalledWith(`${reason}\n\n${raw}`);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await user.click(screen.getByText("Details"));
+    expect(screen.getByRole("region", { name: "Raw slicer output" }).textContent).toBe(raw);
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenLastCalledWith(raw);
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(on.onRetry).toHaveBeenCalledTimes(1);
+    expect(on.onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("shows a long reason and the raw output as one text under one fold", async () => {
+    const reason = `The slicer stopped. ${"x".repeat(200)}`;
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    render(<StudioFlow flow={{ kind: "stopped", id: 1, reason, details: "raw line 1\nraw line 2" }} percent={null}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getAllByRole("group")).toHaveLength(1);
+    expect(screen.queryByText("Details")).toBeNull();
+    await user.click(screen.getByText("Full error"));
+    expect(screen.getByLabelText("Full error text").textContent).toBe(`${reason}\n\nraw line 1\nraw line 2`);
+    await user.click(screen.getByRole("button", { name: "Copy error" }));
+    expect(writeText).toHaveBeenLastCalledWith(`${reason}\n\nraw line 1\nraw line 2`);
+  });
+
   it("takes the first line that says something as the line in view", () => {
     expect(headline("\n\n   Error: bed too small   \nat slicer.cpp:42\n")).toBe("Error: bed too small");
     expect(headline("short")).toBe("short");
@@ -550,7 +653,10 @@ describe("the layout for the room", () => {
     expect(studioLayout(1920)).toBe("wide");
     // A narrow or tablet window is one column.
     expect(studioLayout(900)).toBe("stacked");
-    expect([1079, 1080, 1899, 1900].map(studioLayout)).toEqual(["stacked", "rail", "rail", "wide"]);
+    expect([1079, 1080, 1899, 1900].map((width) => studioLayout(width))).toEqual(["stacked", "rail", "rail", "wide"]);
+    // A laptop keeps the two panes at 768 px tall, and a window too short for them stacks at any width.
+    expect(studioLayout(1140, 708)).toBe("rail");
+    expect(studioLayout(1140, 679)).toBe("stacked");
   });
 
   it("follows the Print Lab page as its window is resized, and stops when it closes", () => {

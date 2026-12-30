@@ -49,6 +49,17 @@
   margin: 0;
 }
 
+.slice-job-failed {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slice-job-failed > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .slice-note {
   color: var(--muted);
   font-size: var(--font-caption);

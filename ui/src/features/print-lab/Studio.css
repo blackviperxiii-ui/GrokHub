@@ -360,6 +360,7 @@
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
 }
 
 /* The pill sits on its own line, and the words under it keep their place. */
@@ -606,7 +607,7 @@ button.setting-revert {
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .print-lab-body {
   flex: 1 1 0;
   grid-template-rows: minmax(0, 1fr);
-  min-height: 560px;
+  min-height: 0;
   align-items: stretch;
 }
 
@@ -633,6 +634,15 @@ button.setting-revert {
 
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) :is(.studio-plate, .studio-plate > .slice-plate, .studio-layers) {
   flex: 1 1 0;
+}
+
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-canvas {
+  overflow: hidden;
+}
+
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-plate {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-layers {
@@ -764,6 +774,7 @@ button.setting-revert {
 .studio-flow {
   display: grid;
   gap: var(--space-8);
+  min-width: 0;
   padding: var(--space-8) var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -828,14 +839,6 @@ button.setting-revert {
   min-width: 7.5em;
 }
 
-.studio-flow-more summary {
-  width: fit-content;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  font-size: var(--font-caption);
-  cursor: pointer;
-}
-
 /* All of a long error, wrapped to the strip. Past this height it scrolls by
    itself, so the strip never pushes the buttons under it off the window. Beside
    the canvas the height comes from the inspector, which leaves room for the
@@ -853,6 +856,99 @@ button.setting-revert {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+.studio-flow-note {
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+:is(.studio-flow-details, .studio-flow-more) {
+  min-width: 0;
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+:is(.studio-flow-details, .studio-flow-more) > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  cursor: pointer;
+  list-style: none;
+}
+
+:is(.studio-flow-details, .studio-flow-more) > summary::-webkit-details-marker {
+  display: none;
+}
+
+:is(.studio-flow-details, .studio-flow-more) > summary:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+:is(.studio-flow-details, .studio-flow-more) > summary::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+
+:is(.studio-flow-details, .studio-flow-more)[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.studio-flow-details-body {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  margin-top: var(--space-4);
+}
+
+.studio-flow-details-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.studio-flow-details pre {
+  min-width: 0;
+  max-height: min(180px, 28vh);
+  margin: 0;
+  padding: var(--space-8);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* In the strip the raw output gets the room the full error gets, less its own
+   heading row, so the main button stays on a short laptop. */
+.studio-foot .studio-flow-details pre {
+  max-height: min(180px, 28vh, max(4.5rem, 100cqh - 29rem));
 }
 
 .studio-foot > .studio-flow:has(~ div:not([hidden])) {

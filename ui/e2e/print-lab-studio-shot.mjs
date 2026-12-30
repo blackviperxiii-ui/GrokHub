@@ -72,15 +72,41 @@ const HOOK = `(() => {
       };
     }
     if (cmd === "print_lab_send_approve_print") window.__APPROVED__ = true;
-    if (cmd === "print_lab_slice_start" && (mode.prepare || mode.sliceFails)) {
+    if (cmd === "print_lab_slice_start" && (mode.prepare || mode.prepareFail || mode.sliceFails)) {
       window.__SLICED__ = (window.__SLICED__ || 8) + 1;
       return { id: window.__SLICED__, model: args.request.model, state: "running", percent: 42, message: "Slicing" };
     }
     if (cmd === "print_lab_slice_status" && window.__SLICED__) {
-      if (mode.sliceFails && !window.__SLICER_BACK__) return { id: window.__SLICED__, model: "cube.stl", state: "failed", error: mode.sliceFails };
+      if (mode.sliceFails && !window.__SLICER_BACK__) {
+        return { id: window.__SLICED__, model: "cube.stl", state: "failed", error: mode.sliceFails, ...(mode.raw ? { details: mode.sliceFails } : {}) };
+      }
+      if (mode.prepareFail) {
+        return {
+          id: window.__SLICED__,
+          model: "Knife 2.3mf",
+          state: "failed",
+          error: "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+          details: [
+            'warning: /home/user/Knife 2.3mf: value "AutoForSaving" for filament_map_mode is not valid, using "Auto For Flush" instead',
+            "Param values in 3mf/config error:",
+            "retraction_distances_when_cut: 30 not in range [10, 18]",
+            "Slic3r::CLI::run found error, exit",
+          ].join("\\n"),
+        };
+      }
       return {
         id: window.__SLICED__, model: "cube.stl", state: "done", slicer: "OrcaSlicer", saved: "cube.gcode", path: "/home/user/cube.gcode",
         predictionS: 3600, layers: [100], totalGrams: 31, cost: null, filaments: [], calibration: true,
+        ...(mode.repaired ? {
+          repairNote: "Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm",
+          repairs: [{
+            key: "retraction_distances_when_cut",
+            label: "Retraction distance when cut",
+            oldValue: "30",
+            newValue: "18 mm",
+            reason: "clamped to slicer CLI range [10..18]",
+          }],
+        } : {}),
       };
     }
     if (cmd === "print_lab_session_sync" && mode.bands) {
@@ -141,7 +167,7 @@ function audit(layout) {
   const page = document.querySelector(".page-shell.print-lab");
   if (page.dataset.studio !== layout) issues.push(`layout is ${page.dataset.studio}, not ${layout}`);
   for (const el of [document.documentElement, page, ...document.querySelectorAll(".studio, .studio *")]) {
-    if (!shown(el) || el.closest("table, .gcode-table-wrap, svg, canvas")) continue;
+    if (!shown(el) || el.classList.contains("sr-only") || el.closest("table, .gcode-table-wrap, svg, canvas, .sr-only")) continue;
     if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible" && !el.matches("input, select")) {
       issues.push(`${el.tagName}.${el.className} scrolls sideways: ${el.scrollWidth} > ${el.clientWidth}`);
     }
@@ -334,6 +360,15 @@ const STATES = [
       return el.scrollHeight - el.clientHeight - el.scrollTop < 2;
     }, null, { timeout: 3000 });
   } },
+  { name: "stopped-long-raw", mode: { sliceFails: LONG_ERROR, raw: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const strip = page.getByRole("region", { name: "Prepare to print" });
+    await strip.getByRole("button", { name: "Retry" }).waitFor();
+    // A long reason and the slicer's raw output unfold as one text, in one box.
+    await strip.locator("summary", { hasText: "Full error" }).click();
+    const shown = await strip.locator("pre").evaluateAll((all, whole) => ({ boxes: all.length, whole: all[0]?.textContent === whole + "\n\n" + whole }), LONG_ERROR);
+    if (shown.boxes !== 1 || !shown.whole) throw new Error(`the reason and the raw output are not one whole text: ${JSON.stringify(shown)}`);
+  } },
   { name: "stopped-retried", mode: { sliceFails: LONG_ERROR, sliced: true }, async go(page) {
     await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
     const strip = page.getByRole("region", { name: "Prepare to print" });
@@ -344,6 +379,23 @@ const STATES = [
     await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
     const { tunes, approved } = await page.evaluate(() => ({ tunes: window.__TUNES__, approved: window.__APPROVED__ === true }));
     if (tunes !== 2 || approved) throw new Error(`tuned ${tunes} times, approved: ${approved}`);
+  } },
+  { name: "prepared-repaired", mode: { prepare: true, sliced: true, repaired: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
+    const flow = page.getByRole("region", { name: "Prepare to print" });
+    await flow.getByText("Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm").waitFor();
+    await page.waitForTimeout(400);
+    const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
+    if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
+  } },
+  { name: "prepare-error-details", mode: { prepareFail: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const flow = page.getByRole("region", { name: "Prepare to print" });
+    await flow.getByText(/The slicer rejected 'Retraction distance when cut' = 30 mm/).waitFor({ timeout: 15_000 });
+    await flow.locator("summary", { hasText: "Details" }).click();
+    await flow.getByRole("region", { name: "Raw slicer output" }).getByText(/retraction_distances_when_cut: 30 not in range \[10, 18\]/).waitFor();
+    await page.waitForTimeout(300);
   } },
   { name: "chat", mode: { preparing: true }, async go(page) {
     const tab = page.locator(".studio-tabs").getByRole("tab", { name: "Chat" });

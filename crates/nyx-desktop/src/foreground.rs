@@ -2,9 +2,6 @@
 //! where no reader sees it (macOS, and Wayland compositors other than
 //! Hyprland and Sway). Never a window title.
 
-#[cfg(target_os = "linux")]
-use std::process::Stdio;
-
 /// The foreground app's process name. Opt-in callers (focus help) read this
 /// once after the shell loses focus; off never calls it.
 pub fn foreground_process() -> Option<String> {
@@ -101,15 +98,11 @@ fn win_foreground() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = nyx_core::proc_util::command(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    nyx_core::proc_util::output_within(
+        nyx_core::proc_util::command(cmd).args(args),
+        std::time::Duration::from_secs(5),
+        1024 * 1024,
+    )
 }
 
 #[cfg(test)]

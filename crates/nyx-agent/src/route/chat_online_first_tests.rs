@@ -243,7 +243,7 @@ pub(super) fn non_holdout_session(prefix: &str) -> String {
 }
 
 #[test]
-fn chat_online_code_loaded_light_ask_picks_openrouter_never_local() {
+fn chat_online_code_loaded_light_ask_pauses_instead_of_leaving() {
     let dir = setup_env(
         "c0117-light-or",
         true,
@@ -276,31 +276,16 @@ fn chat_online_code_loaded_light_ask_picks_openrouter_never_local() {
         ..RouteCall::default()
     };
     let d = live::decide(&dir, &call, NOW);
-    assert!(
-        d.route.model.starts_with("openrouter/"),
-        "expected openrouter/*, got {} rules={:?}",
-        d.route.model,
-        d.route.rule_ids
-    );
-    assert!(!local::is_local(&d.route.model), "{:?}", d.route);
-    assert!(
-        d.route.rule_ids.iter().any(|r| r == "chat:online_first"),
-        "{:?}",
-        d.route.rule_ids
-    );
+    assert!(d.paused(), "{:?}", d.route);
     assert!(
         d.route
             .rule_ids
             .iter()
-            .any(|r| r == "chat:openrouter_light"),
+            .any(|r| r == "chat:code_holds_local"),
         "{:?}",
         d.route.rule_ids
     );
-    assert!(
-        !d.route.rule_ids.iter().any(|r| r == "size:warm_local"),
-        "{:?}",
-        d.route.rule_ids
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -589,7 +574,7 @@ fn a_busy_machine_sends_warm_local_code_turns_to_the_cloud() {
 }
 
 #[test]
-fn live_path_chat_routes_to_cloud_while_code_holds_local() {
+fn live_path_chat_pauses_while_code_holds_local() {
     let dir = setup_env("c0117-live-path", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _holder = HolderGuard::set(Some(SidecarHolder::Code));
@@ -615,11 +600,12 @@ fn live_path_chat_routes_to_cloud_while_code_holds_local() {
         "route-trace: provider={} model={} rules={:?}",
         d.route.provider, d.route.model, d.route.rule_ids
     );
-    assert!(!d.route.no_route, "{:?}", d.route);
-    assert_ne!(d.route.provider, local::PROVIDER_LOCAL, "{:?}", d.route);
-    assert!(!local::is_local(&d.route.model), "{:?}", d.route);
+    assert!(d.paused(), "{:?}", d.route);
     assert!(
-        d.route.rule_ids.iter().any(|r| r == "chat:online_first"),
+        d.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local"),
         "{:?}",
         d.route.rule_ids
     );
@@ -696,8 +682,7 @@ fn guard_table_every_chat_call_path_clears_code_and_warm_flags() {
             providers: true,
             ..RouteCall::default()
         };
-        live::decide_inspect(&dir, &call, NOW, |input| {
-            assert!(!input.local_warm, "{label}: local_warm must be false");
+        let d = live::decide_inspect(&dir, &call, NOW, |input| {
             assert!(
                 !input.local_coding_first,
                 "{label}: local_coding_first must be false"
@@ -711,6 +696,9 @@ fn guard_table_every_chat_call_path_clears_code_and_warm_flags() {
                 "{label}: chat_online_first must be true"
             );
         });
+        if d.casual {
+            assert!(d.paused(), "{label}: {:?}", d.route.rule_ids);
+        }
     }
     let _ = std::fs::remove_dir_all(dir);
 }

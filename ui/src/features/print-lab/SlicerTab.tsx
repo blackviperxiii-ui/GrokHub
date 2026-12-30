@@ -165,11 +165,19 @@ export function SlicerTab({
   if (flow?.kind === "running" && flow.step === "slice" && job && job.id > flow.after && job.state !== "running"
     && (job.state !== "done" || settled?.id === job.id)) {
     if (job.state === "done" && settled?.fresh) {
-      setFlow(step(flow, flow.id, { step: "check" }));
+      setFlow(step(flow, flow.id, { step: "check", repairNote: job.repairNote }));
       setPane("send");
     } else {
-      setFlow(stop(flow, flow.id, job.state === "failed" ? job.error : job.state === "stopped"
-        ? "Slicing was stopped." : "The plate or settings changed while it was slicing. Start again to use them."));
+      setFlow(stop(
+        flow,
+        flow.id,
+        job.state === "failed"
+          ? job.error
+          : job.state === "stopped"
+            ? "Slicing was stopped."
+            : "The plate or settings changed while it was slicing. Start again to use them.",
+        job.state === "failed" ? job.details : undefined,
+      ));
     }
   }
   if (choice && inputs && records[choice.name] === null) {
@@ -200,8 +208,8 @@ export function SlicerTab({
   const status = fileStatusOf({ showsSliced: !onPlate, sliced: sendFile !== null, slicedFrom, model: inputs?.model ?? null, stale });
   const rail: RailTab = chat?.open ? "chat" : pane;
   const tabs: RailTab[] = chat ? ["tune", "send", "chat"] : ["tune", "send"];
-  // The open card says it all once the person looks at it.
-  const shownFlow = flow?.kind === "ready" && rail === "send" ? null : flow;
+  // The open card says it all once the person looks at it, unless a repair note still needs showing.
+  const shownFlow = flow?.kind === "ready" && rail === "send" && !flow.repairNote ? null : flow;
   const slots = useMemo(() => {
     const named: Record<number, string> = {};
     for (const f of finished?.filaments ?? []) if (f.slot) named[f.number - 1] = f.slot;
@@ -291,7 +299,7 @@ export function SlicerTab({
   }
 
   function show(next: RailTab) {
-    if (next === "send") setFlow((now) => (now?.kind === "ready" ? null : now));
+    if (next === "send") setFlow((now) => (now?.kind === "ready" && !now.repairNote ? null : now));
     if (next !== "chat") setPane(next);
     if (chat && chat.open !== (next === "chat")) chat.onOpen(next === "chat");
   }
@@ -445,7 +453,7 @@ export function SlicerTab({
         <div className="studio-scroll" hidden={rail === "chat"}>
           <div role="tabpanel" id={`${railId}-tune-panel`} aria-labelledby={`${railId}-tune`} hidden={rail !== "tune"} className="gcode-setup">
             {slicing.error && <p role="alert">{slicing.error}</p>}
-            {job && (
+            {job && !(job.state === "failed" && shownFlow?.kind === "stopped") && (
               <div ref={progress} className="studio-job">
                 <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />
               </div>
@@ -515,7 +523,9 @@ export function SlicerTab({
               onOpenPrinters={onOpenPrinters}
               auto={flow?.kind === "running" && flow.step === "check" && finished !== null ? {
                 id: flow.id,
-                onCard: () => setFlow((now) => (now?.kind === "running" && now.id === flow.id ? { kind: "ready", id: now.id } : now)),
+                onCard: () => setFlow((now) => (now?.kind === "running" && now.id === flow.id
+                  ? { kind: "ready", id: now.id, ...(now.repairNote ? { repairNote: now.repairNote } : {}) }
+                  : now)),
                 onStop: (reason) => run.onStop(flow.id, reason),
               } : null}
             />
@@ -528,8 +538,14 @@ export function SlicerTab({
         )}
         <div className="studio-foot" hidden={rail === "chat" && shownFlow === null}>
           {shownFlow && (
-            <StudioFlow flow={shownFlow} percent={running && shownFlow.kind === "running" && job.id > shownFlow.after ? job.percent : null}
-              onCancel={cancelRun} onReview={() => show("send")} onRetry={retryRun} onDismiss={() => setFlow(null)} />
+            <StudioFlow
+              flow={shownFlow}
+              percent={running && shownFlow.kind === "running" && job.id > shownFlow.after ? job.percent : null}
+              onCancel={cancelRun}
+              onReview={rail === "send" ? undefined : () => show("send")}
+              onRetry={retryRun}
+              onDismiss={() => setFlow(null)}
+            />
           )}
           <div ref={keep(setTuneFoot)} hidden={rail !== "tune"} data-running={shownFlow !== null || undefined} />
           <div ref={keep(setSendFoot)} hidden={rail !== "send"} />

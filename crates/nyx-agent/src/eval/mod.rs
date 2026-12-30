@@ -1527,10 +1527,12 @@ fn fixture_passes(dir: &Path) -> bool {
         cmd.arg(BUGFIX_TEST.0);
         cmd
     };
-    let Ok(output) = cmd.current_dir(dir).output() else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).contains("ok")
+    nyx_core::proc_util::output_within(
+        cmd.current_dir(dir),
+        std::time::Duration::from_secs(60),
+        64 * 1024,
+    )
+    .is_some_and(|stdout| stdout.contains("ok"))
 }
 
 fn write_mcp_config(cfg: &Path, server: &Path) -> Result<(), String> {

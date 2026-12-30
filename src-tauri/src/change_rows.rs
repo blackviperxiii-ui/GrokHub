@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::changes::{self, Row};
-use crate::ShellState;
+use crate::{off_main, off_main_in_turn, ShellState};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,23 +108,41 @@ fn answer(config_dir: &Path, done: Result<String, String>) -> Answer {
 }
 
 #[tauri::command]
-pub(crate) fn get_change_rows(state: State<'_, ShellState>) -> ChangeRowsView {
-    view(&state.config_dir, nyx_core::now_ms())
+pub(crate) async fn get_change_rows(
+    state: State<'_, ShellState>,
+) -> Result<ChangeRowsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
-pub(crate) fn change_row_undo(state: State<'_, ShellState>, kind: String, id: String) -> Answer {
-    answer(&state.config_dir, undo(&state.config_dir, &kind, &id))
+pub(crate) async fn change_row_undo(
+    state: State<'_, ShellState>,
+    kind: String,
+    id: String,
+) -> Result<Answer, String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || answer(&dir, undo(&dir, &kind, &id))).await
 }
 
 #[tauri::command]
-pub(crate) fn change_row_keep(state: State<'_, ShellState>, kind: String, id: String) -> Answer {
-    answer(&state.config_dir, keep(&state.config_dir, &kind, &id))
+pub(crate) async fn change_row_keep(
+    state: State<'_, ShellState>,
+    kind: String,
+    id: String,
+) -> Result<Answer, String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || answer(&dir, keep(&dir, &kind, &id))).await
 }
 
 #[tauri::command]
-pub(crate) fn change_row_restore(state: State<'_, ShellState>, kind: String, id: String) -> Answer {
-    answer(&state.config_dir, restore(&state.config_dir, &kind, &id))
+pub(crate) async fn change_row_restore(
+    state: State<'_, ShellState>,
+    kind: String,
+    id: String,
+) -> Result<Answer, String> {
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || answer(&dir, restore(&dir, &kind, &id))).await
 }
 
 #[cfg(test)]

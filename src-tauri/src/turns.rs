@@ -421,40 +421,43 @@ pub struct Told {
     pub steered: bool,
 }
 
+/// Lines typed into a running reply reach it in the order they were sent.
+pub(crate) static STEER_TURNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Feeds a side answer to the main task: into the running reply at its next
 /// step, or back to the page to send next. A message shaped like `question`
 /// steers next time instead of going to the side.
 #[tauri::command]
-pub fn tell_main(
+pub async fn tell_main(
     state: State<'_, ShellState>,
     conversation_id: String,
     question: String,
     answer: String,
-) -> Told {
-    if !nyx_agent::scratch::is_scratch(&conversation_id) {
-        intent::note_correction(&state.config_dir, &question, true, TurnRoute::Steer);
-    }
-    let text = intent::tell_main_text(&question, &answer);
+) -> Result<Told, String> {
+    let _turn = STEER_TURNS.lock().await;
     let session = state
         .chats
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&conversation_id)
         .cloned();
-    let steered = session.is_some_and(|session| {
-        if is_print_lab_chat(&conversation_id) {
-            session.busy()
-                && session.steer(&with_print_lab(
-                    &state.config_dir,
-                    &conversation_id,
-                    None,
-                    text.clone(),
-                ))
-        } else {
-            session.steer(&text)
+    let dir = state.config_dir.clone();
+    crate::off_main(move || {
+        if !nyx_agent::scratch::is_scratch(&conversation_id) {
+            intent::note_correction(&dir, &question, true, TurnRoute::Steer);
         }
-    });
-    Told { text, steered }
+        let text = intent::tell_main_text(&question, &answer);
+        let steered = session.is_some_and(|session| {
+            if is_print_lab_chat(&conversation_id) {
+                session.busy()
+                    && session.steer(&with_print_lab(&dir, &conversation_id, None, text.clone()))
+            } else {
+                session.steer(&text)
+            }
+        });
+        Told { text, steered }
+    })
+    .await
 }
 
 /// The last selection each config folder's Print Lab page sent, for side

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 3.18.0 — 2026-12-30
+
+- Keyboard focus shows a 2px red ring on Memory Map nodes, quick chips, and Home pills, and the composer +N chip list moves focus with the arrow keys and keeps the focused chip in view.
+- Auto starts this computer's own model for a task it can handle before it uses a paid one, also with "Use free cloud models to save cost" turned off.
+- When a refused reply is answered again on this computer, the new answer replaces the refusal as it starts and no longer disappears when it ends.
+- Auto Router: Auto keeps a fitting local model first, cold or warm; casual chat stays on this computer when a local model is installed.
+- Auto Router: casual chat still stays on a local model when one is installed, pauses while that model is unloaded for a game or low power, and falls back to the usual cloud models when none is.
+- Unsent chat messages now survive switching chats and restarting the app, and closing the window asks before losing unsaved Workboard card edits and notes, Automations, Journal and Playbooks edits.
+- Pulse, Team, Skills, Imagine and Updates fill the workspace on wide screens, card grids add columns as the window grows, and running text stays within 72 characters.
+- Print Lab: Upload and Pause on a Halot resin printer run on one click. Start, Upload and start, and Stop still ask first.
+- Print Lab: the vision failure guard lists the vision models installed on this computer and remembers each printer's ports, networking and model.
+- Halt also stops background work: `/bg` and `/send` runs going or queued, resumed Workboard runs, and jobs such as slicing.
+- Automations and routines run on the computer's time zone when the app starts in the tray, before its window has opened.
+- The list of ended background runs kept in memory stops at 100.
+- Linux: the AppImage and `.deb` start on older distros again, such as Debian stable and Ubuntu 22.04. Release builds had picked up a requirement for glibc 2.42 or newer.
+- Local AI: with several graphics cards, the model tier now follows the card with the most memory instead of always preferring NVIDIA, and a unified-memory chip outside macOS is no longer planned for Metal.
+- Local AI: a damaged or too-new model file now says so and offers an engine update, instead of blaming the GPU. macOS no longer suggests a Vulkan engine.
+- Local models: computers with two or more GPUs split a model by each card's memory when Windows can't read what is free, Vulkan launches keep every card, and GPUs that share system RAM (AMD and Intel integrated graphics) count their part of the model against it.
+- Print Lab keeps first-layer gaps open on articulated and print-in-place models, so a brim does not fuse the moving parts.
+- First-layer gap checks clip sloped faces to the bed, keep close moving bodies apart, and redraw gap marks with the preview camera.
+- Print Lab: packing a sliced 3MF replaces old plate G-code, multi-plate G-code is read in plate order even when a package also holds names such as `plate_1_backup.gcode`, 3MF metadata matches without regard to case, and STL files with NaN or infinite vertices are rejected.
+- Print Lab: sanitize foreign and out-of-range 3MF slicer settings before running OrcaSlicer, retry validation failures at most once, and show plain-words slice errors with expandable raw CLI output.
+- Print Lab: reconnect the K2 Plus chamber camera after a drop, resume Slicer printer checks when the window is shown, and keep Studio on one scrollbar. Wide and rail Studio scroll a long build-plate pane so Add and Reset stay reachable. Camera reconnect waits at least 3 seconds with jitter, keeps one viewer per printer, snapshots the live frame, and stops with a restart hint after failed retries. A camera HTTP 400 is shown as that status and is not retried as a drop.
+- Print Lab: switching a sliced file resets the G-code preview plate and travel toggle, and Active Print Pause or Resume runs in one click.
+- Print Lab: Auto-Tune no longer speeds up thin TPU walls or thins out the infill of strong parts with printed joints, and ABS and ASA keep their fan at 30% or less before the model is measured.
+- Quick chips: a failed turn offers a fix, a reply cut off at the length limit offers Continue, a failed tool step or a diff gets its own chip, the row fills all three slots, playful starters stay out of errors and code, and a reply can open Print Lab.
+- Chat search, memory and the 3D model index no longer fail when two parts of the app use them at the same time.
+- A crash while the memory index is upgraded or rebuilt keeps the old index instead of losing rows.
+- Steam news choices and the update channel are saved whole or not at all, so a crash can't leave an empty file.
+- Shared generated-text quality gate (`nyx_core::text_quality`) rejects echoed, third-person, passive, and sensitive lines before they reach Home, chips, memory, Pulse, or titles.
+- Chat: extract the virtualized transcript so React Compiler can memoize Chat while streaming and typing.
+
+- Shell (Tauri): `nyx-agent-v3.18.0-linux-amd64.deb`, `nyx-agent-v3.18.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.18.0.exe` and `nyx-agent-v3.18.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.18.0`.
+
 ## 3.17.0 — 2026-12-30
 
 - Agent loop: a dropped small-talk draft no longer stays in the chat, repeated failures in parallel reads now trigger stall recovery, calls after a second malformed one are skipped, a refused repeat says what to do next, and a missing folder no longer counts as a denied step.

@@ -2172,7 +2172,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .skills .rows {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
   gap: var(--space-12);
   align-items: stretch;
   width: 100%;

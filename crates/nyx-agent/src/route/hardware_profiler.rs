@@ -188,6 +188,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Drop a plan an earlier test left in this process.
+#[cfg(test)]
+pub(crate) fn forget_live_for_tests() {
+    *live() = None;
+}
+
 /// Test hook: [`current`] and [`escalation_bar`] read this plan.
 #[cfg(test)]
 pub(crate) struct PlanForTests;

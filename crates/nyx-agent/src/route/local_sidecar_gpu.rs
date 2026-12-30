@@ -15,7 +15,7 @@ pub struct GpuNotice {
     pub title: String,
     pub reason: String,
     pub next_step: String,
-    /// Offer Get engine to install the standard Vulkan engine.
+    /// Offer Get engine: the standard Vulkan engine, or on macOS an update.
     pub get_engine: bool,
 }
 
@@ -33,18 +33,29 @@ pub fn clear() {
 }
 
 pub(super) fn publish(on_vulkan: bool, reason: &str) {
-    let (title, next_step) = if on_vulkan {
+    let (title, next_step) = fallback_text(std::env::consts::OS, on_vulkan);
+    show(title, reason, next_step, !on_vulkan);
+}
+
+/// The notice's title and next step. The macOS engine runs on Metal, so there
+/// is no Vulkan engine to offer there.
+pub(super) fn fallback_text(os: &str, on_vulkan: bool) -> (&'static str, &'static str) {
+    if on_vulkan {
         (
             "Running on Vulkan — GPU backend failed to load",
             "The model is using the GPU through Vulkan. Update the graphics driver to use the original GPU backend again.",
+        )
+    } else if os == "macos" {
+        (
+            "Running on CPU — GPU backend failed to load",
+            "Use Get engine to update the local engine and its Metal backend, or install the latest macOS update.",
         )
     } else {
         (
             "Running on CPU — GPU backend failed to load",
             "Use Get engine in Settings → Local AI to install the standard engine with Vulkan, or update the graphics driver.",
         )
-    };
-    show(title, reason, next_step, !on_vulkan);
+    }
 }
 
 /// The model only started with part of its layers on the CPU.
