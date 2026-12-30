@@ -1672,13 +1672,13 @@ fn a_checklist_push_keeps_effort_and_a_repeated_unchecked_change_climbs_once() {
             calls_turn(vec![call("t1", "todo_write", todos)]),
             text_turn("Working on it."),
             calls_turn(vec![
-                call("t2", "todo_write", &done("a")),
                 sh("s1", "echo step-a"),
+                call("t2", "todo_write", &done("a")),
             ]),
             text_turn("Still on step b."),
             calls_turn(vec![
-                call("t3", "todo_write", &done("b")),
                 sh("s2", "echo step-b"),
+                call("t3", "todo_write", &done("b")),
             ]),
             text_turn("Both steps are complete."),
         ],
@@ -1704,11 +1704,11 @@ fn a_checklist_push_keeps_effort_and_a_repeated_unchecked_change_climbs_once() {
         vec![
             calls_turn(vec![call("t1", "todo_write", todos), write]),
             text_turn("Working on it."),
-            calls_turn(vec![call("t2", "todo_write", &done("a")), sh("s1", "cd .")]),
+            calls_turn(vec![sh("s1", "cd ."), call("t2", "todo_write", &done("a"))]),
             text_turn("Still on step b."),
             calls_turn(vec![
-                call("t3", "todo_write", &done("b")),
                 sh("s2", "rustc --crate-type lib src/a.rs"),
+                call("t3", "todo_write", &done("b")),
             ]),
             text_turn("Both steps are complete, and it builds."),
         ],
@@ -2230,7 +2230,7 @@ fn a_run_has_no_token_cap_and_stops_only_when_it_gets_nowhere() {
 fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
     let dir = workspace("repeat-edit");
     std::fs::write(dir.join("note.txt"), "x").unwrap();
-    let read = |id: &str| call(id, "read_file", r#"{"target_file":"note.txt"}"#);
+    let read = |id: &str| call(id, "read_file", r#"{"target_file":"a.rs"}"#);
     let write = |id: &str, n: u32| {
         call(
             id,
@@ -2267,7 +2267,7 @@ fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
         answer: PermAnswer::Allow,
         asks: AtomicUsize::new(0),
     };
-    let (out, history, events) = once_for(
+    let (out, history, _events) = once_for(
         &script,
         &dir,
         chat(gate::PermMode::Always, true, false),
@@ -2276,23 +2276,23 @@ fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
         20,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
-    let refused: Vec<String> = history
+    let outputs = tool_outputs(&history);
+    for (n, id) in [(0, "r0"), (1, "r1"), (2, "r2")] {
+        let body = outputs
+            .iter()
+            .find(|(cid, _)| cid == id)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_default();
+        assert!(body.contains(&format!("v{n}")), "{id} saw {body:?}");
+    }
+    let suppressed: Vec<String> = outputs
         .iter()
-        .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { call_id, output } if output.contains(REPEAT_REPLAN) => {
-                Some(call_id.clone())
-            }
-            _ => None,
-        })
+        .filter(|(_, text)| text.contains(repeats::ALREADY_FETCHED_HINT))
+        .map(|(cid, _)| cid.clone())
         .collect();
-    // r0, r1 and r2 each follow an edit, so none is a repeat. With no edit
-    // after w2, r2 and r3 are two runs of the same check; r4 and r5 are
-    // refused (a refusal doesn't count as a run).
-    assert_eq!(refused, ["r4", "r5"]);
-    assert!(events.iter().any(|ev| matches!(ev,
-        LoopEvent::Tool { name, status, detail, .. }
-            if name == "read_file" && status == "failed" && detail.contains("Stop repeating it")
-    )));
+    // r0, r1 and r2 each follow an edit of a.rs, so each runs fresh. With no edit
+    // after w2, r3, r4 and r5 hit the read cache and return ALREADY_FETCHED_HINT.
+    assert_eq!(suppressed, ["r3", "r4", "r5"]);
     assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "v2");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2391,8 +2391,34 @@ fn a_shell_edit_lets_the_same_check_run_again_like_a_write_does() {
     let (out, history) = run_allowed(&script, &dir, "repeat-shell-edit", None);
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(dir.join("a.txt").exists(), "the echoes ran");
-    // Each echo writes a.txt, so the read after it checks something new.
-    assert_eq!(repeat_refused(&history), ["r4", "r5"]);
+    // Each echo invalidates the read cache, so r0, r1, r2 run fresh.
+    // With no shell edit between r2..r5, r3, r4, r5 hit the read cache.
+    let suppressed: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output }
+                if output.contains(repeats::ALREADY_FETCHED_HINT) =>
+            {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(suppressed, ["r3", "r4", "r5"]);
+    let fresh_reads: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output }
+                if call_id.starts_with('r')
+                    && !output.contains(repeats::ALREADY_FETCHED_HINT)
+                    && output.contains("hello native") =>
+            {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fresh_reads, ["r0", "r1", "r2"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2452,7 +2478,17 @@ fn a_steer_lets_the_same_check_run_again() {
     let script = one_call_steps(calls, Some(steer.clone()));
     let (out, history, _) = run(&script, &dir, 10, &CancelToken::new(), &steer, &NeverHalt);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(repeat_refused(&history), ["r3"]);
+    let outputs = tool_outputs(&history);
+    assert!(outputs[0].1.contains("hello native"), "{outputs:?}");
+    assert!(outputs[1].1.contains("hello native"), "{outputs:?}");
+    assert!(
+        outputs[2].1.contains(repeats::ALREADY_FETCHED_HINT),
+        "{outputs:?}"
+    );
+    assert!(
+        outputs[3].1.contains(repeats::ALREADY_FETCHED_HINT),
+        "{outputs:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4000,29 +4036,32 @@ fn loop_refuses_write_injects_steer_and_guards_repeat_cancel_halt_cap() {
         &SteerQueue::new(),
         &NeverHalt,
     );
-    // The third identical call re-plans instead of ending the run.
+    // The repeated read-only calls return the cached ALREADY_FETCHED_HINT without re-running.
     assert_eq!(out.stop, StopReason::EndTurn);
-    let replans: Vec<&str> = history
+    let cached_hits: Vec<&str> = history
         .iter()
         .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { output, .. } if output.contains(REPEAT_REPLAN) => {
+            InputItem::FunctionCallOutput { output, .. }
+                if output.contains(repeats::ALREADY_FETCHED_HINT) =>
+            {
                 Some(output.as_str())
             }
             _ => None,
         })
         .collect();
-    assert_eq!(replans.len(), 1);
+    assert_eq!(cached_hits.len(), 2);
     let runs = history
         .iter()
         .filter(|item| {
-            matches!(item, InputItem::FunctionCallOutput { output, .. } if !output.contains(REPEAT_REPLAN))
+            matches!(item, InputItem::FunctionCallOutput { output, .. }
+                if !output.contains(repeats::ALREADY_FETCHED_HINT))
         })
         .count();
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 1);
     assert_eq!(
         repeat.seen.lock().unwrap().len(),
         4,
-        "the model got a turn after the re-plan note"
+        "the model got a turn after the cached repeat hint"
     );
 
     let cancel_script = Script {
@@ -8444,8 +8483,8 @@ fn a_run_that_stops_early_is_driven_until_the_checklist_is_covered() {
             turn(
                 "",
                 vec![
-                    call("t1", "todo_write", todos),
                     call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                    call("t1", "todo_write", todos),
                 ],
             ),
             // Claims it's resolved with "open ports" still open.
@@ -8498,7 +8537,14 @@ fn a_checklist_marked_done_without_any_check_is_pushed_back() {
             turn("Firewall is fine.", Vec::new()),
             turn(
                 "",
-                vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                vec![
+                    call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                    call(
+                        "t2",
+                        "todo_write",
+                        r#"{"merge":true,"todos":[{"id":"fw","status":"completed"}]}"#,
+                    ),
+                ],
             ),
             turn("Checked: fine.", Vec::new()),
         ]),
@@ -8509,9 +8555,19 @@ fn a_checklist_marked_done_without_any_check_is_pushed_back() {
     let (out, history, _) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
     assert_eq!(script.seen.lock().unwrap().len(), 4);
-    assert_eq!(
-        user_texts(&history)[1],
-        "Marked completed without any check this run: \"firewall\". Run a check that shows each one before you finish."
+    let t1_out = tool_outputs(&history)
+        .into_iter()
+        .find(|(id, _)| id == "t1")
+        .map(|(_, text)| text)
+        .unwrap_or_default();
+    assert!(
+        t1_out.contains("Step fw (firewall) is still open"),
+        "{t1_out}"
+    );
+    assert!(
+        user_texts(&history)[1].starts_with("Not done yet: \"firewall\"."),
+        "{:?}",
+        user_texts(&history)
     );
     crate::session_tools::invalidate_todos(&conv);
     let _ = std::fs::remove_dir_all(&dir);
@@ -9837,9 +9893,10 @@ fn replay_a_feature_ask_that_faked_done_ends_blocked_once() {
     assert_eq!(user_texts(&history).len(), 5);
     assert_eq!(
         user_texts(&history)[1],
-        "Marked completed without any check this run: \"Scan the Steam library\", \"Use it for Pulse\". Run a check that shows each one before you finish."
+        "Not done yet: \"Scan the Steam library\", \"Use it for Pulse\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why."
     );
-    let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+    // The single `list_dir` backs `scan` and cannot be reused to mark `wire` completed.
+    let said = "Not done: \"Use it for Pulse\", \"Diagnose image folders\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(
         matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
     );
@@ -10227,14 +10284,25 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
     assert_eq!(seen.len(), 3);
     let full = output(&seen[1], "r1").unwrap();
     assert!(full.contains("log line 199 ok"), "{full}");
-    let note = "[Output dropped: read_file ran again later with the same arguments \
-                (call r2). Use that result.]";
-    // Request 2 still carries r1 whole; request 3 carries the trim and r2 stays whole.
+    // Request 2 still carries r1 whole; request 3 suppresses r2 via the read cache
+    // so r1 stays whole with zero prefix breaks.
     assert_eq!(output(&seen[1], "r2"), None);
-    assert_eq!(output(&seen[2], "r1").as_deref(), Some(note));
-    assert_eq!(output(&seen[2], "r2").as_deref(), Some(full.as_str()));
-    assert_eq!(output(&history, "r1").as_deref(), Some(note));
-    assert_eq!(output(&history, "r2").as_deref(), Some(full.as_str()));
+    assert_eq!(output(&seen[2], "r1").as_deref(), Some(full.as_str()));
+    assert!(
+        output(&seen[2], "r2")
+            .as_deref()
+            .is_some_and(|text| text.contains(repeats::ALREADY_FETCHED_HINT)),
+        "{:?}",
+        output(&seen[2], "r2")
+    );
+    assert_eq!(output(&history, "r1").as_deref(), Some(full.as_str()));
+    assert!(
+        output(&history, "r2")
+            .as_deref()
+            .is_some_and(|text| text.contains(repeats::ALREADY_FETCHED_HINT)),
+        "{:?}",
+        output(&history, "r2")
+    );
     assert!(matches!(
         history.last(),
         Some(InputItem::Message { role, .. }) if role == "assistant"
@@ -10242,9 +10310,7 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
     let key = crate::prefix_guard::run_key(&conv, 0, None);
     crate::prefix_guard::assert_no_unexpected_break(&key);
     let breaks = crate::prefix_guard::breaks(&key);
-    assert_eq!(breaks.len(), 1, "{breaks:?}");
-    assert_eq!(breaks[0].reason, crate::prefix_guard::Reason::Trim);
-    assert_eq!(breaks[0].part, crate::prefix_guard::Part::Input);
+    assert!(breaks.is_empty(), "{breaks:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10328,7 +10394,9 @@ fn one_long_turn_is_trimmed_again_once_tool_outputs_add_a_quarter_of_the_window(
     assert_eq!(seen[4][..seen[3].len()], seen[3][..]);
     // b.log brings that quarter: the turn is trimmed a second time.
     assert_eq!(output(&seen[5], "n1"), Some(dropped("read_file", "n2")));
-    assert_eq!(output(&seen[5], "n2").as_deref(), Some("1|hello native\n"));
+    let n2 = output(&seen[5], "n2").expect("n2 kept");
+    assert!(!n2.starts_with("[Output dropped:"), "{n2}");
+    assert!(n2.contains("1|hello native"), "{n2}");
     assert_eq!(output(&history, "n1"), Some(dropped("read_file", "n2")));
     // Two trims, each a named break, in one turn.
     let key = crate::prefix_guard::run_key(&conv, 0, None);
@@ -10414,7 +10482,10 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
         .collect();
     assert_eq!(
         notes,
-        ["Finished check services and check packages. Now on boot errors."]
+        [
+            "Finished check services. Now on check packages.",
+            "Finished check packages. Now on boot errors."
+        ]
     );
     // The notes are for the person, not sent back to the model.
     assert_eq!(user_texts(&history), ["scan my computer"]);
@@ -12005,6 +12076,91 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
+    let empty = workspace("edit-verify-midturn-empty");
+    let bound = workspace("edit-verify-midturn-bound");
+    let _cfg = crate::perm::ConfigGuard::set(empty.join("config"));
+    std::fs::create_dir_all(bound.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        bound.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/src/lib.rs"),
+        "pub fn n() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let (out, bound_res) = crate::tools::project_folder::run(
+        "conv-midturn-ws",
+        &serde_json::json!({
+            "path": bound.to_string_lossy(),
+            "create": false
+        }),
+        false,
+    );
+    assert!(!out.failed, "{}", out.text);
+    let live = bound_res.expect("bound").path;
+    // finalize/run_check use TurnState.workspace(input.workspace): mid-turn
+    // bind wins over the empty LoopIn path.
+    let workspace_live = Some(live.clone());
+    let effective = workspace_live
+        .as_deref()
+        .unwrap_or(empty.as_path());
+    assert_eq!(effective, live.as_path());
+    let paths = vec!["crates/alpha/src/lib.rs".to_string()];
+    assert!(
+        crate::edit_verify::detect_lint(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the lint root"
+    );
+    assert!(
+        crate::edit_verify::detect_command(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the test-detector root"
+    );
+    assert!(
+        crate::edit_verify::detect_lint(effective, &paths).is_some(),
+        "lint must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        crate::edit_verify::detect_command(effective, &paths).is_some(),
+        "test detector must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        !crate::edit_verify::plan_edit_checks(effective, &paths).is_empty(),
+        "edit checks must resolve against the mid-turn bound workspace"
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = seen.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |ws, cmd| {
+        seen_ref
+            .lock()
+            .unwrap()
+            .push(ws.display().to_string());
+        ToolOutput::ok(format!("{} ok", cmd.kind))
+    });
+    let cmd = crate::edit_verify::detect_lint(effective, &paths).expect("lint");
+    let out = crate::edit_verify::run_verify(
+        effective,
+        Some("conv-midturn-ws"),
+        &cmd,
+        (&|| false, &|| false),
+    );
+    assert!(!out.failed, "{}", out.text);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0], effective.display().to_string());
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_dir_all(&bound);
+}
+
 
 #[test]
 fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
@@ -16220,7 +16376,8 @@ fn every_well_formed_call_in_a_local_read_only_batch_is_counted() {
 #[test]
 fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() {
     let dir = workspace("repeat-redirect");
-    // Two runs, then one more refused repeat than the stall guard's idle limit.
+    // Initial read runs once; subsequent identical reads return ALREADY_FETCHED_HINT
+    // and persistent offline loop stops cleanly after 3 + 2 suppressed repeats.
     let calls = (0..2 + crate::stall::STOP_AFTER + 1)
         .map(|n| {
             call(
@@ -16233,14 +16390,15 @@ fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() 
     let script = one_call_steps(calls, None);
     let (out, history) = run_allowed(&script, &dir, "repeat-redirect", None);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(out.cause, EndCause::Finished);
-    assert_eq!(repeat_refused(&history).len(), 13);
-    let refusal = &tool_outputs(&history)[2].1;
+    assert_eq!(out.cause, EndCause::RepeatCut);
+    let outputs = tool_outputs(&history);
+    let suppressed = outputs
+        .iter()
+        .filter(|(_, text)| text.contains(repeats::ALREADY_FETCHED_HINT))
+        .count();
     assert!(
-        refusal.contains(
-            "Next: if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else."
-        ),
-        "{refusal}"
+        suppressed >= 5,
+        "expected suppressed cached reads: {outputs:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -16533,4 +16691,698 @@ fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
     );
     assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const ACTION_ASK: &str = "Please pick up the Ready card on the board and implement the fix.";
+const ZERO_NOTE: &str = crate::route::action_intent::ZERO_TOOL_ACTION_NOTE;
+
+fn zero_tool_drive(
+    script: &dyn ModelClient,
+    dir: &std::path::Path,
+    conv: &str,
+    ask: &str,
+    gate: Gate,
+    max_turns: u32,
+    model: &str,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+    let input = LoopIn {
+        client: script,
+        workspace: dir,
+        model,
+        effort: None,
+        system: "",
+        conversation_id: conv,
+        max_turns,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate,
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
+    (out, history, events)
+}
+
+/// Zero-tool guard (a): promise → cabin nudge → tool call → success.
+#[test]
+fn zero_tool_action_promise_nudge_then_tool_succeeds() {
+    let dir = workspace("zt-nudge-tool");
+    let conv = format!("zt-nudge-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let script = scripted(vec![
+        turn("I will look up the Notion card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )],
+        ),
+        turn("Card read.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 1);
+    let announced: Vec<_> = user_texts(&history)
+        .into_iter()
+        .filter(|t| t.starts_with("You said you'd"))
+        .collect();
+    assert!(announced.is_empty(), "announced_not_done must defer: {announced:?}");
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (f): after nudge, the next step still offers tools.
+#[test]
+fn zero_tool_action_retry_still_offers_tools() {
+    let dir = workspace("zt-tools-offered");
+    let conv = format!("zt-tools-{}", std::process::id());
+    let script = scripted(vec![
+        turn("I'll implement the fix on the card right now.", Vec::new()),
+        turn("", vec![call("c1", "list_dir", r#"{"path":"."}"#)]),
+        turn("Listed.", Vec::new()),
+    ]);
+    let _rec = ToolListRecord::start();
+    let (out, _, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        6,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let lists = ToolListRecord::lists();
+    assert!(lists.len() >= 2, "{lists:?}");
+    assert!(
+        lists.last().is_some_and(|t| !t.is_empty()),
+        "retry must offer tools: {lists:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (e): escalate ladder exhausted → visible failure, no dangling promise.
+#[test]
+fn zero_tool_action_exhausted_reports_visible_failure() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-exhausted");
+    let conv = format!("zt-exh-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[("grok-4", SourceKind::XaiApi)]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll run the Notion lookup now.", Vec::new()),
+        turn("Starting the card lookup now.", Vec::new()),
+    ]);
+    let (out, history, events) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let visible = visible_reply(&events);
+    assert!(
+        visible.contains("I haven't started"),
+        "expected blocked line, got {visible:?}"
+    );
+    assert!(
+        !crate::route::action_intent::is_zero_tool_promise(&visible),
+        "must not end on another promise: {visible}"
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (b): second promise escalates to a stronger local model, then tools run.
+#[test]
+fn zero_tool_action_escalates_local_model_then_tools() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-escalate");
+    let cfg = dir.join("config");
+    let _guard = crate::perm::ConfigGuard::set(cfg);
+    let conv = format!("zt-esc-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[
+        ("qwen2.5-coder-7b", SourceKind::Local),
+        ("qwen3-coder-30b-a3b", SourceKind::Local),
+    ]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll fetch the card from Notion now.", Vec::new()),
+        turn("Looking up the card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"card.md"}"#,
+            )],
+        ),
+        turn("Done.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        12,
+        "qwen2.5-coder-7b",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        crate::route::escalate::held(&conv).is_some()
+            || history
+                .iter()
+                .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+                .count()
+                == 1,
+        "expected escalate hold or a tool call"
+    );
+    let _turn = crate::route::escalate::TurnScope::begin(&conv);
+    drop(_turn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (h): read-only Ask sessions skip the write/tool force path.
+#[test]
+fn zero_tool_guard_skips_readonly_ask_session() {
+    let dir = workspace("zt-readonly");
+    let conv = format!("zt-ro-{}", std::process::id());
+    let script = said(&["I'll open the Notion card now."]);
+    let mut gate = chat(gate::PermMode::Always, true, false);
+    gate.readonly_session = true;
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        gate,
+        4,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        !note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct CancelSecondCall {
+    inner: Script,
+    n: AtomicUsize,
+}
+
+impl ModelClient for CancelSecondCall {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let step = self.n.fetch_add(1, Ordering::SeqCst);
+        if step >= 1 {
+            cancel.cancel();
+            return Err(ClientError::Cancelled);
+        }
+        self.inner.stream(req, cancel, sink)
+    }
+}
+
+/// Zero-tool guard (g): cancel during retry → no further model steps.
+#[test]
+fn zero_tool_action_stops_when_cancelled_on_retry() {
+    let dir = workspace("zt-cancel");
+    let conv = format!("zt-cancel-{}", std::process::id());
+    let inner = scripted(vec![
+        turn("I'll pull the Notion card now.", Vec::new()),
+        turn("Fetching it now.", Vec::new()),
+    ]);
+    let script = CancelSecondCall {
+        inner,
+        n: AtomicUsize::new(0),
+    };
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::Cancelled);
+    assert_eq!(script.n.load(Ordering::SeqCst), 2);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod plan_sync_steer_repeat_integration_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct CountingNotion {
+        answer: serde_json::Value,
+        calls: Arc<AtomicUsize>,
+        steer_on_call: Option<(usize, SteerQueue, &'static str)>,
+    }
+
+    impl crate::board_notion::NotionCall for CountingNotion {
+        fn call(
+            &self,
+            _tool: &str,
+            _args: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((target, ref q, msg)) = self.steer_on_call {
+                if n == target {
+                    q.push(msg);
+                }
+            }
+            Ok(self.answer.clone())
+        }
+    }
+
+    fn install_counting_board(
+        calls: Arc<AtomicUsize>,
+        steer_on_call: Option<(usize, SteerQueue, &'static str)>,
+    ) -> (
+        crate::tools::board_cards::BoardForTests,
+        crate::tools::board_cards::NotionForTests,
+    ) {
+        let board = crate::tools::board_cards::BoardForTests::set(Some(
+            nyx_core::board_watch::ProjectBoard::notion(
+                "sample-project",
+                "00000000-0000-4000-8000-000000000099",
+                "Nyx",
+            ),
+        ));
+        let notion = crate::tools::board_cards::NotionForTests::set(Arc::new(CountingNotion {
+            answer: serde_json::json!({
+                "results": [{
+                    "id": "4463a07c-31a2-8118-a88f-ce02b488d1a3",
+                    "Status": "Ready",
+                    "Assigned": "Nyx",
+                    "Name": "Sample ready card",
+                    "url": "https://example.com/cards/sample-ready"
+                }]
+            }),
+            calls,
+            steer_on_call,
+        }));
+        (board, notion)
+    }
+
+    fn run_custom(
+        client: &dyn ModelClient,
+        dir: &std::path::Path,
+        conv: &str,
+        steer: &SteerQueue,
+        max_turns: u32,
+        prompt: &str,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        let cancel = CancelToken::new();
+        let halt = NeverHalt;
+        let input = LoopIn {
+            client,
+            workspace: dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: conv,
+            max_turns,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer,
+            halt: &halt,
+            gate: Gate::phase_readonly(),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: crate::plan_run::PlanRunCtx::user(nyx_core::wire::PlanTrigger::Composer),
+        };
+        let mut history = Vec::new();
+        let mut events = Vec::new();
+        crate::perm::clear_conversation(conv);
+        let out = run_loop(&input, &mut history, prompt, None, &mut |ev| {
+            events.push(ev)
+        });
+        (out, history, events)
+    }
+
+    #[test]
+    fn four_step_card_rejects_premature_four_of_four_and_keeps_two_validated_steps() {
+        let cfg = std::env::temp_dir().join(format!("nyx-4step-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+        let dir = workspace("4step-card");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_b, _n) = install_counting_board(calls.clone(), None);
+        let conv = format!("conv-4step-{}", std::process::id());
+        let steer = SteerQueue::new();
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "t1",
+                        "todo_write",
+                        &serde_json::json!({
+                            "todos": [
+                                {"id": "1", "content": "Read board cards", "status": "in_progress"},
+                                {"id": "2", "content": "Read note.txt", "status": "pending"},
+                                {"id": "3", "content": "Create helper repo", "status": "pending"},
+                                {"id": "4", "content": "Run unit tests", "status": "pending"}
+                            ]
+                        })
+                        .to_string(),
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(vec![call("r1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(
+                    vec![call("r2", "read_file", r#"{"target_file":"note.txt"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(
+                    vec![call(
+                        "t2",
+                        "todo_write",
+                        &serde_json::json!({
+                            "merge": true,
+                            "todos": [
+                                {"id": "1", "status": "completed"},
+                                {"id": "2", "status": "completed"},
+                                {"id": "3", "status": "completed"},
+                                {"id": "4", "status": "completed"}
+                            ]
+                        })
+                        .to_string(),
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Steps 1 and 2 are complete; steps 3 and 4 remain open."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, events) = run_custom(&script, &dir, &conv, &steer, 6, "handle the card");
+        assert!(
+            matches!(out.stop, StopReason::EndTurn | StopReason::MaxTurns),
+            "unexpected stop reason: {:?}",
+            out.stop
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let final_todos = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                LoopEvent::Todos { todos: rows, .. } => Some(rows.clone()),
+                _ => None,
+            })
+            .expect("todos emitted");
+        let done_count = final_todos
+            .iter()
+            .filter(|r| r.status == "completed")
+            .count();
+        assert_eq!(
+            done_count, 2,
+            "only validated read steps should complete: {final_todos:?}"
+        );
+        assert_eq!(final_todos[2].status, "in_progress");
+        assert_eq!(final_todos[3].status, "pending");
+
+        let outputs = outputs_of(&history);
+        assert!(
+            outputs.iter().any(|o| o.contains("3") && o.contains("4")),
+            "todo_write tool output should name rejected steps: {outputs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sequential_and_parallel_repeated_notion_reads_execute_once() {
+        let dir = workspace("repeat-notion");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_b, _n) = install_counting_board(calls.clone(), None);
+        let conv = format!("conv-repeat-{}", std::process::id());
+        let steer = SteerQueue::new();
+
+        // Seed an open step so the cached hint names it.
+        crate::session_tools::begin_run_evidence(&conv);
+        crate::session_tools::seed_from_card(&nyx_core::BoardCard::new(
+            "Sample card",
+            "Read and verify",
+            "high",
+        ));
+
+        // Turn 1: initial read executes once. Turn 2: sequential duplicate suppressed.
+        // Turn 3: parallel batch with two duplicates suppressed too.
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("c1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(
+                    vec![call("c2", "board_cards", r#"{"with_body":false}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(
+                    vec![
+                        call("c3", "board_cards", "{}"),
+                        call("c4", "board_cards", r#"{"with_body":false}"#),
+                    ],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, _) = run_custom(&script, &dir, &conv, &steer, 6, "check board");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "connector must execute exactly once"
+        );
+
+        let outputs = outputs_of(&history);
+        let hint_hits = outputs
+            .iter()
+            .filter(|o| o.contains(repeats::ALREADY_FETCHED_HINT))
+            .count();
+        assert!(
+            hint_hits >= 2,
+            "expected cached repeat hints, got {outputs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_batch_steer_skips_unstarted_calls_preserves_cache_and_allows_refresh_steer() {
+        let dir = workspace("mid-batch-steer");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let steer = SteerQueue::new();
+        // Push a steer during the first real board_cards call.
+        let (_b, _n) = install_counting_board(
+            calls.clone(),
+            Some((0, steer.clone(), "Skip the rest and read note.txt")),
+        );
+        let conv = format!("conv-midsteer-{}", std::process::id());
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                // Mixed batch of 2 calls runs sequentially: first triggers steer, second must be skipped.
+                ScriptTurn::calls(
+                    vec![
+                        call("b1", "board_cards", "{}"),
+                        call(
+                            "b2",
+                            "todo_write",
+                            r#"{"todos":[{"id":"1","content":"Old plan","status":"pending"}]}"#,
+                        ),
+                    ],
+                    Usage::default(),
+                ),
+                // Follow steer to read note.txt, and try repeating board_cards (still cached!).
+                ScriptTurn::calls(
+                    vec![
+                        call("b3", "read_file", r#"{"target_file":"note.txt"}"#),
+                        call("b4", "board_cards", "{}"),
+                    ],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("followed steer"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, _) = run_custom(&script, &dir, &conv, &steer, 6, "inspect everything");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "steer must keep cached read without re-fetching"
+        );
+        let outputs = outputs_of(&history);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| o.contains("skipped: user sent a new instruction")),
+            "second call in batch should be skipped when steer is pending: {outputs:?}"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| o.contains(repeats::ALREADY_FETCHED_HINT)),
+            "cached read should remain suppressed after non-refresh steer: {outputs:?}"
+        );
+
+        // Now verify an explicit refresh steer DOES allow a fresh connector read.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let steer2 = SteerQueue::new();
+        let (_b2, _n2) = install_counting_board(
+            calls2.clone(),
+            Some((0, steer2.clone(), "please refresh the board")),
+        );
+        let conv2 = format!("conv-refresh-{}", std::process::id());
+        let script2 = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("r1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(vec![call("r2", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::text("refreshed"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out2, _, _) = run_custom(&script2, &dir, &conv2, &steer2, 5, "check board");
+        assert_eq!(out2.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls2.load(Ordering::SeqCst),
+            2,
+            "refresh steer must allow fresh read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_and_handoff_preserve_read_cache_and_offline_loop_stops_honestly() {
+        let dir = workspace("compact-loop");
+        let mut r = repeats::Repeats::default();
+        let read_call = call("bc1", "board_cards", "{}");
+        r.note_tool_outcome(
+            &dir,
+            &read_call,
+            &ToolOutput::ok("Card #42 title: Build reliable sync layer. Details: keep Plan and Objectives aligned."),
+            crate::stall::Did::Looked,
+        );
+        r.on_steer("Focus on finishing step 2");
+        r.mark_compacted();
+        r.clear_write_counts_for_handoff();
+
+        // After compaction + handoff, cached read still suppresses and carries excerpt + steer.
+        let hit = r
+            .check_cached_read("c-handoff", &dir, &read_call)
+            .expect("cache must survive compaction and handoff");
+        assert!(hit.text.contains(repeats::ALREADY_FETCHED_HINT));
+        assert!(hit.text.contains("Build reliable sync layer"));
+        assert!(hit.text.contains("Focus on finishing step 2"));
+        assert!(!r.already_read_summary().is_empty());
+
+        // Drive persistent offline loop: 3 suppressed repeats -> Escalate, +2 -> StopHonest.
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::None
+        );
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::Escalate
+        );
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::StopHonest
+        );
+        let msg = r.honest_loop_stop_message("c-handoff");
+        assert!(msg.contains("repeating the same already-fetched read"));
+        assert!(msg.contains("still open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

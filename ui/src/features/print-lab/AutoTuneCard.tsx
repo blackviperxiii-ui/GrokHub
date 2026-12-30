@@ -17,16 +17,29 @@ function listed(parts: string[]): string {
 /** What was measured, in the order it matters for a print. Thresholds match backend safety/recommend rules. */
 export function measuredWords(shape: ModelAnalysis, nozzleMm = 0.4): string {
   const parts = [`${shape.sizeMm.map((mm) => Math.round(mm)).join(" × ")} mm`];
-  if (shape.fitsBed === false) parts.push("too big for this printer");
+  if (shape.fitsBed === false) {
+    parts.push(shape.fitsBedRotated ? "too big until rotated on the bed" : "too big for this printer");
+  }
+  const floating = shape.floatingBodies ?? 0;
+  if (floating > 0) {
+    parts.push(floating === 1 ? "1 piece floating above the bed" : `${floating} pieces floating above the bed`);
+  }
+  const open = shape.meshIssues?.openEdges ?? 0;
+  const non = shape.meshIssues?.nonManifoldEdges ?? 0;
+  if (open > 0 || non > 0) parts.push("open or non-manifold edges that need repair");
   if (shape.joints.articulated) parts.push("parts that need to move");
   else if (shape.joints.printInPlace) parts.push("joints that print in place");
   else if (shape.bodies > 1) parts.push(`${shape.bodies} separate pieces`);
   parts.push(shape.overhangs.unsupportedAreaMm2 > 25
     ? `overhangs up to ${Math.round(shape.overhangs.steepestDeg)}° that hang in the air`
     : "nothing that needs supports");
+  const bridge = shape.bridges?.longestMm ?? 0;
+  if (bridge > 10) parts.push(`bridges up to ${Math.round(bridge)} mm`);
   if (shape.stance.heightToBase >= 5) parts.push("tall on a narrow base");
   const wall = shape.thin.thinnestWallMm;
   if (wall !== null && wall < nozzleMm * 3 - 1e-9) parts.push(`walls as thin as ${wall.toFixed(1)} mm`);
+  const pin = shape.thin.thinnestPinMm;
+  if (pin != null && pin < nozzleMm * 4 - 1e-9) parts.push(`pins as thin as ${pin.toFixed(1)} mm`);
   return `Your model: ${listed(parts)}.`;
 }
 
@@ -88,6 +101,7 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
     : "Syncing the plate and presets…";
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   const skipped = tuned?.adjusted ?? [];
+  const geometryNotes = analysis ? geometryHints(analysis, nozzleMm) : [];
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
       <button type="button" className="auto-tune-go" disabled={tuning || running || syncing}
@@ -103,6 +117,9 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
         {measuring && <p><span className="studio-pill" data-tone="busy">Measuring mesh…</span></p>}
         {analysis && <p>{measuredWords(analysis, nozzleMm)}</p>}
+        {geometryNotes.map((note) => (
+          <p key={note} className="auto-tune-geometry-hint">{note}</p>
+        ))}
         {moving && <p>{moving}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
         {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
@@ -118,4 +135,33 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
       )}
     </section>
   );
+}
+
+/** Inline geometry hints ordered: blocking-style problems first, then suggestions. */
+export function geometryHints(shape: ModelAnalysis, nozzleMm = 0.4): string[] {
+  const notes: string[] = [];
+  const floating = shape.floatingBodies ?? 0;
+  if (floating > 0) {
+    notes.push(floating === 1
+      ? "One piece sits above the bed — drop it down or add supports."
+      : `${floating} pieces sit above the bed — drop them down or add supports.`);
+  }
+  const open = shape.meshIssues?.openEdges ?? 0;
+  const non = shape.meshIssues?.nonManifoldEdges ?? 0;
+  if (open > 0 || non > 0) {
+    notes.push("Open or non-manifold edges found — use Print Lab's built-in repair before slicing.");
+  }
+  const pin = shape.thin.thinnestPinMm;
+  if (pin != null && pin < nozzleMm * 4 - 1e-9) {
+    notes.push(`Thin pin (${pin.toFixed(1)} mm): outer wall slows to keep the tip from melting.`);
+  }
+  const bridge = shape.bridges?.longestMm ?? 0;
+  if (bridge > 10) {
+    notes.push(`Long bridge (${Math.round(bridge)} mm): overhang slowdown and bridge cooling stay on.`);
+  }
+  const gap = shape.joints.tightestGapMm;
+  if (shape.joints.printInPlace && gap != null && gap < 0.3 - 1e-9) {
+    notes.push(`Print-in-place gap is ${gap.toFixed(2)} mm (under 0.30 mm) — parts may fuse.`);
+  }
+  return notes;
 }

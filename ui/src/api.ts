@@ -200,6 +200,8 @@ export interface TodoWire {
   findings?: string[];
   decisions?: string[];
   verification?: { checks?: string[]; verdict: string };
+  kind?: string;
+  evidence?: string;
 }
 
 /** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
@@ -393,7 +395,7 @@ export type ChatEvent =
       id: string;
       prompt: string;
     }
-  | {
+    | {
       kind: "todos";
       todos: TodoWire[];
       plan?: PlanMeta;
@@ -1268,6 +1270,10 @@ export interface ChatTab {
   archivedAt?: number;
   deletedAt?: number;
   project?: string;
+  /** True when this chat does not sync (Main always; regular chats when opted out). */
+  syncDisabled?: boolean;
+  /** True when sync cannot be enabled (Main and previously received Main copies). */
+  syncLocked?: boolean;
 }
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */
@@ -1289,6 +1295,11 @@ export function chatTabSwitch(id: string): Promise<ChatTab> {
 
 export function chatTabPin(id: string): Promise<boolean> {
   return invoke<boolean>("chat_tab_pin", { id });
+}
+
+/** Opt a regular chat out of (or back into) mesh and manual `/sync`. */
+export function chatTabSetSync(id: string, syncDisabled: boolean): Promise<ChatTab> {
+  return invoke<ChatTab>("chat_tab_set_sync", { id, syncDisabled });
 }
 
 export function chatTabRename(id: string, title: string): Promise<void> {
@@ -3206,6 +3217,8 @@ export interface Mission {
   canAccept: boolean;
   /** The newest outcome is a success, so Undo has something to undo. */
   accepted: boolean;
+  /** Monotonic revision of the backing plan snapshot. */
+  planRevision?: number;
 }
 
 /** This week on the local clock, Monday first. */
@@ -3846,10 +3859,23 @@ export interface LibraryStatus {
   running: boolean;
 }
 
+/** The lineup's optional coding model: whether it was asked for, and the one
+ * this PC would run. */
+export interface CodingSlot {
+  on: boolean;
+  row: LibraryRow | null;
+  /** Download size of `row`. */
+  size: string | null;
+  /** Why no model fills the slot, or why it can't download now. */
+  note: string | null;
+}
+
 export interface LibraryView {
   tabs: LibraryTab[];
   /** The best lineup for this PC, one model per goal for hot-swap; `ids` may be empty when it is all downloaded. */
   lineup: LibraryQueueOffer | null;
+  /** The lineup's optional coding model. */
+  coding?: CodingSlot;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
   /** Files an older catalog downloaded that no row lists now. */
@@ -3864,6 +3890,11 @@ export interface RetiredModelFile {
   /** The catalog row that now downloads another file. */
   replacedBy: string;
   mb: number;
+}
+
+/** Put a coding model in the lineup, or take it out. Downloads nothing. */
+export function setLocalCoding(on: boolean): Promise<LibraryView> {
+  return invoke<LibraryView>("set_local_coding", { on });
 }
 
 /** Reads the hardware, so it can take a moment. */

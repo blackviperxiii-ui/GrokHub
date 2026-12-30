@@ -582,6 +582,66 @@ describe("Objectives beside chat", () => {
     }
   });
 
+  it("syncs ChatSide Objectives and ChatLeft immediately on live plan updates without waiting for the 30s poll", async () => {
+    const { dismissPlan, publishLiveTodos, resetPlanStore } = await import("./features/todos/planStore");
+    resetPlanStore();
+    try {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      api.getMission.mockResolvedValue({
+        xp: XP,
+        mission: {
+          ...MISSION.mission!,
+          done: 0,
+          total: 4,
+          steps: [
+            { id: "1", text: "Find card", status: "planned" },
+            { id: "2", text: "Read card", status: "planned" },
+            { id: "3", text: "Implement", status: "planned" },
+            { id: "4", text: "Update card", status: "planned" },
+          ],
+        },
+      } as unknown as MissionPage);
+      render(
+        <>
+          <ChatLeft active conversationId="c1" onOpen={() => {}} onOpenChat={() => {}} />
+          <ChatSide active conversationId="c1" pulse={false} onOpen={() => {}} />
+        </>,
+      );
+      expect(await screen.findAllByText("0 / 4")).toHaveLength(2);
+      const callsBefore = api.getMission.mock.calls.length;
+
+      await act(async () => {
+        publishLiveTodos("c1", [
+          { id: "1", content: "Find card", status: "completed" },
+          { id: "2", content: "Read card", status: "completed" },
+          { id: "3", content: "Implement", status: "in_progress" },
+          { id: "4", content: "Update card", status: "pending" },
+        ]);
+      });
+      expect(screen.getAllByText("2 / 4")).toHaveLength(2);
+      expect(api.getMission).toHaveBeenCalledTimes(callsBefore);
+
+      // Completed 4/4 remains visible while owning plan is visible, then hides on dismiss.
+      await act(async () => {
+        publishLiveTodos("c1", [
+          { id: "1", content: "Find card", status: "completed" },
+          { id: "2", content: "Read card", status: "completed" },
+          { id: "3", content: "Implement", status: "completed" },
+          { id: "4", content: "Update card", status: "completed" },
+        ]);
+      });
+      expect(screen.getAllByText("4 / 4")).toHaveLength(2);
+
+      await act(async () => {
+        dismissPlan("c1");
+      });
+      expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+    } finally {
+      resetPlanStore();
+      vi.useRealTimers();
+    }
+  });
+
   it("suppresses Objectives completely and reclaims DOM space when matching the active Chat plan", async () => {
     const { ChatPlanContext } = await import("./features/todos/chatPlanContext");
     const { container } = render(

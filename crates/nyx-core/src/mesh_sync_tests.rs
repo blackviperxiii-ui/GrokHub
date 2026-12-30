@@ -244,6 +244,40 @@ impl Device {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     }
+
+    fn write_tabs_store(&self, body: &str) {
+        fs::write(self.dir.join(crate::chat_sync_policy::STORE_FILE), body).unwrap();
+    }
+
+    fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
+        let mut tabs = serde_json::Map::new();
+        for id in opted_out {
+            tabs.insert(
+                (*id).into(),
+                serde_json::json!({ "syncDisabled": true }),
+            );
+        }
+        let body = serde_json::json!({
+            "mainId": main_id,
+            "tabs": tabs,
+            "syncResumeGeneration": 0,
+        });
+        self.write_tabs_store(&serde_json::to_string_pretty(&body).unwrap());
+    }
+
+    fn enable_chat_sync(&self, id: &str, generation: u64) {
+        let path = self.dir.join(crate::chat_sync_policy::STORE_FILE);
+        let mut store: serde_json::Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_else(|| serde_json::json!({ "tabs": {} }));
+        store["syncResumeGeneration"] = serde_json::json!(generation);
+        store["tabs"][id] = serde_json::json!({
+            "syncDisabled": false,
+            "syncResumeGeneration": generation,
+        });
+        fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    }
 }
 
 impl Drop for Device {
@@ -1057,4 +1091,401 @@ fn chat_pagination_across_small_pages_and_quiet_sync_no_echo() {
     let legacy = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
     assert!(legacy.delta.chats.is_empty());
     assert!(legacy.delta.attachments.is_empty());
+}
+
+#[test]
+fn main_chats_never_sync_in_either_direction() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.set_main_and_opt_out("shell-main-aaaa", &[]);
+    b.set_main_and_opt_out("shell-main-bbbb", &[]);
+    a.write_chat(
+        "shell-main-aaaa",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("main a private", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-main",
+        "Legacy Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("legacy main a", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-regular-a",
+        "Shared A",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("hello from a", "hi", 1200)],
+    );
+    b.write_chat(
+        "shell-main-bbbb",
+        "Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("main b private", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-main",
+        "Legacy Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("legacy main b", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-regular-b",
+        "Shared B",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("hello from b", "hi", 1200)],
+    );
+
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    let wire = serde_json::to_string(&link.pulled).unwrap();
+    assert!(!wire.contains("shell-main-aaaa"));
+    assert!(!wire.contains("main a private"));
+    assert!(!wire.contains("legacy main a"));
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular-a").exists());
+    assert!(!mesh_chat::session_path(&b.dir, "shell-main-aaaa").exists());
+    assert!(mesh_chat::session_path(&a.dir, "shell-main-aaaa").exists());
+
+    let mut rev = Direct::to(&b, now + 10);
+    cur.sync_over(&a, &b, &mut rev, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&a.dir, "shell-regular-b").exists());
+    assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
+
+    // Old-peer payload delivered directly to apply_page is still filtered.
+    let mut page = export_page(&a.store, &a.dir, SyncCursor::default(), &a.id, now, PAGE_BYTES)
+        .unwrap();
+    page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
+        id: "shell-main-oldpeer".into(),
+        header: Some(crate::hub_sync::ChatSyncHeader {
+            id: "shell-main-oldpeer".into(),
+            title: "Main".into(),
+            created: 1,
+            model: String::new(),
+            renamed: true,
+            title_updated_ms: 1,
+            forked_from: String::new(),
+        }),
+        messages: vec![],
+        updated_ms: now,
+        deleted: false,
+        deleted_at_ms: 0,
+    });
+    apply_page(&b.store, &b.dir, &page.delta, now).unwrap();
+    assert!(!mesh_chat::session_path(&b.dir, "shell-main-oldpeer").exists());
+}
+
+#[test]
+fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
+    let now = crate::now_ms();
+    let (a, b, c) = (Device::new("a"), Device::new("b"), Device::new("c"));
+    a.set_main_and_opt_out("shell-main-a", &["shell-paused"]);
+    b.set_main_and_opt_out("shell-main-b", &[]);
+    c.set_main_and_opt_out("shell-main-c", &[]);
+    a.write_chat(
+        "shell-paused",
+        "Paused",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("paused body", "ok", 1100)],
+    );
+    a.write_attach("shell-paused", "secret.bin", b"paused-bytes");
+    a.write_chat(
+        "shell-live",
+        "Live",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("live body", "ok", 1100)],
+    );
+    a.write_attach("shell-live", "ok.txt", b"live-bytes");
+
+    let mut ab = Cursors::default();
+    let mut link_ab = Direct::to(&a, now);
+    ab.sync_over(&b, &a, &mut link_ab, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
+    assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
+    assert!(b.read_attach("shell-paused", "secret.bin").is_none());
+    assert_eq!(b.read_attach("shell-live", "ok.txt").unwrap(), b"live-bytes");
+
+    // Three-device relay: B must not forward the excluded chat to C.
+    let mut bc = Cursors::default();
+    let mut link_bc = Direct::to(&b, now + 10);
+    bc.sync_over(&c, &b, &mut link_bc, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&c.dir, "shell-live").exists());
+    assert!(!mesh_chat::session_path(&c.dir, "shell-paused").exists());
+
+    // Incoming tombstone for the paused chat does not alter the local copy.
+    let tomb = crate::hub_sync::AmrDelta {
+        version: 1,
+        source_device_id: "peer".into(),
+        since_cursor: 0,
+        next_cursor: 1,
+        nodes: vec![],
+        edges: vec![],
+        skills: vec![],
+        prefs: vec![],
+        chats: vec![crate::hub_sync::ChatSyncRecord {
+            id: "shell-paused".into(),
+            header: None,
+            messages: vec![],
+            updated_ms: now + 50,
+            deleted: true,
+            deleted_at_ms: now + 50,
+        }],
+        attachments: vec![],
+    };
+    apply_page(&a.store, &a.dir, &tomb, now + 50).unwrap();
+    assert!(mesh_chat::session_path(&a.dir, "shell-paused").exists());
+    assert_eq!(a.read_chat_texts("shell-paused")[0], "paused body");
+}
+
+#[test]
+fn excluding_previously_synced_chat_creates_no_tombstones() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Simulate a Main copy that landed before this policy existed.
+    a.write_chat(
+        "shell-main-old",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("was synced", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-main-old",
+        "Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("was synced", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-regular",
+        "Regular",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("keep me", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular").exists());
+
+    // Seed an old item log entry for Main, then exclude both chats.
+    {
+        let mut log = read_item_log(&a.dir).unwrap();
+        bump_item(
+            &mut log,
+            &ItemKind::Chat.key("shell-main-old"),
+            "old".into(),
+            None,
+        );
+        write_item_log(&a.dir, &log).unwrap();
+    }
+    a.set_main_and_opt_out("shell-main-old", &["shell-regular"]);
+    let mut after = Direct::to(&a, now + 10);
+    cur.sync_over(&b, &a, &mut after, PAGE_BYTES).unwrap();
+    let wire = serde_json::to_string(&after.pulled).unwrap();
+    assert!(
+        !after.pulled.iter().any(|d| {
+            d.chats.iter().any(|c| {
+                (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted
+            })
+        }),
+        "exclusion must not emit deletion tombstones: {wire}"
+    );
+    assert!(mesh_chat::session_path(&a.dir, "shell-main-old").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-main-old").exists());
+    assert!(mesh_chat::session_path(&a.dir, "shell-regular").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular").exists());
+
+    // Pagination still progresses past excluded log entries with a tiny budget.
+    let page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 20,
+        MIN_PAGE_BYTES,
+    )
+    .unwrap();
+    assert!(page.next.items > 0 || page.delta.is_empty() || !page.more);
+}
+
+#[test]
+fn reenabled_chat_syncs_missed_changes_both_ways() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.set_main_and_opt_out("shell-main-a", &["shell-resume"]);
+    b.set_main_and_opt_out("shell-main-b", &["shell-resume"]);
+    a.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("base a", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("base b", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert_eq!(
+        b.read_chat_texts("shell-resume"),
+        vec!["base b".to_string(), "ok".to_string()]
+    );
+
+    a.append_chat_turn("shell-resume", "missed a", "ans a", 2000);
+    a.write_attach("shell-resume", "a.bin", b"attach-a");
+    b.append_chat_turn("shell-resume", "missed b", "ans b", 2100);
+    b.write_attach("shell-resume", "b.bin", b"attach-b");
+
+    a.enable_chat_sync("shell-resume", 1);
+    b.enable_chat_sync("shell-resume", 1);
+    let mut resume = Direct::to(&a, now + 10);
+    cur.sync_over(&b, &a, &mut resume, PAGE_BYTES).unwrap();
+    let mut resume2 = Direct::to(&b, now + 20);
+    cur.sync_over(&a, &b, &mut resume2, PAGE_BYTES).unwrap();
+
+    let a_texts = a.read_chat_texts("shell-resume");
+    let b_texts = b.read_chat_texts("shell-resume");
+    assert!(a_texts.iter().any(|t| t == "missed b"), "{a_texts:?}");
+    assert!(b_texts.iter().any(|t| t == "missed a"), "{b_texts:?}");
+    assert_eq!(a.read_attach("shell-resume", "b.bin").unwrap(), b"attach-b");
+    assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
+
+    let before = read_item_log(&a.dir).unwrap().cursor;
+    refresh_items(&a.dir, now + 30).unwrap();
+    let after = read_item_log(&a.dir).unwrap().cursor;
+    assert_eq!(before, after, "quiet refresh must not re-bump resume");
+}
+
+#[test]
+fn excluded_attachment_blobs_are_not_served_or_written() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.set_main_and_opt_out("shell-main-a", &["shell-excluded"]);
+    a.write_chat(
+        "shell-excluded",
+        "Excluded",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("x", "y", 1100)],
+    );
+    a.write_chat(
+        "shell-allowed",
+        "Allowed",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("x", "y", 1100)],
+    );
+    let unique = b"unique-excluded-bytes-only";
+    let shared = b"shared-bytes-for-both";
+    a.write_attach("shell-excluded", "only.bin", unique);
+    a.write_attach("shell-excluded", "shared.bin", shared);
+    a.write_attach("shell-allowed", "shared.bin", shared);
+    let unique_sha = mesh_chat::sha256_bytes(unique);
+    let shared_sha = mesh_chat::sha256_bytes(shared);
+
+    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+        .unwrap()
+        .is_none());
+    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+        .unwrap()
+        .is_some());
+
+    mesh_chat::add_pending_attachment(
+        &a.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-excluded".into(),
+            name: "pending.bin".into(),
+            sha256: unique_sha.clone(),
+            size: unique.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+    mesh_chat::add_pending_attachment(
+        &a.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-allowed".into(),
+            name: "pending.bin".into(),
+            sha256: unique_sha.clone(),
+            size: unique.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+    // Excluded pending is ignored; allowed still listed.
+    let hashes = mesh_chat::pending_blob_hashes(&a.dir);
+    assert_eq!(hashes, vec![unique_sha.clone()]);
+}
+
+#[test]
+fn regular_chat_titled_main_and_legacy_store_still_sync() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Legacy store JSON without new fields.
+    a.write_tabs_store(r#"{"tabs":{}}"#);
+    a.write_chat(
+        "shell-named-main",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("titled main still syncs", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-named-main").exists());
+    assert_eq!(
+        b.read_chat_texts("shell-named-main")[0],
+        "titled main still syncs"
+    );
 }

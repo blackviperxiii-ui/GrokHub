@@ -10,6 +10,7 @@ import {
   removeLibraryModel,
   removeRetiredModel,
   searchHfGguf,
+  setLocalCoding,
   type HfGgufFile,
   type HfGgufHit,
   type LibraryRow,
@@ -21,11 +22,16 @@ import { errorText } from "./errorText";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { DownloadCancelBar } from "./Progress";
 import { PRODUCT_NAME } from "./brand";
+import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
 
 export const HF_NOTE = `Find more models that run on this PC. Each one comes as quantized files (GGUF): smaller files use less memory and lose a little quality. ${PRODUCT_NAME} picks which model to use, so a download joins Auto.`;
 export const HF_NO_FILES = `No model files here that ${PRODUCT_NAME} can run.`;
 export const hfNoHits = (query: string) => `No models found for "${query}". Try another name.`;
+
+/** The coding switch's key among the busy rows. */
+const CODING_SWITCH = "coding-switch";
+const CODING_HINT = "Code tasks switch to it while Dynamic is on. Works offline.";
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -490,7 +496,43 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
-  const roles = lineup ? lineupRoleLines(lineup) : [];
+  // The coding slot draws its own row, with its size, fit and button.
+  const roles = lineup
+    ? lineupRoleLines(lineup).filter((role) => !role.startsWith("Coding:"))
+    : [];
+  const coding = view.coding;
+  const codingRow = coding?.on ? coding.row : null;
+  const codingAction = (row: LibraryRow) => {
+    const busy = busyIds.includes(row.id);
+    if (row.state === "downloaded") {
+      return (
+        <button
+          type="button"
+          className="quiet"
+          aria-label={`Remove ${row.name} from the coding slot`}
+          disabled={busy}
+          onClick={() => void runRow(row.id, () => removeLibraryModel(row.id))}
+        >
+          Remove
+        </button>
+      );
+    }
+    if (status.job?.id === row.id) return <span className="note">Downloading {status.job.pct}%</span>;
+    if (row.state === "queued") return <span className="note">Queued</span>;
+    if (row.state === "inUse") return <span className="note">In use</span>;
+    if (row.state !== "download" && row.state !== "resume") return null;
+    return (
+      <button
+        type="button"
+        className="quiet"
+        aria-label={`Download ${row.name} for the coding slot`}
+        disabled={busy}
+        onClick={() => void runRow(row.id, () => downloadModels([row.id]))}
+      >
+        {row.state === "resume" ? "Resume" : "Download"}
+      </button>
+    );
+  };
   const lineupDone = Boolean(lineup && lineup.ids.length === 0);
   /** The lineup was started here and its queue still runs. */
   const lineupRunning = jobActive && (lineupBusy || lineupStarted);
@@ -541,7 +583,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           <h4>Best lineup for this PC</h4>
           <p className="note">{lineupSummary(lineup.line)}</p>
           {lineup.reason && <p className="note">{lineup.reason}</p>}
-          {roles.length > 0 && (
+          {(roles.length > 0 || codingRow) && (
             <ul className="local-library-lineup-roles" aria-label="Lineup roles">
               {roles.map((role) => {
                 const shownRole = roleLabel(role);
@@ -563,7 +605,45 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                   </li>
                 );
               })}
+              {codingRow && (
+                <li
+                  className={`local-library-coding ${
+                    codingRow.state === "downloaded" || codingRow.state === "inUse"
+                      ? "lineup-role-downloaded"
+                      : "lineup-role-needed"
+                  }`}
+                >
+                  <span className="local-library-coding-name">Coding: {codingRow.name}</span>
+                  {coding?.size && <span className="note">{coding.size}</span>}
+                  {codingRow.bucket && (
+                    <span className={`badge local-bucket-${codingRow.bucket}`}>
+                      {bucketLabel(codingRow.bucket)}
+                    </span>
+                  )}
+                  {codingAction(codingRow)}
+                  {status.errors[codingRow.id] && (
+                    <span className="note error" role="status">
+                      {cleanErrorText(status.errors[codingRow.id].message)}
+                    </span>
+                  )}
+                </li>
+              )}
             </ul>
+          )}
+          {coding && (
+            <div className="local-library-coding-switch">
+              <Toggle
+                checked={coding.on}
+                disabled={busyIds.includes(CODING_SWITCH)}
+                describedBy="local-coding-hint"
+                onChange={(on) => void runRow(CODING_SWITCH, () => setLocalCoding(on))}
+              >
+                Include a dedicated local coding model
+              </Toggle>
+              <p className="note" id="local-coding-hint">
+                {coding.note ?? CODING_HINT}
+              </p>
+            </div>
           )}
           <div className="local-library-lineup-actions">
             {barPlace === "lineup" ? (

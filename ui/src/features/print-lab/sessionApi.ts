@@ -11,6 +11,8 @@ export type SettingValue = boolean | number | string | { z: number; filament: nu
 export interface SessionSelection {
   model: string | null;
   plate: PlacedModel[];
+  /** Which plate of a multi-plate 3MF Auto-Tune measures (0-based). */
+  selectedPlate?: number | null;
   machine: string;
   /** The saved printer that matches, so its spools can be looked up. */
   printer: string | null;
@@ -53,12 +55,17 @@ export interface SafetyFinding {
 export interface ModelAnalysis {
   sizeMm: [number, number, number];
   fitsBed: boolean | null;
+  fitsBedRotated?: boolean | null;
   bodies: number;
+  floatingBodies?: number;
   overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
+  bridges?: { count: number; longestMm: number };
   stance: { heightToBase: number };
-  thin: { thinnestWallMm: number | null };
+  thin: { thinnestWallMm: number | null; thinnestPinMm?: number | null };
+  meshIssues?: { openEdges: number; nonManifoldEdges: number };
   joints: {
     printInPlace: boolean;
+    tightestGapMm?: number | null;
     bedIslands?: number;
     smallestLayer1GapMm?: number | null;
     articulated?: boolean;
@@ -71,6 +78,8 @@ export interface PrinterCapabilities {
   hasCalibrationToggle: boolean;
   hasChamberTemp: boolean;
   hasAuxFan: boolean;
+  /** Softest Shore A this printer accepts without a soft-TPU warning. */
+  softTpuMinShoreA?: number | null;
 }
 
 /** What a setting takes. */

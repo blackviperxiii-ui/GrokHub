@@ -26,6 +26,9 @@ export interface AttentionItem {
     | string;
   title: string;
   detail: string | null;
+  whyNow?: string | null;
+  targetArtifact?: string | null;
+  pinned?: boolean;
   severity: "high" | "normal" | string;
   targetView: string;
   targetId: string | null;
@@ -202,4 +205,16 @@ export function getHomeCenterSnapshot(): Promise<HomeCenterSnapshot | null> {
 
 export function dismissHomeOpenLoop(key: string): Promise<void> {
   return call<void>("dismiss_home_open_loop", { key });
+}
+
+export function pinHomeOpenLoop(key: string, pinned: boolean): Promise<boolean> {
+  return call<boolean>("pin_home_open_loop", { key, pinned });
+}
+
+export function snoozeHomeOpenLoop(key: string, untilMs?: number): Promise<number> {
+  return call<number>("snooze_home_open_loop", { key, untilMs });
+}
+
+export function acceptHomeOpenLoop(key: string): Promise<boolean> {
+  return call<boolean>("accept_home_open_loop", { key });
 }

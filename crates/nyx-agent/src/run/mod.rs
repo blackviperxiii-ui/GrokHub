@@ -13,6 +13,7 @@ mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -505,6 +506,18 @@ pub struct TurnKept {
     pub folded: usize,
 }
 
+/// Zero-tool action guard state for one user turn (finalize + escalate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ZeroToolGuard {
+    #[default]
+    Initial,
+    Retried,
+    Escalating,
+    ToolStarted,
+    Clarified,
+    ReportedBlocked,
+}
+
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
 struct TurnState {
     /// Stable for this submitted ask, even when its wire messages are rebuilt.
@@ -615,9 +628,24 @@ struct TurnState {
     resume_prefix: Option<String>,
     /// When true, collapse must keep deliberate repeats the user asked for.
     keep_repeat: bool,
+    zero_tool_guard: ZeroToolGuard,
+    /// This turn was classified as a tool-backed action ask.
+    zero_tool_action: bool,
+    /// Models already tried on this turn's zero-tool escalate ladder.
+    tried_escalate_models: Vec<String>,
+    /// Mid-turn project folder bind from [`crate::tools::project_folder`].
+    /// Preview, prompt, checkpoints, tools, and verification use this when set.
+    workspace_live: Option<std::path::PathBuf>,
 }
 
 impl TurnState {
+    /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
+    pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.workspace_live
+            .as_deref()
+            .unwrap_or(fallback)
+    }
+
     fn new(
         input: &LoopIn<'_>,
         user_text: &str,
@@ -765,6 +793,10 @@ impl TurnState {
             retry_open: false,
             resume_prefix: None,
             keep_repeat: nyx_core::user_asked_to_repeat(user_text),
+            zero_tool_guard: ZeroToolGuard::default(),
+            zero_tool_action: false,
+            tried_escalate_models: Vec::new(),
+            workspace_live: None,
         }
     }
 }
@@ -876,7 +908,7 @@ fn flush_turn_disk(
         at.saturating_sub(thoughts.from),
         &thoughts.marks.borrow().thoughts,
     );
-    let cwd = input.workspace.display().to_string();
+    let cwd = state.workspace(input.workspace).display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,
@@ -1016,6 +1048,9 @@ pub(crate) fn run_loop_from(
         stage_post_turn_in_background(input.conversation_id, &out);
     }
     crate::client::pair_orphan_calls(history);
+    if input.depth == 0 {
+        crate::compact::clear_run_context(input.conversation_id);
+    }
     out
 }
 
@@ -1112,6 +1147,7 @@ fn run_turn(
     // Plain root chats checkpoint the ask (and later each tool batch) so a
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
+        crate::session_tools::begin_run_evidence(input.conversation_id);
         state.disk_at = Some(state.ask_at);
         flush_turn_disk(input, history, &mut state, thoughts, true);
     }
@@ -1333,10 +1369,7 @@ fn run_turn(
             );
         }
         if !input.conversation_id.is_empty() {
-            // Check the step off here, before the next model turn, so the
-            // plan card crosses it out even when the model batches todo_write.
-            // `todo_write` emits only when the current run's plan content changes.
-            crate::session_tools::check_off_finished_steps(input.conversation_id, on_event);
+            // `todo_write` emits validated `LoopEvent::Todos { todos, plan }` only when plan content changes.
         }
         finalize::attach_post_edit_lsp_diagnostics(
             input,

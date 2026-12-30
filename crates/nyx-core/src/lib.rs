@@ -162,6 +162,7 @@ pub mod learning;
 pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
+pub mod local_facts;
 pub mod local_fit;
 pub mod local_governor;
 pub mod local_hw_fit;
@@ -177,6 +178,7 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod chat_sync_policy;
 pub mod mesh_chat;
 pub mod mesh_sync;
 pub mod mission;
@@ -685,7 +687,7 @@ pub use pair::{
 };
 pub use paths::{
     cabin_session_cwd, cabin_work_root, canonical_session_cwd, chat_appears_in_history,
-    history_list_refresh_due, session_home, user_home,
+    default_new_project_root, history_list_refresh_due, projects_root, session_home, user_home,
 };
 pub use pc_health::{
     game_running, is_pc_health_card, observe, summary_card, BoundGuess, GameSession, ObserveOut,
@@ -712,7 +714,8 @@ pub use project::{
     project_menu_label, project_name_from_path, project_slug, project_work_path,
     refund_host_reserved, rename_node, resolve_acp_cwd, resolve_bind_path, restore_bound_path,
     seed_from_bound, settle_project_path, should_seed_sidebar, stage_project, toggle_folder,
-    upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct, ProjectNode,
+    unique_project_path, upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct,
+    ProjectNode,
 };
 pub use recipe::{
     act_window_search_bin, bin_on_path, computer_cmd_line, computer_drive, computer_drive_for,
@@ -761,11 +764,6 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
-pub use text_quality::{
-    classify_sensitivity, dedup_key, evaluate, evaluate_with, has_actionable_value, is_echo,
-    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
-    Surface,
-};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
@@ -842,6 +840,11 @@ pub use stream::{
     sse_done, sse_live_delta, stream_was_truncated, take_ui_text, StreamTokenKind, StreamUsage,
 };
 pub use task::{HubTask, Receipt};
+pub use text_quality::{
+    classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
+    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
+    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+};
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,
     clean_tab_title, default_thread_title, delete_thread, display_tab_title, empty_chat_draft,

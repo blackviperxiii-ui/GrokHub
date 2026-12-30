@@ -30,7 +30,7 @@ export default defineConfig({
     },
     {
       name: "chromium",
-      testMatch: /(?:composer-chips|chat-plan-scope)\.spec\.ts/,
+      testMatch: /(?:composer-chips|chat-plan-scope|chat-plan-sync-steer)\.spec\.ts/,
       use: {
         ...devices["Desktop Chrome"],
         launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },

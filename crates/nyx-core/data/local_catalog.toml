@@ -34,8 +34,9 @@
 # banned-ask check (`adult_guard.rs` and the agent's route screen) runs in
 # front of these like any other model. Official Qwen4-35B-A3B stock rows were
 # curated out; the AtomicChat Uncensored build remains, with the shared
-# `qwen4-35b-a3b-mtp` draft heads. Coding and the Ministral 3 14B reasoner
-# are official publisher GGUFs (no abliterated/uncensored mark). Dedicated
+# `qwen4-35b-a3b-mtp` draft heads. Coding rows and the Ministral 3 14B
+# reasoner are clean builds of the publisher's weights (no abliterated or
+# uncensored mark). Dedicated
 # uncensored rows stay for refusal routing.
 #
 # `use_case` is the job a row is for, shown in Download models:
@@ -69,6 +70,25 @@
 # launcher refuses a file whose size or SHA-256 isn't the row's, so another
 # model's projector under the same name never loads.
 
+# What is recorded beside a row, never used to download or launch it
+# (`local_facts.rs`):
+# - `[model.license_record]`: the licence on the original model's card
+#   (`upstream`) and the tag on the GGUF repo (`gguf_tag`), with a `note` when
+#   they disagree. `license` always follows the card.
+# - `[[model.scores]]`: one benchmark at one `precision`. A published score
+#   has `value`, `source` and `reported_by` ("official-leaderboard" or
+#   "vendor"); without them it is Unknown. A full-precision or vendor score
+#   never fills in for a quant nobody measured. `precision = "Unknown"` means
+#   the source doesn't state it.
+# - `[[model.engine_issues]]`: an open llama.cpp bug in the model's tool calls.
+#   "hold-tool-turns" keeps coding tool turns off it, "not-coding-default"
+#   prefers any other model for them; both end at build `fixed_in`.
+# - `coding_from`: the usable memory from which the row fills the Coding lineup
+#   slot (`model_lineup.rs`), on each kind of memory. The highest one the
+#   machine reaches wins; a missing kind never offers the row there.
+# - `general_model`: tagged for coding but not made for it, so other files of
+#   its family don't count as coding models.
+
 # `skills = { quality, chat, code, reason, write, long, adult }` on a chat
 # row: what it is good at, 0 to 100, from public results for its family
 # (`local_skills.rs`). The router picks the best model on disk per task with
@@ -83,7 +103,163 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 27
+version = 28
+
+[[model]]
+# Qwen3-Coder-Next 80B-A3B (Apache-2.0 hybrid MoE, 3B active) in the three
+# quants its repo ships near Q4. The Coding slot takes the biggest one that
+# fits with its context cache.
+id = "qwen3-coder-next-80b-a3b-q4_k_m"
+name = "Qwen3-Coder-Next 80B-A3B"
+repo = "unsloth/Qwen3-Coder-Next-GGUF"
+revision = "ce09c67b53bc8739eef83fe67b2f5d293c270632"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3-Coder-Next-Q4_K_M.gguf"
+sha256 = "9e6032d2f3b50a60f17ce8bf5a1d85c71af9b53b89c7978020ae7c660f29b090"
+download_mb = 46280
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "moe"]
+skills = { quality = 84, chat = 60, code = 94, reason = 80, write = 54, long = 86, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32768
+params_b = 79.67
+active_b = 3
+ctx_max = 262144
+run_mb = 47713   # 46280 weights + 408 KV at q8_0 (12 full-attention layers of 48 x 2 KV x hd256 = 24 KiB/tok at f16) + 1024 state and compute reserve; not measured
+needs_avx2 = true
+min_budget = { gpu = 49_152, unified = 49_152, cpu = 65_536 }
+coding_from = { gpu = 49_152, unified = 49_152 }
+tok_s = { gpu = 40, unified = 26, cpu = 12 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "agentic", "tools", "long_context"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "The strongest local coder, for 48 GB of GPU memory or a large unified-memory machine."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
+
+[[model]]
+id = "qwen3-coder-next-80b-a3b-iq4_xs"
+name = "Qwen3-Coder-Next 80B-A3B (IQ4_XS)"
+repo = "unsloth/Qwen3-Coder-Next-GGUF"
+revision = "ce09c67b53bc8739eef83fe67b2f5d293c270632"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3-Coder-Next-IQ4_XS.gguf"
+sha256 = "9039c9ebc67360f8760f32c8c72f800a74454b17c3fa287c0e2f34a55794e463"
+download_mb = 40699
+quant = "IQ4_XS"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "moe"]
+skills = { quality = 83, chat = 60, code = 93, reason = 79, write = 54, long = 86, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32768
+params_b = 79.67
+active_b = 3
+ctx_max = 262144
+run_mb = 42131   # 40699 weights + 408 KV at q8_0 (12 full-attention layers of 48 x 2 KV x hd256 = 24 KiB/tok at f16) + 1024 state and compute reserve; not measured
+needs_avx2 = true
+min_budget = { gpu = 43_008, unified = 43_008, cpu = 57_344 }
+coding_from = { gpu = 43_008, unified = 43_008 }
+tok_s = { gpu = 42, unified = 27, cpu = 12 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "agentic", "tools", "long_context"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "Qwen3-Coder-Next in a smaller quant, for a 64 GB unified-memory machine."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "IQ4_XS"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "IQ4_XS"
+
+[[model]]
+id = "qwen3-coder-next-80b-a3b-ud-iq4_xs"
+name = "Qwen3-Coder-Next 80B-A3B (UD-IQ4_XS)"
+repo = "unsloth/Qwen3-Coder-Next-GGUF"
+revision = "ce09c67b53bc8739eef83fe67b2f5d293c270632"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3-Coder-Next-UD-IQ4_XS.gguf"
+sha256 = "abf56d7fe8a0a99c15d220c13de4aa57b69cfba6ef4c2a007b56e34d7b40cd11"
+download_mb = 36649
+quant = "UD-IQ4_XS"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "moe"]
+skills = { quality = 82, chat = 60, code = 92, reason = 78, write = 54, long = 86, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32768
+params_b = 79.67
+active_b = 3
+ctx_max = 262144
+run_mb = 38081   # 36649 weights + 408 KV at q8_0 (12 full-attention layers of 48 x 2 KV x hd256 = 24 KiB/tok at f16) + 1024 state and compute reserve; not measured
+needs_avx2 = true
+min_budget = { gpu = 38_912, unified = 38_912, cpu = 49_152 }
+coding_from = { gpu = 38_912, unified = 38_912 }
+tok_s = { gpu = 44, unified = 28, cpu = 13 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "agentic", "tools", "long_context"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "Qwen3-Coder-Next in its smallest listed quant, for about 40 GB of model memory."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "UD-IQ4_XS"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "UD-IQ4_XS"
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -137,6 +313,77 @@ sha256 = "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651"
 bytes = 14_080_315_584
 place = "mem"
 
+# Broken tool calls in llama.cpp, reported on abliterated conversions like
+# this one. Set `fixed_in` to the first build with the fix once a local
+# tool-call test passes on it.
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#34529"
+effect = "hold-tool-turns"
+what = "With --jinja, a tool with two or more parameters gets empty arguments."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#36078"
+effect = "hold-tool-turns"
+what = "A streamed tool call can end in a 500 error."
+
+# The publisher of the stock quants measured these on its own builds; nobody
+# measured this file.
+[[model.scores]]
+benchmark = "Terminal-Bench 4.1"
+precision = "UD-Q4_K_XL"
+value = 19.11
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, UD-Q4_K_XL"
+
+[[model.scores]]
+benchmark = "Terminal-Bench 4.1"
+precision = "FP8"
+value = 22.58
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, FP8"
+
+[[model.scores]]
+benchmark = "LiveCodeBench v6"
+precision = "UD-Q4_K_XL"
+value = 72.52
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, UD-Q4_K_XL"
+
+[[model.scores]]
+benchmark = "LiveCodeBench v6"
+precision = "FP8"
+value = 72.57
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, FP8"
+
+[[model.scores]]
+benchmark = "Aider"
+precision = "UD-Q4_K_XL"
+value = 66.81
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, UD-Q4_K_XL"
+
+[[model.scores]]
+benchmark = "Aider"
+precision = "FP8"
+value = 69.71
+source = "https://unsloth.ai/docs/basics/dynamic-3.0-ggufs/unsloth-dynamic-3.5-ggufs"
+reported_by = "vendor"
+build = "Stock Qwen4-35B-A3B, FP8"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
+
 [[model]]
 # Bartowski imatrix quant of NVIDIA's clean, non-abliterated publisher weights.
 id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
@@ -177,6 +424,18 @@ cost_efficiency = 50
 tool_reliability = 85
 why = "Clean local coding specialist with switchable reasoning and tool use."
 uncensored = false
+
+[model.license_record]
+upstream = "openmdw-1.1"
+gguf_tag = "openmdw-1.1"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 # Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
 # It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
@@ -227,6 +486,57 @@ added_after = 23
 why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
 
 [[model]]
+id = "nanbeige4.3-33b-q4_k_m"
+name = "Nanbeige 4.3 33B"
+repo = "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF"
+revision = "9beb68421fdf7be095093a6888325fa2c83ddd38"
+uploader = "bartowski"
+evidence = "none"
+file = "Nanbeige_Nanbeige4.3-33B-Q4_K_M.gguf"
+sha256 = "2cef79855ca47ee6571e166db32a07089e34f3cf78e0397b262d124ddb814c37"
+download_mb = 19826
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "reasoning"]
+skills = { quality = 79, chat = 60, code = 89, reason = 82, write = 54, long = 66, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16384
+params_b = 33.12
+active_b = 33.12
+ctx_max = 524288
+run_mb = 22194   # 19826 weights + 1768 KV at q8_0 (52 layers x 8 KV x hd128 = 208 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 22_528, unified = 22_528 }
+coding_from = { gpu = 22_528, unified = 22_528 }
+tok_s = { gpu = 27, unified = 9, cpu = 3 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "reasoning"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "standard"
+cost_efficiency = 48
+tool_reliability = 80
+why = "Dense reasoning coder for a graphics card with 22 GB or more."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
+
+[[model]]
 id = "hermes-4.3-36b-heretic-i1-iq4_xs"
 name = "Hermes 4.3 36B"
 vocab = "qwen3"
@@ -267,6 +577,108 @@ cost_efficiency = 38
 tool_reliability = 86
 why = "Large Hermes for agentic offline work."
 uncensored = true
+
+[[model]]
+id = "nanbeige4.3-33b-iq4_xs"
+name = "Nanbeige 4.3 33B (IQ4_XS)"
+repo = "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF"
+revision = "9beb68421fdf7be095093a6888325fa2c83ddd38"
+uploader = "bartowski"
+evidence = "none"
+file = "Nanbeige_Nanbeige4.3-33B-IQ4_XS.gguf"
+sha256 = "510cb2e07497ee3e9b7cb20aae3f50998adb29d95a71e363ba342544a47647a3"
+download_mb = 17772
+quant = "IQ4_XS"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "reasoning"]
+skills = { quality = 78, chat = 60, code = 88, reason = 81, write = 54, long = 66, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 16384
+params_b = 33.12
+active_b = 33.12
+ctx_max = 524288
+run_mb = 20140   # 17772 weights + 1768 KV at q8_0 (52 layers x 8 KV x hd128 = 208 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 20_480, unified = 20_480 }
+coding_from = { gpu = 20_480, unified = 20_480 }
+tok_s = { gpu = 29, unified = 10, cpu = 3 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "reasoning"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "standard"
+cost_efficiency = 48
+tool_reliability = 80
+why = "Nanbeige 4.3 33B in the quant that fits a 20 GB graphics card."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "IQ4_XS"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "IQ4_XS"
+
+[[model]]
+id = "qwen3-coder-30b-a3b-instruct-q4_k_m"
+name = "Qwen3-Coder 30B-A3B Instruct"
+repo = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"
+revision = "b17cb02dd882d5b6ab62fc777ad2995f19668350"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+sha256 = "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
+download_mb = 17697
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools", "moe"]
+skills = { quality = 79, chat = 58, code = 90, reason = 74, write = 52, long = 80, adult = 35 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32768
+params_b = 30.53
+active_b = 3.3
+ctx_max = 262144
+run_mb = 19929   # 17697 weights + 1632 KV at q8_0 (48 layers x 4 KV x hd128 = 96 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 20_480, unified = 20_480, cpu = 24_576 }
+coding_from = { gpu = 24_576, unified = 20_480 }
+tok_s = { gpu = 60, unified = 35, cpu = 15 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "hard_code", "agentic", "tools"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "fast"
+cost_efficiency = 62
+tool_reliability = 86
+why = "Fast mixture-of-experts coder with room for a long context on 24 GB."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 [[model]]
 id = "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
@@ -354,6 +766,21 @@ tool_reliability = 82
 why = "Solid mid local for everyday offline chat and light code."
 uncensored = true
 
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#35022"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32561"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32362"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
 [[model]]
 # Meta's official Muse Glimmer 1.5 (INT4 Q4_K). Kept as publisher stock — not
 # abliterated — so the Auto pool can still pick it for coding/agent work.
@@ -426,15 +853,16 @@ badges = ["tools"]
 skills = { quality = 76, chat = 52, code = 88, reason = 68, write = 48, long = 64, adult = 40 }
 tier = "T3"
 route = "local:small"
-ctx_default = 12288
+ctx_default = 16384
 params_b = 24
 active_b = 24
 ctx_max = 262_144
-run_mb = 16190   # 13670 weights + 1920 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; 16384 would be 16830 and past 16 GB) + 600
+run_mb = 15630   # 13670 weights + 1360 KV at q8_0, the launch default (40 layers x 8 KV x hd128 = 160 KiB/tok at f16) + 600
 needs_avx2 = true
 drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
 projector = "devstral-small2-24b-mmproj"
 min_budget = { gpu = 16384, unified = 16384 }
+coding_from = { gpu = 16384, unified = 16384 }
 tok_s = { gpu = 32, unified = 14, cpu = 4 }
 tok_s_tier = { T4 = 41 }
 gaming_safe = false
@@ -445,6 +873,36 @@ speed_tier = "standard"
 cost_efficiency = 58
 tool_reliability = 88
 why = "Official local code model for mid edits offline."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "other"
+note = "The model card says Apache-2.0; this GGUF repo is tagged other, and another GGUF repo of the same model is tagged Apache-2.0. The licence file for this exact GGUF is unknown."
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Unknown"
+value = 56.4
+source = "https://www.swebench.com/"
+reported_by = "official-leaderboard"
+primary = true
+build = "Devstral Small (2512), mini-SWE-agent"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Unknown"
+value = 68.0
+source = "https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512"
+reported_by = "vendor"
+build = "Devstral-Small-2-24B-Instruct-2512"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 [[model]]
 # Optional CAD assistant; vision requires its separately pinned projector.
@@ -481,6 +939,58 @@ tok_s = { gpu = 30, unified = 20, cpu = 6 }
 projector = "qwen3.6-35b-a3b-cad-ud-iq3_s-mmproj"
 added_after = 23
 why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
+
+[[model]]
+id = "qwen2.5-coder-14b-instruct-q4_k_m"
+name = "Qwen2.5-Coder 14B Instruct"
+vocab = "qwen2"
+repo = "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF"
+revision = "5b379ec4bf71bafecb5f9081ad28b19939128988"
+uploader = "bartowski"
+evidence = "none"
+file = "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"
+sha256 = "2946d28c9e1bb2bcae6d42e8678863a31775df6f740315c7d7e6d6b6411f5937"
+download_mb = 8572
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools"]
+skills = { quality = 68, chat = 52, code = 86, reason = 62, write = 46, long = 62, adult = 30 }
+tier = "T3"
+route = "local:small"
+ctx_default = 16384
+params_b = 14.77
+active_b = 14.77
+ctx_max = 32768
+run_mb = 10804   # 8572 weights + 1632 KV at q8_0 (48 layers x 8 KV x hd128 = 192 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 11_264, unified = 11_264, cpu = 16_384 }
+coding_from = { gpu = 11_264, unified = 11_264 }
+tok_s = { gpu = 45, unified = 18, cpu = 6 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "tools"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "fast"
+cost_efficiency = 70
+tool_reliability = 84
+why = "Local coder for a 12 GB graphics card or a 16 GB unified-memory laptop."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 [[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
@@ -718,18 +1228,36 @@ tool_reliability = 80
 why = "Small-fast Gemma for everyday local chat."
 uncensored = true
 
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#35022"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32561"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32362"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
 [[model]]
 # Official Qwen GGUF of Qwen2.5-Coder-7B-Instruct. Publisher stock, not
 # abliterated, so refusal routing never treats it as uncensored.
 id = "qwen2.5-coder-7b-instruct-q4_k_m"
 name = "Qwen2.5-Coder 7B Instruct"
 vocab = "qwen2"
-repo = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
-revision = "13fb94bfda8c8cf22497dc57b78f391a9acb426a"
-uploader = "Qwen"
+repo = "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF"
+revision = "1f629da0c8bed16b9e50cee91c70693650e66c35"
+uploader = "bartowski"
 evidence = "published"
-file = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
-sha256 = "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c"
+# The repo's name differs only by case from the file this row downloaded
+# before, so on Windows and macOS the two would be one file.
+file = "bartowski-Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf"
+remote_file = "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf"
+sha256 = "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6"
 download_mb = 4466
 quant = "Q4_K_M"
 license = "Apache-2.0"
@@ -748,6 +1276,7 @@ ctx_max = 131_072
 run_mb = 5514   # 4466 weights + 448 KV (28 layers x 4 KV x hd128 = 56 KiB/tok) + 600
 needs_avx2 = true
 min_budget = { gpu = 6144, unified = 6144, cpu = 6144 }
+coding_from = { gpu = 6_000, unified = 6_144 }
 tok_s = { gpu = 70, unified = 32, cpu = 12 }
 tok_s_tier = { T1 = 24, T2 = 38, T3 = 81, T4 = 126 }
 gaming_safe = false
@@ -757,7 +1286,19 @@ avoid_for = ["chat_quick", "vision", "adult"]
 speed_tier = "fast"
 cost_efficiency = 80
 tool_reliability = 84
-why = "Official small local coder for 8 GB laptops and mid-range PCs."
+why = "Small local coder for 8 GB laptops and mid-range PCs."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 [[model]]
 id = "gemma-4-e2b-it-abliterated-q4_k"
@@ -800,6 +1341,130 @@ speed_tier = "instant"
 cost_efficiency = 98
 tool_reliability = 75
 why = "Smallest everyday local; keep warm for instant light asks."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#35022"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32561"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model.engine_issues]]
+issue = "ggml-org/llama.cpp#32362"
+effect = "not-coding-default"
+what = "Tool calls can be dropped or repeat in a loop."
+
+[[model]]
+# A general model, not a coding one. It is tagged for coding because it is the
+# Coding slot's pick where no coding model with an open licence is small
+# enough: CPU-only machines and 4 GB cards. `coding_from` hands every bigger
+# machine to a coding model.
+id = "qwen3-4b-q4_k_m"
+name = "Qwen3 4B"
+repo = "unsloth/Qwen3-4B-GGUF"
+revision = "22c9fc8a8c7700b76a1789366280a6a5a1ad1120"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3-4B-Q4_K_M.gguf"
+sha256 = "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a"
+download_mb = 2382
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools"]
+skills = { quality = 50, chat = 50, code = 58, reason = 52, write = 44, long = 44, adult = 30 }
+tier = "T1"
+route = "local:small"
+ctx_default = 8192
+params_b = 4.02
+active_b = 4.02
+ctx_max = 40960
+run_mb = 3594   # 2382 weights + 612 KV at q8_0 (36 layers x 8 KV x hd128 = 144 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 3_072, unified = 3_584, cpu = 3_072 }
+coding_from = { gpu = 3_072, unified = 3_584, cpu = 3_072 }
+general_model = true
+tok_s = { gpu = 90, unified = 45, cpu = 18 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "tools"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 74
+why = "Small general model that codes on a CPU-only PC or a 4 GB graphics card."
+
+[model.license_record]
+upstream = "apache-2.0"
+gguf_tag = "apache-2.0"
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
+
+[[model]]
+# Optional only: the Coding slot never picks it, because its licence isn't open.
+id = "qwen2.5-coder-3b-instruct-q4_k_m"
+name = "Qwen2.5-Coder 3B Instruct"
+vocab = "qwen2"
+repo = "unsloth/Qwen2.5-Coder-3B-Instruct-GGUF"
+revision = "0f03efdfa8dc8a7bf05644f003d444358e11c696"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf"
+sha256 = "32f0014400ca1c1f81e7fb5befa9b9af476ba967dcbf92bad27409228c57c5b4"
+download_mb = 1840
+quant = "Q4_K_M"
+license = "Qwen Research License"
+license_url = "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct/blob/main/LICENSE"
+kind = "big"
+use_case = "coding"
+optional = true
+added_after = 27
+badges = ["tools"]
+skills = { quality = 46, chat = 38, code = 62, reason = 42, write = 34, long = 42, adult = 25 }
+tier = "T1"
+route = "local:small"
+ctx_default = 8192
+params_b = 3.09
+active_b = 3.09
+ctx_max = 32768
+run_mb = 2746   # 1840 weights + 306 KV at q8_0 (36 layers x 2 KV x hd128 = 72 KiB/tok at f16) + 600
+needs_avx2 = true
+min_budget = { gpu = 3_072, unified = 3_072, cpu = 3_072 }
+tok_s = { gpu = 100, unified = 50, cpu = 22 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s", "skills"]
+best_for = ["code", "tools"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 70
+why = "Optional small coder for research use; its licence rules out commercial work."
+
+[model.license_record]
+upstream = "qwen-research"
+gguf_tag = "apache-2.0"
+note = "The GGUF repo is tagged Apache-2.0, but the model card says Qwen Research License, which binds: research and evaluation only, no commercial use."
+
+[[model.scores]]
+benchmark = "SWE-bench Verified"
+precision = "Q4_K_M"
+
+[[model.scores]]
+benchmark = "Tool-call evaluation"
+precision = "Q4_K_M"
 
 [[model]]
 id = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
@@ -874,7 +1539,7 @@ pairs_with = "devstral-small2-24b-q4_k_m"
 badges = []
 tier = "T3"
 route = "local:small"
-ctx_default = 12_288
+ctx_default = 16_384
 # Its file plus 15% for the picture encoder's compute buffer (`projector_mb`).
 run_mb = 964
 needs_avx2 = true

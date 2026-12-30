@@ -2837,7 +2837,28 @@ fn chip_row(
     let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
         let budget = crate::proactive::load_budget(dir);
         let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
-        nyx_core::anticipation::chips(
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(wb) = workboard::load(dir) {
+            for col in wb.columns {
+                if col.lane != workboard::Lane::Done {
+                    for card in col.cards {
+                        excluded.insert(nyx_core::text_quality::dedup_key(&card.title));
+                    }
+                }
+            }
+        }
+        for dec in inbox::decisions(dir) {
+            excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
+        }
+        // Surface priority: explicit chat ask > Home > chips > proactive.
+        if surface == chips::HOME {
+            for loop_ in &store.loops {
+                if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
+                    excluded.insert(nyx_core::text_quality::dedup_key(loop_.display_text()));
+                }
+            }
+        }
+        nyx_core::anticipation::chips_excluding(
             &store,
             nyx_core::anticipation::Gate {
                 quiet,
@@ -2846,6 +2867,7 @@ fn chip_row(
             },
             local.hour,
             local.now_ms,
+            &excluded,
         )
     } else {
         Vec::new()
@@ -3762,10 +3784,7 @@ async fn save_github_token(
     .await??;
     if trimmed.is_empty() {
         github_readiness::discard();
-        let _ = app.emit(
-            github_readiness::CHANGED_EVENT,
-            github_readiness::get(&dir),
-        );
+        let _ = app.emit(github_readiness::CHANGED_EVENT, github_readiness::get(&dir));
     } else if view.token_set {
         github_readiness::start_auto(app, dir);
     }
@@ -5939,6 +5958,7 @@ pub fn run() {
             commands::chat_history::list_deleted_chats,
             commands::chat_history::chat_tab_switch,
             commands::chat_history::chat_tab_pin,
+            commands::chat_history::chat_tab_set_sync,
             commands::chat_history::chat_tab_rename,
             commands::chat_history::chat_tab_archive,
             commands::chat_history::chat_tab_unarchive,
@@ -6275,6 +6295,7 @@ pub fn run() {
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
+            commands::models::set_local_coding,
             commands::models::set_local_use,
             commands::route_mode::get_route_mode,
             commands::route_mode::set_route_mode,
@@ -6535,6 +6556,9 @@ pub fn run() {
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
             home_center::dismiss_home_open_loop,
+            home_center::pin_home_open_loop,
+            home_center::snooze_home_open_loop,
+            home_center::accept_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,

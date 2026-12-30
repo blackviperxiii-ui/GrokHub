@@ -25,6 +25,7 @@
 
 pub mod backup;
 pub mod belief;
+pub mod context_log;
 pub mod decide;
 pub mod experiment;
 pub mod habit;
@@ -158,6 +159,7 @@ impl Engine {
         self.stream = Stream::default();
         self.unsaved.clear();
         store::forget_all(&self.config_dir)?;
+        context_log::forget_all(&self.config_dir)?;
         decide::with_state(&self.config_dir, decide::State::forget_learned);
         Ok(())
     }

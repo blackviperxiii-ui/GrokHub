@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { AutoTuneCard, articulatedWords, measuredWords, pickedWords } from "./AutoTuneCard";
+import { AutoTuneCard, articulatedWords, geometryHints, measuredWords, pickedWords } from "./AutoTuneCard";
 import type { ModelAnalysis, SettingState, TuneGoal, TuneReport } from "./sessionApi";
 
 const CUBE: ModelAnalysis = {
@@ -184,6 +184,41 @@ describe("what the card says", () => {
     }, 0.6)).toBe("Your model: 40 × 40 × 40 mm, nothing that needs supports and walls as thin as 1.5 mm.");
     expect(measuredWords({ ...CUBE, bodies: 4, joints: { printInPlace: true } }))
       .toBe("Your model: 20 × 20 × 120 mm, joints that print in place and nothing that needs supports.");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("1 piece floating above the bed");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("bridges up to 22 mm");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("pins as thin as 1.1 mm");
+    expect(geometryHints({
+      ...CUBE,
+      floatingBodies: 2,
+      bridges: { count: 1, longestMm: 18 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 0.9 },
+      meshIssues: { openEdges: 1, nonManifoldEdges: 1 },
+      joints: { printInPlace: true, tightestGapMm: 0.29 },
+    })).toEqual([
+      "2 pieces sit above the bed — drop them down or add supports.",
+      "Open or non-manifold edges found — use Print Lab's built-in repair before slicing.",
+      "Thin pin (0.9 mm): outer wall slows to keep the tip from melting.",
+      "Long bridge (18 mm): overhang slowdown and bridge cooling stay on.",
+      "Print-in-place gap is 0.29 mm (under 0.30 mm) — parts may fuse.",
+    ]);
   });
 
   it("counts one and many, with and without a tune", () => {

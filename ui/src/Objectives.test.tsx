@@ -208,4 +208,64 @@ describe("Objectives", () => {
     expect(getComputedStyle(fill).display).toBe("block");
     expect(getComputedStyle(fill).width).toBe("60%");
   });
+
+  it("syncs immediately from live planStore updates without waiting for a poll", async () => {
+    const { publishLiveTodos, resetPlanStore } = await import("./features/todos/planStore");
+    const { act } = await import("@testing-library/react");
+    resetPlanStore();
+    try {
+      api.getMission.mockResolvedValue({
+        mission: mission({
+          done: 0,
+          total: 4,
+          steps: [
+            { id: "s1", text: "Step one", status: "planned" },
+            { id: "s2", text: "Step two", status: "planned" },
+            { id: "s3", text: "Step three", status: "planned" },
+            { id: "s4", text: "Step four", status: "planned" },
+          ],
+        }),
+        xp: XP,
+      });
+      view();
+      expect(await screen.findByText("0 / 4")).toBeInTheDocument();
+
+      act(() => {
+        publishLiveTodos(
+          "shell-m",
+          [
+            { id: "s1", content: "Step one", status: "completed" },
+            { id: "s2", content: "Step two", status: "completed" },
+            { id: "s3", content: "Step three", status: "in_progress" },
+            { id: "s4", content: "Step four", status: "pending" },
+          ],
+          {
+            planId: "plan-live-1",
+            conversationId: "shell-m",
+            runId: "run-1",
+            activeRunId: "run-1",
+            origin: "user",
+            trigger: "composer",
+            state: "active",
+            createdMs: 1,
+            updatedMs: 2,
+            revision: 2,
+          },
+        );
+      });
+
+      expect(await screen.findByText("2 / 4")).toBeInTheDocument();
+      const list = screen.getByRole("list", { name: "Steps" });
+      const rows = within(list).getAllByRole("listitem");
+      expect(rows.map((r) => r.textContent)).toEqual([
+        "Step oneDONE",
+        "Step twoDONE",
+        "Step threeIN PROGRESS",
+        "Step four",
+      ]);
+      expect(api.getMission).toHaveBeenCalledTimes(1);
+    } finally {
+      resetPlanStore();
+    }
+  });
 });

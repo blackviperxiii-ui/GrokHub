@@ -801,8 +801,10 @@ mod auto_tune {
         ModelAnalysis {
             size_mm: [40.0; 3],
             fits_bed: Some(true),
+            fits_bed_rotated: Some(true),
             triangles: 12,
             bodies: 1,
+            floating_bodies: 0,
             filaments: 1,
             overhangs: Overhangs::default(),
             flat_undersides: FlatUndersides::default(),
@@ -824,7 +826,9 @@ mod auto_tune {
                 tightest_gap_mm,
                 ..Joints::default()
             },
+            mesh_issues: Default::default(),
             sloped_top_area_mm2: 0.0,
+            per_plate: Vec::new(),
         }
     }
 

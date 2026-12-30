@@ -31,6 +31,9 @@ const api = vi.hoisted(() => ({
       plan?: { planOrigin?: "user" | "nyx"; planTrigger?: string },
     ) => Promise<string>
   >(),
+  getQueue: vi.fn<() => Promise<{ todos: unknown[]; tasks: unknown[]; plan?: unknown }>>(() =>
+    Promise.resolve({ todos: [], tasks: [] }),
+  ),
   checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
@@ -100,12 +103,12 @@ const api = vi.hoisted(() => ({
   listDeletedChats: vi.fn(() => Promise.resolve([])),
   chatTabSwitch: vi.fn(),
   chatTabPin: vi.fn(),
+  chatTabSetSync: vi.fn(),
   chatTabRename: vi.fn(),
   chatTabArchive: vi.fn(),
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
-  getQueue: vi.fn(() => Promise.resolve({ todos: [], tasks: [] })),
   sessionMarkPlanDone: vi.fn((conversationId: string, planId?: string) =>
     Promise.resolve({
       planId: planId ?? "plan-1",
@@ -201,6 +204,7 @@ vi.mock("./api", () => ({
   listDeletedChats: api.listDeletedChats,
   chatTabSwitch: api.chatTabSwitch,
   chatTabPin: api.chatTabPin,
+  chatTabSetSync: api.chatTabSetSync,
   chatTabRename: api.chatTabRename,
   chatTabArchive: api.chatTabArchive,
   chatTabUnarchive: api.chatTabUnarchive,
@@ -3209,6 +3213,10 @@ describe("Chat", () => {
   });
 
   describe("plan scope", () => {
+    beforeEach(async () => {
+      const { resetPlanStore } = await import("./features/todos/planStore");
+      resetPlanStore();
+    });
     const USER_PLAN = {
       planId: "plan-1",
       conversationId: "",
@@ -4001,24 +4009,57 @@ describe("Chat history", () => {
           role: "user",
           text: "<standing_rules>\nKeep it short.\n<dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>",
         },
+        {
+          role: "user",
+          text: "<dangerous_actions>\nnone\n</dangerous_actions>",
+        },
         { role: "user", text: "now the roof" },
         {
           role: "assistant",
           text: "Roof done.\n<harness_ledger>\nFiles written:\n- a.rs\n</harness_ledger>",
         },
+        {
+          role: "thought",
+          text: "Planning.\n<standing_rules>\nKeep short.\n</standing_rules>",
+        },
+        { role: "user", text: "what does a <standing_rules> tag mean?" },
       ],
     };
-    expect(itemsFrom(compacted)).toEqual([
+    const items = itemsFrom(compacted);
+    expect(items).toEqual([
       { kind: "user", text: "fix the dock" },
       { kind: "assistant", text: "On it.", streaming: false },
       { kind: "user", text: "and the bar" },
       { kind: "assistant", text: "Done.", streaming: false },
       { kind: "user", text: "now the roof" },
       { kind: "assistant", text: "Roof done.", streaming: false },
+      { kind: "thought", text: "Planning." },
+      { kind: "user", text: "what does a <standing_rules> tag mean?" },
     ]);
-    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("<harness_ledger>");
-    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("<standing_rules>");
-    expect(JSON.stringify(itemsFrom(compacted))).not.toContain("This session is being continued");
+    // Artifact-only bubbles are gone; a normal ask that names a tag still shows.
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<standing_rules>"))).toBe(
+      false,
+    );
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<harness_ledger>"))).toBe(
+      false,
+    );
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<dangerous_actions>"))).toBe(
+      false,
+    );
+    expect(
+      items.some(
+        (i) =>
+          i.kind === "user" &&
+          i.text.startsWith("This session is being continued from a previous conversation"),
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(items)).not.toContain("<harness_ledger>");
+    // A normal ask may mention the tag name in prose; only artifact bubbles
+    // are forbidden (checked via startsWith above).
+    const roof = items.find(
+      (i) => i.kind === "assistant" && "text" in i && i.text.startsWith("Roof done"),
+    );
+    expect(roof && "text" in roof ? roof.text : "").toBe("Roof done.");
   });
 
   it("replaces leaked stall Blocked harness text with a friendly line", () => {
@@ -5035,7 +5076,7 @@ describe("Chat steering", () => {
     expect(api.codeSessionPlan).not.toHaveBeenCalled();
   });
 
-  it("Send button sends a mid-turn interjection without cancelling or showing a Steered label", async () => {
+  it("Send button sends a mid-turn interjection without cancelling and without a Steered badge", async () => {
     let finish!: () => void;
     api.sendChat.mockImplementationOnce(
       () =>
@@ -5062,6 +5103,7 @@ describe("Chat steering", () => {
 
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "focus on tests first"));
     expect(api.cancelChat).not.toHaveBeenCalled();
+    expect(document.querySelector(".steer-badge")).toBeNull();
     expect(screen.queryByText("Steered")).toBeNull();
     expect(screen.getByText("focus on tests first")).toBeVisible();
 
@@ -5195,6 +5237,7 @@ describe("Chat activity density", () => {
     await userEvent.type(screen.getByLabelText("Message"), "also check tests");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(screen.getByText("also check tests")).toBeVisible());
+    expect(document.querySelector(".steer-badge")).toBeNull();
     expect(screen.queryByText("Steered")).toBeNull();
     emit(id, { kind: "text", text: "Midway note." });
     emit(id, { kind: "tool", id: "t2", title: "grep_files", status: "completed", detail: "" });
@@ -5276,8 +5319,10 @@ describe("Chat activity density", () => {
   });
 });
 
-describe("Chat mid-run UX", () => {
-  beforeEach(() => {
+describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
+  beforeEach(async () => {
+    const { resetPlanStore } = await import("./features/todos/planStore");
+    resetPlanStore();
     for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
     api.closeChat.mockResolvedValue();
     api.cancelChat.mockResolvedValue();
@@ -5313,6 +5358,128 @@ describe("Chat mid-run UX", () => {
     api.getPcSnapshot.mockReset().mockRejectedValue(new Error("no snapshot"));
     api.handler = null;
     localStorage.clear();
+  });
+
+  it("updates Plan pill immediately on live todos events and drops stale polls", async () => {
+    let resolvePoll!: (v: { todos: unknown[]; tasks: unknown[] }) => void;
+    api.getQueue.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    const { getPlanSnapshot } = await import("./features/todos/planStore");
+    const onConversation = vi.fn();
+    render(<Chat onOpenSettings={() => {}} onConversation={onConversation} />);
+    await waitFor(() => expect(onConversation).toHaveBeenCalledTimes(1));
+    const id = onConversation.mock.calls[0][0];
+
+    // Live event arrives while the initial getQueue poll is still in flight.
+    act(() => {
+      emit(id, {
+        kind: "todos",
+        todos: [
+          { id: "1", content: "Inspect repo", status: "completed" },
+          { id: "2", content: "Apply patch", status: "completed" },
+          { id: "3", content: "Run tests", status: "in_progress" },
+          { id: "4", content: "Open PR", status: "pending" },
+        ],
+        plan: {
+          planId: "plan-chat-1",
+          conversationId: id,
+          runId: "run-1",
+          activeRunId: "run-1",
+          origin: "user",
+          trigger: "composer",
+          state: "active",
+          createdMs: 1,
+          updatedMs: 2,
+          revision: 3,
+        },
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText(/2\/4/)).toBeVisible());
+    expect(getPlanSnapshot(id)?.todos.filter((t) => t.status === "completed")).toHaveLength(2);
+
+    // Late stale poll resolves with older 0/4 snapshot and must be ignored.
+    await act(async () => {
+      resolvePoll({
+        todos: [
+          { id: "1", content: "Inspect repo", status: "pending" },
+          { id: "2", content: "Apply patch", status: "pending" },
+        ],
+        tasks: [],
+      });
+    });
+
+    expect(getPlanSnapshot(id)?.todos.filter((t) => t.status === "completed")).toHaveLength(2);
+    expect(screen.getByText(/2\/4/)).toBeVisible();
+  });
+
+  it("isolates plan snapshots when switching conversations", async () => {
+    const { getPlanSnapshot } = await import("./features/todos/planStore");
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const first = await startTurn("first chat");
+
+    act(() => {
+      emit(first, {
+        kind: "todos",
+        todos: [
+          { id: "a", content: "First chat step", status: "completed" },
+          { id: "b", content: "First chat open", status: "pending" },
+        ],
+        plan: {
+          planId: "plan-first",
+          conversationId: first,
+          runId: "run-first",
+          activeRunId: "run-first",
+          origin: "user",
+          trigger: "composer",
+          state: "active",
+          createdMs: 1,
+          updatedMs: 1,
+          revision: 1,
+        },
+      });
+      emit("other-chat", {
+        kind: "todos",
+        todos: [
+          { id: "x", content: "Other chat step", status: "pending" },
+        ],
+        plan: {
+          planId: "plan-other",
+          conversationId: "other-chat",
+          runId: "run-other",
+          activeRunId: "run-other",
+          origin: "user",
+          trigger: "composer",
+          state: "active",
+          createdMs: 1,
+          updatedMs: 1,
+          revision: 1,
+        },
+      });
+    });
+
+    expect(getPlanSnapshot(first)?.todos).toHaveLength(2);
+    expect(getPlanSnapshot("other-chat")?.todos).toHaveLength(1);
+    expect(getPlanSnapshot("other-chat")?.todos[0].content).toBe("Other chat step");
+    expect(screen.getByText(/1\/2/)).toBeVisible();
+    finish();
+  });
+
+  it("never strips literal 'Steered' text from a normal user message", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "shell-literal-steered",
+      title: "literal",
+      lines: [{ role: "user", text: "Steered the car safely into the garage" }],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("Steered the car safely into the garage")).toBeVisible();
+    expect(document.querySelector(".steer-badge")).toBeNull();
   });
 
   it("Fix 1: suppresses duplicate Objectives in ChatSide while preserving Agent plan and Mark done", async () => {

@@ -886,7 +886,8 @@ const HELD_RULES: [&str; 10] = [
 
 /// Casual chat with no local model able to answer it.
 pub(crate) const CASUAL_NEEDS_LOCAL: &str = "casual:needs_local";
-pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str = "This conversation needs a local model. Enable or install one in Settings → Local AI.";
+pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str =
+    "This conversation needs a local model. Enable or install one in Settings → Local AI.";
 
 /// The first step of a user turn records whether it is casual; later steps
 /// of the same turn keep that answer through tools and compaction.
@@ -1087,6 +1088,11 @@ fn decide_inspect_inner(
     // A typed chat turn reads its own kind: the lane (its band and model
     // needs) and the effort to start at, blended with its nearest labeled
     // turns when the embedding model is on disk. Everything else keeps its class.
+    let prior_owned = call
+        .request
+        .map(|r| super::action_intent::prior_user_from_input(&r.input))
+        .unwrap_or_default();
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let ask = (base_row.is_some_and(|r| r.class == super::ask::CHAT_CLASS)
         && !call.text.trim().is_empty())
     .then(|| {
@@ -1096,6 +1102,7 @@ fn decide_inspect_inner(
             planned_tools: call.planned_tools,
             plan_mode: call.plan_mode,
             prior: super::ask::prior(key),
+            prior_user: &prior_refs,
         };
         let read = super::ask::read(call.text, &cx);
         // Sensitive text must not be embedded or retained by the learner.
@@ -1759,6 +1766,7 @@ fn decide_inspect_inner(
         local: local_gate,
         goal: goal.clone(),
         text: call.text,
+        prior_user: &prior_refs,
         escalate_bias,
         prior_escalated,
         care_first,

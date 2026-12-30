@@ -96,6 +96,10 @@ pub fn start(config_dir: &Path) {
     if !first {
         return;
     }
+    // Context-change log: baseline the live picture, then only diffs.
+    // Async and off the Chat / routing / printing paths.
+    super::context_log::start(config_dir);
+    super::context_log::observe(context());
     // The thread lives as long as the app. If it can't start, signals still
     // reach the beliefs in memory and `flush` still writes them.
     let _ = std::thread::Builder::new()
@@ -255,6 +259,9 @@ pub fn set_context_at(ctx: SituationalContext, seq: u64) {
     }
     *slot = ctx;
     CONTEXT_WRITTEN.fetch_max(seq, Ordering::AcqRel);
+    drop(slot);
+    // Non-blocking: full queue or DB failure only bumps a drop counter.
+    super::context_log::observe(ctx);
 }
 
 /// Copy of the live context. Defaults until the shell publishes one.
@@ -327,6 +334,7 @@ pub fn flush() {
     if let Some(mut e) = engine() {
         e.flush(crate::now_ms());
     }
+    let _ = super::context_log::flush();
 }
 
 /// Reads the engine, e.g. to list the beliefs. `None` before [`start`].
