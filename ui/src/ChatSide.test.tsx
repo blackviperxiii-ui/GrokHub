@@ -386,6 +386,7 @@ describe("Objectives beside chat", () => {
     for (const fn of Object.values(desk)) fn.mockClear();
     api.getMission.mockReset().mockResolvedValue(MISSION);
     api.getPcSnapshot.mockReset().mockResolvedValue(PC_SLOT.tile.view as TileView);
+    api.getPulse.mockReset().mockResolvedValue(PULSE);
     api.listChats
       .mockReset()
       .mockResolvedValue([
@@ -579,5 +580,273 @@ describe("Objectives beside chat", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("syncs ChatSide Objectives and ChatLeft immediately on live plan updates without waiting for the 30s poll", async () => {
+    const { dismissPlan, publishLiveTodos, resetPlanStore } = await import("./features/todos/planStore");
+    resetPlanStore();
+    try {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      api.getMission.mockResolvedValue({
+        xp: XP,
+        mission: {
+          ...MISSION.mission!,
+          done: 0,
+          total: 4,
+          steps: [
+            { id: "1", text: "Find card", status: "planned" },
+            { id: "2", text: "Read card", status: "planned" },
+            { id: "3", text: "Implement", status: "planned" },
+            { id: "4", text: "Update card", status: "planned" },
+          ],
+        },
+      } as unknown as MissionPage);
+      render(
+        <>
+          <ChatLeft active conversationId="c1" onOpen={() => {}} onOpenChat={() => {}} />
+          <ChatSide active conversationId="c1" pulse={false} onOpen={() => {}} />
+        </>,
+      );
+      expect(await screen.findAllByText("0 / 4")).toHaveLength(2);
+      const callsBefore = api.getMission.mock.calls.length;
+
+      await act(async () => {
+        publishLiveTodos("c1", [
+          { id: "1", content: "Find card", status: "completed" },
+          { id: "2", content: "Read card", status: "completed" },
+          { id: "3", content: "Implement", status: "in_progress" },
+          { id: "4", content: "Update card", status: "pending" },
+        ]);
+      });
+      expect(screen.getAllByText("2 / 4")).toHaveLength(2);
+      expect(api.getMission).toHaveBeenCalledTimes(callsBefore);
+
+      // Completed 4/4 remains visible while owning plan is visible, then hides on dismiss.
+      await act(async () => {
+        publishLiveTodos("c1", [
+          { id: "1", content: "Find card", status: "completed" },
+          { id: "2", content: "Read card", status: "completed" },
+          { id: "3", content: "Implement", status: "completed" },
+          { id: "4", content: "Update card", status: "completed" },
+        ]);
+      });
+      expect(screen.getAllByText("4 / 4")).toHaveLength(2);
+
+      await act(async () => {
+        dismissPlan("c1");
+      });
+      expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+    } finally {
+      resetPlanStore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("suppresses Objectives completely and reclaims DOM space when matching the active Chat plan", async () => {
+    const { ChatPlanContext } = await import("./features/todos/chatPlanContext");
+    const { container } = render(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c1",
+          todos: [
+            { id: "1", content: "Aim routine 12/20", status: "completed" },
+            { id: "2", content: "Three ranked wins", status: "completed" },
+            { id: "4", content: "Review one replay", status: "completed" },
+          ],
+          loading: false,
+          planVisible: true,
+          planDismissed: false,
+          planInSummary: false,
+          remote: false,
+          running: false,
+          linked: false,
+          planMeta: {
+            planId: "p1",
+            conversationId: "c1",
+            runId: "r1",
+            activeRunId: "r1",
+            origin: "user",
+            state: "active",
+            createdMs: 1,
+            updatedMs: 2,
+            revision: 1,
+          },
+        }}
+      >
+        <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
+          <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+        </RailProvider>
+      </ChatPlanContext.Provider>,
+    );
+    await screen.findByRole("region", { name: "From Pulse" });
+    // Even though the mission poll is stale (1/3 vs plan 3/3), the matching Objectives card is absent from DOM.
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+    expect(container.querySelector('[aria-label="Objectives"]')).toBeNull();
+  });
+
+  it("waits while the same conversation's plan is loading, and shows only unmatched steps on partial overlap", async () => {
+    const { ChatPlanContext } = await import("./features/todos/chatPlanContext");
+    const basePlan = {
+      conversationId: "c1",
+      loading: true,
+      todos: [],
+      planVisible: false,
+      planDismissed: false,
+      planInSummary: false,
+      remote: false,
+      running: false,
+      linked: false,
+    };
+    const { rerender } = render(
+      <ChatPlanContext.Provider value={basePlan}>
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    await screen.findByRole("region", { name: "From Pulse" });
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+
+    // Partial overlap: step 1 matches, steps 2 and 4 do not.
+    rerender(
+      <ChatPlanContext.Provider
+        value={{
+          ...basePlan,
+          loading: false,
+          planVisible: true,
+          todos: [{ id: "1", content: "Aim routine 12/20", status: "in_progress" }],
+        }}
+      >
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    const objectives = await screen.findByRole("region", { name: "Objectives" });
+    expect(within(objectives).queryByText("Aim routine 12/20")).toBeNull();
+    expect(within(objectives).getByText("Three ranked wins")).toBeVisible();
+    expect(within(objectives).getByText("Review one replay")).toBeVisible();
+
+    // Remote mode keeps Objectives because the Plan widget is hidden in remote mode.
+    rerender(
+      <ChatPlanContext.Provider
+        value={{
+          ...basePlan,
+          loading: false,
+          planVisible: true,
+          remote: true,
+          todos: [
+            { id: "1", content: "Aim routine 12/20", status: "completed" },
+            { id: "2", content: "Three ranked wins", status: "completed" },
+            { id: "4", content: "Review one replay", status: "completed" },
+          ],
+        }}
+      >
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    const remoteObjectives = await screen.findByRole("region", { name: "Objectives" });
+    expect(within(remoteObjectives).getByText("Aim routine 12/20")).toBeVisible();
+  });
+
+  it("keeps a dismissed plan's Objectives suppressed and keeps independent missions visible", async () => {
+    const { ChatPlanContext } = await import("./features/todos/chatPlanContext");
+    const dismissedTodos = [
+      { id: "1", content: "Aim routine 12/20", status: "completed" },
+      { id: "2", content: "Three ranked wins", status: "completed" },
+      { id: "4", content: "Review one replay", status: "completed" },
+    ];
+    const { rerender } = render(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c1",
+          todos: [],
+          dismissedTodos,
+          loading: false,
+          planVisible: false,
+          planDismissed: true,
+          planInSummary: false,
+          remote: false,
+          running: false,
+          linked: false,
+        }}
+      >
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    await screen.findByRole("region", { name: "From Pulse" });
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+
+    // Different conversation mission stays visible as an independent Objectives card.
+    rerender(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c2",
+          todos: [{ id: "x", content: "Different chat step", status: "in_progress" }],
+          loading: false,
+          planVisible: true,
+          planDismissed: false,
+          planInSummary: false,
+          remote: false,
+          running: false,
+          linked: false,
+        }}
+      >
+        <ChatSide active conversationId="c2" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    // Re-mock mission as belonging to c1 while viewing c2.
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+    api.getMission.mockResolvedValue({
+      ...MISSION,
+      mission: { ...MISSION.mission!, conversationId: "c1" },
+    });
+    rerender(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c2",
+          todos: [{ id: "x", content: "Different chat step", status: "in_progress" }],
+          loading: false,
+          planVisible: true,
+          planDismissed: false,
+          planInSummary: false,
+          remote: false,
+          running: false,
+          linked: false,
+        }}
+      >
+        <ChatSide active conversationId="c2" pulse onOpen={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    expect(await screen.findByRole("region", { name: "Objectives" })).toBeVisible();
+  });
+
+  it("replaces duplicate Objectives with TodoPlan inside ChatLeft while keeping Recent chats", async () => {
+    const { ChatPlanContext } = await import("./features/todos/chatPlanContext");
+    api.listChats.mockResolvedValue([chat("c-other", "Saved chat", NOW)]);
+    const onOpen = vi.fn();
+    render(
+      <ChatPlanContext.Provider
+        value={{
+          conversationId: "c1",
+          todos: [
+            { id: "1", content: "Aim routine 12/20", status: "completed" },
+            { id: "2", content: "Three ranked wins", status: "in_progress" },
+            { id: "4", content: "Review one replay", status: "pending" },
+          ],
+          loading: false,
+          planVisible: true,
+          planDismissed: false,
+          planInSummary: false,
+          remote: false,
+          running: true,
+          linked: false,
+          onOpenObjectives: () => onOpen("objectives"),
+        }}
+      >
+        <ChatLeft active conversationId="c1" onOpen={onOpen} onOpenChat={() => {}} />
+      </ChatPlanContext.Provider>,
+    );
+    expect(await screen.findByText("Saved chat")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Objectives" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpen).toHaveBeenCalledWith("objectives");
   });
 });

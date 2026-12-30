@@ -461,11 +461,125 @@ fn helper_parts_are_left_out_and_plates_count_one_by_one() {
         path,
         transform: None,
     };
-    let found = analyze(&[source], Some([350.0; 3])).unwrap();
+    let found = analyze(std::slice::from_ref(&source), Some([350.0; 3])).unwrap();
     assert_eq!(found.size_mm, [20.0; 3]);
-    assert_eq!((found.fits_bed, found.bodies), (Some(true), 2));
+    // Multi-plate 3MFs keep the selected (first) plate as the top-level summary.
+    assert_eq!((found.fits_bed, found.bodies), (Some(true), 1));
     assert_eq!(found.overhangs, Overhangs::default());
-    assert_eq!(found.stance.contact_area_mm2, 800.0);
+    assert_eq!(found.stance.contact_area_mm2, 400.0);
+    assert_eq!(found.per_plate.len(), 2);
+    assert_eq!(found.per_plate[0].bodies, 1);
+    assert_eq!(found.per_plate[1].bodies, 1);
+    assert_eq!(found.per_plate[0].stance.contact_area_mm2, 400.0);
+    assert_eq!(found.per_plate[1].stance.contact_area_mm2, 400.0);
+}
+
+#[test]
+fn selected_plate_becomes_the_top_level_summary() {
+    use std::io::Write;
+    let dir = crate::print3d::plate::Scratch::new().unwrap();
+    let path = dir.0.join("plates.3mf");
+    let solid = |id: u32, size: [f64; 3]| {
+        let faces = slab(size, [0.0; 3]);
+        let mut xml = format!(r#"<object id="{id}" type="model"><mesh><vertices>"#);
+        for [x, y, z] in faces.iter().flatten() {
+            xml.push_str(&format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#));
+        }
+        xml.push_str("</vertices><triangles>");
+        for n in (0..faces.len()).map(|n| n * 3) {
+            xml.push_str(&format!(
+                r#"<triangle v1="{n}" v2="{}" v3="{}"/>"#,
+                n + 1,
+                n + 2
+            ));
+        }
+        xml + "</triangles></mesh></object>"
+    };
+    let model = format!(
+        r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}</resources><build><item objectid="1"/><item objectid="2"/></build></model>"#,
+        solid(1, [20.0; 3]),
+        solid(2, [360.0, 30.0, 10.0]),
+    );
+    let plate = |id: u32| {
+        format!(
+            r#"<plate><model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/></model_instance></plate>"#
+        )
+    };
+    let settings = format!(
+        r#"<config><object id="1"><part id="1" subtype="normal_part"/></object><object id="2"><part id="2" subtype="normal_part"/></object>{}{}</config>"#,
+        plate(1),
+        plate(2),
+    );
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, text) in [
+        ("3D/3dmodel.model", &model),
+        ("Metadata/model_settings.config", &settings),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let source = AnalysisSource {
+        path,
+        transform: None,
+    };
+    let first = analyze(std::slice::from_ref(&source), Some([350.0; 3])).unwrap();
+    assert_eq!(first.per_plate.len(), 2);
+    assert_eq!(first.size_mm, [20.0; 3]);
+    assert_eq!(first.fits_bed, Some(true));
+    let second = analyze_with(
+        std::slice::from_ref(&source),
+        Some([350.0; 3]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(second.per_plate.len(), 2);
+    assert_eq!(second.size_mm, second.per_plate[1].size_mm);
+    assert_eq!(second.size_mm, [360.0, 30.0, 10.0]);
+    assert_eq!(second.fits_bed, Some(false));
+    assert_eq!(second.fits_bed_rotated, Some(true));
+    assert_ne!(second.size_mm, first.size_mm);
+}
+
+#[test]
+fn floating_bodies_sit_above_the_bed() {
+    let base = slab([40.0, 40.0, 2.0], [0.0; 3]);
+    let air = slab([10.0, 10.0, 5.0], [5.0, 5.0, 8.0]);
+    let shape = of(&[base, air]);
+    assert_eq!(shape.bodies, 2);
+    assert_eq!(shape.floating_bodies, 1);
+    let grounded = of(&[slab([20.0; 3], [0.0; 3])]);
+    assert_eq!(grounded.floating_bodies, 0);
+}
+
+#[test]
+fn open_edges_are_counted_and_do_not_flip_normals() {
+    // A single triangle is an open shell (three open edges).
+    let open = vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]];
+    let shape = of(&[open]);
+    assert_eq!(shape.mesh_issues.open_edges, 3);
+    assert_eq!(shape.mesh_issues.non_manifold_edges, 0);
+    assert_eq!(shape.triangles, 1);
+}
+
+#[test]
+fn a_long_bar_fits_when_rotated_on_the_bed() {
+    let bar = of(&[slab([360.0, 30.0, 10.0], [0.0; 3])]);
+    // Default test bed is 220×220×250 — too narrow without rotation.
+    assert_eq!(bar.fits_bed, Some(false));
+    // Even rotated, 360 mm exceeds 220.
+    assert_eq!(bar.fits_bed_rotated, Some(false));
+    let on_k2 = measure_with(
+        &[slab([360.0, 30.0, 10.0], [0.0; 3])],
+        1,
+        Some([350.0, 350.0, 350.0]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+    )
+    .unwrap();
+    assert_eq!(on_k2.fits_bed, Some(false));
+    assert_eq!(on_k2.fits_bed_rotated, Some(true));
 }
 
 #[test]

@@ -2054,6 +2054,8 @@ mod tests {
             "save_github_token",
             "connect_github_token",
             "run_github",
+            "get_github_readiness",
+            "ensure_github_readiness",
             // Local model suggestions read this PC's hardware and models.
             "get_local_model_news",
             "set_local_model_news",

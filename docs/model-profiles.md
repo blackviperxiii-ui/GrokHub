@@ -81,6 +81,14 @@ Every on-device chat model in `crates/nyx-core/data/local_catalog.toml` carries 
 - `uncensored = true`: dedicated route target for refusal-prone (Explicit 18+) asks. Only a subset of abliterated chat rows set this — coding specialists and the weakest gaming-safe rows do not. The auto-router sends refusal-prone asks there first; `refusal_retry` stays the safety-net after an online refusal.
 - Tool calling, memory need, quality and tier were already on the row (`badges`, `run_mb`, `min_budget`, `skills`, `tier`); `LocalModel::tools()` reads the badge.
 
+Rows can also carry sourced facts, read by `local_setup::facts(id)` (types in `crates/nyx-core/src/local_facts.rs`):
+
+- `scores`: published benchmark results, each with its `benchmark`, `precision`, `source` and who reported it (the vendor or the official board). A quantized file nobody has measured is `Unknown`. Never copy a full-precision score onto a quant.
+- `license_record`: the upstream licence next to the GGUF repo's tag, so a mismatch shows.
+- `engine_issues`: open llama.cpp bugs that affect tool calls. `hold-tool-turns` keeps the model off code turns until the installed engine build reaches `fixed_in`. `not-coding-default` lets it code only when no clear model scores as well.
+- `coding_from`: the memory from which the row can fill the lineup's Coding slot (`model_lineup::Goal::Coding`). The highest-scoring row that fits wins. Settings → Local AI adds the slot to the lineup download; a coding model already on disk takes code turns either way while Dynamic is on.
+- `general_model`: a general model that also fills the Coding slot on small computers, so its family's names aren't read as coders.
+
 Everything above is an estimate until measured: `estimate` lists the fields, and a field moves to `measured` once someone measures it. To add or change a model, set its `params_b`, `active_b` and `ctx_max`, then:
 
 ```

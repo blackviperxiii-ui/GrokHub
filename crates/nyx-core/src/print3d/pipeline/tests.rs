@@ -784,7 +784,9 @@ fn a_missing_filament_key_never_inherits_another_slots_measurement() {
         .profiles
         .tune(Tuning::default(), &[Some(0.036), None])
         .unwrap();
-    bench.profiles.set_filament(0, SettingKey::FlowRatio, 0.98);
+    bench
+        .profiles
+        .set_filament(0, SettingKey::FilamentFlowRatio, 0.98);
     bench
         .profiles
         .set_filament(0, SettingKey::FilamentShrink, 94.);
@@ -831,10 +833,10 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
     }
     for measured in [100, 99, 94] {
         let chosen: Overrides = serde_json::from_value(json!({
-            "wallGenerator":"arachne", "preciseOuterWall":true, "smallAreaFlowCompensation":true,
+            "wallGenerator":"arachne", "preciseOuterWall":true, "smallAreaFlow":true,
             "bridgeSpeed":25, "bridgeFlow":0.9, "bridgeFan":83, "minLayerTime":15,
-            "avoidCrossingWalls":true, "supportOnBuildPlateOnly":true, "flowRatio":0.98,
-            "filamentShrink":measured, "filamentShrinkZ":measured
+            "reduceCrossingWall":true, "supportOnBuildPlateOnly":true, "filamentFlowRatio":0.98,
+            "filamentShrink":measured, "filamentShrinkageZ":measured
         }))
         .unwrap();
         profiles.override_settings(&chosen).unwrap();
@@ -849,7 +851,7 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
             for name in invalid {
                 assert!(!process.contains_key(name) && !filament.contains_key(name));
             }
-            assert_eq!(process["bridge_speed"], json!(["25", "25"]));
+            assert_eq!(process["bridge_speed"], json!(["25", "40"]));
             assert_eq!(process["reduce_crossing_wall"], "1");
             assert_eq!(process["wall_generator"], "arachne");
             assert_eq!(process["precise_outer_wall"], "1");
@@ -885,7 +887,7 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
                 Some(f64::from(measured).into())
             );
             assert_eq!(
-                output.setting(SettingKey::FilamentShrinkZ),
+                output.setting(SettingKey::FilamentShrinkageZ),
                 (!bambu).then_some(f64::from(measured).into())
             );
         }
@@ -900,7 +902,7 @@ fn prusa_omits_excessive_compensation_and_unmeasured_pa() {
         .profiles
         .override_settings(
             &serde_json::from_value(json!({
-                "filamentShrink":89, "filamentShrinkZ":111
+                "filamentShrink":89, "filamentShrinkageZ":111
             }))
             .unwrap(),
         )
@@ -926,8 +928,8 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         .override_settings(
             &serde_json::from_value(json!({
                 "wallGenerator":"arachne", "bridgeFlow":0.85, "bridgeFan":75, "minLayerTime":12,
-                "avoidCrossingWalls":true, "supportOnBuildPlateOnly":true,
-                "filamentShrink":94, "filamentShrinkZ":99
+                "reduceCrossingWall":true, "supportOnBuildPlateOnly":true,
+                "filamentShrink":94, "filamentShrinkageZ":99
             }))
             .unwrap(),
         )
@@ -1005,8 +1007,8 @@ fn curaengine_gets_every_value_twice() {
         .profiles
         .override_settings(
             &serde_json::from_value(json!({
-                "bridgeFlow":0.85, "bridgeFan":75, "minLayerTime":12, "flowRatio":0.98,
-                "filamentShrink":94, "filamentShrinkZ":99
+                "bridgeFlow":0.85, "bridgeFan":75, "minLayerTime":12, "filamentFlowRatio":0.98,
+                "filamentShrink":94, "filamentShrinkageZ":99
             }))
             .unwrap(),
         )

@@ -13,11 +13,15 @@ import { NO_NOTICES, pushNotice, spendAction, type Notice, type Notices } from "
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
 import { usePoll } from "../poll/usePoll";
 import { ToastStack } from "../toasts/ToastStack";
-import type {
-  AttentionItem,
-  HomeCenterSnapshot,
-  ItemAction,
-  WhatsNewItem,
+import {
+  acceptHomeOpenLoop,
+  dismissHomeOpenLoop,
+  pinHomeOpenLoop,
+  snoozeHomeOpenLoop,
+  type AttentionItem,
+  type HomeCenterSnapshot,
+  type ItemAction,
+  type WhatsNewItem,
 } from "./api";
 import { ConfirmActionSheet } from "./ConfirmActionSheet";
 import {
@@ -48,6 +52,7 @@ import {
   isNavAction,
   needsLink,
   markSeen,
+  rawOpenLoopKey,
   readSeen,
   seenKeyOf,
   snoozeWhatsNewItem,
@@ -125,9 +130,46 @@ interface ShortcutCandidate {
 
 function visibleAttentionActions(item: AttentionItem, hasLink: boolean): ItemAction[] {
   const usable = hasLink ? item.actions : item.actions.filter((a) => !needsLink(a));
+  if (item.source === "open_loop") {
+    return usable.slice(0, 4);
+  }
   const nonNav = usable.filter((a) => !isNavAction(a) || isConfirmAction(a));
   const list = nonNav.length > 0 ? nonNav : usable;
   return list.slice(0, 3);
+}
+
+/** Shows up to 2 lines with clean ellipsis and exposes the full text via `title` only when truncated. */
+function AttentionTitle({ text }: { text: string }) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+  const [truncated, setTruncated] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const node = ref.current;
+      if (!node) return;
+      const next =
+        node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+      setTruncated((prev) => (prev === next ? prev : next));
+    };
+    const raf = window.requestAnimationFrame(measure);
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.cancelAnimationFrame(raf);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [text]);
+
+  return (
+    <span ref={ref} className="home-attention-title" title={truncated ? text : undefined}>
+      {text}
+    </span>
+  );
 }
 
 function frecencyForDeepLink(link: HomeDeepLink, label: string): {
@@ -171,6 +213,9 @@ export function HomeCommandCenter({
   const [now, setNow] = useState(() => Date.now());
   const [expandedAttention, setExpandedAttention] = useState(false);
   const [hiddenAttentionIds, setHiddenAttentionIds] = useState<Set<string>>(() => new Set());
+  const [pinnedOverrides, setPinnedOverrides] = useState<
+    Record<string, { base: boolean; value: boolean }>
+  >({});
   const [snoozedIds, setSnoozedIds] = useState<Set<string>>(() => new Set());
   const [seenKeys, setSeenKeys] = useState<Set<string>>(() => readSeen());
   const [frecencyStore, setFrecencyStore] = useState<FrecencyStore>(() => loadFrecencyStore());
@@ -306,10 +351,80 @@ export function HomeCommandCenter({
 
   const livePrinters = snapshot?.payload.live.printers;
 
+  const isItemPinned = useCallback(
+    (item: AttentionItem): boolean => {
+      const base = Boolean(item.pinned);
+      const override = pinnedOverrides[item.id];
+      return override && override.base === base ? override.value : base;
+    },
+    [pinnedOverrides],
+  );
+
   const handleAttentionAction = useCallback(
     (item: AttentionItem, action: ItemAction) => {
       // One thing at a time for each row: the last click is still on its way.
       if (busyRowsRef.current.has(item.id)) return;
+
+      // Harmless open-loop controls run immediately with zero popups and zero self-action toasts.
+      if (item.source === "open_loop") {
+        const key = rawOpenLoopKey(item);
+        if (action.kind === "open") {
+          void acceptHomeOpenLoop(key).catch(() => undefined);
+          const link = attentionDeepLink(item);
+          if (link) openTrackedLink(link, item.title);
+          return;
+        }
+        if (action.kind === "pin") {
+          const base = Boolean(item.pinned);
+          const nextPinned = !isItemPinned(item);
+          busyRowsRef.current.add(item.id);
+          setPinnedOverrides((cur) => ({ ...cur, [item.id]: { base, value: nextPinned } }));
+          void pinHomeOpenLoop(key, nextPinned)
+            .then(() => {
+              onReload();
+            })
+            .catch((err) => {
+              setPinnedOverrides((cur) => {
+                const next = { ...cur };
+                delete next[item.id];
+                return next;
+              });
+              showError(errorText(err, "Couldn't update pin state."));
+            })
+            .finally(() => busyRowsRef.current.delete(item.id));
+          return;
+        }
+        if (action.kind === "snooze" || action.kind === "dismiss") {
+          setHiddenAttentionIds((cur) => {
+            const next = new Set(cur);
+            next.add(item.id);
+            return next;
+          });
+          const req =
+            action.kind === "snooze" ? snoozeHomeOpenLoop(key) : dismissHomeOpenLoop(key);
+          void req
+            .then(() => {
+              onReload();
+            })
+            .catch((err) => {
+              setHiddenAttentionIds((cur) => {
+                const next = new Set(cur);
+                next.delete(item.id);
+                return next;
+              });
+              showError(
+                errorText(
+                  err,
+                  action.kind === "snooze"
+                    ? "Couldn't snooze that item."
+                    : "Couldn't dismiss that item.",
+                ),
+              );
+            });
+          return;
+        }
+      }
+
       const deps: TriageDeps = {
         onAskNow,
         onDeepLink,
@@ -371,6 +486,7 @@ export function HomeCommandCenter({
       );
     },
     [
+      isItemPinned,
       livePrinters,
       onAskNow,
       onDeepLink,
@@ -379,6 +495,7 @@ export function HomeCommandCenter({
       openTrackedLink,
       printLab,
       scheduleReversible,
+      showError,
     ],
   );
 
@@ -440,7 +557,7 @@ export function HomeCommandCenter({
       return;
     }
 
-    if (key === "1" || key === "2" || key === "3") {
+    if (key === "1" || key === "2" || key === "3" || key === "4") {
       const activeRow =
         document.activeElement instanceof HTMLElement
           ? document.activeElement.closest<HTMLElement>("[data-triage-row]")
@@ -701,10 +818,18 @@ export function HomeCommandCenter({
                   const jumpLink = attentionDeepLink(item);
                   const actions = visibleAttentionActions(item, jumpLink !== null);
                   const status = rowStatus[item.id];
+                  const isLoop = item.source === "open_loop";
+                  const isPinned = isLoop && isItemPinned(item);
                   const text = (
                     <>
-                      <span className="home-attention-title">{item.title}</span>
-                      {item.detail && <span className="home-attention-detail">{item.detail}</span>}
+                      <AttentionTitle text={item.title} />
+                      {(item.detail || isPinned || item.whyNow) && (
+                        <span className="home-attention-meta">
+                          {item.detail && <span className="home-attention-detail">{item.detail}</span>}
+                          {isPinned && <span className="home-attention-badge pinned">Pinned</span>}
+                          {item.whyNow && <span className="home-attention-why">{item.whyNow}</span>}
+                        </span>
+                      )}
                     </>
                   );
                   return (
@@ -722,7 +847,12 @@ export function HomeCommandCenter({
                           type="button"
                           data-triage-jump="true"
                           className="home-attention-jump"
-                          onClick={() => openTrackedLink(jumpLink, item.title)}
+                          onClick={() => {
+                            if (isLoop) {
+                              void acceptHomeOpenLoop(rawOpenLoopKey(item)).catch(() => undefined);
+                            }
+                            openTrackedLink(jumpLink, item.title);
+                          }}
                         >
                           {text}
                         </button>
@@ -730,18 +860,28 @@ export function HomeCommandCenter({
                         <div className="home-attention-jump plain">{text}</div>
                       )}
                       <div className="home-attention-actions">
-                        {actions.map((action, actionIdx) => (
-                          <button
-                            key={action.id}
-                            type="button"
-                            data-triage-action={actionIdx}
-                            aria-disabled={status?.phase === "working" || undefined}
-                            className={`home-pill-btn${isConfirmAction(action) ? " confirm" : ""}`}
-                            onClick={() => handleAttentionAction(item, action)}
-                          >
-                            {action.label}
-                          </button>
-                        ))}
+                        {actions.map((action, actionIdx) => {
+                          const isPinBtn = isLoop && action.kind === "pin";
+                          const label = isPinBtn ? (isPinned ? "Pinned" : "Pin") : action.label;
+                          return (
+                            <button
+                              key={action.id}
+                              type="button"
+                              data-triage-action={actionIdx}
+                              aria-pressed={isPinBtn ? isPinned : undefined}
+                              aria-label={
+                                isPinBtn
+                                  ? `${isPinned ? "Unpin" : "Pin"} ${item.title}`
+                                  : undefined
+                              }
+                              aria-disabled={status?.phase === "working" || undefined}
+                              className={`home-pill-btn${isConfirmAction(action) ? " confirm" : ""}${isPinBtn && isPinned ? " pinned" : ""}`}
+                              onClick={() => handleAttentionAction(item, action)}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
                       </div>
                       {status && (
                         <div className={`home-attention-status${status.phase === "error" ? " failed" : ""}`}>

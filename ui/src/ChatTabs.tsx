@@ -15,6 +15,7 @@ import {
   chatTabPin,
   chatTabRename,
   chatTabRestoreDeleted,
+  chatTabSetSync,
   chatTabSoftDelete,
   chatTabSwitch,
   chatTabUnarchive,
@@ -34,6 +35,10 @@ import { useDismiss } from "./ui";
 export const CHAT_TABS_LABEL = "Chat tabs";
 export const NEW_CHAT_TAB = "New chat";
 export const MAIN_TAB_HINT = "Main: always here. Clear empties it.";
+export const NOT_SYNCING_HINT = " · Not syncing";
+export const SYNC_OFF_LABEL = "Don't sync this chat";
+export const SYNC_ON_LABEL = "Sync this chat";
+export const MAIN_NO_SYNC_LABEL = "Main chat doesn't sync";
 
 function shortTitle(title: string): string {
   const words = title.trim().split(/\s+/).filter(Boolean).slice(0, 4);
@@ -80,6 +85,7 @@ export function ChatTabs({
   const [askClear, setAskClear] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const tick = useRef(0);
+  const syncPending = useRef<Set<string>>(new Set());
 
   function refresh() {
     const n = ++tick.current;
@@ -120,6 +126,28 @@ export function ChatTabs({
       await refresh();
     } catch (err) {
       onError(errorText(err));
+    }
+  }
+
+  async function toggleSync(id: string) {
+    if (syncPending.current.has(id)) return;
+    const tab = tabs.find((t) => t.id === id);
+    if (!tab || tab.syncLocked || tab.main) return;
+    const next = !tab.syncDisabled;
+    const previous = tabs;
+    setTabs((cur) =>
+      cur.map((t) => (t.id === id ? { ...t, syncDisabled: next } : t)),
+    );
+    syncPending.current.add(id);
+    try {
+      const row = await chatTabSetSync(id, next);
+      setTabs((cur) => cur.map((t) => (t.id === id ? { ...t, ...row } : t)));
+      refresh();
+    } catch (err) {
+      setTabs(previous);
+      onError(errorText(err));
+    } finally {
+      syncPending.current.delete(id);
     }
   }
 
@@ -243,8 +271,15 @@ export function ChatTabs({
             const label =
               tab.id === activeId && draftEmpty && !tab.main ? NEW_CHAT_TAB : shortTitle(tab.title);
             const running = runningIds.includes(tab.id);
-            const kind = `${tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab"}${running ? " running" : ""}`;
+            const notSyncing = !tab.main && !!tab.syncDisabled && !tab.syncLocked;
+            const kind = `${tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab"}${running ? " running" : ""}${notSyncing ? " not-syncing" : ""}`;
             const selected = tab.id === activeId;
+            const tip = tab.main
+              ? MAIN_TAB_HINT
+              : notSyncing
+                ? `${tab.title}${NOT_SYNCING_HINT}`
+                : tab.title;
+            const descId = notSyncing ? `chat-tab-sync-${tab.id}` : undefined;
             return (
               <button
                 key={tab.id}
@@ -252,8 +287,11 @@ export function ChatTabs({
                 role="tab"
                 className={kind}
                 aria-selected={selected}
+                aria-haspopup="menu"
+                aria-expanded={menu?.kind === "tab" && menu.id === tab.id}
+                aria-describedby={descId}
                 tabIndex={selected ? 0 : -1}
-                title={tab.main ? MAIN_TAB_HINT : tab.title}
+                title={tip}
                 onClick={() => void switchTo(tab.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -272,6 +310,11 @@ export function ChatTabs({
                 ) : null}
                 {label}
                 {running ? <span className="chat-tab-running" aria-label="Reply running" /> : null}
+                {descId ? (
+                  <span id={descId} className="sr-only">
+                    Not syncing
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -323,6 +366,7 @@ export function ChatTabs({
       {menu?.kind === "tab" && (
         <TabContextMenu
           at={menu.at}
+          tab={shown.find((t) => t.id === menu.id)}
           onClose={() => setMenu(null)}
           onPin={() => void pin(menu.id)}
           onArchive={() => void archive(menu.id)}
@@ -330,6 +374,11 @@ export function ChatTabs({
             const tab = shown.find((t) => t.id === menu.id);
             setRenaming({ id: menu.id, title: tab?.title ?? "" });
             setMenu(null);
+          }}
+          onToggleSync={() => {
+            const id = menu.id;
+            setMenu(null);
+            void toggleSync(id);
           }}
           onDelete={() => void softDelete(menu.id)}
           onClear={() => {
@@ -399,10 +448,12 @@ export function ChatTabs({
 
 function TabContextMenu({
   at,
+  tab,
   onClose,
   onPin,
   onArchive,
   onRename,
+  onToggleSync,
   onDelete,
   onClear,
   clearOnly,
@@ -410,26 +461,35 @@ function TabContextMenu({
 }: {
   children?: ReactNode;
   at: { x: number; y: number };
+  tab?: ChatTab;
   onClose: () => void;
   onPin: () => void;
   onArchive: () => void;
   onRename: () => void;
+  onToggleSync: () => void;
   onDelete: () => void;
   onClear: () => void;
   clearOnly: boolean;
 }) {
   const ref = useDismiss<HTMLDivElement>(true, onClose);
+  const syncLocked = !!tab?.syncLocked || !!tab?.main;
+  const syncDisabled = !!tab?.syncDisabled || syncLocked;
   return (
     <Menu ref={ref} className="feed-menu tab-menu" aria-label="Chat tab" style={{ left: at.x, top: at.y }} onClose={onClose}>
       {clearOnly ? (
-        <MenuItem
-          onClick={() => {
-            onClose();
-            onClear();
-          }}
-        >
-          Clear chat…
-        </MenuItem>
+        <>
+          {syncLocked ? (
+            <MenuItem disabled>{MAIN_NO_SYNC_LABEL}</MenuItem>
+          ) : null}
+          <MenuItem
+            onClick={() => {
+              onClose();
+              onClear();
+            }}
+          >
+            Clear chat…
+          </MenuItem>
+        </>
       ) : (
         <>
           <MenuItem
@@ -456,6 +516,17 @@ function TabContextMenu({
           >
             Rename
           </MenuItem>
+          {syncLocked ? (
+            <MenuItem disabled>{MAIN_NO_SYNC_LABEL}</MenuItem>
+          ) : (
+            <MenuItem
+              onClick={() => {
+                onToggleSync();
+              }}
+            >
+              {syncDisabled ? SYNC_ON_LABEL : SYNC_OFF_LABEL}
+            </MenuItem>
+          )}
           <MenuItem
             className="danger"
             onClick={() => {

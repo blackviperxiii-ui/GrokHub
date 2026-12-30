@@ -152,9 +152,19 @@ pub fn tier_for_turn(
     pick: Option<&ladder::Pick>,
     size: Option<sizing::TaskSize>,
     heavy_skill: bool,
+    prior_user: &[&str],
 ) -> LocalTier {
     let tokens = (text.len() as u64).div_ceil(4);
-    let escalated = heavy_skill
+    // Card/task agentic asks escalate to Standard. Ordinary coding ("fix typo")
+    // stays on the Light↔Standard hot-swap from steer/difficulty/size alone.
+    let agentic_turn = matches!(
+        super::action_intent::classify(text, prior_user)
+            .as_ref()
+            .map(|i| i.kind),
+        Some(super::action_intent::ActionKind::Agentic)
+    );
+    let escalated = agentic_turn
+        || heavy_skill
         || steer == ladder::Steer::Harder
         || pick.is_some_and(|p| p.moved == ladder::Move::Up)
         || matches!(size, Some(sizing::TaskSize::Long))
@@ -327,6 +337,41 @@ mod tests {
             chat_online_first: !code_surface,
             ..RouteInput::default()
         }
+    }
+
+    #[test]
+    fn go_ahead_with_prior_agentic_ask_escalates_to_standard() {
+        let prior = ["Please pick up the Ready card on the board and implement the fix."];
+        assert_eq!(
+            tier_for_turn(
+                "ok get it done",
+                "chat:default",
+                0,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &prior,
+            ),
+            LocalTier::Standard,
+            "go-ahead that inherits a card ask must climb to Standard"
+        );
+        assert_eq!(
+            tier_for_turn(
+                "ok get it done",
+                "chat:default",
+                0,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+            ),
+            LocalTier::Light,
+            "bare go-ahead with no prior stays Light"
+        );
     }
 
     #[test]

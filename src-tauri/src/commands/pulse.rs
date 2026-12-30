@@ -21,7 +21,15 @@ pub(crate) async fn get_learned() -> Result<nyx_core::learn::view::View, String>
 pub(crate) async fn learned_act(
     act: nyx_core::learn::view::Act,
 ) -> Result<nyx_core::learn::view::View, String> {
-    off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?
+    let forget_all = matches!(act, nyx_core::learn::view::Act::ForgetAll);
+    let out = off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?;
+    #[cfg(desktop)]
+    if forget_all {
+        crate::situational::bump_generation();
+        // Generation is part of the Forget contract for queued learning work.
+        let _ = crate::situational::generation();
+    }
+    out
 }
 
 /// Local-only private learning timeline; not part of paired-web commands.

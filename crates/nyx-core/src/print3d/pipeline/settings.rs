@@ -201,8 +201,16 @@ impl<'a> Settings<'a> {
     /// measured percentages in the profiles until this last conversion.
     pub fn translated(&self, id: EngineId, mut set: impl FnMut(&str, String)) {
         let mut write = |key, value: String| {
-            for &name in engine_keys::keys(id, key).unwrap_or_default() {
-                set(name, value.clone());
+            if let engine_keys::EngineKeySupport::Supported(binding) =
+                engine_keys::resolve(engine_keys::EngineTarget::pinned(id), key, None)
+            {
+                for &name in binding.keys {
+                    let canonical = key.spec().profile_key();
+                    let mapped = (!key.measured_size() && canonical != Some(name))
+                        .then(|| self.text(name))
+                        .flatten();
+                    set(name, mapped.unwrap_or_else(|| value.clone()));
+                }
             }
         };
         let cura = id == EngineId::CuraEngine;
@@ -213,7 +221,10 @@ impl<'a> Settings<'a> {
                 .unwrap_or(default)
         };
         let ratio_unit = if cura { 100.0 } else { 1.0 };
-        write(K::FlowRatio, plain(number(K::FlowRatio, 1.0) * ratio_unit));
+        write(
+            K::FilamentFlowRatio,
+            plain(number(K::FilamentFlowRatio, 1.0) * ratio_unit),
+        );
         write(
             K::BridgeFlow,
             plain(number(K::BridgeFlow, 1.0) * ratio_unit),
@@ -227,7 +238,29 @@ impl<'a> Settings<'a> {
             )),
         );
         write(K::MinLayerTime, plain(number(K::MinLayerTime, 5.0).round()));
-        for key in [K::FilamentShrink, K::FilamentShrinkZ] {
+        for key in [K::FilamentShrink, K::FilamentShrinkageZ] {
+            let target = engine_keys::EngineTarget::pinned(id);
+            if let engine_keys::EngineKeySupport::Supported(binding) =
+                engine_keys::resolve(target, key, None)
+            {
+                let name = binding.keys[0];
+                if let Some(raw) = self.text(name) {
+                    let parsed = raw.parse::<f64>().ok().filter(|n| n.is_finite());
+                    let already_mapped = match id {
+                        EngineId::PrusaSlicer => {
+                            parsed.is_some_and(|n| (-10.0..=10.0).contains(&n))
+                        }
+                        EngineId::CuraEngine => {
+                            parsed.is_some_and(|n| (10000.0 / 150.0..=200.0).contains(&n))
+                        }
+                        _ => false,
+                    };
+                    if already_mapped {
+                        write(key, raw);
+                        continue;
+                    }
+                }
+            }
             if let Some(converted) = key
                 .spec()
                 .profile_key()
@@ -249,7 +282,7 @@ impl<'a> Settings<'a> {
         } else {
             write(K::SupportOnBuildPlateOnly, u8::from(on_plate).to_string());
             write(
-                K::AvoidCrossingWalls,
+                K::ReduceCrossingWall,
                 u8::from(self.on("reduce_crossing_wall")).to_string(),
             );
             write(

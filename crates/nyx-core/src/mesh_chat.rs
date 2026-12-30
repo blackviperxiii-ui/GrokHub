@@ -1123,14 +1123,20 @@ pub fn scan_live_attachments(
 }
 
 /// Find any safe local attachment copy whose content hash equals `sha256`.
+/// Only an allowed (syncing) chat can serve bytes; if an allowed chat has
+/// identical bytes, that copy is used even when an excluded chat also has them.
 pub fn find_local_blob_path(config_dir: &Path, sha256: &str) -> Option<PathBuf> {
     if !valid_sha256_hex(sha256) {
         return None;
     }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
     let sessions = fs::read_dir(config_dir.join("sessions")).ok()?;
     for session_entry in sessions.flatten() {
         let session_id = session_entry.file_name().to_str()?.to_string();
         if !safe_session_id(&session_id) {
+            continue;
+        }
+        if !crate::chat_sync_policy::chat_sync_allowed(&policy, &session_id) {
             continue;
         }
         let dir = session_entry.path().join("attach");
@@ -1266,6 +1272,10 @@ pub fn add_pending_attachment(config_dir: &Path, rec: &AttachmentSyncRecord) -> 
     {
         return Err("invalid pending attachment".into());
     }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.session_id) {
+        return Ok(());
+    }
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read_pending_locked(config_dir)?;
     if let Some(existing) = list
@@ -1321,12 +1331,18 @@ pub fn remove_pending_for_session(config_dir: &Path, session_id: &str) -> Result
     Ok(())
 }
 
-/// Unique blob hashes currently waiting to be pulled.
+/// Unique blob hashes currently waiting to be pulled for allowed chats only.
 pub fn pending_blob_hashes(config_dir: &Path) -> Vec<String> {
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(list) = read_pending_locked(config_dir) else {
+    let Ok(mut list) = read_pending_locked(config_dir) else {
         return Vec::new();
     };
+    let before = list.len();
+    list.retain(|p| crate::chat_sync_policy::chat_sync_allowed(&policy, &p.session_id));
+    if list.len() != before {
+        let _ = write_pending_locked(config_dir, &list);
+    }
     let mut seen = BTreeSet::new();
     for p in list {
         seen.insert(p.sha256);
@@ -1357,15 +1373,33 @@ pub fn receive_blob_chunk(
     if chunk.total_size > MAX_ATTACHMENT_BYTES {
         return Err("attachment blob exceeds size cap".into());
     }
+    // Policy gate before pending lock.
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read_pending_locked(config_dir)?;
+    // Ignore excluded targets without failing the whole sync when an allowed
+    // target still needs this hash.
     let targets: Vec<PendingAttachment> = list
         .iter()
-        .filter(|p| p.sha256 == chunk.sha256)
+        .filter(|p| {
+            p.sha256 == chunk.sha256
+                && crate::chat_sync_policy::chat_sync_allowed(&policy, &p.session_id)
+        })
         .cloned()
         .collect();
-    if targets.is_empty() {
+    let any_for_hash = list.iter().any(|p| p.sha256 == chunk.sha256);
+    if !any_for_hash {
         return Err("unrequested attachment blob".into());
+    }
+    if targets.is_empty() {
+        // Only excluded chats wanted this hash — drop those pending rows and
+        // accept the chunk without writing.
+        list.retain(|p| p.sha256 != chunk.sha256);
+        write_pending_locked(config_dir, &list)?;
+        return Ok(BlobReceiveOutcome {
+            complete: true,
+            written_targets: Vec::new(),
+        });
     }
     if targets.iter().any(|t| t.size != chunk.total_size) {
         return Err("attachment blob size mismatch".into());
@@ -1451,6 +1485,7 @@ pub fn receive_blob_chunk(
         ));
     }
     let _ = fs::remove_file(&part);
+    // Clear this hash for every target (allowed written + excluded cleaned).
     list.retain(|p| p.sha256 != chunk.sha256);
     write_pending_locked(config_dir, &list)?;
     Ok(BlobReceiveOutcome {

@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { AutoTuneCard, articulatedWords, measuredWords, pickedWords } from "./AutoTuneCard";
+import { AutoTuneCard, articulatedWords, geometryHints, measuredWords, pickedWords } from "./AutoTuneCard";
 import type { ModelAnalysis, SettingState, TuneGoal, TuneReport } from "./sessionApi";
 
 const CUBE: ModelAnalysis = {
@@ -69,10 +69,12 @@ describe("AutoTuneCard", () => {
     expect(go).toBeDisabled();
   });
 
-  it("says why a model couldn't be measured, in place of the pill", () => {
-    const { lines, go } = card({ analysis: null, analysisError: "This model has no shape to measure." });
+  it("says why a model couldn't be measured as a non-blocking alert banner, in place of the pill", () => {
+    const { region, lines, go } = card({ analysis: null, analysisError: "This model has no shape to measure." });
+    expect(within(region).getByRole("alert")).toHaveTextContent(
+      "Model geometry couldn't be measured: This model has no shape to measure. Auto-Tune used material & goal defaults only.",
+    );
     expect(lines()).toEqual([
-      "Couldn't measure this model. This model has no shape to measure.",
       "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
     ]);
     expect(screen.queryByText("Measuring mesh…")).toBeNull();
@@ -92,7 +94,8 @@ describe("AutoTuneCard", () => {
     expect(lines()[1]).toBe("This setup already suits the best finish. Nothing had to change.");
   });
 
-  it("lists what past prints taught, then what the tune had to adjust", () => {
+  it("lists what past prints taught, and puts skipped/adjusted items in a collapsed disclosure", async () => {
+    const user = userEvent.setup();
     const { lines, region } = card({
       settings: TUNED,
       tuned: {
@@ -103,11 +106,13 @@ describe("AutoTuneCard", () => {
     });
     expect(lines().slice(2)).toEqual([
       "Stardust PLA had stringing on a recent print, so this tune allows for it.",
-      "Layer height went from 0.12 to 0.16 mm, the thinnest this nozzle prints.",
-      "Supports stay on for the 62° overhang.",
     ]);
     expect(within(region).getByText(/^Stardust PLA/)).toHaveClass("auto-tune-learned");
-    expect(within(region).getByText(/^Supports stay on/)).not.toHaveClass("auto-tune-learned");
+    const details = region.querySelector<HTMLDetailsElement>("details.auto-tune-skipped")!;
+    expect(details).not.toHaveAttribute("open");
+    await user.click(within(details).getByText("Skipped & adjusted settings (2)"));
+    expect(details).toHaveAttribute("open");
+    expect(within(details).getByText(/^Supports stay on/)).toBeVisible();
   });
 
   it("tunes for the goal on one click, and from the keyboard", async () => {
@@ -162,13 +167,58 @@ describe("AutoTuneCard", () => {
 });
 
 describe("what the card says", () => {
-  it("names everything measured that matters for the print", () => {
+  it("names everything measured that matters for the print using backend thresholds", () => {
     expect(measuredWords({
-      sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 12 },
-      stance: { heightToBase: 4 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
+      sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 30 },
+      stance: { heightToBase: 5 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
     })).toBe("Your model: 300 × 121 × 40 mm, too big for this printer, 3 separate pieces, overhangs up to 62° that hang in the air, tall on a narrow base and walls as thin as 0.8 mm.");
+    // Values below backend thresholds (<= 25 mm², < 5 ratio, >= nozzle * 3) stay quiet.
+    expect(measuredWords({
+      sizeMm: [40, 40, 40], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 60, unsupportedAreaMm2: 25 },
+      stance: { heightToBase: 4.9 }, thin: { thinnestWallMm: 1.2 }, joints: { printInPlace: false },
+    }, 0.4)).toBe("Your model: 40 × 40 × 40 mm and nothing that needs supports.");
+    // 0.6 mm nozzle raises thin-wall threshold to 1.8 mm.
+    expect(measuredWords({
+      sizeMm: [40, 40, 40], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 0, unsupportedAreaMm2: 0 },
+      stance: { heightToBase: 1 }, thin: { thinnestWallMm: 1.5 }, joints: { printInPlace: false },
+    }, 0.6)).toBe("Your model: 40 × 40 × 40 mm, nothing that needs supports and walls as thin as 1.5 mm.");
     expect(measuredWords({ ...CUBE, bodies: 4, joints: { printInPlace: true } }))
       .toBe("Your model: 20 × 20 × 120 mm, joints that print in place and nothing that needs supports.");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("1 piece floating above the bed");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("bridges up to 22 mm");
+    expect(measuredWords({
+      ...CUBE,
+      floatingBodies: 1,
+      bridges: { count: 1, longestMm: 22 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    })).toContain("pins as thin as 1.1 mm");
+    expect(geometryHints({
+      ...CUBE,
+      floatingBodies: 2,
+      bridges: { count: 1, longestMm: 18 },
+      thin: { thinnestWallMm: null, thinnestPinMm: 0.9 },
+      meshIssues: { openEdges: 1, nonManifoldEdges: 1 },
+      joints: { printInPlace: true, tightestGapMm: 0.29 },
+    })).toEqual([
+      "2 pieces sit above the bed — drop them down or add supports.",
+      "Open or non-manifold edges found — use Print Lab's built-in repair before slicing.",
+      "Thin pin (0.9 mm): outer wall slows to keep the tip from melting.",
+      "Long bridge (18 mm): overhang slowdown and bridge cooling stay on.",
+      "Print-in-place gap is 0.29 mm (under 0.30 mm) — parts may fuse.",
+    ]);
   });
 
   it("counts one and many, with and without a tune", () => {

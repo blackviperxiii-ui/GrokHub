@@ -533,7 +533,18 @@ fn another_slicer_drops_only_the_ai_values_it_cannot_take() {
         .map(|s| s.key.name())
         .collect();
     assert_eq!(from_ai, ["infill"]);
-    assert_eq!(profiles.setting(SettingKey::Infill), Some(25.0.into()));
+    let prusa = EngineTarget::pinned(EngineId::PrusaSlicer);
+    assert_eq!(
+        profiles.setting_for(prusa, SettingKey::Infill),
+        Some(25.0.into())
+    );
+    assert_eq!(
+        profiles
+            .process
+            .get("fill_density")
+            .and_then(|v| v.as_str()),
+        Some("25%")
+    );
     assert_eq!(
         profiles.setting(SettingKey::Ironing),
         Some("none".into()),
@@ -730,8 +741,10 @@ fn nested_star(gap: f64) -> ModelAnalysis {
     ModelAnalysis {
         size_mm: [28.0, 28.0, 40.0],
         fits_bed: Some(true),
+        fits_bed_rotated: Some(true),
         triangles: 96,
         bodies: 4,
+        floating_bodies: 0,
         filaments: 1,
         overhangs: Overhangs::default(),
         flat_undersides: FlatUndersides::default(),
@@ -752,7 +765,9 @@ fn nested_star(gap: f64) -> ModelAnalysis {
             smallest_layer1_gap_mm: Some(gap),
             articulated: true,
         },
+        mesh_issues: Default::default(),
         sloped_top_area_mm2: 0.0,
+        per_plate: Vec::new(),
     }
 }
 
@@ -1055,7 +1070,7 @@ fn measured_spool_applies_only_to_its_own_slot_and_clears_on_reload() {
     assert!(job.measured_pa(1));
     assert_eq!(job.self_test(), crate::creality::SelfTest::Off);
     assert_eq!(
-        job.filament_setting(SettingKey::FlowRatio, 1),
+        job.filament_setting(SettingKey::FilamentFlowRatio, 1),
         Some(0.98.into())
     );
     assert_eq!(
@@ -1102,4 +1117,235 @@ fn ai_cannot_supply_a_measurement_or_opt_out_of_printer_calibration() {
     let job = session.ready(&registry()).unwrap();
     assert!(!job.measured_pa(0));
     assert_eq!(job.self_test(), crate::creality::SelfTest::On);
+}
+
+#[test]
+fn print_in_place_model_skips_learned_brim_and_emits_note() {
+    let dir = rated("PLA", &["adhesion", "warping"]);
+    with(&dir.0, |s, r| {
+        let mut next = s.selection().clone();
+        next.machine = K2.into();
+        next.process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into();
+        next.printer = Some("Shop".into());
+        next.filaments = vec![SessionFilament {
+            name: PLA.into(),
+            slot: Some("A1".into()),
+            ..SessionFilament::default()
+        }];
+        s.select(r, next)?;
+        let mut pip = nested_star(0.2);
+        pip.joints.articulated = false;
+        pip.joints.print_in_place = true;
+        s.see_shape(pip);
+        Ok(())
+    })
+    .unwrap();
+    let (reply, state) = super::tune(
+        &dir.0,
+        serde_json::from_value(json!({"goal": "balanced"})).unwrap(),
+    )
+    .unwrap();
+    let brim = state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::BrimType)
+        .unwrap();
+    assert_ne!(brim.value, Some("outer".into()));
+    assert_eq!(brim.source, Source::Preset);
+    assert!(
+        reply
+            .learned
+            .iter()
+            .any(|n| n.contains("print-in-place") && n.contains("Clean the bed")),
+        "{:?}",
+        reply.learned
+    );
+}
+
+#[test]
+fn selected_plate_is_what_measure_analyzes() {
+    use std::io::Write;
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let path = config.join("plates.3mf");
+    let solid = |id: u32, size: [f64; 3]| {
+        let [sx, sy, sz] = size;
+        let faces = [
+            [[0.0, 0.0, 0.0], [sx, 0.0, 0.0], [sx, sy, 0.0]],
+            [[0.0, 0.0, 0.0], [sx, sy, 0.0], [0.0, sy, 0.0]],
+            [[0.0, 0.0, sz], [sx, sy, sz], [sx, 0.0, sz]],
+            [[0.0, 0.0, sz], [0.0, sy, sz], [sx, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, sz], [sx, 0.0, sz]],
+            [[0.0, 0.0, 0.0], [sx, 0.0, sz], [sx, 0.0, 0.0]],
+            [[sx, 0.0, 0.0], [sx, 0.0, sz], [sx, sy, sz]],
+            [[sx, 0.0, 0.0], [sx, sy, sz], [sx, sy, 0.0]],
+            [[0.0, sy, 0.0], [sx, sy, 0.0], [sx, sy, sz]],
+            [[0.0, sy, 0.0], [sx, sy, sz], [0.0, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, sy, 0.0], [0.0, sy, sz]],
+            [[0.0, 0.0, 0.0], [0.0, sy, sz], [0.0, 0.0, sz]],
+        ];
+        let mut xml = format!(r#"<object id="{id}" type="model"><mesh><vertices>"#);
+        for [x, y, z] in faces.iter().flatten() {
+            xml.push_str(&format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#));
+        }
+        xml.push_str("</vertices><triangles>");
+        for n in (0..faces.len()).map(|n| n * 3) {
+            xml.push_str(&format!(
+                r#"<triangle v1="{n}" v2="{}" v3="{}"/>"#,
+                n + 1,
+                n + 2
+            ));
+        }
+        xml + "</triangles></mesh></object>"
+    };
+    let model = format!(
+        r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}</resources><build><item objectid="1"/><item objectid="2"/></build></model>"#,
+        solid(1, [20.0; 3]),
+        solid(2, [360.0, 30.0, 10.0]),
+    );
+    let plate = |id: u32| {
+        format!(
+            r#"<plate><model_instance><metadata key="object_id" value="{id}"/><metadata key="instance_id" value="0"/></model_instance></plate>"#
+        )
+    };
+    let settings = format!(
+        r#"<config><object id="1"><part id="1" subtype="normal_part"/></object><object id="2"><part id="2" subtype="normal_part"/></object>{}{}</config>"#,
+        plate(1),
+        plate(2),
+    );
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, text) in [
+        ("3D/3dmodel.model", &model),
+        ("Metadata/model_settings.config", &settings),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let find = |_: &str| Ok(path.clone());
+    with(config, |session, registry| {
+        let mut next = Session::new(registry, K2).selection;
+        next.model = Some("plates.3mf".into());
+        next.selected_plate = Some(1);
+        session.select(registry, next)
+    })
+    .unwrap();
+    let state = measure(config, &find).unwrap();
+    let shape = state.analysis.as_ref().expect("analysis");
+    assert_eq!(shape.per_plate.len(), 2);
+    assert_eq!(shape.size_mm, shape.per_plate[1].size_mm);
+    assert_eq!(shape.size_mm, [360.0, 30.0, 10.0]);
+    assert_eq!(shape.fits_bed, Some(false));
+    assert_eq!(state.selection.selected_plate, Some(1));
+}
+
+#[test]
+fn rotating_or_scaling_plate_clears_stale_ai_picks_and_analysis() {
+    let mut s = Session::new(&registry(), K2);
+    let mut initial = s.selection().clone();
+    let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    initial.plate = vec![PlacedModel {
+        model: "part.stl".into(),
+        matrix: identity,
+        filament: None,
+    }];
+    s.select(&registry(), initial.clone()).unwrap();
+    s.see_shape(nested_star(1.5));
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "walls", "value": 4, "why": "Test pick."}]}),
+    );
+    assert_eq!(setting(&s, "walls")[1], "ai");
+    assert!(s.analysis().is_some());
+
+    // Rotate 90° around Z.
+    let mut rotated = initial;
+    rotated.plate[0].matrix = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    s.select(&registry(), rotated).unwrap();
+    assert_eq!(setting(&s, "walls")[1], "preset");
+    assert!(s.analysis().is_none());
+}
+
+#[test]
+fn cover_removal_during_tune_is_recorded_in_reply_applied() {
+    let mut s = Session::new(&registry(), K2);
+    // Start with an AI nozzleTemp that is out of range for PLA (fix sets value to None -> removes AI pick).
+    s.ai.insert(
+        SettingKey::NozzleTemp,
+        Pick {
+            value: 300.0.into(),
+            why: "Too hot.".into(),
+        },
+    );
+    let reply = tune(
+        &mut s,
+        json!({"settings": [{"key": "infill", "value": 20, "why": "Stiffer."}]}),
+    );
+    assert!(
+        reply.applied.iter().any(|c| c.key == SettingKey::NozzleTemp
+            && c.from == Some(300.0.into())
+            && c.to == Some(220.0.into())),
+        "{:?}",
+        reply.applied
+    );
+}
+
+#[test]
+fn bambu_session_state_shows_effective_filament_scarf_setting() {
+    let mut s = Session::new(&registry(), K2);
+    let mut next = s.selection().clone();
+    next.filaments.push(SessionFilament {
+        name: PLA.into(),
+        ..SessionFilament::default()
+    });
+    s.select(&registry(), next).unwrap();
+    s.set_engine_target(EngineTarget::new(
+        EngineId::BambuStudio,
+        super::super::profiles::EngineVersion::new(2, 9, 2),
+    ));
+    let mut base = s.base(&registry()).unwrap();
+    base.process
+        .insert("override_filament_scarf_seam_setting".into(), json!("0"));
+    base.process.insert("seam_slope_type".into(), json!("none"));
+    base.filaments[0].insert("filament_scarf_seam_type".into(), json!(["contour"]));
+    base.filaments[1].insert("filament_scarf_seam_type".into(), json!(["none"]));
+    let target = s.target();
+    assert_eq!(
+        base.filament_setting_for(target, SettingKey::ScarfSeam, 0),
+        Some("external".into())
+    );
+    assert_eq!(
+        base.filament_setting_for(target, SettingKey::ScarfSeam, 1),
+        Some("none".into())
+    );
+}
+
+#[test]
+fn picker_records_diagnostic_when_skipping_out_of_range_value() {
+    let registry = registry();
+    let profiles = registry.resolve(K2, None, &[PLA]).unwrap();
+    let capabilities = registry.capabilities(K2).unwrap();
+    let job = Job {
+        preset: &profiles,
+        profiles: &profiles,
+        filaments: &[],
+        capabilities: &capabilities,
+        analysis: None,
+    };
+    let mut p = crate::print3d::recommend::Picker {
+        job: &job,
+        picks: Picks::new(),
+        learned_notes: Vec::new(),
+        adjusted: Vec::new(),
+    };
+    // 0.8 mm layer height exceeds 0.4 mm nozzle.
+    p.set(SettingKey::LayerHeight, 0.8, "Too thick.");
+    assert!(p.picks.is_empty());
+    assert_eq!(p.adjusted.len(), 1);
+    assert!(
+        p.adjusted[0].contains("Skipped Layer height"),
+        "{:?}",
+        p.adjusted
+    );
 }

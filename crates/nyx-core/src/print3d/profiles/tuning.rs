@@ -92,10 +92,12 @@ pub struct FilamentChoice {
     pub pressure_advance: Option<f64>,
 }
 
-/// ABS and ASA warp, so they start with a brim. Other materials stay flat.
+/// High-warp materials (ABS, ASA, PC, PA/Nylon, and PP) start with a brim.
 pub fn brim_by_default(material: &str) -> bool {
-    let material = material.to_ascii_uppercase();
-    material.contains("ABS") || material.contains("ASA")
+    matches!(
+        crate::print3d::safety::family_name(material),
+        Some("ABS" | "ASA" | "PC" | "PA" | "PP")
+    )
 }
 
 /// The gap over a support: at least 0.25 mm, in whole layers.
@@ -320,7 +322,10 @@ mod tests {
             assert_eq!(release_gap(layer), gap);
         }
         assert!(brim_by_default("ABS") && brim_by_default("ASA-CF"));
-        assert!(!brim_by_default("PLA") && !brim_by_default("TPU"));
+        assert!(brim_by_default("PC") && brim_by_default("PA12"));
+        assert!(brim_by_default("Polymaker Nylon PA12") && brim_by_default("PP-GF"));
+        assert!(!brim_by_default("PLA") && !brim_by_default("Hyper PLA"));
+        assert!(!brim_by_default("TPU") && !brim_by_default("PETG") && !brim_by_default("PCTG"));
     }
 
     #[test]

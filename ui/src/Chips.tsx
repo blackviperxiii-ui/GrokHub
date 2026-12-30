@@ -156,8 +156,8 @@ export function engineStripChips(chips: readonly QuickChip[]): StripChip[] {
 
 /** A surface's row from the shell's chip engine. It is asked for again when
  * the chat, its box (once typing settles), its mode or `turn` changes; while
- * `busy` or not `active` the row is empty. `picked` and `hide` teach the
- * ranker, and either one asks for a fresh row. */
+ * `busy` or not `active` the row is empty when `hideWhileBusy` is set (Chat).
+ * `picked` and `hide` teach the ranker, and either one asks for a fresh row. */
 export function useChipRow({
   surface,
   conversationId,
@@ -166,6 +166,8 @@ export function useChipRow({
   turn = 0,
   busy = false,
   active = true,
+  hideWhileBusy = false,
+  runGen = 0,
 }: {
   surface: ChipSurface;
   conversationId?: string;
@@ -174,9 +176,18 @@ export function useChipRow({
   turn?: number;
   busy?: boolean;
   active?: boolean;
+  /** Hide chips immediately on render while busy and discard stale pre-run rows. */
+  hideWhileBusy?: boolean;
+  /** Per-conversation run generation tag so stale async responses never flash. */
+  runGen?: number;
 }) {
-  const [chipsState, setChipsState] = useState<{ chat: string | undefined; rows: QuickChip[] }>({
+  const [chipsState, setChipsState] = useState<{
+    chat: string | undefined;
+    gen: number;
+    rows: QuickChip[];
+  }>({
     chat: conversationId,
+    gen: runGen,
     rows: [],
   });
   const [nonce, setNonce] = useState(0);
@@ -184,13 +195,15 @@ export function useChipRow({
   useEffect(() => {
     if (!wanted) return;
     let live = true;
+    const reqChat = conversationId;
+    const reqGen = runGen;
     const ask = () =>
-      quickChips(surface, conversationId, draft, mode).then(
+      quickChips(surface, reqChat, draft, mode).then(
         (row) => {
-          if (live) setChipsState({ chat: conversationId, rows: row });
+          if (live) setChipsState({ chat: reqChat, gen: reqGen, rows: row });
         },
         () => {
-          if (live) setChipsState({ chat: conversationId, rows: [] });
+          if (live) setChipsState({ chat: reqChat, gen: reqGen, rows: [] });
         },
       );
     const timer = setTimeout(() => void ask(), draft ? DRAFT_SETTLE_MS : 0);
@@ -198,7 +211,7 @@ export function useChipRow({
       live = false;
       clearTimeout(timer);
     };
-  }, [wanted, surface, conversationId, draft, mode, turn, nonce]);
+  }, [wanted, surface, conversationId, draft, mode, turn, nonce, runGen]);
 
   // A game starting or closing changes the note offers: ask again.
   useEffect(() => {
@@ -218,7 +231,7 @@ export function useChipRow({
   }, []);
 
   function picked(chip: QuickChip) {
-    setChipsState({ chat: conversationId, rows: [] });
+    setChipsState({ chat: conversationId, gen: runGen, rows: [] });
     void chipOutcome(surface, chip.id, true).then(
       () => setNonce((n) => n + 1),
       () => setNonce((n) => n + 1),
@@ -228,7 +241,11 @@ export function useChipRow({
   function hide(chip: QuickChip) {
     setChipsState((now) => ({
       chat: conversationId,
-      rows: now.chat === conversationId ? now.rows.filter((c) => c.id !== chip.id) : [],
+      gen: runGen,
+      rows:
+        now.chat === conversationId && (!hideWhileBusy || now.gen === runGen)
+          ? now.rows.filter((c) => c.id !== chip.id)
+          : [],
     }));
     void chipOutcome(surface, chip.id, false).then(
       () => setNonce((n) => n + 1),
@@ -236,8 +253,14 @@ export function useChipRow({
     );
   }
 
-  // While a reply runs the strip stays, its chips off (QuickChips `busy`), so
-  // the layout does not drop on Send and jump back when the reply ends.
-  const chips = active && chipsState.chat === conversationId ? chipsState.rows : [];
+  // Non-Chat surfaces keep previous rows disabled while busy; Chat opts into
+  // hideWhileBusy so chips disappear immediately and wait for a fresh row after settlement.
+  const chips =
+    active &&
+    (!hideWhileBusy || !busy) &&
+    chipsState.chat === conversationId &&
+    (!hideWhileBusy || chipsState.gen === runGen)
+      ? chipsState.rows
+      : [];
   return { chips, picked, hide };
 }

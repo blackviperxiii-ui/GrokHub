@@ -745,6 +745,17 @@ fn handle(
     if method == Method::Get && path == "/v1/snapshot" {
         let snapshot = st.snapshot.clone();
         drop(st);
+        let filtered: Option<std::sync::Arc<Value>> = snapshot.as_ref().map(|snap| {
+            if let Some(dir) = config_dir {
+                let policy = nyx_core::chat_sync_policy::load_policy(dir);
+                std::sync::Arc::new(
+                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, snap)
+                        .unwrap_or_else(|| (**snap).clone()),
+                )
+            } else {
+                std::sync::Arc::clone(snap)
+            }
+        });
         #[derive(Serialize)]
         struct Body<'a> {
             ok: bool,
@@ -755,7 +766,7 @@ fn handle(
             200,
             Body {
                 ok: true,
-                snapshot: snapshot.as_deref(),
+                snapshot: filtered.as_deref(),
             },
         );
     }
@@ -765,10 +776,27 @@ fn handle(
             Ok(body) => body,
             Err(e) => return reject_body(req, e),
         };
-        let snap = body.get("snapshot").cloned().unwrap_or(body);
+        let mut snap = body.get("snapshot").cloned().unwrap_or(body);
+        if let Some(dir) = config_dir {
+            let policy = nyx_core::chat_sync_policy::load_policy(dir);
+            if let Some(pruned) =
+                nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, &snap)
+            {
+                snap = pruned;
+            }
+        }
         // A /sync from this computer landing meanwhile is merged, not lost.
         match nyx_core::swap_hub_snapshot(state, |local| {
-            nyx_core::merge_put_snapshot(local, snap.clone())
+            let local = local.and_then(|v| {
+                if let Some(dir) = config_dir {
+                    let policy = nyx_core::chat_sync_policy::load_policy(dir);
+                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, v)
+                        .or_else(|| Some(v.clone()))
+                } else {
+                    Some(v.clone())
+                }
+            });
+            nyx_core::merge_put_snapshot(local.as_ref(), snap.clone())
         }) {
             Ok(()) => {
                 lock(state).last_incoming_at = nyx_core::now_ms();

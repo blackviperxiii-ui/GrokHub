@@ -219,18 +219,12 @@ fn casual_chat_stays_here_even_when_a_pin_or_a_busy_machine_would_leave() {
     };
     assert_eq!(stays(warm), Some((Lane::Local, "cost:local_warm")));
     assert_eq!(
-        stays(Local {
-            busy: true,
-            ..warm
-        }),
+        stays(Local { busy: true, ..warm }),
         Some((Lane::Local, "cost:local_warm"))
     );
     // No local model: Prefer Cloud still takes the free lane.
     assert_eq!(stays(Local::default()), Some((Lane::FreeCloud, "")));
-    let hard = Task {
-        hard: true,
-        ..task
-    };
+    let hard = Task { hard: true, ..task };
     assert_eq!(
         went(Input {
             casual: true,

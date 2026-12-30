@@ -95,9 +95,10 @@ function changedValue(settings: SettingState[], key: string): SettingValue | nul
 }
 
 /** What the AI should aim for, from the preset or the purpose picked. */
-function goalOf(preset: PresetId | null, purpose: Purpose): TuneGoal {
+export function goalOf(preset: PresetId | null, purpose: Purpose): TuneGoal {
   if (preset === "speed") return "speed";
   if (preset === "strong" || purpose === "functional") return "strength";
+  if (purpose === "articulated") return "articulated";
   if (preset === "quality" || purpose === "decorative") return "quality";
   return "balanced";
 }
@@ -560,7 +561,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
       </Place>
 
       <AutoTuneCard settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
-        tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced}
+        tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced} nozzleMm={nozzle}
         onOrient={orient} onUndoOrientation={undoOrientation}
         onTune={(to) => void live.tune(to)}>
         {live.session && (

@@ -42,7 +42,8 @@ impl Drop for ForceGuard {
 /// `list_dir` stays with the read/find set; `get_command_or_subagent_output`
 /// covers reading test command output; edit is `write` + `search_replace`.
 /// `todo_write` is offered so a local Code turn can run the checklist the
-/// lean prompt asks for.
+/// lean prompt asks for. `multi_edit` makes several hunks in one file in one
+/// call, so a local model spends one round trip on them, not one each.
 pub const CODING_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -54,6 +55,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "lsp",
     "write",
     "search_replace",
+    "multi_edit",
     "run_terminal_command",
     "todo_write",
     "board_cards",
@@ -69,18 +71,60 @@ pub fn tool_set() -> ToolSet {
 }
 
 /// Local turns in project-bound Chat: coding tools plus MCP connectors (Notion and the
-/// rest) so Command Center cards are reachable.
+/// rest) so Command Center cards are reachable. With the network down only
+/// the connectors that run on this computer stay: a remote server's schemas
+/// would take a local model's window for tools that can't answer.
 pub fn tool_set_for_session(session: &str) -> ToolSet {
     let set = tool_set();
-    if crate::code_guard::is_set(session) {
-        set.with_mcp()
-    } else {
+    if !crate::code_guard::is_set(session) {
         set
+    } else if offline() {
+        set.with_local_mcp()
+    } else {
+        set.with_mcp()
     }
 }
 
+/// The router's cached network state says the network is down. Never a probe.
+pub(crate) fn offline() -> bool {
+    crate::route::connectivity::state() == crate::route::connectivity::NetState::Offline
+}
+
+/// With the network down, drop the connector tools that can't answer from a
+/// coding turn's list (see [`tool_set_for_session`]).
+pub fn drop_unreachable_mcp(tools: &mut Vec<serde_json::Value>) {
+    let local = crate::mcp::local_tool_names();
+    tools.retain(|t| {
+        t["name"].as_str().is_some_and(|n| {
+            let connector = n == "search_tool" || n == "use_tool" || n.contains("__");
+            !connector || super::set::mcp_reachable_offline(n, &local)
+        })
+    });
+}
+
+/// Domains that are never lean-coding turns, even in a project-bound chat.
+fn non_coding_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "gaming" | "game-help" | "loadout" | "library" | "planning" | "media" | "web"
+    )
+}
+
+/// True when the current turn's Brief is a coding/repo (or project-bound change)
+/// Task/Repair — never solely because a folder is bound or Intent::Task alone.
+fn coding_turn(session: &str, brief: &Brief) -> bool {
+    if !matches!(brief.intent, Intent::Task | Intent::Repair) {
+        return false;
+    }
+    if non_coding_domain(&brief.domain) {
+        return false;
+    }
+    matches!(brief.domain.as_str(), "code" | "files") || crate::code_guard::is_set(session)
+}
+
 /// True when this turn should use the lean coding profile: a local model on
-/// a project-bound Chat or a Task / Repair Brief.
+/// a coding/repo Task or Repair (or an explicit continuation of one in a
+/// project-bound chat). A bound project folder alone is not enough.
 pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
@@ -91,10 +135,7 @@ pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
     if !crate::route::local::is_local(model) && !crate::route::live::step_on_device() {
         return false;
     }
-    if crate::code_guard::is_set(session) {
-        return true;
-    }
-    brief.is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+    brief.is_some_and(|b| coding_turn(session, b))
 }
 
 /// Drop every tool outside [`CODING_TOOLS`] (Order 27 local path).
@@ -187,16 +228,12 @@ pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
     prefer_connector_mcp_first(tools, ask, Some("notion"));
 }
 
-/// True when this on-device request is a coding turn (project-bound Chat or Task/Repair).
+/// True when this on-device request is a coding turn (current-turn coding Brief).
 pub fn wants_on_device(session: &str) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
     }
-    if crate::code_guard::is_set(session) {
-        return true;
-    }
-    crate::checkpoint::turn_brief(session)
-        .is_some_and(|b| matches!(b.intent, Intent::Task | Intent::Repair))
+    crate::checkpoint::turn_brief(session).is_some_and(|b| coding_turn(session, &b))
 }
 
 /// Replace the full fixed template in the first system message with the lean
@@ -307,27 +344,68 @@ mod tests {
                 "lsp",
                 "write",
                 "search_replace",
+                "multi_edit",
                 "run_terminal_command",
                 "todo_write",
                 "board_cards",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 13);
+        assert_eq!(CODING_TOOLS_LIVE, 14);
         assert!(CODING_TOOLS.contains(&"repo_map"));
         assert!(CODING_TOOLS.contains(&"code_explore"));
     }
 
+    fn brief_domain(intent: Intent, domain: &str) -> Brief {
+        Brief {
+            intent,
+            domain: domain.into(),
+            confidence: 100,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn local_task_and_project_chat_want_lean_chat_does_not() {
-        assert!(wants("s", "local:qwen", Some(&brief(Intent::Task))));
-        assert!(wants("s", "local:qwen", Some(&brief(Intent::Repair))));
+    fn local_coding_turns_want_lean_project_alone_or_chat_does_not() {
+        // Generic Task/Repair without a code/files domain: not lean coding.
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Task))));
+        assert!(!wants("s", "local:qwen", Some(&brief(Intent::Repair))));
+        assert!(wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Task, "code"))
+        ));
+        assert!(wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Repair, "code"))
+        ));
         assert!(!wants("s", "local:qwen", Some(&brief(Intent::Chat))));
         assert!(!wants("s", "local:qwen", Some(&brief(Intent::Research))));
-        assert!(!wants("s", "grok-4.7", Some(&brief(Intent::Task))));
+        assert!(!wants(
+            "s",
+            "local:qwen",
+            Some(&brief_domain(Intent::Task, "gaming"))
+        ));
+        assert!(!wants(
+            "s",
+            "grok-4.7",
+            Some(&brief_domain(Intent::Task, "code"))
+        ));
         assert!(!wants("s", "local:qwen", None));
         crate::code_guard::set("code-lean", Some(std::sync::Arc::new(|_, _, _| None)));
-        assert!(wants("code-lean", "local:devstral", None));
-        assert!(!wants("code-lean", "grok-4.7", None));
+        // Project-bound alone is not enough; need a coding/change Brief.
+        assert!(!wants("code-lean", "local:devstral", None));
+        assert!(!wants(
+            "code-lean",
+            "local:devstral",
+            Some(&brief(Intent::Chat))
+        ));
+        assert!(wants(
+            "code-lean",
+            "local:devstral",
+            Some(&brief(Intent::Task))
+        ));
+        assert!(!wants("code-lean", "grok-4.7", Some(&brief(Intent::Task))));
         crate::code_guard::set("code-lean", None);
     }
 
@@ -438,6 +516,153 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_project_chat_keeps_this_computers_connectors_only() {
+        // Two connectors: `notion` is reached over the network, `files`
+        // is a stdio server on this computer.
+        let _tools = crate::mcp::install_test_tools(&[
+            ("notion", "notion-search", "Search Notion", true),
+            ("files", "list", "List files", true),
+        ]);
+        let _remote = crate::mcp::TestRemote::set(&["notion"]);
+        let id = "code-mcp-offline";
+        crate::code_guard::set(id, Some(std::sync::Arc::new(|_, _, _| None)));
+        let gate = crate::gate::Gate {
+            mode: crate::gate::PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let offered = |set: &ToolSet| -> Vec<String> {
+            crate::tools::schemas_for_job(&gate, set)
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .filter(|n| !CODING_TOOLS.contains(&n.as_str()))
+                .collect()
+        };
+
+        // Online: both connectors, found and loaded by name.
+        assert!(!offline());
+        let online = tool_set_for_session(id);
+        assert!(online.allows("notion__notion-search"));
+        assert!(online.allows("files__list"));
+        assert_eq!(
+            offered(&online),
+            [
+                "connection_list",
+                "connection_reload",
+                "connection_find",
+                "tool_search",
+                "load_tool_schema"
+            ]
+        );
+
+        let _off = crate::route::connectivity::ForceOffline::on();
+        assert!(offline());
+        let set = tool_set_for_session(id);
+        assert!(!set.allows("notion__notion-search"));
+        assert!(set.allows("files__list"));
+        assert!(set.allows("search_tool"));
+        assert!(set.allows("use_tool"));
+        assert!(!set.allows("web_search"));
+        assert!(!set.allows("web_fetch"));
+        // The one connector that can answer is offered in full, so nothing
+        // is left to look up: no index that would list the remote ones.
+        assert!(!set.allows("tool_search"));
+        assert_eq!(offered(&set), ["files__list"]);
+        // Every coding tool is still offered, with its schema.
+        let names: Vec<String> = crate::tools::schemas_for_job(&gate, &set)
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        for name in CODING_TOOLS {
+            assert!(set.allows(name), "{name}");
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+
+        // And they run: a read, a three-hunk edit and a command, through the
+        // same set the offline turn is bound to.
+        let ws = crate::harness::test_dir(id);
+        std::fs::write(ws.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let call = |tool: &str, args: Value| {
+            let ctx = crate::tools::ToolCtx {
+                workspace: &ws,
+                desktop: None,
+                stop: &|| false,
+                tasks: None,
+                owner: None,
+                session: Some(id),
+                live: None,
+            };
+            crate::tools::dispatch_for_job(&ctx, tool, &args.to_string(), Some(&set))
+        };
+        let read = call("read_file", json!({"target_file": "a.txt"}));
+        assert_eq!(read.text, "1|one\n2|two\n3|three\n");
+        let edit = call(
+            "multi_edit",
+            json!({"file_path": "a.txt", "edits": [
+                {"old_string": "one", "new_string": "1"},
+                {"old_string": "two", "new_string": "2"},
+                {"old_string": "three", "new_string": "3"},
+            ]}),
+        );
+        assert!(!edit.failed, "{}", edit.text);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "1\n2\n3\n"
+        );
+        let found = call("grep", json!({"pattern": "2", "path": "."}));
+        assert!(
+            !found.failed && found.text.contains("a.txt"),
+            "{}",
+            found.text
+        );
+        // A remote connector's tool and the web are refused by the set, not
+        // sent to wait on a network that is down.
+        for gone in ["notion__notion-search", "web_search"] {
+            let out = call(gone, json!({"query": "x"}));
+            assert!(out.failed, "{gone}");
+            assert_eq!(out.text, crate::tools::tool_set_refusal(gone), "{gone}");
+        }
+        crate::code_guard::set(id, None);
+    }
+
+    #[test]
+    fn an_offline_coding_turn_drops_the_connector_tools_that_cant_answer() {
+        let _tools = crate::mcp::install_test_tools(&[
+            ("notion", "notion-search", "Search Notion", true),
+            ("files", "list", "List files", true),
+        ]);
+        let _remote = crate::mcp::TestRemote::set(&["notion"]);
+        let list = || {
+            vec![
+                json!({"name": "read_file"}),
+                json!({"name": "search_tool"}),
+                json!({"name": "use_tool"}),
+                json!({"name": "notion__notion-search"}),
+                json!({"name": "files__list"}),
+            ]
+        };
+        let names = |tools: &[Value]| -> Vec<String> {
+            tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let mut tools = list();
+        drop_unreachable_mcp(&mut tools);
+        assert_eq!(
+            names(&tools),
+            ["read_file", "search_tool", "use_tool", "files__list"]
+        );
+        // With no connector on this computer the discovery pair goes too:
+        // it would only find tools that can't answer.
+        let _all_remote = crate::mcp::TestRemote::set(&["notion", "files"]);
+        let mut tools = list();
+        drop_unreachable_mcp(&mut tools);
+        assert_eq!(names(&tools), ["read_file"]);
+    }
+
+    #[test]
     fn filter_tools_keeps_mcp_when_asked() {
         let mut tools = vec![
             json!({"name": "read_file"}),
@@ -516,6 +741,7 @@ mod tests {
                 "lsp",
                 "write",
                 "search_replace",
+                "multi_edit",
                 "run_terminal_command",
                 "board_cards",
                 "todo_write",

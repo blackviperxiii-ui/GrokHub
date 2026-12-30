@@ -22,7 +22,21 @@ import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";
 import { RailProvider, type RailSlotHandlers, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
+import { mergeMissionWithPlan, usePlanSnapshot } from "./features/todos/planStore";
+import { useChatPlan } from "./features/todos/chatPlanContext";
+import { matchMissionToPlan } from "./features/todos/planDedupe";
+import { TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import type { View } from "./Palette";
+
+const EMPTY_XP: MissionPage["xp"] = {
+  level: 1,
+  title: "",
+  xp: 0,
+  nextLevelXp: 200,
+  frac: 0,
+  today: 0,
+  week: { days: [false, false, false, false, false, false, false], today: 0, active: 0, target: 2, inARow: 0, played: 0, freezes: 0 },
+};
 
 /** How often the cards read again while Chat shows, in ms. */
 const POLL_MS = 30_000;
@@ -76,12 +90,26 @@ const missionEntries = new Map<string, MissionEntry>();
 function readSharedMission(key: string, conversationId: string | undefined): Promise<void> {
   const entry = missionEntries.get(key);
   if (!entry) return Promise.resolve();
+  let loadMission: typeof getMission;
+  try {
+    loadMission = getMission;
+  } catch {
+    return Promise.resolve();
+  }
+  if (typeof loadMission !== "function") return Promise.resolve();
   if (entry.inFlight) return entry.inFlight;
-  const run = startAsync(() => getMission(conversationId))
+  const run = startAsync(() => loadMission(conversationId))
     .then(
       (next) => {
         if (missionEntries.get(key) !== entry) return;
-        entry.value = next;
+        const prevRev = entry.value?.mission?.planRevision ?? 0;
+        const nextRev = next.mission?.planRevision ?? 0;
+        if (entry.value?.mission && next.mission && nextRev > 0 && prevRev > 0 && nextRev < prevRev) {
+          // Reject stale poll for mission steps, while reconciling XP.
+          entry.value = { mission: entry.value.mission, xp: next.xp };
+        } else {
+          entry.value = next;
+        }
         for (const fn of entry.listeners) fn();
       },
       () => {
@@ -126,7 +154,7 @@ function subscribeMission(conversationId: string | undefined, onStoreChange: () 
 }
 
 /** Single shared mission poll shared across ChatLeft and ChatSide. */
-function useSharedMission(active: boolean, conversationId: string | undefined): MissionPage | null {
+export function useSharedMission(active: boolean, conversationId: string | undefined): MissionPage | null {
   const key = conversationId ?? "";
   const subscribe = useCallback(
     (onStoreChange: () => void) =>
@@ -198,10 +226,25 @@ function useSharedPcSnapshot(active: boolean): TileView | null {
 }
 
 function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void }) {
+  const chatPlan = useChatPlan();
   const mission = page.mission;
-  const steps = mission?.steps.filter((step) => step.status !== "cancelled").slice(0, 3) ?? [];
-  const openSteps = mission?.steps.filter((step) => step.status !== "verified" && step.status !== "cancelled") ?? [];
-  const hasContent = Boolean(mission && openSteps.length > 0);
+  const match = chatPlan ? matchMissionToPlan(mission, chatPlan) : null;
+  const visibleSteps =
+    match === null
+      ? (mission?.steps.filter((step) => step.status !== "cancelled") ?? [])
+      : match.kind === "independent"
+        ? match.steps
+        : [];
+  const steps = visibleSteps.slice(0, 3);
+  const openSteps = visibleSteps.filter(
+    (step) => step.status !== "verified" && step.status !== "cancelled",
+  );
+  const hasContent = Boolean(
+    mission &&
+      (match === null
+        ? mission.total > 0
+        : match.kind === "independent" && openSteps.length > 0),
+  );
   const slot = useRailSlot({
     id: "objectives",
     priority: 2,
@@ -227,7 +270,10 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
       {mission.title && <p className="side-strong">{mission.title}</p>}
       <ul className="side-steps">
         {steps.map((step) => (
-          <li key={step.id} className={step.status === "verified" ? "done" : undefined}>
+          <li
+            key={step.id}
+            className={step.status === "verified" || step.status === "unverified" ? "done" : undefined}
+          >
             {step.text}
           </li>
         ))}
@@ -369,7 +415,16 @@ export function ChatSide({
 }) {
   const rail = useMaybeRail();
   const id = conversationId ?? "";
-  const mission = useSharedMission(active, conversationId);
+  const polledMission = useSharedMission(active, conversationId);
+  const planSnapshot = usePlanSnapshot(conversationId);
+  const effectiveMission = useMemo(() => {
+    const merged = mergeMissionWithPlan(polledMission?.mission ?? null, planSnapshot, conversationId);
+    if (!polledMission && !merged) return null;
+    return {
+      mission: merged,
+      xp: polledMission?.xp ?? EMPTY_XP,
+    };
+  }, [polledMission, planSnapshot, conversationId]);
   const snapshot = useSharedPcSnapshot(active && !remote);
   const home = usePolled(active && remote, () => getHome(conversationId), `home:${id}`);
   const feed = usePolled(
@@ -385,7 +440,7 @@ export function ChatSide({
   const pc = remote ? (slot?.kind === "view" ? slot.view : null) : snapshot;
   const content = (
     <>
-      {mission && <Objectives page={mission} onOpen={() => onOpen("objectives")} />}
+      {effectiveMission && <Objectives page={effectiveMission} onOpen={() => onOpen("objectives")} />}
       {pc && pc.state !== "unsupported" && <PcCard view={pc} onOpen={() => onOpen("home")} />}
       {pulse && feed && <FromPulse page={feed} onOpen={() => onOpen("pulse")} />}
     </>
@@ -421,45 +476,127 @@ export function ChatLeft({
   onOpenChat: (id: string) => void;
 }) {
   const id = conversationId ?? "";
+  const chatPlan = useChatPlan();
   const page = useSharedMission(active, conversationId);
+  const planSnapshot = usePlanSnapshot(conversationId);
   const chats = usePolled(active, () => listChats(), `chats:${id}`);
-  const mission = page?.mission ?? null;
-  const steps = mission?.steps.filter((step) => step.status !== "cancelled") ?? [];
-  const current = steps.find((step) => step.status !== "verified")?.id;
+  const mission = useMemo(
+    () =>
+      chatPlan
+        ? (page?.mission ?? null)
+        : mergeMissionWithPlan(page?.mission ?? null, planSnapshot, conversationId),
+    [chatPlan, page, planSnapshot, conversationId],
+  );
+  const match = chatPlan ? matchMissionToPlan(mission, chatPlan) : null;
+  const showPlanInLeft = Boolean(
+    chatPlan &&
+      !chatPlan.remote &&
+      chatPlan.conversationId === conversationId &&
+      chatPlan.planVisible &&
+      summarizeTodos(chatPlan.todos).total > 0,
+  );
+  const steps =
+    match === null
+      ? (mission?.steps.filter((step) => step.status !== "cancelled") ?? [])
+      : match.kind === "independent"
+        ? match.steps
+        : [];
+  const current = steps.find((step) => step.status !== "verified" && step.status !== "unverified")?.id;
   const recent = chats ? recentChats(chats, conversationId) : [];
+  const openObjectives = () => {
+    if (chatPlan?.onOpenObjectives) chatPlan.onOpenObjectives();
+    else onOpen("objectives");
+  };
+  const showIndependentObjectives =
+    showPlanInLeft && match?.kind === "independent" && match.steps.length > 0;
   return (
     <aside className="chat-left" aria-label="Objectives">
-      <section className="card side-glance" aria-label="Steps">
-        <div className="side-head">
-          <h3>Objectives</h3>
-          {mission && mission.total > 0 && (
-            <span className="side-count">
-              {mission.done} / {mission.total}
-            </span>
+      {showPlanInLeft && chatPlan ? (
+        <section className="card side-glance todo-plan-card" aria-label="Agent plan">
+          <TodoPlan
+            todos={chatPlan.todos}
+            conversationId={chatPlan.conversationId}
+            surface="rail"
+            linked={chatPlan.linked}
+            xp={page?.xp}
+            onTodos={chatPlan.onTodos}
+            onAddToBoard={chatPlan.onAddToBoard}
+            onError={chatPlan.onError}
+            onComment={chatPlan.onComment}
+            onCommentPlan={chatPlan.onCommentPlan}
+            onMarkDone={chatPlan.onMarkDone}
+            planState={chatPlan.planInSummary ? chatPlan.planState : undefined}
+            summaryLabel={chatPlan.planInSummary ? chatPlan.planSummaryLabel : undefined}
+            markDoneError={chatPlan.markDoneError}
+            onOpenObjectives={openObjectives}
+          />
+        </section>
+      ) : (
+        <section className="card side-glance" aria-label="Steps">
+          <div className="side-head">
+            <h3>Objectives</h3>
+            {mission && mission.total > 0 && match?.kind !== "suppress" && match?.kind !== "wait_loading" && (
+              <span className="side-count">
+                {mission.done} / {mission.total}
+              </span>
+            )}
+          </div>
+          {mission && steps.length > 0 ? (
+            <>
+              {mission.title && <p className="side-strong">{mission.title}</p>}
+              <ol className="side-steps">
+                {steps.map((step) => {
+                  const isDone = step.status === "verified" || step.status === "unverified";
+                  return (
+                    <li
+                      key={step.id}
+                      className={isDone ? "done" : step.id === current ? "current" : undefined}
+                      aria-current={step.id === current ? "step" : undefined}
+                    >
+                      {step.text}
+                    </li>
+                  );
+                })}
+              </ol>
+            </>
+          ) : (
+            <p className="home-muted">{NO_STEPS}</p>
           )}
-        </div>
-        {mission && steps.length > 0 ? (
-          <>
-            {mission.title && <p className="side-strong">{mission.title}</p>}
-            <ol className="side-steps">
-              {steps.map((step) => (
+          <button type="button" className="quiet" onClick={openObjectives}>
+            Open Objectives
+          </button>
+        </section>
+      )}
+      {showIndependentObjectives && mission && (
+        <section className="card side-glance" aria-label="Steps">
+          <div className="side-head">
+            <h3>Objectives</h3>
+            {mission.total > 0 && (
+              <span className="side-count">
+                {mission.done} / {mission.total}
+              </span>
+            )}
+          </div>
+          {mission.title && <p className="side-strong">{mission.title}</p>}
+          <ol className="side-steps">
+            {steps.map((step) => {
+              const isDone = step.status === "verified" || step.status === "unverified";
+              return (
                 <li
                   key={step.id}
-                  className={step.status === "verified" ? "done" : step.id === current ? "current" : undefined}
+                  className={isDone ? "done" : step.id === current ? "current" : undefined}
                   aria-current={step.id === current ? "step" : undefined}
                 >
                   {step.text}
                 </li>
-              ))}
-            </ol>
-          </>
-        ) : (
-          <p className="home-muted">{NO_STEPS}</p>
-        )}
-        <button type="button" className="quiet" onClick={() => onOpen("objectives")}>
-          Open Objectives
-        </button>
-      </section>
+              );
+            })}
+          </ol>
+          <button type="button" className="quiet" onClick={openObjectives}>
+            Open Objectives
+          </button>
+        </section>
+      )}
       <section className="card side-glance" aria-label="Recent chats">
         <div className="side-head">
           <h3>Recent</h3>

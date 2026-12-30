@@ -48,7 +48,10 @@ fn ask(client: &dyn ModelClient, req: &ResponsesRequest, class: &str) -> Heard {
 }
 
 fn asks_for_a_file(session: &str) -> ResponsesRequest {
-    let mut req = request(session, vec![said("debug the failing test in src/queue.rs")]);
+    let mut req = request(
+        session,
+        vec![said("debug the failing test in src/queue.rs")],
+    );
     req.tools = vec![read_file()];
     req
 }
@@ -235,7 +238,11 @@ fn a_break_after_words_keeps_them_and_rests_the_model() {
         *wire.stream.lock().unwrap() = Some(format!("{PART}{end}"));
         let grok = Grok::default();
         let session = format!("req-cut-{name}");
-        let heard = ask(&grok, &request(&session, vec![said("solve for x: 3x + 7 = 22")]), "chat:default");
+        let heard = ask(
+            &grok,
+            &request(&session, vec![said("solve for x: 3x + 7 = 22")]),
+            "chat:default",
+        );
         assert_eq!(heard.shown, "Half an", "{name}");
         assert!(
             matches!(heard.out, Err(ClientError::CutOff(_))),
@@ -549,7 +556,8 @@ fn turn(grok: &Grok, dir: &Path, session: &str, mut history: Vec<InputItem>) -> 
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let (mut breaks, mut shown) = (Vec::new(), String::new());
     let out = crate::run::run_loop(
         &input,

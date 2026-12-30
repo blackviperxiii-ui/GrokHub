@@ -449,6 +449,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+/// The schemas of the tools in `names` that `session`'s chat may use, each
+/// marked loaded so later steps offer it at the volatile tail, as
+/// [`ensure_media_tools`] does for a picture ask. The gate the chat's tools
+/// were offered under still decides: a read-only chat gets no write tool,
+/// a chat with no project no code tool, and a chat never offered tools none.
+pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let Some(gate) = gates_by_session().get(session).copied() else {
+        return Vec::new();
+    };
+    let rows = offered_defs(&gate, crate::code_guard::is_chat_only(session));
+    names
+        .iter()
+        .filter_map(|name| rows.iter().find(|def| def.name == *name))
+        .map(|def| {
+            remember_loaded(session, def.name);
+            (def.schema)()
+        })
+        .collect()
+}
+
 /// The toolsets Print Lab's chat always has.
 const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
 
@@ -1369,6 +1392,8 @@ mod tests {
     /// `working_directory` and `pty` on the shell tool, with longer blurbs for
     /// the two code map tools, add +177 bytes
     /// (-> chat/agent 20_348; plan/ask and background stay under).
+    /// Deferred `project_folder` adds its index line
+    /// (+57 bytes -> chat/agent 20_405; plan/ask and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1382,13 +1407,13 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_348,
+                20_405,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_348,
+                20_405,
             ),
             (
                 "plan/ask",

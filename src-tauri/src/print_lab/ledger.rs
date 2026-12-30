@@ -196,6 +196,23 @@ pub(crate) fn saw(config: &Path, name: &str, target: &Target, printing: bool) {
     if !turned(name, printing) {
         return;
     }
+    #[cfg(desktop)]
+    {
+        use nyx_core::learn::now::PrintPhase;
+        let phases: Vec<PrintPhase> = PRINTING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|p| {
+                if *p {
+                    PrintPhase::Printing
+                } else {
+                    PrintPhase::None
+                }
+            })
+            .collect();
+        crate::situational::note_prints(&phases);
+    }
     let (config, name, target) = (config.to_path_buf(), name.to_string(), target.clone());
     let _ = std::thread::Builder::new()
         .name("print-ledger".into())

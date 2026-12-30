@@ -149,6 +149,8 @@ mod net_watch;
 #[cfg(desktop)]
 mod night;
 mod nudges;
+#[cfg(desktop)]
+mod situational;
 pub mod nyx;
 mod priority_tier;
 mod profile;
@@ -161,6 +163,7 @@ mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
 pub mod github;
+pub mod github_readiness;
 pub mod home_assistant;
 pub mod home_matter;
 pub mod hook_command;
@@ -1338,6 +1341,8 @@ fn maybe_handle_bench_turn_to_disk(
     Ok(Some(outcome.message))
 }
 
+/// `plan_origin` / `plan_trigger` come from the UI (`user` or `nyx`). Missing
+/// origin → user for composer sends (attachment-only / voice still count as user).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_chat(
@@ -1351,11 +1356,19 @@ async fn send_chat(
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     print_lab_view: Option<print_lab::context::ContextRequest>,
+    plan_origin: Option<String>,
+    plan_trigger: Option<String>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
     #[cfg(desktop)]
-    night::note_send(&state.config_dir, nyx_core::now_ms());
+    let now = nyx_core::now_ms();
+    night::note_send(&state.config_dir, now);
+    // A user send ends Halt's hold; clear the learning latch once night says so.
+    #[cfg(desktop)]
+    if !night::halted(&state.config_dir, now) {
+        situational::note_halt_cleared();
+    }
     // How long the composer's chip row stood before this message; off the
     // send's path.
     let timing = app.clone();
@@ -1408,6 +1421,7 @@ async fn send_chat(
     if let Some(ref reply) = reply_to {
         text = format!("{}{text}", nyx_core::chat_meta::format_reply_context(reply));
     }
+    let plan = plan_ctx_from_wire(plan_origin.as_deref(), plan_trigger.as_deref());
     let turn = Turn {
         text,
         typed,
@@ -1415,8 +1429,38 @@ async fn send_chat(
         attachments: attachments.unwrap_or_default(),
         clock,
         print_lab_view,
+        plan,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
+}
+
+fn plan_ctx_from_wire(origin: Option<&str>, trigger: Option<&str>) -> nyx_agent::PlanRunCtx {
+    use nyx_core::wire::PlanTrigger;
+    let trigger = match trigger.unwrap_or("") {
+        "voice" => Some(PlanTrigger::Voice),
+        "remote_user" => Some(PlanTrigger::RemoteUser),
+        "background" => Some(PlanTrigger::Background),
+        "proactive" => Some(PlanTrigger::Proactive),
+        "routine" => Some(PlanTrigger::Routine),
+        "follow_up" => Some(PlanTrigger::FollowUp),
+        "helper" => Some(PlanTrigger::Helper),
+        "workflow" => Some(PlanTrigger::Workflow),
+        "migration" => Some(PlanTrigger::Migration),
+        "composer" | "" => Some(PlanTrigger::Composer),
+        _ => Some(PlanTrigger::Composer),
+    };
+    match origin.unwrap_or("user") {
+        "nyx" => {
+            let mut ctx = nyx_agent::PlanRunCtx::nyx(trigger.unwrap_or(PlanTrigger::Background));
+            ctx.trigger = trigger;
+            ctx
+        }
+        _ => {
+            let mut ctx = nyx_agent::PlanRunCtx::user(trigger.unwrap_or(PlanTrigger::Composer));
+            ctx.trigger = trigger;
+            ctx
+        }
+    }
 }
 
 #[tauri::command]
@@ -1451,6 +1495,8 @@ pub(crate) struct Turn {
     pub(crate) clock: Option<automations::Clock>,
     /// The model and printer the Print Lab page showed when this was sent.
     pub(crate) print_lab_view: Option<print_lab::context::ContextRequest>,
+    /// Who started this run for Chat/Workboard plan ownership.
+    pub(crate) plan: nyx_agent::PlanRunCtx,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
@@ -1507,6 +1553,7 @@ pub(crate) async fn chat_turn(
         attachments,
         clock,
         print_lab_view,
+        plan,
     } = turn;
     turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
     let print_lab_view = print_lab_view
@@ -1711,24 +1758,39 @@ pub(crate) async fn chat_turn(
             files,
             route,
             print_lab_view,
+            plan,
             Box::new(move |event| {
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
                 os_extras::on_chat_event(&app, &id, &event);
-                if let agent::UiEvent::Todos { todos } = &event {
+                if let agent::UiEvent::Todos { todos, plan } = &event {
                     let rows: Vec<(String, String, Option<String>)> = todos
                         .iter()
                         .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
                         .collect();
-                    let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                    if plan.origin.hide_from_chat() {
+                        let _ = workboard::upsert_run_plan(&board_dir, plan, &rows);
+                    } else {
+                        let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                        if let Some(card_id) = plan.board_card_id.as_deref() {
+                            let _ = workboard::sync_plan_card(&board_dir, card_id, &rows);
+                        }
+                    }
                 }
-                let _ = app.emit(
-                    CHAT_EVENT,
-                    ChatEvent {
-                        conversation_id: &id,
-                        event: &event,
-                    },
+                // Nyx-origin plan updates stay on Workboards; Chat drops them.
+                let forward = !matches!(
+                    &event,
+                    agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
                 );
+                if forward {
+                    let _ = app.emit(
+                        CHAT_EVENT,
+                        ChatEvent {
+                            conversation_id: &id,
+                            event: &event,
+                        },
+                    );
+                }
             }),
         );
         halt_watch.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2136,7 +2198,12 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .values()
         .any(|s| s.busy());
-    chatting || !inbox::decisions(&state.config_dir).is_empty()
+    let waiting = !inbox::decisions(&state.config_dir).is_empty();
+    let busy = chatting || waiting;
+    // Shell-side busy (decision waiting) without a chat turn still holds
+    // automatic learning actions.
+    situational::note_shell_busy(waiting);
+    busy
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
@@ -2147,6 +2214,8 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
+    // Publish Halt before any decision can read a stale pre-Halt context.
+    situational::note_halt();
     let (busy, open) = halt_work(&state.config_dir, &state.chats);
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
@@ -2425,6 +2494,8 @@ pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
     drop_worker(state, conversation_id);
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
+    // Leaving Chat retires finished user plans so reopen never restores them.
+    let _ = nyx_agent::retire_finished_for_chat(conversation_id);
     if current(state).last_chat == conversation_id {
         set_last_chat(state, "");
     }
@@ -2730,7 +2801,28 @@ fn chip_row(
     let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
         let budget = crate::proactive::load_budget(dir);
         let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
-        nyx_core::anticipation::chips(
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(wb) = workboard::load(dir) {
+            for col in wb.columns {
+                if col.lane != workboard::Lane::Done {
+                    for card in col.cards {
+                        excluded.insert(nyx_core::text_quality::dedup_key(&card.title));
+                    }
+                }
+            }
+        }
+        for dec in inbox::decisions(dir) {
+            excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
+        }
+        // Surface priority: explicit chat ask > Home > chips > proactive.
+        if surface == chips::HOME {
+            for loop_ in &store.loops {
+                if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
+                    excluded.insert(nyx_core::text_quality::dedup_key(loop_.display_text()));
+                }
+            }
+        }
+        nyx_core::anticipation::chips_excluding(
             &store,
             nyx_core::anticipation::Gate {
                 quiet,
@@ -2739,6 +2831,7 @@ fn chip_row(
             },
             local.hour,
             local.now_ms,
+            &excluded,
         )
     } else {
         Vec::new()
@@ -3042,11 +3135,20 @@ async fn edit_automation(
 /// The window's wall clock, so the scheduler fires jobs at local times. Only
 /// this window reports it: a paired browser may be in another time zone.
 #[tauri::command]
-fn set_scheduler_clock(clock: automations::Clock) {
+fn set_scheduler_clock(clock: automations::Clock, state: State<'_, ShellState>) {
     #[cfg(desktop)]
-    scheduler::note_ui_clock(clock, nyx_core::now_ms());
+    {
+        let now = nyx_core::now_ms();
+        scheduler::note_ui_clock(clock, now);
+        // Learning, Pulse ask-offers and the scheduler share one offset. The
+        // newest window report wins over a stale Pulse-persisted value.
+        if let Some(offset) = scheduler::utc_offset() {
+            situational::note_clock(offset);
+            let _ = pulse_feed::note_offset_min(&state.config_dir, offset);
+        }
+    }
     #[cfg(not(desktop))]
-    let _ = clock;
+    let _ = (clock, state);
 }
 
 #[tauri::command]
@@ -3632,11 +3734,25 @@ async fn get_github(state: State<'_, ShellState>) -> Result<github::View, String
 /// Save the GitHub token to the keyring; empty removes it.
 #[tauri::command]
 async fn save_github_token(
+    app: AppHandle,
     state: State<'_, ShellState>,
     token: String,
 ) -> Result<github::View, String> {
     let dir = state.config_dir.clone();
-    off_main(move || github::save_token(&dir, &token)).await?
+    let trimmed = token.trim().to_string();
+    let view = off_main({
+        let dir = dir.clone();
+        let token = trimmed.clone();
+        move || github::save_token(&dir, &token)
+    })
+    .await??;
+    if trimmed.is_empty() {
+        github_readiness::discard();
+        let _ = app.emit(github_readiness::CHANGED_EVENT, github_readiness::get(&dir));
+    } else if view.token_set {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(view)
 }
 
 /// Who am I or List repos: one read-only call to api.github.com.
@@ -3926,6 +4042,7 @@ fn web_send(
         attachments: arg::<Option<Vec<String>>>(args, "attachments")?.unwrap_or_default(),
         clock: arg::<Option<automations::Clock>>(args, "clock")?,
         print_lab_view: arg::<Option<print_lab::context::ContextRequest>>(args, "printLabView")?,
+        plan: nyx_agent::PlanRunCtx::user(nyx_core::wire::PlanTrigger::RemoteUser),
     };
     // The same refusal as `agent::Session::prompt`, before a worker starts.
     if turn.text.trim().is_empty() && turn.attachments.is_empty() {
@@ -5228,6 +5345,11 @@ pub fn run() {
             }
             startup_timing::init_log(&config_dir);
             startup_timing::mark("setup_begin");
+            // Retire legacy Chat plans before the first queue/Chat load.
+            {
+                let sessions = config_dir.join("sessions");
+                let _ = nyx_agent::migrate_plan_sessions(&sessions);
+            }
             // A self-update that keeps ending early is put back to the old
             // version, which then runs instead of this one.
             #[cfg(desktop)]
@@ -5342,6 +5464,9 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            #[cfg(desktop)]
+            situational::start(config_dir.clone());
+            debug_assert!(situational::started());
             dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
@@ -5797,6 +5922,7 @@ pub fn run() {
             commands::chat_history::list_deleted_chats,
             commands::chat_history::chat_tab_switch,
             commands::chat_history::chat_tab_pin,
+            commands::chat_history::chat_tab_set_sync,
             commands::chat_history::chat_tab_rename,
             commands::chat_history::chat_tab_archive,
             commands::chat_history::chat_tab_unarchive,
@@ -5931,6 +6057,8 @@ pub fn run() {
             get_github,
             save_github_token,
             run_github,
+            commands::github_readiness::get_github_readiness,
+            commands::github_readiness::ensure_github_readiness,
             get_hooks,
             set_hooks_trust,
             scopes::get_scopes,
@@ -6131,6 +6259,7 @@ pub fn run() {
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
+            commands::models::set_local_coding,
             commands::models::set_local_use,
             commands::route_mode::get_route_mode,
             commands::route_mode::set_route_mode,
@@ -6288,6 +6417,7 @@ pub fn run() {
             commands::workboard::workboard_add,
             workboard::workboard_add_from_session,
             workboard::session_toggle_todo,
+            workboard::session_mark_plan_done,
             commands::workboard::workboard_act,
             commands::workboard::workboard_say,
             commands::workboard::workboard_work,
@@ -6390,6 +6520,9 @@ pub fn run() {
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
             home_center::dismiss_home_open_loop,
+            home_center::pin_home_open_loop,
+            home_center::snooze_home_open_loop,
+            home_center::accept_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,

@@ -306,7 +306,7 @@ fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
     assert_eq!(sent, before);
     // Asking twice cuts nothing for later: a real fit still starts clean.
     assert!(local_fit::would_fit(&sent, 8_192));
-    let (roomy, done) = local_fit::fit(&sent, 262_144);
+    let (roomy, done) = local_fit::fit(&sent, 262_144, false, false);
     assert_eq!(done.turns_dropped, 0);
     assert_eq!(roomy.input.len(), 122);
 }
@@ -462,6 +462,64 @@ fn casual_chat_with_no_local_and_no_online_fails_without_asking_for_a_local_mode
         .any(|r| r == live::CASUAL_NEEDS_LOCAL));
     assert_no_local_stream_fails_without_asking_for_a_local_model(&session);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Counts replies from the loaded on-device model.
+struct CoderRt(Arc<AtomicUsize>);
+impl LocalRuntime for CoderRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.4 }))
+    }
+    fn chat_stream(
+        &self,
+        _m: &[local::ChatMessage],
+        d: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        d("fn add() {}");
+        Ok("fn add() {}".into())
+    }
+}
+
+/// `Nowhere` panics on any online call, so a reply proves none was made.
+#[test]
+fn offline_a_code_turn_is_answered_by_the_installed_coder_with_no_online_call() {
+    const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+    let chat = Chat::new("lf-offline-coder", &[GENERAL, CODER_30B]);
+    let _offline = ForceOffline::on();
+    let _refuse = nyx_core::offline::force_for_thread(true);
+    super::connectivity::sync_from_core();
+    let replies = Arc::new(AtomicUsize::new(0));
+    let _device = ForceOn::with(Some(Arc::new(CoderRt(replies.clone()))));
+    let _loaded = Loaded::set(CODER_30B);
+    let ask = "write a rust function that adds two numbers";
+    let mut req = casual_ask(&chat.session);
+    req.input = vec![InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(ask.into())],
+    }];
+    let route = chat.route(&RouteCall {
+        class: "code:edit-small",
+        ..chat.say(1, ask)
+    });
+    assert_eq!(route.provider, "local", "{:?}", route.rule_ids);
+    assert_eq!(route.model, CODER_30B, "{:?}", route.rule_ids);
+    let out = live::stream_routed(
+        &Nowhere,
+        &req,
+        &CancelToken::new(),
+        &mut |_| {},
+        "code:edit-small",
+    )
+    .expect("answered here");
+    assert_eq!(out.text, "fn add() {}");
+    assert_eq!(replies.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 struct GovReset;

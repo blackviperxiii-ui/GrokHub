@@ -52,6 +52,7 @@ import {
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
+  sessionMarkPlanDone,
   sideChat,
   steerChat,
   tellMain,
@@ -59,6 +60,7 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type SendChatPlanCtx,
   type ThoughtSource,
   type ElicitAction,
   type ImagineKind,
@@ -90,7 +92,13 @@ import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachC
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
 import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
 import { chatProjectFiles } from "./features/projects/api";
-import { openProjectPicker, ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import {
+  noteProjectBound,
+  openProjectPicker,
+  ProjectChip,
+  ProjectHeader,
+  useChatProject,
+} from "./features/projects/ProjectChip";
 import { ProjectResumeChip } from "./features/projects/ProjectResumeChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
@@ -107,7 +115,6 @@ import { Lightbox } from "./features/chat/Lightbox";
 import {
   VirtualizedTranscript,
   type VirtualizedTranscriptHandle,
-  type VirtualLogRow,
 } from "./features/chat/VirtualizedTranscript";
 import { AssistantBubble, type MenuAt, type SentPicture, UserBubble } from "./features/chat/MessageBubble";
 import type { View } from "./features/views/viewRegistry";
@@ -123,7 +130,28 @@ import { ActivePrintCard, useActivePrints } from "./features/print-lab/ActivePri
 import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
-import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import {
+  ChatPlanSummary,
+  RailTodoPlan,
+  TodoPlan,
+  summarizeTodos,
+} from "./features/todos/TodoPlan";
+import { ChatPlanContext, type ChatPlanContextValue } from "./features/todos/chatPlanContext";
+import { useSharedMission } from "./ChatSide";
+import {
+  beginPlanPoll,
+  dismissPlan,
+  publishLiveTodos,
+  publishManualToggle,
+  publishPolledTodos,
+  usePlanSnapshot,
+} from "./features/todos/planStore";
+import {
+  isPlanSummaryState,
+  planDoneLabel,
+  planStoppedLabel,
+  shouldShowPlanInChat,
+} from "./features/todos/planVisibility";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
@@ -189,8 +217,6 @@ import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
 import { useLocalShowThinking, useStayOpen, saveShowThinking } from "./features/trace-tree/prefs";
 import {
-  foldAt,
-  groupTraceRows,
   isTraceItem,
   isNewCall,
   joinsThought,
@@ -202,7 +228,6 @@ import {
   thoughtsBefore,
   thoughtsShown,
   toolState,
-  traceLabel,
   turnTool,
   restartClock,
   updatedTool,
@@ -210,7 +235,7 @@ import {
   withThoughts,
   type Fold,
   type TraceClock,
-  type TraceItem,
+  type TraceEntry,
 } from "./features/trace-tree/trace";
 import { PROVIDERS_CHANGED } from "./features/openrouter/providersChanged";
 import { FreeStopNotice } from "./features/openrouter-free/FreeStopNotice";
@@ -218,6 +243,7 @@ import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+import { projectRunRows } from "./features/chat/runGroups";
 import {
   clearComposerDrafts,
   readComposerDraft,
@@ -395,6 +421,8 @@ export interface Prefill {
   /** The start of a message the person finishes: the cursor goes after it,
    * and sending it counts as typed (Queue mode holds it like any other). */
   focus?: boolean;
+  planOrigin?: SendChatPlanCtx["planOrigin"];
+  planTrigger?: SendChatPlanCtx["planTrigger"];
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -417,10 +445,20 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** An embedded chat, before its first message. No page embeds one now. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-/** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
+/** Harness steering, compaction artifacts, and discarded stubs never become chat bubbles. */
 function hideHarnessLine(role: string, text: string): boolean {
   const t = text.trimStart();
   if (t.startsWith("<cabin-note>") || t.startsWith("<background-notice>")) return true;
+  if (
+    t.startsWith("This session is being continued from a previous conversation") ||
+    t.startsWith("<harness_ledger>") ||
+    t.startsWith("<standing_rules>") ||
+    t.startsWith("<dangerous_actions>") ||
+    t.startsWith("<conversation_summary>") ||
+    t.startsWith("<prior_conversation_summary>")
+  ) {
+    return true;
+  }
   if (role === "assistant" && text.trim() === "(previous attempt discarded)") return true;
   return false;
 }
@@ -431,21 +469,82 @@ const BLOCKED_TELL_USER =
 const FRIENDLY_BLOCKED =
   "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
 
+/** Strip compaction artifact blocks that leaked into assistant prose. */
+function stripCompactionArtifacts(text: string): string {
+  const tags: Array<[string, string]> = [
+    ["<cabin-note>", "</cabin-note>"],
+    ["<background-notice>", "</background-notice>"],
+    ["<harness_ledger>", "</harness_ledger>"],
+    ["<standing_rules>", "</standing_rules>"],
+    ["<dangerous_actions>", "</dangerous_actions>"],
+    ["<conversation_summary>", "</conversation_summary>"],
+    ["<prior_conversation_summary>", "</prior_conversation_summary>"],
+  ];
+  const preamble = "This session is being continued from a previous conversation";
+  let rest = text;
+  let out = "";
+  while (rest.length > 0) {
+    const preambleAt = rest.indexOf(preamble);
+    let nextTagAt = -1;
+    let nextClose = "";
+    for (const [open, close] of tags) {
+      const at = rest.indexOf(open);
+      if (at >= 0 && (nextTagAt < 0 || at < nextTagAt)) {
+        nextTagAt = at;
+        nextClose = close;
+      }
+    }
+    let cutAt = -1;
+    let kind: "preamble" | "tag" | null = null;
+    if (preambleAt >= 0 && (nextTagAt < 0 || preambleAt <= nextTagAt)) {
+      cutAt = preambleAt;
+      kind = "preamble";
+    } else if (nextTagAt >= 0) {
+      cutAt = nextTagAt;
+      kind = "tag";
+    }
+    if (kind == null || cutAt < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, cutAt);
+    const after = rest.slice(cutAt);
+    if (kind === "preamble") {
+      const afterPreamble = after.slice(preamble.length);
+      const sumAt = afterPreamble.indexOf("<conversation_summary>");
+      if (sumAt >= 0) {
+        const fromSum = afterPreamble.slice(sumAt);
+        const end = fromSum.indexOf("</conversation_summary>");
+        if (end < 0) break;
+        rest = fromSum.slice(end + "</conversation_summary>".length).replace(/^[\r\n]+/, "");
+      } else {
+        rest = afterPreamble.replace(/^[\r\n ]+/, "");
+      }
+      continue;
+    }
+    const end = after.indexOf(nextClose);
+    if (end < 0) break;
+    rest = after.slice(end + nextClose.length).replace(/^[\r\n]+/, "");
+  }
+  return out.trim();
+}
+
 /** Raw MCP ids in assistant prose read as plain words; harness Blocked lines become a friendly note. */
 function scrubAssistantText(text: string): string {
-  if (text.includes(BLOCKED_TELL_USER)) {
-    const trimmed = text.trim();
+  let next = stripCompactionArtifacts(text);
+  if (next.includes(BLOCKED_TELL_USER)) {
+    const trimmed = next.trim();
     if (trimmed.startsWith("Blocked after") || trimmed.includes("Blocked after stall recovery")) {
       return FRIENDLY_BLOCKED;
     }
-    const kept = text
+    const kept = next
       .split("\n")
       .filter((line) => !line.includes(BLOCKED_TELL_USER))
       .join("\n")
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return text.replace(
+  return next.replace(
     /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
     (id) => {
       const parts = id.split("__");
@@ -477,7 +576,15 @@ export function itemsFrom(transcript: Transcript): Item[] {
         },
       ];
     }
-    if (line.role === "tools" || line.role === "thought") return savedTraceItems(line);
+    if (line.role === "tools") return savedTraceItems(line);
+    if (line.role === "thought") {
+      const scrubbed = {
+        ...line,
+        text: scrubAssistantText(line.text),
+      };
+      if (!scrubbed.text.trim()) return [];
+      return savedTraceItems(scrubbed);
+    }
     const text = scrubAssistantText(line.text);
     if (!text.trim()) return [];
     return [
@@ -1038,7 +1145,6 @@ function LogItem({
         <UserBubble
           text={item.text}
           pictures={item.pictures}
-          steered={item.steered}
           msgId={msgId}
           replyTo={item.replyTo}
           reactions={item.reactions}
@@ -1258,67 +1364,8 @@ function LogItem({
   }
 }
 
-function buildVirtualRows(
-  items: readonly Item[],
-  rowMsgIds: readonly (string | undefined)[],
-  hidden: ReadonlySet<number>,
-  showThinking: boolean,
-  busy: boolean,
-): {
-  rows: VirtualLogRow[];
-  itemToRow: Map<number, number>;
-  msgIdToRow: Map<string, number>;
-} {
-  const rows: VirtualLogRow[] = [];
-  const itemToRow = new Map<number, number>();
-  const msgIdToRow = new Map<string, number>();
-  let turnStart = items.length - 1;
-  while (turnStart >= 0) {
-    const item = items[turnStart];
-    if (item.kind === "user" && !item.steered) break;
-    turnStart -= 1;
-  }
-  let trees = 0;
-  for (const row of groupTraceRows(items)) {
-    if (row.type === "trace") {
-      const shown: TraceItem[] = [];
-      const shownAt: number[] = [];
-      // Counted, not indexed: a line added above the tree keeps its key.
-      const key = `trace-${trees++}`;
-      for (let i = row.start; i <= row.end; i++) {
-        const item = items[i];
-        if (!isTraceItem(item) || hidden.has(i) || (item.kind === "thought" && !showThinking)) continue;
-        shownAt.push(i);
-        shown.push(item);
-      }
-      const active = busy && row.start > turnStart;
-      const live = active && row.end === items.length - 1;
-      if (shown.length === 0 || (!live && traceLabel(shown) === null)) continue;
-      shownAt.forEach((i) => itemToRow.set(i, rows.length));
-      rows.push({
-        type: "trace",
-        key,
-        start: row.start,
-        end: row.end,
-        items: shown,
-        fold: foldAt(items, row.start, row.end),
-        live,
-        active,
-      });
-      continue;
-    }
-    const i = row.index;
-    if (hidden.has(i)) continue;
-    itemToRow.set(i, rows.length);
-    const msgId = rowMsgIds[i];
-    if (msgId) msgIdToRow.set(msgId, rows.length);
-    rows.push({ type: "single", key: `row-${i}`, index: i, item: items[i] });
-  }
-  return { rows, itemToRow, msgIdToRow };
-}
-
 type VirtualRowHandlers = {
-  foldTrace: (start: number, end: number, fold: Fold) => void;
+  foldTrace: (segmentKey: string, start: number, end: number, fold: Fold) => void;
   openMenu: (index: number, x: number, y: number) => void;
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
@@ -1344,35 +1391,68 @@ type VirtualRowHandlers = {
   toggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 };
 
+function sameTraceEntry(a: TraceEntry, b: TraceEntry): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "commentary" && b.kind === "commentary") {
+    return (
+      a.itemIndex === b.itemIndex &&
+      a.msgId === b.msgId &&
+      a.text === b.text &&
+      a.streaming === b.streaming &&
+      a.startedAt === b.startedAt &&
+      a.endedAt === b.endedAt &&
+      (a.unverified === b.unverified ||
+        (Boolean(a.unverified && b.unverified) &&
+          a.unverified!.length === b.unverified!.length &&
+          a.unverified!.every((v, i) => v === b.unverified![i])))
+    );
+  }
+  return false;
+}
+
 const TraceRow = memo(
   function TraceRow({
+    segmentKey,
     start,
     end,
+    itemIndices,
     items,
     fold,
     live,
     active,
+    grouped,
+    highlightedMsgId,
+    findCurrent,
     onFoldTrace,
   }: {
+    segmentKey: string;
     start: number;
     end: number;
-    items: TraceItem[];
+    itemIndices: number[];
+    items: TraceEntry[];
     fold: Fold;
     live: boolean;
     active: boolean;
+    grouped: boolean;
+    highlightedMsgId: string | null;
+    findCurrent: number;
     onFoldTrace: VirtualRowHandlers["foldTrace"];
   }) {
     return (
       <>
-        {Array.from({ length: end - start + 1 }, (_, k) => (
-          <span key={start + k} hidden data-row={start + k} />
+        {itemIndices.map((idx) => (
+          <span key={idx} hidden data-row={idx} />
         ))}
         <TraceTree
           items={items}
           fold={fold}
           live={live}
           active={active}
-          onFold={(next) => onFoldTrace(start, end, next)}
+          grouped={grouped}
+          highlightedMsgId={highlightedMsgId}
+          findCurrent={findCurrent}
+          onFold={(next) => onFoldTrace(segmentKey, start, end, next)}
         />
         {items.map((item) =>
           item.kind === "tool" && (item.picture || item.video) ? (
@@ -1389,14 +1469,20 @@ const TraceRow = memo(
     );
   },
   (prev, next) =>
+    prev.segmentKey === next.segmentKey &&
     prev.start === next.start &&
     prev.end === next.end &&
     prev.fold === next.fold &&
     prev.live === next.live &&
     prev.active === next.active &&
+    prev.grouped === next.grouped &&
+    prev.highlightedMsgId === next.highlightedMsgId &&
+    prev.findCurrent === next.findCurrent &&
     prev.onFoldTrace === next.onFoldTrace &&
+    prev.itemIndices.length === next.itemIndices.length &&
+    prev.itemIndices.every((idx, i) => idx === next.itemIndices[i]) &&
     prev.items.length === next.items.length &&
-    prev.items.every((item, i) => item === next.items[i]),
+    prev.items.every((item, i) => sameTraceEntry(item, next.items[i])),
 );
 
 const MemoLogItemRow = memo(function MemoLogItemRow({
@@ -1543,11 +1629,57 @@ function ChatInner({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
-  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
+  const planSnapshot = usePlanSnapshot(conversationId);
   const [boardSent, setBoardSent] = useState<string | null>(null);
   const [pillOpen, setPillOpen] = useState(false);
-  const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
+  const [planHidden, setPlanHidden] = useState(false);
+  const [planMarkError, setPlanMarkError] = useState<string | null>(null);
+  const [todosSettledChat, setTodosSettledChat] = useState<string | null>(null);
+  const [dismissedPlanSnapshot, setDismissedPlanSnapshot] = useState<{
+    chat: string;
+    planId?: string;
+    todos: TodoWire[];
+  } | null>(null);
+  const [segmentFoldsByChat, setSegmentFoldsByChat] = useState<
+    Record<string, Record<string, Fold>>
+  >({});
+  const livePlanRevision = useRef(0);
+  const todosLoadGen = useRef(0);
+  const activePlan = planSnapshot && !planSnapshot.dismissed ? planSnapshot.meta ?? undefined : undefined;
+  const showChatPlan = shouldShowPlanInChat({
+    plan: activePlan,
+    conversationId,
+    viewingConversationId: conversationId,
+    hidden: planHidden,
+  });
+  const activeTodos = showChatPlan && planSnapshot ? planSnapshot.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
+  const planMissionPage = useSharedMission(
+    active && !remote && showChatPlan && todoSummary.total > 0,
+    conversationId,
+  );
+  const dismissedSnapshotMatches = Boolean(
+    dismissedPlanSnapshot &&
+      dismissedPlanSnapshot.chat === conversationId &&
+      (!activePlan?.planId || !dismissedPlanSnapshot.planId || dismissedPlanSnapshot.planId === activePlan.planId),
+  );
+  const planDismissed =
+    planHidden ||
+    (dismissedSnapshotMatches &&
+      (activePlan?.state === "dismissed" || activePlan?.state === "retired" || !showChatPlan));
+  const todosLoading =
+    !remote &&
+    typeof getQueue === "function" &&
+    todosSettledChat !== conversationId &&
+    activeTodos.length === 0 &&
+    !planDismissed;
+  const planSummaryLabel =
+    activePlan?.state === "completed"
+      ? planDoneLabel(activeTodos)
+      : activePlan?.state === "stopped"
+        ? planStoppedLabel(activeTodos)
+        : undefined;
+  const planInSummary = showChatPlan && isPlanSummaryState(activePlan?.state);
   const needsYou = collectNeedsYou(items);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
@@ -1559,6 +1691,12 @@ function ChatInner({
   const [busy, setBusy] = useState(false);
   /** Bumps when the chat on screen sends, so a helper turn's phase pill starts clean. */
   const [runSeq, setRunSeq] = useState(0);
+  const [startingRunChat, setStartingRunChat] = useState<string | null>(null);
+  const handingOffChats = useRef(new Set<string>());
+  const [handingOffIds, setHandingOffIds] = useState<string[]>([]);
+  const turnSettledChats = useRef(new Set<string>());
+  const [turnSettledIds, setTurnSettledIds] = useState<string[]>([]);
+  const [runGenByChat, setRunGenByChat] = useState<Record<string, number>>({});
   const project = useChatProject(conversationId, busy, !remote && !embedded);
   const bound = project.project;
   const actionsIn = !remote && !embedded && bound && !bound.missing ? conversationId : undefined;
@@ -1577,6 +1715,33 @@ function ChatInner({
   const [runIn, setRunIn] = useState<string>();
   /** The chat on screen now, read after a reply ends. */
   const openNow = useRef(conversationId);
+  const markPlanDoneRef = useRef(() => {});
+  markPlanDoneRef.current = () => {
+    if (!activePlan || !showChatPlan) return;
+    const chat = conversationId;
+    const snapshot = activeTodos;
+    const planId = activePlan.planId;
+    setDismissedPlanSnapshot({ chat, planId, todos: snapshot });
+    setPlanHidden(true);
+    setPlanMarkError(null);
+    void sessionMarkPlanDone(chat, planId).then(
+      (meta) => {
+        if (openNow.current !== chat) return;
+        livePlanRevision.current = Math.max(livePlanRevision.current, meta.revision);
+        setPlanHidden(true);
+        dismissPlan(chat, activePlan.planId, meta);
+      },
+      () => {
+        if (openNow.current !== chat) return;
+        setPlanHidden(false);
+        setDismissedPlanSnapshot(null);
+        setPlanMarkError("Couldn't save. Try again.");
+      },
+    );
+  };
+  const markPlanDone = useCallback(() => {
+    markPlanDoneRef.current();
+  }, []);
   useLayoutEffect(() => {
     openNow.current = conversationId;
   }, [conversationId]);
@@ -1597,6 +1762,19 @@ function ChatInner({
   const pageSend = useRef(new Set<string>());
   const deliverHeld = useRef<((text: string, chatId: string) => void) | null>(null);
   const [runningIds, setRunningIds] = useState<string[]>([]);
+  const hasStreamingAssistant = items.some((it) => it.kind === "assistant" && it.streaming);
+  const runActive =
+    busyHere ||
+    runningIds.includes(conversationId) ||
+    hasStreamingAssistant ||
+    startingRunChat === conversationId ||
+    handingOffIds.includes(conversationId);
+  const runActiveRef = useRef(runActive);
+  useLayoutEffect(() => {
+    runActiveRef.current = runActive;
+  }, [runActive]);
+  const transcriptRunning = runActive && !turnSettledIds.includes(conversationId);
+  const chatRunGen = runGenByChat[conversationId] ?? 0;
   /** Live transcript and held lines for a chat that left the screen mid-reply. */
   const parkedRuns = useRef(new Map<string, ParkedRun<Item>>());
   const itemsNow = useRef<Item[]>([]);
@@ -1654,6 +1832,8 @@ function ChatInner({
     files?: typeof attach.files;
     /** The bubble's text when it isn't `text`: `$ <line>` for a shell line. */
     shown?: string;
+    planOrigin?: SendChatPlanCtx["planOrigin"];
+    planTrigger?: SendChatPlanCtx["planTrigger"];
   }>();
   /** A reopened chat's shell line that `/retry` runs through the checks again. */
   const [checkAgain, setCheckAgain] = useState<{ line: string; n: number }>();
@@ -1743,6 +1923,26 @@ function ChatInner({
   // The game a "Leave a note" chip opened the note dialog for.
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteSaved, setNoteSaved] = useNoteStatus();
+  const hideChips = runActive;
+  const toolbarCenterRef = useRef<HTMLDivElement | null>(null);
+  const chipHadFocusRef = useRef(false);
+  const prevHideChipsRef = useRef(hideChips);
+  useLayoutEffect(() => {
+    const startedHiding = !prevHideChipsRef.current && hideChips;
+    prevHideChipsRef.current = hideChips;
+    if (!startedHiding) return;
+    if (chipHadFocusRef.current) {
+      const activeEl = document.activeElement;
+      if (
+        activeEl === null ||
+        activeEl === document.body ||
+        toolbarCenterRef.current?.contains(activeEl)
+      ) {
+        composerRef.current?.focus({ preventScroll: true });
+      }
+    }
+    chipHadFocusRef.current = false;
+  }, [hideChips]);
   const row = useChipRow({
     // "code" is the project-chat chip surface (used both for attached projects and legacy embedded mode).
     surface: embedded || hasProject ? "code" : "composer",
@@ -1751,14 +1951,16 @@ function ChatInner({
     conversationId: remote && !items.some((it) => it.kind === "user") ? undefined : conversationId,
     draft,
     turn: followed,
-    busy,
+    busy: runActive,
     active,
+    hideWhileBusy: true,
+    runGen: chatRunGen,
   });
   const shot = useScreenshotOffer({
     conversationId,
     active,
     remote,
-    busy,
+    busy: runActive,
     onAttached: (outcome, prompt) => {
       attach.adopt([outcome]);
       if (outcome.staged) {
@@ -1770,8 +1972,8 @@ function ChatInner({
   // Engine + screenshot offer share the composer's quick chips. Elicit ReplyChips stay on
   // the card (still via QuickChips) so Prefill fills that card's box.
   const stripChips: StripChip[] = useMemo(
-    () => [...shot.chips, ...engineStripChips(row.chips)],
-    [shot.chips, row.chips],
+    () => (hideChips ? [] : [...shot.chips, ...engineStripChips(row.chips)]),
+    [hideChips, shot.chips, row.chips],
   );
   const signedOutCard = useSignedOutCard({
     active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn && !settings.providerReady,
@@ -1916,6 +2118,13 @@ function ChatInner({
   const transcriptRef = useRef<VirtualizedTranscriptHandle>(null);
 
   function jumpToMessage(targetId: string) {
+    const segKey = msgIdToSegmentKeyRef.current.get(targetId);
+    if (segKey) {
+      setSegmentFoldsByChat((prev) => ({
+        ...prev,
+        [conversationId]: { ...prev[conversationId], [segKey]: "expanded" },
+      }));
+    }
     transcriptRef.current?.jumpToMessage(targetId);
     setHighlightedMsgId(targetId);
   }
@@ -2069,12 +2278,43 @@ function ChatInner({
     }
   }
 
-  function noteRunning(id: string, on: boolean) {
-    if (on) runningChats.current.add(id);
-    else runningChats.current.delete(id);
+  function bumpRunGen(id: string) {
+    setRunGenByChat((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  }
+
+  function setHandingOff(id: string, on: boolean) {
+    if (on) handingOffChats.current.add(id);
+    else handingOffChats.current.delete(id);
+    setHandingOffIds([...handingOffChats.current]);
+  }
+
+  function setTurnSettled(id: string, on: boolean) {
+    const had = turnSettledChats.current.has(id);
+    if (had === on) return;
+    if (on) turnSettledChats.current.add(id);
+    else turnSettledChats.current.delete(id);
+    setTurnSettledIds([...turnSettledChats.current]);
+  }
+
+  function noteRunning(id: string, on: boolean, keepHandingOff = false) {
+    const wasOn = runningChats.current.has(id);
+    setTurnSettled(id, false);
+    if (on) {
+      runningChats.current.add(id);
+      setHandingOff(id, false);
+      setStartingRunChat((cur) => (cur === id ? null : cur));
+      if (!wasOn) bumpRunGen(id);
+    } else {
+      runningChats.current.delete(id);
+      if (!keepHandingOff) {
+        setHandingOff(id, false);
+        if (wasOn) bumpRunGen(id);
+      }
+    }
     setRunningIds([...runningChats.current]);
     if (openNow.current === id) {
       busyRef.current = on;
+      runActiveRef.current = on || (keepHandingOff && handingOffChats.current.has(id));
       setBusy(on);
       setRunIn(on ? id : undefined);
     }
@@ -2155,12 +2395,14 @@ function ChatInner({
    * mark, and send the next held line unless the person stopped it. */
   const finishIdleTurn = useEffectEvent((id: string, stop: string) => {
     if (pageSend.current.has(id)) return;
-    noteRunning(id, false);
+    const waiting =
+      stop && stop !== HALTED_STOP && stop !== "cancelled" ? heldLines(id) : [];
+    const continuing = waiting.length > 0;
+    if (continuing) setHandingOff(id, true);
+    noteRunning(id, false, continuing);
     const parked = parkedRuns.current.get(id);
     if (parked) parked.busy = false;
-    if (!stop || stop === HALTED_STOP || stop === "cancelled") return;
-    const waiting = heldLines(id);
-    if (waiting.length === 0) return;
+    if (!continuing) return;
     const [first, ...rest] = waiting;
     setHeld(id, rest);
     void (async () => {
@@ -2540,6 +2782,8 @@ function ChatInner({
           n: (now?.n ?? 0) + 1,
           as: "chat",
           shown: shown === next.text ? undefined : shown,
+          planOrigin: next.planOrigin,
+          planTrigger: next.planTrigger,
         }));
       }
       return;
@@ -2564,6 +2808,8 @@ function ChatInner({
   }, [prefill]);
 
   const sideFold = useRef(new Map<string, { text: string; mark: number; afterTool: boolean }>());
+  const noteRunningEvent = useEffectEvent((id: string, on: boolean) => noteRunning(id, on));
+  const setTurnSettledEvent = useEffectEvent((id: string, on: boolean) => setTurnSettled(id, on));
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -2653,7 +2899,7 @@ function ChatInner({
       // A helper wake starts the turn without Send. Mark it running so the
       // reply's events are kept, on screen or parked.
       if (event.kind === "awake") {
-        noteRunning(id, true);
+        noteRunningEvent(id, true);
         return;
       }
       // A helper's question or a report shows whether or not a reply runs.
@@ -2662,9 +2908,32 @@ function ChatInner({
         applyToChat(id, (now) => withHelperEvent(now, event));
         return;
       }
-      if (onScreen && event.kind === "todos") {
-        setSessionTodos({ chat: id, todos: event.todos });
+      if (event.kind === "todos") {
+        const plan = event.plan;
+        if (plan) {
+          if (plan.origin !== "user" || plan.conversationId !== id) return;
+          if (id === openNow.current) {
+            if (plan.revision < livePlanRevision.current) return;
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+            if (plan.state !== "dismissed" && plan.state !== "retired") {
+              setPlanHidden(false);
+              setPlanMarkError(null);
+            }
+            setDismissedPlanSnapshot((prev) =>
+              prev && prev.chat === id && prev.planId && prev.planId !== plan.planId ? null : prev,
+            );
+          }
+        }
+        setTodosSettledChat(id);
+        publishLiveTodos(id, event.todos, plan ?? null);
         return;
+      }
+      if (
+        event.kind === "tool" &&
+        (event.status === "completed" || event.status === "done") &&
+        (event.title === "project_folder" || event.title.startsWith("project_folder "))
+      ) {
+        noteProjectBound(id);
       }
       // An event that lands after the turn ended must not reopen it.
       if (!runningChats.current.has(id)) return;
@@ -2693,6 +2962,7 @@ function ChatInner({
           parkedRuns.current.set(id, run);
         }
         applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        setTurnSettledEvent(id, true);
         finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
@@ -2723,6 +2993,13 @@ function ChatInner({
   }, [voiceSession]);
 
   useEffect(() => {
+    todosLoadGen.current += 1;
+    setPlanHidden(false);
+    setPlanMarkError(null);
+    livePlanRevision.current = 0;
+  }, [conversationId]);
+
+  useEffect(() => {
     let dropped = false;
     helperQuestions(conversationId)
       .then((asks) => {
@@ -2732,28 +3009,60 @@ function ChatInner({
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
-      getQueue?.(conversationId)?.then(
+      const gen = todosLoadGen.current;
+      const pollToken = beginPlanPoll(conversationId);
+      const req = getQueue?.(conversationId);
+      if (!req) return;
+      req.then(
         (q) => {
-          if (dropped || !q) return;
-          setSessionTodos({
-            chat: conversationId,
-            todos: q.todos.map((t) => ({
-              id: t.id,
-              content: t.content,
-              status: t.status,
-              how: t.how,
-              source: t.source,
-              order: t.order,
-              worker: t.worker ?? t.owner,
-              model: t.model,
-              rung: t.rung,
-              findings: t.findings,
-              decisions: t.decisions,
-              verification: t.verification,
-            })),
-          });
+          if (dropped || gen !== todosLoadGen.current) return;
+          setTodosSettledChat(conversationId);
+          if (!q) return;
+          const plan = q.plan;
+          const rev = plan?.revision ?? 0;
+          if (rev < livePlanRevision.current) return;
+          if (plan) {
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+            setDismissedPlanSnapshot((prev) =>
+              prev && prev.chat === conversationId && prev.planId && prev.planId !== plan.planId
+                ? null
+                : prev,
+            );
+          }
+          const visible =
+            plan &&
+            shouldShowPlanInChat({
+              plan,
+              conversationId,
+              viewingConversationId: conversationId,
+            });
+          publishPolledTodos(
+            conversationId,
+            visible
+              ? q.todos.map((t) => ({
+                  id: t.id,
+                  content: t.content,
+                  status: t.status,
+                  how: t.how,
+                  source: t.source,
+                  order: t.order,
+                  worker: t.worker ?? t.owner,
+                  model: t.model,
+                  rung: t.rung,
+                  findings: t.findings,
+                  decisions: t.decisions,
+                  verification: t.verification,
+                }))
+              : [],
+            pollToken,
+            plan ?? null,
+          );
         },
-        () => {},
+        () => {
+          if (!dropped && gen === todosLoadGen.current) {
+            setTodosSettledChat(conversationId);
+          }
+        },
       );
     };
     onTasksChanged?.((changed) => {
@@ -2793,14 +3102,32 @@ function ChatInner({
   useEffect(() => {
     if (!remote && settingsShowThinking !== null) saveShowThinking(settingsShowThinking);
   }, [remote, settingsShowThinking]);
+  const activeSegmentFolds = segmentFoldsByChat[conversationId];
   const {
     rows: virtualRows,
     itemToRow,
     msgIdToRow,
+    itemToSegmentKey,
+    msgIdToSegmentKey,
   } = useMemo(
-    () => buildVirtualRows(items, rowMsgIds, hidden, showThinking, busy),
-    [items, rowMsgIds, hidden, showThinking, busy],
+    () =>
+      projectRunRows({
+        items,
+        rowMsgIds,
+        hidden,
+        showThinking,
+        running: transcriptRunning,
+        density,
+        segmentFolds: activeSegmentFolds,
+      }),
+    [items, rowMsgIds, hidden, showThinking, transcriptRunning, density, activeSegmentFolds],
   );
+  const itemToSegmentKeyRef = useRef<ReadonlyMap<number, string>>(itemToSegmentKey);
+  const msgIdToSegmentKeyRef = useRef<ReadonlyMap<string, string>>(msgIdToSegmentKey);
+  useLayoutEffect(() => {
+    itemToSegmentKeyRef.current = itemToSegmentKey;
+    msgIdToSegmentKeyRef.current = msgIdToSegmentKey;
+  }, [itemToSegmentKey, msgIdToSegmentKey]);
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
   const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
   const hits = find ? findRows(visibleText(items), find.query) : [];
@@ -2813,14 +3140,27 @@ function ChatInner({
   const seek = find?.seek ?? 0;
   const current = hits[pick] ?? -1;
 
+  function expandSegmentForItem(itemIndex: number) {
+    const segKey = itemToSegmentKeyRef.current.get(itemIndex);
+    if (!segKey) return;
+    setSegmentFoldsByChat((prev) => ({
+      ...prev,
+      [conversationId]: { ...prev[conversationId], [segKey]: "expanded" },
+    }));
+  }
+
   function findQuery(query: string) {
     const rows = findRows(visibleText(items), query);
-    setFind({ query, at: items[rows[rows.length - 1]] ?? null, seek: seek + 1 });
+    const target = rows[rows.length - 1];
+    if (target !== undefined && items[target]?.kind === "assistant") expandSegmentForItem(target);
+    setFind({ query, at: target !== undefined ? (items[target] ?? null) : null, seek: seek + 1 });
   }
 
   function findNext(forward: boolean) {
     if (!find) return;
-    setFind({ query: find.query, at: items[hits[findStep(pick, hits.length, forward)]] ?? null, seek: seek + 1 });
+    const target = hits[findStep(pick, hits.length, forward)];
+    if (target !== undefined && items[target]?.kind === "assistant") expandSegmentForItem(target);
+    setFind({ query: find.query, at: target !== undefined ? (items[target] ?? null) : null, seek: seek + 1 });
   }
   // Another chat, or an emptied one, closes the bar.
   const [findChat, setFindChat] = useState(conversationId);
@@ -2876,12 +3216,17 @@ function ChatInner({
     quote?: ReplyRef | null,
     /** Send in this chat even if another chat is on screen. */
     chatId?: string,
+    planCtx?: SendChatPlanCtx,
   ) {
     const from = chatId ?? conversationId;
-    if ((!text && files.length === 0) || runningChats.current.has(from)) return;
+    if ((!text && files.length === 0) || runningChats.current.has(from)) {
+      setStartingRunChat((cur) => (cur === from ? null : cur));
+      return;
+    }
     const onScreen = openNow.current === from;
     // Two turns in one chat would mix their replies, so the words stay in the box.
     if (printLabChat.owns(from)) {
+      setStartingRunChat((cur) => (cur === from ? null : cur));
       if (onScreen) setError(PRINT_LAB_BUSY);
       return;
     }
@@ -2891,6 +3236,7 @@ function ChatInner({
     }
     const unread = files.find((f) => f.status);
     if (unread) {
+      setStartingRunChat((cur) => (cur === from ? null : cur));
       if (onScreen) setError(`${unread.name}: ${unread.status}`);
       return;
     }
@@ -2932,8 +3278,8 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply
-        ? sendChat(from, text, runs, paths, untyped, activeReply)
+      stop = await (activeReply || planCtx
+        ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
         : untyped.length
           ? sendChat(from, text, runs, paths, untyped)
           : paths.length
@@ -2949,14 +3295,19 @@ function ChatInner({
     }
     // After the catch rather than in a finally, which React Compiler can't compile yet.
     pageSend.current.delete(from);
-    noteRunning(from, false);
+    const moved = openNow.current !== from;
+    const parked = parkedRuns.current.get(from);
+    const waiting = moved ? (parked?.held ?? []) : afterReply.current;
+    const continuing =
+      waiting.length > 0 && Boolean(stop && stop !== HALTED_STOP && stop !== "cancelled");
+    if (continuing) setHandingOff(from, true);
+    noteRunning(from, false, continuing);
     const parkedEnd = parkedRuns.current.get(from);
     if (parkedEnd) parkedEnd.busy = false;
     if (openNow.current === from) setError(stillBusy);
     voiceSession.replyDone("", from);
     // Another chat opened meanwhile: what waits now was typed there, so it
     // goes, and the lines on screen are that chat's, not this reply's.
-    const moved = openNow.current !== from;
     applyToChat(from, stop === HALTED_STOP ? settleHalted : settle);
     if (!moved && stop === NEEDS_CONFIRM_STOP) {
       const resend = { text, files, as: runs, quote: activeReply };
@@ -2965,8 +3316,6 @@ function ChatInner({
     }
     // The reply ended well: a line it couldn't take goes next. Halt, Stop or
     // a failure sends nothing more; what was held goes back in the box.
-    const parked = parkedRuns.current.get(from);
-    const waiting = moved ? (parked?.held ?? []) : afterReply.current;
     if (waiting.length === 0) {
       persistHeld(from, []);
       if (!moved) {
@@ -3093,6 +3442,8 @@ function ChatInner({
         }).catch(() => {});
       }
     }
+    setHandingOff(conversationId, false);
+    setStartingRunChat((cur) => (cur === conversationId ? null : cur));
     heldBackToBox();
     void cancelChat(conversationId);
   }
@@ -3136,13 +3487,29 @@ function ChatInner({
   }
 
   async function retryFrontier() {
-    if (busyRef.current) return;
+    if (busyRef.current || runActiveRef.current) return;
     if (routeView.effective === "always_local" || routeView.forced) return;
-    await noteRouteOverride(conversationId, "retry_frontier");
-    const next = await getRouteMode();
+    const targetConv = conversationId;
+    setStartingRunChat(targetConv);
+    runActiveRef.current = true;
+    bumpRunGen(targetConv);
+    let next: RouteModeView;
+    try {
+      await noteRouteOverride(targetConv, "retry_frontier");
+      next = await getRouteMode();
+    } catch (err) {
+      setStartingRunChat((cur) => (cur === targetConv ? null : cur));
+      if (openNow.current === targetConv) runActiveRef.current = busyRef.current;
+      throw err;
+    }
     setRouteView(next);
-    if (next.effective === "always_local" || next.forced) return;
+    if (next.effective === "always_local" || next.forced) {
+      setStartingRunChat((cur) => (cur === targetConv ? null : cur));
+      if (openNow.current === targetConv) runActiveRef.current = busyRef.current;
+      return;
+    }
     await regenerateReply("", "");
+    setStartingRunChat((cur) => (cur === targetConv ? null : cur));
   }
 
   /** Sends the last message again as it went, with its files and quote. It is
@@ -3649,6 +4016,9 @@ function ChatInner({
     }
     const targetConv = conversationId;
     sendingRef.current = true;
+    setStartingRunChat(targetConv);
+    runActiveRef.current = true;
+    bumpRunGen(targetConv);
     let said: string | null = null;
     try {
       // "make the text bigger", "undo that": a setting, answered here.
@@ -3656,8 +4026,13 @@ function ChatInner({
     } finally {
       sendingRef.current = false;
     }
-    if (openNow.current !== targetConv || busyRef.current) return;
+    if (openNow.current !== targetConv || busyRef.current) {
+      setStartingRunChat((cur) => (cur === targetConv ? null : cur));
+      return;
+    }
     if (said) {
+      setStartingRunChat((cur) => (cur === targetConv ? null : cur));
+      runActiveRef.current = busyRef.current;
       // "undo that" may have put back a setting this chat lays out by.
       getSettings().then(setSettings, () => {});
       setDraft("");
@@ -3675,6 +4050,7 @@ function ChatInner({
    * Ask sends its text when the box is empty and adds it to what is typed
    * otherwise. A follow-up from a plan's reply plans again. */
   function tapChip(chip: QuickChip) {
+    if (runActiveRef.current || busyRef.current || sendingRef.current) return;
     row.picked(chip);
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
@@ -3765,7 +4141,11 @@ function ChatInner({
     }
   }
 
-  function foldTrace(start: number, end: number, fold: Fold) {
+  function foldTrace(segmentKey: string, start: number, end: number, fold: Fold) {
+    setSegmentFoldsByChat((prev) => ({
+      ...prev,
+      [conversationId]: { ...prev[conversationId], [segmentKey]: fold },
+    }));
     setItems((now) => setFold(now, start, end, fold));
   }
   useEffect(() => {
@@ -3787,15 +4167,21 @@ function ChatInner({
   const waiting =
     !(last?.kind === "assistant" && last.streaming) &&
     !(last?.kind === "elicit" && last.answer === null);
-  // A live tree has its own timer. With none on screen, the wait shows it, so
-  // a silent pause still counts up.
+  // A live tree has its own timer and indicator. With none on screen, the wait
+  // shows the orb/timer so a silent pause still counts up.
   const lastRow = virtualRows[virtualRows.length - 1];
+  const liveTraceActive = lastRow?.type === "trace" && lastRow.live;
   const asked = [...items].reverse().find((item) => item.kind === "user");
-  const sentAt = lastRow?.type === "trace" && lastRow.live ? undefined : asked?.kind === "user" ? asked.at : undefined;
+  const sentAt = liveTraceActive ? undefined : asked?.kind === "user" ? asked.at : undefined;
 
   const sendNext = useEffectEvent(
-    (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
-      void deliver(text, files, files.length > 0 && "files", as, false, shown),
+    (
+      text: string,
+      as?: SessionMode,
+      files: typeof attach.files = [],
+      shown?: string,
+      planCtx?: SendChatPlanCtx,
+    ) => void deliver(text, files, files.length > 0 && "files", as, false, shown, undefined, undefined, planCtx),
   );
   const runAgain = useEffectEvent((line: string) => void slash(line));
   useEffect(() => {
@@ -3803,8 +4189,12 @@ function ChatInner({
   }, [checkAgain]);
   useEffect(() => {
     if (!nextUp) return;
-    const { text, as, files, shown } = nextUp;
-    const timer = window.setTimeout(() => sendNext(text, as, files, shown), 0);
+    const { text, as, files, shown, planOrigin, planTrigger } = nextUp;
+    const planCtx =
+      planOrigin || planTrigger
+        ? { planOrigin: planOrigin ?? "user", planTrigger: planTrigger ?? "composer" }
+        : undefined;
+    const timer = window.setTimeout(() => sendNext(text, as, files, shown, planCtx), 0);
     return () => window.clearTimeout(timer);
   }, [nextUp]);
 
@@ -3886,9 +4276,12 @@ function ChatInner({
     toggleReasoningRemember,
     };
   });
-  const stableFoldTrace = useCallback((start: number, end: number, fold: Fold) => {
-    rawRowHandlersRef.current.foldTrace(start, end, fold);
-  }, []);
+  const stableFoldTrace = useCallback(
+    (segmentKey: string, start: number, end: number, fold: Fold) => {
+      rawRowHandlersRef.current.foldTrace(segmentKey, start, end, fold);
+    },
+    [],
+  );
   const stableOpenMenu = useCallback((index: number, x: number, y: number) => {
     rawRowHandlersRef.current.openMenu(index, x, y);
   }, []);
@@ -4057,6 +4450,7 @@ function ChatInner({
           inline
           notices={needsYou}
           onJump={(index) => {
+            expandSegmentForItem(index);
             transcriptRef.current?.jumpToItem(index);
           }}
           onAnswer={(notice, approve) => {
@@ -4134,13 +4528,13 @@ function ChatInner({
         }
         trailing={
           <>
-            {busy && waiting && showsThinking(density, busy) && (
+            {transcriptRunning && waiting && showsThinking(density, transcriptRunning) && (
               <p className="activity-thinking" role="status">
                 {THINKING_LABEL}
                 {sentAt !== undefined && <LiveTimer since={sentAt} />}
               </p>
             )}
-            {busy && waiting && !showsThinking(density, busy) && (
+            {transcriptRunning && waiting && !showsThinking(density, transcriptRunning) && !liveTraceActive && (
               <div className="bubble assistant streaming" data-role="assistant">
                 <Orb state={orbFor(activity)} label={orbLabel(activity)} />
                 {sentAt !== undefined && <LiveTimer since={sentAt} />}
@@ -4151,12 +4545,17 @@ function ChatInner({
         renderRow={(row) =>
           row.type === "trace" ? (
             <TraceRow
+              segmentKey={row.segmentKey}
               start={row.start}
               end={row.end}
+              itemIndices={row.itemIndices}
               items={row.items}
               fold={row.fold ?? (stayOpen && !row.live ? "expanded" : "minimized")}
               live={row.live}
               active={row.active}
+              grouped={row.grouped}
+              highlightedMsgId={highlightedMsgId}
+              findCurrent={current}
               onFoldTrace={stableFoldTrace}
             />
           ) : (
@@ -4240,7 +4639,32 @@ function ChatInner({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
-      {!remote && !leftWide && todoSummary.total > 0 && (
+      {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (
+        <ChatPlanSummary
+          label={planSummaryLabel ?? "Agent plan"}
+          expanded={pillOpen}
+          onExpandedChange={setPillOpen}
+          todos={activeTodos}
+          conversationId={conversationId}
+          surface="pill"
+          linked={boardSent === conversationId}
+          onTodos={(next) => publishManualToggle(conversationId, next)}
+          onAddToBoard={() => {
+            void workboardAddFromSession(conversationId).then(
+              () => setBoardSent(conversationId),
+              (err) => setError(errorText(err)),
+            );
+          }}
+          onError={setError}
+          onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+          onCommentPlan={() => commentInChat("About the completed plan: ")}
+          onMarkDone={markPlanDone}
+          markError={planMarkError}
+          xp={planMissionPage?.xp}
+          onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined}
+        />
+      )}
+      {!remote && showChatPlan && !planInSummary && !leftWide && todoSummary.total > 0 && (
         <div className="todo-pill-wrap">
           <button
             type="button"
@@ -4257,7 +4681,7 @@ function ChatInner({
                 conversationId={conversationId}
                 surface="pill"
                 linked={boardSent === conversationId}
-                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
@@ -4267,6 +4691,10 @@ function ChatInner({
                 onError={setError}
                 onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
                 onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                markDoneError={planMarkError}
+                xp={planMissionPage?.xp}
+                onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined}
               />
             </div>
           )}
@@ -4395,14 +4823,26 @@ function ChatInner({
               />
             )}
           </div>
-          <div className="composer-toolbar-center">
+          <div
+            ref={toolbarCenterRef}
+            className="composer-toolbar-center"
+            onFocusCapture={() => {
+              chipHadFocusRef.current = true;
+            }}
+            onBlurCapture={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                chipHadFocusRef.current = false;
+              }
+            }}
+          >
             <QuickChips
               key={conversationId}
               variant="composer"
               chips={stripChips}
-              busy={busy || shot.busy}
-              keys={active}
+              busy={runActive || shot.busy}
+              keys={active && !hideChips}
               onTap={(item) => {
+                if (runActiveRef.current || busyRef.current || sendingRef.current) return;
                 if (item.id.startsWith("shot:")) {
                   shot.onTap(item.id);
                   return;
@@ -4411,6 +4851,7 @@ function ChatInner({
                 if (chip) tapChip(chip);
               }}
               onHide={(item) => {
+                if (runActiveRef.current || busyRef.current || sendingRef.current) return;
                 const chip = row.chips.find((c) => c.id === item.id);
                 if (chip) row.hide(chip);
               }}
@@ -4485,62 +4926,130 @@ function ChatInner({
     </OutputChat>
   );
   if (embedded) return lane;
+  const openObjectives = onOpenView ? () => onOpenView("objectives") : undefined;
+  const chatPlanValue: ChatPlanContextValue = {
+    conversationId,
+    todos: activeTodos,
+    dismissedTodos: dismissedSnapshotMatches ? dismissedPlanSnapshot?.todos : undefined,
+    loading: todosLoading,
+    planVisible: showChatPlan && todoSummary.total > 0,
+    planDismissed,
+    planInSummary,
+    planSummaryLabel,
+    planState: activePlan?.state,
+    markDoneError: planMarkError,
+    planMeta: activePlan ?? null,
+    remote,
+    running: runActive,
+    linked: boardSent === conversationId,
+    onTodos: (next) => publishManualToggle(conversationId, next),
+    onAddToBoard: () => {
+      void workboardAddFromSession(conversationId).then(
+        () => setBoardSent(conversationId),
+        (err) => setError(errorText(err)),
+      );
+    },
+    onError: setError,
+    onComment: (todo) => commentInChat(`About plan step "${todo.content}": `),
+    onCommentPlan: () => commentInChat("About the completed plan: "),
+    onMarkDone: markPlanDone,
+    onOpenObjectives: openObjectives,
+  };
   // Objectives beside chat (deck slide 10): the objective and recent chats on
   // the left from 900px, a PC snapshot on the right from SIDE_MIN_WIDTH, and
   // no companion dock. A paired browser keeps the dock layout.
   if (!remote && settings?.chatObjectives && left !== undefined) {
     return (
-      <div className="page-shell chat-frame chat-first" data-layout-shell="true">
-        {leftWide && left}
-        {lane}
-        {sideWide && (activePrints.length > 0 ? (
-          <RailProvider className="chat-snapshot">
-            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />
-          </RailProvider>
-        ) : snapshot)}
-      </div>
+      <ChatPlanContext.Provider value={chatPlanValue}>
+        <div className="page-shell chat-frame chat-first" data-layout-shell="true">
+          {leftWide && left}
+          {lane}
+          {sideWide && (activePrints.length > 0 ? (
+            <RailProvider className="chat-snapshot">
+              <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />
+            </RailProvider>
+          ) : snapshot)}
+        </div>
+      </ChatPlanContext.Provider>
     );
   }
   // The right column: fluid rail from 900px (compact 180px) to 320px+.
   const cards = side !== undefined && leftWide;
-  const railTodos = !remote && todoSummary.total > 0 && leftWide;
+  const railTodos = !remote && showChatPlan && !planInSummary && todoSummary.total > 0 && leftWide;
+  const railPlanSummary =
+    !remote && showChatPlan && planInSummary && todoSummary.total > 0 && leftWide;
   const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
   const railPrints = activePrints.length > 0;
   return (
-    <div className="page-shell chat-frame" data-layout-shell="true">
-      {lane}
-      {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
-        <RailProvider className="chat-side">
-          {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
-          {!remote && todoSummary.total > 0 && (
-            <RailTodoPlan
-              todos={activeTodos}
-              conversationId={conversationId}
-              linked={boardSent === conversationId}
-              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
-              onAddToBoard={() => {
-                void workboardAddFromSession(conversationId).then(
-                  () => setBoardSent(conversationId),
-                  (err) => setError(errorText(err)),
-                );
-              }}
-              onError={setError}
-              onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
-              onCommentPlan={() => commentInChat("About the completed plan: ")}
-            />
-          )}
-          {!remote && needsYou.length > 0 && (
-            <NeedsYouCard
-              notices={needsYou}
-              onJump={(index) => {
-                transcriptRef.current?.jumpToItem(index);
-              }}
-            />
-          )}
-          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />}
-          {cards && side}
-        </RailProvider>
-      )}
-    </div>
+    <ChatPlanContext.Provider value={chatPlanValue}>
+      <div className="page-shell chat-frame" data-layout-shell="true">
+        {lane}
+        {(nyx || cards || railTodos || railPlanSummary || railNeedsYou || railPrints) && (
+          <RailProvider className="chat-side">
+            {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
+            {!remote && planInSummary && showChatPlan && todoSummary.total > 0 && (
+              <section className="card side-glance todo-plan-card" aria-label="Agent plan">
+                <ChatPlanSummary
+                  label={planSummaryLabel ?? "Agent plan"}
+                  expanded={pillOpen}
+                  onExpandedChange={setPillOpen}
+                  todos={activeTodos}
+                  conversationId={conversationId}
+                  surface="rail"
+                  linked={boardSent === conversationId}
+                  onTodos={(next) => publishManualToggle(conversationId, next)}
+                  onAddToBoard={() => {
+                    void workboardAddFromSession(conversationId).then(
+                      () => setBoardSent(conversationId),
+                      (err) => setError(errorText(err)),
+                    );
+                  }}
+                  onError={setError}
+                  onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                  onCommentPlan={() => commentInChat("About the completed plan: ")}
+                  onMarkDone={markPlanDone}
+                  markError={planMarkError}
+                  xp={planMissionPage?.xp}
+                  onOpenObjectives={openObjectives}
+                />
+              </section>
+            )}
+            {!remote && railTodos && (
+              <RailTodoPlan
+                todos={activeTodos}
+                conversationId={conversationId}
+                linked={boardSent === conversationId}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
+                onAddToBoard={() => {
+                  void workboardAddFromSession(conversationId).then(
+                    () => setBoardSent(conversationId),
+                    (err) => setError(errorText(err)),
+                  );
+                }}
+                onError={setError}
+                onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                planState={activePlan?.state}
+                summaryLabel={planSummaryLabel}
+                xp={planMissionPage?.xp}
+                onOpenObjectives={openObjectives}
+              />
+            )}
+            {!remote && needsYou.length > 0 && (
+              <NeedsYouCard
+                notices={needsYou}
+                onJump={(index) => {
+                  expandSegmentForItem(index);
+                  transcriptRef.current?.jumpToItem(index);
+                }}
+              />
+            )}
+            {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />}
+            {cards && side}
+          </RailProvider>
+        )}
+      </div>
+    </ChatPlanContext.Provider>
   );
 }

@@ -63,6 +63,25 @@ pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }
 
+/// `board_cards` is Code-only, except unbound Chat with a saved Notion board
+/// (one clear board, or several that need one question).
+pub fn board_cards_allowed_in_chat(workspace: &std::path::Path) -> bool {
+    super::board_cards::configured_board(workspace).is_some()
+        || super::board_cards::board_choice_prompt(workspace).is_some()
+}
+
+/// Refuse a Code-only tool in Chat, unless [`board_cards_allowed_in_chat`].
+pub fn chat_code_tool_blocked(name: &str, workspace: &std::path::Path) -> bool {
+    let name = name.trim();
+    if !is_code_only_tool(name) {
+        return false;
+    }
+    if name == super::board_cards::NAME && board_cards_allowed_in_chat(workspace) {
+        return false;
+    }
+    true
+}
+
 /// True when `name` is a read-only project navigation tool allowed in
 /// project-bound Chat (including read-only sessions).
 pub fn is_project_nav_tool(name: &str) -> bool {
@@ -86,17 +105,27 @@ const MCP_ALIASES: &[&str] = &["mcp", "search_tool", "use_tool"];
 pub struct ToolSet {
     /// `None` = unrestricted (full gate list). `Some` = allow those names only.
     allow: Option<BTreeSet<String>>,
-    /// When filtering, keep MCP discovery / qualified MCP tools.
-    mcp: bool,
+    /// When filtering, which MCP discovery / qualified MCP tools stay.
+    mcp: Mcp,
     /// When true, do not auto-allow `load_tool_schema` (lean coding).
     strict: bool,
+}
+
+/// Which connector tools an allowlist lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mcp {
+    None,
+    /// Only tools of servers that run on this computer: the rest can't
+    /// answer with the network down.
+    Local,
+    All,
 }
 
 impl ToolSet {
     /// No filter — same payload as [`schemas_for`].
     pub const FULL: Self = Self {
         allow: None,
-        mcp: true,
+        mcp: Mcp::All,
         strict: false,
     };
 
@@ -113,7 +142,7 @@ impl ToolSet {
         }
         Self {
             allow: Some(allow),
-            mcp: false,
+            mcp: Mcp::None,
             strict: false,
         }
     }
@@ -131,7 +160,7 @@ impl ToolSet {
         }
         Self {
             allow: Some(allow),
-            mcp: false,
+            mcp: Mcp::None,
             strict: true,
         }
     }
@@ -154,11 +183,20 @@ impl ToolSet {
 
     /// Allow MCP `search_tool` / `use_tool` / `server__tool` names through the filter.
     pub fn with_mcp(mut self) -> Self {
-        self.mcp = true;
+        self.mcp = Mcp::All;
         if let Some(allow) = self.allow.as_mut() {
             allow.insert("search_tool".into());
             allow.insert("use_tool".into());
         }
+        self
+    }
+
+    /// [`ToolSet::with_mcp`] for a turn with the network down: only the
+    /// tools of servers that run on this computer, and the discovery pair
+    /// only when there is one to reach. A server reached over the network
+    /// can't answer, so its schemas would only take room.
+    pub fn with_local_mcp(mut self) -> Self {
+        self.mcp = Mcp::Local;
         self
     }
 
@@ -175,7 +213,7 @@ impl ToolSet {
             }
         }
         if MCP_ALIASES.iter().any(|a| a.eq_ignore_ascii_case(name)) {
-            self.mcp = true;
+            self.mcp = Mcp::All;
         }
         self
     }
@@ -191,10 +229,13 @@ impl ToolSet {
         if !self.strict && name == super::registry::LOAD_TOOL_SCHEMA {
             return true;
         }
-        if self.mcp && is_mcp_name(name) {
-            return true;
+        match self.mcp {
+            Mcp::None => false,
+            Mcp::Local => {
+                is_mcp_name(name) && mcp_reachable_offline(name, &crate::mcp::local_tool_names())
+            }
+            Mcp::All => is_mcp_name(name),
         }
-        false
     }
 
     /// Snapshot of allowlisted names for tests. `None` means unrestricted.
@@ -228,12 +269,17 @@ pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
         }
         // Strict coding sets omit MCP from `all_defs`; when `with_mcp` is on
         // (project chat), append connector tools from the full schema list.
-        if set.mcp {
-            for tool in schemas_for(gate) {
-                let name = tool["name"].as_str().unwrap_or("");
-                if set.allows(name) && !tools.iter().any(|t| t["name"].as_str() == Some(name)) {
-                    tools.push(tool);
-                }
+        // Offline, only this computer's servers are asked: the full list
+        // would wait on the ones it can't reach.
+        let connectors = match set.mcp {
+            Mcp::None => Vec::new(),
+            Mcp::Local => crate::mcp::local_schema_tools(tools.len()),
+            Mcp::All => schemas_for(gate),
+        };
+        for tool in connectors {
+            let name = tool["name"].as_str().unwrap_or("");
+            if set.allows(name) && !tools.iter().any(|t| t["name"].as_str() == Some(name)) {
+                tools.push(tool);
             }
         }
         return tools;
@@ -253,6 +299,16 @@ pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
 /// Refusal text when dispatch blocks a name outside the job set.
 pub fn tool_set_refusal(name: &str) -> String {
     format!("{TOOL_SET_OUTSIDE}: `{name}` is not in this job's tool set.")
+}
+
+/// Whether connector tool `name` can answer with the network down, given
+/// the `local` tools ([`crate::mcp::local_tool_names`]): a tool of a server
+/// on this computer, or the discovery pair while there is one to reach.
+pub(super) fn mcp_reachable_offline(name: &str, local: &[String]) -> bool {
+    if name.contains("__") {
+        return local.iter().any(|tool| tool == name);
+    }
+    (name == "search_tool" || name == "use_tool") && !local.is_empty()
 }
 
 fn is_mcp_name(name: &str) -> bool {
