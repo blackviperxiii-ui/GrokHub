@@ -137,8 +137,7 @@ pub fn is_valid_zero_tool_ending(reply: &str) -> bool {
 
 fn normalize(text: &str) -> String {
     text.to_lowercase()
-        .replace('\u{2019}', "'")
-        .replace('\u{2018}', "'")
+        .replace(['\u{2019}', '\u{2018}'], "'")
         .replace(" - ", " — ")
 }
 

@@ -52,10 +52,7 @@ pub fn pick_next(conversation_id: &str, current: &str, tried: &[String]) -> Opti
     let reg = registry();
 
     let mut probe = current.to_string();
-    loop {
-        let Some(next) = escalate::pick_stronger(&reg, &probe, true) else {
-            break;
-        };
+    while let Some(next) = escalate::pick_stronger(&reg, &probe, true) {
         if !tried_set.contains(next.as_str()) && next != probe {
             return Some(next);
         }

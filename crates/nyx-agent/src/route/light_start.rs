@@ -362,7 +362,7 @@ pub fn classify(t: &Turn<'_>) -> Classified {
         ambiguous: false,
     };
     let priors = t.prior_user;
-    if let Some(intent) = super::action_intent::classify(t.text, &priors) {
+    if let Some(intent) = super::action_intent::classify(t.text, priors) {
         return sure(match intent.kind {
             super::action_intent::ActionKind::Agentic => TaskClass::Agentic,
             super::action_intent::ActionKind::Coding => TaskClass::Coding,
