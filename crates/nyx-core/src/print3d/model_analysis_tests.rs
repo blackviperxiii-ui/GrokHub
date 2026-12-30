@@ -455,7 +455,52 @@ fn helper_parts_are_left_out_and_plates_count_one_by_one() {
     };
     let found = analyze(&[source], Some([350.0; 3])).unwrap();
     assert_eq!(found.size_mm, [20.0; 3]);
-    assert_eq!((found.fits_bed, found.bodies), (Some(true), 2));
+    // Multi-plate 3MFs keep the selected (first) plate as the top-level summary.
+    assert_eq!((found.fits_bed, found.bodies), (Some(true), 1));
     assert_eq!(found.overhangs, Overhangs::default());
-    assert_eq!(found.stance.contact_area_mm2, 800.0);
+    assert_eq!(found.stance.contact_area_mm2, 400.0);
+    assert_eq!(found.per_plate.len(), 2);
+    assert_eq!(found.per_plate[0].bodies, 1);
+    assert_eq!(found.per_plate[1].bodies, 1);
+    assert_eq!(found.per_plate[0].stance.contact_area_mm2, 400.0);
+    assert_eq!(found.per_plate[1].stance.contact_area_mm2, 400.0);
+}
+
+#[test]
+fn floating_bodies_sit_above_the_bed() {
+    let base = slab([40.0, 40.0, 2.0], [0.0; 3]);
+    let air = slab([10.0, 10.0, 5.0], [5.0, 5.0, 8.0]);
+    let shape = of(&[base, air]);
+    assert_eq!(shape.bodies, 2);
+    assert_eq!(shape.floating_bodies, 1);
+    let grounded = of(&[slab([20.0; 3], [0.0; 3])]);
+    assert_eq!(grounded.floating_bodies, 0);
+}
+
+#[test]
+fn open_edges_are_counted_and_do_not_flip_normals() {
+    // A single triangle is an open shell (three open edges).
+    let open = vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]];
+    let shape = of(&[open]);
+    assert_eq!(shape.mesh_issues.open_edges, 3);
+    assert_eq!(shape.mesh_issues.non_manifold_edges, 0);
+    assert_eq!(shape.triangles, 1);
+}
+
+#[test]
+fn a_long_bar_fits_when_rotated_on_the_bed() {
+    let bar = of(&[slab([360.0, 30.0, 10.0], [0.0; 3])]);
+    // Default test bed is 220×220×250 — too narrow without rotation.
+    assert_eq!(bar.fits_bed, Some(false));
+    // Even rotated, 360 mm exceeds 220.
+    assert_eq!(bar.fits_bed_rotated, Some(false));
+    let on_k2 = measure_with(
+        &[slab([360.0, 30.0, 10.0], [0.0; 3])],
+        1,
+        Some([350.0, 350.0, 350.0]),
+        layer1_clearance_mm(0.4, 5.0, 0.15),
+    )
+    .unwrap();
+    assert_eq!(on_k2.fits_bed, Some(false));
+    assert_eq!(on_k2.fits_bed_rotated, Some(true));
 }

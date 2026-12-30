@@ -1,0 +1,1 @@
+- Print Lab Auto-Tune: wire previously unused geometry signals (thin pins, long bridges, floating bodies, open/non-manifold mesh edges), keep multi-plate 3MF analysis per plate, add rotated bed-fit, and apply material-aware fan/chamber/abrasive/print-in-place rules through the per-engine key map.

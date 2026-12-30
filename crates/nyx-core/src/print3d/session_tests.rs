@@ -741,8 +741,10 @@ fn nested_star(gap: f64) -> ModelAnalysis {
     ModelAnalysis {
         size_mm: [28.0, 28.0, 40.0],
         fits_bed: Some(true),
+        fits_bed_rotated: Some(true),
         triangles: 96,
         bodies: 4,
+        floating_bodies: 0,
         filaments: 1,
         overhangs: Overhangs::default(),
         flat_undersides: FlatUndersides::default(),
@@ -763,7 +765,9 @@ fn nested_star(gap: f64) -> ModelAnalysis {
             smallest_layer1_gap_mm: Some(gap),
             articulated: true,
         },
+        mesh_issues: Default::default(),
         sloped_top_area_mm2: 0.0,
+        per_plate: Vec::new(),
     }
 }
 

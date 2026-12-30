@@ -49,6 +49,14 @@ pub enum Rule {
     Layer1Gaps,
     /// A brim the person kept on an articulated model.
     ArticulatedBrim,
+    /// A body that sits above the bed with nothing under it.
+    FloatingBody,
+    /// Open or non-manifold edges that Print Lab can repair.
+    MeshHealth,
+    /// Abrasive (CF/GF) filament on a nozzle that is too small.
+    AbrasiveNozzle,
+    /// Soft TPU on a printer that warns against it.
+    SoftTpuPrinter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -265,6 +273,54 @@ pub fn is_soft(material: &str) -> bool {
     tokens(material).iter().any(|t| is_soft_token(t))
 }
 
+/// Shore A hardness from a filament name such as `TPU 90A` or `95A`.
+pub fn shore_a(material: &str) -> Option<u8> {
+    tokens(material).into_iter().find_map(|t| {
+        t.strip_suffix('A')
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|n| (50..=98).contains(n))
+    })
+}
+
+/// Whether the filament name looks abrasive (CF/GF/carbon/glass/glow/metal-fill).
+pub fn abrasive_by_name(material: &str) -> bool {
+    let upper = material.to_ascii_uppercase();
+    let toks = tokens(material);
+    toks.iter().any(|t| {
+        t == "CF"
+            || t == "GF"
+            || t == "CARBON"
+            || t == "GLASS"
+            || t == "GLOW"
+            || t.contains("METAL")
+            || t.ends_with("CF")
+            || t.ends_with("GF")
+    }) || upper.contains("-CF")
+        || upper.contains("-GF")
+        || upper.contains("CARBON")
+        || upper.contains("GLASS")
+        || upper.contains("GLOW")
+        || upper.contains("METAL-FILL")
+        || upper.contains("METALFILL")
+}
+
+/// Whether a filament needs a hardened nozzle: name tokens, HRC ≥ 40, or abrasive flag.
+pub fn needs_hardened_nozzle(
+    material: &str,
+    required_hrc: Option<f64>,
+    filament_abrasive: Option<bool>,
+) -> bool {
+    abrasive_by_name(material)
+        || required_hrc.is_some_and(|h| h >= 40.0)
+        || filament_abrasive == Some(true)
+}
+
+/// Creality K2 Plus (any nozzle size) by machine name.
+pub fn is_k2_plus(machine: &str) -> bool {
+    let name = machine.to_ascii_lowercase();
+    name.contains("k2 plus") || name.contains("k2plus")
+}
+
 /// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
 /// feeds `Extruder 5` from `B1`.
 pub fn cfs_slot(slot: &str, has_cfs: bool) -> Option<String> {
@@ -438,6 +494,20 @@ impl Job<'_> {
                     ),
                 });
             }
+            if is_k2_plus(&self.profiles.printer_label()) {
+                let hardness = shore_a(preset).or_else(|| shore_a(loaded));
+                if let Some(hardness) = hardness.filter(|h| *h <= 90) {
+                    found.push(Finding {
+                        rule: Rule::SoftTpuPrinter,
+                        severity: Severity::Warn,
+                        settings: Vec::new(),
+                        message: format!(
+                            "Creality's K2 Plus wiki says TPU of 90A and softer cannot be printed on this printer, while Creality's store guide says below 85A. This filament is {hardness}A."
+                        ),
+                        fix: None,
+                    });
+                }
+            }
         }
         let hot = self
             .number(SettingKey::ChamberTemp, n)
@@ -553,7 +623,8 @@ impl Job<'_> {
     fn check_shape(&self, a: &ModelAnalysis, presets: &[String], found: &mut Vec<Finding>) {
         if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
             let [w, d, h] = a.size_mm;
-            if fits_z_rotated(a.size_mm, [x, y, z]) {
+            let rotated = a.fits_bed_rotated.unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
+            if rotated {
                 found.push(Finding {
                     rule: Rule::TooBig,
                     severity: Severity::Warn,
@@ -571,6 +642,22 @@ impl Job<'_> {
                 });
             }
         }
+        let nozzle = self.profiles.nozzle();
+        for (n, material) in presets.iter().enumerate() {
+            let hrc = self.profiles.filament_raw_number(n, "required_nozzle_HRC");
+            let abrasive = self.profiles.filament_raw_bool(n, "filament_abrasive");
+            if needs_hardened_nozzle(material, hrc, abrasive) && nozzle < 0.4 - 1e-9 {
+                found.push(Finding {
+                    rule: Rule::AbrasiveNozzle,
+                    severity: Severity::Block,
+                    settings: Vec::new(),
+                    message: format!(
+                        "{material} is abrasive and needs a nozzle of at least 0.4 mm (0.6 mm is typical). The active nozzle is {nozzle} mm."
+                    ),
+                    fix: None,
+                });
+            }
+        }
         let mut warn = |rule, settings: &[SettingKey], message: String, fix| {
             found.push(Finding {
                 rule,
@@ -580,6 +667,32 @@ impl Job<'_> {
                 fix,
             });
         };
+        if a.floating_bodies > 0 {
+            let n = a.floating_bodies;
+            let pieces = if n == 1 { "piece sits" } else { "pieces sit" };
+            warn(
+                Rule::FloatingBody,
+                &[],
+                format!(
+                    "{n} {pieces} above the build plate. Drop them to the bed or add supports so they are not printed in mid-air."
+                ),
+                None,
+            );
+        }
+        let open = a.mesh_issues.open_edges;
+        let non = a.mesh_issues.non_manifold_edges;
+        if open > 0 || non > 0 {
+            warn(
+                Rule::MeshHealth,
+                &[],
+                format!(
+                    "This mesh has {open} open edge{} and {non} non-manifold edge{}. Use Print Lab's built-in repair before slicing.",
+                    if open == 1 { "" } else { "s" },
+                    if non == 1 { "" } else { "s" },
+                ),
+                None,
+            );
+        }
         let on = |key| self.profiles.setting(key).is_some_and(|v| v.is_on());
         let supported = on(SettingKey::Supports);
         let area = a.overhangs.unsupported_area_mm2;

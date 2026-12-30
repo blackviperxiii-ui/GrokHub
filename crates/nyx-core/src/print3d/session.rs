@@ -1099,7 +1099,7 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance));
+    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance, None));
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
         let same_files = session.to_measure(registry, find)?.1 == base_key;

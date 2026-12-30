@@ -53,12 +53,17 @@ export interface SafetyFinding {
 export interface ModelAnalysis {
   sizeMm: [number, number, number];
   fitsBed: boolean | null;
+  fitsBedRotated?: boolean | null;
   bodies: number;
+  floatingBodies?: number;
   overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
+  bridges?: { count: number; longestMm: number };
   stance: { heightToBase: number };
-  thin: { thinnestWallMm: number | null };
+  thin: { thinnestWallMm: number | null; thinnestPinMm?: number | null };
+  meshIssues?: { openEdges: number; nonManifoldEdges: number };
   joints: {
     printInPlace: boolean;
+    tightestGapMm?: number | null;
     bedIslands?: number;
     smallestLayer1GapMm?: number | null;
     articulated?: boolean;
