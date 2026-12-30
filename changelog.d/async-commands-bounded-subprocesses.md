@@ -1,0 +1,2 @@
+- The window stays responsive while settings, memory, routines, skills, updates, downloads and Print Lab steering read or write files, run a program or wait on the printer. That work now runs off the main thread, and settings changed at the same moment no longer undo each other.
+- A stalled `git`, `cp`, `sc`, `launchctl` or other helper program is now stopped after a time limit instead of hanging the app, and a Code snapshot whose diff can't be read fails with the reason instead of quietly leaving the diff out.

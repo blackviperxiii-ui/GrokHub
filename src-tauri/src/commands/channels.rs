@@ -144,8 +144,11 @@ pub(crate) async fn allow_email_sender(
 
 /// Settings → General → Your browser.
 #[tauri::command]
-pub(crate) fn get_browser_attach(state: State<'_, ShellState>) -> browser_attach::AttachView {
-    browser_attach::load(&state.config_dir)
+pub(crate) async fn get_browser_attach(
+    state: State<'_, ShellState>,
+) -> Result<browser_attach::AttachView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || browser_attach::load(&dir)).await
 }
 
 /// Saves the attached browser and its allowed sites, then restarts a running

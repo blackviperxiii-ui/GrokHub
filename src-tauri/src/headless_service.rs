@@ -208,12 +208,13 @@ pub fn remove() -> Result<String, String> {
     Ok("Automations run only while the app is open now.\n".into())
 }
 
+/// Past the 90 seconds systemd gives a service to stop.
+const SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = nyx_core::proc_util::command(program);
     cmd.args(args);
-    nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let out = cmd
-        .output()
+    let out = nyx_core::proc_util::output_whole(&mut cmd, SERVICE_TIMEOUT, 1024 * 1024)
         .map_err(|e| format!("Couldn't run {program}: {e}"))?;
     if out.status.success() {
         Ok(())

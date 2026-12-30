@@ -883,6 +883,11 @@ fn strip_com_suffix(name: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
+const USB_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(any(target_os = "macos", windows))]
+const USB_SCAN_CAP: u64 = 16 * 1024 * 1024;
+
 /// Scan plugged-in USB serial devices on the current OS (never panics on missing tools/sysfs).
 pub fn scan_usb_serial_devices() -> Vec<UsbSerialDevice> {
     #[cfg(target_os = "linux")]
@@ -891,29 +896,28 @@ pub fn scan_usb_serial_devices() -> Vec<UsbSerialDevice> {
     }
     #[cfg(target_os = "macos")]
     {
-        let Ok(out) = crate::proc_util::command("ioreg")
-            .args(["-p", "IOUSB", "-l", "-w", "0"])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        parse_macos_ioreg(&String::from_utf8_lossy(&out.stdout))
+        crate::proc_util::output_within(
+            crate::proc_util::command("ioreg").args(["-p", "IOUSB", "-l", "-w", "0"]),
+            USB_SCAN_TIMEOUT,
+            USB_SCAN_CAP,
+        )
+        .map(|text| parse_macos_ioreg(&text))
+        .unwrap_or_default()
     }
     #[cfg(windows)]
     {
-        let Ok(out) = crate::proc_util::command("pnputil")
-            .args(["/enum-devices", "/connected", "/class", "Ports"])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        parse_windows_pnp_lines(&String::from_utf8_lossy(&out.stdout))
+        crate::proc_util::output_within(
+            crate::proc_util::command("pnputil").args([
+                "/enum-devices",
+                "/connected",
+                "/class",
+                "Ports",
+            ]),
+            USB_SCAN_TIMEOUT,
+            USB_SCAN_CAP,
+        )
+        .map(|text| parse_windows_pnp_lines(&text))
+        .unwrap_or_default()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
