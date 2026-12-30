@@ -633,25 +633,31 @@ describe("Chat", () => {
     expect(box).toHaveValue("keep me in the box");
   });
 
-  it("a send prefill (a page's ask-now run) goes as a chat message, leaving the box alone", async () => {
+  it("a send prefill (a page's ask-now run) goes as an untyped chat message, leaving the box alone", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
     await userEvent.type(box, "half typed");
     rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Run this: ls", n: 1, send: true }} />);
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    expect(api.sendChat.mock.calls[0].slice(1)).toEqual(["Run this: ls", "chat"]);
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
+      "Run this: ls",
+      "chat",
+      [],
+      ["Run this: ls"],
+    ]);
     expect(box).toHaveValue("half typed");
   });
 
-  it("a send prefill with shown displays the friendly label while sending the full prompt", async () => {
+  it("a send prefill with shown displays the friendly label while sending the full untyped prompt", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const prompt = 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}';
     rerender(
       <Chat
         onOpenSettings={() => {}}
         prefill={{
-          text: 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+          text: prompt,
           shown: "Review uncommitted changes",
           n: 1,
           send: true,
@@ -659,12 +665,23 @@ describe("Chat", () => {
       />,
     );
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
-      'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
-      "chat",
-    ]);
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([prompt, "chat", [], [prompt]]);
     expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
     expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+  });
+
+  it("marks a goal follow-up send prefill as untyped while a typed message stays typed", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const followUp =
+      "Help me pick a night this week for my next World of Warcraft session. My goal there: clear the raid.";
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: followUp, n: 1, send: true }} />);
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([followUp, "chat", [], [followUp]]);
+
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "check patch notes{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual(["check patch notes", undefined]);
   });
 
   it("a send prefill with shown uses the concise label when steering a running reply", async () => {
@@ -711,7 +728,9 @@ describe("Chat", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await waitFor(() => expect(api.sendChat).toHaveBeenLastCalledWith(id, "Run this: ls", undefined));
+    await waitFor(() =>
+      expect(api.sendChat).toHaveBeenLastCalledWith(id, "Run this: ls", undefined, [], ["Run this: ls"]),
+    );
   });
 
   it("Run selected sends the chosen fix as the next turn and leaves the box alone", async () => {
@@ -734,6 +753,8 @@ describe("Chat", () => {
     expect(api.sendChat.mock.calls[1].slice(1)).toEqual([
       "Fix port 53 conflict: Stop the other service",
       undefined,
+      [],
+      ["Fix port 53 conflict: Stop the other service"],
     ]);
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("leave this");
     expect(await screen.findByText("Fix port 53 conflict: Stop the other service")).toHaveAttribute(
@@ -762,7 +783,12 @@ describe("Chat", () => {
     finish();
     await userEvent.click(screen.getByRole("button", { name: "Do all" }));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1].slice(1)).toEqual(["Fix 1/2\nFix 2/2", undefined]);
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual([
+      "Fix 1/2\nFix 2/2",
+      undefined,
+      [],
+      ["Fix 1/2\nFix 2/2"],
+    ]);
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
   });
 
@@ -786,6 +812,8 @@ describe("Chat", () => {
         id,
         "Fix port 53 conflict: Stop the other service",
         undefined,
+        [],
+        ["Fix port 53 conflict: Stop the other service"],
       ),
     );
   });
@@ -1927,7 +1955,13 @@ describe("Chat", () => {
 
     await userEvent.type(screen.getByLabelText("Message"), "{Enter}");
     await waitFor(() =>
-      expect(api.sendChat).toHaveBeenLastCalledWith("shell-m1", "Mission from my decision journal: Q", undefined),
+      expect(api.sendChat).toHaveBeenLastCalledWith(
+        "shell-m1",
+        "Mission from my decision journal: Q",
+        undefined,
+        [],
+        ["Mission from my decision journal: Q"],
+      ),
     );
 
     rerender(<Chat onOpenSettings={() => {}} prefill={{ ...mission, text: "again", n: 2 }} />);

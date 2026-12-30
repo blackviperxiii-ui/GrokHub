@@ -2259,6 +2259,8 @@ export interface PulseIdea {
   chips: PulseChip[];
   /** Like was tapped and is still on: the row shows a filled heart. */
   loved: boolean;
+  /** Evidence line for repeated-ask routine offers ("You asked this on ..."). */
+  evidence?: string;
   /** A skill the nightly review suggested: the main button is Add skill. */
   skill: boolean;
 }

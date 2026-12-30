@@ -321,6 +321,9 @@ pub struct Idea {
     pub chips: Vec<Chip>,
     /// Like was tapped and is still on: the row shows a filled heart.
     pub loved: bool,
+    /// Evidence line for repeated-ask routine offers ("You asked this on ...").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
     /// A skill the nightly review suggested: the main button is Add skill,
     /// which saves it.
     pub skill: bool,
@@ -592,6 +595,18 @@ pub fn edit_cards(
     Ok(added)
 }
 
+/// Remove invalid/legacy `askoffer:` cards under the store lock and save when
+/// any were dropped.
+pub fn prune_ask_offers(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
+    let _store = store();
+    let mut cards = load_unlocked(config_dir)?;
+    let removed = crate::pulse_digests::cleanup_ask_offers(config_dir, &mut cards, now_ms);
+    if removed > 0 {
+        save(config_dir, &cards)?;
+    }
+    Ok(removed)
+}
+
 /// Add one idea run's ideas. Returns how many landed.
 pub fn add_ideas(
     config_dir: &Path,
@@ -752,6 +767,11 @@ fn idea(card: &UpdateCard, now_ms: u64) -> Idea {
             Vec::new()
         },
         loved: card.reaction == Some(CardReaction::Up),
+        evidence: if nyx_core::ask_offers::is_ask_offer_card(card) {
+            card.why.clone().unwrap_or_default().trim().to_string()
+        } else {
+            String::new()
+        },
         skill: card.skill.is_some(),
     }
 }
@@ -916,7 +936,8 @@ pub fn load(config_dir: &Path, day: Option<&Day>, now_ms: u64) -> Result<Page, S
     let _store = store();
     let mut cards = load_unlocked(config_dir)?;
     let collapsed = nyx_core::collapse_feed(&mut cards);
-    if nyx_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed {
+    let pruned_offers = crate::pulse_digests::cleanup_ask_offers(config_dir, &mut cards, now_ms);
+    if nyx_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed || pruned_offers > 0 {
         save(config_dir, &cards)?;
     }
     Ok(page(config_dir, &cards, now_ms))
@@ -990,6 +1011,27 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             }
             _ => {}
         }
+    }
+    if nyx_core::ask_offers::is_ask_offer_card(&card) {
+        match act {
+            Act::Dismiss | Act::Delete | Act::Dislike | Act::NotThis => {
+                crate::pulse_digests::dismiss_ask_offer(config_dir, &card, now_ms);
+            }
+            Act::NotInterested => {
+                crate::pulse_digests::not_interested_ask_offer(config_dir, &card, now_ms);
+            }
+            _ => {}
+        }
+    } else if matches!(
+        act,
+        Act::Dismiss | Act::Delete | Act::Dislike | Act::NotThis | Act::NotInterested
+    ) {
+        crate::pulse_digests::record_surface_dismissed(
+            config_dir,
+            &card.title,
+            card.prompt.as_deref(),
+            now_ms,
+        );
     }
     let (outcome, shift) = match act {
         // Dismiss absorbs Delete: no category outcome (Delete taste is below).

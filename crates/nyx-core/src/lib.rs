@@ -286,6 +286,7 @@ pub mod steam_wishlist;
 pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
+pub mod surface_dedup;
 pub mod systems_brief;
 pub mod talk;
 pub mod task;
@@ -335,13 +336,19 @@ pub use amr::{
     NodeHit, NodeId, NodeType, AMR_SCHEMA,
 };
 pub use ask_offers::{
-    append_ask, automate_accept_seed, build_offer_card, clock_token, cluster_asks,
-    cluster_key_from_source, dismiss_cluster, is_ask_offer_card, may_log_ask, offer_preview,
-    suggestion_title, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
-    AskOfferSettings, OfferKind, TickInput as AskOfferTickInput, TickOutput as AskOfferTickOutput,
-    DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX, LEDGER_FILE as ASK_OFFERS_FILE, OFFER_MIN_COUNT,
-    SOURCE_PREFIX as ASK_OFFER_PREFIX, TICK_EVERY_MS as ASK_OFFER_TICK_MS,
-    WINDOW_MS as ASK_OFFER_WINDOW_MS,
+    append_ask, append_ask_with_origin, automate_accept_seed, build_offer_card,
+    circular_mean_minutes, clean_task_phrase, cleanup_ledger, clock_label_hm, clock_token,
+    cluster_asks, cluster_key_from_source, dismiss_cluster, dismiss_cluster_at, evidence_line,
+    is_ask_offer_card, is_casual_chatter, is_nyx_template_prompt, may_log_ask, may_say_most,
+    offer_preview, part_of_day_label, prune_invalid_offer_cards, suggestion_title,
+    suppress_all_until, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
+    AskOfferSettings, AskOrigin, OfferKind, TickInput as AskOfferTickInput,
+    TickOutput as AskOfferTickOutput, DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX,
+    DISMISS_COOLDOWN_MS as ASK_OFFER_DISMISS_COOLDOWN_MS, LEDGER_FILE as ASK_OFFERS_FILE,
+    LEDGER_SCHEMA_VERSION as ASK_OFFER_SCHEMA_VERSION,
+    NOT_INTERESTED_COOLDOWN_MS as ASK_OFFER_MUTE_COOLDOWN_MS, OFFER_BAND_SHARE_PCT, OFFER_MIN_ASKS,
+    OFFER_MIN_COUNT, OFFER_MIN_DAYS, SOURCE_PREFIX as ASK_OFFER_PREFIX,
+    TICK_EVERY_MS as ASK_OFFER_TICK_MS, WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
     attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,

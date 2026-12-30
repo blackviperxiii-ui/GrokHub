@@ -1990,11 +1990,14 @@ function ChatInner({
   }
 
   /** Notes `untyped`, what the window put in message `text` for the app, a
-   * card or a model, as `text` leaves the box. A text with no `@` holds no
-   * reference, so only those with one go with the message. */
+   * card or a model, so the backend never treats it as user-typed text. */
   function noteUntyped(text: string, untyped: readonly string[]) {
-    const kept = untyped.filter((piece) => piece.includes("@"));
+    const kept = untyped.filter((piece) => piece.length > 0);
     if (kept.length > 0) untypedOf.current.set(text, kept);
+    else {
+      untypedOf.current.delete(text);
+      backUntyped.current.delete(text);
+    }
   }
 
   /** Held `lines` go back in the box: what the window put in them stays
@@ -2529,8 +2532,9 @@ function ChatInner({
     }
     if (next.send && next.text) {
       touched.current = true;
+      backUntyped.current.set(next.text, [next.text]);
+      noteUntyped(next.text, [next.text]);
       if (runningChats.current.has(openNow.current)) {
-        backUntyped.current.set(next.text, [next.text]);
         void steerIn(next.text, next.shown);
       } else {
         // The Command page's line shows as typed, as `/sh` does.

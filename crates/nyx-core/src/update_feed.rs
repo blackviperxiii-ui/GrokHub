@@ -5395,10 +5395,15 @@ https://xstack.grok.me/post ZEPHYRTAIL"
                 "build_offer_card",
                 crate::ask_offers::build_offer_card(
                     &crate::ask_offers::AskCluster {
-                        key: "patch-note@h19".into(),
+                        key: "note-patch".into(),
                         example: "check patch notes".into(),
                         count: 3,
+                        raw_ask_count: 4,
+                        distinct_days: 3,
+                        observed_days: 3,
                         peak_hour: 19,
+                        peak_minute: 0,
+                        weekdays: vec![1, 3, 5],
                         weekday_share_pct: 40,
                         kind: crate::ask_offers::OfferKind::Automation,
                     },
