@@ -67,6 +67,9 @@ pub struct HttpPeerLink<'a> {
     pub min_epoch: u64,
     /// Epoch the hub last named; pushes are sealed under it.
     pub epoch: u64,
+    /// Caps the peer advertised on the last pull. Push withholds opt-in data
+    /// until the peer has named them.
+    pub peer_caps: std::sync::Mutex<nyx_core::hub_sync::SyncCaps>,
 }
 
 fn read_capped(resp: nyx_core::http::Response) -> Result<(u16, Option<String>, String), String> {
@@ -126,10 +129,34 @@ impl HttpPeerLink<'_> {
 }
 
 impl PeerLink for HttpPeerLink<'_> {
+    fn peer_id(&self) -> &str {
+        self.hub_id
+    }
+
+    fn receiver_caps(&self) -> nyx_core::hub_sync::SyncCaps {
+        self.peer_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+        let caps = self
+            .store
+            .root()
+            .parent()
+            .map(nyx_core::app_json::local_sync_caps)
+            .unwrap_or(nyx_core::hub_sync::SyncCaps {
+                chat_state: true,
+                personal_locations: false,
+            });
         let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}",
-            self.base_url, since.amr, since.items
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}",
+            self.base_url,
+            since.amr,
+            since.items,
+            u8::from(caps.chat_state),
+            u8::from(caps.personal_locations)
         );
         let resp = self
             .request(self.agent.get(&url))
@@ -164,6 +191,9 @@ impl PeerLink for HttpPeerLink<'_> {
             .open_sealed_delta(&env, self.root_key, min_epoch, &aad)
             .map_err(|e| MeshError::Failed(e.to_string()))?;
         self.epoch = claimed.unwrap_or(min_epoch).max(env.epoch).max(min_epoch);
+        if let Some(caps) = delta.caps.clone() {
+            *self.peer_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
+        }
         // An older hub names no items cursor and sends every item each time.
         let next = SyncCursor {
             amr: body["nextCursor"].as_u64().unwrap_or(since.amr),
