@@ -1,1 +1,0 @@
-- **Print Lab:** Read painted-3MF `paint_color` and `Metadata/slice_info.config` filaments, map them to CFS slots A1–A4 with Auto Mapping, manual overrides, and multicolor waste-reduction toggles, verify Moonraker `box.map` after `:9999` `colorMatch` before every `multiColorPrint`, and support Upload Only vs. one-tap Tier-2 Upload & Print approval without auto-retry.

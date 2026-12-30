@@ -1,1 +1,0 @@
-- Print Lab: the Send panel uses plain words instead of printer codes, addresses and byte counts, says when it is loading, and offers Retry when your printers can't be loaded. Not now puts you back on Upload & print.

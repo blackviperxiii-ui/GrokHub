@@ -1,1 +1,0 @@
-- Chat: the quick chips moved from the strip above the conversation into the middle of the composer's button row, and match its buttons. They center when there is room, chips that don't fit open from **+N**, and the conversation gets the strip's height back.
