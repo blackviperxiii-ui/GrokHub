@@ -10095,6 +10095,7 @@ fn one_long_turn_is_trimmed_again_once_tool_outputs_add_a_quarter_of_the_window(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
+        plan: Default::default(),
     };
     let mut history = Vec::new();
     let mut events = Vec::new();
