@@ -1,3 +1,0 @@
-- Halt also stops background work: `/bg` and `/send` runs going or queued, resumed Workboard runs, and jobs such as slicing.
-- Automations and routines run on the computer's time zone when the app starts in the tray, before its window has opened.
-- The list of ended background runs kept in memory stops at 100.

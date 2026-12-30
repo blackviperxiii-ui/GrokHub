@@ -1,1 +1,0 @@
-- Print Lab: Auto-Tune no longer speeds up thin TPU walls or thins out the infill of strong parts with printed joints, and ABS and ASA keep their fan at 30% or less before the model is measured.

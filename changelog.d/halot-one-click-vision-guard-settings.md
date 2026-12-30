@@ -1,2 +1,0 @@
-- Print Lab: Upload and Pause on a Halot resin printer run on one click. Start, Upload and start, and Stop still ask first.
-- Print Lab: the vision failure guard lists the vision models installed on this computer and remembers each printer's ports, networking and model.

@@ -1,1 +1,0 @@
-- Local models: computers with two or more GPUs split a model by each card's memory when Windows can't read what is free, Vulkan launches keep every card, and GPUs that share system RAM (AMD and Intel integrated graphics) count their part of the model against it.

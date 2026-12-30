@@ -1,2 +1,0 @@
-- Local AI: with several graphics cards, the model tier now follows the card with the most memory instead of always preferring NVIDIA, and a unified-memory chip outside macOS is no longer planned for Metal.
-- Local AI: a damaged or too-new model file now says so and offers an engine update, instead of blaming the GPU. macOS no longer suggests a Vulkan engine.
