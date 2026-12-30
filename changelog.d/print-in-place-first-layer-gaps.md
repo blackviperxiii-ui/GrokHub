@@ -1,0 +1,2 @@
+- Print Lab keeps first-layer gaps open on articulated and print-in-place models, so a brim does not fuse the moving parts.
+- First-layer gap checks clip sloped faces to the bed, keep close moving bodies apart, and redraw gap marks with the preview camera.

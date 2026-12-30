@@ -291,6 +291,7 @@ pub mod task;
 pub mod telephony;
 pub mod temporal_memory;
 pub mod test_support;
+pub mod text_quality;
 pub mod thread_tab;
 pub mod tool_engine;
 pub mod tool_tags;
@@ -470,13 +471,13 @@ pub use chips::{
     build_quick_chips, cabin_pace, chip_action, chip_dismissed_for_good, chip_intent,
     chip_key_embeds_chat_text, chip_memory_key, chip_scan, chip_thread_from_messages,
     context_fingerprint, detect_chip_context, detect_chip_stage, disk_is_low, empty_chip_memory,
-    home_slash_cmd, home_surface_from_nav, idea_talk_chips, nav_from_chip_value, predict_intents,
-    prune_retired_chip_memory, quick_chip_intent, remember_chip_click, remember_chip_dismiss,
-    remember_chip_turn_outcome, remember_home_slash, remember_home_surface, remember_intent,
-    remember_typed_prompt, retired_mode_value, scrub_chat_text_chip_keys, skill_offer_chip,
-    swap_in_code_starters, top_habit_labels, CabinPace, ChipAction, ChipInput, ChipKind,
-    ChipMemory, ChipSignals, ChipStage, ChipThread, PredictedIntent, QuickChip, CHIP_HARD_MAX,
-    CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX, UNDO_CHIP_ID,
+    home_slash_cmd, home_surface_from_nav, idea_talk_chips, is_turn_outcome_chip,
+    nav_from_chip_value, predict_intents, prune_retired_chip_memory, quick_chip_intent,
+    remember_chip_click, remember_chip_dismiss, remember_chip_turn_outcome, remember_home_slash,
+    remember_home_surface, remember_intent, remember_typed_prompt, retired_mode_value,
+    scrub_chat_text_chip_keys, skill_offer_chip, swap_in_code_starters, top_habit_labels,
+    CabinPace, ChipAction, ChipInput, ChipKind, ChipMemory, ChipSignals, ChipStage, ChipThread,
+    PredictedIntent, QuickChip, CHIP_HARD_MAX, CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX, UNDO_CHIP_ID,
 };
 pub use connector::{
     connector_url_allowed, extract_connector_cmds, github_api_path, map_website_connector_name,
@@ -757,6 +758,11 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
+pub use text_quality::{
+    classify_sensitivity, dedup_key, evaluate, evaluate_with, has_actionable_value, is_echo,
+    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
+    Surface,
+};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,

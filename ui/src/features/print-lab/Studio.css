@@ -352,6 +352,7 @@
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
 }
 
 .auto-tune .slice-session {

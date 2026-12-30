@@ -822,6 +822,7 @@ mod auto_tune {
             joints: Joints {
                 print_in_place: tightest_gap_mm.is_some(),
                 tightest_gap_mm,
+                ..Joints::default()
             },
             sloped_top_area_mm2: 0.0,
         }

@@ -1,0 +1,1 @@
+- Shared generated-text quality gate (`nyx_core::text_quality`) rejects echoed, third-person, passive, and sensitive lines before they reach Home, chips, memory, Pulse, or titles.

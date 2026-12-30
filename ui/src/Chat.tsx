@@ -119,7 +119,7 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
-import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
+import { ActivePrintCard, useActivePrints } from "./features/print-lab/ActivePrintCard";
 import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
@@ -1799,7 +1799,7 @@ function ChatInner({
   }, [voice.session]);
   const sideWide = useMinWidth(SIDE_MIN_WIDTH);
   const leftWide = useMinWidth(DOCK_MIN_WIDTH);
-  const activePrints = useActivePrints(!remote && !embedded && active && leftWide && inShell());
+  const { prints: activePrints, refresh: refreshActivePrints } = useActivePrints(!remote && !embedded && active && leftWide && inShell());
 
   useEffect(() => {
     if (!active) return;
@@ -4457,9 +4457,7 @@ function ChatInner({
         {lane}
         {sideWide && (activePrints.length > 0 ? (
           <RailProvider className="chat-snapshot">
-            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
-              if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
-            }} />
+            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />
           </RailProvider>
         ) : snapshot)}
       </div>
@@ -4501,9 +4499,7 @@ function ChatInner({
               }}
             />
           )}
-          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
-            if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
-          }} />}
+          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />}
           {cards && side}
         </RailProvider>
       )}

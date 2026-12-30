@@ -1671,3 +1671,49 @@ fn a_four_color_banded_job_hands_orcaslicer_its_heights() {
         ]})
     );
 }
+
+#[test]
+fn packing_a_sliced_project_replaces_old_gcode_instead_of_duplicating_it() {
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    let project = saved_project(&[[0.0, 0.0]], "", None);
+    let scratch = Scratch::new().unwrap();
+    let from = scratch.0.join("gcode");
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("plate_1.gcode"), b"G1 X9 ; fresh slice\n").unwrap();
+    let output = scratch.0.join("out.gcode.3mf");
+    pack::pack(&project, &from, &profiles(K2, 1), &output).unwrap();
+
+    let bytes = fs::read(&output).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        names.push(archive.by_index(i).unwrap().name().unwrap().to_string());
+    }
+    let unique: BTreeSet<_> = names.iter().cloned().collect();
+    assert_eq!(names.len(), unique.len(), "duplicate zip names: {names:?}");
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case("Metadata/plate_1.gcode"))
+            .count(),
+        1
+    );
+    let gcode = entry(&bytes, "Metadata/plate_1.gcode").unwrap();
+    assert!(gcode.contains("fresh slice"), "{gcode}");
+    assert!(!gcode.contains("an old slice"), "{gcode}");
+    let info = entry(&bytes, "Metadata/slice_info.config").unwrap();
+    assert!(info.contains("<plate>"), "{info}");
+    assert_ne!(info, "<config/>");
+    let leftovers: Vec<_> = fs::read_dir(&scratch.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}
