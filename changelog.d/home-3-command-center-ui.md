@@ -1,1 +1,0 @@
-Add the 4-zone Home Command Center UI (Needs attention, auto-hiding Live/in-motion strip, What's new digest, and quick shortcuts) with Undo-toast inline triage, consequence-labeled confirmation sheets, and HomeDeepLink routing.
