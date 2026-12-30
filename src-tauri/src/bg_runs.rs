@@ -27,8 +27,14 @@ struct Run {
     /// `/bg stop` asked for it; the engine can also end a token on its own.
     stop_asked: bool,
     phase: Phase,
+    /// Its place in the order runs ended; 0 while it runs.
+    ended_seq: u64,
     saved: Option<durable::Saved>,
 }
+
+/// How many ended runs stay in the list. Saved runs keep their results in
+/// the store, so only the in-memory copy goes.
+const MAX_ENDED_RUNS: usize = 100;
 
 static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
 
@@ -148,17 +154,33 @@ pub fn start_in_chat(
     )
 }
 
-fn finish(id: u64, end: BgEnd, reply: &str) {
-    let body = nyx_core::bg_result_body(&end, reply);
-    if let Some(run) = runs().iter_mut().find(|r| r.id == id) {
-        let end = if run.stop_asked { BgEnd::Stopped } else { end };
-        let body = if run.stop_asked {
-            nyx_core::bg_result_body(&end, reply)
-        } else {
-            body
-        };
-        run.phase = Phase::Ended(end, body);
+/// Ends run `id`, then drops the runs that ended first past
+/// [`MAX_ENDED_RUNS`]. A run still going is never dropped.
+fn end_run(all: &mut Vec<Run>, id: u64, end: BgEnd, body: String) {
+    let seq = all.iter().map(|r| r.ended_seq).max().unwrap_or(0) + 1;
+    let Some(run) = all.iter_mut().find(|r| r.id == id) else {
+        return;
+    };
+    run.phase = Phase::Ended(end, body);
+    run.ended_seq = seq;
+    let mut ended: Vec<u64> = all
+        .iter()
+        .filter(|r| matches!(r.phase, Phase::Ended(..)))
+        .map(|r| r.ended_seq)
+        .collect();
+    if ended.len() > MAX_ENDED_RUNS {
+        ended.sort_unstable();
+        let oldest_kept = ended[ended.len() - MAX_ENDED_RUNS];
+        all.retain(|r| matches!(r.phase, Phase::Running) || r.ended_seq >= oldest_kept);
     }
+}
+
+fn finish(id: u64, end: BgEnd, reply: &str) {
+    let mut all = runs();
+    let asked = all.iter().any(|r| r.id == id && r.stop_asked);
+    let end = if asked { BgEnd::Stopped } else { end };
+    let body = nyx_core::bg_result_body(&end, reply);
+    end_run(&mut all, id, end, body);
 }
 
 fn ended_line(end: &BgEnd, title: &str, body: &str) -> String {
@@ -214,7 +236,8 @@ pub fn status() -> String {
         .join("\n\n")
 }
 
-/// `/bg stop`: cancels every run that is going, resumed Workboard runs too.
+/// `/bg stop` and Halt: cancels every run that is going or queued, resumed
+/// Workboard runs too.
 /// How many it stopped.
 pub fn stop_all() -> usize {
     let mut all = runs();
@@ -317,6 +340,7 @@ where
             cancel: cancel.clone(),
             stop_asked: false,
             phase: Phase::Running,
+            ended_seq: 0,
             saved: None,
         });
         id
@@ -594,6 +618,7 @@ mod tests {
                 cancel: token.clone(),
                 stop_asked: false,
                 phase: Phase::Running,
+                ended_seq: 0,
                 saved: None,
             });
         }
@@ -664,6 +689,48 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(live_count(), 0);
         assert_eq!(job_phase(handle.id()), Some(BgJobPhase::Stopped));
+        clear_for_test();
+    }
+
+    #[test]
+    fn the_runs_that_ended_first_are_dropped_and_going_ones_stay() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_for_test();
+        let add = |id: u64| {
+            runs().push(Run {
+                id,
+                title: format!("job {id}"),
+                cancel: CancelToken::new(),
+                stop_asked: false,
+                phase: Phase::Running,
+                ended_seq: 0,
+                saved: None,
+            });
+        };
+        // Runs 1 and 2 start before every other run; 1 never ends here.
+        add(1);
+        add(2);
+        for id in 3..=102 {
+            add(id);
+            finish(id, BgEnd::Done, "ok");
+        }
+        assert_eq!(runs().len(), 102, "100 ended and 2 going");
+
+        // The run that started long ago ends last, so it outlives run 3.
+        finish(2, BgEnd::Done, "late");
+        assert_eq!(job_phase(2), Some(BgJobPhase::Done("late".into())));
+        assert_eq!(job_phase(3), None);
+        assert_eq!(job_phase(4), Some(BgJobPhase::Done("ok".into())));
+
+        for id in 103..=152 {
+            add(id);
+            finish(id, BgEnd::Failed("bad mesh".into()), "");
+        }
+        assert_eq!(runs().len(), 101, "100 ended and 1 going");
+        assert_eq!(active_runs(), vec![(1, "job 1".to_string())]);
+        assert_eq!(job_phase(53), None);
+        assert_eq!(job_phase(54), Some(BgJobPhase::Done("ok".into())));
+        assert_eq!(job_phase(2), Some(BgJobPhase::Done("late".into())));
         clear_for_test();
     }
 
