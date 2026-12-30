@@ -92,7 +92,7 @@ function useLongPressReveal() {
 export const UserBubble = memo(function UserBubble({
   text,
   pictures,
-  steered,
+  steered: _steered,
   msgId,
   replyTo,
   reactions,
@@ -139,7 +139,6 @@ export const UserBubble = memo(function UserBubble({
       )}
       <div className="msg-row">
         <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
-          {steered && <span className="steer-badge">Steered</span>}
           {pictures && pictures.length > 0 && (
             <span className="sent-pictures">
               {pictures.map((pic, i) => (

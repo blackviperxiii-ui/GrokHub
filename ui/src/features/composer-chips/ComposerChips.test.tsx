@@ -317,4 +317,26 @@ describe("quick chips in the composer", () => {
     render(<Composer />);
     expect(inline()).toEqual(["a", "b", "c"]);
   });
+
+  it("closes an open +N overflow menu and leaves no focusable chip elements when chips clear", async () => {
+    const view = (chips: StripChip[]) => (
+      <form>
+        <div className="composer-toolbar">
+          <div className="composer-toolbar-left" />
+          <div className="composer-toolbar-center">
+            <QuickChips chips={chips} variant="composer" onTap={() => {}} onHide={() => {}} />
+          </div>
+          <div className="composer-toolbar-right" />
+        </div>
+      </form>
+    );
+    const { rerender, container } = render(view(THREE));
+    await resizeTo(ROOM_1);
+    await userEvent.click(more(2));
+    expect(screen.getByRole("group", { name: "More suggestions" })).toBeVisible();
+    rerender(view([]));
+    expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(container.querySelectorAll("button")).toHaveLength(0);
+  });
 });
