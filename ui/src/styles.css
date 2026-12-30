@@ -1728,6 +1728,19 @@ span.profile-avatar {
   color: var(--muted);
 }
 
+/* Opted-out regular chat: same border width, dashed, no width change. */
+.chat-tab.not-syncing {
+  border-style: dashed;
+  border-color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-tab.not-syncing:hover:not(:disabled) {
+    border-style: dashed;
+    border-color: var(--red);
+  }
+}
+
 .chat-tab-running {
   display: inline-block;
   width: 6px;

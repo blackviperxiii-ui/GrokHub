@@ -1,0 +1,1 @@
+- Chat: Main tabs never sync across mesh or manual `/sync`, and a right-click tab menu toggles per-chat sync with a dashed “not syncing” indicator (no confirmation, no layout change).

@@ -152,6 +152,18 @@ struct PeerSyncMeta {
     mesh_advert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_advert_at: Option<u64>,
+    /// Last store `syncResumeGeneration` fully replayed from this peer.
+    #[serde(default)]
+    last_replayed_resume_generation: u64,
+    /// Target generation of an in-progress item-log replay from 0.
+    #[serde(default)]
+    replay_target_generation: u64,
+    /// True while a resume replay is still paging from items cursor 0.
+    #[serde(default)]
+    replay_in_progress: bool,
+    /// Saved items cursor to restore after a resume replay finishes.
+    #[serde(default)]
+    replay_saved_items_cursor: u64,
 }
 
 fn sync_cursors_path(config_dir: &Path) -> PathBuf {
@@ -1373,7 +1385,7 @@ fn sync_peer_at_endpoint(
     require_tls_url(base_url)?;
     let ag = paired_agent(is_cloudflare, &record.hub_id, &record.hub_name)?;
     let store = open_local_sync_store(config_dir)?;
-    let meta = load_sync_cursors(config_dir)
+    let mut meta = load_sync_cursors(config_dir)
         .get(&record.hub_id)
         .cloned()
         .unwrap_or_default();
@@ -1383,6 +1395,24 @@ fn sync_peer_at_endpoint(
         .to_string();
     if device_id.is_empty() {
         return Err("Local device id is missing for encrypted sync.".into());
+    }
+    // When a chat is re-enabled, replay this peer's item log from 0 (AMR
+    // memory cursor stays put) so missed changes arrive. Survives restart.
+    let policy = nyx_core::chat_sync_policy::load_policy(config_dir);
+    let store_gen = policy.sync_resume_generation;
+    if store_gen > meta.last_replayed_resume_generation {
+        if !meta.replay_in_progress || meta.replay_target_generation < store_gen {
+            meta.replay_saved_items_cursor = meta.remote_items_cursor;
+            meta.remote_items_cursor = 0;
+            meta.replay_in_progress = true;
+            meta.replay_target_generation = store_gen;
+            update_peer_sync_meta(config_dir, &record.hub_id, |m| {
+                m.replay_saved_items_cursor = meta.replay_saved_items_cursor;
+                m.remote_items_cursor = 0;
+                m.replay_in_progress = true;
+                m.replay_target_generation = store_gen;
+            });
+        }
     }
     let headers = cf_header_list(is_cloudflare, cf_access);
     let mut link = nyx_hub::mesh_link::HttpPeerLink {
@@ -1408,6 +1438,7 @@ fn sync_peer_at_endpoint(
             items: meta.local_pushed_items_cursor,
         },
     };
+    let replay_active = meta.replay_in_progress;
     let replica = Replica {
         config_dir,
         store: &store,
@@ -1459,7 +1490,7 @@ fn sync_peer_at_endpoint(
         m.quarantined_skills = quarantined.clone();
     });
     match result {
-        Ok(_) => {
+        Ok(run) => {
             let mut meta = load_sync_cursors(config_dir)
                 .get(&record.hub_id)
                 .cloned()
@@ -1467,6 +1498,18 @@ fn sync_peer_at_endpoint(
             meta.last_sync_at = Some(now_ms);
             meta.last_sync_error = None;
             meta.sync_state = "synced".to_string();
+            if replay_active && !run.more_pending {
+                // Replay finished: mark generation complete. Keep the advanced
+                // items cursor (it already covers everything seen during replay).
+                meta.last_replayed_resume_generation = meta.replay_target_generation;
+                meta.replay_in_progress = false;
+                meta.replay_target_generation = 0;
+                update_peer_sync_meta(config_dir, &record.hub_id, |m| {
+                    m.last_replayed_resume_generation = meta.last_replayed_resume_generation;
+                    m.replay_in_progress = false;
+                    m.replay_target_generation = 0;
+                });
+            }
             Ok(SyncOutcome::Synced(meta))
         }
         Err(MeshError::Unavailable(_)) => Ok(SyncOutcome::Unavailable),
@@ -3187,6 +3230,63 @@ mod tests {
         let _ = store_sync_root_key_for("d-mesh-x", None);
         let _ = store_cert_fp_for("d-mesh-x", None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reenabled_chat_replay_survives_restart_and_interrupted_pull() {
+        let dir = temp("resume-replay");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("shell-chat-tabs.json"),
+            r#"{"syncResumeGeneration":3,"tabs":{"shell-a":{"syncResumeGeneration":3}}}"#,
+        )
+        .unwrap();
+        update_peer_sync_meta(&dir, "peer-1", |m| {
+            m.remote_items_cursor = 40;
+            m.last_replayed_resume_generation = 1;
+        });
+        let meta = load_sync_cursors(&dir).get("peer-1").cloned().unwrap();
+        assert_eq!(meta.remote_items_cursor, 40);
+        assert_eq!(meta.last_replayed_resume_generation, 1);
+
+        // Simulate the start of sync_peer_at_endpoint's replay bookkeeping.
+        let policy = nyx_core::chat_sync_policy::load_policy(&dir);
+        assert_eq!(policy.sync_resume_generation, 3);
+        let mut meta = meta;
+        if policy.sync_resume_generation > meta.last_replayed_resume_generation {
+            meta.replay_saved_items_cursor = meta.remote_items_cursor;
+            meta.remote_items_cursor = 0;
+            meta.replay_in_progress = true;
+            meta.replay_target_generation = policy.sync_resume_generation;
+        }
+        update_peer_sync_meta(&dir, "peer-1", |m| {
+            *m = meta.clone();
+        });
+
+        // "Restart": reload from disk and confirm the in-progress replay marker survived.
+        let reloaded = load_sync_cursors(&dir).get("peer-1").cloned().unwrap();
+        assert!(reloaded.replay_in_progress);
+        assert_eq!(reloaded.remote_items_cursor, 0);
+        assert_eq!(reloaded.replay_target_generation, 3);
+        assert_eq!(reloaded.replay_saved_items_cursor, 40);
+
+        // Interrupted pull leaves the marker; completing clears it.
+        update_peer_sync_meta(&dir, "peer-1", |m| {
+            m.remote_items_cursor = 12;
+        });
+        let mid = load_sync_cursors(&dir).get("peer-1").cloned().unwrap();
+        assert!(mid.replay_in_progress);
+        assert_eq!(mid.remote_items_cursor, 12);
+
+        update_peer_sync_meta(&dir, "peer-1", |m| {
+            m.last_replayed_resume_generation = m.replay_target_generation;
+            m.replay_in_progress = false;
+            m.replay_target_generation = 0;
+        });
+        let done = load_sync_cursors(&dir).get("peer-1").cloned().unwrap();
+        assert!(!done.replay_in_progress);
+        assert_eq!(done.last_replayed_resume_generation, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

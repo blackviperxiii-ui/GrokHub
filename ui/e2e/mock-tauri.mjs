@@ -1478,6 +1478,13 @@ export function initScript(theme = "ops-dark") {
           return { ...fix.tab, id: (args && args.id) || fix.tab.id };
         case "chat_tab_pin":
           return false;
+        case "chat_tab_set_sync":
+          return {
+            ...fix.tab,
+            id: (args && args.id) || fix.tab.id,
+            syncDisabled: !!(args && args.syncDisabled),
+            syncLocked: false,
+          };
         case "episode_state":
           return null;
         case "episode_armed":
