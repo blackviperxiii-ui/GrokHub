@@ -173,11 +173,16 @@
     background-color var(--t-fast) var(--ease-out);
 }
 
-.home-pill-btn:hover:not(:disabled),
+.home-pill-btn:hover:not(:disabled) {
+  border-color: var(--red);
+  background: var(--hover);
+}
+
 .home-pill-btn:focus-visible {
   border-color: var(--red);
   background: var(--hover);
-  outline: none;
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .home-pill-btn.confirm {
@@ -407,11 +412,16 @@
     background-color var(--t-fast) var(--ease-out);
 }
 
-.home-quick-chip:hover,
+.home-quick-chip:hover {
+  border-color: var(--red);
+  background: var(--hover);
+}
+
 .home-quick-chip:focus-visible {
   border-color: var(--red);
   background: var(--hover);
-  outline: none;
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .home-quick-badge {

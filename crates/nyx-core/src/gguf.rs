@@ -222,6 +222,8 @@ pub struct HeaderScanInfo {
     pub chat_templates: Vec<String>,
     pub is_split_continuation: bool,
     pub tensor_count: u64,
+    /// The file carries its own picture reader (Ollama packs some models so).
+    pub vision: bool,
 }
 
 struct CountRead<'a, R: ?Sized> {
@@ -484,6 +486,7 @@ struct ParsedKv {
     vocab: Option<Sha256>,
     chat_templates: Vec<String>,
     is_split_continuation: bool,
+    vision: bool,
 }
 
 fn parse_kv_section(
@@ -545,6 +548,9 @@ fn parse_kv_section(
             _ => {}
         }
     }
+    let vision = ints
+        .iter()
+        .any(|(k, v)| k.ends_with(".vision.block_count") && *v > 0);
     let is_split_continuation = ints.iter().any(|(k, v)| k == "split.no" && *v > 0);
     match expect {
         GgufExpect::Llm
@@ -569,6 +575,7 @@ fn parse_kv_section(
         vocab,
         chat_templates,
         is_split_continuation,
+        vision,
     })
 }
 
@@ -784,6 +791,7 @@ pub fn parse_header_scan(
         chat_templates: parsed.chat_templates,
         is_split_continuation: parsed.is_split_continuation,
         tensor_count: parsed.tensors,
+        vision: parsed.vision,
     })
 }
 
