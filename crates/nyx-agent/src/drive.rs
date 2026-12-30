@@ -362,6 +362,14 @@ const PRESENT_ACTION_VERBS: &[(&str, &str)] = &[
     ("reloading", "reload it"),
     ("searching", "search for it"),
     ("looking", "look into it"),
+    ("working", "work on it"),
+    ("finishing", "finish it"),
+    ("building", "build it"),
+    ("creating", "create it"),
+    ("starting", "start it"),
+    ("implementing", "implement it"),
+    ("completing", "complete it"),
+    ("handling", "handle it"),
 ];
 
 /// Action verbs following `"let me"`, `"i'll"`, `"i will"`, `"i'm going to"`,
@@ -390,6 +398,14 @@ const INTENT_ACTION_VERBS: &[(&str, &str)] = &[
     ("list", "list it"),
     ("find", "find it"),
     ("do", "do it"),
+    ("work", "work on it"),
+    ("finish", "finish it"),
+    ("build", "build it"),
+    ("create", "create it"),
+    ("start", "start it"),
+    ("implement", "implement it"),
+    ("complete", "complete it"),
+    ("handle", "handle it"),
 ];
 
 const NON_ANNOUNCEMENT_PREV: &[&str] = &[
@@ -964,6 +980,8 @@ mod tests {
             "On it now.",
             "Checking the folder now, want me to clean it?",
             "Fair. Trying a different command.",
+            "I'll work on that card next.",
+            "I'll finish up this task for you.",
         ] {
             assert!(
                 announced_not_done(reply, false).is_some(),
