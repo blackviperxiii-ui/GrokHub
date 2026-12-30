@@ -1,1 +1,0 @@
-- Marketplace: Plugins, Skills and Connectors scroll to the last card, with room below it. Print Lab, the Library's creations and artifacts, and its game details scroll too when they don't fit.

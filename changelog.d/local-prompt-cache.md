@@ -1,1 +1,0 @@
-- Local models answer sooner after a restart and in a new chat tab: chats with the same model and system prompt share one prompt cache, the app saves it when it closes, and a changed model, template or engine starts clean. The cache's memory limit now follows the RAM this computer has free once the model is loaded.
