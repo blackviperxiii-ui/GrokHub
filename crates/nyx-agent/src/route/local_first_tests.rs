@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::chat_online_first_tests::{
     non_holdout_session, setup_env, CodeSessionGuard, CountingLocalRt, HolderGuard,
 };
+use super::connectivity::ForceOffline;
 use super::hardware_profiler::PlanForTests;
 use super::live::{self, RouteCall};
 use super::local::{self, ForceOn, LocalRuntime};
@@ -22,7 +23,10 @@ use super::local_sidecar::{self, SidecarHolder};
 use super::route_mode::{self, RouteMode, TurnOverride};
 use super::stages_tests::plan;
 use super::{local_fit, Route};
-use crate::client::{ContentPart, InputItem, ResponsesRequest};
+use crate::client::{
+    ClientError, ContentPart, InputItem, ModelClient, ResponsesRequest, StreamEvent, TurnOutput,
+};
+use crate::CancelToken;
 
 const NOW: u64 = 1_000_000;
 const POKING: &str = "everyone at spacexi is just casually poking the bear...";
@@ -356,6 +360,155 @@ fn with_no_local_model_the_footer_says_so() {
         &chat.route(&chat.say(1, HOWS_YOUR_DAY)),
         "local:none_installed",
     );
+}
+
+/// A client that must not be asked: the turn has nowhere to go.
+struct Nowhere;
+
+impl ModelClient for Nowhere {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        _on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        panic!("no model should be asked");
+    }
+}
+
+fn casual_ask(session: &str) -> ResponsesRequest {
+    ResponsesRequest {
+        model: "grok-4.3".into(),
+        effort: None,
+        input: vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(HOWS_YOUR_DAY.into())],
+        }],
+        conversation_id: session.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    }
+}
+
+fn no_local_casual_call<'a>(session: &'a str) -> RouteCall<'a> {
+    RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: "grok-4.3",
+        session,
+        turn_id: Some(1),
+        text: HOWS_YOUR_DAY,
+        ctx_tokens: 900,
+        providers: true,
+        needs_tools: true,
+        ..RouteCall::default()
+    }
+}
+
+fn assert_no_local_stream_fails_without_asking_for_a_local_model(session: &str) {
+    let streamed = live::stream_routed(
+        &Nowhere,
+        &casual_ask(session),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    let err = streamed.expect_err("no local model and no online route");
+    let text = err.to_string();
+    assert_eq!(text, local::NO_RUNTIME_MSG);
+    assert!(!text.contains("needs a local model"), "{text}");
+}
+
+#[test]
+fn casual_chat_with_no_local_and_no_online_fails_without_asking_for_a_local_model() {
+    // Offline, and nothing installed to answer here.
+    let dir = setup_env("lf-none-offline", true, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _off = ForceOn::with(None);
+    let _offline = ForceOffline::on();
+    super::connectivity::sync_from_core();
+    let session = non_holdout_session("lf-none-offline");
+    let decision = live::decide(&dir, &no_local_casual_call(&session), NOW);
+    assert_eq!(decision.route.provider, "local");
+    assert!(!decision
+        .route
+        .rule_ids
+        .iter()
+        .any(|r| r == live::CASUAL_NEEDS_LOCAL));
+    assert_no_local_stream_fails_without_asking_for_a_local_model(&session);
+    let _ = std::fs::remove_dir_all(dir);
+    drop(_offline);
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+
+    // Online, but no sign-in, no key, and no local model.
+    let _online = nyx_core::offline::force_for_thread(false);
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+    let dir = setup_env("lf-none-unsigned", false, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _off = ForceOn::with(None);
+    let session = non_holdout_session("lf-none-unsigned");
+    let decision = live::decide(&dir, &no_local_casual_call(&session), NOW);
+    assert!(
+        decision.route.rule_ids.iter().any(|r| r == "local:no_keys"),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert!(!decision
+        .route
+        .rule_ids
+        .iter()
+        .any(|r| r == live::CASUAL_NEEDS_LOCAL));
+    assert_no_local_stream_fails_without_asking_for_a_local_model(&session);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct GovReset;
+impl Drop for GovReset {
+    fn drop(&mut self) {
+        super::local_gov::reset_for_test();
+    }
+}
+
+#[test]
+fn casual_chat_pauses_when_an_installed_model_is_unloaded_for_a_game() {
+    use nyx_core::local_governor::Level;
+    let chat = Chat::new("lf-unload", &[GENERAL]);
+    let _cold = cold_device();
+    let _lock = super::local_gov::test_lock();
+    let _reset = GovReset;
+    super::local_gov::reset_for_test();
+    super::local_gov::apply(Level::Unload, "a game is running");
+    let _game = super::gaming::ForceGamingGuard::set(Some(true));
+    let decision = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
+    assert!(decision.paused(), "{:?}", decision.route.rule_ids);
+    assert!(
+        decision.route.rule_ids.iter().any(|r| r == "local:paused"),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert!(
+        !decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == live::CASUAL_NEEDS_LOCAL),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert_eq!(decision.pause_text(), local::LOCAL_PAUSED_MSG);
+    let streamed = live::stream_routed(
+        &Nowhere,
+        &casual_ask(&chat.session),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    let err = streamed.expect_err("paused local model must not go online");
+    let text = err.to_string();
+    assert_eq!(text, local::LOCAL_PAUSED_MSG);
+    assert!(!text.contains("needs a local model"), "{text}");
 }
 
 #[test]

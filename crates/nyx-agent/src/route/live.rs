@@ -1386,10 +1386,11 @@ fn decide_inspect_inner(
     })
     .hard;
     let casual_chat = light_chat && !hard_chat;
-    // Casual chat stays here only when a local model can take the turn.
-    let local_here = local_gate.enabled
-        && (super::local::installed() || super::fleet_compute::client_should_use_fleet_gpu());
-    let casual_stay = casual_chat && local_here;
+    // Residency is the Local AI toggle plus an installed model. Temporary
+    // capacity, such as Unload while a game runs, does not send casual chat away.
+    let local_resident = (super::local::toggle_on() && super::local::installed())
+        || super::fleet_compute::client_should_use_fleet_gpu();
+    let casual_stay = casual_chat && local_resident;
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     // Casual chat with a local model never leaves, so a game or a busy machine
@@ -2303,14 +2304,31 @@ fn decide_inspect_inner(
     {
         route.rule_ids.push(rule.into());
     }
-    // Code holding the sidecar pauses casual chat. Otherwise a usable online
-    // route still answers when no local model can take the turn.
+    // Code holding the sidecar pauses casual chat. An installed model that
+    // is unloaded right now pauses too. Only a machine with no local model
+    // falls back to a usable online route.
     if casual_chat && facing && chat_online_first && !call.adult && code_holds_local {
         route.no_route = true;
         if !route.rule_ids.iter().any(|r| r == "chat:code_holds_local") {
             route.rule_ids.push("chat:code_holds_local".into());
         }
         placed = None;
+    } else if casual_stay
+        && facing
+        && chat_online_first
+        && !call.adult
+        && !route.no_route
+        && input.local.capacity.paused()
+    {
+        let stayed = super::local::is_local_model(&reg, &route.model)
+            || route.provider == super::local::PROVIDER_LOCAL;
+        if !stayed {
+            route.no_route = true;
+            if !route.rule_ids.iter().any(|r| r == "local:paused") {
+                route.rule_ids.push("local:paused".into());
+            }
+            placed = None;
+        }
     }
     if let Some(placed) = &placed {
         super::cost_aware::place(steer_key, turn, placed);
