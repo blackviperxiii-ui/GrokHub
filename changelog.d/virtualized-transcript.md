@@ -1,0 +1,1 @@
+- Chat: extract the virtualized transcript so React Compiler can memoize Chat while streaming and typing.
