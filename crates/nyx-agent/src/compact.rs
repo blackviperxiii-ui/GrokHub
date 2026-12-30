@@ -629,7 +629,7 @@ fn trim_due(prompt_tokens: u64, ctx_len: u64) -> bool {
     tokens::exceeds_threshold(prompt_tokens, ctx_len, HISTORY_TRIM_PERCENT)
 }
 
-fn already_shrunk(output: &str) -> bool {
+pub(crate) fn already_shrunk(output: &str) -> bool {
     output.starts_with(DROPPED_OUTPUT_PREFIX) || output.starts_with("<tool_output_compact ")
 }
 
@@ -2557,6 +2557,7 @@ pub(crate) use ledger::{shell_status, NOT_KEPT};
 
 #[path = "compact_local.rs"]
 mod local;
+pub(crate) use local::fold_turn;
 
 #[path = "compact_bg.rs"]
 pub mod bg;

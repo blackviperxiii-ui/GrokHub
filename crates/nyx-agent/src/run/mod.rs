@@ -594,7 +594,9 @@ struct TurnState {
     hook_noted: Option<(usize, String, usize)>,
     turn_budget: crate::turn_budget::TurnBudget,
     guard_key: String,
-    trimmed: bool,
+    /// The prompt's size right after the last trim that changed it; `None`
+    /// before one. The next trim waits for a quarter of the window on top.
+    last_trim_tokens: Option<u64>,
     prompt_mark: Option<(u64, usize)>,
     native_search_failed: bool,
     /// Rate-limit retries noted on this turn, so the next wait updates the
@@ -742,7 +744,7 @@ impl TurnState {
                 input.depth,
                 input.agent_id,
             ),
-            trimmed: false,
+            last_trim_tokens: None,
             prompt_mark: None,
             native_search_failed: false,
             retry_attempt: 0,

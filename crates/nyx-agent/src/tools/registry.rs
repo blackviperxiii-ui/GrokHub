@@ -449,6 +449,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+/// The schemas of the tools in `names` that `session`'s chat may use, each
+/// marked loaded so later steps offer it at the volatile tail, as
+/// [`ensure_media_tools`] does for a picture ask. The gate the chat's tools
+/// were offered under still decides: a read-only chat gets no write tool,
+/// a chat with no project no code tool, and a chat never offered tools none.
+pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let Some(gate) = gates_by_session().get(session).copied() else {
+        return Vec::new();
+    };
+    let rows = offered_defs(&gate, crate::code_guard::is_chat_only(session));
+    names
+        .iter()
+        .filter_map(|name| rows.iter().find(|def| def.name == *name))
+        .map(|def| {
+            remember_loaded(session, def.name);
+            (def.schema)()
+        })
+        .collect()
+}
+
 /// The toolsets Print Lab's chat always has.
 const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
 
