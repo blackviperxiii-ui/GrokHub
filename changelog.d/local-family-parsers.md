@@ -1,4 +1,0 @@
-- On-device models: thinking and tool calls are now read in each family's own format (gpt-oss, Qwen, Hermes, Nemotron, Gemma, Mistral, Llama and Muse Glimmer), including nested, unclosed and half-open thinking blocks.
-- On-device models: a tool call that can't be read is retried once with the reason, and is then reported instead of vanishing.
-- On-device models: a tool step gets the model's own earlier thinking back, so it keeps its working and reuses the prompt cache.
-- Chat: the open thinking tree has Thinking, Commentary and Tools tabs once a turn has more than one of them.

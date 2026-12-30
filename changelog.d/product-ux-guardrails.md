@@ -1,1 +1,0 @@
-- Docs: add the non-negotiable Product & UX Guardrails (Allowed / Not Allowed) to AGENTS.md and CLAUDE.md.

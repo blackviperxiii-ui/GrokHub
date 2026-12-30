@@ -1,1 +1,0 @@
-- Local AI steps aside when the computer is busy: a game, a fullscreen app, a slicer or renderer at work, high GPU or memory use, heat, or a low battery moves turns to the cloud and unloads the on-device model within about two seconds. It comes back after 45 calm seconds.
