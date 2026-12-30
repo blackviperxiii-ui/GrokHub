@@ -9455,9 +9455,13 @@ button.trace-row:hover {
   font-weight: 600;
 }
 
-.local-library-lineup-roles {
-  display: flex;
-  flex-wrap: wrap;
+/* One, two or three even columns as the panel widens, never more. */
+.local-library .local-library-lineup-roles {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, max(18rem, calc((100% - 2 * var(--space-8)) / 3))), 1fr)
+  );
   gap: var(--space-8);
   margin: 0;
   padding: 0;
@@ -9465,6 +9469,7 @@ button.trace-row:hover {
 }
 
 .local-library-lineup-roles li {
+  align-content: center;
   padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -9486,6 +9491,32 @@ button.trace-row:hover {
 .local-library-lineup-roles .lineup-role-busy {
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.local-library-lineup-roles .local-library-coding {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-8);
+}
+
+.local-library-coding-name {
+  flex: 1 1 auto;
+}
+
+.local-library-coding-switch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* The panel spans an ultrawide window: keep the switch beside its words. */
+.local-library-coding-switch label.toggle-row {
+  justify-content: flex-start;
+}
+
+.local-library-coding-switch .toggle-text {
+  flex: 0 1 auto;
 }
 
 .local-library-lineup-next {

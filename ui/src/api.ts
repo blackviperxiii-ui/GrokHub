@@ -3836,10 +3836,23 @@ export interface LibraryStatus {
   running: boolean;
 }
 
+/** The lineup's optional coding model: whether it was asked for, and the one
+ * this PC would run. */
+export interface CodingSlot {
+  on: boolean;
+  row: LibraryRow | null;
+  /** Download size of `row`. */
+  size: string | null;
+  /** Why no model fills the slot, or why it can't download now. */
+  note: string | null;
+}
+
 export interface LibraryView {
   tabs: LibraryTab[];
   /** The best lineup for this PC, one model per goal for hot-swap; `ids` may be empty when it is all downloaded. */
   lineup: LibraryQueueOffer | null;
+  /** The lineup's optional coding model. */
+  coding?: CodingSlot;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
   /** Files an older catalog downloaded that no row lists now. */
@@ -3854,6 +3867,11 @@ export interface RetiredModelFile {
   /** The catalog row that now downloads another file. */
   replacedBy: string;
   mb: number;
+}
+
+/** Put a coding model in the lineup, or take it out. Downloads nothing. */
+export function setLocalCoding(on: boolean): Promise<LibraryView> {
+  return invoke<LibraryView>("set_local_coding", { on });
 }
 
 /** Reads the hardware, so it can take a moment. */

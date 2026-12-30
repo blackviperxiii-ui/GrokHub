@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use nyx_agent::route::local_sidecar;
+use nyx_agent::route::{local_sidecar, local_task};
 #[cfg(test)]
 use nyx_core::local_picker::BenchCache;
 use nyx_core::local_picker::{Bucket, Profile};
@@ -106,12 +106,27 @@ pub struct LibraryView {
     /// The best lineup for this PC, one model per goal for hot-swap: what it
     /// fetches (`ids`, maybe none left) and the line that says so first.
     pub lineup: Option<QueueOffer>,
+    /// The lineup's optional coding model.
+    pub coding: CodingSlot,
     pub everything: Option<QueueOffer>,
     pub status: LibraryStatus,
     /// Files an older catalog downloaded that no catalog row lists now.
     pub retired: Vec<RetiredFile>,
     /// What the app replaced or removed after a catalog update, newest first.
     pub notices: Vec<String>,
+}
+
+/// The lineup's optional coding model: whether the user asked for one, and
+/// the one this PC would run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodingSlot {
+    pub on: bool,
+    pub row: Option<LibraryRow>,
+    /// The download size of `row`.
+    pub size: Option<String>,
+    /// Why no model fills the slot, or why its download can't start now.
+    pub note: Option<String>,
 }
 
 /// A download from before a catalog row moved to another file.
@@ -128,6 +143,11 @@ pub struct RetiredFile {
 /// row that took each one's place. An old file is a different build, so it
 /// is listed for removal and never run as the new row.
 const RETIRED: &[(&str, &str)] = &[
+    (
+        // The same weights from the publisher's own repo.
+        "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+        "qwen2.5-coder-7b-instruct-q4_k_m",
+    ),
     // Cut rows stay listed so leftover files from older catalogs can still
     // be removed. `replaced_by` must be a live catalog id so dir_of resolves.
     (
@@ -185,6 +205,13 @@ fn retired_rows(dir_of: impl Fn(&LocalModel) -> PathBuf, in_use: Option<&str>) -
         }
     }
     rows
+}
+
+/// Put a coding model in the lineup, or take it out. It downloads and removes
+/// nothing by itself.
+pub fn set_coding(config_dir: &Path, on: bool) -> Result<LibraryView, String> {
+    local_task::set_coding(config_dir, on)?;
+    Ok(view(config_dir))
 }
 
 /// Delete a retired download. The file the local engine runs stays.
@@ -526,10 +553,20 @@ fn build(
     status: LibraryStatus,
     queued: &[&str],
 ) -> LibraryView {
-    build_with_skipped(rows, p, free_mb, in_use, partial, status, queued, &[])
+    build_with(
+        rows,
+        p,
+        free_mb,
+        in_use,
+        partial,
+        status,
+        queued,
+        &[],
+        false,
+    )
 }
 
-fn build_with_skipped(
+fn build_with(
     rows: &[Row],
     p: &Profile,
     free_mb: Option<u64>,
@@ -538,6 +575,7 @@ fn build_with_skipped(
     status: LibraryStatus,
     queued: &[&str],
     extra_skipped: &[&str],
+    coding: bool,
 ) -> LibraryView {
     let mut skipped: Vec<&str> = extra_skipped.to_vec();
     for (id, err) in &status.errors {
@@ -592,7 +630,11 @@ fn build_with_skipped(
             }
         })
         .collect();
-    let l = lineup::recommend_skipping(rows, p, free_mb, &skipped);
+    let l = lineup::recommend_skipping(rows, p, free_mb, &skipped, coding);
+    let coder = l.slot(lineup::Goal::Coding);
+    let coder_row = coder
+        .and_then(|s| s.pick)
+        .and_then(|m| rows.iter().find(|r| r.model.id == m.id));
     LibraryView {
         tabs,
         lineup: Some(QueueOffer {
@@ -603,6 +645,12 @@ fn build_with_skipped(
             free_disk: None,
             blocked: None,
         }),
+        coding: CodingSlot {
+            on: coding,
+            row: coder_row.map(row),
+            size: coder_row.map(|r| ls::size_label(ls::total_download_mb(r.model))),
+            note: coder.map(|s| s.note.clone()).filter(|n| !n.is_empty()),
+        },
         everything: everything_offer(rows, free_mb, &skipped),
         status,
         retired: Vec::new(),
@@ -639,7 +687,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         ),
         Err(_) => (status_of(&State::default()), Vec::new(), Vec::new()),
     };
-    let mut page = build_with_skipped(
+    let mut page = build_with(
         &rows,
         &p,
         free_mb(config_dir),
@@ -648,6 +696,7 @@ pub fn view(config_dir: &Path) -> LibraryView {
         status,
         &queued,
         &skipped,
+        local_task::coding(config_dir),
     );
     page.retired = retired_rows(|m| dir_for(config_dir, m), loaded.as_deref());
     page.notices = crate::model_lifecycle::notices(config_dir, nyx_core::now_ms());
@@ -1478,6 +1527,42 @@ mod tests {
     }
 
     #[test]
+    fn the_coding_slot_names_its_model_and_joins_the_download_only_when_asked_for() {
+        const CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+        let page = |here: &[&'static str], coding: bool| {
+            build_with(
+                &rows(here),
+                &pc(),
+                Some(500_000),
+                None,
+                |_| false,
+                idle(),
+                &[],
+                &[],
+                coding,
+            )
+        };
+        let off = page(&[MID], false);
+        let slot = &off.coding;
+        assert!(!slot.on);
+        let shown = slot.row.as_ref().unwrap();
+        assert_eq!((shown.id.as_str(), shown.state), (CODER, "download"));
+        assert_eq!(slot.size.as_deref(), Some("4.7 GB"));
+        assert_eq!(slot.note, None);
+        let l = off.lineup.unwrap();
+        assert!(!l.ids.iter().any(|id| id == CODER));
+        assert!(!l.roles.iter().any(|r| r.starts_with("Coding")));
+
+        let on = page(&[MID], true);
+        assert!(on.coding.on);
+        assert!(on.lineup.unwrap().ids.iter().any(|id| id == CODER));
+
+        let have = page(&[MID, CODER], true);
+        assert_eq!(have.coding.row.unwrap().state, "downloaded");
+        assert!(!have.lineup.unwrap().ids.iter().any(|id| id == CODER));
+    }
+
+    #[test]
     fn the_worker_takes_the_next_model_not_on_disk() {
         let mid = ls::model_by_id(MID).unwrap();
         let draft = ls::model_by_id(MID_DRAFT).unwrap();
@@ -1909,7 +1994,7 @@ mod tests {
 
         // Even when partial bytes exist on disk, an unsafe row must be `notSafe`,
         // never `resume`, and never queued in `lineup` or `everything`.
-        let v = build_with_skipped(
+        let v = build_with(
             &all_rows,
             &pc(),
             Some(500_000),
@@ -1918,6 +2003,7 @@ mod tests {
             st,
             &[],
             &[MID],
+            false,
         );
         assert_eq!(row(&v, MID).state, "notSafe");
         assert!(v

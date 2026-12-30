@@ -1,5 +1,6 @@
 //! The best local model lineup for this PC: one model per goal (Speed,
-//! Everyday, Performance, Image, Video) picked from the Download models rows,
+//! Everyday, Performance, Image, Video, and Coding when
+//! the user asks for one) picked from the Download models rows,
 //! so the hot-swap router has the right set on disk to switch between.
 //!
 //! Pure. It reads the same hardware profile and picker rows as the rest of
@@ -13,8 +14,11 @@
 //!   a game runs, or when the machine saves power.
 //! - Performance is bigger than Everyday and still fast enough, so it is what
 //!   hard tasks step up to when the computer is free.
+//! - Coding is the strongest coding model this PC's memory holds (each row's
+//!   `coding_from`), so it is what code tasks swap to.
 
-use crate::local_picker::{Memory, Profile};
+use crate::local_facts::ToolStanding;
+use crate::local_picker::{meets_min_budget, Memory, Profile};
 use crate::local_setup::{
     self as ls, LocalModel, ModelKind, UseCase, DISK_HEADROOM_MB, STANDARD_MODEL_CAP,
 };
@@ -32,16 +36,18 @@ pub enum Goal {
     Performance,
     Image,
     Video,
+    Coding,
 }
 
 impl Goal {
     /// Display order.
-    pub const ALL: [Goal; 5] = [
+    pub const ALL: [Goal; 6] = [
         Goal::Speed,
         Goal::Everyday,
         Goal::Performance,
         Goal::Image,
         Goal::Video,
+        Goal::Coding,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,6 +57,7 @@ impl Goal {
             Goal::Performance => "Performance",
             Goal::Image => "Image",
             Goal::Video => "Video",
+            Goal::Coding => "Coding",
         }
     }
 }
@@ -78,6 +85,9 @@ pub struct Lineup {
     pub queue: Vec<&'static LocalModel>,
     /// Why the Performance (or Everyday) pick fits this PC: GPU, VRAM, model.
     pub reason: String,
+    /// The user asked for a dedicated coding model. Off, the Coding slot still
+    /// names its pick, but nothing queues it or counts it as missing.
+    pub coding: bool,
 }
 
 impl Lineup {
@@ -131,22 +141,49 @@ fn row_of<'a>(rows: &'a [Row], id: &str) -> Option<&'a Row> {
     rows.iter().find(|r| r.model.id == id)
 }
 
+/// The Coding pick: of the coding models whose `coding_from` this PC reaches,
+/// the one that asks for the most memory, then the quickest. It has to fit,
+/// run at a usable speed and have working tool calls. An optional model counts
+/// here: the slot itself is what the user opted into.
+fn coding_pick<'a>(rows: &'a [Row], p: &Profile, skipped: &[&str]) -> Option<&'a Row> {
+    let (mem, budget) = p.budget();
+    rows.iter()
+        .filter(|r| r.fit != Fit::No && !skipped.contains(&r.model.id))
+        .filter(|r| r.model.run_mb <= p.capacity())
+        .filter(|r| est_tok_s(p, r.model) >= PERFORMANCE_FLOOR_TOK_S)
+        .filter_map(|r| {
+            let facts = ls::facts(r.model.id)?;
+            let from = facts.coding_from?;
+            let need = match mem {
+                Memory::Gpu => from.gpu,
+                Memory::Unified => from.unified,
+                Memory::System => from.cpu,
+            }?;
+            (meets_min_budget(mem, budget, need)
+                && facts.tool_standing(None) == ToolStanding::Clear)
+                .then_some((need, r))
+        })
+        .max_by_key(|(need, r)| (*need, est_tok_s(p, r.model)))
+        .map(|(_, r)| r)
+}
+
 /// The recommended lineup for `p`. `free_disk_mb` bounds the queue (`None`
 /// skips the disk check).
 pub fn recommend(rows: &[Row], p: &Profile, free_disk_mb: Option<u64>) -> Lineup {
-    recommend_skipping(rows, p, free_disk_mb, &[])
+    recommend_skipping(rows, p, free_disk_mb, &[], false)
 }
 
 /// [`recommend`] while excluding any model ids in `skipped` (e.g. models that
-/// failed the safety check).
+/// failed the safety check). `coding` adds the Coding slot to what downloads.
 pub fn recommend_skipping(
     rows: &[Row],
     p: &Profile,
     free_disk_mb: Option<u64>,
     skipped: &[&str],
+    coding: bool,
 ) -> Lineup {
     let tier_model = crate::hardware_tier::live_model();
-    recommend_for_tier(rows, p, free_disk_mb, skipped, tier_model)
+    recommend_for_tier(rows, p, free_disk_mb, skipped, coding, tier_model)
 }
 
 /// [`recommend_skipping`] with Performance held to the hardware tier's
@@ -156,6 +193,7 @@ pub fn recommend_for_tier(
     p: &Profile,
     free_disk_mb: Option<u64>,
     skipped: &[&str],
+    coding: bool,
     tier_model: Option<&'static LocalModel>,
 ) -> Lineup {
     let pickable_here =
@@ -224,6 +262,7 @@ pub fn recommend_for_tier(
         Some(r) => (Some(r), String::new()),
         None => (None, "No video model fits this PC.".into()),
     };
+    let coder = coding_pick(rows, p, skipped);
     let guard = rows
         .iter()
         .find(|r| pickable_here(r, ModelKind::ImageGuard) && r.fit != Fit::No);
@@ -282,6 +321,12 @@ pub fn recommend_for_tier(
             "No picture model fits this PC.".into(),
         ),
         slot(Goal::Video, video, Vec::new(), video_none),
+        slot(
+            Goal::Coding,
+            coder,
+            coder.map(drafter_of).unwrap_or_default(),
+            "No coding model runs well on this PC.".into(),
+        ),
     ];
     let reason = pick_reason(p, performance.or(everyday));
 
@@ -296,10 +341,14 @@ pub fn recommend_for_tier(
     for goal in [
         Goal::Everyday,
         Goal::Speed,
+        Goal::Coding,
         Goal::Image,
         Goal::Video,
         Goal::Performance,
     ] {
+        if goal == Goal::Coding && !coding {
+            continue;
+        }
         let Some(s) = slots.iter_mut().find(|s| s.goal == goal) else {
             continue;
         };
@@ -334,6 +383,7 @@ pub fn recommend_for_tier(
         slots,
         queue,
         reason,
+        coding,
     }
 }
 
@@ -409,9 +459,14 @@ pub fn lineup_head(l: &Lineup) -> String {
     }
 }
 
-/// One line per goal, in display order: downloaded vs still needed.
+/// One line per goal, in display order: downloaded vs still needed. Coding is
+/// left out unless the user asked for it.
 pub fn lineup_roles(l: &Lineup) -> Vec<String> {
-    l.slots.iter().map(slot_line).collect()
+    l.slots
+        .iter()
+        .filter(|s| l.coding || s.goal != Goal::Coding)
+        .map(slot_line)
+        .collect()
 }
 
 /// What the button will fetch, said before it does: how many, how big, and

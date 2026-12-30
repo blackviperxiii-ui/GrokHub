@@ -4783,6 +4783,7 @@ fn swap_plan_for(
         secs_since_use: secs_since_reply(now_ms),
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
+        engine_build: nyx_core::runtime_download::marked_build(config_dir),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -4961,6 +4962,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         secs_since_use: u64::MAX,
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
+        engine_build: nyx_core::runtime_download::marked_build(config_dir),
     }) {
         Plan::Load {
             model,
