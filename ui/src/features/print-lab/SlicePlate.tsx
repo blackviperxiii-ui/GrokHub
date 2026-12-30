@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch } from "react";
+import { createPortal } from "react-dom";
+import { OrientationSuggestion, type Picker } from "./OrientationSuggestion";
 import { Copy, LayoutGrid, RotateCcw, Trash2 } from "lucide-react";
 import type { Object3D } from "three";
 import { errorText } from "../../errorText";
@@ -35,7 +37,7 @@ const TOOLS: { id: Tool; label: string }[] = [
 const AXES = ["X", "Y", "Z"] as const;
 const ROTATIONS = ["rx", "ry", "rz"] as const;
 
-type Mesh = { kind: "ready"; object: Object3D; ownFilaments: boolean; painted: boolean } | { kind: "failed"; text: string };
+type Mesh = { kind: "ready"; object: Object3D; source: ArrayBuffer; ownFilaments: boolean; painted: boolean } | { kind: "failed"; text: string };
 
 /** Each model file on the plate, read once however many copies stand there. */
 function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
@@ -65,13 +67,13 @@ function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
       printLabPreview(name).then(async (bytes) => {
         const format = modelFormatOf(name);
         if (!format) throw new Error("This file can't be shown on the plate.");
-        const { object, ownFilaments, painted } = await openModel(format, bytes, signal);
+        const { object, source, ownFilaments, painted } = await openModel(format, bytes, signal);
         if (signal.aborted) {
           disposeMesh(object);
           return;
         }
         signal.addEventListener("abort", () => disposeMesh(object));
-        setMeshes((all) => new Map(all).set(name, { kind: "ready", object, ownFilaments, painted }));
+        setMeshes((all) => new Map(all).set(name, { kind: "ready", object, source, ownFilaments, painted }));
       }).catch((err) => {
         if (!signal.aborted) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
       });
@@ -96,7 +98,10 @@ function mm(height: number): string {
   return String(Math.round(height * 100) / 100);
 }
 
-export function SlicePlate({ plate, dispatch, models, volume, filaments, colors, bands, onReport, onReset }: {
+export function SlicePlate({ onOrient, orientationSlot, orientationDisabled, plate, dispatch, models, volume, filaments, colors, bands, onReport, onReset }: {
+  onOrient?: () => void;
+  orientationSlot?: HTMLElement | null;
+  orientationDisabled?: boolean;
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
   models: ModelFile[];
@@ -111,6 +116,8 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, colors,
   /** Puts the plate back as the file has it. Left out when it already is. */
   onReset?: () => void;
 }) {
+  const [preview, setPreview] = useState<ModelPose | null>(null);
+  const [picker, setPicker] = useState<Picker | null>(null);
   const [tool, setTool] = useState<Tool>("move");
   const [adding, setAdding] = useState("");
   const [revision, setRevision] = useState(0);
@@ -230,6 +237,20 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, colors,
   const selectedMesh = selected ? meshes.get(selected.model) : undefined;
   const fixed = plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.ownFilaments;
 
+  const shown = useMemo(() => sceneItems.map((entry) => {
+    if (entry.id !== plate.selected) return entry;
+    const box = preview ? footprint(entry.object, preview, volume) : entry.box;
+    return { ...entry, pose: preview ?? entry.pose, box, outside: checkBounds(box, volume) !== "fits", highlight: picker?.highlight };
+  }), [preview, sceneItems, plate.selected, volume, picker]);
+  const [wide, setWide] = useState(false);
+  const stage = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!stage.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setWide(window.innerWidth >= 2400 && entry.contentRect.width >= 1200));
+    observer.observe(stage.current);
+    return () => observer.disconnect();
+  }, []);
+  const compare = wide && preview !== null;
   const toolbar = (
     <div className="slice-plate-float" role="toolbar" aria-label="Plate tools">
       <div className="float-group" role="group" aria-label="Plate transform">
@@ -303,22 +324,36 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, colors,
   );
 
   return (
-    <section className="slice-plate" aria-label="Build plate">
+    <section ref={stage} className="slice-plate" aria-label="Build plate">
+      {orientationSlot && selected && selectedMesh?.kind === "ready" && createPortal(
+        <OrientationSuggestion onOpen={onOrient} key={selected.id} name={selected.model} pose={selected.pose} object={selectedMesh.object}
+          source={selectedMesh.source} volume={volume} onPreview={setPreview} onPick={setPicker}
+          disabled={orientationDisabled || selected.locked === true} scope={JSON.stringify([models.find((m) => m.name === selected.model)?.modified, plate.items.filter((item) => item.id !== selected.id)])}
+          onApply={(pose) => setPose(selected.id, pose)} />, orientationSlot)}
+      <div className={compare ? "orientation-compare" : "orientation-single"}>
+      {compare && <PreviewBoundary hint="Use the Before switch.">
+        <PlateScene items={sceneItems} selected={plate.selected} volume={volume} onSelect={() => {}}>
+          <strong>Before</strong>
+        </PlateScene>
+      </PreviewBoundary>}
       <PreviewBoundary hint="The plate tools and list still work." tools={toolbar}>
         <PlateScene
-          items={sceneItems}
+          items={shown}
           volume={volume}
           selected={plate.selected}
           onSelect={(id) => dispatch({ type: "select", id })}
-          onDrag={tool === "move" ? drag : undefined}
-          onFace={tool === "face" ? (id, normal) => {
+          onDrag={!picker && !preview && tool === "move" ? drag : undefined}
+          decorative={!!picker?.select}
+          onFace={picker?.select ? (id, normal) => { if (id === selected?.id) picker.select?.(normal); } : !preview && tool === "face" ? (id, normal) => {
             const item = plate.items.find((i) => i.id === id);
             if (item) setPose(id, layOnFace(item.pose, normal));
           } : undefined}
         >
+          {compare && <strong>After</strong>}
           {toolbar}
         </PlateScene>
       </PreviewBoundary>
+      </div>
       {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
       {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
       {zones.length > 1 && (
