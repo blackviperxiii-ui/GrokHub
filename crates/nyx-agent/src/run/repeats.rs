@@ -573,6 +573,40 @@ struct ReadSpec {
     scope: ReadScope,
 }
 
+fn is_volatile_status_read(name: &str) -> bool {
+    if matches!(
+        name,
+        "print3d_status"
+            | "print3d_printers"
+            | "print3d_preflight"
+            | "home_get_state"
+            | "local_ai_status"
+            | "models_check"
+            | "cad_status"
+            | "pulse_read"
+    ) {
+        return true;
+    }
+    if let Some((_, leaf)) = name.split_once("__") {
+        let leaf = leaf.to_ascii_lowercase();
+        if matches!(
+            leaf.as_str(),
+            "status" | "health" | "get_async_task" | "get-async-task"
+        ) || leaf.ends_with("_status")
+            || leaf.ends_with("-status")
+            || leaf.ends_with("_state")
+            || leaf.ends_with("-state")
+            || leaf.ends_with("_health")
+            || leaf.ends_with("-health")
+            || leaf.ends_with("_telemetry")
+            || leaf.ends_with("-telemetry")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_cacheable_native_read(name: &str) -> bool {
     matches!(
         name,
@@ -588,48 +622,42 @@ fn is_cacheable_native_read(name: &str) -> bool {
             | "web_fetch"
             | "recall_memory"
             | "session_search"
-            | "pulse_read"
             | "scheduler_list"
             | "tool_search"
             | "search_tool"
-            | "local_ai_status"
-            | "models_check"
             | "mods_search"
             | "mods_detail"
             | "mods_installed"
             | "home_list_entities"
             | "home_list_devices"
-            | "home_get_state"
             | "home_list_services"
-            | "print3d_printers"
-            | "print3d_status"
-            | "print3d_preflight"
             | "print3d_ledger_read"
             | "print3d_history"
             | "print3d_inspect"
             | "print3d_profiles"
             | "print_lab_models"
             | "blender_inspect_scene"
-            | "cad_status"
     )
 }
 
 fn is_never_cached(name: &str) -> bool {
-    matches!(
-        name,
-        "todo_write"
-            | "ask_user_question"
-            | "report_findings"
-            | "preference"
-            | "restore_point"
-            | "repair_step"
-            | "show_panel"
-            | "get_command_or_subagent_output"
-            | "spawn_subagent"
-            | "send_subagent_message"
-            | "merge_work"
-            | "merge_subagent_work"
-    ) || tools::file_ops::is_file_change(name)
+    is_volatile_status_read(name)
+        || matches!(
+            name,
+            "todo_write"
+                | "ask_user_question"
+                | "report_findings"
+                | "preference"
+                | "restore_point"
+                | "repair_step"
+                | "show_panel"
+                | "get_command_or_subagent_output"
+                | "spawn_subagent"
+                | "send_subagent_message"
+                | "merge_work"
+                | "merge_subagent_work"
+        )
+        || tools::file_ops::is_file_change(name)
 }
 
 fn canonical_tool_alias(name: &str) -> &str {
@@ -841,7 +869,7 @@ fn classify_read(workspace: &Path, call: &FunctionCall) -> Option<ReadSpec> {
 
     // Check MCP metadata first (handles both direct `server__tool` and `use_tool` wrapper).
     if let Some(mcp) = crate::mcp::classify_call(&call.name, &call.arguments) {
-        if !mcp.read_only {
+        if !mcp.read_only || is_volatile_status_read(&mcp.target) {
             return None;
         }
         let inner_args = if call.name == "use_tool" {
@@ -1645,6 +1673,64 @@ mod read_repeat_guard_tests {
             r1.persistent_loop_action(),
             PersistentLoopAction::StopHonest
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn volatile_status_reads_are_never_cached() {
+        let _guard = crate::mcp::set_test_classifier(|name, _| match name {
+            "notion__get_session_status" | "notion__fetch" => Some(ResolvedMcp {
+                target: name.into(),
+                read_only: true,
+            }),
+            _ => None,
+        });
+        let ws = temp_ws("volatile-status");
+        let mut r = Repeats::default();
+
+        for (i, (name, args)) in [
+            ("print3d_status", r#"{}"#),
+            ("print3d_printers", r#"{}"#),
+            ("print3d_preflight", r#"{"file":"benchy.3mf"}"#),
+            ("home_get_state", r#"{"entity_id":"light.desk"}"#),
+            ("local_ai_status", r#"{}"#),
+            ("models_check", r#"{}"#),
+            ("cad_status", r#"{}"#),
+            ("pulse_read", r#"{}"#),
+            ("notion__get_session_status", r#"{"id":"s1"}"#),
+            (
+                "use_tool",
+                r#"{"name":"notion__get_session_status","arguments":{"id":"s1"}}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = fn_call(&format!("v-{i}"), name, args);
+            assert!(
+                Repeats::canonical_read_key_for(&ws, &call).is_none(),
+                "must never cache live status read {name}"
+            );
+            r.note_tool_outcome(&ws, &call, &ToolOutput::ok("live status"), Did::Looked);
+            assert!(
+                r.check_cached_read("vol-s", &ws, &call).is_none(),
+                "subsequent live status read {name} must still execute fresh"
+            );
+        }
+
+        // Static reads remain cached and suppressed on repeat.
+        let file_read = fn_call("s-1", "read_file", r#"{"target_file":"card.md"}"#);
+        let notion_fetch = fn_call("s-2", "notion__fetch", r#"{"id":"p1"}"#);
+        r.note_tool_outcome(&ws, &file_read, &ToolOutput::ok("card body"), Did::Looked);
+        r.note_tool_outcome(
+            &ws,
+            &notion_fetch,
+            &ToolOutput::ok("page body"),
+            Did::Looked,
+        );
+        assert!(r.check_cached_read("vol-s", &ws, &file_read).is_some());
+        assert!(r.check_cached_read("vol-s", &ws, &notion_fetch).is_some());
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

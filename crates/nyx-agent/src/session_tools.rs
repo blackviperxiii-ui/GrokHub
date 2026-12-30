@@ -937,6 +937,26 @@ struct RejectedStep {
     reason: String,
 }
 
+fn evidence_matches_step(rec: &EvidenceRecord, candidate: &TodoItem) -> bool {
+    let step_text = format!(
+        "{} {}",
+        candidate.content,
+        candidate.how.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let target = rec.target.trim().to_ascii_lowercase();
+    if !target.is_empty() {
+        let base = std::path::Path::new(&target)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(target.as_str());
+        return (base.len() >= 3 && step_text.contains(base))
+            || (target.len() >= 3 && step_text.contains(&target));
+    }
+    let tool = rec.tool.trim().to_ascii_lowercase();
+    tool.len() >= 4 && step_text.contains(&tool)
+}
+
 /// Single backend completion check used by `todo_write`, replay, helper
 /// completion, and finalization.
 fn validate_completion(
@@ -971,12 +991,9 @@ fn validate_completion(
         return Err(missing_work_reason(required).into());
     }
     let step_id = candidate.id.as_str();
-    let single_use = matches!(
-        required,
-        EvidenceKind::CreateWrite | EvidenceKind::TestBuild | EvidenceKind::ConnectorUpdate
-    );
+    let single_use = required != EvidenceKind::Other;
     let matches_kind = |rec: &EvidenceRecord| -> bool {
-        if !rec.ok || (single_use && rec.consumed_by.is_some()) {
+        if !rec.ok || ((single_use || rec.step_id.is_some()) && rec.consumed_by.is_some()) {
             return false;
         }
         match required {
@@ -994,7 +1011,17 @@ fn validate_completion(
     let pick = evidence
         .records
         .iter()
-        .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
+        .position(|r| {
+            r.step_id.as_deref() == Some(step_id)
+                && matches_kind(r)
+                && evidence_matches_step(r, candidate)
+        })
+        .or_else(|| {
+            evidence
+                .records
+                .iter()
+                .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
+        })
         .or_else(|| {
             evidence
                 .records
@@ -1002,14 +1029,16 @@ fn validate_completion(
                 .position(|r| r.step_id.is_none() && matches_kind(r))
         })
         .or_else(|| {
-            evidence
-                .records
-                .iter()
-                .position(|r| r.step_id.is_some() && matches_kind(r))
+            evidence.records.iter().position(|r| {
+                r.step_id.is_some()
+                    && r.consumed_by.is_none()
+                    && matches_kind(r)
+                    && evidence_matches_step(r, candidate)
+            })
         });
     if let Some(idx) = pick {
         let rec = &mut evidence.records[idx];
-        if single_use {
+        if single_use || rec.step_id.is_some() {
             rec.consumed_by = Some(candidate.id.clone());
         }
         let proof = if rec.target.is_empty() {
@@ -3400,6 +3429,125 @@ mod tests {
         assert_eq!(rows[1].status, "in_progress");
         assert!(rows[1].evidence.is_none());
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn single_read_on_step_one_cannot_complete_step_two() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read other.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            Some("1".into()),
+            true,
+            "card contents",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(todos[1].status, "in_progress");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn read_evidence_from_step_one_does_not_complete_unrelated_step_two_alone() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Use read_file to inspect config.toml".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            Some("1".into()),
+            true,
+            "card contents",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn pre_plan_single_read_cannot_complete_two_read_steps() {
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut todos = Vec::new();
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read card.md", "status": "completed"},
+                    {"id": "2", "content": "Read notes.md", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(todos[1].status, "in_progress");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
     }
 }
 

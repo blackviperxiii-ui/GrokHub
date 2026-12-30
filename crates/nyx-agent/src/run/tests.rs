@@ -9579,7 +9579,8 @@ fn replay_a_feature_ask_that_faked_done_ends_blocked_once() {
         user_texts(&history)[1],
         "Not done yet: \"Scan the Steam library\", \"Use it for Pulse\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why."
     );
-    let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+    // The single `list_dir` backs `scan` and cannot be reused to mark `wire` completed.
+    let said = "Not done: \"Use it for Pulse\", \"Diagnose image folders\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(
         matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
     );
