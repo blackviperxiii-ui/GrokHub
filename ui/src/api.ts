@@ -200,6 +200,8 @@ export interface TodoWire {
   findings?: string[];
   decisions?: string[];
   verification?: { checks?: string[]; verdict: string };
+  kind?: string;
+  evidence?: string;
 }
 
 /** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
@@ -393,7 +395,7 @@ export type ChatEvent =
       id: string;
       prompt: string;
     }
-  | {
+    | {
       kind: "todos";
       todos: TodoWire[];
       plan?: PlanMeta;
@@ -3196,6 +3198,8 @@ export interface Mission {
   canAccept: boolean;
   /** The newest outcome is a success, so Undo has something to undo. */
   accepted: boolean;
+  /** Monotonic revision of the backing plan snapshot. */
+  planRevision?: number;
 }
 
 /** This week on the local clock, Monday first. */

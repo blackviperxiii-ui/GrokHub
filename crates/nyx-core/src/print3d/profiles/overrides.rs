@@ -254,6 +254,14 @@ impl ResolvedProfiles {
             .unwrap_or(0.4)
     }
 
+    /// Printer model or profile name, for printer-specific advisories.
+    pub fn printer_label(&self) -> String {
+        first(&self.machine, "printer_model")
+            .or_else(|| first(&self.machine, "name"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
     /// The thinnest layer to vary a layer height down to.
     pub(crate) fn thinnest_layer(&self, layer: f64) -> f64 {
         let printer = first_number(&self.machine, "min_layer_height").unwrap_or(0.08);
@@ -738,6 +746,34 @@ impl ResolvedProfiles {
     /// The color a filament preset names, as `#RRGGBB`.
     pub(crate) fn preset_color(&self, filament: usize) -> Option<&str> {
         first(self.filaments.get(filament)?, "default_filament_colour")
+    }
+
+    /// A raw filament number from either a scalar or a list entry.
+    pub(crate) fn filament_raw_number(&self, filament: usize, key: &str) -> Option<f64> {
+        first_number(self.filaments.get(filament)?, key)
+    }
+
+    /// A raw filament bool (`1`/`true`/`0`/`false`).
+    pub(crate) fn filament_raw_bool(&self, filament: usize, key: &str) -> Option<bool> {
+        read_bool(self.filaments.get(filament)?, key)
+    }
+
+    /// Chamber temperature from either `chamber_temperature` or the plural form.
+    pub(crate) fn chamber_temp_raw(&self, filament: usize) -> Option<f64> {
+        self.filament_raw_number(filament, "chamber_temperature")
+            .or_else(|| self.filament_raw_number(filament, "chamber_temperatures"))
+    }
+
+    /// Profile part-fan maximum for one filament, when the preset names one.
+    pub(crate) fn part_fan_max(&self, filament: usize) -> Option<f64> {
+        self.filament_raw_number(filament, "fan_max_speed")
+    }
+
+    /// Printer/process layer-height ceiling when the profile names one.
+    pub(crate) fn max_layer_height(&self) -> Option<f64> {
+        first_number(&self.machine, "max_layer_height")
+            .or_else(|| first_number(&self.process, "max_layer_height"))
+            .filter(|h| *h > 0.0)
     }
 
     /// Set one filament's own value, for a limit that belongs to its material.

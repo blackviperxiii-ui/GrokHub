@@ -333,8 +333,9 @@ pub const SETTINGS: &[SettingSpec] = {
         spec(K::OverhangSlowdown, Speed, "Slow down for overhangs", Toggle, Process("enable_overhang_speed")),
         spec(K::OuterWallSpeed, Speed, "Outer wall speed", number(5.0, 600.0, "mm/s"), Process("outer_wall_speed")),
         spec(K::InnerWallSpeed, Speed, "Inner wall speed", number(5.0, 1000.0, "mm/s"), Process("inner_wall_speed")),
-        spec(K::BridgeSpeed, Speed, "Bridge speed", number(5.0, 300.0, "mm/s"), Process("bridge_speed")),
-        spec(K::BridgeFlow, Speed, "Bridge flow", number(0.5, 2.0, "×"), Process("bridge_flow")),
+        // Engine mins differ (Orca/Creality ≥1, Bambu/Prusa ≥0); keep the shared floor at 0.
+        spec(K::BridgeSpeed, Speed, "Bridge speed", number(0.0, 300.0, "mm/s"), Process("bridge_speed")),
+        spec(K::BridgeFlow, Speed, "Bridge flow", number(0.0, 2.0, "×"), Process("bridge_flow")),
         spec(K::Retraction, Speed, "Retraction", number(0.0, 10.0, "mm"), Filament("filament_retraction_length")),
         spec(K::Wipe, Speed, "Wipe while retracting", Toggle, Filament("filament_wipe")),
         spec(K::ZHop, Speed, "Z hop", number(0.0, 5.0, "mm"), Filament("filament_z_hop")),

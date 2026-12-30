@@ -53,6 +53,23 @@ describe("MessageBubble", () => {
     expect(sentPictureAlt({ src: PNG, label: "  " }, 0)).toBe("Picture 1 you sent");
   });
 
+  it("never renders a Steered badge and keeps literal 'Steered' user text unchanged", () => {
+    const { container } = render(
+      <UserBubble text="Steered right into the repo setup" msgId="u1" />,
+    );
+    expect(container.querySelector(".steer-badge")).toBeNull();
+    expect(container.querySelector('[data-role="user"]')?.textContent).toBe(
+      "Steered right into the repo setup",
+    );
+    const { container: plain } = render(
+      <UserBubble text="theres no test repo just create one on the desktop" msgId="u2" />,
+    );
+    expect(plain.querySelector(".steer-badge")).toBeNull();
+    expect(plain.querySelector('[data-role="user"]')?.textContent).toBe(
+      "theres no test repo just create one on the desktop",
+    );
+  });
+
   it("renders a steered user bubble plain without any Steered badge", () => {
     render(<UserBubble text="Focus on tests" steered />);
     expect(screen.getByText("Focus on tests")).toBeVisible();
