@@ -1000,7 +1000,7 @@ export function App() {
    * page this build doesn't have leaves the view where it is. */
   function openTarget(target: NavigateTarget | { kind: "chat" } | { kind: "printLab"; printer?: string }) {
     if (target.kind === "chat") {
-      if ("id" in target) openSaved(target.id);
+      if ("id" in target && target.id) openSaved(target.id);
       else setView("chat");
     }
     else if (target.kind === "printLab") openPrintLab("printers", undefined, target.printer || undefined);

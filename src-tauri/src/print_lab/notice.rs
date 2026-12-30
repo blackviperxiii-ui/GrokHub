@@ -132,6 +132,7 @@ mod tests {
                 filename: Some("benchy.gcode".into()),
                 message: message.map(str::to_string),
                 camera_path: None,
+                cancelled: false,
             },
             camera_enabled: false,
         }

@@ -516,9 +516,10 @@ fn cache_snapshot(config_dir: &Path, agent: &http::Agent, saved: &SavedPrinter) 
 }
 
 /// One poll of the saved printers that are on. `fetch` reads a printer.
-/// Returns a notice for each alert whose Pulse card was new: the ledger's
-/// cooldown (`print_alerts::dedupe_key`) and the card's own id keep a repeat
-/// of the same alert from notifying twice.
+/// Returns a notice for each new alert. The ledger's cooldown
+/// (`print_alerts::dedupe_key`) keeps a repeat of the same alert from
+/// notifying twice; whether its Pulse card was kept does not decide it, so a
+/// card dismissed earlier cannot silence the next failure.
 fn print_tick(
     config_dir: &Path,
     now: u64,
@@ -538,6 +539,7 @@ fn print_tick(
         .map(|(k, p)| (k.clone(), p.clone()))
         .collect();
     let mut cards = Vec::new();
+    let mut notices = Vec::new();
     for (key, saved) in printers {
         let Some(status) = fetch(&saved) else {
             continue;
@@ -549,15 +551,19 @@ fn print_tick(
                     card.pulse.image_urls = vec![url];
                 }
             }
-            cards.push((card, PrintNotice::from_alert(&alert)));
+            cards.push(card);
+            // A print someone cancelled is their own action, not a failure
+            // to interrupt them with.
+            if !alert.status.cancelled {
+                notices.push(PrintNotice::from_alert(&alert));
+            }
         }
     }
     let _ = pc_files::merge_poll(config_dir, ledger);
-    cards
-        .into_iter()
-        .filter(|(card, _)| crate::pulse::add_post(config_dir, card.clone()).unwrap_or(false))
-        .map(|(_, notice)| notice)
-        .collect()
+    for card in cards {
+        let _ = crate::pulse::add_post(config_dir, card);
+    }
+    notices
 }
 
 // ---- The loop -------------------------------------------------------------

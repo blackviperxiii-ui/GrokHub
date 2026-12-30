@@ -259,6 +259,7 @@ fn status(state: PrintState) -> PrinterStatus {
         filename: Some("benchy.gcode".into()),
         message: None,
         camera_path: None,
+        cancelled: false,
     }
 }
 
@@ -334,6 +335,47 @@ fn a_failed_print_with_the_camera_on_carries_the_snapshot() {
         cards[0].pulse.image_urls,
         vec!["http://192.168.1.50:7125/cam.jpg".to_string()]
     );
+}
+
+#[test]
+fn a_failure_still_notifies_when_pulse_refuses_its_card() {
+    let c = printer_setup("print-refused");
+    let now = Cell::new(PrintState::Printing);
+    // Pulse refuses a card that says "this job"; the alert is still real.
+    let fetch = |_: &SavedPrinter| {
+        Some(PrinterStatus {
+            filename: Some("this job.gcode".into()),
+            ..status(now.get())
+        })
+    };
+    let snap = |_: &SavedPrinter| None;
+    print_tick(&c, NOW, &fetch, &snap);
+    now.set(PrintState::Error);
+    let notices = print_tick(&c, NOW + 15_000, &fetch, &snap);
+    assert_eq!(crate::pulse::cards(&c).unwrap(), Vec::new());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].alert, PrintAlert::Failed);
+    assert_eq!(notices[0].title, "voron print failed");
+}
+
+#[test]
+fn a_cancelled_print_keeps_its_card_and_sends_no_alert() {
+    let c = printer_setup("print-cancelled");
+    let now = Cell::new((PrintState::Printing, false));
+    let fetch = |_: &SavedPrinter| {
+        let (state, cancelled) = now.get();
+        Some(PrinterStatus {
+            cancelled,
+            ..status(state)
+        })
+    };
+    let snap = |_: &SavedPrinter| None;
+    print_tick(&c, NOW, &fetch, &snap);
+    now.set((PrintState::Error, true));
+    assert_eq!(print_tick(&c, NOW + 15_000, &fetch, &snap), Vec::new());
+    let cards = crate::pulse::cards(&c).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].title, "voron print failed");
 }
 
 #[test]
