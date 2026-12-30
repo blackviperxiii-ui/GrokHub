@@ -227,6 +227,7 @@ pub(super) fn prepare_turn_context(
         .then(|| crate::checkpoint::turn_style(input.conversation_id))
         .flatten();
     // Brain 3: so does the playbook the turn's Brief picked.
+    let no_playbook_todos = crate::plan_run::no_playbook_todos(input.conversation_id);
     let playbook = (input.depth == 0)
         .then(|| crate::checkpoint::turn_playbook(input.conversation_id))
         .flatten();
@@ -236,6 +237,13 @@ pub(super) fn prepare_turn_context(
     let playbook = if self_update {
         let note = "Updating this app does not use a Plan. Do not call todo_write; perform the update and verify the new version.";
         Some(match playbook {
+            Some(block) => format!("{block}\n{note}"),
+            None => note.to_string(),
+        })
+    } else if no_playbook_todos {
+        let note = crate::brain::NO_PLAYBOOK_TODOS_NOTE;
+        Some(match playbook {
+            Some(block) if block.contains(note) => block,
             Some(block) => format!("{block}\n{note}"),
             None => note.to_string(),
         })
@@ -249,11 +257,21 @@ pub(super) fn prepare_turn_context(
                 rows.clear();
                 true
             });
-            on_event(LoopEvent::Todos(Vec::new()));
+            let meta = nyx_core::wire::PlanMeta::new(
+                input.conversation_id,
+                "self-update",
+                nyx_core::wire::PlanOrigin::Nyx,
+                Some(nyx_core::wire::PlanTrigger::Background),
+            );
+            on_event(LoopEvent::Todos {
+                todos: Vec::new(),
+                plan: meta,
+            });
         }
     }
     if first_turn
         && !self_update
+        && !no_playbook_todos
         && input.depth == 0
         && !input.conversation_id.is_empty()
         && crate::session_tools::todos_for(input.conversation_id).is_empty()
@@ -276,7 +294,7 @@ pub(super) fn prepare_turn_context(
         .filter(|block| !block.is_empty());
     // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through (Code sessions only).
     let chat_only_turn = crate::code_guard::is_chat_only(input.conversation_id);
-    let plan_skill_block = (input.depth == 0 && !chat_only_turn)
+    let plan_skill_block = (input.depth == 0 && !chat_only_turn && !no_playbook_todos)
         .then(|| {
             let todos = crate::session_tools::todos_for(input.conversation_id);
             let plan_text: String = todos

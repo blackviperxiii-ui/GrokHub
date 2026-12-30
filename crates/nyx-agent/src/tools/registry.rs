@@ -449,6 +449,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+/// The schemas of the tools in `names` that `session`'s chat may use, each
+/// marked loaded so later steps offer it at the volatile tail, as
+/// [`ensure_media_tools`] does for a picture ask. The gate the chat's tools
+/// were offered under still decides: a read-only chat gets no write tool,
+/// a chat with no project no code tool, and a chat never offered tools none.
+pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let Some(gate) = gates_by_session().get(session).copied() else {
+        return Vec::new();
+    };
+    let rows = offered_defs(&gate, crate::code_guard::is_chat_only(session));
+    names
+        .iter()
+        .filter_map(|name| rows.iter().find(|def| def.name == *name))
+        .map(|def| {
+            remember_loaded(session, def.name);
+            (def.schema)()
+        })
+        .collect()
+}
+
 /// The toolsets Print Lab's chat always has.
 const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
 
@@ -879,6 +902,35 @@ fn load_tool_schema_schema() -> Value {
 /// Most hits one `tool_search` returns.
 const MAX_SEARCH_HITS: u64 = 50;
 
+/// Prefer core page/database tools over calendar/cancel writes for a connector
+/// keyword search such as `"notion"`.
+fn rank_tool_search_hits(query: &str, hits: &mut [&str]) {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    hits.sort_by_key(|line| {
+        let lower = line.to_ascii_lowercase();
+        let name = lower.split_once(' ').map(|(n, _)| n).unwrap_or(&lower);
+        let demote = name.contains("calendar")
+            || name.contains("cancel")
+            || name.contains("-delete")
+            || name.contains("_delete")
+            || name.ends_with("delete")
+            || name.contains("remove-");
+        let prefer = name.contains("fetch")
+            || name.contains("search")
+            || name.contains("query")
+            || name.contains("create-page")
+            || name.contains("update-page")
+            || name.contains("create-database")
+            || name.contains("get-")
+            || name.contains("list-");
+        // Lower sorts first: prefer core reads/writes, then others, then demoted.
+        (u8::from(demote), u8::from(!prefer))
+    });
+}
+
 /// Search the deferred index the chat was last offered, merged with live MCP tools.
 pub fn run_tool_search(args: &Value) -> ToolOutput {
     let query = args
@@ -935,6 +987,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         .lines()
         .filter(|line| line.to_ascii_lowercase().contains(&query))
         .collect();
+    rank_tool_search_hits(&query, &mut hits);
     hits.truncate(limit);
     if hits.is_empty() {
         let statuses = crate::mcp::all_slot_statuses();

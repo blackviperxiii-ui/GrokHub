@@ -245,7 +245,8 @@ pub(super) fn system_scan_native() -> (&'static str, u32) {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut card = None;
     let out = crate::run_loop(

@@ -1,7 +1,24 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConnectorRow, ConnectorsChanged, GithubView, HooksPage } from "./api";
+import type {
+  ConnectorRow,
+  ConnectorsChanged,
+  GithubReadiness,
+  GithubView,
+  HooksPage,
+} from "./api";
+
+const READY: GithubReadiness = {
+  state: "disconnected",
+  summary: "Connect GitHub to prepare Git on this computer.",
+  git: { state: "disconnected", message: "Not checked yet." },
+  gh: { state: "disconnected", message: "Not checked yet." },
+  identity: { state: "disconnected", message: "Not checked yet." },
+  push: { state: "disconnected", message: "Not checked yet." },
+  details: [],
+  checking: false,
+};
 
 const api = vi.hoisted(() => ({
   listConnectors: vi.fn<() => Promise<ConnectorRow[]>>(),
@@ -22,9 +39,15 @@ const api = vi.hoisted(() => ({
   getGithub: vi.fn<() => Promise<GithubView>>(),
   saveGithubToken: vi.fn(),
   runGithub: vi.fn(),
+  getGithubReadiness: vi.fn<() => Promise<GithubReadiness>>(),
+  ensureGithubReadiness: vi.fn<() => Promise<GithubReadiness>>(),
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./transport", () => ({
+  subscribe: vi.fn(async () => () => {}),
+  inShell: () => false,
+}));
 
 const ext = vi.hoisted(() => ({ openExternal: vi.fn<(url: string) => Promise<void>>() }));
 vi.mock("./external", async (importOriginal) => ({
@@ -67,6 +90,8 @@ describe("Connectors", () => {
     ext.openExternal.mockResolvedValue(undefined);
     api.getHooks.mockResolvedValue({ folder: "/home/user/my-app", trusted: false, projectHooks: 0, rows: [], status: "" });
     api.getGithub.mockResolvedValue({ tokenSet: false, status: "" });
+    api.getGithubReadiness.mockResolvedValue(READY);
+    api.ensureGithubReadiness.mockResolvedValue(READY);
   });
 
   it("lists entries without starting them, then Check all connects them", async () => {

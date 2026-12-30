@@ -52,6 +52,7 @@ import {
   runSlash,
   saveChatMediaToLibrary,
   sendChat,
+  sessionMarkPlanDone,
   sideChat,
   steerChat,
   tellMain,
@@ -59,6 +60,8 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type PlanMeta,
+  type SendChatPlanCtx,
   type ThoughtSource,
   type ElicitAction,
   type ImagineKind,
@@ -129,7 +132,18 @@ import { ActivePrintCard, useActivePrints } from "./features/print-lab/ActivePri
 import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
-import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import {
+  ChatPlanSummary,
+  RailTodoPlan,
+  TodoPlan,
+  summarizeTodos,
+} from "./features/todos/TodoPlan";
+import {
+  isPlanSummaryState,
+  planDoneLabel,
+  planStoppedLabel,
+  shouldShowPlanInChat,
+} from "./features/todos/planVisibility";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
@@ -401,6 +415,8 @@ export interface Prefill {
   /** The start of a message the person finishes: the cursor goes after it,
    * and sending it counts as typed (Queue mode holds it like any other). */
   focus?: boolean;
+  planOrigin?: SendChatPlanCtx["planOrigin"];
+  planTrigger?: SendChatPlanCtx["planTrigger"];
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -1628,11 +1644,32 @@ function ChatInner({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
-  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
+  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[]; plan?: PlanMeta }>({
+    chat: "",
+    todos: [],
+  });
   const [boardSent, setBoardSent] = useState<string | null>(null);
   const [pillOpen, setPillOpen] = useState(false);
-  const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
+  const [planHidden, setPlanHidden] = useState(false);
+  const [planMarkError, setPlanMarkError] = useState<string | null>(null);
+  const livePlanRevision = useRef(0);
+  const todosLoadGen = useRef(0);
+  const activePlan = sessionTodos.chat === conversationId ? sessionTodos.plan : undefined;
+  const showChatPlan = shouldShowPlanInChat({
+    plan: activePlan,
+    conversationId,
+    viewingConversationId: conversationId,
+    hidden: planHidden,
+  });
+  const activeTodos = showChatPlan ? sessionTodos.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
+  const planSummaryLabel =
+    activePlan?.state === "completed"
+      ? planDoneLabel(activeTodos)
+      : activePlan?.state === "stopped"
+        ? planStoppedLabel(activeTodos)
+        : undefined;
+  const planInSummary = showChatPlan && isPlanSummaryState(activePlan?.state);
   const needsYou = collectNeedsYou(items);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
@@ -1662,6 +1699,29 @@ function ChatInner({
   const [runIn, setRunIn] = useState<string>();
   /** The chat on screen now, read after a reply ends. */
   const openNow = useRef(conversationId);
+  const markPlanDoneRef = useRef(() => {});
+  markPlanDoneRef.current = () => {
+    if (!activePlan || !showChatPlan) return;
+    const chat = conversationId;
+    setPlanHidden(true);
+    setPlanMarkError(null);
+    void sessionMarkPlanDone(chat, activePlan.planId).then(
+      (meta) => {
+        if (openNow.current !== chat) return;
+        livePlanRevision.current = Math.max(livePlanRevision.current, meta.revision);
+        setPlanHidden(true);
+        setSessionTodos({ chat, todos: [], plan: meta });
+      },
+      () => {
+        if (openNow.current !== chat) return;
+        setPlanHidden(false);
+        setPlanMarkError("Couldn't save. Try again.");
+      },
+    );
+  };
+  const markPlanDone = useCallback(() => {
+    markPlanDoneRef.current();
+  }, []);
   useLayoutEffect(() => {
     openNow.current = conversationId;
   }, [conversationId]);
@@ -1739,6 +1799,8 @@ function ChatInner({
     files?: typeof attach.files;
     /** The bubble's text when it isn't `text`: `$ <line>` for a shell line. */
     shown?: string;
+    planOrigin?: SendChatPlanCtx["planOrigin"];
+    planTrigger?: SendChatPlanCtx["planTrigger"];
   }>();
   /** A reopened chat's shell line that `/retry` runs through the checks again. */
   const [checkAgain, setCheckAgain] = useState<{ line: string; n: number }>();
@@ -2625,6 +2687,8 @@ function ChatInner({
           n: (now?.n ?? 0) + 1,
           as: "chat",
           shown: shown === next.text ? undefined : shown,
+          planOrigin: next.planOrigin,
+          planTrigger: next.planTrigger,
         }));
       }
       return;
@@ -2748,7 +2812,16 @@ function ChatInner({
         return;
       }
       if (onScreen && event.kind === "todos") {
-        setSessionTodos({ chat: id, todos: event.todos });
+        const plan = event.plan;
+        if (plan) {
+          if (plan.origin !== "user") return;
+          if (plan.conversationId !== id) return;
+          if (plan.revision < livePlanRevision.current) return;
+          livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+          setPlanHidden(false);
+          setPlanMarkError(null);
+        }
+        setSessionTodos({ chat: id, todos: event.todos, plan: plan ?? undefined });
         return;
       }
       if (
@@ -2815,6 +2888,13 @@ function ChatInner({
   }, [voiceSession]);
 
   useEffect(() => {
+    todosLoadGen.current += 1;
+    setPlanHidden(false);
+    setPlanMarkError(null);
+    livePlanRevision.current = 0;
+  }, [conversationId]);
+
+  useEffect(() => {
     let dropped = false;
     helperQuestions(conversationId)
       .then((asks) => {
@@ -2824,25 +2904,42 @@ function ChatInner({
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
+      const gen = todosLoadGen.current;
       getQueue?.(conversationId)?.then(
         (q) => {
-          if (dropped || !q) return;
+          if (dropped || !q || gen !== todosLoadGen.current) return;
+          const plan = q.plan;
+          const rev = plan?.revision ?? 0;
+          if (rev < livePlanRevision.current) return;
+          if (plan) {
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+          }
+          const visible =
+            plan &&
+            shouldShowPlanInChat({
+              plan,
+              conversationId,
+              viewingConversationId: conversationId,
+            });
           setSessionTodos({
             chat: conversationId,
-            todos: q.todos.map((t) => ({
-              id: t.id,
-              content: t.content,
-              status: t.status,
-              how: t.how,
-              source: t.source,
-              order: t.order,
-              worker: t.worker ?? t.owner,
-              model: t.model,
-              rung: t.rung,
-              findings: t.findings,
-              decisions: t.decisions,
-              verification: t.verification,
-            })),
+            todos: visible
+              ? q.todos.map((t) => ({
+                  id: t.id,
+                  content: t.content,
+                  status: t.status,
+                  how: t.how,
+                  source: t.source,
+                  order: t.order,
+                  worker: t.worker ?? t.owner,
+                  model: t.model,
+                  rung: t.rung,
+                  findings: t.findings,
+                  decisions: t.decisions,
+                  verification: t.verification,
+                }))
+              : [],
+            plan: plan ?? undefined,
           });
         },
         () => {},
@@ -2968,6 +3065,7 @@ function ChatInner({
     quote?: ReplyRef | null,
     /** Send in this chat even if another chat is on screen. */
     chatId?: string,
+    planCtx?: SendChatPlanCtx,
   ) {
     const from = chatId ?? conversationId;
     if ((!text && files.length === 0) || runningChats.current.has(from)) return;
@@ -3024,8 +3122,8 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply
-        ? sendChat(from, text, runs, paths, untyped, activeReply)
+      stop = await (activeReply || planCtx
+        ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
         : untyped.length
           ? sendChat(from, text, runs, paths, untyped)
           : paths.length
@@ -3886,8 +3984,13 @@ function ChatInner({
   const sentAt = lastRow?.type === "trace" && lastRow.live ? undefined : asked?.kind === "user" ? asked.at : undefined;
 
   const sendNext = useEffectEvent(
-    (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
-      void deliver(text, files, files.length > 0 && "files", as, false, shown),
+    (
+      text: string,
+      as?: SessionMode,
+      files: typeof attach.files = [],
+      shown?: string,
+      planCtx?: SendChatPlanCtx,
+    ) => void deliver(text, files, files.length > 0 && "files", as, false, shown, undefined, undefined, planCtx),
   );
   const runAgain = useEffectEvent((line: string) => void slash(line));
   useEffect(() => {
@@ -3895,8 +3998,12 @@ function ChatInner({
   }, [checkAgain]);
   useEffect(() => {
     if (!nextUp) return;
-    const { text, as, files, shown } = nextUp;
-    const timer = window.setTimeout(() => sendNext(text, as, files, shown), 0);
+    const { text, as, files, shown, planOrigin, planTrigger } = nextUp;
+    const planCtx =
+      planOrigin || planTrigger
+        ? { planOrigin: planOrigin ?? "user", planTrigger: planTrigger ?? "composer" }
+        : undefined;
+    const timer = window.setTimeout(() => sendNext(text, as, files, shown, planCtx), 0);
     return () => window.clearTimeout(timer);
   }, [nextUp]);
 
@@ -4332,7 +4439,30 @@ function ChatInner({
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
-      {!remote && !leftWide && todoSummary.total > 0 && (
+      {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (
+        <ChatPlanSummary
+          label={planSummaryLabel ?? "Agent plan"}
+          expanded={pillOpen}
+          onExpandedChange={setPillOpen}
+          todos={activeTodos}
+          conversationId={conversationId}
+          surface="pill"
+          linked={boardSent === conversationId}
+          onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+          onAddToBoard={() => {
+            void workboardAddFromSession(conversationId).then(
+              () => setBoardSent(conversationId),
+              (err) => setError(errorText(err)),
+            );
+          }}
+          onError={setError}
+          onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+          onCommentPlan={() => commentInChat("About the completed plan: ")}
+          onMarkDone={markPlanDone}
+          markError={planMarkError}
+        />
+      )}
+      {!remote && showChatPlan && !planInSummary && !leftWide && todoSummary.total > 0 && (
         <div className="todo-pill-wrap">
           <button
             type="button"
@@ -4349,7 +4479,7 @@ function ChatInner({
                 conversationId={conversationId}
                 surface="pill"
                 linked={boardSent === conversationId}
-                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
@@ -4359,6 +4489,8 @@ function ChatInner({
                 onError={setError}
                 onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
                 onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                markDoneError={planMarkError}
               />
             </div>
           )}
@@ -4595,21 +4727,48 @@ function ChatInner({
   }
   // The right column: fluid rail from 900px (compact 180px) to 320px+.
   const cards = side !== undefined && leftWide;
-  const railTodos = !remote && todoSummary.total > 0 && leftWide;
+  const railTodos = !remote && showChatPlan && !planInSummary && todoSummary.total > 0 && leftWide;
+  const railPlanSummary =
+    !remote && showChatPlan && planInSummary && todoSummary.total > 0 && leftWide;
   const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
   const railPrints = activePrints.length > 0;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
+      {(nyx || cards || railTodos || railPlanSummary || railNeedsYou || railPrints) && (
         <RailProvider className="chat-side">
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
-          {!remote && todoSummary.total > 0 && (
+          {!remote && planInSummary && showChatPlan && todoSummary.total > 0 && (
+            <section className="card side-glance todo-plan-card" aria-label="Agent plan">
+              <ChatPlanSummary
+                label={planSummaryLabel ?? "Agent plan"}
+                expanded={pillOpen}
+                onExpandedChange={setPillOpen}
+                todos={activeTodos}
+                conversationId={conversationId}
+                surface="rail"
+                linked={boardSent === conversationId}
+                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+                onAddToBoard={() => {
+                  void workboardAddFromSession(conversationId).then(
+                    () => setBoardSent(conversationId),
+                    (err) => setError(errorText(err)),
+                  );
+                }}
+                onError={setError}
+                onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                onCommentPlan={() => commentInChat("About the completed plan: ")}
+                onMarkDone={markPlanDone}
+                markError={planMarkError}
+              />
+            </section>
+          )}
+          {!remote && railTodos && (
             <RailTodoPlan
               todos={activeTodos}
               conversationId={conversationId}
               linked={boardSent === conversationId}
-              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
               onAddToBoard={() => {
                 void workboardAddFromSession(conversationId).then(
                   () => setBoardSent(conversationId),
@@ -4619,6 +4778,9 @@ function ChatInner({
               onError={setError}
               onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
               onCommentPlan={() => commentInChat("About the completed plan: ")}
+              onMarkDone={markPlanDone}
+              planState={activePlan?.state}
+              summaryLabel={planSummaryLabel}
             />
           )}
           {!remote && needsYou.length > 0 && (

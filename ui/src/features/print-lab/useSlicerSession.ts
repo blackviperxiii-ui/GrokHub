@@ -16,6 +16,8 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
   const [notes, setNotes] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [synced, setSynced] = useState<string | null>(null);
+  // The pick the app refused to take in.
+  const [refused, setRefused] = useState<string | null>(null);
   const [saving, setSaving] = useState(0);
   const [tuned, setTuned] = useState<{ report: TuneReport; about: string | null } | null>(null);
   const [tuning, setTuning] = useState(false);
@@ -70,14 +72,17 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
           if (!live) return;
           now.current.synced = wanted;
           setSynced(wanted);
+          setRefused(null);
           setNotes(reply.notes ?? []);
           setError(null);
           for (const change of now.current.early.splice(0)) change();
           take(reply.state);
         },
         (err) => {
+          if (!live) return;
+          setRefused(wanted);
           // Without a session yet, the tab slices from what it shows.
-          if (live && now.current.latest !== null) setError(errorText(err));
+          if (now.current.latest !== null) setError(errorText(err));
         },
       );
     }, SETTLE_MS);
@@ -124,6 +129,8 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     current: session !== null && saving === 0 && synced === wanted,
     /** Whether the app knows what is picked now, so a tune works on that. */
     synced: session !== null && wanted !== null && synced === wanted,
+    /** The app didn't take in what is picked now, so it measures nothing for it. */
+    refused: wanted !== null && refused === wanted,
     notes,
     error,
     /** What the last Auto-Tune did, until something else is picked. */

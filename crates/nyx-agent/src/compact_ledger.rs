@@ -43,7 +43,7 @@ struct Ledger {
 }
 
 /// One line, no tags that could close the ledger early.
-fn one_line(text: &str, max: usize) -> String {
+pub(super) fn one_line(text: &str, max: usize) -> String {
     let flat = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -87,6 +87,41 @@ fn prior_ledger(items: &[InputItem]) -> Ledger {
 
 /// What [`shell_status`] says when a result holds no line saying how it ended.
 pub(crate) const NOT_KEPT: &str = "result not kept";
+
+/// A file-change tool result that succeeded (not a missing or failed call).
+fn write_result_succeeded(output: Option<&str>) -> bool {
+    let Some(text) = output.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    !looks_like_tool_failure(text)
+}
+
+/// Plain or structured failure text from a file tool's history result.
+fn looks_like_tool_failure(text: &str) -> bool {
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((kind, _)) = rest.split_once(']') {
+            if !kind.is_empty() && kind.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                return true;
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("must not be empty")
+        || lower.starts_with("file_path is required")
+        || lower.starts_with("path is required")
+        || lower.starts_with("old_string is required")
+        || lower.starts_with("new_string is required")
+        || lower.starts_with("content is required")
+        || lower.starts_with("path is a directory")
+        || lower.contains("was not executed")
+        || lower.starts_with("arguments must")
+        || lower.starts_with("arguments are not")
+}
+
+/// Normalize a ledger path: peel `/C:/` forms and unify separators.
+fn normalize_ledger_path(path: &str) -> String {
+    crate::harness::backup::normalize_windows_drive_path(path).replace('\\', "/")
+}
 
 /// How a shell call ended, read from its result by [`ended_line`].
 pub(crate) fn shell_status(output: Option<&str>, background: bool) -> String {
@@ -270,28 +305,37 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
         else {
             continue;
         };
-        for path in crate::tools::file_ops::changed_paths_in(name, arguments) {
-            push_newest(
-                &mut ledger.files,
-                one_line(&path, COMMAND_CHARS),
-                LEDGER_FILES,
-            );
+        let result = outputs.get(call_id.as_str()).copied();
+        if crate::tools::file_ops::is_file_change(name) && write_result_succeeded(result) {
+            for path in crate::tools::file_ops::changed_paths_in(name, arguments) {
+                let path = normalize_ledger_path(&path);
+                if path.is_empty() {
+                    continue;
+                }
+                // Same file through different spellings collapses to one line.
+                let key = path.to_ascii_lowercase();
+                ledger.files.retain(|p| p.to_ascii_lowercase() != key);
+                push_newest(
+                    &mut ledger.files,
+                    one_line(&path, COMMAND_CHARS),
+                    LEDGER_FILES,
+                );
+            }
         }
         if name != "run_terminal_command" {
             continue;
         }
         let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
-        let command = args
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if command.is_empty() {
+        let Some(shown_cmd) = crate::tools::shell::command_with_dir(&args) else {
+            continue;
+        };
+        let shown_cmd = shown_cmd.trim();
+        if shown_cmd.is_empty() {
             continue;
         }
-        let status = shell_status(outputs.get(call_id.as_str()).copied(), is_background(&args));
+        let status = shell_status(result, is_background(&args));
         // A rerun replaces the older line, so the ledger shows how it ended last.
-        let shown = format!("`{}`", one_line(command, COMMAND_CHARS).replace('`', "'"));
+        let shown = format!("`{}`", one_line(shown_cmd, COMMAND_CHARS).replace('`', "'"));
         ledger
             .commands
             .retain(|l| !l.starts_with(&format!("{shown} →")));
@@ -302,14 +346,17 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
         );
     }
     for path in modified_paths {
-        let path = path.trim();
-        if !path.is_empty() {
-            push_newest(
-                &mut ledger.files,
-                one_line(path, COMMAND_CHARS),
-                LEDGER_FILES,
-            );
+        let path = normalize_ledger_path(path.trim());
+        if path.is_empty() {
+            continue;
         }
+        let key = path.to_ascii_lowercase();
+        ledger.files.retain(|p| p.to_ascii_lowercase() != key);
+        push_newest(
+            &mut ledger.files,
+            one_line(&path, COMMAND_CHARS),
+            LEDGER_FILES,
+        );
     }
     // The session's own list is the truth: its unfinished rows and every
     // helper's row. A helper has none, so its todo calls stand in, and with

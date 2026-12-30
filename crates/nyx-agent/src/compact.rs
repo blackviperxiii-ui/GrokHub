@@ -629,7 +629,7 @@ fn trim_due(prompt_tokens: u64, ctx_len: u64) -> bool {
     tokens::exceeds_threshold(prompt_tokens, ctx_len, HISTORY_TRIM_PERCENT)
 }
 
-fn already_shrunk(output: &str) -> bool {
+pub(crate) fn already_shrunk(output: &str) -> bool {
     output.starts_with(DROPPED_OUTPUT_PREFIX) || output.starts_with("<tool_output_compact ")
 }
 
@@ -2163,12 +2163,7 @@ pub(crate) fn is_compaction_message(item: &InputItem) -> bool {
     let InputItem::Message { role, .. } = item else {
         return false;
     };
-    let text = message_text(item);
-    let text = text.trim_start();
-    role == "user"
-        && (text.starts_with(SUMMARY_OPEN)
-            || text.starts_with(ledger::LEDGER_OPEN)
-            || text.starts_with(STANDING_OPEN))
+    role == "user" && nyx_core::is_compaction_artifact_text(&message_text(item))
 }
 
 /// A note the app adds to the chat for the model as a user message: a cabin
@@ -2191,8 +2186,7 @@ const SUMMARY_OPEN: &str =
 
 fn wrap_summary(cleaned: &str) -> String {
     format!(
-        "This session is being continued from a previous conversation that ran out of context. \
-         The summary below covers the earlier portion of the conversation.\n\n\
+        "{SUMMARY_OPEN} The summary below covers the earlier portion of the conversation.\n\n\
          <conversation_summary>\n{cleaned}\n</conversation_summary>"
     )
 }
@@ -2557,6 +2551,7 @@ pub(crate) use ledger::{shell_status, NOT_KEPT};
 
 #[path = "compact_local.rs"]
 mod local;
+pub(crate) use local::fold_turn;
 
 #[path = "compact_bg.rs"]
 pub mod bg;
@@ -2859,7 +2854,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         run_loop(&input, history, "go", None, &mut |_| {})
     }
 
@@ -3676,7 +3672,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
         assert_eq!(out.stop, crate::run::StopReason::EndTurn);
         assert!(out.compacted);

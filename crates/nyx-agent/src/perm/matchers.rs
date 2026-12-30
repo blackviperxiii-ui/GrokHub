@@ -331,7 +331,8 @@ pub fn rule_matches_text(rule: &Rule, text: &str, wide_prefix: bool) -> bool {
 
 /// `None` when `raw` leaves the workspace after `.` and `..` collapse, or starts with `~`.
 pub fn path_forms(workspace: &Path, raw: &str) -> Option<Vec<String>> {
-    let raw = strip_verbatim(&raw.trim().replace('\\', "/"));
+    let raw = crate::harness::backup::normalize_windows_drive_path(raw);
+    let raw = strip_verbatim(&raw.replace('\\', "/"));
     if raw.is_empty() || raw == "." {
         let abs = workspace_string(workspace);
         return Some(vec![abs, ".".into(), "./".into()]);
@@ -563,6 +564,16 @@ fn split_root(path: &str) -> (Option<String>, &str, bool) {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let drive = path[..2].to_string();
         let rest = path[2..].trim_start_matches('/');
+        return (Some(drive), rest, true);
+    }
+    // `/C:/x` after a missed normalize still has a drive behind the slash.
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        let drive = path[1..3].to_string();
+        let rest = path[3..].trim_start_matches('/');
         return (Some(drive), rest, true);
     }
     if let Some(rest) = path.strip_prefix('/') {
