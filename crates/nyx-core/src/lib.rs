@@ -304,6 +304,7 @@ pub mod update_feed;
 pub mod usage;
 pub mod user_files;
 pub mod verify;
+pub mod visible_reply;
 pub mod voice;
 pub mod voice_engine;
 pub mod voice_flow;
@@ -858,9 +859,13 @@ pub use trajectory::{
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
     encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
-    strip_turn_labels, thought_text, tool_detail_is_status, tool_display_title, tool_group_label,
-    tool_status_failed, tool_status_running, turn_needs_timeline, turn_says, views_up_to_last_user,
-    LiveBlock, LiveKind, ToolRow, TurnPart,
+    strip_turn_labels, strip_turn_labels_keep_blank, thought_text, tool_detail_is_status,
+    tool_display_title, tool_group_label, tool_status_failed, tool_status_running,
+    turn_needs_timeline, turn_says, views_up_to_last_user, LiveBlock, LiveKind, ToolRow, TurnPart,
+};
+pub use visible_reply::{
+    classify_visible_reply, scrub_leaked_assistant, visible_reply_text, VisibleParts,
+    VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
 };
 pub use update_feed::{
     archive_digest, archived_digests, audio_check_card, automate_offer_card, automation_done_card,

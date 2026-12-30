@@ -219,7 +219,10 @@ pub fn scrub_visible_assistant_text(text: &str) -> String {
         return String::new();
     }
     let scrubbed = scrub_blocked_harness_instruction(&stripped);
-    scrub_assistant_tool_ids(&scrubbed)
+    let scrubbed = scrub_assistant_tool_ids(&scrubbed);
+    // Untagged reasoning leaks: keep only the clean answer (empty when the
+    // whole block was self-talk). Does not rewrite saved session files.
+    crate::visible_reply::visible_reply_text(&scrubbed)
 }
 
 /// True when a transcript line must not be shown, exported, or History-listed.

@@ -1183,11 +1183,15 @@ struct ThoughtTag {
 }
 
 const HARMONY_ANALYSIS: &str = "<|channel|>analysis<|message|>";
+const HARMONY_ANALYSIS_TO: &str = "<|channel|>analysis to=assistant<|message|>";
+const HARMONY_COMMENTARY: &str = "<|channel|>commentary<|message|>";
+const HARMONY_COMMENTARY_TO: &str = "<|channel|>commentary to=assistant<|message|>";
 const HARMONY_FINAL: &str = "<|channel|>final<|message|>";
 /// Harmony's own frame tokens, dropped once a reply is known to be Harmony.
 const HARMONY_FRAME: &[&str] = &[
     HARMONY_FINAL,
-    "<|channel|>commentary<|message|>",
+    HARMONY_COMMENTARY,
+    HARMONY_COMMENTARY_TO,
     "<|start|>assistant",
     "<|end|>",
     "<|return|>",
@@ -1214,9 +1218,21 @@ const THOUGHT_TAGS: &[ThoughtTag] = &[
         nests: true,
     },
     ThoughtTag {
+        open: "<thinking>",
+        close: &["</thinking>"],
+        leading: false,
+        nests: true,
+    },
+    ThoughtTag {
         open: "<thought>",
         close: &["</thought>"],
         leading: true,
+        nests: true,
+    },
+    ThoughtTag {
+        open: "<analysis>",
+        close: &["</analysis>"],
+        leading: false,
         nests: true,
     },
     // Mistral, Ministral, Devstral.
@@ -1239,9 +1255,27 @@ const THOUGHT_TAGS: &[ThoughtTag] = &[
         leading: false,
         nests: false,
     },
-    // gpt-oss.
+    // gpt-oss / Harmony analysis (and commentary as activity, not answer).
     ThoughtTag {
         open: HARMONY_ANALYSIS,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_ANALYSIS_TO,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_COMMENTARY,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_COMMENTARY_TO,
         close: &["<|end|>", HARMONY_FINAL],
         leading: false,
         nests: false,
@@ -1444,7 +1478,10 @@ impl ThinkTagFold {
                     self.say(&mut out, &text);
                     self.hold.drain(..tag.open.len());
                     match tag.open {
-                        HARMONY_ANALYSIS => self.frame = HARMONY_FRAME,
+                        HARMONY_ANALYSIS
+                        | HARMONY_ANALYSIS_TO
+                        | HARMONY_COMMENTARY
+                        | HARMONY_COMMENTARY_TO => self.frame = HARMONY_FRAME,
                         MUSE_SELF => self.frame = MUSE_FRAME,
                         _ => {}
                     }
