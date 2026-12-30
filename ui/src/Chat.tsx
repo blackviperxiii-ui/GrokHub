@@ -1614,7 +1614,8 @@ function ChatInner({
   const [runIn, setRunIn] = useState<string>();
   /** The chat on screen now, read after a reply ends. */
   const openNow = useRef(conversationId);
-  const markPlanDone = useEffectEvent(() => {
+  const markPlanDoneRef = useRef(() => {});
+  markPlanDoneRef.current = () => {
     if (!activePlan || !showChatPlan) return;
     const chat = conversationId;
     setPlanHidden(true);
@@ -1632,7 +1633,10 @@ function ChatInner({
         setPlanMarkError("Couldn't save. Try again.");
       },
     );
-  });
+  };
+  const markPlanDone = useCallback(() => {
+    markPlanDoneRef.current();
+  }, []);
   useLayoutEffect(() => {
     openNow.current = conversationId;
   }, [conversationId]);

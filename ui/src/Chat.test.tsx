@@ -20,7 +20,17 @@ const api = vi.hoisted(() => ({
     Promise.resolve(null),
   ),
   gap: null as (() => void) | null,
-  sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
+  sendChat: vi.fn<
+    (
+      id: string,
+      text: string,
+      mode?: SessionMode,
+      attachments?: string[],
+      untyped?: string[],
+      replyTo?: { messageId: string; text: string } | null,
+      plan?: { planOrigin?: "user" | "nyx"; planTrigger?: string },
+    ) => Promise<string>
+  >(),
   checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
