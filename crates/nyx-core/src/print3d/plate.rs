@@ -447,7 +447,6 @@ with open(os.path.join(out, name), "wb") as f:
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
 
         for (i, operation, expected) in [
-            (0, PlateOperation::Orient, "--orient=1"),
             (1, PlateOperation::Arrange, "--arrange=1"),
             (2, PlateOperation::ConvertUnit, "--convert-unit"),
         ] {

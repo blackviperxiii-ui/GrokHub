@@ -5,7 +5,7 @@ import type { Vec3 } from "./plateApi";
 import type { Footprint } from "./plateLayout";
 import { BandMaterial, type PaintedZone } from "./bandMaterial";
 import { CameraRig, VIEW_FOV, type CameraScene, type ViewName } from "./viewportCamera";
-import { BuildVolume, clickedFaceNormal, Controls, placeModel, PRESETS, type ModelPose } from "./ViewportScene";
+import { FaceHighlight, BuildVolume, clickedFaceNormal, Controls, placeModel, PRESETS, type ModelPose } from "./ViewportScene";
 import { K2_PLUS_VOLUME_MM, type BuildVolume as PrinterVolume } from "./volume";
 
 export interface SceneItem {
@@ -17,6 +17,7 @@ export interface SceneItem {
   outside: boolean;
   /** Colors by height over `color`, from the bed up. */
   zones?: PaintedZone[];
+  highlight?: Vec3;
 }
 
 function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
@@ -69,13 +70,14 @@ function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
           onGrab(item.id, event);
         }}
       />
+      {item.highlight && <FaceHighlight placed={placed} direction={item.highlight} />}
       {(selected || outside) && <primitive object={outline} raycast={() => null} />}
     </>
   );
 }
 
 /** Every model on the plate, on the Z-up bed. */
-export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag, children }: {
+export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag, decorative, children }: {
   items: SceneItem[];
   volume: PrinterVolume;
   selected: number | null;
@@ -83,6 +85,7 @@ export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag, 
   onFace?: (id: number, normal: Vec3) => void;
   onDrag?: (id: number, dx: number, dy: number) => void;
   /** Tools that float over the plate, beside the camera views. */
+  decorative?: boolean;
   children?: ReactNode;
 }) {
   const rig = useRef<CameraRig>(null);
@@ -176,7 +179,7 @@ export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag, 
         </div>
       </div>
       <p className="print-lab-stage-hint">
-        {onFace ? "Click a face to lay it on the bed" : onDrag ? "Drag a model to move it • Drag the bed to orbit" : "Click a model to select it • Drag to orbit"} • Scroll or Ctrl + scroll to zoom
+        {decorative ? "Click a face to keep it up" : onFace ? "Click a face to lay it on the bed" : onDrag ? "Drag a model to move it • Drag the bed to orbit" : "Click a model to select it • Drag to orbit"} • Scroll or Ctrl + scroll to zoom
       </p>
     </div>
   );

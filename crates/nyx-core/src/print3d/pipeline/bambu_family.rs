@@ -103,6 +103,9 @@ fn builds_supports(profiles: &ResolvedProfiles) -> bool {
 
 impl SliceEngine for OrcaSlicer {
     fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+        if job.orient {
+            return Err(invalid(format!("OrcaSlicer {NO_ORIENT}")));
+        }
         let mut repairs = Vec::new();
         let mut inspected = Vec::with_capacity(job.models.len());
         for model in &job.models {
@@ -128,7 +131,6 @@ impl SliceEngine for OrcaSlicer {
             output_dir: Some(dir.join("out")),
             plate: job.plate,
             arrange: Some(job.arranges()),
-            orient: job.orient.then_some(true),
             strict: takes_strict(program) && builds_supports(job.profiles),
             ..SliceRequest::default()
         };
@@ -155,7 +157,7 @@ impl SliceEngine for OrcaSlicer {
             let input = dir.join("job.3mf");
             save(&input, &project.package)?;
             // The models already stand where the prime tower leaves them room.
-            request.arrange = Some(job.orient);
+            request.arrange = Some(false);
             request.datadir = Some(dir.join("data"));
             request.inputs = vec![input];
         } else if single_foreign_3mf {
@@ -163,11 +165,11 @@ impl SliceEngine for OrcaSlicer {
                 Ok(project) => {
                     let input = dir.join("job.3mf");
                     save(&input, &project.package)?;
-                    request.arrange = Some(job.orient);
+                    request.arrange = Some(false);
                     request.datadir = Some(dir.join("data"));
                     request.inputs = vec![input];
                 }
-                Err(err) if job.arrange == Some(true) || job.orient => {
+                Err(err) if job.arrange == Some(true) => {
                     let Some((_, bytes)) = inspected.first().and_then(Option::as_ref) else {
                         return Err(err);
                     };
@@ -251,6 +253,9 @@ const BAMBU_PROJECT: &str = "BambuStudio-02.00.00.00";
 
 impl SliceEngine for BambuStudio {
     fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+        if job.orient {
+            return Err(invalid(format!("Bambu Studio {NO_ORIENT}")));
+        }
         let mut repairs = Vec::new();
         for model in job.models.iter().filter(|m| m.is_3mf()) {
             let bytes = fs::read(&model.path).map_err(|e| invalid(e.to_string()))?;
@@ -308,11 +313,7 @@ impl SliceEngine for BambuStudio {
             save(&path, &data)?;
             files.push(path.to_string_lossy().into_owned());
         }
-        let place: &[&str] = if job.orient {
-            &["--orient=1", "--arrange=1"]
-        } else {
-            &["--arrange=0"]
-        };
+        let place: &[&str] = &["--arrange=0"];
         let mut args = args(&["--slice", &job.plate.to_string()]);
         args.extend(place.iter().map(OsString::from));
         // The project's version is a fixed one, which may be ahead of a build.
