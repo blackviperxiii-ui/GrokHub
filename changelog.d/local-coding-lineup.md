@@ -1,0 +1,1 @@
+- Local AI: the lineup can include a dedicated coding model picked for your hardware (Qwen3-Coder, Qwen2.5-Coder, Devstral and more). Code tasks switch to it on their own, offline too. Turn it on in Settings → Local AI.
