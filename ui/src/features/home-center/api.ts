@@ -29,6 +29,9 @@ export interface AttentionItem {
   severity: "high" | "normal" | string;
   targetView: string;
   targetId: string | null;
+  /** The Print Lab name a printer alert's controls go to. Missing when Print Lab
+   * can't reach that printer, and on snapshots cached by older versions. */
+  controlPrinter?: string | null;
   createdAtMs: number | null;
   actions: ItemAction[];
 }

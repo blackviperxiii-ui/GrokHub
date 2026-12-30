@@ -133,6 +133,32 @@
   flex-wrap: wrap;
 }
 
+.home-pill-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* What a one-click action did, on its own line under the row. */
+.home-attention-status {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  padding-left: 22px;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.home-attention-status > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.home-attention-status.failed {
+  color: var(--danger-text);
+}
+
 .home-pill-btn {
   padding: 4px 10px;
   min-height: 28px;

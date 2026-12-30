@@ -1,21 +1,22 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { useModalFocus } from "../../ui";
-import type { ConfirmSpec } from "./triage";
+import type { ActionOutcome, ConfirmSpec } from "./triage";
 
-type Phase = "idle" | "running" | "confirmed" | "error";
+type Phase = "idle" | "running" | "done" | "error";
 
 export function ConfirmActionSheet({
   spec,
   onClose,
-  onConfirmed,
+  onDone,
 }: {
   spec: ConfirmSpec;
   onClose: () => void;
-  onConfirmed: (message: string) => void;
+  onDone: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>("idle");
-  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<ActionOutcome | null>(null);
   const titleId = useId();
   const descId = useId();
   const boxRef = useRef<HTMLDivElement>(null);
@@ -29,7 +30,7 @@ export function ConfirmActionSheet({
   }, []);
 
   useEffect(() => {
-    if (phase === "confirmed") {
+    if (phase === "done") {
       doneRef.current?.focus();
     }
   }, [phase]);
@@ -45,16 +46,15 @@ export function ConfirmActionSheet({
   }, [phase, onClose]);
 
   async function runAction() {
-    if (phase === "running" || phase === "confirmed") return;
+    if (phase === "running" || phase === "done") return;
     setPhase("running");
-    setMessage(null);
+    setError(null);
     try {
-      const done = await spec.run();
-      setMessage(done);
-      setPhase("confirmed");
-      onConfirmed(done);
+      setOutcome(await spec.run());
+      setPhase("done");
+      onDone();
     } catch (err) {
-      setMessage(errorText(err, "Action did not go through. Try again."));
+      setError(errorText(err, "Action did not go through. Try again."));
       setPhase("error");
     }
   }
@@ -75,18 +75,18 @@ export function ConfirmActionSheet({
         aria-describedby={descId}
         onClick={(event) => event.stopPropagation()}
       >
-        <h2 id={titleId}>{phase === "confirmed" ? "Confirmed" : spec.title}</h2>
+        <h2 id={titleId}>{outcome?.heading ?? spec.title}</h2>
         <p className="home-confirm-summary">{spec.summary}</p>
         <p id={descId} className="note">
-          {phase === "confirmed" ? message : spec.consequence}
+          {outcome?.message ?? spec.consequence}
         </p>
-        {phase === "error" && message && (
+        {phase === "error" && error && (
           <p className="note status--error" role="alert">
-            {message}
+            {error}
           </p>
         )}
         <div className="card-buttons">
-          {phase === "confirmed" ? (
+          {phase === "done" ? (
             <button ref={doneRef} type="button" onClick={onClose}>
               Done
             </button>
@@ -98,7 +98,7 @@ export function ConfirmActionSheet({
                 disabled={phase === "running"}
                 onClick={() => void runAction()}
               >
-                {phase === "running" ? "Working…" : spec.confirmLabel}
+                {phase === "running" ? "Working…" : phase === "error" ? (spec.retryLabel ?? spec.confirmLabel) : spec.confirmLabel}
               </button>
               <button
                 ref={cancelRef}

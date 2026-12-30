@@ -41,6 +41,13 @@ export function approvePrinterControl(id: string): Promise<{ confirmed: boolean 
   return call<{ confirmed: boolean }>("printer_control_approve", { id });
 }
 
+/** What the printer said back, in plain words. */
+export function controlResultText(printer: string, control: string, confirmed: boolean): string {
+  return confirmed
+    ? `${printer} confirmed: ${control}.`
+    : `${control} was sent, but ${printer} hasn't confirmed it. Check the printer before sending another control.`;
+}
+
 export function discardPrinterControl(id: string): Promise<void> {
   return call<void>("printer_control_discard", { id });
 }

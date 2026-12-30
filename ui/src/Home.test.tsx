@@ -176,7 +176,7 @@ const PAGE: HomePage = {
 };
 
 function routes() {
-  return { onOpen: vi.fn(), onOpenChat: vi.fn(), onAsk: vi.fn(), onAskNow: vi.fn(), onSettings: vi.fn() };
+  return { onOpen: vi.fn(), onOpenChat: vi.fn(), onAsk: vi.fn(), onAskNow: vi.fn(), onResumeRun: vi.fn(), onSettings: vi.fn() };
 }
 
 const tile = (name: string) => screen.getByRole("gridcell", { name });

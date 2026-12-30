@@ -4,13 +4,23 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActivityItem } from "../../activity";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
-import type { HomeCenterSnapshot } from "./api";
+import type { AttentionItem, HomeCenterSnapshot } from "./api";
 
 const mocks = vi.hoisted(() => ({
   answerInbox: vi.fn<() => Promise<string>>(() => Promise.resolve("ok")),
   pulseAct: vi.fn<() => Promise<Record<string, never>>>(() => Promise.resolve({})),
-  workboardResume: vi.fn<() => Promise<Record<string, never>>>(() => Promise.resolve({})),
+  workboardResume: vi.fn<
+    (id: string, chat: string) => Promise<{ conversationId: string; prompt: string; background: boolean }>
+  >(),
+  call: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(),
   dismissHomeOpenLoop: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
+}));
+
+vi.mock("../../Chat", () => ({ newConversationId: () => "shell-new" }));
+
+vi.mock("../../transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../transport")>()),
+  call: mocks.call,
 }));
 
 vi.mock("../../api", () => ({
@@ -28,7 +38,7 @@ vi.mock("./api", async (importOriginal) => {
 });
 
 import { HomeCommandCenter } from "./HomeCommandCenter";
-import { UNDO_TOAST_MS } from "./triage";
+import { isConfirmAction, UNDO_TOAST_MS } from "./triage";
 
 function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): HomeCenterSnapshot {
   return {
@@ -72,7 +82,7 @@ function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): Hom
             actions: [
               { id: "open_print_lab", label: "Open Print Lab", kind: "nav", risk: "low" },
               { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
-              { id: "printer_pause", label: "Pause print", kind: "printerControl", risk: "confirm" },
+              { id: "printer_pause", label: "Pause print", kind: "printerControl", risk: "low" },
             ],
           },
           {
@@ -86,7 +96,7 @@ function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): Hom
             createdAtMs: 1_750_000_000_000,
             actions: [
               { id: "review", label: "Review", kind: "open", risk: "low" },
-              { id: "resume", label: "Resume run", kind: "resume", risk: "confirm" },
+              { id: "resume", label: "Resume run", kind: "resume", risk: "low" },
             ],
           },
           {
@@ -126,7 +136,7 @@ function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): Hom
             targetView: "chat",
             targetId: "chat-3",
             createdAtMs: null,
-            actions: [{ id: "open_chat", label: "Open in chat", kind: "openChat", risk: "confirm" }],
+            actions: [{ id: "open_chat", label: "Open in chat", kind: "openChat", risk: "low" }],
           },
         ],
       },
@@ -339,6 +349,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={onDeepLink}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -407,6 +418,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -431,6 +443,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -465,6 +478,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={onReload}
       />,
     );
@@ -491,6 +505,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -621,7 +636,7 @@ describe("HomeCommandCenter", () => {
     expect(mocks.pulseAct.mock.calls).toEqual([["i-1", "snooze"]]);
   });
 
-  it("opens consequence-labeled confirmation sheet for approve & printer actions without optimistic success", async () => {
+  it("opens consequence-labeled confirmation sheet for approve without optimistic success", async () => {
     const user = userEvent.setup();
     let resolveAllow!: (value: string) => void;
     mocks.answerInbox.mockImplementationOnce(
@@ -640,6 +655,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -674,51 +690,300 @@ describe("HomeCommandCenter", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
-  it("confirms physical printer actions via onAskNow and shows inline alert on confirm failure", async () => {
-    const user = userEvent.setup();
-    const onAskNow = vi.fn();
-    mocks.workboardResume.mockRejectedValueOnce(new Error("Runner busy"));
+  describe("one-click and printer actions", () => {
+    const TELEMETRY = {
+      name: "Bench",
+      reachable: true,
+      error: null as string | null,
+      state: "printing" as string | null,
+      file: "gear.gcode" as string | null,
+    };
+    let telemetry = TELEMETRY;
+    let tier = 1;
+    let approve: () => Promise<{ confirmed: boolean }>;
 
-    render(
-      <HomeCommandCenter
-        snapshot={sampleSnapshot()}
-        refreshing={false}
-        activity={[]}
-        remote={false}
-        printLab={true}
-        onDeepLink={vi.fn()}
-        onAskNow={onAskNow}
-        onReload={vi.fn()}
-      />,
-    );
-
-    const attention = screen.getByRole("region", { name: "Needs attention" });
-
-    // Physical printer pause requires confirmation sheet with consequence-labeled buttons.
-    const printerRow = within(attention).getByText("K2 Plus filament runout").closest("li")!;
-    await user.click(within(printerRow).getByRole("button", { name: "Pause print" }));
-    let dialog = screen.getByRole("alertdialog");
-    expect(within(dialog).queryByRole("button", { name: /^yes$/i })).toBeNull();
-    expect(within(dialog).queryByRole("button", { name: /^no$/i })).toBeNull();
-    expect(within(dialog).getByRole("button", { name: "Keep printing" })).toBeInTheDocument();
-    expect(onAskNow).not.toHaveBeenCalled();
-
-    await user.click(within(dialog).getByRole("button", { name: "Pause print on printer" }));
-    expect(onAskNow).toHaveBeenCalledWith("Pause the current print job on k2-plus.");
-    await waitFor(() => expect(within(dialog).getByText("Confirmed")).toBeInTheDocument());
-    await user.click(within(dialog).getByRole("button", { name: "Done" }));
-
-    // Failed resume keeps the sheet open with role="alert" and does not remove the item.
-    const wbRow = within(attention).getByText("Deploy check paused").closest("li")!;
-    await user.click(within(wbRow).getByRole("button", { name: "Resume run" }));
-    dialog = screen.getByRole("alertdialog");
-    await user.click(within(dialog).getByRole("button", { name: "Resume paused run" }));
-    await waitFor(() => {
-      expect(within(dialog).getByRole("alert")).toHaveTextContent("Runner busy");
+    beforeEach(() => {
+      telemetry = TELEMETRY;
+      tier = 1;
+      approve = () => Promise.resolve({ confirmed: true });
+      mocks.call.mockReset().mockImplementation((command, args) => {
+        if (command === "print_lab_telemetry") return Promise.resolve(telemetry);
+        if (command === "printer_control_prepare") {
+          const { control } = (args as { request: { control: { kind: string } } }).request;
+          return Promise.resolve({
+            id: "card-1",
+            tier: control.kind === "cancel" ? 2 : tier,
+            printer: "Bench",
+            address: "192.168.1.50",
+            title: "",
+            details: [],
+            confirm: `${control.kind[0]!.toUpperCase()}${control.kind.slice(1)} print`,
+          });
+        }
+        if (command === "printer_control_approve") return approve();
+        return Promise.resolve(undefined);
+      });
     });
-    expect(within(attention).getByText("Deploy check paused")).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Keep paused" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    const LIVE: HomeCenterSnapshot["payload"]["live"] = {
+      ...emptySnapshot().payload.live,
+      printers: [
+        {
+          name: "Bench",
+          link: "192.168.1.50",
+          lan: true,
+          k2Plus: false,
+          reachable: true,
+          active: true,
+          state: "printing",
+          file: "gear.gcode",
+          progressPct: 42,
+          etaSecs: 900,
+          layer: null,
+          layers: null,
+          error: null,
+          targetView: "print-lab",
+        },
+      ],
+    };
+
+    const act3 = (id: string, label: string, kind: string, risk: string) => ({ id, label, kind, risk });
+    const item = (over: Partial<AttentionItem>): AttentionItem => ({
+      id: "printer_alert:card-p1",
+      source: "printer_alert",
+      title: "Bench print alert",
+      detail: "42%",
+      severity: "normal",
+      targetView: "print-lab",
+      targetId: "192.168.1.50:7125",
+      controlPrinter: "Bench",
+      createdAtMs: null,
+      actions: [
+        act3("open_print_lab", "Open Print Lab", "nav", "low"),
+        act3("printer_pause", "Pause print", "printerControl", "low"),
+        act3("printer_resume", "Resume print", "printerControl", "low"),
+        act3("printer_cancel", "Cancel print", "printerControl", "confirm"),
+      ],
+      ...over,
+    });
+
+    function show(attention: AttentionItem, printLab = true) {
+      const on = { deepLink: vi.fn(), askNow: vi.fn(), resumeRun: vi.fn(), reload: vi.fn() };
+      const base = emptySnapshot();
+      render(
+        <HomeCommandCenter
+          snapshot={{
+            ...base,
+            payload: {
+              ...base.payload,
+              needsAttention: { ...base.payload.needsAttention, total: 1, items: [attention] },
+              live: LIVE,
+            },
+          }}
+          refreshing={false}
+          activity={[]}
+          remote={false}
+          printLab={printLab}
+          onDeepLink={on.deepLink}
+          onAskNow={on.askNow}
+          onResumeRun={on.resumeRun}
+          onReload={on.reload}
+        />,
+      );
+      return on;
+    }
+    const row = () => within(screen.getByRole("region", { name: "Needs attention" })).getByRole("listitem");
+    const press = (name: string) => userEvent.click(within(row()).getByRole("button", { name }));
+    const commands = () => mocks.call.mock.calls.map(([command]) => command);
+
+    it.each([
+      ["Pause print", "pause", "printing"],
+      ["Resume print", "resume", "paused"],
+    ])("%s sends the control to the printer on one click", async (label, kind, state) => {
+      telemetry = { ...TELEMETRY, state };
+      const on = show(item({}));
+      await press(label);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(
+        await within(row()).findByText(`Bench confirmed: ${label}.`),
+      ).toHaveAttribute("role", "status");
+      expect(mocks.call.mock.calls).toEqual([
+        ["print_lab_telemetry", { name: "Bench" }],
+        [
+          "printer_control_prepare",
+          { request: { printer: "Bench", control: { kind }, state, file: "gear.gcode" } },
+        ],
+        ["printer_control_approve", { id: "card-1" }],
+      ]);
+      expect(on.askNow).not.toHaveBeenCalled();
+      expect(on.reload).toHaveBeenCalledTimes(1);
+    });
+
+    it("stays one click on a snapshot an older version cached as confirm", async () => {
+      show(item({ actions: [act3("printer_pause", "Pause print", "printerControl", "confirm")] }));
+      await press("Pause print");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(await within(row()).findByText("Bench confirmed: Pause print.")).toBeInTheDocument();
+    });
+
+    it("sends one control for a double click", async () => {
+      let finish!: (result: { confirmed: boolean }) => void;
+      approve = () => new Promise((resolve) => (finish = resolve));
+      show(item({}));
+      await press("Pause print");
+      expect(within(row()).getByText("Pausing the print…")).toBeInTheDocument();
+      await press("Pause print");
+      await press("Cancel print");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(commands().filter((c) => c === "printer_control_approve")).toHaveLength(1);
+      await act(async () => finish({ confirmed: false }));
+      expect(within(row()).getByText(/hasn't confirmed it/)).toBeInTheDocument();
+    });
+
+    it("shows a printer's refusal on the row, and Try again sends it again", async () => {
+      approve = () => Promise.reject(new Error("It did not run: the printer said no"));
+      const on = show(item({}));
+      await press("Pause print");
+      expect(await within(row()).findByRole("alert")).toHaveTextContent("It did not run: the printer said no");
+      expect(on.reload).not.toHaveBeenCalled();
+
+      approve = () => Promise.resolve({ confirmed: true });
+      await press("Try again");
+      expect(await within(row()).findByText("Bench confirmed: Pause print.")).toBeInTheDocument();
+      expect(within(row()).queryByRole("alert")).toBeNull();
+    });
+
+    it("says an offline printer isn't answering and sends nothing", async () => {
+      telemetry = { ...TELEMETRY, reachable: false, error: "os error 113", state: null, file: null };
+      show(item({}));
+      await press("Pause print");
+      expect(await within(row()).findByRole("alert")).toHaveTextContent(
+        "Nothing was sent: Bench isn't answering. Check that it's on and connected to your network.",
+      );
+      expect(commands()).toEqual(["print_lab_telemetry"]);
+    });
+
+    it("never approves a one-click control the backend wants confirmed", async () => {
+      tier = 2;
+      show(item({}));
+      await press("Pause print");
+      expect(await within(row()).findByRole("alert")).toHaveTextContent("Nothing was sent");
+      expect(commands()).toEqual(["print_lab_telemetry", "printer_control_prepare", "printer_control_discard"]);
+    });
+
+    it("Cancel print asks once, then says Confirmed only after the printer does", async () => {
+      approve = () => Promise.reject(new Error("It did not run: the printer said no"));
+      const on = show(item({}));
+      await press("Cancel print");
+      const dialog = screen.getByRole("alertdialog");
+      expect(within(dialog).getByText(/Bench stops gear\.gcode for good/)).toBeInTheDocument();
+      expect(mocks.call).not.toHaveBeenCalled();
+
+      await userEvent.click(within(dialog).getByRole("button", { name: "Cancel print job" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("the printer said no");
+      expect(within(dialog).queryByText("Confirmed")).toBeNull();
+
+      approve = () => Promise.resolve({ confirmed: true });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+      expect(await within(dialog).findByRole("heading", { name: "Confirmed" })).toBeInTheDocument();
+      expect(within(dialog).getByText("Bench confirmed: Cancel print.")).toBeInTheDocument();
+      expect(mocks.call).toHaveBeenCalledWith("printer_control_prepare", {
+        request: { printer: "Bench", control: { kind: "cancel" }, state: "printing", file: "gear.gcode" },
+      });
+      expect(on.askNow).not.toHaveBeenCalled();
+    });
+
+    it("doesn't say Confirmed for a cancel the printer hasn't confirmed", async () => {
+      approve = () => Promise.resolve({ confirmed: false });
+      show(item({}));
+      await press("Cancel print");
+      await userEvent.click(screen.getByRole("button", { name: "Cancel print job" }));
+      expect(await screen.findByRole("heading", { name: "Sent, not confirmed yet" })).toBeInTheDocument();
+    });
+
+    it("never cancels a different print from the one the sheet named", async () => {
+      telemetry = { ...TELEMETRY, file: "other.gcode" };
+      show(item({}));
+      await press("Cancel print");
+      await userEvent.click(screen.getByRole("button", { name: "Cancel print job" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Bench is no longer printing gear.gcode");
+      expect(commands()).toEqual(["print_lab_telemetry"]);
+    });
+
+    it.each([
+      ["the printer has no direct control", null, true],
+      ["Print Lab is off", "Bench", false],
+    ])("asks in Chat when %s", async (_why, controlPrinter, printLab) => {
+      const on = show(item({ controlPrinter }), printLab);
+      await press("Pause print");
+      expect(on.askNow).toHaveBeenCalledWith("Pause the current print job on 192.168.1.50:7125.");
+      expect(await within(row()).findByText(/Nothing has gone to the printer yet/)).toBeInTheDocument();
+
+      await press("Cancel print");
+      await userEvent.click(screen.getByRole("button", { name: "Ask in Chat to cancel" }));
+      expect(on.askNow).toHaveBeenLastCalledWith("Cancel the current print job on 192.168.1.50:7125.");
+      expect(await screen.findByRole("heading", { name: "Asked in Chat" })).toBeInTheDocument();
+      expect(mocks.call).not.toHaveBeenCalled();
+    });
+
+    it("Open in chat opens a hard permission's chat on one click and answers nothing", async () => {
+      const on = show(
+        item({
+          id: "decision_inbox:dec-2",
+          source: "decision_inbox",
+          targetView: "chat",
+          targetId: "chat-3",
+          actions: [act3("open_chat", "Open in chat", "openChat", "confirm")],
+        }),
+      );
+      await press("Open in chat");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(on.deepLink).toHaveBeenCalledWith({ tab: "chat", entityId: "chat-3", action: "open" });
+      expect(mocks.answerInbox).not.toHaveBeenCalled();
+    });
+
+    const RUN = item({
+      id: "workboard:wb-1",
+      source: "workboard",
+      targetView: "workboard",
+      targetId: "wb-1",
+      actions: [act3("resume", "Resume run", "resume", "low")],
+    });
+
+    it("Resume run sends the run's prompt in its chat on one click", async () => {
+      mocks.workboardResume.mockResolvedValueOnce({
+        conversationId: "shell-run",
+        prompt: "Pick up where you left off.",
+        background: false,
+      });
+      const on = show(RUN);
+      await press("Resume run");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await waitFor(() =>
+        expect(on.resumeRun).toHaveBeenCalledWith({
+          conversationId: "shell-run",
+          prompt: "Pick up where you left off.",
+        }),
+      );
+      // A run with no chat in this app needs a new one to resume in.
+      expect(mocks.workboardResume).toHaveBeenCalledWith("wb-1", expect.stringMatching(/^shell-/));
+    });
+
+    it("Resume run stays on Home for a background run, and shows a failure with Try again", async () => {
+      mocks.workboardResume
+        .mockRejectedValueOnce(new Error("Runner busy"))
+        .mockResolvedValueOnce({ conversationId: "", prompt: "", background: true });
+      const on = show(RUN);
+      await press("Resume run");
+      expect(await within(row()).findByRole("alert")).toHaveTextContent("Runner busy");
+      await press("Try again");
+      expect(await within(row()).findByText(/Resumed in the background/)).toBeInTheDocument();
+      expect(on.resumeRun).not.toHaveBeenCalled();
+    });
+
+    it.each(["approve", "destructive", "spend", "externalSend"])("%s still asks first", (kind) => {
+      expect(isConfirmAction(act3("x", "Do it", kind, "low"))).toBe(true);
+    });
   });
 
   it("uses aria-labelledby landmarks, ranks shortcuts by frecency with Pin and Reset ranking", async () => {
@@ -742,6 +1007,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={vi.fn()}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );
@@ -794,6 +1060,7 @@ describe("HomeCommandCenter", () => {
           printLab={true}
           onDeepLink={vi.fn()}
           onAskNow={vi.fn()}
+          onResumeRun={vi.fn()}
           onReload={vi.fn()}
         />
       </div>,
@@ -871,6 +1138,7 @@ describe("HomeCommandCenter", () => {
         printLab={true}
         onDeepLink={onDeepLink}
         onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
         onReload={vi.fn()}
       />,
     );

@@ -42,6 +42,7 @@ import {
 import {
   buildConfirmSpec,
   commitLowRiskAttentionAction,
+  directAction,
   formatEta,
   isConfirmAction,
   isNavAction,
@@ -53,6 +54,7 @@ import {
   UNDO_TOAST_MS,
   unmarkSeen,
   type ConfirmSpec,
+  type TriageDeps,
 } from "./triage";
 import { isEditableTarget } from "./useRovingGrid";
 import "./HomeCommandCenter.css";
@@ -75,6 +77,13 @@ const QUICK_ACTION_FRECENCY_IDS: Record<string, { id: string; kind: ShortcutKind
   open_automations: { id: "view:automations", kind: "view" },
 };
 
+/** How a row's one-click action is going, shown under the row. */
+interface RowStatus {
+  phase: "working" | "done" | "error";
+  text: string;
+  action: ItemAction;
+}
+
 interface PendingCommit {
   timer: ReturnType<typeof setTimeout>;
   commit: () => Promise<void>;
@@ -89,6 +98,8 @@ export interface HomeCommandCenterProps {
   printLab: boolean;
   onDeepLink: (link: HomeDeepLink) => void;
   onAskNow: (text: string) => void;
+  /** Sends a resumed run's prompt in its chat. */
+  onResumeRun: TriageDeps["onResumeRun"];
   onReload: () => void;
   /** Optional host toast bridge (App.tsx wires this into global ToastStack). */
   onUndoToast?: (message: string, onUndo: () => void, durationMs: number) => void;
@@ -147,6 +158,7 @@ export function HomeCommandCenter({
   printLab,
   onDeepLink,
   onAskNow,
+  onResumeRun,
   onReload,
   onUndoToast,
   onErrorToast,
@@ -163,10 +175,12 @@ export function HomeCommandCenter({
   const [seenKeys, setSeenKeys] = useState<Set<string>>(() => readSeen());
   const [frecencyStore, setFrecencyStore] = useState<FrecencyStore>(() => loadFrecencyStore());
   const [confirmSpec, setConfirmSpec] = useState<ConfirmSpec | null>(null);
+  const [rowStatus, setRowStatus] = useState<Record<string, RowStatus>>({});
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
 
   const localUndoRef = useRef<Map<string, () => void>>(new Map());
   const pendingCommitsRef = useRef<Map<string, PendingCommit>>(new Map());
+  const busyRowsRef = useRef<Set<string>>(new Set());
   const seqRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -290,10 +304,39 @@ export function HomeCommandCenter({
     [onReload, showError, showUndo],
   );
 
+  const livePrinters = snapshot?.payload.live.printers;
+
   const handleAttentionAction = useCallback(
     (item: AttentionItem, action: ItemAction) => {
+      // One thing at a time for each row: the last click is still on its way.
+      if (busyRowsRef.current.has(item.id)) return;
+      const deps: TriageDeps = {
+        onAskNow,
+        onDeepLink,
+        onResumeRun,
+        printLab,
+        printers: livePrinters ?? [],
+      };
       if (isConfirmAction(action)) {
-        setConfirmSpec(buildConfirmSpec(item, action, { onAskNow, onDeepLink }));
+        setConfirmSpec(buildConfirmSpec(item, action, deps));
+        return;
+      }
+      const direct = directAction(item, action, deps);
+      if (direct) {
+        const show = (phase: RowStatus["phase"], text: string) =>
+          setRowStatus((cur) => ({ ...cur, [item.id]: { phase, text, action } }));
+        busyRowsRef.current.add(item.id);
+        show("working", direct.working);
+        void direct
+          .run()
+          .then(
+            (outcome) => {
+              show("done", outcome.message);
+              onReload();
+            },
+            (err) => show("error", errorText(err, "That didn't go through.")),
+          )
+          .finally(() => busyRowsRef.current.delete(item.id));
         return;
       }
       if (isNavAction(action)) {
@@ -327,7 +370,16 @@ export function HomeCommandCenter({
         },
       );
     },
-    [onAskNow, onDeepLink, openTrackedLink, scheduleReversible],
+    [
+      livePrinters,
+      onAskNow,
+      onDeepLink,
+      onReload,
+      onResumeRun,
+      openTrackedLink,
+      printLab,
+      scheduleReversible,
+    ],
   );
 
   /** Clears items from What's new right away; Pulse is never told. */
@@ -648,6 +700,7 @@ export function HomeCommandCenter({
                 {visibleAttention.map((item) => {
                   const jumpLink = attentionDeepLink(item);
                   const actions = visibleAttentionActions(item, jumpLink !== null);
+                  const status = rowStatus[item.id];
                   const text = (
                     <>
                       <span className="home-attention-title">{item.title}</span>
@@ -682,6 +735,7 @@ export function HomeCommandCenter({
                             key={action.id}
                             type="button"
                             data-triage-action={actionIdx}
+                            aria-disabled={status?.phase === "working" || undefined}
                             className={`home-pill-btn${isConfirmAction(action) ? " confirm" : ""}`}
                             onClick={() => handleAttentionAction(item, action)}
                           >
@@ -689,6 +743,22 @@ export function HomeCommandCenter({
                           </button>
                         ))}
                       </div>
+                      {status && (
+                        <div className={`home-attention-status${status.phase === "error" ? " failed" : ""}`}>
+                          <span role={status.phase === "error" ? "alert" : "status"}>
+                            {status.text}
+                          </span>
+                          {status.phase === "error" && (
+                            <button
+                              type="button"
+                              className="home-pill-btn"
+                              onClick={() => handleAttentionAction(item, status.action)}
+                            >
+                              Try again
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </li>
                   );
                 })}
@@ -917,7 +987,7 @@ export function HomeCommandCenter({
         <ConfirmActionSheet
           spec={confirmSpec}
           onClose={() => setConfirmSpec(null)}
-          onConfirmed={() => onReload()}
+          onDone={onReload}
         />
       )}
 

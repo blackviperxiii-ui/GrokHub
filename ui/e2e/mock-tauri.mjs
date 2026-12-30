@@ -225,7 +225,7 @@ const HOME_CENTER = {
           targetView: "chat",
           targetId: "shot-chat",
           createdAtMs: 1_750_000_000_000,
-          actions: [{ id: "resume", label: "Resume run", kind: "resume", risk: "confirm" }],
+          actions: [{ id: "resume", label: "Resume run", kind: "resume", risk: "low" }],
         },
       ],
     },

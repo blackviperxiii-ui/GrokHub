@@ -68,6 +68,8 @@ export interface HomeRoutes {
   onAsk: (text: string) => void;
   /** Runs a complete action prompt through Chat immediately. */
   onAskNow: (text: string) => void;
+  /** Sends a resumed run's prompt in its chat and opens it. */
+  onResumeRun: (run: { conversationId: string; prompt: string }) => void;
   onSettings: (section: Section, failure?: string) => void;
   /** Opens Phone and chat apps inside Connectors. */
   onOpenChannels?: () => void;
@@ -987,6 +989,7 @@ export function Home({
           printLab={printLab}
           onDeepLink={(link) => openLink(go, link)}
           onAskNow={go.onAskNow}
+          onResumeRun={go.onResumeRun}
           onReload={reload}
           onUndoToast={onUndoToast}
           onErrorToast={onErrorToast}
