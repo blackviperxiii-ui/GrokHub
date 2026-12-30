@@ -3,6 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QuickChips, type StripChip } from "../../Chips";
+import stylesCss from "../../styles.css?raw";
+import homeCss from "../home-center/HomeCommandCenter.css?raw";
+import chipCss from "./composer-chips.css?raw";
 
 /** jsdom has no layout, so these stand in for the browser's widths: 8px a
  * letter, a 40px frame and ×, and labels that stop at 16rem. */
@@ -172,7 +175,6 @@ describe("quick chips in the composer", () => {
     size.toolbar = ROOM_1;
     render(<Composer />);
     await userEvent.click(more(2));
-    await userEvent.tab();
     expect(button("Bravo chip abcd")).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
@@ -180,6 +182,24 @@ describe("quick chips in the composer", () => {
     await userEvent.click(more(2));
     await userEvent.click(screen.getByLabelText("Message"));
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
+  });
+
+  it("moves focus to the first overflow chip on open, then ArrowDown/Up/Home/End through the list", async () => {
+    size.toolbar = ROOM_1;
+    render(<Composer start={[...THREE, { id: "d", label: "Delta chip abc" }]} />);
+    await userEvent.click(more(3));
+    const list = screen.getByRole("group", { name: "More suggestions" });
+    expect(within(list).getByRole("button", { name: "Bravo chip abcd" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(button("Hide Bravo chip abcd")).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(button("Charlie chips")).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(button("Hide Delta chip abc")).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(button("Bravo chip abcd")).toHaveFocus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(button("Bravo chip abcd")).toHaveFocus();
   });
 
   it("dismissing from the list keeps it open and focused until it is empty", async () => {
@@ -196,6 +216,31 @@ describe("quick chips in the composer", () => {
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
     expect(inline()).toEqual(["a"]);
     expect(button("Alpha chip ab")).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("dismissing the last overflow chip never drops focus to document.body", async () => {
+    size.toolbar = ROOM_1;
+    render(<Composer />);
+    await userEvent.click(more(2));
+    expect(button("Bravo chip abcd")).toHaveFocus();
+    await userEvent.click(button("Hide Bravo chip abcd"));
+    expect(button("Charlie chips")).toHaveFocus();
+    await userEvent.click(button("Hide Charlie chips"));
+    expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(button("Alpha chip ab")).toHaveFocus();
+  });
+
+  it("keeps 2px red :focus-visible rings on quick chips and Home pills", () => {
+    const styles = stylesCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const home = homeCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const chips = chipCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(styles).toMatch(/\.quick-chip-item:has\(:focus-visible\)\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(home).toMatch(/\.home-pill-btn:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(home).not.toMatch(/\.home-pill-btn:focus-visible\s*\{[^}]*outline:\s*none/);
+    expect(home).toMatch(/\.home-quick-chip:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(chips).toMatch(/\.composer-chip-list \.quick-chip-item:has\(:focus-visible\)\s*\{[^}]*outline-offset:\s*-2px/);
   });
 
   it("dismissing by key moves the focus to the next chip, then the one before, then the box", async () => {

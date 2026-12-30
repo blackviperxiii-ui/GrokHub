@@ -1,0 +1,1 @@
+- Keyboard focus shows a 2px red ring on Memory Map nodes, quick chips, and Home pills, and the composer +N chip list moves focus with the arrow keys.
