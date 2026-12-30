@@ -121,7 +121,7 @@ lockfile in step, and `bump --check` fails if they drift.
   `tauri-driver` has no macOS backend, so macOS only builds.
 
 Build locally (Linux needs `libwebkit2gtk-4.1-dev`,
-`libayatana-appindicator3-dev` and `librsvg2-dev`):
+`libayatana-appindicator3-dev`, `librsvg2-dev` and `libasound2-dev`):
 
 ```sh
 node scripts/stage-hub-sidecar.mjs          # Windows and macOS: builds grokhub-hub and stages it as the sidecar

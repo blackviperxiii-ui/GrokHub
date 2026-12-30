@@ -159,6 +159,10 @@ pub struct PrinterStatus {
     pub message: Option<String>,
     /// Relative or absolute webcam snapshot path when the API exposes one.
     pub camera_path: Option<String>,
+    /// The printer reports that the print was cancelled. It still reads as
+    /// `PrintState::Error`, so a caller that must not treat a cancel as a
+    /// failure checks this.
+    pub cancelled: bool,
 }
 
 impl PrinterStatus {
@@ -405,6 +409,7 @@ pub fn parse_moonraker_status(body: &str) -> Option<PrinterStatus> {
         message,
         // Filled from the printer's own webcam list when a camera is wanted.
         camera_path: None,
+        cancelled: state_raw.to_ascii_lowercase().contains("cancel"),
     })
 }
 
@@ -549,6 +554,7 @@ pub fn parse_octoprint_job(body: &str) -> Option<PrinterStatus> {
         filename,
         message: if text.is_empty() { None } else { Some(text) },
         camera_path: None,
+        cancelled: false,
     })
 }
 
@@ -1053,6 +1059,29 @@ mod tests {
         assert_eq!(
             parse_moonraker_status(MOONRAKER_FILAMENT).unwrap().state,
             PrintState::Filament
+        );
+    }
+
+    #[test]
+    fn moonraker_marks_a_cancelled_print_apart_from_an_error() {
+        let stats = |state: &str| {
+            format!(r#"{{"result":{{"status":{{"print_stats":{{"state":"{state}"}}}}}}}}"#)
+        };
+        let cancelled = parse_moonraker_status(&stats("cancelled")).unwrap();
+        assert_eq!(cancelled.state, PrintState::Error);
+        assert!(cancelled.cancelled);
+        assert!(
+            parse_moonraker_status(&stats("canceled"))
+                .unwrap()
+                .cancelled
+        );
+        let error = parse_moonraker_status(MOONRAKER_ERROR).unwrap();
+        assert_eq!(error.state, PrintState::Error);
+        assert!(!error.cancelled);
+        assert!(
+            !parse_moonraker_status(MOONRAKER_PRINTING)
+                .unwrap()
+                .cancelled
         );
     }
 

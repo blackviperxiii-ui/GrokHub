@@ -46,13 +46,27 @@ describe("ToastStack", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  it("a toast with two buttons hands over the one pressed", async () => {
+    const onAction = vi.fn();
+    const cause = { kind: "draft", label: "Find the cause", text: "Why?" } as const;
+    const log = { kind: "automations", label: "Open Automations" } as const;
+    const notices = pushNotice(NO_NOTICES, "error", "board failed", 0, cause, "Automations", undefined, undefined, {
+      secondary: log,
+    });
+    render(<ToastStack notices={notices} onAction={onAction} />);
+    expect(screen.getByRole("button", { name: "Find the cause" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Open Automations" }));
+    expect(onAction.mock.calls.map(([, action]) => action)).toEqual([log]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("runs Undo from the toast, dismisses it, and the bell entry is spent", async () => {
     const onAction = vi.fn();
     let notices: Notices = pushNotice(NO_NOTICES, "info", "Tidied 3 cards.", 0, undoAction, "Workboard");
     const { rerender } = render(<ToastStack notices={notices} onAction={onAction} />);
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onAction).toHaveBeenCalledTimes(1);
-    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ id: 1, text: "Tidied 3 cards.", action: undoAction }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ id: 1, text: "Tidied 3 cards.", action: undoAction }), undoAction);
     expect(screen.queryByRole("status")).toBeNull();
     notices = spendAction(notices, 1);
     rerender(<ToastStack notices={notices} onAction={onAction} />);

@@ -30,6 +30,8 @@ pub(crate) mod ledger;
 pub(crate) mod library;
 #[path = "print_lab/mesh_jobs.rs"]
 mod mesh_jobs;
+#[path = "print_lab/notice.rs"]
+pub(crate) mod notice;
 #[path = "print_lab/plate.rs"]
 pub(crate) mod plate;
 #[path = "print_lab/resin.rs"]

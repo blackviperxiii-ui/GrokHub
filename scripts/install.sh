@@ -444,10 +444,14 @@ command -v npm >/dev/null 2>&1 || missing+=(npm)
 if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists webkit2gtk-4.1; then
   missing+=(webkit2gtk-4.1)
 fi
+# The optional alert chime links ALSA.
+if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists alsa; then
+  missing+=(alsa)
+fi
 if [[ "${#missing[@]}" -gt 0 ]]; then
   echo "error: the shell needs: ${missing[*]}" >&2
-  echo "  Arch: sudo pacman -S --needed nodejs npm webkit2gtk-4.1" >&2
-  echo "  Debian/Ubuntu: sudo apt-get install nodejs npm libwebkit2gtk-4.1-dev" >&2
+  echo "  Arch: sudo pacman -S --needed nodejs npm webkit2gtk-4.1 alsa-lib" >&2
+  echo "  Debian/Ubuntu: sudo apt-get install nodejs npm libwebkit2gtk-4.1-dev libasound2-dev" >&2
   exit 1
 fi
 

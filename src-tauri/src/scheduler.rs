@@ -51,6 +51,15 @@ pub struct Fired {
     pub result: RunResult,
 }
 
+impl Fired {
+    /// Whether the run is worth a desktop notification. A check that found
+    /// nothing to do is not: a watcher that polls every few minutes would
+    /// raise one each time.
+    pub fn worth_a_notification(&self) -> bool {
+        self.result.stop != DECIDED_NO
+    }
+}
+
 /// Minutes east of UTC, from the window's clock. Until the window reports
 /// (the app may start in the tray), the scheduler uses the OS clock instead.
 static UTC_OFFSET: Mutex<Option<i32>> = Mutex::new(None);
@@ -1155,6 +1164,7 @@ mod tests {
         )
         .expect("tick");
         assert_eq!(yes[0].result.text, "warned");
+        assert!(yes[0].worth_a_notification());
         let no = tick_deciding(
             &dir,
             &at(nine + DAY),
@@ -1173,6 +1183,7 @@ mod tests {
                 delivery: nyx_core::Delivery::NoDestination,
             }
         );
+        assert!(!no[0].worth_a_notification());
         assert_eq!(
             judged,
             vec![

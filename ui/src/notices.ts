@@ -13,6 +13,10 @@ export type NoticeAction =
    * or a Settings section. */
   | { kind: "chat"; label: string; id?: string }
   | { kind: "automations"; label: string }
+  /** Opens Print Lab on its printers, at `printer` when it is named. */
+  | { kind: "printLab"; label: string; printer?: string }
+  | { kind: "workboard"; label: string }
+  | { kind: "pulse"; label: string }
   | { kind: "settings"; label: string; section: "about" | "localAi" }
   /** Puts the cards the Workboard tidy archived back in Todo. */
   | { kind: "undoSweep"; label: string }
@@ -27,6 +31,27 @@ export type NoticeAction =
   /** The free cloud question's Yes and No. */
   | { kind: "freeCloudYes"; label: string }
   | { kind: "freeCloudNo"; label: string };
+
+/** Where a notice shows inside the window. The desktop notification is not
+ * one of these: the desktop sends it itself, and only while the window is
+ * not the one in front (`decide_delivery` in src-tauri/src/os_extras.rs). */
+export type NoticeChannel =
+  /** A toast for a few seconds, never kept in the menu. */
+  | "toast"
+  /** Kept in the menu, never a toast over the page. */
+  | "bell"
+  /** A toast now and an entry in the menu. */
+  | "both";
+
+/** How loudly a notice shows. `critical` stays on screen far longer. */
+export type NoticePriority = "critical" | "high";
+
+/** What a notice may carry beyond its words and first button. */
+export interface NoticeExtras {
+  secondary?: NoticeAction;
+  priority?: NoticePriority;
+  channel?: NoticeChannel;
+}
 
 export interface Notice {
   id: number;
@@ -43,8 +68,17 @@ export interface Notice {
   from?: string;
   /** Optional custom toast lifetime (ms). */
   durationMs?: number;
-  /** Echoes the user's own click (with its Undo): a toast, never kept in the menu. */
-  toastOnly?: boolean;
+  /** A second way on, beside `action`: "Open Automations" next to "Find the cause". */
+  secondary?: NoticeAction;
+  priority?: NoticePriority;
+  /** Set when it isn't the default: see `channelOf`. */
+  channel?: NoticeChannel;
+}
+
+/** The notice's channel. A Yes / No notice waits in the menu; the rest show
+ * as a toast and stay in the menu, unless the notice says otherwise. */
+export function channelOf(notice: Notice): NoticeChannel {
+  return notice.channel ?? (notice.decline ? "bell" : "both");
 }
 
 export interface Notices {
@@ -69,7 +103,7 @@ function sameAction(a?: NoticeAction, b?: NoticeAction): boolean {
 function capped(items: Notice[]): Notice[] {
   let toasts = 0;
   let kept = 0;
-  return items.filter((n) => (n.toastOnly ? ++toasts <= TOAST_ONLY_CAP : ++kept <= NOTICE_CAP));
+  return items.filter((n) => (channelOf(n) === "toast" ? ++toasts <= TOAST_ONLY_CAP : ++kept <= NOTICE_CAP));
 }
 
 /** Adds a notification, newest first. The same kind, words, place and button
@@ -83,9 +117,19 @@ export function pushNotice(
   from?: string,
   durationMs?: number,
   decline?: NoticeAction,
+  extras: NoticeExtras = {},
 ): Notices {
   const top = notices.items[0];
-  if (top && !top.toastOnly && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action) && sameAction(top.decline, decline)) {
+  if (
+    top &&
+    channelOf(top) !== "toast" &&
+    top.kind === kind &&
+    top.text === text &&
+    top.from === from &&
+    sameAction(top.action, action) &&
+    sameAction(top.decline, decline) &&
+    sameAction(top.secondary, extras.secondary)
+  ) {
     const folded: Notice = {
       ...top,
       at: now,
@@ -104,6 +148,9 @@ export function pushNotice(
     ...(decline ? { decline } : {}),
     from,
     ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(extras.secondary ? { secondary: extras.secondary } : {}),
+    ...(extras.priority ? { priority: extras.priority } : {}),
+    ...(extras.channel ? { channel: extras.channel } : {}),
   };
   return {
     items: capped([notice, ...notices.items]),
@@ -122,7 +169,7 @@ export function pushToastOnly(
   from?: string,
   durationMs?: number,
 ): Notices {
-  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from, durationMs, toastOnly: true };
+  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from, durationMs, channel: "toast" };
   return { ...notices, items: capped([notice, ...notices.items]), next: notices.next + 1 };
 }
 
@@ -148,7 +195,7 @@ export function spendAction(notices: Notices, id: number): Notices {
 
 /** An answered Yes / No notice leaves the menu, and the unread count with it. */
 export function removeNotice(notices: Notices, id: number): Notices {
-  const kept = notices.items.filter((n) => !n.toastOnly);
+  const kept = notices.items.filter((n) => channelOf(n) !== "toast");
   const at = kept.findIndex((n) => n.id === id);
   if (at < 0) return notices;
   return {

@@ -34,6 +34,8 @@ pub mod chat_review;
 pub mod chat_tabs;
 pub mod chat_trials;
 pub mod chat_zoom;
+#[cfg(desktop)]
+pub(crate) mod chime;
 pub mod chips;
 pub mod claude_chat;
 mod clipboard;
@@ -334,6 +336,10 @@ pub struct SettingsView {
     pub summon_hotkey: bool,
     /// Settings → General → notifications while the window is in the background.
     pub notifications: bool,
+    /// Settings → General → a failing print alerts in quiet hours and mid-game.
+    pub print_critical_alerts: bool,
+    /// Settings → General → Print Lab alerts play a chime.
+    pub alert_chime: bool,
     /// Settings → Appearance → Objectives beside chat: Chat draws the
     /// objective and recent chats on its left and a PC snapshot on its right.
     pub chat_objectives: bool,
@@ -396,6 +402,8 @@ fn view(settings: &ShellSettings) -> SettingsView {
         version: shell_update::version(),
         summon_hotkey: settings.summon_hotkey,
         notifications: settings.notifications,
+        print_critical_alerts: settings.print_critical_alerts,
+        alert_chime: settings.alert_chime,
         chat_objectives: settings.chat_objectives,
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
@@ -3066,13 +3074,14 @@ async fn run_automation(
 ) -> Result<automations::RunResult, String> {
     let result = run_automation_now(state, id.clone(), automations::RunOrigin::Window).await;
     #[cfg(desktop)]
-    if result.is_ok() {
+    {
         let name = automations::load(&app.state::<ShellState>().config_dir)
             .ok()
             .and_then(|list| list.into_iter().find(|a| a.id == id))
             .map(|a| a.name)
             .unwrap_or_default();
-        os_extras::automation_finished(&app, &name);
+        let ok = result.as_ref().is_ok_and(|run| !run.failed());
+        os_extras::automation_finished(&app, &name, ok);
     }
     #[cfg(mobile)]
     let _ = app;
@@ -4657,6 +4666,9 @@ fn start_scheduler(app: &tauri::App) {
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
             let failed = fired.result.failed();
+            if fired.worth_a_notification() {
+                os_extras::automation_finished(&handle, &fired.name, !failed);
+            }
             let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
@@ -4762,6 +4774,9 @@ fn start_channel_inbox(app: AppHandle) {
                 &mut |hook, body| {
                     let fired = routine_runs::webhook(dir, hook, body, &|| scheduled_route(dir))?;
                     let _ = app.emit(scheduler::RAN_EVENT, &fired);
+                    if fired.worth_a_notification() {
+                        os_extras::automation_finished(&app, &fired.name, !fired.result.failed());
+                    }
                     Some(if fired.result.failed() {
                         Err(fired.result.error)
                     } else {
@@ -5488,7 +5503,13 @@ pub fn run() {
             );
             // Downloads tidy, model drop, backup reminders and printer alerts.
             #[cfg(desktop)]
-            pc_files_run::start(app.state::<ShellState>().config_dir.clone());
+            {
+                let alerts = app.handle().clone();
+                pc_files_run::start(
+                    app.state::<ShellState>().config_dir.clone(),
+                    move |notice| os_extras::print_notice(&alerts, notice),
+                );
+            }
             // The Workboard's local tidy, while the cabin is closed. No model.
             #[cfg(desktop)]
             workboard::start_sweeper(app.state::<ShellState>().config_dir.clone());
@@ -6229,6 +6250,10 @@ pub fn run() {
             os_extras::set_summon_hotkey,
             #[cfg(desktop)]
             os_extras::set_notifications,
+            #[cfg(desktop)]
+            os_extras::set_print_critical_alerts,
+            #[cfg(desktop)]
+            os_extras::set_alert_chime,
             commands::personalities::nyx_look,
             commands::personalities::nyx_tiles,
             #[cfg(desktop)]
@@ -6469,6 +6494,7 @@ pub fn run() {
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,
+            print_lab::vision::print_lab_vision_notice,
             print_lab::vision::print_lab_vision_stop,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,

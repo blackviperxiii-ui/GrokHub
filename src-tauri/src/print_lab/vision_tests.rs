@@ -54,6 +54,9 @@ fn sessions_require_opt_in_and_end_when_stopped_or_printer_changes() {
     let status = frame(&dir.0, &id, job.clone(), Some(jpeg.clone()), false).unwrap();
     assert_eq!(status.frames, 1);
     assert_eq!(status.alert, None);
+    // Nothing is announced for a session with no alert, or one that ended.
+    assert_eq!(alert_notice(&dir.0, &id), Ok(None));
+    assert_eq!(alert_notice(&dir.0, "vision-0"), Err(ENDED.to_string()));
 
     let invalid = frame(&dir.0, &id, job.clone(), Some("AAAA".into()), false);
     assert_eq!(

@@ -420,7 +420,7 @@ jobs:
       - name: Linux webview libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
       # clippy compiles against ui/dist.
       - name: Build the UI
         working-directory: ui
