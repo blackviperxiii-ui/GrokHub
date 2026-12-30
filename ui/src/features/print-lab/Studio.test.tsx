@@ -400,8 +400,11 @@ describe("the studio", () => {
   });
 
   it("picks the layout from the room it has", () => {
-    expect([0, 640, 1239, 1240, 1700, 1900, 3200].map(studioLayout)).toEqual([
+    expect([0, 640, 1239, 1240, 1700, 1900, 3200].map((width) => studioLayout(width))).toEqual([
       "wide", "stacked", "stacked", "rail", "rail", "wide", "wide",
     ]);
+    expect(studioLayout(1700, 679)).toBe("stacked");
+    expect(studioLayout(1700, 680)).toBe("rail");
+    expect(studioLayout(2000, 0)).toBe("wide");
   });
 });

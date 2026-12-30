@@ -1,21 +1,33 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRailSlot } from "../rail/RailContext";
 import { printLabFleet, printLabTelemetry, type TelemetryView } from "./api";
+import { PrinterControlApproval } from "./PrintApprovalPanel";
 import { PREPARING } from "./printerState";
 import { nextPollMs } from "./pollBackoff";
+import { usePrinterControl } from "./usePrinterControl";
 import "./ActivePrintCard.css";
+import "./PrinterControls.css";
 
 const POLL_MS = 15_000;
+
+function ignoreChange() {}
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
 }
 
 /** Poll only saved LAN endpoints. Never open a USB port from a background card. */
-export function useActivePrints(enabled: boolean): TelemetryView[] {
+export function useActivePrints(enabled: boolean): { prints: TelemetryView[]; refresh: () => void } {
   const [prints, setPrints] = useState<TelemetryView[]>([]);
+  const refreshRef = useRef(() => {});
+  const refresh = useCallback(() => {
+    refreshRef.current();
+  }, []);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      refreshRef.current = () => {};
+      return;
+    }
     let live = true;
     let inFlight = false;
     let pausedByHide = false;
@@ -127,8 +139,18 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
       void poll();
     }
 
+    refreshRef.current = () => {
+      if (!live) return;
+      if (inFlight) {
+        pendingResume = true;
+        return;
+      }
+      void poll();
+    };
+
     return () => {
       live = false;
+      refreshRef.current = () => {};
       clearTimer();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
@@ -136,19 +158,11 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
       setPrints([]);
     };
   }, [enabled]);
-  return enabled ? prints : [];
+  return { prints: enabled ? prints : [], refresh };
 }
 
 export function isActivePrint(view: TelemetryView): boolean {
   return view.reachable && (view.state === "printing" || view.state === PREPARING || view.state === "paused");
-}
-
-export type PrintAction = "pause" | "cancel";
-
-/** This is a new chat request, not a printer command or an approval.
- * The native print3d gate must re-read the printer and show its own tap. */
-export function printActionRequest(action: PrintAction, view: TelemetryView): string {
-  return `Please request ${action} for the active print on printer ${JSON.stringify(view.name)}, file ${JSON.stringify(view.file)}. First verify the current printer and exact file still match; if not, stop. Use print3d_control and show its approval card; do not repeat an unconfirmed action.`;
 }
 
 function temp(label: string, value: TelemetryView["nozzle"]): string {
@@ -161,10 +175,50 @@ function eta(secs: number | null): string {
   return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m left` : `${min}m left`;
 }
 
-export function ActivePrintCard({ prints, onRequest, onOpenPrintLab, disabled = false }: {
-  prints: readonly TelemetryView[];
-  onRequest: (action: PrintAction, print: TelemetryView) => void;
+function PrintJobControls({ print, disabled, onChanged, onOpenPrintLab }: {
+  print: TelemetryView;
+  disabled: boolean;
+  onChanged: () => void;
   onOpenPrintLab?: () => void;
+}) {
+  const { phase, error, notice, working, run, confirm, decline } = usePrinterControl(
+    print.name,
+    disabled,
+    onChanged,
+  );
+  const locked = disabled || working || !print.file;
+  return <>
+    <div className="active-print-actions">
+      {print.state === "paused" ? (
+        <button type="button" disabled={locked} onClick={() => void run({ kind: "resume" }, () => print)}>Resume</button>
+      ) : (
+        <button type="button" disabled={locked} onClick={() => void run({ kind: "pause" }, () => print)}>Pause</button>
+      )}
+      <button type="button" disabled={locked} onClick={() => void run({ kind: "cancel" }, () => print)}>Cancel</button>
+      {onOpenPrintLab && (
+        <button type="button" onClick={onOpenPrintLab}>Open in Print Lab</button>
+      )}
+    </div>
+    {phase.kind === "working" && <p role="status">Sending to the printer…</p>}
+    {(phase.kind === "confirm" || phase.kind === "sending") && (
+      <PrinterControlApproval
+        key={phase.card.id}
+        card={phase.card}
+        sending={phase.kind === "sending"}
+        disabled={disabled}
+        onApprove={confirm}
+        onDecline={decline}
+      />
+    )}
+    {error && <p className="print-lab-fault" role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+  </>;
+}
+
+export function ActivePrintCard({ prints, onOpenPrintLab, onChanged, disabled = false }: {
+  prints: readonly TelemetryView[];
+  onOpenPrintLab?: () => void;
+  onChanged?: () => void;
   disabled?: boolean;
 }) {
   const active = prints.filter(isActivePrint);
@@ -189,13 +243,7 @@ export function ActivePrintCard({ prints, onRequest, onOpenPrintLab, disabled = 
         {progress !== null && <progress aria-label={`${print.name} progress`} value={progress} max={100} />}
         <p>{progress === null ? "Progress unknown" : `${Math.round(progress)}%`} · {print.layer != null ? `Layer ${print.layer}${print.layers != null ? `/${print.layers}` : ""}` : "Layer unknown"} · {eta(print.etaSecs)}</p>
         <p>{temp("Nozzle", print.nozzle)} · {temp("Bed", print.bed)}{print.chamber && ` · ${temp("Chamber", print.chamber)}`}</p>
-        <div className="active-print-actions">
-          <button type="button" disabled={disabled || !print.file || print.state === "paused"} onClick={() => onRequest("pause", print)}>Pause</button>
-          <button type="button" disabled={disabled || !print.file} onClick={() => onRequest("cancel", print)}>Cancel</button>
-          {onOpenPrintLab && (
-            <button type="button" onClick={onOpenPrintLab}>Open in Print Lab</button>
-          )}
-        </div>
+        <PrintJobControls print={print} disabled={disabled} onChanged={onChanged ?? ignoreChange} onOpenPrintLab={onOpenPrintLab} />
       </article>;
     })}
   </section>;

@@ -2107,26 +2107,42 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
-/// desktop control and every running prompt (`agent::halt`), then tells the
-/// window, which shows it.
+/// desktop control, every running prompt and all background work
+/// ([`halt_work`]), then tells the window, which shows it.
 #[cfg(desktop)]
 fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
-    let (busy, open) = {
-        let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
+    let (busy, open) = halt_work(&state.config_dir, &state.chats);
+    let _ = app.emit(HALT_EVENT, &busy);
+    emit_ended(app, open, "halt");
+    busy
+}
+
+/// Stops every chat (`agent::halt`), then every background run: `/bg` and
+/// `/send` runs going or queued, resumed Workboard runs and jobs such as
+/// slicing. Returns the chats that were mid-reply and the desktop sessions
+/// that were open.
+#[cfg(desktop)]
+fn halt_work(
+    config_dir: &Path,
+    chats: &Mutex<HashMap<String, Arc<agent::Session>>>,
+) -> (Vec<String>, Vec<OpenEpisode>) {
+    let halted = {
+        let chats = chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        let stopped = agent::halt(&state.config_dir, chats.values());
+        let stopped = agent::halt(config_dir, chats.values());
         for chat in chats.keys() {
             helper_asks::user_cancelled(chat);
         }
         (stopped, open)
     };
-    let _ = app.emit(HALT_EVENT, &busy);
-    emit_ended(app, open, "halt");
-    busy
+    // After the halt stamp: this waits on the run list and the saved runs'
+    // file, and desktop control must not.
+    bg_runs::stop_all();
+    halted
 }
 
 /// A chat's open desktop session, with the chat it is on.
@@ -2637,7 +2653,7 @@ fn chip_row(
         (Some(id), chips::COMPOSER | chips::CODE) => chip_chat(dir, id),
         _ => (Vec::new(), None),
     };
-    let follow = ups.map(|u| u.chips).unwrap_or_default();
+    let ups = ups.unwrap_or_default();
     let local = now_clock(clock);
     let quiet = !settings.behavior.quiet_start.is_empty()
         && nyx_core::quiet_hours_active(
@@ -2645,7 +2661,19 @@ fn chip_row(
             &settings.behavior.quiet_start,
             &settings.behavior.quiet_end,
         );
-    let first_run = chat.is_empty() && history::list(dir).is_empty();
+    // An empty chat opens on what came before: the saved chats say whether
+    // this is a first run and which project was worked in last.
+    let saved = if chat.is_empty() {
+        history::list(dir)
+    } else {
+        Vec::new()
+    };
+    let first_run = chat.is_empty() && saved.is_empty();
+    let last_project = conversation_id
+        .as_deref()
+        .and_then(|id| projects::chat::name(dir, id))
+        .or_else(|| history::last_project(saved))
+        .unwrap_or_default();
     #[cfg(desktop)]
     let focus_extra: Vec<_> = {
         let on = pc_helpers::read(dir).focus_help;
@@ -2704,7 +2732,11 @@ fn chip_row(
             } else {
                 ""
             },
-            follow_ups: &follow,
+            follow_ups: &ups.chips,
+            last: ups.last,
+            skill_count: u32::try_from(nyx_agent::skills_on_in(&dir.join("skills")))
+                .unwrap_or(u32::MAX),
+            last_project: &last_project,
             mode: mode.as_str(),
             ai_ready: ai_ready(dir),
             first_run,
@@ -6362,6 +6394,7 @@ pub fn run() {
             print_lab::camera::print_lab_camera_snapshot,
             print_lab::camera::print_lab_camera_save_snapshot,
             clipboard::copy_clipboard_image,
+            print_lab::vision::print_lab_vision_models,
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,

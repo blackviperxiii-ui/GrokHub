@@ -303,6 +303,28 @@ fn the_receipt_is_shared_and_a_switch_drops_the_baseline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The receipt is replaced whole, and a save that can't finish (a folder is in
+/// the way) says so and cleans up its temp file.
+#[test]
+fn a_channel_write_leaves_no_temp_file() {
+    let dir = std::env::temp_dir().join(format!("shell-update-tmp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let names = || -> Vec<String> {
+        std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect()
+    };
+    set_channel(&dir, Channel::Beta).expect("write");
+    assert_eq!(names(), [CHANNEL_RECEIPT]);
+    std::fs::remove_file(dir.join(CHANNEL_RECEIPT)).expect("remove");
+    std::fs::create_dir(dir.join(CHANNEL_RECEIPT)).expect("block");
+    let err = set_channel(&dir, Channel::Beta).expect_err("blocked");
+    assert!(err.starts_with("channel receipt: "), "{err}");
+    assert_eq!(names(), [CHANNEL_RECEIPT]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_updater_key_is_the_release_key_in_base64() {
     use base64::Engine as _;

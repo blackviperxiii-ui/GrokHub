@@ -187,6 +187,15 @@ pub struct SettingSpec {
     pub(super) every_engine: bool,
 }
 
+impl SettingSpec {
+    pub(crate) fn profile_key(&self) -> Option<&'static str> {
+        match self.target {
+            Target::Process(k) | Target::Filament(k) => Some(k),
+            Target::Job => None,
+        }
+    }
+}
+
 const fn number(min: f64, max: f64, unit: &'static str) -> SettingKind {
     SettingKind::Number {
         min,

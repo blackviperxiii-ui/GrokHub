@@ -673,6 +673,67 @@ impl ResolvedProfiles {
         build_volume(machine, &self.machine)
     }
 
+    /// First-layer line width from the process, in millimetres.
+    pub fn first_layer_line_width(&self) -> f64 {
+        let raw = match self.process.get("initial_layer_line_width") {
+            Some(Value::Array(list)) => list.first().and_then(Value::as_str).unwrap_or(""),
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Number(n)) => {
+                return n
+                    .as_f64()
+                    .filter(|width| *width > 0.0)
+                    .unwrap_or_else(|| self.nozzle());
+            }
+            _ => "",
+        };
+        let parsed = raw
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .unwrap_or(0.0);
+        if raw.contains('%') {
+            if parsed > 0.0 {
+                self.nozzle() * parsed / 100.0
+            } else {
+                self.nozzle()
+            }
+        } else if parsed > 0.0 {
+            parsed
+        } else {
+            self.nozzle()
+        }
+    }
+
+    /// Keep a skirt and a pinned brim from filling gaps between moving parts.
+    /// Unless the person pinned a brim, leave it off: an outer brim around each
+    /// separate body fills nested-ring gaps, and this engine cannot brim only
+    /// the combined outline. Never write inner_only or outer_and_inner here.
+    pub fn keep_moving_gaps_open(&mut self, brim_pinned: bool) {
+        let brim = string(&self.process, "brim_type").unwrap_or_default();
+        let fills_gaps = matches!(brim, "inner_only" | "outer_and_inner");
+        if !brim_pinned || fills_gaps {
+            self.process
+                .insert("brim_type".into(), serde_json::json!("no_brim"));
+        }
+        let brim = string(&self.process, "brim_type").unwrap_or_default();
+        if matches!(brim, "outer_only" | "brim_ears" | "auto_brim") {
+            let gap = string(&self.process, "brim_object_gap")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if gap < 0.2 {
+                self.process
+                    .insert("brim_object_gap".into(), serde_json::json!("0.2"));
+            }
+        }
+        let skirt = string(&self.process, "skirt_distance")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if skirt < 3.0 {
+            self.process
+                .insert("skirt_distance".into(), serde_json::json!("3"));
+        }
+    }
+
     /// The selected preset names and the main settings, without printer G-code.
     pub fn summary(&self) -> Value {
         let machine = string(&self.machine, "name").unwrap_or_default();

@@ -274,6 +274,69 @@ describe("the one-click run", () => {
     expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
     expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
   });
+
+  it("shows the inline repair note when Prepare to print sanitized incompatible 3MF settings, and dismisses cleanly", async () => {
+    const repairNote = "Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm";
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalled());
+    act(() => progress({
+      ...DONE,
+      repairNote,
+      repairs: [{
+        key: "retraction_distances_when_cut",
+        label: "Retraction distance when cut",
+        oldValue: "30",
+        newValue: "18 mm",
+        reason: "clamped to slicer CLI range [10..18]",
+      }],
+    }));
+    const card = await screen.findByRole("group", { name: "Approve print start" });
+    expect(card).toBeVisible();
+    expect(stage().getByText(repairNote)).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+
+    await user.click(stage().getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+  });
+
+  it("shows the readable slicer error with expandable Details and Copy when repair is not possible", async () => {
+    const rawStderr = [
+      'warning: /home/user/Knife 2.3mf: value "AutoForSaving" for filament_map_mode is not valid, using "Auto For Flush" instead',
+      "Param values in 3mf/config error:",
+      "retraction_distances_when_cut: 30 not in range [10, 18]",
+    ].join("\n");
+    const { user, go } = await open();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+
+    act(() => progress({
+      id: 4,
+      model: "Knife 2.3mf",
+      state: "failed",
+      error: "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+      details: rawStderr,
+    }));
+
+    expect(await stage().findByRole("alert")).toHaveTextContent(
+      "Stopped before the print. The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+    );
+    expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await user.click(stage().getByText("Details"));
+    const log = stage().getByRole("region", { name: "Raw slicer output" });
+    expect(log).toHaveTextContent("retraction_distances_when_cut: 30 not in range [10, 18]");
+
+    await user.click(stage().getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith(rawStderr);
+    expect(await stage().findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await user.click(stage().getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("region", { name: "Prepare to print" })).not.toBeInTheDocument();
+  });
 });
 
 describe("colors by height", () => {

@@ -51,8 +51,8 @@ pub struct Fired {
     pub result: RunResult,
 }
 
-/// Minutes east of UTC, from the window's clock. The webview knows the local
-/// time zone on every platform; until it reports, nothing fires.
+/// Minutes east of UTC, from the window's clock. Until the window reports
+/// (the app may start in the tray), the scheduler uses the OS clock instead.
 static UTC_OFFSET: Mutex<Option<i32>> = Mutex::new(None);
 
 /// The window reports its wall clock at start and every few minutes, so a
@@ -72,8 +72,20 @@ fn offset_of(clock: Clock, now_ms: u64) -> i32 {
         .unwrap_or(guess)
 }
 
+/// The offset the window last reported, or `None` before it has.
 pub fn utc_offset() -> Option<i32> {
     *UTC_OFFSET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Minutes east of UTC, from the OS time zone.
+fn os_offset() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+/// The offset scheduled jobs run on: the window's once it reports, else the
+/// OS time zone.
+fn tick_offset() -> i32 {
+    utc_offset().unwrap_or_else(os_offset)
 }
 
 /// The local wall clock at `now_ms` for a UTC offset. 1 Jan 1970 was a Thursday.
@@ -354,10 +366,7 @@ pub fn start(
         let mut last_err: Option<String> = None;
         loop {
             std::thread::sleep(TICK);
-            let Some(offset) = utc_offset() else {
-                continue;
-            };
-            match tick_live(LeaseOwner::Shell, &config_dir, offset, &route) {
+            match tick_live(LeaseOwner::Shell, &config_dir, tick_offset(), &route) {
                 Ok(fired) => {
                     last_err = None;
                     for f in &fired {
@@ -385,8 +394,7 @@ pub fn run_headless(
 ) -> ! {
     let mut last_err: Option<String> = None;
     loop {
-        let offset = chrono::Local::now().offset().local_minus_utc() / 60;
-        match tick_live(LeaseOwner::Headless, config_dir, offset, &route) {
+        match tick_live(LeaseOwner::Headless, config_dir, os_offset(), &route) {
             Ok(fired) => {
                 last_err = None;
                 for f in &fired {
@@ -599,6 +607,24 @@ mod tests {
             minute: 30,
         };
         assert_eq!(offset_of(india, FRI_8AM), 330);
+    }
+
+    #[test]
+    fn before_the_window_reports_jobs_run_on_the_os_clock() {
+        let set = |offset| *UTC_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = offset;
+        let before = utc_offset();
+        set(None);
+        let os = chrono::Local::now();
+        let ticks = local_clock(os.timestamp_millis() as u64, tick_offset());
+        assert_eq!(
+            (ticks.hour, ticks.minute),
+            (chrono::Timelike::hour(&os), chrono::Timelike::minute(&os))
+        );
+
+        // An offset no OS time zone has, so it can only be the window's.
+        set(Some(-601));
+        assert_eq!(tick_offset(), -601);
+        set(before);
     }
 
     #[test]

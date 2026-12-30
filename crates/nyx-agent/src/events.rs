@@ -687,6 +687,10 @@ impl NativeEngine {
             StopReason::EndTurn => "end_turn".to_string(),
             StopReason::Cancelled => "cancelled".to_string(),
             StopReason::Halted => "halted".to_string(),
+            // Coarse stop, finer word: the reply was cut at the output limit.
+            StopReason::MaxTurns if out.cause == crate::EndCause::CutOffStreak => {
+                "max_tokens".to_string()
+            }
             StopReason::MaxTurns => "max_turns".to_string(),
             StopReason::Error(message) => {
                 emit(AcpEvent::Err(message));
@@ -1541,6 +1545,58 @@ mod tests {
             1
         );
         assert!(matches!(events.last(), Some(AcpEvent::Done { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct AlwaysCut;
+    impl ModelClient for AlwaysCut {
+        fn stream(
+            &self,
+            _: &crate::ResponsesRequest,
+            _: &CancelToken,
+            _: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            Ok(crate::TurnOutput {
+                text: "Step one, then".into(),
+                truncated: true,
+                truncate_reason: Some("max_output_tokens".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_output_limit_ends_with_max_tokens() {
+        let dir = std::env::temp_dir().join(format!("gh-eng-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let mut engine = NativeEngine::new(EngineParts {
+            client: Arc::new(AlwaysCut),
+            workspace: dir.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: format!("cut-{}", std::process::id()),
+            auth_kind: AuthKind::ApiKey,
+            max_turns: 0,
+            cancel: CancelToken::new(),
+            steer: SteerQueue::new(),
+            halt: Box::new(NoHalt),
+            gate: crate::Gate::phase_readonly(),
+            desktop: None,
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        let mut last = None;
+        engine
+            .prompt("write the whole guide", None, &mut |ev| last = Some(ev))
+            .unwrap();
+        assert_eq!(
+            last,
+            Some(AcpEvent::Done {
+                stop_reason: "max_tokens".into()
+            })
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

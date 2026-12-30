@@ -1250,6 +1250,14 @@ pub fn read_machine(config_dir: &Path) -> Machine {
     }
 }
 
+/// The folders this app keeps downloaded models in.
+pub(crate) fn model_dirs(config_dir: &Path) -> Vec<PathBuf> {
+    [models_dir(), Some(config_dir.join("models"))]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 fn found_models(config_dir: &Path) -> Vec<FoundModel> {
     let Some(home) = nyx_core::paths::user_home() else {
         return Vec::new();
@@ -1258,10 +1266,7 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
     // the rest stay in quarantine with today's reason.
     let kept = local_sidecar::restore_quarantined(config_dir).kept;
     let ollama = std::env::var("OLLAMA_MODELS").ok();
-    let dirs: Vec<PathBuf> = [models_dir(), Some(config_dir.join("models"))]
-        .into_iter()
-        .flatten()
-        .collect();
+    let dirs = model_dirs(config_dir);
     let mut out: Vec<FoundModel> = local_discover::discover(&home, ollama.as_deref(), &dirs)
         .into_iter()
         // Drafters and vision projectors pair with a model; they aren't one
@@ -1319,6 +1324,7 @@ fn found_models(config_dir: &Path) -> Vec<FoundModel> {
                 source: Source::Folder,
                 sha256: None,
                 blocked: Some(why),
+                vision: false,
             });
         }
     }
