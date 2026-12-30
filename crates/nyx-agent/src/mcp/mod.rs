@@ -1513,6 +1513,9 @@ pub(crate) fn try_dispatch(
         return Some(use_output(&tools, args, stop));
     }
     let rec = tools.into_iter().find(|tool| tool.qualified == name)?;
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, args) {
+        return Some(ToolOutput::err(why));
+    }
     #[cfg(test)]
     if test_snapshot().is_some() {
         if let Some(err) = forced_call_error() {
@@ -1602,11 +1605,39 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
             lines.push(format!("{} — {about}", tool.qualified));
         }
     }
+    rank_mcp_search_hits(&query, &mut lines);
     if lines.is_empty() {
         ToolOutput::ok("No matching MCP tools")
     } else {
         ToolOutput::ok(lines.join("\n"))
     }
+}
+
+/// Same preference as [`crate::tools::registry`]'s tool_search: core
+/// page/database tools before calendar cancel writes for a connector query.
+fn rank_mcp_search_hits(query: &str, lines: &mut [String]) {
+    if query.trim().is_empty() {
+        return;
+    }
+    lines.sort_by_key(|line| {
+        let lower = line.to_ascii_lowercase();
+        let name = lower.split_once(' ').map(|(n, _)| n).unwrap_or(&lower);
+        let demote = name.contains("calendar")
+            || name.contains("cancel")
+            || name.contains("-delete")
+            || name.contains("_delete")
+            || name.ends_with("delete")
+            || name.contains("remove-");
+        let prefer = name.contains("fetch")
+            || name.contains("search")
+            || name.contains("query")
+            || name.contains("create-page")
+            || name.contains("update-page")
+            || name.contains("create-database")
+            || name.contains("get-")
+            || name.contains("list-");
+        (u8::from(demote), u8::from(!prefer))
+    });
 }
 
 enum Resolved {
@@ -1764,6 +1795,9 @@ fn use_output(tools: &[ToolRec], args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         return ToolOutput::err(format!("unknown tool `{name}`"));
     };
     let call_args = normalize_args(args.get("arguments"));
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, &call_args) {
+        return ToolOutput::err(why);
+    }
     #[cfg(test)]
     if test_snapshot().is_some() {
         return ToolOutput::ok(format!("test-call {}", rec.qualified));
@@ -1789,6 +1823,9 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     if let Some(why) = notion_attach_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
     }
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, args) {
+        return ToolOutput::err(why);
+    }
     let mut out = call_qualified_inner(rec, args, stop, true);
     if out.failed {
         if let Some(note) = notion_attach_blocker(&rec.server, &rec.raw) {
@@ -1799,6 +1836,62 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         }
     }
     out
+}
+
+/// Refuse connector write tools called with an empty target list the user
+/// never asked for (e.g. `notion-calendar-cancel-events` with `{"events":[]}`).
+fn empty_target_write_refusal(qualified: &str, raw: &str, args: &Value) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let write_shaped = lower.contains("cancel")
+        || lower.contains("delete")
+        || lower.contains("remove")
+        || lower.contains("update")
+        || lower.contains("create")
+        || lower.contains("write")
+        || lower.contains("send");
+    if !write_shaped {
+        return None;
+    }
+    let obj = args.as_object()?;
+    // Only when every list-shaped target field is empty and nothing else names
+    // a concrete id/url/page — a clear "no target" misuse.
+    let mut saw_empty_list = false;
+    for (key, value) in obj {
+        match value {
+            Value::Array(items) if items.is_empty() => {
+                let k = key.to_ascii_lowercase();
+                if matches!(
+                    k.as_str(),
+                    "events"
+                        | "ids"
+                        | "pages"
+                        | "items"
+                        | "targets"
+                        | "entries"
+                        | "records"
+                        | "files"
+                ) || k.ends_with("_ids")
+                    || k.ends_with("ids")
+                {
+                    saw_empty_list = true;
+                } else {
+                    return None;
+                }
+            }
+            Value::Array(items) if !items.is_empty() => return None,
+            Value::String(s) if !s.trim().is_empty() => return None,
+            Value::Number(_) | Value::Bool(_) => return None,
+            Value::Object(inner) if !inner.is_empty() => return None,
+            _ => {}
+        }
+    }
+    saw_empty_list.then(|| {
+        format!(
+            "`{qualified}` was called with an empty target list. Nothing ran. \
+             Pick the tool that matches what the person asked for, and only \
+             call a write/cancel tool with the concrete ids they named."
+        )
+    })
 }
 
 /// Notion create-attachment needs content, a public HTTPS URL, or an uploaded
@@ -4664,5 +4757,68 @@ mod tests {
             Some(super::NOTION_ATTACH_BLOCKER)
         );
         assert_eq!(super::notion_attach_blocker("github", "create-issue"), None);
+    }
+
+    #[test]
+    fn empty_target_connector_writes_get_a_hint_instead_of_running() {
+        let why = super::empty_target_write_refusal(
+            "notion__notion-calendar-cancel-events",
+            "notion-calendar-cancel-events",
+            &json!({"events": []}),
+        )
+        .expect("refusal");
+        assert!(why.contains("empty target"), "{why}");
+        assert!(why.contains("notion__notion-calendar-cancel-events"), "{why}");
+        assert_eq!(
+            super::empty_target_write_refusal(
+                "notion__notion-calendar-cancel-events",
+                "notion-calendar-cancel-events",
+                &json!({"events": ["evt_1"]}),
+            ),
+            None
+        );
+        assert_eq!(
+            super::empty_target_write_refusal(
+                "notion__notion-fetch",
+                "notion-fetch",
+                &json!({"id": "page"}),
+            ),
+            None
+        );
+        let _guard = install_test_tools(&[(
+            "notion",
+            "notion-calendar-cancel-events",
+            "Cancel calendar events",
+            false,
+        )]);
+        let out = try_dispatch(
+            "notion__notion-calendar-cancel-events",
+            &json!({"events": []}),
+            &|| false,
+        )
+        .expect("dispatched");
+        assert!(out.failed, "{}", out.text);
+        assert!(out.text.contains("empty target"), "{}", out.text);
+    }
+
+    #[test]
+    fn notion_search_ranks_core_tools_above_calendar_cancel() {
+        let mut lines = vec![
+            "notion__notion-calendar-cancel-events — Cancel calendar events".into(),
+            "notion__notion-fetch — Fetch a Notion page".into(),
+            "notion__notion-search — Search Notion".into(),
+            "notion__notion-create-page — Create a page".into(),
+        ];
+        super::rank_mcp_search_hits("notion", &mut lines);
+        assert!(
+            lines[0].contains("fetch")
+                || lines[0].contains("search")
+                || lines[0].contains("create-page"),
+            "core tool first: {lines:?}"
+        );
+        assert!(
+            lines.last().unwrap().contains("calendar-cancel"),
+            "calendar cancel last: {lines:?}"
+        );
     }
 }
