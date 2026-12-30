@@ -4401,6 +4401,34 @@ export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
 }
 
+/** Deferred large attachment waiting for bytes from another device. */
+export interface DeferredAttachment {
+  sessionId: string;
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export type BlobFetchStatus = "ready" | "pulling" | "unavailableOffline";
+
+export function listChatDeferredAttachments(
+  conversationId: string,
+): Promise<DeferredAttachment[]> {
+  return invoke<DeferredAttachment[]>("list_chat_deferred_attachments", {
+    conversationId,
+  });
+}
+
+export function ensureChatAttachment(
+  conversationId: string,
+  name: string,
+): Promise<BlobFetchStatus> {
+  return invoke<BlobFetchStatus>("ensure_chat_attachment", {
+    conversationId,
+    name,
+  });
+}
+
 export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("unpair_fleet_peer", { hubId });
 }

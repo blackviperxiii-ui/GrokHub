@@ -352,17 +352,20 @@ pub fn write_chunk_at(
 }
 
 /// Delete orphaned `.part-*` files and unreferenced content under mesh-blobs/
-/// after the grace period. Never deletes user files outside mesh-blobs/.
+/// after the grace period. Never deletes user files outside mesh-blobs/, and
+/// never deletes partials still tied to pending (including deferred lazy)
+/// attachments or explicit blob download requests.
 pub fn gc_blobs(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
     let blobs = config_dir.join(BLOBS_DIR);
     if !blobs.is_dir() {
         return Ok(0);
     }
     let mut index = load(config_dir);
-    // Live refs: pending + session attachments.
-    let mut live: std::collections::BTreeSet<String> = mesh_chat::pending_blob_hashes(config_dir)
-        .into_iter()
-        .collect();
+    // Live refs: pending (auto + lazy) + explicit requests + session attachments.
+    let mut live: std::collections::BTreeSet<String> =
+        mesh_chat::pending_blob_hashes_filtered(config_dir, true)
+            .into_iter()
+            .collect();
     if let Ok(sessions) = fs::read_dir(config_dir.join("sessions")) {
         for sentry in sessions.flatten() {
             let attach = sentry.path().join("attach");
@@ -386,16 +389,27 @@ pub fn gc_blobs(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(".part-") {
-            // Keep parts that still have pending targets.
+            // Keep parts that still have pending / deferred / requested targets.
             let hash = name
                 .trim_start_matches(".part-")
                 .split('.')
                 .next()
                 .unwrap_or("");
-            if mesh_chat::valid_sha256_hex(hash) && !live.contains(hash) {
-                let _ = fs::remove_file(entry.path());
-                removed += 1;
+            if !mesh_chat::valid_sha256_hex(hash) || live.contains(hash) {
+                continue;
             }
+            let mtime_ms = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if now_ms.saturating_sub(mtime_ms) < BLOB_GC_GRACE_MS {
+                continue;
+            }
+            let _ = fs::remove_file(entry.path());
+            removed += 1;
             continue;
         }
         // Finalized content-addressed copies under mesh-blobs/ (if any).
@@ -567,8 +581,48 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
         let orphan = blobs.join(format!(".part-{}", "b".repeat(64)));
         fs::write(&orphan, b"partial").unwrap();
+        // Within grace: keep orphaned partials.
+        assert_eq!(gc_blobs(&dir, now_ms()).unwrap(), 0);
+        assert!(orphan.exists());
+        // Past grace: remove.
         let n = gc_blobs(&dir, now_ms() + BLOB_GC_GRACE_MS + 1).unwrap();
         assert!(n >= 1);
         assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn sync_blob_gc_keeps_deferred_lazy_partials() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-sync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sha = "c".repeat(64);
+        let big = LAZY_AUTO_PULL_MAX_BYTES + 64;
+        mesh_chat::add_pending_attachment(
+            &dir,
+            &crate::hub_sync::AttachmentSyncRecord {
+                session_id: "shell-lazy-gc".into(),
+                name: "big.bin".into(),
+                sha256: sha.clone(),
+                size: big,
+                updated_ms: 1,
+                deleted: false,
+                deleted_at_ms: 0,
+            },
+        )
+        .unwrap();
+        let blobs = dir.join(BLOBS_DIR);
+        fs::create_dir_all(&blobs).unwrap();
+        let part = blobs.join(format!(".part-{sha}"));
+        fs::write(&part, b"partial").unwrap();
+        // Far in the future: still keep because deferred pending is live.
+        assert_eq!(gc_blobs(&dir, now_ms() + BLOB_GC_GRACE_MS * 2).unwrap(), 0);
+        assert!(part.exists());
     }
 }

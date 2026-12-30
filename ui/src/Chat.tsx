@@ -91,6 +91,7 @@ import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
 import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
+import { DeferredAttachments } from "./features/fleet/DeferredAttachments";
 import { chatProjectFiles } from "./features/projects/api";
 import {
   noteProjectBound,
@@ -4637,6 +4638,7 @@ function ChatInner({
         }}
       />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
+      {!remote && <DeferredAttachments conversationId={conversationId} />}
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
       {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (

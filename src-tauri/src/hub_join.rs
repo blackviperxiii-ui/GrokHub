@@ -1308,7 +1308,7 @@ pub fn reconnect_pass_with(
             || sync_meta
                 .last_sync_at
                 .is_none_or(|at| now.saturating_sub(at) >= sync_interval.as_millis() as u64);
-        let (due, need_card, connected) = {
+        let (due, need_card, connected, upgrade, active_address, active_transport) = {
             let s = sends();
             let Some(st) = s.states.get(&rec.hub_id) else {
                 continue;
@@ -1321,9 +1321,13 @@ pub fn reconnect_pass_with(
                 due,
                 card_due,
                 st.status == nyx_core::fleet_reconnect::LinkStatus::Connected,
+                st.upgrade_due(now),
+                st.active_address.clone(),
+                st.active_transport,
             )
         };
-        if !due && !(sync_due && connected) {
+        // Heartbeat due, transport upgrade check, or connected sync.
+        if !due && !upgrade && !(sync_due && connected) {
             continue;
         }
         let Some(token) = peer_token(&rec, &card.id) else {
@@ -1337,7 +1341,26 @@ pub fn reconnect_pass_with(
             }
             continue;
         };
-        let candidates = resolve_candidates(&rec, mdns_hits, tailscale_peers);
+        if upgrade {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                st.note_upgrade_check(now);
+            }
+        }
+        // Sticky active path while connected, unless an upgrade rediscovery is due
+        // or the link needs a fresh reconnect pass.
+        let candidates = if connected && !upgrade && !due {
+            match nyx_core::fleet_reconnect::validate_peer_endpoint(&active_address) {
+                Ok((norm, _)) => vec![nyx_core::fleet_reconnect::ResolvedCandidate {
+                    address: norm,
+                    transport: active_transport,
+                    from_identity_match: false,
+                }],
+                Err(_) => resolve_candidates(&rec, mdns_hits, tailscale_peers),
+            }
+        } else {
+            resolve_candidates(&rec, mdns_hits, tailscale_peers)
+        };
         let mut succeeded: Option<(String, TransportPath)> = None;
         let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
         for cand in candidates {
@@ -1452,6 +1475,21 @@ pub fn reconnect_pass_with(
             }
         }
     }
+    // Periodic blob GC (24h grace; never deletes active/deferred partials).
+    maybe_gc_blobs(config_dir, now);
+}
+
+/// How often reconnect passes run blob GC (cheap no-op when empty).
+const BLOB_GC_EVERY_MS: u64 = 60 * 60 * 1000;
+
+fn maybe_gc_blobs(config_dir: &Path, now: u64) {
+    static LAST_GC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prev = LAST_GC_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < BLOB_GC_EVERY_MS {
+        return;
+    }
+    LAST_GC_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    let _ = nyx_core::mesh_blob_index::gc_blobs(config_dir, now);
 }
 
 #[cfg(test)]
@@ -1622,7 +1660,7 @@ fn sync_peer_at_endpoint(
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
     let mut chats_touched = false;
-    let result = nyx_core::mesh_sync::sync_with_peer(
+    let result = nyx_core::mesh_sync::sync_with_peer_opts(
         &replica,
         &mut link,
         &mut cursors,
@@ -1649,8 +1687,14 @@ fn sync_peer_at_endpoint(
                 }
             });
         },
+        // Sync now and on-demand open pull deferred large attachments; background
+        // throttled passes leave them until requested.
+        /* include_lazy */
+        !defer_large_blobs,
     );
     if skills_touched {
+        // Cache drop after a peer's skills must not count as a local write.
+        let _remote = nyx_core::sync_signal::remote_apply();
         nyx_agent::invalidate_discover_cache();
     }
     if chats_touched {
@@ -1696,6 +1740,67 @@ fn sync_peer_at_endpoint(
         Err(MeshError::Locked(why)) => Ok(SyncOutcome::Locked(why)),
         Err(MeshError::Failed(why)) => Err(why),
     }
+}
+
+/// True when any paired peer is currently Connected.
+pub fn any_peer_online() -> bool {
+    sends()
+        .states
+        .values()
+        .any(|st| st.status == LinkStatus::Connected)
+}
+
+/// Request bytes for a deferred chat attachment and wake sync when a peer is online.
+pub fn ensure_chat_attachment(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let status = nyx_core::mesh_chat::ensure_attachment_bytes(
+        config_dir,
+        session_id,
+        name,
+        any_peer_online(),
+    )?;
+    if matches!(
+        status,
+        nyx_core::mesh_chat::BlobFetchStatus::Pulling
+            | nyx_core::mesh_chat::BlobFetchStatus::UnavailableOffline
+    ) {
+        // Even offline, keep the request so Retry / Sync now can finish it.
+        notify_wake();
+    }
+    // When a peer is online, pull deferred blobs immediately across connected links.
+    if status == nyx_core::mesh_chat::BlobFetchStatus::Pulling {
+        let local_id = {
+            let cursors = load_sync_cursors(config_dir);
+            cursors
+                .values()
+                .find(|m| !m.local_device_id.trim().is_empty())
+                .map(|m| m.local_device_id.clone())
+                .unwrap_or_default()
+        };
+        if !local_id.is_empty() {
+            let online: Vec<String> = sends()
+                .states
+                .iter()
+                .filter(|(_, st)| st.status == LinkStatus::Connected)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for hub_id in online {
+                let _ = sync_now(config_dir, &hub_id, &local_id);
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Deferred large attachments waiting in one chat (for inline Retry UI).
+pub fn list_chat_deferred_attachments(
+    config_dir: &Path,
+    session_id: &str,
+) -> Vec<nyx_core::mesh_chat::DeferredAttachment> {
+    nyx_core::mesh_chat::list_deferred_attachments(config_dir, session_id)
 }
 
 /// Trigger immediate encrypted mesh sync with paired peer `hub_id`: memory,

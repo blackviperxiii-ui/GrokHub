@@ -252,10 +252,7 @@ impl Device {
     fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
         let mut tabs = serde_json::Map::new();
         for id in opted_out {
-            tabs.insert(
-                (*id).into(),
-                serde_json::json!({ "syncDisabled": true }),
-            );
+            tabs.insert((*id).into(), serde_json::json!({ "syncDisabled": true }));
         }
         let body = serde_json::json!({
             "mainId": main_id,
@@ -1200,8 +1197,15 @@ fn main_chats_never_sync_in_either_direction() {
     assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
 
     // Old-peer payload delivered directly to apply_page is still filtered.
-    let mut page = export_page(&a.store, &a.dir, SyncCursor::default(), &a.id, now, PAGE_BYTES)
-        .unwrap();
+    let mut page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
     page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
         id: "shell-main-oldpeer".into(),
         header: Some(crate::hub_sync::ChatSyncHeader {
@@ -1256,7 +1260,10 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
     assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
     assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
     assert!(b.read_attach("shell-paused", "secret.bin").is_none());
-    assert_eq!(b.read_attach("shell-live", "ok.txt").unwrap(), b"live-bytes");
+    assert_eq!(
+        b.read_attach("shell-live", "ok.txt").unwrap(),
+        b"live-bytes"
+    );
 
     // Three-device relay: B must not forward the excluded chat to C.
     let mut bc = Cursors::default();
@@ -1344,9 +1351,9 @@ fn excluding_previously_synced_chat_creates_no_tombstones() {
     let wire = serde_json::to_string(&after.pulled).unwrap();
     assert!(
         !after.pulled.iter().any(|d| {
-            d.chats.iter().any(|c| {
-                (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted
-            })
+            d.chats
+                .iter()
+                .any(|c| (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted)
         }),
         "exclusion must not emit deletion tombstones: {wire}"
     );
@@ -1456,12 +1463,16 @@ fn excluded_attachment_blobs_are_not_served_or_written() {
     let unique_sha = mesh_chat::sha256_bytes(unique);
     let shared_sha = mesh_chat::sha256_bytes(shared);
 
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
-        .unwrap()
-        .is_none());
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
-        .unwrap()
-        .is_some());
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+            .unwrap()
+            .is_some()
+    );
 
     mesh_chat::add_pending_attachment(
         &a.dir,
@@ -1579,10 +1590,7 @@ fn sync_blob_fsync_once_on_finalize() {
         1,
         "exactly one fsync on finalize"
     );
-    assert_eq!(
-        b.read_attach("shell-fsync", "chunk.bin").unwrap(),
-        payload
-    );
+    assert_eq!(b.read_attach("shell-fsync", "chunk.bin").unwrap(), payload);
 }
 
 #[test]
@@ -1616,10 +1624,51 @@ fn sync_lazy_blob_downloads_on_open() {
         "auto pull skips lazy blobs"
     );
 
-    mesh_chat::request_blob_download(&b.dir, &sha).unwrap();
+    assert_eq!(
+        mesh_chat::ensure_attachment_bytes(&b.dir, "shell-lazy", "big.bin", true).unwrap(),
+        mesh_chat::BlobFetchStatus::Pulling
+    );
     assert!(mesh_chat::pending_blob_hashes_filtered(&b.dir, false).contains(&sha));
     cur.sync(&b, &a, now);
     assert_eq!(b.read_attach("shell-lazy", "big.bin").unwrap(), big);
+}
+
+#[test]
+fn sync_lazy_blob_sync_now_includes_deferred_without_prior_request() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-lazy-now",
+        "Lazy now",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "ok", 1100)],
+    );
+    let big = vec![7u8; (crate::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES as usize) + 32];
+    a.write_attach("shell-lazy-now", "now.bin", &big);
+    let b = Device::new("b");
+    let mut cur = Cursors::default();
+    // Background-style pass: metadata only.
+    cur.sync(&b, &a, now);
+    assert!(b.read_attach("shell-lazy-now", "now.bin").is_none());
+
+    // Sync now: include_lazy pulls without request_blob_download.
+    let key = (b.id.clone(), a.id.clone());
+    let mut cursors = cur.0.get(&key).copied().unwrap_or_default();
+    let mut link = Direct::to(&a, now);
+    sync_with_peer_opts(
+        &b.replica(),
+        &mut link,
+        &mut cursors,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+        true,
+    )
+    .unwrap();
+    assert_eq!(b.read_attach("shell-lazy-now", "now.bin").unwrap(), big);
 }
 
 #[test]

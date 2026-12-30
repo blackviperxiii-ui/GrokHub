@@ -199,6 +199,11 @@ impl PeerReconnectState {
             && older(self.last_upgrade_check_ms, UPGRADE_CHECK_EVERY_MS)
     }
 
+    /// Mark that an upgrade rediscovery just ran (success or not).
+    pub fn note_upgrade_check(&mut self, now_ms: u64) {
+        self.last_upgrade_check_ms = Some(now_ms);
+    }
+
     /// Record a successful heartbeat/card exchange and schedule the next keepalive.
     pub fn on_success(
         &mut self,
@@ -988,6 +993,10 @@ mod tests {
         assert!(!st.upgrade_due(300_001));
         st.on_wake_or_network_change(300_002);
         assert!(st.upgrade_due(300_002));
+        // A check that finds no faster path still backs off until the next window.
+        st.note_upgrade_check(300_002);
+        assert!(!st.upgrade_due(300_002 + UPGRADE_CHECK_EVERY_MS - 1));
+        assert!(st.upgrade_due(300_002 + UPGRADE_CHECK_EVERY_MS));
     }
 
     #[test]

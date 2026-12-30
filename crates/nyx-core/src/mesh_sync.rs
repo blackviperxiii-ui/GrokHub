@@ -1341,6 +1341,20 @@ pub fn sync_with_peer(
     page_bytes: usize,
     save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
 ) -> Result<SyncRun, MeshError> {
+    sync_with_peer_opts(me, link, cursors, now_ms, page_bytes, save, false)
+}
+
+/// Like [`sync_with_peer`], optionally pulling deferred large attachments
+/// (manual Sync now / on-demand open). Background passes keep `include_lazy` false.
+pub fn sync_with_peer_opts(
+    me: &Replica<'_>,
+    link: &mut dyn PeerLink,
+    cursors: &mut PeerCursors,
+    now_ms: u64,
+    page_bytes: usize,
+    save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
+    include_lazy: bool,
+) -> Result<SyncRun, MeshError> {
     let catchup = cursors.pulled.amr == 0
         && cursors.pulled.items == 0
         && cursors.pushed.amr == 0
@@ -1372,7 +1386,7 @@ pub fn sync_with_peer(
             break;
         }
     }
-    for sha256 in mesh_chat::pending_blob_hashes(me.config_dir) {
+    for sha256 in mesh_chat::pending_blob_hashes_filtered(me.config_dir, include_lazy) {
         let mut offset = mesh_chat::partial_blob_len(me.config_dir, &sha256);
         loop {
             match link.pull_blob_chunk(&sha256, offset, chunk_bytes) {

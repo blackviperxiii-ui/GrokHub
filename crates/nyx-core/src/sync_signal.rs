@@ -136,6 +136,20 @@ mod tests {
     }
 
     #[test]
+    fn sync_local_write_suppressed_while_remote_apply_holds() {
+        set_local_write_observer(count);
+        let before = WRITES.load(Ordering::SeqCst);
+        {
+            let _remote = remote_apply();
+            local_write();
+            local_write();
+        }
+        assert_eq!(WRITES.load(Ordering::SeqCst), before);
+        local_write();
+        assert_eq!(WRITES.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
     fn sync_applied_kinds_name_categories_from_a_report() {
         let mut report = ApplyReport::default();
         assert_eq!(Applied::of(&report), Applied::default());

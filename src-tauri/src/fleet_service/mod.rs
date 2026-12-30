@@ -243,10 +243,7 @@ fn windows_legacy_task_registered() -> bool {
 
 fn install_windows_run(exe: &Path) -> Result<(), String> {
     let args = reg_add_args(exe);
-    run(
-        "reg",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )?;
+    run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     // Drop any elevated-era Task Scheduler entry so login doesn't start twice.
     let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
     stop_headless_instances();
@@ -256,10 +253,7 @@ fn install_windows_run(exe: &Path) -> Result<(), String> {
 
 fn remove_windows_run() {
     let args = reg_delete_args();
-    let _ = run(
-        "reg",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
+    let _ = run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>());
     stop_headless_instances();
     let _ = run("schtasks", &["/End", "/TN", task()]);
     let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
@@ -474,6 +468,31 @@ pub(crate) async fn sync_fleet_peer(
     let dir = state.config_dir.clone();
     let local_device_id = share.fleet().0;
     off_main(move || hub_join::sync_now(&dir, &hub_id, &local_device_id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn ensure_chat_attachment(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    name: String,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::ensure_chat_attachment(&dir, &conversation_id, &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_chat_deferred_attachments(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_core::mesh_chat::DeferredAttachment>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(hub_join::list_chat_deferred_attachments(
+            &dir,
+            &conversation_id,
+        ))
+    })
+    .await?
 }
 
 #[tauri::command]

@@ -1445,6 +1445,95 @@ pub fn request_blob_download(config_dir: &Path, sha256: &str) -> Result<(), Stri
     save_blob_requests(config_dir, &set)
 }
 
+/// Outcome of asking for a deferred attachment's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlobFetchStatus {
+    /// File is already on this computer.
+    Ready,
+    /// Download was requested; sync will pull when a peer that holds it is online.
+    Pulling,
+    /// No paired peer is reachable to serve the bytes.
+    UnavailableOffline,
+}
+
+/// Pending deferred attachments for one chat (metadata present, bytes not yet local).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredAttachment {
+    pub session_id: String,
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// List deferred (lazy) attachments still waiting for bytes in `session_id`.
+pub fn list_deferred_attachments(config_dir: &Path, session_id: &str) -> Vec<DeferredAttachment> {
+    if !safe_session_id(session_id) {
+        return Vec::new();
+    }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, session_id) {
+        return Vec::new();
+    }
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(list) = read_pending_locked(config_dir) else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter(|p| {
+            p.session_id == session_id
+                && !crate::mesh_blob_index::should_auto_pull(p.size)
+                && !attach_file_path(config_dir, &p.session_id, &p.name).is_file()
+        })
+        .map(|p| DeferredAttachment {
+            session_id: p.session_id,
+            name: p.name,
+            sha256: p.sha256,
+            size: p.size,
+        })
+        .collect()
+}
+
+/// Look up a pending attachment by chat + filename.
+pub fn pending_attachment_for(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+) -> Option<PendingAttachment> {
+    if !safe_session_id(session_id) || !safe_attach_name(name) {
+        return None;
+    }
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(list) = read_pending_locked(config_dir) else {
+        return None;
+    };
+    list.into_iter()
+        .find(|p| p.session_id == session_id && p.name == name)
+}
+
+/// Request (or confirm) bytes for a deferred attachment. Callers wake sync after
+/// [`BlobFetchStatus::Pulling`]. When `any_peer_online` is false, returns
+/// [`BlobFetchStatus::UnavailableOffline`] after recording the request so Retry works later.
+pub fn ensure_attachment_bytes(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+    any_peer_online: bool,
+) -> Result<BlobFetchStatus, String> {
+    if attach_file_path(config_dir, session_id, name).is_file() {
+        return Ok(BlobFetchStatus::Ready);
+    }
+    let Some(pending) = pending_attachment_for(config_dir, session_id, name) else {
+        return Err("That attachment is not waiting on another device.".into());
+    };
+    request_blob_download(config_dir, &pending.sha256)?;
+    if !any_peer_online {
+        return Ok(BlobFetchStatus::UnavailableOffline);
+    }
+    Ok(BlobFetchStatus::Pulling)
+}
+
 /// Whether a pending hash is waiting but deferred as lazy (too large for auto-pull).
 pub fn lazy_blob_waiting(config_dir: &Path, sha256: &str) -> bool {
     let policy = crate::chat_sync_policy::load_policy(config_dir);
