@@ -8,6 +8,8 @@ const api = vi.hoisted(() => ({
   getBehavior: vi.fn<() => Promise<BehaviorPage>>(),
   saveBehavior: vi.fn<(closeToTray: boolean, behavior: Shape) => Promise<BehaviorPage>>(),
   getMemory: vi.fn(),
+  getCustomChips: vi.fn(() => Promise.resolve([])),
+  setCustomChips: vi.fn((chips: unknown) => Promise.resolve(chips)),
 }));
 
 vi.mock("./api", () => api);
@@ -57,6 +59,8 @@ describe("Behavior", () => {
     api.getBehavior.mockReset().mockResolvedValue(page());
     api.saveBehavior.mockReset();
     api.getMemory.mockReset();
+    api.getCustomChips.mockReset().mockResolvedValue([]);
+    api.setCustomChips.mockReset().mockImplementation((chips) => Promise.resolve(chips));
   });
 
   it("starts with autocomplete and quiet hours off, without a daily budget cap", async () => {

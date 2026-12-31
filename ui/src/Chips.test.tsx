@@ -70,9 +70,19 @@ describe("chipTip", () => {
     const chips = engineStripChips(["One", "Two", "Three", "Four"].map((label) => chip(label, label)));
     const { rerender } = render(<QuickChips chips={chips} onTap={vi.fn()} />);
     const tips = () => screen.getAllByRole("button").map((b) => b.title);
-    expect(tips()).toEqual(["One  (Alt+1)", "Two  (Alt+2)", "Three  (Alt+3)", "Four"]);
+    expect(tips()).toEqual([
+      "One  (Alt+1 · Shift+Click to edit)",
+      "Two  (Alt+2 · Shift+Click to edit)",
+      "Three  (Alt+3 · Shift+Click to edit)",
+      "Four  (Shift+Click to edit)",
+    ]);
     rerender(<QuickChips chips={chips} keys={false} onTap={vi.fn()} />);
-    expect(tips()).toEqual(["One", "Two", "Three", "Four"]);
+    expect(tips()).toEqual([
+      "One  (Shift+Click to edit)",
+      "Two  (Shift+Click to edit)",
+      "Three  (Shift+Click to edit)",
+      "Four  (Shift+Click to edit)",
+    ]);
   });
 });
 

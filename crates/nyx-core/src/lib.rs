@@ -487,7 +487,10 @@ pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
     HOLDOUT_PERCENT,
 };
-pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX, IGNORED_ROW_WEIGHT};
+pub use chip_rank::{
+    rank_quick_chips, ChipRanker, RankCtx, SlotExam, CHIP_ROW_MAX, IGNORED_ROW_WEIGHT,
+    IPS_W_MAX, IPS_W_MIN, SHUFFLE_PERCENT, SHUFFLE_WARMUP,
+};
 pub use chip_store::{
     chip_log_key, chip_snoozed, chip_store_path, close_ignored_chip_row, expire_chip_row,
     forget_chip_learning, load_chip_memory, log_chip_outcome, log_chips_shown, migrate_chip_memory,
@@ -502,17 +505,18 @@ pub use chip_trailer::{
 pub use chips::{
     build_quick_chips, cabin_pace, chip_action, chip_dismissed_for_good, chip_intent,
     chip_key_embeds_chat_text, chip_memory_key, chip_scan, chip_thread_from_messages,
-    context_fingerprint, detect_chip_context, detect_chip_stage, disk_is_low, empty_chip_memory,
-    home_slash_cmd, home_surface_from_nav, idea_talk_chips, is_turn_outcome_chip,
-    nav_from_chip_value, predict_intents, prune_retired_chip_memory, quick_chip_intent,
-    remember_chip_click, remember_chip_dismiss, remember_chip_turn_outcome, remember_home_slash,
-    remember_home_surface, remember_intent, remember_typed_prompt, retired_mode_value,
-    scrub_chat_text_chip_keys, skill_offer_chip, swap_in_code_starters, top_habit_labels,
-    transition_decay_factor, transition_next_step_odds, transition_probability,
-    transition_vocabulary_size, CabinPace, ChipAction, ChipInput, ChipKind, ChipMemory,
-    ChipSignals, ChipStage, ChipThread, PredictedIntent, QuickChip, TransitionRow, CHIP_HARD_MAX,
-    CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX, TRANSITION_HALF_LIFE_MS, TRANSITION_LAPLACE_ALPHA,
-    TRANSITION_MIN_OUTGOING, TRANSITION_PRUNE_MIN, UNDO_CHIP_ID,
+    context_fingerprint, custom_chips_from_memory, detect_chip_context, detect_chip_stage,
+    disk_is_low, empty_chip_memory, home_slash_cmd, home_surface_from_nav, idea_talk_chips,
+    is_turn_outcome_chip, nav_from_chip_value, predict_intents, prune_retired_chip_memory,
+    quick_chip_intent, remember_chip_click, remember_chip_dismiss, remember_chip_turn_outcome,
+    remember_home_slash, remember_home_surface, remember_intent, remember_typed_prompt,
+    retired_mode_value, scrub_chat_text_chip_keys, set_custom_chips, skill_offer_chip,
+    swap_in_code_starters, top_habit_labels, transition_decay_factor, transition_next_step_odds,
+    transition_probability, transition_vocabulary_size, CabinPace, ChipAction, ChipInput,
+    ChipKind, ChipMemory, ChipSignals, ChipStage, ChipThread, PredictedIntent, QuickChip,
+    TransitionRow, UserChip, CHIP_HARD_MAX, CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX,
+    TRANSITION_HALF_LIFE_MS, TRANSITION_LAPLACE_ALPHA, TRANSITION_MIN_OUTGOING,
+    TRANSITION_PRUNE_MIN, UNDO_CHIP_ID,
 };
 pub use connector::{
     connector_url_allowed, extract_connector_cmds, github_api_path, map_website_connector_name,

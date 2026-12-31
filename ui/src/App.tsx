@@ -1422,6 +1422,11 @@ export function App() {
                 setView("chat");
               }}
               onResume={sendResumed}
+              onUndoToast={(message, onUndo, durationMs) => {
+                const id = `workboard:${++homeUndoSeqRef.current}`;
+                homeUndoRef.current.set(id, onUndo);
+                toast("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Workboard", durationMs);
+              }}
             />
           </Page>
         ) : null;

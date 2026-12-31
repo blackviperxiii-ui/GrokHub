@@ -1,0 +1,1 @@
+- Home Needs attention shows paused and failed Agent Inbox tasks with Resume, Open chat, and Dismiss.

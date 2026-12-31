@@ -5926,6 +5926,8 @@ pub fn run() {
             quick_chips,
             chip_outcome,
             chips::settle_hidden_chip,
+            chips::get_custom_chips,
+            chips::set_custom_chips,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,

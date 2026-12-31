@@ -15,7 +15,7 @@ pub const CHIP_HARD_MAX: usize = 8;
 /// On-disk `chips.json` schema. v1 embedded raw chat in keys; v2 uses opaque hashes.
 /// 3: retired mode kind dropped, replay-unsafe text scrubbed, local chip log.
 /// 4: decayed transition rows with timestamps and Laplace smoothing, label-policy v2.
-pub const CHIP_MEMORY_VERSION: u32 = 4;
+pub const CHIP_MEMORY_VERSION: u32 = 5;
 /// Half-life for chip transition weights (30 days, matching `learn::belief::HALF_LIFE_MS`).
 pub const TRANSITION_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Minimum decayed outgoing transition weight before the next-step feature activates.
@@ -444,6 +444,27 @@ pub struct ChipMemory {
     /// when it may show again (Unix ms). See [`crate::chip_store::snooze_chip`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub snoozed: BTreeMap<String, u64>,
+    /// User-defined chips from Settings (label + value), some pinned to the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<UserChip>,
+    /// Running per-slot examination counts from shuffled rows only (outside the
+    /// 400-row event log). See [`crate::chip_rank::SlotExam`].
+    #[serde(default, skip_serializing_if = "crate::chip_rank::SlotExam::is_empty")]
+    pub slot_exam: crate::chip_rank::SlotExam,
+}
+
+/// A chip the person wrote in Settings → Behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserChip {
+    /// Stable id (never the label): `custom` chips use this after the prefix.
+    pub id: String,
+    pub label: String,
+    /// What tapping the chip puts in the box or sends.
+    pub value: String,
+    /// When true, the chip always takes a row slot (habits never displace it).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// How often one intent was used, by local hour and weekday.
@@ -483,6 +504,8 @@ impl Default for ChipMemory {
             trailer_off_at: 0,
             reply_picks: BTreeMap::new(),
             snoozed: BTreeMap::new(),
+            custom: Vec::new(),
+            slot_exam: crate::chip_rank::SlotExam::default(),
         }
     }
 }
@@ -1468,6 +1491,62 @@ pub fn top_intent_label(intents: &BTreeMap<PredictedIntent, f32>) -> Option<&'st
         PredictedIntent::Review => "review code",
         PredictedIntent::Chat => "chat",
     })
+}
+
+/// Custom chips the person wrote in Settings, as pool candidates.
+pub fn custom_chips_from_memory(memory: &ChipMemory) -> Vec<QuickChip> {
+    memory
+        .custom
+        .iter()
+        .filter(|c| !c.label.trim().is_empty() && !c.value.trim().is_empty())
+        .map(|c| {
+            chip(
+                &format!("custom:{}", c.id),
+                c.label.trim(),
+                c.value.trim(),
+                ChipKind::Chat,
+                if c.pinned { 100.0 } else { 55.0 },
+                if c.pinned {
+                    "Pinned by you"
+                } else {
+                    "Your custom chip"
+                },
+            )
+        })
+        .collect()
+}
+
+/// Replace the person's custom chips (Settings). Empty labels/values are dropped.
+pub fn set_custom_chips(mem: &mut ChipMemory, chips: Vec<UserChip>) {
+    mem.custom = chips
+        .into_iter()
+        .filter_map(|mut c| {
+            c.label = c.label.trim().to_string();
+            c.value = c.value.trim().to_string();
+            c.id = c.id.trim().to_string();
+            if c.label.is_empty() || c.value.is_empty() {
+                return None;
+            }
+            if c.id.is_empty() {
+                c.id = format!("{:x}", crate::now_ms());
+            }
+            // Ids stay alphanumeric plus dash/underscore so the pool key is stable.
+            c.id = c
+                .id
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            Some(c)
+        })
+        .take(24)
+        .collect();
+    mem.updated_at = crate::now_ms();
 }
 
 fn chip(id: &str, label: &str, value: &str, kind: ChipKind, score: f32, hint: &str) -> QuickChip {
@@ -3306,6 +3385,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     }
     // Feature offers come first so a plain chip with the same text yields.
     chips.extend(input.extra.iter().cloned());
+    chips.extend(custom_chips_from_memory(input.memory));
     chips.extend(home_signal_chips(&input));
     chips.extend(signal_chips(&input));
     chips.extend(draft_prediction_chips(input.draft));

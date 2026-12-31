@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebAccess as Shape } from "./api";
@@ -9,9 +9,27 @@ const api = vi.hoisted(() => ({
   setLanListeners: vi.fn<(allow: boolean) => Promise<boolean>>(),
 }));
 
-vi.mock("./api", () => api);
+const clipboard = vi.hoisted(() => ({
+  copyText: vi.fn<(text: string) => Promise<boolean>>(),
+}));
 
-import { CERT_NOTE, REFRESH_MS, WEB_NOTE, WebAccess } from "./WebAccess";
+vi.mock("./api", () => api);
+vi.mock("./features/clipboard/copyText", () => clipboard);
+
+import {
+  CERT_NOTE,
+  CODE_COPIED,
+  COPY_CODE,
+  COPY_FAILED,
+  COPY_LINK,
+  LAN_LABEL,
+  LINK_COPIED,
+  RESTARTING,
+  REFRESH_MS,
+  TURNING_ON,
+  WEB_NOTE,
+  WebAccess,
+} from "./WebAccess";
 
 const PRINT =
   "3A:1F:00:9C:42:7E:D1:08:BB:65:2C:F4:90:1D:E7:53:6A:0B:C8:24:71:9E:F3:5D:86:2A:E0:47:1C:B9:D5:6F";
@@ -31,6 +49,8 @@ describe("WebAccess", () => {
     api.getWebAccess.mockReset();
     api.setWebAccess.mockReset();
     api.setLanListeners.mockReset();
+    clipboard.copyText.mockReset();
+    clipboard.copyText.mockResolvedValue(true);
   });
 
   it("turns web access on, shows the pairing links and code, and turns it off", async () => {
@@ -161,7 +181,7 @@ describe("WebAccess", () => {
     api.setLanListeners.mockResolvedValue(true);
     render(<WebAccess />);
 
-    const lanCheckbox = await screen.findByRole("checkbox", { name: /Allow LAN connections/i });
+    const lanCheckbox = await screen.findByRole("checkbox", { name: LAN_LABEL });
     expect(lanCheckbox).not.toBeChecked();
 
     await userEvent.click(lanCheckbox);
@@ -178,10 +198,78 @@ describe("WebAccess", () => {
     api.setWebAccess.mockResolvedValueOnce({ ...OFF, lanAllowed: true }).mockRejectedValueOnce("port 4620 busy");
     render(<WebAccess />);
 
-    const lanCheckbox = await screen.findByRole("checkbox", { name: /Allow LAN connections/i });
+    const lanCheckbox = await screen.findByRole("checkbox", { name: LAN_LABEL });
     await userEvent.click(lanCheckbox);
     expect(await screen.findByText("port 4620 busy")).toBeInTheDocument();
     expect(screen.queryByRole("img", { name: /QR code/i })).toBeNull();
     expect(screen.getByRole("button", { name: "Turn on web access" })).toBeInTheDocument();
+  });
+
+  it("copies a pairing link and the code through the shared helper", async () => {
+    api.getWebAccess.mockResolvedValue(ON);
+    render(<WebAccess />);
+    await screen.findByLabelText("Pairing code");
+
+    await userEvent.click(screen.getAllByRole("button", { name: COPY_LINK })[0]);
+    expect(clipboard.copyText).toHaveBeenCalledWith(ON.links[0]);
+    expect(await screen.findByRole("status")).toHaveTextContent(LINK_COPIED);
+
+    await userEvent.click(screen.getByRole("button", { name: COPY_CODE }));
+    expect(clipboard.copyText).toHaveBeenCalledWith(ON.code);
+    expect(await screen.findByRole("status")).toHaveTextContent(CODE_COPIED);
+  });
+
+  it("announces when copy fails", async () => {
+    api.getWebAccess.mockResolvedValue(ON);
+    clipboard.copyText.mockResolvedValue(false);
+    render(<WebAccess />);
+    await screen.findByLabelText("Pairing code");
+    await userEvent.click(screen.getByRole("button", { name: COPY_CODE }));
+    expect(await screen.findByRole("status")).toHaveTextContent(COPY_FAILED);
+  });
+
+  it("shows Turning on… and blocks a second click while starting", async () => {
+    let finish: ((value: Shape) => void) | undefined;
+    api.getWebAccess.mockResolvedValue(OFF);
+    api.setWebAccess.mockImplementation(
+      () =>
+        new Promise<Shape>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<WebAccess />);
+    const onBtn = await screen.findByRole("button", { name: "Turn on web access" });
+    await userEvent.click(onBtn);
+    expect(await screen.findByRole("button", { name: TURNING_ON })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(TURNING_ON);
+    expect(screen.getByRole("checkbox", { name: LAN_LABEL })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: TURNING_ON }));
+    expect(api.setWebAccess).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish?.(ON);
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Turn off web access" })).toBeEnabled());
+  });
+
+  it("shows Restarting… and disables controls while LAN restart runs", async () => {
+    let finishLan: ((value: boolean) => void) | undefined;
+    api.getWebAccess.mockResolvedValue({ ...ON, lanAllowed: false });
+    api.setLanListeners.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishLan = resolve;
+        }),
+    );
+    api.setWebAccess.mockResolvedValue({ ...ON, lanAllowed: true });
+    render(<WebAccess />);
+    const lanCheckbox = await screen.findByRole("checkbox", { name: LAN_LABEL });
+    await userEvent.click(lanCheckbox);
+    expect(await screen.findByRole("status")).toHaveTextContent(RESTARTING);
+    expect(lanCheckbox).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Turn off web access" })).toBeDisabled();
+    await act(async () => {
+      finishLan?.(true);
+    });
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: LAN_LABEL })).toBeEnabled());
   });
 });
