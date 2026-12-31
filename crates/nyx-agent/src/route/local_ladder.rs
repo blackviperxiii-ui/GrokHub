@@ -10,9 +10,42 @@
 //!   (escalate when a turn needs it, de-escalate back to Light on calm
 //!   follow-ups).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
 use nyx_core::local_setup::{self, ModelKind, UseCase};
 
 use super::{ladder, local, local_scale, sizing};
+
+thread_local! {
+    /// Measured decode tok/s by model id (bare or prefixed). Used by
+    /// [`pick_fastest_casual`] when present; catalog priors fill in otherwise.
+    static MEASURED_TPS: RefCell<BTreeMap<String, f64>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Record a measured decode speed for casual cold-start ranking.
+pub fn note_measured_tps(id: &str, decode_tok_s: f64) {
+    let bare = bare_id(id.trim());
+    if bare.is_empty() || !decode_tok_s.is_finite() || decode_tok_s <= 0.0 {
+        return;
+    }
+    MEASURED_TPS.with(|m| {
+        m.borrow_mut().insert(bare.to_string(), decode_tok_s);
+    });
+}
+
+/// Clear measured speeds (tests / wiped profile).
+pub fn clear_measured_tps() {
+    MEASURED_TPS.with(|m| m.borrow_mut().clear());
+}
+
+fn measured_tps(id: &str) -> Option<f64> {
+    let bare = bare_id(id.trim());
+    MEASURED_TPS.with(|m| {
+        let map = m.borrow();
+        map.get(bare).or_else(|| map.get(id.trim())).copied()
+    })
+}
 
 /// Which product surface is requesting a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,11 +175,19 @@ fn casual_speed_prior(id: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// Measured tok/s when known, else the catalog speed prior. No hardcoded
+/// model ids or hardware names — ranking is data-driven.
+fn casual_speed_score(id: &str) -> u32 {
+    measured_tps(id)
+        .map(|t| t.round() as u32)
+        .unwrap_or_else(|| casual_speed_prior(id))
+}
+
 /// The fastest capable casual chat model in `candidates` (hardware-agnostic:
-/// catalog speed prior, then lighter footprint). Prefers Chat-surface everyday
-/// models that [`fits_casual`]; if none remain, falls back to any
-/// [`fits_casual`] / [`can_chat`] candidate so a machine with only a reasoner
-/// or coder still answers.
+/// measured tok/s when available, else catalog speed prior, then lighter
+/// footprint). Prefers Chat-surface everyday models that [`fits_casual`]; if
+/// none remain, falls back to any [`fits_casual`] / [`can_chat`] candidate so a
+/// machine with only a reasoner or coder still answers.
 pub fn pick_fastest_casual<'a>(candidates: &[&'a str]) -> Option<&'a str> {
     let casual: Vec<&'a str> = candidates
         .iter()
@@ -177,7 +218,7 @@ pub fn pick_fastest_casual<'a>(candidates: &[&'a str]) -> Option<&'a str> {
             let reason_rank = |id: &str| !is_reasoning_local(id);
             reason_rank(a)
                 .cmp(&reason_rank(b))
-                .then(casual_speed_prior(a).cmp(&casual_speed_prior(b)))
+                .then(casual_speed_score(a).cmp(&casual_speed_score(b)))
                 .then_with(|| rank_mb(b).cmp(&rank_mb(a)))
                 .then_with(|| b.cmp(a))
         })
@@ -1199,5 +1240,80 @@ mod tests {
         // Only a reasoner or coder installed: still answers rather than pausing.
         assert_eq!(pick_fastest_casual(&[REASON_8B]), Some(REASON_8B));
         assert_eq!(pick_fastest_casual(&[CODE_LIGHT]), Some(CODE_LIGHT));
+    }
+
+    #[test]
+    fn ac8_cold_casual_picks_by_measured_speed_then_catalog_prior_and_fit() {
+        clear_measured_tps();
+        // Catalog prior alone: the smaller everyday chat model outranks the
+        // larger one on tok/s prior + footprint (no hardcoded winner id in
+        // the picker — only fixture ids in this test).
+        let by_catalog = pick_fastest_casual(&[CHAT_STANDARD, CHAT_LIGHT]);
+        assert_eq!(
+            by_catalog,
+            Some(CHAT_LIGHT),
+            "catalog prior + fit picks the faster small chat model"
+        );
+        assert_eq!(
+            pick_fastest_casual(&[CHAT_LIGHT, CHAT_STANDARD]),
+            Some(CHAT_LIGHT),
+            "order of candidates must not matter"
+        );
+
+        // Measured tok/s overrides catalog: the larger model "measures" faster.
+        note_measured_tps(CHAT_STANDARD, 120.0);
+        note_measured_tps(CHAT_LIGHT, 20.0);
+        assert_eq!(
+            pick_fastest_casual(&[CHAT_LIGHT, CHAT_STANDARD]),
+            Some(CHAT_STANDARD),
+            "measured speed beats catalog prior"
+        );
+        clear_measured_tps();
+        // Reasoners still lose to chat-capable everyday models.
+        note_measured_tps(REASON_8B, 999.0);
+        assert_eq!(
+            pick_fastest_casual(&[REASON_8B, CHAT_LIGHT]),
+            Some(CHAT_LIGHT),
+            "fit (non-reasoner) still beats a fast reasoner"
+        );
+        clear_measured_tps();
+    }
+
+    #[test]
+    fn ac2_router_choose_reuses_start_light_warm_model_on_light_chat() {
+        // Through Router::choose (not only chat_may_use_warm): a warm
+        // StartLight-capable chat model stays selected on light chat.
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let reg = catalog_registry(true, true);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let mut inp = base_input(
+            "chat:default",
+            false,
+            "hi there, how is the day going",
+            0.1,
+            LocalGate::now(false, false, false),
+        );
+        inp.light_chat = true;
+        inp.ask_kind = Some(super::super::ask::AskKind::Greeting);
+        inp.local_warm = true;
+        inp.loaded_local_model = Some(CHAT_LIGHT);
+        inp.size = Some(super::super::sizing::SizeEstimate {
+            size: super::super::sizing::TaskSize::Tiny,
+            ..Default::default()
+        });
+        let r = Router::choose(&inp, &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("local", CHAT_LIGHT),
+            "AC-2 Router::choose reuses warm StartLight model: {:?}",
+            r.rule_ids
+        );
+        assert!(
+            r.rule_ids.contains(&"route:light_chat_local".into())
+                || r.rule_ids.iter().any(|id| id.contains("local")),
+            "expected a local light-chat rule: {:?}",
+            r.rule_ids
+        );
     }
 }

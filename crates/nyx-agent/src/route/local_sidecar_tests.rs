@@ -3820,3 +3820,150 @@ fn preflight_vram_check_refuses_start_when_another_app_exhausts_vram_and_ram() {
     drop(_reset);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ac2_start_light_warm_model_reused_on_light_chat_without_reload() {
+    use super::super::light_start as ls;
+    use super::super::local_task;
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard};
+    use nyx_core::local_skills::TaskKind;
+
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _turns = ls::TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("ac2-start-light-reuse");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let coder =
+        nyx_core::local_setup::model_by_id("qwen2.5-coder-7b-instruct-q4_k_m").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let coder_path = nyx_core::model_download::final_path(&models, coder);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&coder_path, b"coder").unwrap();
+    nyx_core::model_download::activate(&models, light).unwrap();
+    clear_paths_cache();
+
+    plant_model_for_test_with_stand_in(
+        &light_path,
+        Some(super::super::local_swap::StandIn::StartLight),
+    );
+    LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
+
+    ls::reset_turns();
+    ls::remember(ls::Start {
+        class: ls::TaskClass::Casual,
+        tier: ls::Tier::Light,
+        pressure: ls::Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 1,
+        structural_coding: false,
+    });
+    let _kind = local_task::KindGuard::set(Some(TaskKind::Chat));
+    let keep = ResidencyDecision {
+        target_model: light.id.to_string(),
+        keep_loaded: true,
+        swap_trigger: None,
+        evidence: "same_lane",
+    };
+    let _lock = ResidencyLockGuard::arm(&keep);
+
+    // Sidecar path: warm StartLight must not reload for light chat.
+    assert!(
+        !will_start_or_switch_for(&dir, Some(light.id)),
+        "AC-2: StartLight warm model reused; no reload"
+    );
+    assert_eq!(
+        loaded().map(|l| l.model),
+        Some(light_path.clone()),
+        "still on the StartLight file"
+    );
+    assert_eq!(
+        loaded().and_then(|l| l.stand_in),
+        Some(super::super::local_swap::StandIn::StartLight)
+    );
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_requested_resident_id_not_user_pick_lock_holds_keyword_code() {
+    use super::super::light_start as ls;
+    use super::super::local_task;
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard};
+    use nyx_core::local_skills::TaskKind;
+
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _turns = ls::TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("e2e-resident-id-not-userpick");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
+
+    let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+    let coder =
+        nyx_core::local_setup::model_by_id("qwen2.5-coder-7b-instruct-q4_k_m").unwrap();
+    let light_path = nyx_core::model_download::final_path(&models, light);
+    let coder_path = nyx_core::model_download::final_path(&models, coder);
+    std::fs::write(&light_path, b"light").unwrap();
+    std::fs::write(&coder_path, b"coder").unwrap();
+    nyx_core::model_download::activate(&models, light).unwrap();
+    clear_paths_cache();
+
+    plant_model_for_test_with_stand_in(
+        &light_path,
+        Some(super::super::local_swap::StandIn::StartLight),
+    );
+    LAST_SWAP_SECS.store(0, Ordering::SeqCst); // outside cooldown
+
+    ls::reset_turns();
+    ls::remember(ls::Start {
+        class: ls::TaskClass::General,
+        tier: ls::Tier::Light,
+        pressure: ls::Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    });
+    // Keyword-only Code task (no structural evidence).
+    let _kind = local_task::KindGuard::set(Some(TaskKind::Code));
+    let keep = ResidencyDecision {
+        target_model: light.id.to_string(),
+        keep_loaded: true,
+        swap_trigger: None,
+        evidence: "same_lane",
+    };
+    let _lock = ResidencyLockGuard::arm(&keep);
+
+    // Request names the resident model id (what chat serves after Router::choose).
+    assert!(
+        !will_start_or_switch_for(&dir, Some(light.id)),
+        "e2e issue 2: resident id is not UserPick; lock Holds through keyword-Code"
+    );
+    // A genuine different pick still switches.
+    assert!(
+        will_start_or_switch_for(&dir, Some(coder.id)),
+        "a real differing pick still overrides"
+    );
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}

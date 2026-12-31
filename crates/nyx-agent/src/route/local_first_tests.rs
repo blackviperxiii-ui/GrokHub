@@ -822,3 +822,95 @@ fn retry_on_frontier_still_leaves_a_coding_sticky_session() {
         retried.rule_ids
     );
 }
+
+#[test]
+fn ac1_live_decide_and_choose_keep_resident_local_on_casual() {
+    use nyx_core::model_registry::store::load_registry;
+    use std::collections::BTreeMap;
+
+    use super::sticky::{self, clear_all_residency};
+    use super::{Router, RouteInput};
+
+    let chat = Chat::new("ac1-residency-keep", &[GENERAL]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(GENERAL);
+    clear_all_residency();
+
+    let d1 = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
+    here(&d1.route, GENERAL);
+    let key = chat.session.as_str();
+    let res = sticky::residency(key).expect("residency after first casual turn");
+    assert_eq!(res.model_id, GENERAL);
+    let last1 = sticky::last_decision(key).expect("last decision");
+    assert!(last1.keep_loaded, "cold/same-lane keep");
+    assert!(last1.swap_trigger.is_none());
+
+    let d2 = live::decide(&chat.dir, &chat.say(2, POKING), NOW + 1_000);
+    here(&d2.route, GENERAL);
+    let last2 = sticky::last_decision(key).expect("keep decision");
+    assert!(last2.keep_loaded);
+    assert_eq!(last2.target_model, GENERAL);
+    assert_eq!(
+        live::session_model(key).map(|(m, _)| m).as_deref(),
+        Some(GENERAL),
+        "episode model kept on the resident"
+    );
+
+    // Router::choose with the warm resident loaded (mirrors the light-chat
+    // reuse path after live::decide kept the episode) returns that model.
+    let reg = load_registry(&chat.dir);
+    let profiles = BTreeMap::new();
+    let table = super::table::RoutingTable::default();
+    let mut input = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.3",
+        text: "hi",
+        ctx_tokens: 200,
+        needs_tools: false,
+        light_chat: true,
+        chat_online_first: true,
+        local_warm: true,
+        loaded_local_model: Some(GENERAL),
+        local: local::LocalGate {
+            enabled: true,
+            capacity: local::LocalCapacity {
+                ready: true,
+                level: nyx_core::local_governor::Level::Normal,
+            },
+            tier: format!("local:{GENERAL}"),
+            ..local::LocalGate::default()
+        },
+        ..RouteInput::default()
+    };
+    input.ask_kind = Some(super::ask::AskKind::Greeting);
+    input.d = 0.1;
+    input.size = Some(super::sizing::SizeEstimate {
+        size: super::sizing::TaskSize::Tiny,
+        ..Default::default()
+    });
+    let chosen = Router::choose(&input, &reg, &profiles, &table, NOW + 2_000);
+    assert_eq!(
+        (chosen.provider.as_str(), chosen.model.as_str()),
+        ("local", GENERAL),
+        "Router::choose returns the resident: {:?}",
+        chosen.rule_ids
+    );
+}
+
+#[test]
+fn ac9_casual_stays_local_with_online_detection_cached() {
+    let chat = Chat::new("ac9-online-cached", &[GENERAL]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(GENERAL);
+    // Online detection already cached (not Unknown / not forcing a fresh probe).
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+    let _online = nyx_core::offline::force_for_thread(false);
+    let route = chat.route(&chat.say(1, HOWS_YOUR_DAY));
+    here(&route, GENERAL);
+    assert!(
+        route.provider == "local",
+        "AC-9: casual stays local while online is cached: {:?}",
+        route.rule_ids
+    );
+}

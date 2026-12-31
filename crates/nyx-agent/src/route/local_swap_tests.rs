@@ -3591,3 +3591,150 @@ fn ac6_length_alone_never_swaps_resident_light() {
     };
     assert_eq!(plan(nq), Plan::Keep, "AC-6 200-char question Keep");
 }
+
+#[test]
+fn residency_lock_overrides_for_real_failure() {
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard, SwapTrigger};
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    // Structural coding would BestFor(Code) when the lock is broken.
+    let start = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: true,
+    };
+    let base = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(base),
+        Plan::Keep,
+        "lock Holds structural coding without override"
+    );
+
+    let fail = ResidencyDecision {
+        target_model: CODER_7B.into(),
+        keep_loaded: false,
+        swap_trigger: Some(SwapTrigger::RealFailure),
+        evidence: "real_failure",
+    };
+    let _g = ResidencyLockGuard::arm(&fail);
+    match plan(base) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("RealFailure override must leave Keep, got {other:?}"),
+    }
+}
+
+#[test]
+fn residency_lock_overrides_for_context_overflow() {
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard, SwapTrigger};
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: true,
+    };
+    let base = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(base),
+        Plan::Keep,
+        "lock Holds structural coding without override"
+    );
+
+    let overflow = ResidencyDecision {
+        target_model: CODER_7B.into(),
+        keep_loaded: false,
+        swap_trigger: Some(SwapTrigger::ContextOverflow),
+        evidence: "context_overflow",
+    };
+    let _g = ResidencyLockGuard::arm(&overflow);
+    match plan(base) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("ContextOverflow override must leave Keep, got {other:?}"),
+    }
+}
+
+#[test]
+fn e2e_resident_model_id_is_not_user_pick_lock_holds_keyword_code() {
+    // Issue 2: naming the already-resident model (Router::choose → req.model)
+    // must not count as UserPick / explicit_pick override. A keyword-Code
+    // casual/general turn still Holds.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::General,
+        tier: Tier::Light,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    };
+    let n = Now {
+        // home == loaded: the request named the resident model itself.
+        home: &light_path,
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        // Pre-fix path set explicit_pick for any concrete model id; residency
+        // override must still refuse to break the lock when home == loaded.
+        explicit_pick: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&light_path, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        Plan::Keep,
+        "resident id is not UserPick; lock Holds through keyword-Code"
+    );
+    let (_, why) = target(&n);
+    assert_ne!(why, Some(StandIn::BestFor(TaskKind::Code)));
+}

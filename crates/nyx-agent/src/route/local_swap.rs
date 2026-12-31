@@ -593,12 +593,29 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
 }
 
 /// True when a residency lock may be broken by a hard override this turn.
+///
+/// Only RealFailure / ContextOverflow / HardwareContention / UserPick may
+/// break the lock. A request that merely names the already-resident model
+/// (Router::choose → req.model) is not a UserPick. ChatTier alone is not
+/// either.
 fn residency_override(n: &Now<'_>) -> bool {
     if !n.residency_lock {
         return true;
     }
-    if n.forced || n.explicit_pick || n.chat.is_some() {
+    // Forced Settings home file = UserPick.
+    if n.forced {
         return true;
+    }
+    // Explicit pick only when the requested home differs from what's loaded
+    // (naming the resident after Router::choose is not a UserPick).
+    if n.explicit_pick {
+        let differs = match n.loaded {
+            Some((running, _)) => running != n.home,
+            None => true,
+        };
+        if differs {
+            return true;
+        }
     }
     if n.low_battery || n.scale.gaming {
         return true;

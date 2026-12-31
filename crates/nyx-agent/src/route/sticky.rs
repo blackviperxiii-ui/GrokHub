@@ -313,9 +313,15 @@ pub struct ResidencyDecision {
 }
 
 impl ResidencyDecision {
-    /// True when the sidecar planner must hold the resident model.
+    /// True when the sidecar planner must consult residency this turn.
+    ///
+    /// Keep-loaded decisions hold the lock. Hard overrides
+    /// ([`SwapTrigger::overrides_lock`]) also keep the lock flag so
+    /// [`super::local_swap::plan`] can see [`residency_lock_override`] and
+    /// break Keep for the right reason — without letting light_start /
+    /// best_for step-ups sneak in first.
     pub fn locks_sidecar(&self) -> bool {
-        self.keep_loaded && self.swap_trigger.is_none_or(|t| !t.overrides_lock())
+        self.keep_loaded || self.swap_trigger.is_some_and(|t| t.overrides_lock())
     }
 }
 
@@ -342,9 +348,14 @@ pub struct ResidencyInput<'a> {
 }
 
 static RESIDENCY: Mutex<Option<BTreeMap<String, ResidencyState>>> = Mutex::new(None);
+static LAST_DECISION: Mutex<Option<BTreeMap<String, ResidencyDecision>>> = Mutex::new(None);
 
 fn residency_map() -> MutexGuard<'static, Option<BTreeMap<String, ResidencyState>>> {
     RESIDENCY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn decision_map() -> MutexGuard<'static, Option<BTreeMap<String, ResidencyDecision>>> {
+    LAST_DECISION.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Current residency for a conversation, if any.
@@ -365,11 +376,39 @@ pub fn clear_residency(conversation_id: &str) {
     if let Some(m) = residency_map().as_mut() {
         m.remove(conversation_id);
     }
+    if let Some(m) = decision_map().as_mut() {
+        m.remove(conversation_id);
+    }
+}
+
+/// Last [`evaluate_residency`] decision for this conversation (this turn).
+pub fn last_decision(conversation_id: &str) -> Option<ResidencyDecision> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    decision_map()
+        .as_ref()
+        .and_then(|m| m.get(conversation_id).cloned())
+}
+
+fn remember_decision(conversation_id: &str, decision: &ResidencyDecision) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let mut g = decision_map();
+    let m = g.get_or_insert_with(BTreeMap::new);
+    if m.len() >= RESIDENCY_CAP && !m.contains_key(conversation_id) {
+        if let Some(old) = m.keys().next().cloned() {
+            m.remove(&old);
+        }
+    }
+    m.insert(conversation_id.to_string(), decision.clone());
 }
 
 #[cfg(test)]
 pub fn clear_all_residency() {
     *residency_map() = None;
+    *decision_map() = None;
 }
 
 fn store_residency(conversation_id: &str, state: ResidencyState) {
@@ -393,6 +432,13 @@ fn store_residency(conversation_id: &str, state: ResidencyState) {
 
 /// Evaluate and update per-conversation residency for this user turn.
 pub fn evaluate_residency(input: ResidencyInput<'_>) -> ResidencyDecision {
+    let conversation_id = input.conversation_id;
+    let decision = evaluate_residency_inner(input);
+    remember_decision(conversation_id, &decision);
+    decision
+}
+
+fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
     let prior = residency(input.conversation_id);
     let proposed = input
         .proposed_model
@@ -911,7 +957,24 @@ mod tests {
             evidence: "real_failure",
         };
         let _g = ResidencyLockGuard::arm(&swap);
-        assert!(!residency_locked());
+        // Hard overrides keep the lock flag so plan sees the override.
+        assert!(residency_locked());
+        assert!(swap.locks_sidecar());
         assert_eq!(residency_lock_override(), Some(SwapTrigger::RealFailure));
+    }
+
+    #[test]
+    fn last_decision_remembers_evaluate_residency() {
+        clear_all_residency();
+        let d = evaluate_residency(base_input("res-last"));
+        assert_eq!(last_decision("res-last").as_ref(), Some(&d));
+        assert!(d.keep_loaded);
+        let mut next = base_input("res-last");
+        next.now_ms = 2_000;
+        next.real_failure = true;
+        next.proposed_model = Some("other-model");
+        let fail = evaluate_residency(next);
+        assert_eq!(fail.swap_trigger, Some(SwapTrigger::RealFailure));
+        assert_eq!(last_decision("res-last").as_ref(), Some(&fail));
     }
 }
