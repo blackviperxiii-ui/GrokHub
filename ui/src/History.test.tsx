@@ -42,6 +42,8 @@ const api = vi.hoisted(() => ({
   onChatEvent: vi.fn<() => Promise<() => void>>(),
   onEventGap: vi.fn<() => Promise<() => void>>(),
   onFileDrop: vi.fn<() => Promise<() => void>>(),
+  listChatDeferredAttachments: vi.fn(() => Promise.resolve([])),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./api", async () => {
@@ -918,5 +920,27 @@ describe("Delete all and the open chat", () => {
     expect(await screen.findByText(/history offline/)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("listitem", { name: "Recovered chat" })).toBeVisible();
+  });
+
+  it("virtualizes a long chat list so the DOM stays bounded and search still finds a row", async () => {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      row(`chat-${i}`, i === 55 ? "Needle chat fifty-five" : `Chat number ${i}`, at(0, 9) - i * 60_000),
+    );
+    api.listChats.mockResolvedValue(many);
+    api.searchChats.mockImplementation(async (q) =>
+      many.filter((r) => r.title.toLowerCase().includes(q.toLowerCase())),
+    );
+    const { container } = render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    expect(await screen.findByText("Chat number 0")).toBeVisible();
+    const mounted = container.querySelectorAll(".history-virtual .card.chat-row");
+    expect(mounted.length).toBeGreaterThan(0);
+    expect(mounted.length).toBeLessThan(60);
+    expect(screen.queryByText("Needle chat fifty-five")).toBeNull();
+
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search chats" }), "Needle");
+    await waitFor(() => {
+      expect(api.searchChats).toHaveBeenCalled();
+    });
+    expect(await screen.findByRole("listitem", { name: "Needle chat fifty-five" })).toBeVisible();
   });
 });
