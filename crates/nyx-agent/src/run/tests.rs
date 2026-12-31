@@ -894,6 +894,54 @@ fn truncated_retry_repeating_answer_is_saved_once() {
     assert_eq!(assistant_texts(&history), vec![answer.to_string()]);
 }
 
+/// Two truncated attempts that continue (handoff-style), then a final
+/// continuation. Each truncated step must keep the full reconciled reply in
+/// `resume_prefix` — not only that attempt's `turn.text` — or the next
+/// continuation drops earlier legitimate text from history.
+#[test]
+fn truncated_retries_keep_earlier_legitimate_reply_text() {
+    let dir = workspace("trunc-keep-prior");
+    let first = "First half of the answer about the note.";
+    let second = " Second half continues with more detail.";
+    let third = " And the closing sentence.";
+    let full = format!("{first}{second}{third}");
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: first.into(),
+                calls: Vec::new(),
+                usage: Usage::default(),
+                truncated: true,
+            },
+            ScriptTurn {
+                text: second.into(),
+                calls: Vec::new(),
+                usage: Usage::default(),
+                truncated: true,
+            },
+            ScriptTurn::text(third),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run(
+        &script,
+        &dir,
+        6,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(shown_after_drops(&events), full);
+    assert_eq!(
+        assistant_texts(&history),
+        vec![full.clone()],
+        "history must keep the first truncated half across later continuations"
+    );
+}
+
 #[test]
 fn tool_then_repeated_final_answer_shows_once() {
     let dir = workspace("tool-repeat-final");
@@ -3211,6 +3259,127 @@ fn context_overflow_compaction_clears_stale_prompt_mark() {
     let fresh = crate::compact::trigger_tokens(&history, state.prompt_mark);
     assert_eq!(fresh, crate::compact::estimate_input_tokens(&history));
     assert!(crate::compact::trigger_tokens(&history, stale) > fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Context-overflow mid-stream must persist only leak-scrubbed text into
+/// history / resume_prefix — same rule as the CutOff interrupt path (#3621).
+#[test]
+fn context_overflow_resume_partial_is_leak_scrubbed() {
+    struct LeakThenOverflow(AtomicUsize);
+    impl ModelClient for LeakThenOverflow {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    sink(StreamEvent::TextDelta(TUNEUP_MONOLOGUE.to_string()));
+                    Err(ClientError::Protocol(
+                        "HTTP 400: maximum context length exceeded".into(),
+                    ))
+                }
+                1 => Ok(crate::TurnOutput {
+                    text: "<summary>Earlier work summarized.</summary>".into(),
+                    ..Default::default()
+                }),
+                _ => panic!("unexpected extra model call"),
+            }
+        }
+    }
+
+    let dir = workspace("overflow-leak-scrub");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let client = LeakThenOverflow(AtomicUsize::new(0));
+    let input = LoopIn {
+        client: &client,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "overflow-leak-scrub/a1",
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 10_000,
+        tasks: None,
+        depth: 1,
+        agent_id: Some("a1"),
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let ask = "continue";
+    let mut history = vec![msg("user", "earlier work"), msg("user", ask)];
+    let mut state = TurnState::new(&input, ask, false, None, false, 1);
+    let prepared = prepare::PreparedRequest {
+        req: ResponsesRequest {
+            text_format: None,
+            model: input.model.into(),
+            effort: None,
+            input: history.clone(),
+            conversation_id: input.conversation_id.into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+        },
+        sent_len: history.len(),
+        remember: false,
+        hold_stream: false,
+        class: "chat:default",
+        hybrid_text: false,
+        _require_tool: None,
+    };
+    let outcome = stream::stream_and_decode_step(
+        &input,
+        &mut history,
+        ask,
+        1,
+        &[],
+        prepared,
+        &mut state,
+        &mut |_| {},
+    );
+    assert!(matches!(outcome, stream::StepOutcome::RetryStep));
+    assert!(state.overflow_compacted);
+    let saved = assistant_texts(&history).join("\n");
+    for banned in [
+        "This turn's required elements",
+        "Now the reply per the turn's style",
+        "Count: ~60 words",
+        "Sentence 1:",
+        "the chip instruction says",
+        "Let me call report_findings",
+    ] {
+        assert!(
+            !saved.contains(banned),
+            "overflow resume partial kept leak text {banned:?} in history:\n{saved}"
+        );
+    }
+    if let Some(prefix) = state.resume_prefix.as_deref() {
+        for banned in [
+            "This turn's required elements",
+            "Now the reply per the turn's style",
+            "Count: ~60 words",
+            "Sentence 1:",
+            "the chip instruction says",
+            "Let me call report_findings",
+        ] {
+            assert!(
+                !prefix.contains(banned),
+                "overflow resume_prefix kept leak text {banned:?}: {prefix:?}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
