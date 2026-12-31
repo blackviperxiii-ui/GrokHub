@@ -4527,6 +4527,7 @@ export function onSyncApplied(handler: (applied: SyncApplied) => void): Promise<
 export interface FleetServiceView {
   serviceInstalled: boolean;
   closeToTray: boolean;
+  snapshotCleanupError?: string | null;
 }
 
 export function getFleetLinks(): Promise<FleetLink[]> {
@@ -4583,6 +4584,10 @@ export function getFleetService(): Promise<FleetServiceView> {
 
 export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export function retrySnapshotCleanup(): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("retry_snapshot_cleanup");
 }
 
 export function getSyncPersonalLocations(): Promise<boolean> {
@@ -5295,24 +5300,6 @@ export function rememberGrant(command: string): Promise<PermissionPage> {
 
 export function forgetGrant(command: string): Promise<PermissionPage> {
   return invoke<PermissionPage>("forget_grant", { command });
-}
-
-/** Settings → Permissions → Paired computers (src-tauri/src/hub_send.rs). */
-export interface HubSendGrant {
-  everyTime: boolean;
-  status: string;
-}
-
-export function getHubSendGrant(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("get_hub_send_grant");
-}
-
-export function allowHubSendEveryTime(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("allow_hub_send_every_time");
-}
-
-export function askHubSendEachTime(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("ask_hub_send_each_time");
 }
 
 /** Connectors → GitHub (src-tauri/src/github.rs). Never holds the token. */
@@ -7761,4 +7748,9 @@ export interface RemoteAlert {
 /** Private local/Tailscale alert stream for Needs-you prompts and finished runs. */
 export function onRemoteAlert(handler: (alert: RemoteAlert) => void): Promise<UnlistenFn> {
   return subscribe<RemoteAlert>("remote://alert", handler);
+}
+
+/** Fired when `SOUL.md` or `USER.md` changes via encrypted mesh sync. */
+export function onMemoryDocsChanged(handler: () => void): Promise<UnlistenFn> {
+  return subscribe<unknown>("memory-docs-changed", () => handler());
 }
