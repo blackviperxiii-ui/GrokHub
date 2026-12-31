@@ -137,6 +137,46 @@ fn an_unasked_orca_or_creality_default_becomes_creality_print() {
 }
 
 #[test]
+fn a_silent_orca_chosen_migrates_to_creality_print_once() {
+    let t = Tmp::new("silent-orca");
+    let config = t.config();
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("slicer-engines.json");
+    // Old builds wrote OrcaSlicer into `chosen` when nobody asked.
+    fs::write(
+        &file,
+        r#"{"chosen":"orca-slicer","custom":{},"checked":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(default_engine(&config), CrealityPrint);
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        !saved.contains("orca-slicer"),
+        "upgrade clears the silent Orca chosen: {saved}"
+    );
+    assert!(!saved.contains("defaultAsked"));
+    assert_eq!(default_engine(&config), CrealityPrint);
+}
+
+#[test]
+fn an_orca_default_set_after_creality_default_sticks() {
+    let t = Tmp::new("asked-orca");
+    let config = t.config();
+    assert_eq!(default_engine(&config), CrealityPrint);
+
+    set_default(&config, OrcaSlicer).unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+
+    let saved = fs::read_to_string(config.join("slicer-engines.json")).unwrap();
+    assert!(
+        saved.contains("\"defaultAsked\": true") || saved.contains("\"defaultAsked\":true"),
+        "explicit pick is marked so upgrades keep it: {saved}"
+    );
+    assert!(saved.contains("orca-slicer"));
+    assert_eq!(default_engine(&config), OrcaSlicer);
+}
+
+#[test]
 fn choosing_a_default_keeps_the_custom_path() {
     let t = Tmp::new("keep");
     let (config, host) = (t.config(), t.host(Os::Linux));
@@ -793,6 +833,28 @@ fn a_creality_print_8_folder_shows_the_real_build_not_7_3() {
     assert_eq!(v.version.as_deref(), Some("8.0.0.7738"));
     assert_eq!(v.refusal, None);
     assert_eq!(build::creality_version(&exe).as_deref(), Some("8.0.0.7738"));
+}
+
+#[test]
+fn finds_creality_print_8_under_program_files_creality() {
+    let t = Tmp::new("creality-8-program-files");
+    let host = Host {
+        os: Os::Windows,
+        arm: false,
+        home: Some(t.0.join("home")),
+        path: vec![],
+        roots: vec![t.0.join("Program Files")],
+        flatpak: vec![],
+        tools: None,
+    };
+    let exe = t.file("Program Files/Creality/Creality Print 8.0/CrealityPrint.exe");
+    fs::write(&exe, b"\0Creality_Print V8.0.0.7738\0\0No CLI command was specified\0").unwrap();
+    assert_eq!(detect(engine(CrealityPrint), &host), Some(exe.clone()));
+    assert_eq!(build::refusal(CrealityPrint, &exe), None);
+    assert_eq!(
+        build::creality_version(&exe).as_deref(),
+        Some("8.0.0.7738")
+    );
 }
 
 #[test]

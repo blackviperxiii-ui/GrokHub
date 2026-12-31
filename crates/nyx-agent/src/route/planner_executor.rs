@@ -939,6 +939,105 @@ mod tests {
     }
 
     #[test]
+    fn planner_and_executor_models_stay_fixed_unless_rescue_escalates() {
+        // Local-only hybrid: planner + executor each keep one model id across
+        // strikes; rescue may re-plan once, never per-step flapping.
+        let avail = OnlineAvailability::default();
+        let planner_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let exec_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let p_models = planner_models.clone();
+        let e_models = exec_models.clone();
+        let verifies = Arc::new(AtomicU32::new(0));
+        let v = verifies.clone();
+
+        let out = run_hybrid_coding_task(
+            &avail,
+            PlanningNeed {
+                multi_file: true,
+                hard: true,
+                exceeds_local_bar: true,
+            },
+            10,
+            true, // local-only: planner lane stays Local
+            "sess-sticky",
+            "task-sticky",
+            None,
+            move |lane, rescue, _, _| {
+                assert_eq!(lane, PlannerLane::Local);
+                p_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(if rescue {
+                        "local-planner-rescue".into()
+                    } else {
+                        "local-planner-fixed".into()
+                    });
+                Ok((
+                    order(&["a.rs", "b.rs"], "true"),
+                    PlannerCall {
+                        lane,
+                        model: if rescue {
+                            "local-planner-rescue".into()
+                        } else {
+                            "local-planner-fixed".into()
+                        },
+                        usage: Usage::default(),
+                        rescue,
+                    },
+                ))
+            },
+            move |_wo, strike| {
+                e_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push("local-coder-fixed".into());
+                Ok(ExecutorCall {
+                    model: "local-coder-fixed".into(),
+                    usage: Usage::default(),
+                    tool_names: vec!["search_replace".into()],
+                    strike,
+                })
+            },
+            move |_wo| {
+                let n = v.fetch_add(1, Ordering::SeqCst) + 1;
+                VerifyOutcome {
+                    passed: n >= 3,
+                    command: "true".into(),
+                    error: if n >= 3 {
+                        None
+                    } else {
+                        Some(format!("fail-{n}"))
+                    },
+                }
+            },
+        );
+
+        let planners = planner_models.lock().unwrap_or_else(|e| e.into_inner());
+        let execs = exec_models.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            execs.iter().all(|m| m == "local-coder-fixed"),
+            "executor model must stay fixed across strikes: {execs:?}"
+        );
+        assert!(
+            out.executor_calls >= 2,
+            "local strikes before rescue: {}",
+            out.executor_calls
+        );
+        assert!(
+            out.planner_calls <= 2,
+            "planner must not re-pick every executor step: {}",
+            out.planner_calls
+        );
+        assert_eq!(
+            planners.first().map(String::as_str),
+            Some("local-planner-fixed"),
+            "{planners:?}"
+        );
+        assert!(out.verify_passed);
+        assert!(out.rescue_used);
+    }
+
+    #[test]
     fn logs_planner_and_executor_separately_with_verify() {
         let dir = crate::harness::test_dir("planner-exec-log");
         let avail = OnlineAvailability::default();

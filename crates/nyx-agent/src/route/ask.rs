@@ -1409,6 +1409,22 @@ pub fn is_deep_research(text: &str) -> bool {
     features(text).deep_research
 }
 
+/// Drop http(s) URLs so path slashes and status IDs never look like math.
+fn without_urls(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|w| {
+            let bare = w.trim_matches(|c: char| "`'\"(),:;<>[]".contains(c));
+            let lw = bare.to_ascii_lowercase();
+            if lw.starts_with("http://") || lw.starts_with("https://") {
+                " "
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn features(text: &str) -> Features {
     let raw = text.trim();
     let t = raw.to_lowercase();
@@ -1456,13 +1472,15 @@ fn features(text: &str) -> Features {
     f.plan = hits(&t, &tokens, PLAN);
     f.design = hits(&t, &tokens, DESIGN);
     f.math = hits(&t, &tokens, MATH);
-    f.math_symbols = raw
+    // URL path `/` and numeric IDs must not count as equations.
+    let math_src = without_urls(raw);
+    f.math_symbols = math_src
         .chars()
         .filter(|c| "=+*/^√∑∫π≤≥≠±×÷".contains(*c))
         .count() as u32
-        + raw.matches("\\frac").count() as u32
-        + raw.matches("\\sum").count() as u32;
-    f.digits = raw.chars().filter(char::is_ascii_digit).count() as u32;
+        + math_src.matches("\\frac").count() as u32
+        + math_src.matches("\\sum").count() as u32;
+    f.digits = math_src.chars().filter(char::is_ascii_digit).count() as u32;
     f.creative = hits(&t, &tokens, CREATIVE);
     f.explain = hits(&t, &tokens, EXPLAIN);
     if f.chars <= 80
@@ -2259,6 +2277,46 @@ mod tests {
             )
             .kind,
             AskKind::Debug
+        );
+    }
+
+    #[test]
+    fn casual_main_chat_turns_with_pr_print_and_url_stay_light_chat() {
+        let none = AskContext::default();
+        let turns = [
+            "ah honestly just trying to power through some pr's…",
+            "https://x.com/elonmusk/status/2138440381725319215",
+            "check this out https://x.com/elonmusk/status/2138440381725319215",
+            "i hope not i'd like to get my hands on Grok 5.0 tonight",
+            "looks like we finally got the print going right…",
+            "apparently i just needed to grease the machine lol",
+        ];
+        for text in turns {
+            let r = read(text, &none);
+            assert!(
+                r.light_chat(),
+                "{text:?} must stay light chat, got kind={:?} rules={:?}",
+                r.kind,
+                r.rules
+            );
+            assert!(
+                !matches!(
+                    r.kind,
+                    AskKind::CodeSmall
+                        | AskKind::CodeMulti
+                        | AskKind::Debug
+                        | AskKind::Plan
+                        | AskKind::Design
+                        | AskKind::Math
+                ),
+                "{text:?} must not escalate to {:?}",
+                r.kind
+            );
+        }
+        // A real equation still lands on Math.
+        assert_eq!(
+            read("solve 3x + 7 = 22 for x", &none).kind,
+            AskKind::Math
         );
     }
 

@@ -95,6 +95,7 @@ mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
+pub mod sticky;
 pub mod local_task;
 pub mod local_tie;
 pub mod local_triage;
@@ -2639,19 +2640,36 @@ impl Router {
             && warm_size
         {
             if input.chat_online_first && has_named_local_models {
-                // Light chat on the chat surface uses the model already
-                // loaded, whatever its kind, never a swap: a load would cost
-                // the turn its speed and step past Dynamic OFF or a model the
-                // user named. With none loaded it starts an installed one.
+                // Light chat keeps whatever warm chat-capable model is already
+                // loaded (no reload), except Reasoning variants — those add
+                // "Thought for Ns" and flap VRAM off the everyday model. With
+                // none suitable loaded, only start a Light local when the
+                // stage already said the turn fits on-device (`stage_fits`);
+                // otherwise chat-online-first leaves the pick to cloud.
                 loaded_local
-                    .filter(|m| !starts_cold && ids.contains(m) && local_ladder::can_chat(m))
+                    .filter(|m| {
+                        !starts_cold
+                            && ids.contains(m)
+                            && local_ladder::can_chat(m)
+                            && (!input.light_chat || local_ladder::fits_casual(m))
+                    })
                     .or_else(|| {
-                        local_ladder::pick_for_tier(
-                            local_ladder::LocalSurface::Chat,
-                            local_ladder::LocalTier::Light,
-                            &chat_local_candidates,
-                        )
-                        .filter(|_| stage_fits)
+                        let light = if input.light_chat {
+                            local_ladder::pick_fastest_casual(&chat_local_candidates).or_else(|| {
+                                local_ladder::pick_for_tier(
+                                    local_ladder::LocalSurface::Chat,
+                                    local_ladder::LocalTier::Light,
+                                    &chat_local_candidates,
+                                )
+                            })
+                        } else {
+                            local_ladder::pick_for_tier(
+                                local_ladder::LocalSurface::Chat,
+                                local_ladder::LocalTier::Light,
+                                &chat_local_candidates,
+                            )
+                        };
+                        light.filter(|_| stage_fits)
                     })
             } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()

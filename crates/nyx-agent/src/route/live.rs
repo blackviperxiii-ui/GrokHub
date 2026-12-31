@@ -588,20 +588,26 @@ pub fn table_snapshot(config_dir: &Path) -> Arc<RoutingTable> {
     }
 }
 
-/// D12: from here (prompt tokens) a chat pins its model between turns. Its
-/// history is big enough that a switch re-sends a lot uncached, so a cheaper
-/// model takes over only when [`super::policy::pin_switch`] says it pays.
+/// D12: from here (prompt tokens) a chat's pin also weighs switch cost more
+/// heavily — a cheaper model takes over only when [`super::policy::pin_switch`]
+/// says it pays. Session affinity itself no longer waits on this threshold:
+/// router-wide stickiness keeps the model from turn one unless a warrant fires.
 pub const SESSION_KEEP_TOKENS: u64 = 16_000;
 
-/// A chat's pin: the model its last typed turn went to, that turn, and how
-/// many typed turns the chat has had.
+/// A chat's pin: the model its last typed turn went to, that turn, how many
+/// typed turns the chat has had, and the last ask kind (for task-class warrants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionPin {
     model: String,
     turn: u64,
+    /// Typed turns in this chat (never resets on a model switch).
     turns: u32,
+    /// Consecutive turns on `model` (resets when the model changes).
+    dwell: u32,
     everyday_model: Option<String>,
     light_route: Option<nyx_core::model_registry::Route>,
+    /// Last ask kind id (`chat`, `code_small`, …) for task-class change detects.
+    ask_kind: Option<String>,
 }
 
 static SESSION_MODELS: Mutex<Option<BTreeMap<String, SessionPin>>> = Mutex::new(None);
@@ -613,6 +619,16 @@ pub(super) fn session_model(key: &str) -> Option<(String, u32)> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(key).map(|p| (p.model.clone(), p.turns)))
+}
+
+/// Consecutive turns on the sticky model (dwell for score-only swaps).
+pub(super) fn session_dwell(key: &str) -> u32 {
+    SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(key).map(|p| p.dwell))
+        .unwrap_or(0)
 }
 
 /// The chat's last non-heavy everyday model and light provider route.
@@ -629,7 +645,17 @@ pub(super) fn session_everyday(
         })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
+    keep_session_model_kind(key, turn, model, None);
+}
+
+pub(super) fn keep_session_model_kind(
+    key: &str,
+    turn: u64,
+    model: &str,
+    ask_kind: Option<&str>,
+) {
     let mut g = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(BTreeMap::new);
     if m.len() >= EPISODES_CAP && !m.contains_key(key) {
@@ -639,14 +665,35 @@ pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
         model: String::new(),
         turn,
         turns: 1,
+        dwell: 1,
         everyday_model: None,
         light_route: None,
+        ask_kind: None,
     });
     if pin.turn != turn {
         pin.turn = turn;
         pin.turns = pin.turns.saturating_add(1);
+        if pin.model == model {
+            pin.dwell = pin.dwell.saturating_add(1);
+        } else {
+            pin.dwell = 1;
+        }
+    } else if pin.model != model {
+        pin.dwell = 1;
     }
     pin.model = model.to_string();
+    if let Some(k) = ask_kind {
+        pin.ask_kind = Some(k.to_string());
+    }
+}
+
+/// Prior ask kind id for this chat, when known.
+pub(super) fn session_ask_kind(key: &str) -> Option<String> {
+    SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(key).and_then(|p| p.ask_kind.clone()))
 }
 
 pub(super) fn keep_session_everyday(
@@ -664,8 +711,10 @@ pub(super) fn keep_session_everyday(
         model: model.to_string(),
         turn,
         turns: 1,
+        dwell: 1,
         everyday_model: None,
         light_route: None,
+        ask_kind: None,
     });
     pin.everyday_model = Some(model.to_string());
     pin.light_route = route;
@@ -1438,8 +1487,18 @@ fn decide_inspect_inner(
         escalate_bias,
         prior_escalated: same_turn_prior_escalated,
     });
-    let clear_change = !light_chat
-        || call.needs_image
+    // Warranted leave of the sticky model — not "anything that isn't light
+    // chat". Coding sessions used to set clear_change every turn and flap.
+    let prior_kind = if key.is_empty() {
+        None
+    } else {
+        session_ask_kind(key).and_then(|id| super::ask::AskKind::parse(&id))
+    };
+    let next_kind = ask.as_ref().map(|a| a.kind);
+    let class_shift = next_kind.is_some_and(|k| super::sticky::task_class_changed(prior_kind, k));
+    // Note: `to_frontier` is decided later (stage side); Retry on Frontier
+    // still drops a local sticky via the sticky filter below.
+    let clear_change = call.needs_image
         || steer == super::ladder::Steer::Harder
         || named_model.is_some()
         || heavy_cloud_override.is_some()
@@ -1448,7 +1507,9 @@ fn decide_inspect_inner(
         || code_local_only
         || local_gate.offline_switch
         || local_gate.offline
-        || attn.kind.breaks_episode_sticky();
+        || attn.kind.breaks_episode_sticky()
+        || class_shift
+        || contended;
     let loaded = super::local_sidecar::loaded();
     let warm_here = !off_device && super::local::warm_runtime().is_some();
     let may_use_warm = |takes: bool| {
@@ -1629,6 +1690,7 @@ fn decide_inspect_inner(
             && !user_bench.matches_model(em)
             && !cooling(config_dir, em, now_ms)
             && !code_local_only
+            && (!super::local::is_local(em) || super::local_ladder::fits_casual(em))
             && match &voice_reply {
                 None => true,
                 Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(em),
@@ -1655,26 +1717,48 @@ fn decide_inspect_inner(
         None
     } else if let Some(ep) = same_turn_sticky {
         Some(ep)
-    } else if ask.is_some() && call.ctx_tokens >= SESSION_KEEP_TOKENS {
-        // D12: a long chat keeps its model between turns: a switch
-        // re-sends the whole history uncached. Multi-agent is never kept,
-        // and casual turns drop heavy/flagship tiers back to everyday.
+    } else if ask.is_some() {
+        // Router-wide session affinity from turn one (not only past
+        // SESSION_KEEP_TOKENS). Switch only on warrants: task-class change,
+        // failure/stall, hardware, user pick, unavailable, leave-reasoner.
         session_model(key).and_then(|(model, turns)| {
             let drop_ma = super::is_multi_agent(&model);
             let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
-            if drop_ma || drop_heavy {
-                if light_chat && !clear_change {
+            let drop_reasoner = light_chat
+                && !class_shift
+                && super::local::is_local(&model)
+                && !super::local_ladder::fits_casual(&model);
+            if drop_ma || drop_heavy || drop_reasoner {
+                if light_chat && drop_reasoner {
+                    if let Some(to) = healthy_everyday.as_deref() {
+                        super::sticky::note_switch(
+                            &model,
+                            to,
+                            super::sticky::SwitchReason::LeaveReasoner,
+                        );
+                    }
+                    healthy_everyday.clone()
+                } else if light_chat && !clear_change {
                     healthy_everyday.clone()
                 } else {
                     None
                 }
+            } else if class_shift && !light_chat {
+                // Casual → coding/reasoning: drop the everyday sticky once so
+                // the stronger pick can load; subsequent coding turns stick.
+                None
             } else {
                 pin_turns = Some(turns);
                 Some(model)
             }
         })
-    } else if !clear_change && light_chat && !will_use_warm_local {
-        healthy_everyday.clone()
+        .or_else(|| {
+            if !clear_change && light_chat {
+                healthy_everyday.clone()
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
@@ -2425,14 +2509,16 @@ fn decide_inspect_inner(
             } else {
                 None
             };
-            let no_sample = matches!(
-                a.kind,
-                super::ask::AskKind::Greeting
-                    | super::ask::AskKind::Chat
-                    | super::ask::AskKind::QuickFact
-                    | super::ask::AskKind::Creative
-                    | super::ask::AskKind::Explain
-            ) || d < 0.45;
+            // No exploration mid-conversation or mid-coding task; casual
+            // never explores. Exploration only at conversation start.
+            let session_turns = session_model(key).map(|(_, t)| t).unwrap_or(0);
+            let dwell = session_dwell(key);
+            let no_sample = super::sticky::is_casual_kind(a.kind)
+                || super::sticky::is_coding_kind(a.kind)
+                || super::sticky::mid_conversation(session_turns)
+                // Score-only exploration also needs a dwell past MIN_DWELL.
+                || (session_turns > 0 && !super::sticky::score_swap_allowed(dwell))
+                || d < 0.45;
             let steer = super::bandit::Steer {
                 config_dir,
                 key,
@@ -2457,10 +2543,41 @@ fn decide_inspect_inner(
         if !route.no_route && !key.is_empty() && !call.adult && chosen.is_none() {
             let chosen_base = route.base.as_deref().unwrap_or(&route.model);
             if !super::is_multi_agent(chosen_base) {
-                keep_session_model(key, turn, chosen_base);
+                let prev = session_model(key).map(|(m, _)| m);
+                keep_session_model_kind(key, turn, chosen_base, Some(a.kind.id()));
+                if let Some(from) = prev.as_deref().filter(|m| *m != chosen_base) {
+                    let reason = if named_model.is_some() || to_frontier {
+                        super::sticky::SwitchReason::UserPick
+                    } else if class_shift {
+                        super::sticky::SwitchReason::TaskClass
+                    } else if stall_model.is_some() {
+                        super::sticky::SwitchReason::Failure
+                    } else if contended || gaming_guard {
+                        super::sticky::SwitchReason::Hardware
+                    } else if cooling(config_dir, from, now_ms)
+                        || super::user_bench::load(config_dir).matches_model(from)
+                    {
+                        super::sticky::SwitchReason::Unavailable
+                    } else if light_chat
+                        && super::local::is_local(from)
+                        && !super::local_ladder::fits_casual(from)
+                    {
+                        super::sticky::SwitchReason::LeaveReasoner
+                    } else {
+                        super::sticky::SwitchReason::TaskClass
+                    };
+                    super::sticky::note_switch(from, chosen_base, reason);
+                    route
+                        .rule_ids
+                        .insert(0, reason.code().to_string());
+                }
+                // Casual sticky: remember the everyday model for this chat,
+                // local or cloud. Local Reasoning variants stay out so the
+                // next small-talk turn returns to the fast chat model.
                 if light_chat
-                    && !super::local::is_local_model(&reg, chosen_base)
                     && !super::is_heavy_tier(&reg, chosen_base)
+                    && (!super::local::is_local_model(&reg, chosen_base)
+                        || super::local_ladder::fits_casual(chosen_base))
                 {
                     keep_session_everyday(
                         key,

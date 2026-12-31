@@ -92,6 +92,14 @@ export const ROUTE_WHY: Record<string, string> = {
     "Local edits failed twice; the planner revised the WorkOrder and tried again on this computer.",
   "auto:plan_execute": "Planned once, then ran steps on this computer.",
   "auto:plan_execute_escalate": "Local steps failed twice; escalated with the full error context.",
+  "sticky:switch:task_class": "Switched because this ask needs a different kind of model.",
+  "sticky:switch:failure": "Switched because the previous model failed or timed out.",
+  "sticky:switch:context": "Switched because this chat outgrew the previous model.",
+  "sticky:switch:hardware": "Switched because this computer is busy, gaming, or low on memory.",
+  "sticky:switch:user_pick": "Switched because you picked a model or retried on Frontier.",
+  "sticky:switch:unavailable": "Switched because the previous model is unavailable.",
+  "sticky:switch:leave_reasoner": "Switched back to the everyday chat model.",
+  "sticky:switch:task_start": "Picked a model for this conversation or task.",
 };
 
 export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.";

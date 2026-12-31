@@ -1,0 +1,1 @@
+- Auto Router: keep the conversation (and coding tasks) on one model by default; switch only for warranted reasons, each logged with a sticky reason code.

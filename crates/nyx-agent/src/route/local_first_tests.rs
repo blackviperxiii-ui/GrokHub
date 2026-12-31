@@ -742,3 +742,83 @@ fn always_local_starts_a_coder_when_it_is_the_only_model() {
     route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
     here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), CODER);
 }
+
+/// Router-wide session affinity: coding turns keep the same model absent a
+/// warrant (failure, user pick, hardware, task-class change).
+#[test]
+fn coding_session_stays_on_one_local_model_across_turns() {
+    let chat = Chat::new("lf-code-sticky", &[CODER]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(CODER);
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    const CODE: &str = "fix the off-by-one in parse_args and add a unit test";
+    let first = chat.route(&chat.say(1, CODE));
+    here(&first, CODER);
+    let pinned = live::session_model(&chat.session).map(|(m, _)| m);
+    assert_eq!(pinned.as_deref(), Some(CODER));
+    for turn in 2..=5 {
+        let r = chat.route(&chat.say(turn, CODE));
+        here(&r, CODER);
+        assert_eq!(
+            live::session_model(&chat.session).map(|(m, _)| m).as_deref(),
+            Some(CODER),
+            "turn {turn} must keep coding sticky"
+        );
+        // No sticky switch reason on a keep.
+        assert!(
+            !r.rule_ids
+                .iter()
+                .any(|id| id.starts_with("sticky:switch:")),
+            "turn {turn} must not log a swap: {:?}",
+            r.rule_ids
+        );
+    }
+    assert!(live::session_dwell(&chat.session) >= 2);
+}
+
+#[test]
+fn session_dwell_resets_only_when_the_model_changes() {
+    let key = "lf-dwell-reset";
+    live::keep_session_model_kind(key, 1, "gemma-4-e2b", Some("chat"));
+    assert_eq!(live::session_dwell(key), 1);
+    live::keep_session_model_kind(key, 2, "gemma-4-e2b", Some("chat"));
+    assert_eq!(live::session_dwell(key), 2);
+    live::keep_session_model_kind(key, 3, "qwen-coder", Some("code_small"));
+    assert_eq!(live::session_dwell(key), 1);
+    assert_eq!(
+        live::session_model(key),
+        Some(("qwen-coder".into(), 3))
+    );
+}
+
+#[test]
+fn retry_on_frontier_still_leaves_a_coding_sticky_session() {
+    // Casual chat intentionally stays local even on Retry (stages::decide).
+    // Coding sticky must still honor Retry on Frontier as a user warrant.
+    let chat = Chat::new("lf-retry-frontier-sticky", &[CODER]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(CODER);
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    const CODE: &str = "refactor parse_args and add a failing unit test for the off-by-one";
+    here(&chat.route(&chat.say(1, CODE)), CODER);
+    assert_eq!(
+        live::session_model(&chat.session).map(|(m, _)| m).as_deref(),
+        Some(CODER)
+    );
+    route_mode::save(&chat.dir, RouteMode::Auto).unwrap();
+    route_mode::note_override(&chat.dir, &chat.session, TurnOverride::RetryFrontier).unwrap();
+    let retried = chat.route(&chat.say(2, CODE));
+    assert_eq!(
+        retried.provider, "xai",
+        "Retry on Frontier must leave coding sticky for the cloud: {:?}",
+        retried.rule_ids
+    );
+    assert!(
+        retried
+            .rule_ids
+            .iter()
+            .any(|id| id.contains("retry_frontier") || id.starts_with("sticky:switch:user_pick")),
+        "expected retry/user-pick reason: {:?}",
+        retried.rule_ids
+    );
+}
