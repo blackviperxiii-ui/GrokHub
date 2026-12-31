@@ -1,0 +1,1 @@
+- Code search: index and score file path tokens in local `code_explore` symbol search, with automatic in-place migration for existing indexes.

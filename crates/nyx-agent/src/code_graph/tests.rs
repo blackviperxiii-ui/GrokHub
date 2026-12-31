@@ -1491,3 +1491,354 @@ fn external_file_edit_triggers_watch_mark_dirty_within_ttl() {
     );
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
+
+fn match_lines(out: &str) -> Vec<&str> {
+    let Some(start) = out.find("Matches:\n") else {
+        return Vec::new();
+    };
+    out[start + "Matches:\n".len()..]
+        .lines()
+        .take_while(|line| {
+            !line.is_empty()
+                && !line.starts_with("... truncated:")
+                && !line.starts_with("Ambiguous:")
+                && !line.starts_with("Definition:")
+                && !line.starts_with("Callers:")
+                && !line.starts_with("Callees:")
+                && !line.starts_with("Impact:")
+                && !line.starts_with("Imports/Extends:")
+        })
+        .collect()
+}
+
+#[test]
+fn path_score_ranks_matching_file_in_top_five_of_matches() {
+    let (ws, cfg, _g) = temp_pair("path-rank-ac1");
+    for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
+        write_file(
+            &ws,
+            &format!("src/{name}/service.ts"),
+            "export function load() { return 1; }\nexport function save() { return 2; }\n",
+        );
+    }
+    write_file(
+        &ws,
+        "src/channel-pairing/pairingStore.ts",
+        "export function load() { return 1; }\nexport function save() { return 2; }\n",
+    );
+
+    let out = explore(&ws, &cfg, &req("channel pairing")).unwrap();
+    let matches = match_lines(&out);
+    assert!(
+        matches
+            .iter()
+            .take(5)
+            .any(|l| l.contains("src/channel-pairing/pairingStore.ts")),
+        "expected pairingStore.ts in first 5 matches:\n{out}"
+    );
+
+    let mut filtered_miss = req("channel pairing");
+    filtered_miss.path = Some("src/alpha".into());
+    let out_miss = explore(&ws, &cfg, &filtered_miss).unwrap();
+    assert!(
+        out_miss.contains("No symbol matched"),
+        "path= filter should exclude non-matching directory:\n{out_miss}"
+    );
+
+    let mut filtered_hit = req("channel pairing");
+    filtered_hit.path = Some("src/channel-pairing".into());
+    let out_hit = explore(&ws, &cfg, &filtered_hit).unwrap();
+    assert!(
+        match_lines(&out_hit)
+            .iter()
+            .any(|l| l.contains("src/channel-pairing/pairingStore.ts")),
+        "path= filter should keep matching directory:\n{out_hit}"
+    );
+
+    // Ensure render() lets path relevance lift a hit ahead of higher-caller distractors.
+    let (ws2, cfg2, _g2) = temp_pair("path-rank-callers");
+    for i in 0..6 {
+        write_file(
+            &ws2,
+            &format!("src/other{i}/service.ts"),
+            "export function fetch_state() { return 1; }\n",
+        );
+        for c in 0..3 {
+            write_file(
+                &ws2,
+                &format!("src/other{i}/caller{c}.ts"),
+                "import { fetch_state } from './service';\nexport function run() { return fetch_state(); }\n",
+            );
+        }
+    }
+    write_file(
+        &ws2,
+        "src/channel-pairing/pairingStore.ts",
+        "export function fetch_state() { return 0; }\n",
+    );
+
+    let out2 = explore(
+        &ws2,
+        &cfg2,
+        &req("channel pairing fetch_state missing_extra_word"),
+    )
+    .unwrap();
+    assert!(
+        match_lines(&out2)
+            .iter()
+            .take(5)
+            .any(|l| l.contains("src/channel-pairing/pairingStore.ts")),
+        "expected path match to outrank higher-caller distractors in top 5:\n{out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    let _ = std::fs::remove_dir_all(ws2.parent().unwrap());
+}
+
+#[test]
+fn path_token_splitting_handles_separators_and_camel_case() {
+    let (ws, cfg, _g) = temp_pair("path-split-ac2");
+    for i in 0..4 {
+        write_file(
+            &ws,
+            &format!("src/d{i}.ts"),
+            "export function noop() { return 0; }\n",
+        );
+    }
+    write_file(
+        &ws,
+        "src/channel-pairing/pairingStore.ts",
+        "export function load() { return 1; }\nexport function save() { return 2; }\n",
+    );
+    write_file(
+        &ws,
+        "src/audio_pipeline/voice.bridge.ts",
+        "export function run() { return 3; }\n",
+    );
+    write_file(
+        &ws,
+        "src/http/HTTPServer.ts",
+        "export function serve() { return 4; }\n",
+    );
+
+    for (query, expected) in [
+        ("pairing store", "src/channel-pairing/pairingStore.ts"),
+        ("pairing", "src/channel-pairing/pairingStore.ts"),
+        ("pairingStore", "src/channel-pairing/pairingStore.ts"),
+        ("audio pipeline", "src/audio_pipeline/voice.bridge.ts"),
+        ("voice bridge", "src/audio_pipeline/voice.bridge.ts"),
+        ("http server", "src/http/HTTPServer.ts"),
+        (
+            r"src\channel-pairing\pairingStore.ts",
+            "src/channel-pairing/pairingStore.ts",
+        ),
+    ] {
+        let out = explore(&ws, &cfg, &req(query)).unwrap();
+        assert!(
+            match_lines(&out).iter().any(|l| l.contains(expected)),
+            "query `{query}` should match `{expected}`:\n{out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn exact_symbol_name_keeps_priority_over_path_matches() {
+    let (ws, cfg, _g) = temp_pair("path-exact-ac3");
+    write_file(
+        &ws,
+        "src/unrelated/impl.ts",
+        "export function pairing() { return 1; }\n",
+    );
+    write_file(
+        &ws,
+        "src/channel-pairing/pairingStore.ts",
+        "export function load() { return 1; }\nexport function save() { return 2; }\n",
+    );
+
+    let out = explore(&ws, &cfg, &req("pairing")).unwrap();
+    let matches = match_lines(&out);
+    let first = matches.first().copied().unwrap_or("");
+    assert!(
+        first.contains("src/unrelated/impl.ts") && first.contains("pairing"),
+        "exact symbol match must stay first:\n{out}"
+    );
+
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn migrates_v3_index_in_place_and_backfills_unchanged_files() {
+    let (ws, cfg, _g) = temp_pair("path-migrate-ac4");
+    for i in 0..5 {
+        write_file(
+            &ws,
+            &format!("src/m{i}.ts"),
+            "export function load() { return 1; }\n",
+        );
+    }
+    write_file(
+        &ws,
+        "src/channel-pairing/pairingStore.ts",
+        "export function load() { return 1; }\nexport function save() { return 2; }\n",
+    );
+
+    // Populate a valid index with current file hashes/mtimes/symbols/edges.
+    explore(&ws, &cfg, &req("load")).unwrap();
+
+    // Downgrade DB to beta schema v3 (no path_tokens column, 3-column FTS5).
+    let conn = open_db(&ws, &cfg);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP TRIGGER IF EXISTS symbols_fts_ai;
+         DROP TRIGGER IF EXISTS symbols_fts_ad;
+         DROP TRIGGER IF EXISTS symbols_fts_au;
+         DROP TABLE IF EXISTS symbols_fts;
+         CREATE TABLE symbols_v3 (
+           id         INTEGER PRIMARY KEY,
+           file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+           name       TEXT NOT NULL,
+           qualified  TEXT NOT NULL,
+           kind       TEXT NOT NULL,
+           signature  TEXT NOT NULL,
+           start_line INTEGER NOT NULL,
+           end_line   INTEGER NOT NULL,
+           parent_id  INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+           exported   INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO symbols_v3(id, file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported)
+           SELECT id, file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported FROM symbols;
+         DROP TABLE symbols;
+         ALTER TABLE symbols_v3 RENAME TO symbols;
+         CREATE INDEX symbols_name ON symbols(name);
+         CREATE INDEX symbols_file ON symbols(file_id);
+         CREATE VIRTUAL TABLE symbols_fts USING fts5(name, qualified, signature, content='symbols', content_rowid='id');
+         CREATE TRIGGER symbols_fts_ai AFTER INSERT ON symbols BEGIN
+           INSERT INTO symbols_fts(rowid, name, qualified, signature)
+           VALUES (new.id, new.name, new.qualified, new.signature);
+         END;
+         CREATE TRIGGER symbols_fts_ad AFTER DELETE ON symbols BEGIN
+           INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature)
+           VALUES ('delete', old.id, old.name, old.qualified, old.signature);
+         END;
+         CREATE TRIGGER symbols_fts_au AFTER UPDATE ON symbols BEGIN
+           INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature)
+           VALUES ('delete', old.id, old.name, old.qualified, old.signature);
+           INSERT INTO symbols_fts(rowid, name, qualified, signature)
+           VALUES (new.id, new.name, new.qualified, new.signature);
+         END;
+         INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');
+         INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '3');
+         DELETE FROM meta WHERE key = 'path_tokens_version';
+         INSERT OR REPLACE INTO meta(key, value) VALUES ('v3_sentinel', 'preserved');
+         PRAGMA foreign_keys = ON;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Without changing any file on disk, explore migrates in-place and backfills.
+    let out = explore(&ws, &cfg, &req("channel pairing")).unwrap();
+    assert!(
+        match_lines(&out)
+            .iter()
+            .take(5)
+            .any(|l| l.contains("src/channel-pairing/pairingStore.ts")),
+        "expected backfilled pairingStore.ts in first 5 matches:\n{out}"
+    );
+    assert!(
+        !out.contains("Sync: indexed"),
+        "expected in-place migration without re-indexing unchanged files:\n{out}"
+    );
+
+    let conn = open_db(&ws, &cfg);
+    let schema_ver: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(schema_ver, "4");
+    let sentinel: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'v3_sentinel'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sentinel, "preserved", "v3 DB must be migrated in-place");
+    let fk_issues: i64 = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(1i64))
+        .unwrap()
+        .count() as i64;
+    assert_eq!(fk_issues, 0, "expected no foreign key violations");
+    conn.execute(
+        "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
+        [],
+    )
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn incremental_sync_updates_path_search_on_rename_and_delete() {
+    let (ws, cfg, _g) = temp_pair("path-rename-delete-ac5");
+    write_file(
+        &ws,
+        "src/legacy-billing/oldLedger.ts",
+        "export function record() { return 1; }\n",
+    );
+    write_file(
+        &ws,
+        "src/other/keep.ts",
+        "export function keep() { return 2; }\n",
+    );
+
+    let out1 = explore(&ws, &cfg, &req("legacy billing")).unwrap();
+    assert!(
+        match_lines(&out1)
+            .iter()
+            .any(|l| l.contains("src/legacy-billing/oldLedger.ts")),
+        "expected initial path match:\n{out1}"
+    );
+
+    std::fs::create_dir_all(ws.join("src/modern-payments")).unwrap();
+    std::fs::rename(
+        ws.join("src/legacy-billing/oldLedger.ts"),
+        ws.join("src/modern-payments/newLedger.ts"),
+    )
+    .unwrap();
+
+    let out_new = explore(&ws, &cfg, &req("modern payments")).unwrap();
+    assert!(
+        match_lines(&out_new)
+            .iter()
+            .any(|l| l.contains("src/modern-payments/newLedger.ts")),
+        "expected renamed path match:\n{out_new}"
+    );
+    let out_old = explore(&ws, &cfg, &req("legacy billing")).unwrap();
+    assert!(
+        out_old.contains("No symbol matched"),
+        "old path should not match after rename:\n{out_old}"
+    );
+
+    std::fs::remove_file(ws.join("src/modern-payments/newLedger.ts")).unwrap();
+    let out_del = explore(&ws, &cfg, &req("modern payments")).unwrap();
+    assert!(
+        out_del.contains("No symbol matched"),
+        "deleted file path should not match:\n{out_del}"
+    );
+    let out_keep = explore(&ws, &cfg, &req("keep")).unwrap();
+    assert!(
+        match_lines(&out_keep)
+            .iter()
+            .any(|l| l.contains("src/other/keep.ts")),
+        "unrelated file should remain indexed:\n{out_keep}"
+    );
+
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
