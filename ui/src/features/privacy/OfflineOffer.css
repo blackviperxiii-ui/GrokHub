@@ -1,0 +1,167 @@
+/* Inline offer shown inside Settings → Privacy & data → Online access
+   when the user turns on Offline only without a ready local model. */
+
+.offline-offer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-12, 12px);
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface, var(--panel));
+  box-sizing: border-box;
+}
+
+.offline-offer--error {
+  border-color: color-mix(in srgb, var(--danger) 65%, var(--border));
+}
+
+.offline-offer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px) var(--space-12, 12px);
+  min-width: 0;
+}
+
+.offline-offer-question {
+  margin: 0;
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--font-body);
+  line-height: var(--lh-body, 1.45);
+}
+
+.offline-offer-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  flex: 0 0 auto;
+}
+
+.offline-offer-actions button {
+  min-height: 32px;
+}
+
+.offline-offer-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+}
+
+.offline-offer-line {
+  margin: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.offline-offer-progress-head .offline-offer-line {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.offline-offer-line:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.offline-offer-line:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs, 4px);
+}
+
+.offline-offer-error-text {
+  color: var(--danger-text);
+}
+
+/* Native <progress> bar styled to span the full card width.
+   WebKit and Gecko pseudo-elements stay in separate rules so neither invalidates the other. */
+.offline-offer-progress-bar {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 8px;
+  border: 0 solid;
+  border-radius: 999px;
+  overflow: clip;
+  background: var(--red-dim);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 60%, var(--border));
+}
+
+.offline-offer-progress-bar::-webkit-progress-bar {
+  background: transparent;
+}
+
+.offline-offer-progress-bar::-webkit-progress-value {
+  background: var(--accent, var(--red));
+  border-radius: 999px;
+  transition: inline-size 240ms var(--ease-out, ease-out);
+}
+
+.offline-offer-progress-bar::-moz-progress-bar {
+  background: var(--accent, var(--red));
+  border-radius: 999px;
+  transition: inline-size 240ms var(--ease-out, ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .offline-offer-progress-bar::-webkit-progress-value {
+    transition: none;
+  }
+
+  .offline-offer-progress-bar::-moz-progress-bar {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .offline-offer-progress-bar::-webkit-progress-value {
+  transition: none;
+}
+
+:root[data-reduce-motion="true"] .offline-offer-progress-bar::-moz-progress-bar {
+  transition: none;
+}
+
+@media (forced-colors: active) {
+  .offline-offer-progress-bar {
+    border: 1px solid CanvasText;
+  }
+
+  .offline-offer-progress-bar::-webkit-progress-value {
+    background: Highlight;
+  }
+
+  .offline-offer-progress-bar::-moz-progress-bar {
+    background: Highlight;
+  }
+}
+
+.offline-offer-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8, 8px);
+  min-width: 0;
+}
+
+.offline-offer-link {
+  padding: 4px 2px;
+  min-height: 28px;
+  font-size: var(--font-caption);
+  color: var(--text);
+}
+
+.offline-offer-link:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs, 4px);
+}

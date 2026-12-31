@@ -157,7 +157,7 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
   KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
-  Privacy: ({ readOnly }: { readOnly?: boolean }) =>
+  Privacy: ({ readOnly, onOpenLocalAi }: { readOnly?: boolean; onOpenLocalAi?: () => void }) =>
     readOnly ? (
       <p>Privacy read-only</p>
     ) : (
@@ -165,6 +165,11 @@ vi.mock("./Privacy", () => ({
         <button type="button">Offline switch</button>
         <p>Privacy panel</p>
         <p>Encrypted memory: on</p>
+        {onOpenLocalAi && (
+          <button type="button" onClick={onOpenLocalAi}>
+            Set up Local AI
+          </button>
+        )}
       </section>
     ),
 }));
@@ -1324,5 +1329,22 @@ describe("Settings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Open Diagnostics" }));
     expect(screen.getByText("Labs panel")).toBeInTheDocument();
     expect(screen.queryByText("Error reports panel")).toBeNull();
+  });
+
+  it("jumps from Privacy Set up Local AI link to Local AI when localAi capability is enabled", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Privacy & data");
+    expect(screen.getByText("Privacy panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set up Local AI" }));
+    expect(screen.getByText("Local AI panel")).toBeInTheDocument();
+    expect(screen.queryByText("Privacy panel")).toBeNull();
+    unmount();
+
+    render(<Settings caps={{ ...DESKTOP, localAi: false }} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Privacy & data");
+    expect(screen.queryByRole("button", { name: "Set up Local AI" })).toBeNull();
   });
 });
