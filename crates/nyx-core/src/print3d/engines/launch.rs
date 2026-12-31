@@ -307,7 +307,27 @@ mod tests {
         }
         let mut flags = Recorder(None);
         no_window(&mut flags);
+        assert_eq!(flags.0, Some(crate::proc_util::CREATE_NO_WINDOW));
         assert_eq!(flags.0, Some(0x0800_0000));
+    }
+
+    #[test]
+    fn creality_print_cli_always_hides_the_windows_console() {
+        // Every Creality spawn goes through assemble → no_window; the GUI is
+        // never opened because --cli is first.
+        let exe = Path::new(r"C:\Program Files\Creality\Creality Print 8.0\CrealityPrint.exe");
+        let cmd = assemble(EngineId::CrealityPrint, exe, None, &["--slice", "0"]);
+        assert_eq!(
+            parts(&cmd),
+            [
+                r"C:\Program Files\Creality\Creality Print 8.0\CrealityPrint.exe",
+                "--cli",
+                "--slice",
+                "0"
+            ]
+        );
+        let under_orca = assemble(EngineId::OrcaSlicer, exe, None, &["--help"]);
+        assert_eq!(parts(&under_orca)[1], "--cli");
     }
 
     #[test]

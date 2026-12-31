@@ -865,7 +865,11 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
                     "{id:?} {key}"
                 );
             }
-            assert_eq!(filament.contains_key("internal_bridge_fan_speed"), !bambu);
+            // Creality Print 8 has no internal_bridge_fan_speed; sanitize strips it.
+            assert_eq!(
+                filament.contains_key("internal_bridge_fan_speed"),
+                matches!(id, EngineId::OrcaSlicer)
+            );
             assert_eq!(
                 output.setting(SettingKey::FilamentShrink),
                 Some(f64::from(measured).into())
@@ -2452,4 +2456,174 @@ fn orcaslicer_cli_slices_creality_print_73_3mf_with_multicolor_gcode_and_cut_30(
             "{machine}: per-object wall_loops=5 override should produce 4 inner wall loops (16 moves)"
         );
     }
+}
+
+#[test]
+fn creality_print_8_plans_print_lab_and_hardened_73_3mf() {
+    // Creality Print 8.0 reads the version from the program path / tag and
+    // writes Application Creality_Print V8.0.0.0 (V7.0.0.0 is rejected).
+    let program = Path::new("CrealityPrint-V8.0.0.7738-x86_64-Release.AppImage");
+    let mut bench = Bench::new(&[HYPER, GENERIC], &[[12.0; 3], [10.0; 3]]);
+    bench.models[1].filament = Some(2);
+    let mut repairs = Vec::new();
+    let exported = job::project_for_engine(
+        EngineId::CrealityPrint,
+        &bench.job(),
+        "Creality_Print V8.0.0.0",
+        &mut repairs,
+    )
+    .unwrap();
+    let model = entry(&exported.package, "3D/3dmodel.model").unwrap();
+    assert!(model.contains(r#"<metadata name="Application">Creality_Print V8.0.0.0</metadata>"#));
+    let dir = bench.scratch.0.join("creality-8-plan");
+    fs::create_dir_all(&dir).unwrap();
+    let plan = adapter(EngineId::CrealityPrint)
+        .plan(&bench.job(), program, &dir)
+        .unwrap();
+    assert_eq!(plan.args[0], "--cli");
+    assert!(dir.join("job.3mf").is_file());
+    let planned = fs::read(dir.join("job.3mf")).unwrap();
+    let planned_model = entry(&planned, "3D/3dmodel.model").unwrap();
+    assert!(
+        planned_model.contains(r#"<metadata name="Application">Creality_Print V8.0.0.0</metadata>"#),
+        "{planned_model}"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&entry(&planned, "Metadata/project_settings.config").unwrap())
+            .unwrap();
+    assert!(!settings.as_object().unwrap().contains_key("flush_multiplier"));
+    assert!(!settings
+        .as_object()
+        .unwrap()
+        .contains_key("adaptive_pressure_advance"));
+    assert!(!settings
+        .as_object()
+        .unwrap()
+        .contains_key("internal_bridge_fan_speed"));
+
+    // A Creality Print 7.3.4 3MF with AutoForSaving is accepted for planning;
+    // 7.3.4 hardening still maps the enum fallback for Creality Print 8.
+    let knife = creality_knife_3mf("18", true);
+    let mut foreign = Bench::new(&[HYPER], &[]);
+    foreign.add("Knife.3mf", &knife);
+    let dir2 = foreign.scratch.0.join("creality-8-knife");
+    fs::create_dir_all(&dir2).unwrap();
+    let plan2 = adapter(EngineId::CrealityPrint)
+        .plan(&foreign.job(), program, &dir2)
+        .unwrap();
+    assert_eq!(plan2.args[0], "--cli");
+    assert!(
+        plan2
+            .repairs
+            .iter()
+            .any(|r| r.key == "filament_map_mode" && r.new_value == "Auto For Flush"),
+        "Creality 8 plans still apply 7.3.4 filament_map_mode hardening: {:?}",
+        plan2.repairs
+    );
+}
+
+/// Live K2 Plus CFS 4-slot slice on Creality Print 8.0 with Auto-Tune overrides.
+#[test]
+#[ignore = "requires NYX_TEST_CREALITY_BIN"]
+fn live_creality_print_8_k2_plus_four_slot_autotune_slice() {
+    let program = PathBuf::from(std::env::var("NYX_TEST_CREALITY_BIN").expect("NYX_TEST_CREALITY_BIN"));
+    let filaments = [HYPER, GENERIC, HYPER, GENERIC];
+    let mut bench = Bench::new(&filaments, &[[10.0; 3], [8.0; 3], [8.0; 3], [8.0; 3]]);
+    for (i, model) in bench.models.iter_mut().enumerate() {
+        model.filament = Some(i + 1);
+    }
+    let tuning = Tuning {
+        purpose: Purpose::Functional,
+        supports: false,
+        brim: true,
+        ..Tuning::default()
+    };
+    // Slot 0 measured PA; others Auto-Tune defaults. Self-test stays on except
+    // the measured-PA filament path (job-level Off when any measured PA).
+    bench
+        .profiles
+        .tune(tuning, &[Some(0.042), None, None, None])
+        .unwrap();
+    bench
+        .profiles
+        .override_settings_for(
+            crate::print3d::profiles::EngineTarget::pinned(EngineId::CrealityPrint),
+            &serde_json::from_value(json!({
+                "wallGenerator": "arachne",
+                "bridgeSpeed": 28,
+                "bridgeFan": 80,
+                "filamentFlowRatio": 0.97,
+                "infill": 15
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let output = bench.scratch.0.join("done.gcode.3mf");
+    let work = bench.scratch.0.join("job");
+    let plates = slice(
+        EngineId::CrealityPrint,
+        &program,
+        &bench.job(),
+        &work,
+        &output,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap_or_else(|e| panic!("{}", e.from_engine(engine(EngineId::CrealityPrint).name)));
+    assert_eq!(plates.len(), 1);
+    let plate = &plates[0];
+    assert_eq!(plate.filaments.len(), 4, "CFS four slots: {plate:?}");
+    assert!(plate.prediction_s.unwrap() > 30.0);
+    assert_eq!(plate.lengths_mm.len(), 4);
+    let package = fs::read(&output).unwrap();
+    let (_, gcode) = crate::print3d::painted::extract_plate_gcode(&package)
+        .unwrap()
+        .unwrap();
+    let gcode = String::from_utf8(gcode).unwrap();
+    let proof = PathBuf::from("/opt/cursor/artifacts/creality8-four-slot-proof.gcode");
+    fs::write(&proof, &gcode).unwrap();
+    fs::write(
+        "/opt/cursor/artifacts/creality8-four-slot-package.gcode.3mf",
+        &package,
+    )
+    .unwrap();
+    eprintln!("wrote proof gcode ({} bytes)", gcode.len());
+    for line in gcode.lines().take(40) {
+        eprintln!("| {line}");
+    }
+    assert!(
+        gcode.contains("generated by Creality_Print V8."),
+        "missing Creality Print 8 header"
+    );
+    assert!(
+        gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.042")
+            || gcode.contains("; pressure_advance = 0.042"),
+        "measured PA override missing"
+    );
+    assert!(
+        gcode.contains("; wall_generator = arachne") || gcode.contains("; wall_generator = Arachne"),
+        "wallGenerator override missing"
+    );
+    assert!(
+        gcode.contains("; bridge_speed = 28") || gcode.contains("; bridge_speed = 28,"),
+        "bridgeSpeed override missing"
+    );
+    assert!(
+        gcode.contains("; sparse_infill_density = 15%")
+            || gcode.contains("; sparse_infill_density = 15"),
+        "infill override missing"
+    );
+    // Multi-slot tool changes prove CFS 4-slot routing; per-slot gram parse
+    // for the ledger/Vision path is a separate PR.
+    for tool in ["T0", "T1", "T2", "T3"] {
+        assert!(
+            gcode.lines().any(|l| l.trim() == tool),
+            "missing tool change {tool}"
+        );
+    }
+    let facts = crate::creality::JobFacts::from_gcode(gcode.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(facts.manual_pa);
+    assert_eq!(facts.tools.len(), 4);
 }
