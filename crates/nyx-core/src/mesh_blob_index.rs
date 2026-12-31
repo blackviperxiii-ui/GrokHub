@@ -103,31 +103,87 @@ fn rel_of(config_dir: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
 }
 
-/// Look up a local path for `sha256`, rechecking eligibility for the session.
+/// Whether an indexed path still holds `sha256` safely (hash, symlink, sync
+/// boundary). Stale or unsafe entries return false so the caller can evict.
+fn indexed_entry_valid(
+    _config_dir: &Path,
+    path: &Path,
+    rel: &str,
+    sha256: &str,
+    policy: &crate::chat_sync_policy::ChatSyncPolicy,
+    scan: &crate::mesh_scan_cache::ScanCache,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let attach_name = if parts.len() >= 4 && parts[0] == "sessions" && parts[2] == "attach" {
+        let sid = parts[1];
+        let name = parts[3];
+        if !mesh_chat::safe_session_id(sid)
+            || !crate::chat_sync_policy::chat_sync_allowed(policy, sid)
+            || !mesh_chat::safe_attach_name(name)
+        {
+            return false;
+        }
+        name
+    } else {
+        // Content-addressed mesh-blobs (or other indexed paths): hash check below.
+        "blob.bin"
+    };
+    let Some((size, mtime_ns, file_id)) = crate::mesh_scan_cache::file_stat(path) else {
+        return false;
+    };
+    if let Some(entry) =
+        crate::mesh_scan_cache::cached_if_fresh(scan, rel, size, mtime_ns, file_id)
+    {
+        return entry.sha256 == sha256 && entry.eligible;
+    }
+    let Ok((head, total)) = read_range(path, 0, MAX_ATTACHMENT_BYTES as usize + 1) else {
+        return false;
+    };
+    if total > MAX_ATTACHMENT_BYTES {
+        return false;
+    }
+    mesh_chat::attachment_safe_to_sync(attach_name, &head) && mesh_chat::sha256_bytes(&head) == sha256
+}
+
+/// Look up a local path for `sha256`, rechecking hash, symlink, and sync-boundary
+/// eligibility. Stale index entries are evicted; callers fall back to a scan.
 pub fn lookup(config_dir: &Path, sha256: &str) -> Option<PathBuf> {
     if !mesh_chat::valid_sha256_hex(sha256) {
         return None;
     }
-    let index = load(config_dir);
+    let mut index = load(config_dir);
+    let paths = index
+        .by_hash
+        .get(sha256)
+        .filter(|p| !p.is_empty())
+        .cloned()?;
     let policy = crate::chat_sync_policy::load_policy(config_dir);
-    if let Some(paths) = index.by_hash.get(sha256) {
-        for rel in paths {
-            let path = abs(config_dir, rel);
-            if !path.is_file() {
-                continue;
-            }
-            // sessions/<id>/attach/<name>
-            let parts: Vec<&str> = rel.split('/').collect();
-            if parts.len() >= 3 && parts[0] == "sessions" && parts[2] == "attach" {
-                let sid = parts[1];
-                if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
-                    continue;
-                }
-            }
-            return Some(path);
+    let scan = crate::mesh_scan_cache::load(config_dir);
+    let mut dirty = false;
+    let mut found = None;
+    for rel in paths {
+        let path = abs(config_dir, &rel);
+        if !indexed_entry_valid(config_dir, &path, &rel, sha256, &policy, &scan) {
+            index.remove_path(&rel);
+            dirty = true;
+            continue;
         }
+        found = Some(path);
+        break;
     }
-    None
+    if dirty {
+        let _ = save(config_dir, &index);
+    }
+    found
 }
 
 /// Record a path for a hash after scan/write/download.
@@ -135,9 +191,26 @@ pub fn record(config_dir: &Path, sha256: &str, path: &Path, now_ms: u64) {
     if !mesh_chat::valid_sha256_hex(sha256) {
         return;
     }
+    let rel = rel_of(config_dir, path);
     let mut index = load(config_dir);
-    index.insert(sha256, &rel_of(config_dir, path), now_ms);
+    index.insert(sha256, &rel, now_ms);
     let _ = save(config_dir, &index);
+    // Keep the scan cache aligned so later lookups can trust metadata without
+    // re-reading large attachments.
+    if let Some((size, mtime_ns, file_id)) = crate::mesh_scan_cache::file_stat(path) {
+        let mut cache = crate::mesh_scan_cache::load(config_dir);
+        cache.entries.insert(
+            rel,
+            crate::mesh_scan_cache::ScanCacheEntry {
+                size,
+                mtime_ns,
+                sha256: sha256.to_string(),
+                eligible: true,
+                file_id,
+            },
+        );
+        let _ = crate::mesh_scan_cache::save(config_dir, &cache);
+    }
 }
 
 /// Read only `[offset, offset+max_bytes)` via seek (no full-file read).
@@ -487,9 +560,10 @@ mod tests {
         }
         let sha = mesh_chat::sha256_bytes(&data);
         record(&dir, &sha, &path, now_ms());
-
-        reset_blob_io_counters();
+        // Lookup may re-hash when the scan-cache mtime is inside the recent
+        // window; measure ranged-read I/O after validation.
         let found = lookup(&dir, &sha).expect("indexed path");
+        reset_blob_io_counters();
         let offset = 128 * 1024u64;
         let (chunk, total) = read_range(&found, offset, 64 * 1024).unwrap();
         assert_eq!(total, data.len() as u64);
@@ -504,13 +578,87 @@ mod tests {
             blob_bytes_read()
         );
 
-        // Stale index: delete file, lookup should miss.
+        // Stale index: delete file, lookup should miss and evict.
         fs::remove_file(&path).unwrap();
-        let mut index = load(&dir);
-        // Path still listed — lookup checks is_file().
         assert!(lookup(&dir, &sha).is_none());
-        index.remove_path(&rel_of(&dir, &path));
-        save(&dir, &index).unwrap();
+        assert!(
+            !load(&dir).by_hash.contains_key(&sha),
+            "missing file must be evicted from the index"
+        );
+    }
+
+    #[test]
+    fn sync_blob_index_rejects_modified_and_symlink_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-sync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let attach = dir.join("sessions/shell-safe/attach");
+        fs::create_dir_all(&attach).unwrap();
+        let path = attach.join("notes.txt");
+        let original = b"safe travel plan alpha";
+        fs::write(&path, original).unwrap();
+        let sha = mesh_chat::sha256_bytes(original);
+        record(&dir, &sha, &path, now_ms());
+        assert_eq!(lookup(&dir, &sha).as_deref(), Some(path.as_path()));
+
+        // Modified bytes: old hash must miss and the stale path is evicted.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"safe travel plan BETA-changed").unwrap();
+        assert!(
+            lookup(&dir, &sha).is_none(),
+            "modified content must not serve under the old hash"
+        );
+        assert!(
+            !load(&dir).by_hash.contains_key(&sha),
+            "stale hash entry must be removed"
+        );
+
+        // Re-index current bytes, then swap the file for a symlink (Unix).
+        #[cfg(unix)]
+        {
+            let sha2 = mesh_chat::sha256_bytes(b"safe travel plan BETA-changed");
+            record(&dir, &sha2, &path, now_ms());
+            let decoy = dir.join("sessions/shell-safe/decoy.txt");
+            fs::write(&decoy, b"safe travel plan BETA-changed").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&decoy, &path).unwrap();
+            assert!(
+                lookup(&dir, &sha2).is_none(),
+                "symlink swap must not serve indexed bytes"
+            );
+            assert!(
+                !load(&dir).by_hash.contains_key(&sha2),
+                "symlink path must be evicted"
+            );
+        }
+
+        // Sync-disabled chat: indexed attach must not be served.
+        let blocked = dir.join("sessions/shell-blocked/attach");
+        fs::create_dir_all(&blocked).unwrap();
+        let blocked_path = blocked.join("notes.txt");
+        let body = b"safe blocked copy";
+        fs::write(&blocked_path, body).unwrap();
+        let sha_b = mesh_chat::sha256_bytes(body);
+        record(&dir, &sha_b, &blocked_path, now_ms());
+        fs::write(
+            dir.join(crate::chat_sync_policy::STORE_FILE),
+            serde_json::json!({
+                "tabs": { "shell-blocked": { "syncDisabled": true } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            lookup(&dir, &sha_b).is_none(),
+            "syncDisabled chat must not serve attachments"
+        );
     }
 
     #[test]

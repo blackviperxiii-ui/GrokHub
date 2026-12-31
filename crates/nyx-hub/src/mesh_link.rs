@@ -195,19 +195,25 @@ impl HttpPeerLink<'_> {
     }
 
     /// POST a sealed envelope. A 409 naming another epoch this link accepts is
-    /// resealed under it and sent once more.
+    /// resealed under it and sent once more. `more` is included on delta pushes
+    /// so a multipage `cursor_expired` snapshot is not reconciled early.
     fn post_sealed(
         &mut self,
         url: &str,
         seal: &dyn Fn(&Self, u64) -> Result<SyncEnvelope, MeshError>,
+        more: Option<bool>,
     ) -> Result<(u16, Option<String>, String), MeshError> {
         let mut retried = false;
         loop {
             let epoch = self.epoch.max(1);
             let env = seal(self, epoch)?;
+            let body = match more {
+                Some(m) => json!({ "envelope": env, "more": m }),
+                None => json!({ "envelope": env }),
+            };
             let resp = self
                 .request(self.agent.post(url))
-                .send_json(json!({ "envelope": env }))
+                .send_json(body)
                 .map_err(|e| self.unreachable(&e))?;
             let reply = read_capped(resp).map_err(MeshError::Failed)?;
             if reply.0 != 409 || retried {
@@ -326,18 +332,22 @@ impl PeerLink for HttpPeerLink<'_> {
 
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
         let url = format!("{}/v1/sync/delta", self.base_url);
-        let (status, content_type, raw) = self.post_sealed(&url, &|link, epoch| {
-            link.store
-                .seal_delta(
-                    &page.delta,
-                    link.root_key,
-                    epoch,
-                    link.hub_id,
-                    link.device_id,
-                    link.hub_id,
-                )
-                .map_err(|e| MeshError::Failed(e.to_string()))
-        })?;
+        let (status, content_type, raw) = self.post_sealed(
+            &url,
+            &|link, epoch| {
+                link.store
+                    .seal_delta(
+                        &page.delta,
+                        link.root_key,
+                        epoch,
+                        link.hub_id,
+                        link.device_id,
+                        link.hub_id,
+                    )
+                    .map_err(|e| MeshError::Failed(e.to_string()))
+            },
+            Some(page.more),
+        )?;
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
@@ -430,17 +440,21 @@ impl PeerLink for HttpPeerLink<'_> {
             return Ok(());
         }
         let url = format!("{}/v1/sync/blob", self.base_url);
-        let (status, content_type, raw) = self.post_sealed(&url, &|link, epoch| {
-            seal_blob_chunk(
-                chunk,
-                link.root_key,
-                epoch,
-                link.hub_id,
-                link.device_id,
-                link.hub_id,
-            )
-            .map_err(MeshError::Failed)
-        })?;
+        let (status, content_type, raw) = self.post_sealed(
+            &url,
+            &|link, epoch| {
+                seal_blob_chunk(
+                    chunk,
+                    link.root_key,
+                    epoch,
+                    link.hub_id,
+                    link.device_id,
+                    link.hub_id,
+                )
+                .map_err(MeshError::Failed)
+            },
+            None,
+        )?;
         if status == 404 {
             return Err(MeshError::Unavailable(
                 "Peer does not support attachment blob sync.".into(),

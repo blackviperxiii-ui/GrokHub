@@ -1327,7 +1327,17 @@ pub fn copy_existing_blob_to_target(
     let Some(src) = find_local_blob_path(config_dir, sha256) else {
         return Ok(false);
     };
+    let Ok(src_meta) = fs::symlink_metadata(&src) else {
+        return Ok(false);
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Ok(false);
+    }
     let bytes = fs::read(&src).map_err(|e| format!("read blob: {e}"))?;
+    // Never copy bytes that no longer match the requested content hash.
+    if sha256_bytes(&bytes) != sha256 {
+        return Ok(false);
+    }
     if !attachment_safe_to_sync(name, &bytes) {
         return Ok(false);
     }
@@ -2426,5 +2436,45 @@ mod tests {
         assert!(!safe_session_id("shell-scratch-abc"));
         assert!(!safe_session_id("../evil"));
         assert!(safe_session_id("shell-abc-123"));
+    }
+
+    #[test]
+    fn copy_existing_blob_refuses_stale_indexed_bytes() {
+        let cfg = std::env::temp_dir().join(format!(
+            "nyx-mesh-chat-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&cfg);
+        fs::create_dir_all(&cfg).unwrap();
+        let src_sid = "shell-src";
+        let dst_sid = "shell-dst";
+        let original = b"attachment bytes version-one";
+        let sha = sha256_bytes(original);
+        let src = attach_file_path(&cfg, src_sid, "photo.txt");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, original).unwrap();
+        crate::mesh_blob_index::record(&cfg, &sha, &src, crate::mesh_blob_index::now_ms());
+
+        // Healthy copy works.
+        assert!(copy_existing_blob_to_target(&cfg, &sha, dst_sid, "photo.txt").unwrap());
+        assert_eq!(
+            fs::read(attach_file_path(&cfg, dst_sid, "photo.txt")).unwrap(),
+            original
+        );
+
+        // Corrupt the indexed source without updating the index hash.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&src, b"attachment bytes VERSION-TWO-stale").unwrap();
+        fs::remove_file(attach_file_path(&cfg, dst_sid, "photo.txt")).unwrap();
+        assert!(
+            !copy_existing_blob_to_target(&cfg, &sha, dst_sid, "copy.txt").unwrap(),
+            "must not copy bytes that no longer match sha256"
+        );
+        assert!(!attach_file_path(&cfg, dst_sid, "copy.txt").exists());
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

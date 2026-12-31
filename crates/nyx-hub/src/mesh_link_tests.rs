@@ -696,6 +696,84 @@ fn write_test_chat(cfg: &std::path::Path, id: &str, title: &str, ask: &str, answ
     std::fs::write(path, body).unwrap();
 }
 
+fn write_skill(cfg: &std::path::Path, name: &str, body: &str) {
+    let dir = cfg.join("skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} helper\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+fn skill_text(cfg: &std::path::Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(cfg.join("skills").join(name).join("SKILL.md")).ok()
+}
+
+#[test]
+fn https_hub_multipage_cursor_expired_push_preserves_later_page_skills() {
+    // Regression: post_sealed must send `more` so the hub does not reconcile
+    // after page 1 of a multipage cursor_expired snapshot (which would archive
+    // skills that only arrive on page 2+).
+    let (a, b) = (Device::start("exp-a"), Device::start("exp-b"));
+    let mut j = join(&b, &a);
+    let now = nyx_core::now_ms();
+    let filler = "y".repeat(400);
+    for i in 0..12 {
+        write_skill(
+            &b.cfg,
+            &format!("pack-{i:02}"),
+            &format!("{filler} skill-{i}\n"),
+        );
+    }
+    write_skill(&b.cfg, "doomed", "gone soon\n");
+    let run0 = sync(&b, &a, &mut j, PAGE_BYTES);
+    assert!(run0.pages_pushed >= 1 || skill_text(&a.cfg, "pack-00").is_some());
+    assert!(skill_text(&a.cfg, "pack-00").is_some());
+    assert!(skill_text(&a.cfg, "doomed").is_some());
+
+    std::fs::remove_dir_all(b.cfg.join("skills/doomed")).unwrap();
+    let _ = nyx_core::mesh_sync::export_page(
+        &b.store,
+        &b.cfg,
+        nyx_core::mesh_sync::SyncCursor::default(),
+        &b.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    nyx_core::sync_gc::note_peer(&b.cfg, &a.id);
+    let mut log = nyx_core::mesh_item_log::read_item_log(&b.cfg).unwrap();
+    let rev = log.items.get("skill:doomed").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:doomed").and_then(|m| m.gone_at_ms);
+    nyx_core::sync_gc::record_ack(&b.cfg, &a.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:doomed".into(), (rev, gone_at));
+    let later = now + nyx_core::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!nyx_core::sync_gc::collect_tombstones(&b.cfg, &mut gc_map, later).is_empty());
+    log.items.remove("skill:doomed");
+    nyx_core::mesh_item_log::write_item_log(&b.cfg, &log).unwrap();
+
+    // Force an expired *push* so B POSTs a multipage cursor_expired snapshot to A.
+    j.cursors.pushed.items = 1;
+    let run = sync(&b, &a, &mut j, 900);
+    assert!(
+        run.pages_pushed >= 2,
+        "expired snapshot push must paginate, got {}",
+        run.pages_pushed
+    );
+    for i in 0..12 {
+        assert!(
+            skill_text(&a.cfg, &format!("pack-{i:02}")).is_some(),
+            "live skill pack-{i:02} must survive multipage expired hub push"
+        );
+    }
+    assert!(
+        skill_text(&a.cfg, "doomed").is_none(),
+        "GC'd skill still drops after the full snapshot"
+    );
+}
+
 #[test]
 fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
     let (a, b, c) = (
