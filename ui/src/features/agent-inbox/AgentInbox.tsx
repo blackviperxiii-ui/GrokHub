@@ -132,6 +132,11 @@ export function AgentInbox({ onOpenChat }: { onOpenChat: (chatId: string) => voi
               Stop
             </button>
           )}
+          {(run.status === "failed" || run.status === "stopped") && (
+            <button type="button" disabled={disabled} onClick={() => void act(run, "retry")}>
+              Try again
+            </button>
+          )}
           {finished && !run.reviewed && (
             <button type="button" disabled={disabled} onClick={() => void act(run, "review")}>
               Mark reviewed
