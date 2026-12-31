@@ -151,6 +151,9 @@ pub struct BriefInput<'a> {
     /// that points back at it ("check into it for me") is read as that ask,
     /// and earlier small talk never makes it chat.
     pub anchor: Option<&'a str>,
+    /// True when this chat is bound to a code project or coding session
+    /// (`code_guard::is_set` or `code_guard::is_project_chat`).
+    pub code_project: bool,
 }
 
 const SYSTEM_WORDS: &[&str] = &[
@@ -1555,7 +1558,7 @@ fn done_for(intent: Intent, domain: &str) -> Vec<String> {
         (Intent::Repair, _) => &["the error is gone", "it works again"],
         (Intent::Task, "system") => &["change applied", "service running", "undo noted"],
         (Intent::Task, "files") => &["files in place", "nothing lost"],
-        (Intent::Task, "code") => &["it builds", "tests pass"],
+        (Intent::Task, "code") | (Intent::Research, "code") => &["it builds", "tests pass"],
         (Intent::Task, "desktop") => &["the asked change is made", "result checked on screen"],
         (Intent::Task, "planning") | (Intent::Question, "planning") => {
             &["one plan drafted", "nothing booked automatically"]
@@ -1616,6 +1619,100 @@ fn mood_of(raw: &str, ws: &[&str]) -> &'static str {
     }
 }
 
+/// Phrases that name physical or hardware cards, never a coding board card.
+const NOT_WORK_CARD_PHRASES: &[&str] = &[
+    "sd card",
+    "credit card",
+    "debit card",
+    "gift card",
+    "graphics card",
+    "video card",
+    "sound card",
+    "network card",
+    "capture card",
+    "birthday card",
+    "greeting card",
+    "business card",
+    "sim card",
+    "id card",
+    "trading card",
+    "playing card",
+    "flash card",
+    "flashcard",
+    "memory card",
+    "microsd card",
+    "gift cards",
+    "credit cards",
+    "graphics cards",
+    "video cards",
+    "trading cards",
+    "playing cards",
+];
+const CARD_WORK_VERBS: &[&str] = &[
+    "work",
+    "working",
+    "take",
+    "grab",
+    "handle",
+    "tackle",
+    "build",
+    "implement",
+    "finish",
+    "complete",
+    "start",
+];
+const CARD_PRONOUN_WORK_PHRASES: &[&str] = &[
+    "work it",
+    "work on it",
+    "work them",
+    "work on them",
+    "pick it up",
+    "pick them up",
+    "build it",
+    "implement it",
+    "finish it",
+    "complete it",
+    "tackle it",
+    "handle it",
+    "do it",
+];
+
+/// True when a project-bound code chat asks to work on a board card
+/// ("work the card", "work on the card", "pick up the card").
+fn is_code_card_work(t: &str, ws: &[&str], input: &BriefInput<'_>) -> bool {
+    if !input.code_project {
+        return false;
+    }
+    if !any_word(ws, &["card", "cards"]) || whole_phrase(t, NOT_WORK_CARD_PHRASES) {
+        return false;
+    }
+    let mut rest = t;
+    for p in POLITE {
+        rest = rest.strip_prefix(p).map(str::trim_start).unwrap_or(rest);
+    }
+    let rest_words = words(rest);
+    if rest_words
+        .first()
+        .is_some_and(|w| ASKS_ABOUT.contains(w) || *w == "explain")
+    {
+        return false;
+    }
+    let verb_before_card = ws.iter().enumerate().any(|(i, w)| {
+        let is_pick_up = *w == "pick" && ws.get(i + 1) == Some(&"up");
+        let is_do_target =
+            *w == "do" && matches!(ws.get(i + 1).copied(), Some("the" | "this" | "that"));
+        if !(CARD_WORK_VERBS.contains(w) || is_pick_up || is_do_target) {
+            return false;
+        }
+        let start = if is_pick_up { i + 2 } else { i + 1 };
+        ws.iter()
+            .skip(start)
+            .take(6)
+            .any(|n| *n == "card" || *n == "cards")
+    });
+    verb_before_card || whole_phrase(t, CARD_PRONOUN_WORK_PHRASES)
+}
+
 fn domain_of(
     t: &str,
     ws: &[&str],
@@ -1631,7 +1728,8 @@ fn domain_of(
     let code = t.contains("```")
         || t.contains("()")
         || t.split_whitespace().any(source)
-        || (any_word(ws, CODE_WORDS) && !whole_phrase(t, NOT_CODE_PHRASES));
+        || (any_word(ws, CODE_WORDS) && !whole_phrase(t, NOT_CODE_PHRASES))
+        || is_code_card_work(t, ws, input);
     let files = input.files > 0
         || any_word(
             ws,
@@ -2073,6 +2171,7 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         || (any_word(&ws, DIAGNOSE_WORDS) && is_pc_health(&t, &ws));
     // A direct "apply the tune-up" ask is Task (execute), not a check-only Repair.
     let repair = broken || gaming_lag || (pc_health && !apply_pc) || (diagnose && !feature);
+    let card_work = is_code_card_work(&t, &ws, input);
     let intent = if input.background {
         Intent::Background
     } else if !feature && picture_ask(&t, &rest_words) {
@@ -2082,7 +2181,7 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         Intent::Task
     } else if repair {
         Intent::Repair
-    } else if feature || is_app_update(&t, &ws) {
+    } else if feature || is_app_update(&t, &ws) || card_work {
         Intent::Task
     } else if any_word(&ws, CREATIVE_WORDS) {
         Intent::Creative
@@ -3346,6 +3445,135 @@ mod tests {
         assert_eq!(kept.len(), BRIEF_KEEP + 1);
         assert_eq!(kept.last().unwrap().at, 10 + BRIEF_TRIM_AT as u64 - 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn research_in_code_domain_gets_code_acceptance_checks() {
+        assert_eq!(
+            done_for(Intent::Research, "code"),
+            vec!["it builds", "tests pass"]
+        );
+        assert_eq!(
+            done_for(Intent::Task, "code"),
+            vec!["it builds", "tests pass"]
+        );
+        assert_eq!(
+            done_for(Intent::Repair, "code"),
+            vec!["it builds", "tests pass", "the error is gone"]
+        );
+        assert_eq!(
+            done_for(Intent::Question, "code"),
+            vec!["answered first", "no task offered"]
+        );
+        let b = classify(&input("research the auth function in src/auth.rs"), None);
+        assert_eq!((b.intent, b.domain.as_str()), (Intent::Research, "code"));
+        assert_eq!(b.done, vec!["it builds", "tests pass"]);
+        assert!(!b.done.iter().any(|d| d == "enough sources"));
+    }
+
+    #[test]
+    fn research_in_non_code_domains_keeps_research_checks() {
+        let research = vec![
+            "enough sources",
+            "sources named",
+            "answer summarized",
+            "claims cited",
+        ];
+        assert_eq!(done_for(Intent::Research, "general"), research);
+        assert_eq!(done_for(Intent::Research, "web"), research);
+        let b = classify(
+            &BriefInput {
+                text: "compare the latest mid-range laptops",
+                code_project: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!((b.intent, b.domain.as_str()), (Intent::Research, "web"));
+        assert_eq!(b.done, research);
+    }
+
+    #[test]
+    fn work_the_card_in_code_project_gets_code_acceptance_checks() {
+        for text in [
+            "work the card",
+            "work on the card",
+            "pick up the card",
+            "pick up the next ready card",
+            "look up the card in Notion and work on it",
+            "can you work the card?",
+        ] {
+            let b = classify(
+                &BriefInput {
+                    text,
+                    code_project: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(
+                (b.intent, b.domain.as_str()),
+                (Intent::Task, "code"),
+                "{text}: {b:?}"
+            );
+            assert_eq!(b.done, vec!["it builds", "tests pass"], "{text}");
+            assert!(
+                !b.done
+                    .iter()
+                    .any(|d| matches!(d.as_str(), "enough sources" | "claims cited")),
+                "{text}: {:?}",
+                b.done
+            );
+        }
+
+        let repair = classify(
+            &BriefInput {
+                text: "work the card to fix the crash",
+                code_project: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            (repair.intent, repair.domain.as_str()),
+            (Intent::Repair, "code")
+        );
+        assert_eq!(
+            repair.done,
+            vec!["it builds", "tests pass", "the error is gone"]
+        );
+
+        let outside = classify(&input("work the card"), None);
+        assert_ne!(outside.domain, "code");
+
+        let question = classify(
+            &BriefInput {
+                text: "how does the card sync work?",
+                code_project: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(question.intent, Intent::Question);
+
+        let gpu = classify(
+            &BriefInput {
+                text: "research the best graphics card",
+                code_project: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(gpu.intent, Intent::Research);
+        assert_eq!(
+            gpu.done,
+            vec![
+                "enough sources",
+                "sources named",
+                "answer summarized",
+                "claims cited",
+            ]
+        );
     }
 }
 #[cfg(test)]
