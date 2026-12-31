@@ -15,6 +15,7 @@ import {
   dismissVisionAlert,
   loadVisionSettings,
   probeVisionDetector,
+  SAVED_PRINTER_CHANGED,
   saveVisionSettings,
   startVisionMonitor,
   stopVisionMonitor,
@@ -143,9 +144,28 @@ export function VisionGuard({
 
   useEffect(() => {
     if (view && view.phase !== "off" && view.link !== link) {
-      stopVisionMonitor(printer, "The saved printer changed. Turn the vision failure guard on again.");
+      saveVisionSettings(printer, { enabled: false });
+      stopVisionMonitor(printer, SAVED_PRINTER_CHANGED);
     }
   }, [view, link, printer]);
+
+  const probePort = port(obicoPort) ?? saved.obicoPort;
+  useEffect(() => {
+    if (!on) return;
+    let live = true;
+    // Non-blocking loopback probe: warn right away when the detector isn't up.
+    void probeVisionDetector(probePort).then(
+      () => {
+        if (live) setDetectorMissing(false);
+      },
+      () => {
+        if (live) setDetectorMissing(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [on, probePort]);
 
   /** Looks again on each opening, so a model installed meanwhile shows up. */
   async function findModels() {
@@ -165,6 +185,7 @@ export function VisionGuard({
     setError(null);
     setDetectorMissing(false);
     if (!checked) {
+      saveVisionSettings(printer, { enabled: false });
       stopVisionMonitor(printer);
       return;
     }
@@ -174,21 +195,24 @@ export function VisionGuard({
       setError("Enter a local port between 1 and 65535.");
       return;
     }
+    saveVisionSettings(printer, {
+      enabled: true,
+      link,
+      obicoPort: detector,
+      dockerBridge,
+      model,
+      ...(server !== null ? { modelPort: server } : {}),
+    });
     void startVisionMonitor(printer, link, {
       enabled: true,
       obicoPort: detector,
       dockerBridge,
       vlm: model && server !== null ? { model, port: server } : null,
     });
-    // Non-blocking loopback probe: warn right away when the detector isn't up.
-    void probeVisionDetector(detector).then(
-      () => setDetectorMissing(false),
-      () => setDetectorMissing(true),
-    );
   }
 
   const status = view?.status;
-  const shownError = error || (detectorMissing ? null : view?.error);
+  const shownError = error || (on && detectorMissing ? null : view?.error);
   return (
     <section className="print-lab-vision" aria-label={`${printer} vision failure guard`}>
       <div className="print-lab-vision-head">
@@ -200,16 +224,16 @@ export function VisionGuard({
             aria-label={`Enable vision failure guard for ${printer}`}
             onChange={(event) => toggle(event.target.checked)}
           />
-          {on ? "On" : "Off"}
+          {on ? "On · watches every print" : "Off"}
         </label>
       </div>
       <p className="print-lab-vision-muted">
         Checks camera snapshots on this computer every {VISION_INTERVAL_MS / 1000} seconds while printing.
-        It alerts you and never pauses or cancels a print by itself. Monitoring continues while the app is open,
-        and turns off when the app restarts.
+        It alerts you and never pauses or cancels a print by itself. Once turned on, it stays on after the app
+        restarts and watches every print.
       </p>
       {on && <p role="status">{statusText(view)}</p>}
-      {detectorMissing && (
+      {on && detectorMissing && (
         <div className="print-lab-fault" role="alert">
           <p>{DETECTOR_NOT_RUNNING}</p>
           <p className="print-lab-vision-muted">{DETECTOR_HOWTO}</p>
