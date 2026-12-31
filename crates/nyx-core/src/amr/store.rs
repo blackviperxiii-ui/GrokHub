@@ -2283,7 +2283,8 @@ impl AmrStore {
         }
         self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
         if !merged_vvs.is_empty()
-            && let Ok(mut post_meta) = read_sync_meta(&self.root)
+            && let Ok((mut post_meta, _, _)) =
+                read_or_recover_sync_meta(&self.root, crate::now_ms())
         {
             let mut dirty = false;
             for (nid, (vv, res)) in &merged_vvs {

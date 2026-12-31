@@ -1074,7 +1074,9 @@ fn sync_three_devices_abc_data_safety_reset_and_legacy_peer() {
         .call()
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
 
+#[test]
 fn sync_pairing_sends_no_data_before_verification() {
     let (a, p1, p2) = (
         Device::start("verify-a"),

@@ -3167,7 +3167,7 @@ fn sync_vector_concurrent_edits_create_shared_conflict() {
     let ba = cur
         .0
         .get(&(b.id.clone(), a.id.clone()))
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let page_a = export_page_for(
         &a.store,
@@ -3378,7 +3378,7 @@ fn sync_conflict_concurrent_resolutions_converge() {
     let ba = cur
         .0
         .get(&(b.id.clone(), a.id.clone()))
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let pa = export_page_for(
         &a.store,

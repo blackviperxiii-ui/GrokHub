@@ -52,9 +52,6 @@ const api = vi.hoisted(() => ({
   removeCompanion: vi.fn<(id: string) => Promise<Companions>>(),
   getSyncCategories: vi.fn<() => Promise<SyncCategoryRow[]>>(),
   setSyncCategory: vi.fn<(id: SyncCategoryRow["id"], enabled: boolean) => Promise<SyncCategoryRow[]>>(),
-  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
-  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
-  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./api", () => api);
