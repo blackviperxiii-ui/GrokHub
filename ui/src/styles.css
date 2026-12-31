@@ -3677,8 +3677,15 @@ button.danger:not(:disabled)::before {
   gap: 4px;
 }
 
-.memory-map-canvas {
+.memory-map {
+  min-width: 0;
   max-width: 100%;
+}
+
+.memory-map-canvas {
+  width: 100%;
+  max-width: 100%;
+  min-height: 0;
   max-height: 480px;
   overflow: auto;
   padding: 4px;
@@ -3797,6 +3804,14 @@ button.danger:not(:disabled)::before {
 .memory-map-list summary {
   cursor: pointer;
   margin: 8px 0;
+}
+
+.memory-map-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
 }
 
 .memory-map-link {

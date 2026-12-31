@@ -1614,6 +1614,8 @@ export interface MemoryRow {
   userEdited?: boolean;
   /** Rolling summary slot key when present. */
   slotKey?: string | null;
+  /** True when the entry is sensitive and stays off ambient dashboards. */
+  privateSensitive?: boolean;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1876,6 +1878,7 @@ export interface MemoryGraphNode {
   proposed: boolean;
   paused: boolean;
   superseded: boolean;
+  privateSensitive?: boolean;
 }
 
 export type MemoryEdgeKind =

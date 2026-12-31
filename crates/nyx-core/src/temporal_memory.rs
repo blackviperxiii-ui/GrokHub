@@ -65,6 +65,8 @@ pub struct Memory {
     pub explicit: bool,
     pub temporary: bool,
     pub derived: bool,
+    #[serde(default)]
+    pub private_sensitive: bool,
 }
 
 impl Memory {
@@ -74,6 +76,14 @@ impl Memory {
 
     pub fn valid_at(&self, at: i64) -> bool {
         self.valid_from <= at && self.valid_to.is_none_or(|end| at < end)
+    }
+
+    pub fn is_private_sensitive(&self) -> bool {
+        self.private_sensitive
+            || crate::text_quality::classify_sensitivity(&self.content)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+            || crate::text_quality::classify_sensitivity(&self.topic)
+                == crate::text_quality::Sensitivity::PersonalSensitive
     }
 }
 
@@ -86,6 +96,7 @@ pub struct Draft {
     pub valid_to: Option<i64>,
     pub sources: Vec<String>,
     pub explicit: bool,
+    pub private_sensitive: bool,
     pub replaces: Option<String>,
     pub derived_from: Vec<String>,
     /// Wipe generation observed before background reflection started.
@@ -156,6 +167,7 @@ CREATE TABLE memories (
  temporary INTEGER NOT NULL,
  derived INTEGER NOT NULL,
  sealed INTEGER NOT NULL,
+ private_sensitive INTEGER NOT NULL DEFAULT 0,
  CHECK(valid_to IS NULL OR valid_to >= valid_from)
 ) STRICT;
 CREATE INDEX memories_id ON memories(id);
@@ -188,7 +200,7 @@ CREATE TABLE links (
  dependency TEXT NOT NULL,
  PRIMARY KEY(owner, dependency)
 ) STRICT;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ";
 
 pub fn normalize(text: &str) -> String {
@@ -563,10 +575,10 @@ impl<'a> Store<'a> {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(err)?;
-        if version > 1 {
+        if version > 2 {
             return Err("temporal memory was created by a newer version of the app".into());
         }
-        if version == 0 {
+        if version < 2 {
             conn.execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(err)?;
             let tx = conn
@@ -577,6 +589,12 @@ impl<'a> Store<'a> {
                 .map_err(err)?;
             if version == 0 {
                 tx.execute_batch(SCHEMA).map_err(err)?;
+            } else if version == 1 {
+                tx.execute_batch(
+                    "ALTER TABLE memories ADD COLUMN private_sensitive INTEGER NOT NULL DEFAULT 0;
+                     PRAGMA user_version = 2;",
+                )
+                .map_err(err)?;
             }
             tx.commit().map_err(err)?;
         }
@@ -637,7 +655,7 @@ impl<'a> Store<'a> {
             .prepare(
                 "SELECT id, content, topic, aspect_type, valid_from, valid_to, recorded_at,
                  recorded_to, source_message_ids_json, superseded_by, explicit, temporary,
-                 derived, sealed FROM memories ORDER BY version",
+                 derived, sealed, private_sensitive FROM memories ORDER BY version",
             )
             .map_err(err)?;
         let rows = stmt
@@ -657,6 +675,7 @@ impl<'a> Store<'a> {
                         explicit: r.get(10)?,
                         temporary: r.get(11)?,
                         derived: r.get(12)?,
+                        private_sensitive: r.get(14)?,
                     },
                     r.get::<_, String>(3)?,
                     r.get::<_, bool>(13)?,
@@ -688,8 +707,8 @@ impl<'a> Store<'a> {
         conn.execute(
             "INSERT INTO memories(id, content, topic, aspect_type, valid_from, valid_to,
              recorded_at, recorded_to, source_message_ids_json, superseded_by, explicit,
-             temporary, derived, sealed)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13)",
+             temporary, derived, sealed, private_sensitive)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 m.id,
                 content,
@@ -703,7 +722,8 @@ impl<'a> Store<'a> {
                 m.explicit,
                 m.temporary,
                 m.derived,
-                sealed
+                sealed,
+                m.private_sensitive
             ],
         )
         .map_err(err)?;
@@ -814,6 +834,14 @@ impl<'a> Store<'a> {
     fn remember_in(&self, conn: &Connection, draft: Draft, now: i64) -> Result<Option<Memory>> {
         let now = clock(conn, now)?;
         let content = check_text(&draft.content)?;
+        if crate::text_quality::contains_tier_a_secret(&content)
+            || draft
+                .topic
+                .as_deref()
+                .is_some_and(crate::text_quality::contains_tier_a_secret)
+        {
+            return Err("nothing was saved: secrets cannot be stored in memory".into());
+        }
         let mut sources = union(&[], &draft.sources);
         let current = self.current(conn)?;
         let mut parents = Vec::new();
@@ -822,6 +850,13 @@ impl<'a> Store<'a> {
                 .iter()
                 .find(|m| &m.id == id)
                 .ok_or_else(|| format!("source memory `{id}` is no longer available"))?;
+            if crate::text_quality::contains_tier_a_secret(&parent.content)
+                || crate::text_quality::contains_tier_a_secret(&parent.topic)
+            {
+                return Err(
+                    "nothing was saved: secrets cannot be carried into derived memories".into(),
+                );
+            }
             parents.push(parent.clone());
             sources = union(&sources, &parent.sources());
         }
@@ -881,10 +916,24 @@ impl<'a> Store<'a> {
             Some(t) if !t.is_empty() => normalize(&check_text(t)?),
             _ => infer_topic(&content),
         };
+        let sensitive = draft.private_sensitive
+            || parents.iter().any(Memory::is_private_sensitive)
+            || crate::text_quality::classify_sensitivity(&content)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+            || crate::text_quality::classify_sensitivity(&topic)
+                == crate::text_quality::Sensitivity::PersonalSensitive;
+        if !draft.explicit && sensitive {
+            return Err("nothing was saved: sensitive memory is not auto-saved".into());
+        }
         let derived = !parents.is_empty();
+        let incoming_key = crate::text_quality::dedup_key(&content);
 
         if let Some(existing) = current.iter().find(|m| {
-            normalize(&m.content) == normalize(&content)
+            let same_content = normalize(&m.content) == normalize(&content)
+                || (!draft.explicit
+                    && !incoming_key.is_empty()
+                    && crate::text_quality::dedup_key(&m.content) == incoming_key);
+            same_content
                 && m.aspect_type == aspect
                 && m.topic == topic
                 && m.temporary == temporary
@@ -904,6 +953,7 @@ impl<'a> Store<'a> {
             let mut next = existing.clone();
             next.source_message_ids_json = json(&merged);
             next.explicit |= draft.explicit;
+            next.private_sensitive |= sensitive;
             for p in &parents {
                 if p.id != existing.id {
                     link(conn, &existing.id, &p.id)?;
@@ -929,6 +979,7 @@ impl<'a> Store<'a> {
             explicit: draft.explicit,
             temporary,
             derived,
+            private_sensitive: sensitive,
         };
         if let Some(id) = &draft.replaces {
             if !current.iter().any(|m| &m.id == id) {
@@ -959,11 +1010,8 @@ impl<'a> Store<'a> {
                     continue;
                 }
                 if !draft.explicit && old.explicit && !explicit_replace {
-                    // A newer statement by the user may still change an explicit fact.
-                    // Shared source messages mean this is a reinterpretation of the same turn.
-                    if old.sources().iter().any(|s| sources.contains(s)) {
-                        return Ok(Some(old.clone()));
-                    }
+                    // Preserve user-saved explicit memories from automatic supersession.
+                    return Ok(Some(old.clone()));
                 }
                 conflicts.push(old);
             }
@@ -1401,10 +1449,14 @@ impl<'a> Store<'a> {
             let now = clock(conn, now)?;
             let current = self.current(conn)?;
             let mut groups: BTreeMap<String, Vec<Memory>> = BTreeMap::new();
-            for m in current
-                .iter()
-                .filter(|m| !m.derived && m.superseded_by.is_none() && m.valid_at(now))
-            {
+            for m in current.iter().filter(|m| {
+                !m.derived
+                    && m.superseded_by.is_none()
+                    && m.valid_at(now)
+                    && !m.is_private_sensitive()
+                    && !crate::text_quality::contains_tier_a_secret(&m.content)
+                    && !crate::text_quality::contains_tier_a_secret(&m.topic)
+            }) {
                 let session = m
                     .sources()
                     .first()
@@ -1443,7 +1495,11 @@ impl<'a> Store<'a> {
                         .map(|m| m.content.as_str())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if content.chars().count() > 2000 {
+                    if content.chars().count() > 2000
+                        || crate::text_quality::contains_tier_a(&content)
+                        || crate::text_quality::classify_sensitivity(&content)
+                            == crate::text_quality::Sensitivity::PersonalSensitive
+                    {
                         continue;
                     }
                     let sources = chunk
@@ -1479,6 +1535,7 @@ impl<'a> Store<'a> {
                         explicit: false,
                         temporary: chunk.iter().any(|m| m.temporary),
                         derived: true,
+                        private_sensitive: false,
                     };
                     self.insert(conn, &m)?;
                     for id in ids {
@@ -1531,6 +1588,9 @@ impl<'a> Store<'a> {
         now: i64,
     ) -> Result<FollowUp> {
         let text = check_text(text)?;
+        if crate::text_quality::contains_tier_a_secret(&text) {
+            return Err("nothing was saved: secrets cannot be stored in follow-ups".into());
+        }
         self.write(|conn| {
             if let Some(existing) = self.followups_in(conn)?.into_iter().find(|f| {
                 f.status == "pending" && normalize(&f.text) == normalize(&text) && f.due_at == due_at
@@ -1661,12 +1721,22 @@ impl<'a> Store<'a> {
             let memories = self.current(conn)?;
             let mut wanted: Vec<(String, String, Vec<String>)> = Vec::new();
             for f in self.followups_in(conn)? {
-                if f.status != "pending" || f.due_at.is_some_and(|due| due > now + DAY_MS) {
+                if f.status != "pending"
+                    || f.due_at.is_some_and(|due| due > now + DAY_MS)
+                    || crate::text_quality::contains_tier_a(&f.text)
+                    || crate::text_quality::classify_sensitivity(&f.text)
+                        == crate::text_quality::Sensitivity::PersonalSensitive
+                {
                     continue;
                 }
                 let related: Vec<&Memory> = memories
                     .iter()
-                    .filter(|m| !m.derived && m.valid_at(now))
+                    .filter(|m| {
+                        !m.derived
+                            && m.valid_at(now)
+                            && !m.is_private_sensitive()
+                            && !crate::text_quality::contains_tier_a(&m.content)
+                    })
                     .filter(|m| relevance(&f.text, &m.content) > 0)
                     .take(3)
                     .collect();
@@ -1684,6 +1754,8 @@ impl<'a> Store<'a> {
                     && (m.aspect_type == Aspect::Event || m.aspect_type == Aspect::Goal)
                     && m.valid_from <= now + DAY_MS
                     && m.valid_to.is_none_or(|end| end > now)
+                    && !m.is_private_sensitive()
+                    && !crate::text_quality::contains_tier_a(&m.content)
             }) {
                 wanted.push((
                     m.id.clone(),

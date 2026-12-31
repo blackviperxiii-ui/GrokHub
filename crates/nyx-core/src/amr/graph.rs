@@ -33,6 +33,8 @@ pub struct GraphNode {
     pub proposed: bool,
     pub paused: bool,
     pub superseded: bool,
+    #[serde(rename = "privateSensitive")]
+    pub private_sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,6 +72,7 @@ impl AmrStore {
             .into_iter()
             .map(|node| {
                 let sealed = node.sensitivity.sealed();
+                let private_sensitive = super::user_model::node_is_private_sensitive(&node);
                 GraphNode {
                     kind: node.node_type.as_str(),
                     label: if sealed {
@@ -82,6 +85,7 @@ impl AmrStore {
                     proposed: node.tags.iter().any(|tag| tag == "proposed"),
                     paused: self.is_paused(&node.id),
                     superseded: superseded.contains(&node.id),
+                    private_sensitive,
                     updated: node.updated,
                     id: node.id,
                 }

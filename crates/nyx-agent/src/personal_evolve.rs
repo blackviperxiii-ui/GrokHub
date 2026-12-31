@@ -176,6 +176,22 @@ pub fn apply_personal_updates(
         }
         if unsafe_to_learn(&update.summary).is_some()
             || redact_secrets(&update.summary) != update.summary
+            || nyx_core::text_quality::contains_tier_a(&update.summary)
+            || nyx_core::text_quality::contains_tier_a(&update.slot_key)
+            || nyx_core::text_quality::contains_tier_a(&update.group)
+            || nyx_core::text_quality::classify_sensitivity(&update.summary)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            || nyx_core::text_quality::classify_sensitivity(&update.slot_key)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            || !matches!(
+                nyx_core::text_quality::evaluate_with(
+                    nyx_core::text_quality::Surface::MemoryCard,
+                    &update.summary,
+                    &[],
+                    false,
+                ),
+                nyx_core::text_quality::QualityVerdict::Accept { .. }
+            )
         {
             result.skipped = result.skipped.saturating_add(1);
             continue;
