@@ -61,6 +61,25 @@ describe("NoticeBell", () => {
     expect(onAction.mock.calls.map(([, action]) => action)).toEqual([no, yes]);
   });
 
+  it("a failed run offers both of its buttons", async () => {
+    const onAction = vi.fn();
+    const cause = { kind: "draft", label: "Find the cause", text: "Why?" } as const;
+    const log = { kind: "automations", label: "Open Automations" } as const;
+    const failed = pushNotice(NO_NOTICES, "error", "board failed", 0, cause, "Automations", undefined, undefined, {
+      secondary: log,
+    });
+    render(<NoticeBell notices={failed} onOpen={() => {}} onClear={() => {}} onAction={onAction} now={0} />);
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(within(menu).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Clear all",
+      "Find the cause",
+      "Open Automations",
+    ]);
+    await userEvent.click(within(menu).getByRole("button", { name: "Open Automations" }));
+    expect(onAction.mock.calls.map(([, action]) => action)).toEqual([log]);
+  });
+
   it("an empty bell has no number and says what lands there", async () => {
     render(<NoticeBell notices={NO_NOTICES} onOpen={() => {}} onClear={() => {}} onAction={() => {}} />);
     const bell = screen.getByRole("button", { name: "Notifications" });

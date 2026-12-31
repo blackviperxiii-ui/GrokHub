@@ -55,7 +55,8 @@ impl Window {
         used >= self.limit() && used > self.floor && self.has_older(history)
     }
 
-    /// Enough older conversation to free a useful share of the window.
+    /// Enough older conversation, or enough of this turn's older tool
+    /// outputs, to free a useful share of the window.
     fn has_older(&self, history: &[InputItem]) -> bool {
         let rest = conversation(history);
         let Some(ask) = rest.iter().rposition(is_ask) else {
@@ -66,8 +67,77 @@ impl Window {
             .filter(|i| !crate::compact::is_compaction_message(i))
             .map(|i| estimate_input_tokens(std::slice::from_ref(i)))
             .sum();
-        older >= (self.tokens / 10).max(256)
+        older >= self.useful() || self.fold_due(history)
     }
+
+    /// The least a compaction or a fold has to free to be worth a cache break.
+    fn useful(&self) -> u64 {
+        (self.tokens / 10).max(256)
+    }
+
+    /// One turn has run long enough on tools that folding its older outputs
+    /// frees a useful share of the window: a coding turn of many reads and
+    /// test runs has no older turn to compact.
+    pub(crate) fn fold_due(&self, history: &[InputItem]) -> bool {
+        let at = foldable(history);
+        let tokens: u64 = at
+            .iter()
+            .map(|i| estimate_input_tokens(std::slice::from_ref(&history[*i])))
+            .sum();
+        !at.is_empty() && tokens >= self.useful()
+    }
+}
+
+/// A turn folds its older tool outputs once it holds this many.
+pub(crate) const FOLD_MIN_OUTPUTS: usize = 6;
+/// The newest tool outputs of a turn stay whole through a fold.
+pub(crate) const FOLD_KEEP_OUTPUTS: usize = 3;
+/// A shorter output is left alone: its fold line would save nothing.
+pub(crate) const FOLD_MIN_BYTES: usize = 480;
+/// How the line a fold leaves in place of an output's body opens.
+pub(crate) const FOLDED_OPEN: &str = "[Folded: ";
+
+/// A fold already took this output's body.
+pub(crate) fn is_folded(output: &str) -> bool {
+    output.lines().take(8).any(|l| l.starts_with(FOLDED_OPEN))
+}
+
+/// Where in `history` the newest turn's tool outputs sit that a fold would
+/// collapse: every output after the newest ask except the newest
+/// [`FOLD_KEEP_OUTPUTS`], the newest `todo_write` result (the checklist the
+/// turn is working through) and any that is already short. Empty until the
+/// turn holds [`FOLD_MIN_OUTPUTS`] outputs.
+pub(crate) fn foldable(history: &[InputItem]) -> Vec<usize> {
+    let from = lead(history);
+    let Some(ask) = history[from..].iter().rposition(is_ask) else {
+        return Vec::new();
+    };
+    let turn = from + ask + 1;
+    let outputs: Vec<usize> = (turn..history.len())
+        .filter(|i| matches!(history[*i], InputItem::FunctionCallOutput { .. }))
+        .collect();
+    if outputs.len() < FOLD_MIN_OUTPUTS {
+        return Vec::new();
+    }
+    let checklist = history[turn..].iter().rev().find_map(|item| match item {
+        InputItem::FunctionCall { call_id, name, .. } if name == "todo_write" => {
+            Some(call_id.as_str())
+        }
+        _ => None,
+    });
+    outputs[..outputs.len() - FOLD_KEEP_OUTPUTS]
+        .iter()
+        .copied()
+        .filter(|i| match &history[*i] {
+            InputItem::FunctionCallOutput { call_id, output } => {
+                output.len() >= FOLD_MIN_BYTES
+                    && Some(call_id.as_str()) != checklist
+                    && !is_folded(output)
+                    && !crate::compact::already_shrunk(output)
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 pub(crate) fn is_ask(item: &InputItem) -> bool {
@@ -159,4 +229,101 @@ impl Drop for OnDevice {
 
 pub(crate) fn compacting() -> Option<Window> {
     COMPACTING.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::ContentPart;
+
+    fn msg(role: &str, text: &str) -> InputItem {
+        InputItem::Message {
+            role: role.into(),
+            content: vec![ContentPart::InputText(text.into())],
+        }
+    }
+
+    /// One coding turn: the ask, then `sizes.len()` tool calls whose results
+    /// are that many bytes each, a file read and a command by turns.
+    fn turn(sizes: &[usize]) -> Vec<InputItem> {
+        let mut h = vec![msg("system", "Be brief."), msg("user", "fix the parser")];
+        for (k, bytes) in sizes.iter().enumerate() {
+            let (name, arguments) = if k % 2 == 0 {
+                ("read_file", format!(r#"{{"target_file":"src/a{k}.rs"}}"#))
+            } else {
+                (
+                    "run_terminal_command",
+                    r#"{"command":"cargo test"}"#.to_string(),
+                )
+            };
+            h.push(InputItem::FunctionCall {
+                call_id: format!("c{k}"),
+                name: name.into(),
+                arguments,
+            });
+            h.push(InputItem::FunctionCallOutput {
+                call_id: format!("c{k}"),
+                output: "x".repeat(*bytes),
+            });
+        }
+        h
+    }
+
+    #[test]
+    fn one_long_turn_comes_due_on_its_own_tool_outputs() {
+        let w = Window::new(Tier::T0, 8_192, 500);
+        assert_eq!(w.limit(), 5_734);
+        // 1 ask and 12 results of about 600 tokens each: nothing is older
+        // than the ask, and the turn alone is past the line.
+        let h = turn(&[2_400; 12]);
+        // 29_351 bytes of conversation at 4 a token, plus the fixed 500.
+        assert_eq!(w.used(&h), 7_837);
+        assert!(w.fold_due(&h));
+        assert!(w.due(&h));
+        // Every result but the newest three, by its place in the history.
+        assert_eq!(foldable(&h), vec![3, 5, 7, 9, 11, 13, 15, 17, 19]);
+    }
+
+    #[test]
+    fn a_turn_with_nothing_worth_folding_is_not_due() {
+        let w = Window::new(Tier::T0, 8_192, 500);
+        // Five results past the line: fewer than a fold starts at.
+        let few = turn(&[5_000; 5]);
+        assert!(w.used(&few) >= w.limit());
+        assert_eq!(foldable(&few), Vec::<usize>::new());
+        assert!(!w.due(&few));
+        // Nine short results under three long ones: the long ones are the
+        // newest three, which stay, and the short ones would save nothing.
+        let mut sizes = vec![100; 9];
+        sizes.extend([8_000; 3]);
+        let newest_heavy = turn(&sizes);
+        assert!(w.used(&newest_heavy) >= w.limit());
+        assert_eq!(foldable(&newest_heavy), Vec::<usize>::new());
+        assert!(!w.due(&newest_heavy));
+        // Older results that could fold but free under a tenth of the
+        // window (819 tokens): three of 1_000 bytes are about 750.
+        let mut sizes = vec![1_000; 3];
+        sizes.extend([8_000; 3]);
+        let light = turn(&sizes);
+        assert_eq!(foldable(&light), vec![3, 5, 7]);
+        assert!(!w.fold_due(&light));
+        assert!(!w.due(&light));
+    }
+
+    #[test]
+    fn the_newest_checklist_and_folded_results_are_left_alone() {
+        let mut h = turn(&[2_400; 12]);
+        // The turn's checklist, written at its second call.
+        h[4] = InputItem::FunctionCall {
+            call_id: "c1".into(),
+            name: "todo_write".into(),
+            arguments: r#"{"todos":[]}"#.into(),
+        };
+        // A result an earlier fold already took.
+        h[7] = InputItem::FunctionCallOutput {
+            call_id: "c2".into(),
+            output: format!("{FOLDED_OPEN}read_file gave 60 lines]\n{}", "y".repeat(600)),
+        };
+        assert_eq!(foldable(&h), vec![3, 9, 11, 13, 15, 17, 19]);
+    }
 }

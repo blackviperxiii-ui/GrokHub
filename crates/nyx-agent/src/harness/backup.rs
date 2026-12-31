@@ -1602,19 +1602,73 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
     }
 }
 
+/// Peel a Windows drive that a model wrote with a leading slash or a
+/// `file:///` URL (`/C:/x`, `/c:\x`, `file:///C:/x` → `C:/x`). POSIX paths
+/// (`/home/x`) are unchanged. Windows-aware on every host so path forms and
+/// tests stay consistent.
+pub(crate) fn normalize_windows_drive_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_url = trimmed
+        .strip_prefix("file://")
+        .map(|rest| {
+            // `file:///C:/x` → `/C:/x`; `file://C:/x` → `C:/x`.
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            percent_decode_path(rest)
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let bytes = without_url.as_bytes();
+    // `/C:/…` or `/c:\…` — slash, drive letter, colon.
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        without_url[1..].to_string()
+    } else {
+        without_url
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// A Windows drive path (`C:/x` or `C:\x`) even when this host is POSIX —
+/// `Path::is_absolute` is false for those on Linux/macOS.
+fn has_windows_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
+}
+
 /// `raw` as a path: `~` is the home folder, and a relative path is inside
-/// `workspace`.
+/// `workspace`. Leading-slash Windows drive forms are normalized first.
 pub(crate) fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
+    let raw = normalize_windows_drive_path(raw);
     let expanded = if raw == "~" {
-        home_dir().unwrap_or_else(|| PathBuf::from(raw))
+        home_dir().unwrap_or_else(|| PathBuf::from(raw.as_str()))
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         home_dir()
             .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw))
+            .unwrap_or_else(|| PathBuf::from(raw.as_str()))
     } else {
-        PathBuf::from(raw)
+        PathBuf::from(raw.as_str())
     };
-    if expanded.is_absolute() {
+    if expanded.is_absolute() || has_windows_drive(&raw) {
         expanded
     } else if let Some(ws) = workspace.filter(|w| !w.as_os_str().is_empty()) {
         ws.join(expanded)
@@ -3390,5 +3444,41 @@ SERVICE_NAME: Spooler
         assert!(!outside.join("empty").exists());
 
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn windows_leading_slash_drive_paths_normalize_and_posix_stays() {
+        assert_eq!(
+            normalize_windows_drive_path("/C:/Users/user/Desktop/x"),
+            "C:/Users/user/Desktop/x"
+        );
+        assert_eq!(
+            normalize_windows_drive_path(r"/c:\Users\user\Desktop\x"),
+            r"c:\Users\user\Desktop\x"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("file:///C:/Users/user/a.rs"),
+            "C:/Users/user/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("file://C:/Users/user/a.rs"),
+            "C:/Users/user/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("/home/user/project"),
+            "/home/user/project"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("C:/already/ok"),
+            "C:/already/ok"
+        );
+        let ws = Path::new("/tmp/ws");
+        let resolved = resolve_path("/C:/Users/user/Desktop/SPEC.md", Some(ws));
+        assert_eq!(
+            resolved.to_string_lossy().replace('\\', "/"),
+            "C:/Users/user/Desktop/SPEC.md"
+        );
+        let posix = resolve_path("/home/user/x", Some(ws));
+        assert_eq!(posix, PathBuf::from("/home/user/x"));
     }
 }

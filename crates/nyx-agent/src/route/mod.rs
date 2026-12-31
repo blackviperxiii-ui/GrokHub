@@ -7,6 +7,8 @@
 //! [`ModelClient`]); a provider you added with your own key (R3b) goes over
 //! [`providers::call_model`], only under its key and your destination grant.
 
+pub mod action_escalate;
+pub mod action_intent;
 pub mod adult;
 pub mod ask;
 pub mod ask_set;
@@ -828,6 +830,8 @@ pub struct RouteInput<'a> {
     /// Newest user text for attention (risk / ambiguity / blast radius). Empty
     /// when the call site has none; never stored on the route record.
     pub text: &'a str,
+    /// Earlier user messages (oldest first) for go-ahead action inheritance.
+    pub prior_user: &'a [&'a str],
     /// Learned escalate bias (−2..=+2) from [`feedback`] for this class.
     pub escalate_bias: i8,
     /// This episode already escalated (stronger model mid-flow).
@@ -2377,6 +2381,7 @@ impl Router {
             pick.as_ref(),
             input.size.map(|s| s.size),
             input.heavy_skill,
+            input.prior_user,
         );
         // No sign-in or key, and the pick is not a provider you added with its
         // own key and grant: no cloud route can answer this step.

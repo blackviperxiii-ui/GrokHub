@@ -9,12 +9,15 @@ import {
   getHaltKeys,
   getLibrary,
   getSettings,
+  onSyncApplied,
   saveSettings,
   setApiKey,
   setAutostart,
   setDockPanels,
   setGrokCliProxy,
   setNotifications,
+  setPrintCriticalAlerts,
+  setAlertChime,
   setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
@@ -197,6 +200,25 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      const nextSeq = ++loadSeq.current;
+      getSettings().then(
+        (next) => {
+          if (nextSeq === loadSeq.current) setSettings(next);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stop?.();
+    };
   }, [fail, shown, landed]);
 
   function retryLoad() {
@@ -812,6 +834,19 @@ export function Settings({
           >
             Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
           </Toggle>
+        )}
+        {caps.notifications && caps.printLab && (
+          <>
+            <Toggle
+              checked={loaded.printCriticalAlerts !== false}
+              onChange={(on) => void flip(() => setPrintCriticalAlerts(on))}
+            >
+              Alert me about a failing print even in quiet hours or during a game
+            </Toggle>
+            <Toggle checked={loaded.alertChime === true} onChange={(on) => void flip(() => setAlertChime(on))}>
+              Play a chime with Print Lab alerts
+            </Toggle>
+          </>
         )}
       </div>
     );

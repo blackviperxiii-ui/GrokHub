@@ -38,6 +38,7 @@ import {
   onLocalEngineEvent,
   onRemoteAlert,
   onSkillInstallOffer,
+  onSyncApplied,
   onUpdateAvailable,
   saveDockLayout,
   shareSchedulerClock,
@@ -74,6 +75,8 @@ import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { printLabChat } from "./features/print-lab/chatStore";
 import { listenToPrintLab } from "./features/print-lab/printLabEvents";
+import { onPrintLabNotice, printNoticeEntry } from "./features/print-lab/printNotice";
+import { onNoticeNavigate, type NavigateTarget } from "./features/notices/navigate";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -86,6 +89,7 @@ import {
   spendAction,
   type Notice,
   type NoticeAction,
+  type NoticeExtras,
   type NoticeKind,
   type Notices,
 } from "./notices";
@@ -192,6 +196,11 @@ export function runNoticeText(run: RunNotice): string {
   return `${run.name} ${run.ok ? "finished" : "failed"}${text ? `: ${text}` : ""}`;
 }
 
+/** A failed run also links straight to its log on Automations. */
+export function runNoticeSecondary(run: RunNotice): NoticeAction | undefined {
+  return run.ok ? undefined : { kind: "automations", label: "Open Automations" };
+}
+
 export function runNoticeAction(run: RunNotice): NoticeAction {
   return run.ok
     ? { kind: "draft", label: "Ask about it", text: `About the "${run.name}" automation run: ` }
@@ -244,11 +253,13 @@ export function App() {
     tab: "viewport" | "printers";
     modelPath?: string;
     libraryModel?: string;
+    /** The printer a notification named. */
+    printer?: string;
     n: number;
   }>({ tab: "viewport", n: 0 });
   const openPrintLab = useCallback(
-    (tab: "viewport" | "printers", modelPath?: string) => {
-      setPrintLabJump((now) => ({ tab, modelPath, n: now.n + 1 }));
+    (tab: "viewport" | "printers", modelPath?: string, printer?: string) => {
+      setPrintLabJump((now) => ({ tab, modelPath, printer, n: now.n + 1 }));
       if (hasPage(caps, "print-lab")) setView("print-lab");
     },
     [caps, setView],
@@ -364,8 +375,8 @@ export function App() {
   const homeUndoRef = useRef<Map<string, () => void>>(new Map());
   const homeUndoSeqRef = useRef(0);
   const notify = useCallback(
-    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
-      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs));
+    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number, extras?: NoticeExtras) => {
+      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs, undefined, extras));
     },
     [],
   );
@@ -404,7 +415,9 @@ export function App() {
   /** An automation run ended: its result, with a one-tap follow-up. */
   const notifyRun = useCallback(
     (run: RunNotice) =>
-      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations"),
+      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations", undefined, {
+        secondary: runNoticeSecondary(run),
+      }),
     [notify],
   );
   // A Workboard tidy, read at start and whenever the Workboard loads.
@@ -457,6 +470,26 @@ export function App() {
       },
       () => {},
     );
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      getSettings().then(
+        (s) => {
+          applyTheme(s.theme);
+          setDockPanels(s.dockPanels ?? false);
+          if (s.dockLayout) setDockLayout(s.dockLayout);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stopSync?.();
+    };
   }, [noteSweep]);
   // Settings may have turned desktop control on or off; read it again when
   // the view changes (leaving Settings included).
@@ -625,7 +658,7 @@ export function App() {
         setPrefill((now) => ({ text: event.text, n: (now?.n ?? 0) + 1, send: true }));
       } else {
         setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
-        notify("info", `${event.name} woke this app.`, undefined, "Devices");
+        notify("info", `${event.name} woke this app.`, { kind: "chat", label: "Open chat" }, "Devices");
       }
       setView("chat");
     }).then((unlisten) => {
@@ -642,7 +675,9 @@ export function App() {
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    void onAutoResumeStopped(({ text }) => notify("info", text, undefined, "Workboard")).then((unlisten) => {
+    void onAutoResumeStopped(({ text }) =>
+      notify("info", text, { kind: "workboard", label: "Open Workboard" }, "Workboard"),
+    ).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
     }).catch(() => {});
@@ -665,7 +700,7 @@ export function App() {
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    void onGameCompanionNotice((line) => notify("info", line, undefined, "Pulse")).then(
+    void onGameCompanionNotice((line) => notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse")).then(
       (unlisten) => {
         if (dropped) unlisten();
         else stop = unlisten;
@@ -677,6 +712,45 @@ export function App() {
       stop?.();
     };
   }, [notify]);
+  // A Print Lab alert (a printer poll's, or the vision failure guard's): the
+  // bell and a toast, with one press to the printer. The desktop sends the OS
+  // notification itself.
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onPrintLabNotice((alert) => {
+      const entry = printNoticeEntry(alert);
+      notify(entry.kind, entry.text, entry.action, "Print Lab", undefined, entry.extras);
+    }).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, [notify]);
+  // A clicked desktop notification: the window is already up, and this opens
+  // the chat, printer or page the notification was about.
+  const followTarget = useRef<(target: NavigateTarget) => void>(() => {});
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onNoticeNavigate((target) => followTarget.current(target)).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, []);
   // A scheduled run ended: the bell keeps the result and the Activity Dock
   // shows it for a while.
   useEffect(() => {
@@ -839,8 +913,14 @@ export function App() {
   }
 
   /** A task the person typed and ran on another page: Chat opens and sends it. */
-  function askNow(text: string) {
-    setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true }));
+  function askNow(text: string, plan?: import("./api").SendChatPlanCtx) {
+    setPrefill((now) => ({
+      text,
+      n: (now?.n ?? 0) + 1,
+      send: true,
+      planOrigin: plan?.planOrigin,
+      planTrigger: plan?.planTrigger,
+    }));
     setView("chat");
   }
 
@@ -943,14 +1023,32 @@ export function App() {
     if (asked) answerPlan(asked, false);
     setNotices(clearNotices);
   }
+  /** Opens what a bell button or a clicked desktop notification points at. A
+   * page this build doesn't have leaves the view where it is. */
+  function openTarget(target: NavigateTarget | { kind: "chat" } | { kind: "printLab"; printer?: string }) {
+    if (target.kind === "chat") {
+      if ("id" in target && target.id) openSaved(target.id);
+      else setView("chat");
+    }
+    else if (target.kind === "printLab") openPrintLab("printers", undefined, target.printer || undefined);
+    else if (target.kind === "automations") openView("automations");
+    else if (target.kind === "workboard") openView("workboard");
+    else openView("pulse");
+  }
+  useEffect(() => {
+    followTarget.current = openTarget;
+  });
   function noticeAction(picked: Notice, action: NoticeAction) {
     setNotices((now) => spendAction(now, picked.id));
     if (action.kind === "draft") ask(action.text);
-    else if (action.kind === "chat") {
-      if (action.id) openSaved(action.id);
-      else setView("chat");
-    }
-    else if (action.kind === "automations") setView("automations");
+    else if (
+      action.kind === "chat" ||
+      action.kind === "printLab" ||
+      action.kind === "automations" ||
+      action.kind === "workboard" ||
+      action.kind === "pulse"
+    )
+      openTarget(action);
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
     else if (action.kind === "planDetails") {
       answerPlan(picked, true);
@@ -1254,6 +1352,7 @@ export function App() {
             <PrintLab
               key={printLabJump.n}
               startTab={printLabJump.tab}
+              focusPrinter={printLabJump.printer}
               importPath={printLabJump.modelPath}
               initialModel={printLabJump.libraryModel}
               onOpenChat={openSaved}
@@ -1520,7 +1619,7 @@ export function App() {
           <CreativeMomentsPrompt suppressed={modalOpen} />
         </>
       )}
-      <ToastStack notices={notices} onAction={(n) => n.action && noticeAction(n, n.action)} suppressed={modalOpen} />
+      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );
 }

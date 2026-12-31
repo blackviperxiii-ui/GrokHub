@@ -104,6 +104,35 @@ describe("TodoPlan", () => {
     expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
   });
 
+  it("renders a collapsed done summary with Mark done and expandable steps", () => {
+    const doneTodos = TODOS.map((t) => ({ ...t, status: "completed" }));
+    const onMarkDone = vi.fn();
+    const { rerender } = render(
+      <TodoPlan
+        todos={doneTodos}
+        surface="pill"
+        planState="completed"
+        summaryLabel="✓ Plan done · 3/3"
+        onMarkDone={onMarkDone}
+      />,
+    );
+    expect(screen.getByTestId("todo-plan-summary")).toBeVisible();
+    expect(screen.queryByRole("checkbox", { name: "Inspect codebase" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+    expect(onMarkDone).toHaveBeenCalledTimes(1);
+    rerender(
+      <TodoPlan
+        todos={doneTodos}
+        surface="pill"
+        planState="completed"
+        summaryLabel="✓ Plan done · 3/3"
+        onMarkDone={onMarkDone}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "✓ Plan done · 3/3" }));
+    expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
+  });
+
   it("keeps a completed plan on the Chat rail until Mark done", () => {
     const doneTodos = TODOS.map((t) => ({ ...t, status: "completed" }));
     const onCommentPlan = vi.fn();
@@ -305,5 +334,76 @@ describe("TodoPlan", () => {
     render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
     expect(screen.getAllByText("grok-code-fast")).toHaveLength(3);
     expect(screen.queryByText(/rung/)).toBeNull();
+  });
+
+  it("renders each step title once per row, hides duplicate how text, and links checkbox via aria-labelledby", () => {
+    const dupes: TodoWire[] = [
+      {
+        id: "s1",
+        content: "Read the card",
+        status: "in_progress",
+        how: "  read   the CARD ",
+      },
+      {
+        id: "s2",
+        content: "Write the files",
+        status: "pending",
+        how: "Create index.ts",
+      },
+      {
+        id: "s1",
+        content: "Read the card",
+        status: "completed",
+        how: "  read   the CARD ",
+      },
+    ];
+    render(<TodoPlan todos={dupes} surface="pill" conversationId="c1" />);
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    // Title appears only once in the row DOM (no duplicate hidden span or duplicate how).
+    expect(within(items[0]).getAllByText("Read the card")).toHaveLength(1);
+    const checkbox = within(items[0]).getByRole("checkbox", { name: "Read the card" });
+    expect(checkbox).not.toHaveAttribute("aria-label");
+    expect(checkbox).toHaveAttribute("aria-labelledby");
+    expect(within(items[1]).getByText("Create index.ts")).toBeVisible();
+  });
+
+  it("renders Open Objectives and XpBar inside TodoPlan when provided and respects collapsed/omitFiller", async () => {
+    const { ChatPlanSummary } = await import("./TodoPlan");
+    const onOpenObjectives = vi.fn();
+    const xp = {
+      level: 7,
+      title: "Builder",
+      xp: 350,
+      nextLevelXp: 500,
+      frac: 0.7,
+      today: 40,
+      week: { days: [], streak: 2 },
+    } as unknown as import("../../api").Xp;
+    const { rerender } = render(
+      <TodoPlan todos={TODOS} surface="rail" xp={xp} onOpenObjectives={onOpenObjectives} />,
+    );
+    expect(screen.getByRole("progressbar", { name: /Level 7/i })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpenObjectives).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TodoPlan todos={TODOS} surface="rail" xp={xp} omitFiller onOpenObjectives={onOpenObjectives} />,
+    );
+    expect(screen.queryByRole("progressbar", { name: /Level 7/i })).toBeNull();
+
+    rerender(
+      <ChatPlanSummary
+        label="✓ Plan done · 3/3"
+        expanded={false}
+        onExpandedChange={() => {}}
+        todos={TODOS.map((t) => ({ ...t, status: "completed" }))}
+        surface="rail"
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpenObjectives).toHaveBeenCalledTimes(2);
   });
 });

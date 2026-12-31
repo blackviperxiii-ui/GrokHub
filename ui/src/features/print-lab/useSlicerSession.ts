@@ -72,6 +72,8 @@ export function useSlicerSession(
   const [notes, setNotes] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [synced, setSynced] = useState<string | null>(null);
+  // The pick the app refused to take in.
+  const [refused, setRefused] = useState<string | null>(null);
   const [saving, setSaving] = useState(0);
   const [tuned, setTuned] = useState<{ report: TuneReport; about: string | null } | null>(null);
   const [tuning, setTuning] = useState(false);
@@ -92,6 +94,8 @@ export function useSlicerSession(
     /** Changes made before there was a session to change. */
     early: [] as (() => void)[],
   });
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncingRef = useRef<{ wanted: string; promise: Promise<void> } | null>(null);
   useEffect(() => {
     now.current.wanted = wanted;
     now.current.onAdopt = onAdopt;
@@ -130,6 +134,44 @@ export function useSlicerSession(
     // One that came meanwhile is taken over when the last reply is in.
     if (at.saving === 0 && at.synced === at.wanted) at.onAdopt(at.latest);
   }, []);
+
+  const performSync = useCallback((target: string): Promise<void> => {
+    if (syncingRef.current?.wanted === target) return syncingRef.current.promise;
+    const promise = sessionSync(JSON.parse(target) as SessionSelection).then(
+      (reply) => {
+        if (now.current.wanted !== target) return;
+        now.current.synced = target;
+        setSynced(target);
+        setRefused(null);
+        setNotes(reply.notes ?? []);
+        setError(null);
+        for (const change of now.current.early.splice(0)) change();
+        take(reply.state);
+      },
+      (err) => {
+        if (now.current.wanted !== target) return;
+        setRefused(target);
+        // Without a session yet, the tab slices from what it shows.
+        if (now.current.latest !== null) setError(errorText(err));
+      },
+    ).finally(() => {
+      if (syncingRef.current?.wanted === target) syncingRef.current = null;
+    });
+    syncingRef.current = { wanted: target, promise };
+    return promise;
+  }, [take]);
+
+  const flushSync = useCallback(async (): Promise<boolean> => {
+    const target = now.current.wanted;
+    if (target === null) return false;
+    if (now.current.synced === target && now.current.latest !== null) return true;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    await performSync(target);
+    return now.current.synced === target && now.current.latest !== null;
+  }, [performSync]);
 
   useEffect(() => {
     let live = true;
@@ -194,56 +236,18 @@ export function useSlicerSession(
   useEffect(() => {
     if (wanted === null) return;
     let live = true;
-    const at = now.current;
     const timer = setTimeout(() => {
-      at.syncTimer = null;
-      sessionSync(JSON.parse(wanted) as SessionSelection).then(
-        (reply) => {
-          if (!live) return;
-          at.synced = wanted;
-          setSynced(wanted);
-          setNotes(reply.notes ?? []);
-          setError(null);
-          for (const change of at.early.splice(0)) change();
-          take(reply.state);
-        },
-        (err) => {
-          // Without a session yet, the tab slices from what it shows.
-          if (live && at.latest !== null) setError(errorText(err));
-        },
-      );
+      timerRef.current = null;
+      if (!live) return;
+      void performSync(wanted);
     }, SETTLE_MS);
-    at.syncTimer = timer;
+    timerRef.current = timer;
     return () => {
       live = false;
       clearTimeout(timer);
-      if (at.syncTimer === timer) at.syncTimer = null;
+      if (timerRef.current === timer) timerRef.current = null;
     };
-  }, [wanted, take]);
-
-  const flushSync = useCallback(async (): Promise<boolean> => {
-    const target = now.current.wanted;
-    if (target === null) return false;
-    if (now.current.synced === target && now.current.latest !== null) return true;
-    if (now.current.syncTimer !== null) {
-      clearTimeout(now.current.syncTimer);
-      now.current.syncTimer = null;
-    }
-    try {
-      const reply = await sessionSync(JSON.parse(target) as SessionSelection);
-      if (now.current.wanted !== target) return false;
-      now.current.synced = target;
-      setSynced(target);
-      setNotes(reply.notes ?? []);
-      setError(null);
-      for (const change of now.current.early.splice(0)) change();
-      take(reply.state);
-      return true;
-    } catch (err) {
-      if (now.current.latest !== null) setError(errorText(err));
-      return false;
-    }
-  }, [take]);
+  }, [wanted, performSync]);
 
   /** Resolves with why it failed, or null once the reply is taken in. */
   const start = useCallback(
@@ -444,28 +448,29 @@ export function useSlicerSession(
     current: session !== null && saving === 0 && synced === wanted,
     /** Whether the app knows what is picked now, so a tune works on that. */
     synced: session !== null && wanted !== null && synced === wanted,
+    /** The app didn't take in what is picked now, so it measures nothing for it. */
+    refused: wanted !== null && refused === wanted,
     notes,
     error,
     /** What the last Auto-Tune did, until something else is picked. */
     tuned: tuned?.about === wanted ? tuned.report : null,
     tuning,
     flushSync,
-    tune: useCallback(
-      (goal: TuneGoal) => {
-        const about = now.current.wanted;
-        invalidateAiReview();
-        setTuning(true);
-        return start(() =>
-          sessionTune(goal)
-            .then((reply) => {
-              if (reply.tuned) setTuned({ report: reply.tuned, about });
-              return reply;
-            })
-            .finally(() => setTuning(false)),
-        );
-      },
-      [start, invalidateAiReview],
-    ),
+    tune: useCallback((goal: TuneGoal) => {
+      const about = now.current.wanted;
+      invalidateAiReview();
+      setTuning(true);
+      const pending = now.current.synced !== about ? flushSync() : Promise.resolve();
+      return start(() =>
+        pending
+          .then(() => sessionTune(goal))
+          .then((reply) => {
+            if (reply.tuned) setTuned({ report: reply.tuned, about });
+            return reply;
+          })
+          .finally(() => setTuning(false)),
+      );
+    }, [start, flushSync, invalidateAiReview]),
     edit: useCallback(
       (edits: Record<string, SettingValue | null>) => {
         invalidateAiReview();

@@ -198,13 +198,16 @@ pub struct Mission {
     /// `MissionStatus::as_str`: active, needs_approval, paused, blocked, done.
     pub status: String,
     pub steps: Vec<Step>,
-    /// Verified steps and steps that count (cancelled ones don't).
+    /// Completed steps (verified or validated-unverified; cancelled ones don't count).
     pub done: usize,
     pub total: usize,
     /// Every step is closed and the result is not accepted yet.
     pub can_accept: bool,
     /// The newest outcome for this chat is a success, so Undo has something to undo.
     pub accepted: bool,
+    /// Monotonic revision of the backing plan snapshot.
+    #[serde(default)]
+    pub plan_revision: u64,
 }
 
 /// Level, title, XP and this week, as the cabin shows them.
@@ -243,6 +246,16 @@ pub fn mission_page(
     now: u64,
     offset_min: i32,
 ) -> MissionPage {
+    mission_page_with_revision(config_dir, chat, now, offset_min, 0)
+}
+
+fn mission_page_with_revision(
+    config_dir: &Path,
+    chat: Option<Chat<'_>>,
+    now: u64,
+    offset_min: i32,
+    plan_revision: u64,
+) -> MissionPage {
     let outcomes = oc::read_outcomes(config_dir);
     let projected = chat.and_then(|(id, title, todos)| {
         let last = chat_outcome(&outcomes, id);
@@ -268,12 +281,12 @@ pub fn mission_page(
         });
     let xp = nyx_core::xp::refresh(config_dir, open, now, offset_min);
     MissionPage {
-        mission: projected.map(|(id, view, accepted)| mission(id, &view, accepted)),
+        mission: projected.map(|(id, view, accepted)| mission(id, &view, accepted, plan_revision)),
         xp,
     }
 }
 
-fn mission(id: &str, view: &MissionView, accepted: bool) -> Mission {
+fn mission(id: &str, view: &MissionView, accepted: bool, plan_revision: u64) -> Mission {
     let counted = || {
         view.checklist
             .iter()
@@ -299,12 +312,11 @@ fn mission(id: &str, view: &MissionView, accepted: bool) -> Mission {
                 status: c.status,
             })
             .collect(),
-        done: counted()
-            .filter(|c| c.status == MissionCheckStatus::Verified)
-            .count(),
+        done: counted().filter(|c| c.status.is_completed()).count(),
         total,
         can_accept: total > 0 && !open && !accepted,
         accepted,
+        plan_revision,
     }
 }
 
@@ -593,16 +605,22 @@ fn chat_todos(config_dir: &Path, id: &str) -> (String, Todos) {
 /// Objectives for whichever chat `src` points at.
 pub fn mission_for(src: &Sources<'_>, now: u64) -> MissionPage {
     let chat = src.mission_chat();
-    let found = chat
-        .as_deref()
-        .map(|id| (id, chat_todos(src.config_dir, id)));
-    mission_page(
+    let found = chat.as_deref().map(|id| {
+        let rev = {
+            let _config = nyx_agent::perm::ConfigGuard::set(src.config_dir);
+            nyx_agent::plan_revision_for(id)
+        };
+        (id, chat_todos(src.config_dir, id), rev)
+    });
+    let rev = found.as_ref().map(|(_, _, r)| *r).unwrap_or(0);
+    mission_page_with_revision(
         src.config_dir,
         found
             .as_ref()
-            .map(|(id, (title, todos))| (*id, title.as_str(), todos.clone())),
+            .map(|(id, (title, todos), _)| (*id, title.as_str(), todos.clone())),
         now,
         src.clock.utc_offset_min(),
+        rev,
     )
 }
 
@@ -1235,7 +1253,12 @@ mod tests {
         };
         let before = mission_page(&d, Some(("shell-a", "Ship", todos())), NOW, 0);
         let m = before.mission.expect("mission");
-        assert_eq!((m.done, m.total), (0, 2), "completed but not verified yet");
+        assert_eq!(
+            (m.done, m.total),
+            (2, 2),
+            "completed steps count immediately in Objectives"
+        );
+        assert_eq!(m.steps[0].status, MissionCheckStatus::Unverified);
         assert!(m.can_accept && !m.accepted);
         assert_eq!(before.xp.xp, 0);
 
@@ -1254,9 +1277,15 @@ mod tests {
         // One task, two steps, one active day.
         assert_eq!(after.xp.xp, 100 + 50 + 10);
 
-        // Accepting twice writes nothing more.
+        // Accepting twice writes nothing more and does not double-award XP.
         set_mission_done(&d, ("shell-a", "Ship", todos()), true, NOW + 1, 0).unwrap();
         assert_eq!(oc::read_outcome_lines(&d).len(), 1);
+        assert_eq!(
+            mission_page(&d, Some(("shell-a", "Ship", todos())), NOW + 1, 0)
+                .xp
+                .xp,
+            100 + 50 + 10
+        );
 
         set_mission_done(&d, ("shell-a", "Ship", todos()), false, NOW + 2, 0).unwrap();
         let lines = oc::read_outcome_lines(&d);
@@ -1265,9 +1294,53 @@ mod tests {
         assert_eq!(lines[1].reasons, vec![oc::REASON_UNDO.to_string()]);
         let undone = mission_page(&d, Some(("shell-a", "Ship", todos())), NOW + 2, 0);
         let m = undone.mission.expect("mission");
-        assert_eq!((m.done, m.total), (0, 2));
+        assert_eq!(
+            (m.done, m.total),
+            (2, 2),
+            "completed steps stay counted even after outcome undo"
+        );
+        assert_eq!(m.steps[0].status, MissionCheckStatus::Unverified);
         assert!(m.can_accept && !m.accepted);
         assert_eq!(undone.xp.xp, 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partial_completed_and_cancelled_plans_count_immediately_without_waiting_for_outcome() {
+        let d = dir("partial-counts");
+        let partial = vec![
+            todo("1", "Find card", "completed"),
+            todo("2", "Read card", "completed"),
+            todo("3", "Implement task", "in_progress"),
+            todo("4", "Update card", "pending"),
+        ];
+        let p = mission_page(&d, Some(("shell-p", "Card work", partial)), NOW, 0);
+        let pm = p.mission.expect("partial mission");
+        assert_eq!((pm.done, pm.total), (2, 4));
+        assert!(!pm.can_accept && !pm.accepted);
+        assert_eq!(p.xp.xp, 0, "XP still waits for verification/acceptance");
+
+        let with_cancel = vec![
+            todo("1", "Find card", "completed"),
+            todo("2", "Read card", "completed"),
+            todo("3", "Old step", "cancelled"),
+            todo("4", "Update card", "pending"),
+        ];
+        let c = mission_page(&d, Some(("shell-c", "Card work", with_cancel)), NOW, 0);
+        let cm = c.mission.expect("cancelled mission");
+        assert_eq!((cm.done, cm.total), (2, 3));
+        assert!(!cm.can_accept);
+
+        let full = vec![
+            todo("1", "Find card", "completed"),
+            todo("2", "Read card", "completed"),
+            todo("3", "Implement task", "completed"),
+            todo("4", "Update card", "completed"),
+        ];
+        let f = mission_page(&d, Some(("shell-f", "Card work", full)), NOW, 0);
+        let fm = f.mission.expect("full mission");
+        assert_eq!((fm.done, fm.total), (4, 4));
+        assert!(fm.can_accept && !fm.accepted);
         let _ = fs::remove_dir_all(&d);
     }
 

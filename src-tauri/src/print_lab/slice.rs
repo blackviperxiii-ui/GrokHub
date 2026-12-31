@@ -316,7 +316,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
     )?;
     safety::correct_presets(&mut preset);
     let mut profiles = preset.clone();
-    session::apply(&mut profiles, &request.overrides)?;
+    session::apply_for_engine(&mut profiles, engine, &request.overrides)?;
     for (key, value) in &request.overrides.0 {
         session::engine_takes(engine, *key, value)?;
     }
@@ -333,18 +333,23 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         })
         .collect();
     super::state::cancel_active_review(&config);
-    let analysis = session::with(&config, |session, _| {
-        Ok(session.analysis_for(&request.machine, &request.model))
-    })
-    .ok()
-    .and_then(|(a, _)| a);
+    let placed: Vec<session::PlacedModel> = request
+        .layout
+        .iter()
+        .map(|p| session::PlacedModel {
+            model: p.model.clone(),
+            matrix: p.matrix,
+            filament: p.filament,
+        })
+        .collect();
+    let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
     let capabilities = registry.capabilities(&request.machine)?;
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
         capabilities: &capabilities,
-        analysis: analysis.as_ref(),
+        analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
     let has_measured_pa = advance.iter().any(Option::is_some);

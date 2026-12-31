@@ -341,6 +341,13 @@
   flex-direction: column;
   gap: var(--space-12);
   margin-top: var(--space-12);
+  min-width: 0;
+}
+
+.fleet-links-panel .note.status--error,
+.fleet-links-panel .status--error {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .fleet-links-toolbar {

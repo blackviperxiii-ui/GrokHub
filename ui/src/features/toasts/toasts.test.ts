@@ -6,6 +6,7 @@ import {
   NO_TOASTS,
   syncToasts,
   TOAST_ACTION_MS,
+  TOAST_CRITICAL_MS,
   TOAST_MS,
   toastDuration,
   visibleToasts,
@@ -84,6 +85,24 @@ describe("toast model", () => {
     expect(toastDuration(plain)).toBe(TOAST_MS);
     expect(toastDuration(undo)).toBe(TOAST_ACTION_MS);
     expect([TOAST_MS, TOAST_ACTION_MS]).toEqual([4000, 10000]);
+  });
+
+  it("keeps a critical toast up for half a minute, and a bell-only notice raises none", () => {
+    const open = { kind: "printLab", label: "Open Print Lab", printer: "voron" } as const;
+    const failed = pushNotice(NO_NOTICES, "error", "voron print failed", 0, open, "Print Lab", undefined, undefined, {
+      priority: "critical",
+    });
+    expect(toastDuration(failed.items[0])).toBe(TOAST_CRITICAL_MS);
+    expect(TOAST_CRITICAL_MS).toBe(30000);
+    const finished = pushNotice(NO_NOTICES, "success", "voron finished a print", 0, open, "Print Lab", undefined, undefined, {
+      priority: "high",
+    });
+    expect(toastDuration(finished.items[0])).toBe(TOAST_ACTION_MS);
+    const logged = pushNotice(failed, "info", "Logged quietly", 1, undefined, undefined, undefined, undefined, {
+      channel: "bell",
+    });
+    // The newest notice is bell-only, so the toast is the failed print under it.
+    expect(visibleToasts(syncToasts(NO_TOASTS, logged), logged).map((n) => n.text)).toEqual(["voron print failed"]);
   });
 
   it("honors a custom durationMs and spends undoHomeTriage actions", () => {

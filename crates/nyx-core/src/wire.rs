@@ -208,6 +208,163 @@ pub struct TodoWire {
     pub verification: Option<TodoVerification>,
 }
 
+/// Who started the run that owns a Chat/Workboard plan.
+/// Distinct from window/browser [`crate`] run origins and session turn routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOrigin {
+    User,
+    Nyx,
+    /// Pre-v2 sidecar with no recorded initiator.
+    #[default]
+    LegacyUnknown,
+}
+
+impl PlanOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Nyx => "nyx",
+            Self::LegacyUnknown => "legacy_unknown",
+        }
+    }
+
+    /// Plans that must never render in Chat.
+    pub fn hide_from_chat(self) -> bool {
+        !matches!(self, Self::User)
+    }
+}
+
+/// How the run that owns a plan was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanTrigger {
+    Composer,
+    Voice,
+    RemoteUser,
+    Background,
+    Proactive,
+    Routine,
+    FollowUp,
+    Helper,
+    Workflow,
+    Migration,
+}
+
+impl PlanTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Composer => "composer",
+            Self::Voice => "voice",
+            Self::RemoteUser => "remote_user",
+            Self::Background => "background",
+            Self::Proactive => "proactive",
+            Self::Routine => "routine",
+            Self::FollowUp => "follow_up",
+            Self::Helper => "helper",
+            Self::Workflow => "workflow",
+            Self::Migration => "migration",
+        }
+    }
+}
+
+/// Lifecycle of one plan record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanState {
+    #[default]
+    Active,
+    Waiting,
+    Completed,
+    Stopped,
+    Retired,
+    Dismissed,
+}
+
+impl PlanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+            Self::Stopped => "stopped",
+            Self::Retired => "retired",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    /// States Chat may show for a user-origin plan during the current view.
+    pub fn visible_in_chat(self) -> bool {
+        matches!(self, Self::Active | Self::Waiting | Self::Completed | Self::Stopped)
+    }
+
+    /// Terminal for Chat: never restore on load.
+    pub fn hidden_on_load(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Stopped | Self::Retired | Self::Dismissed
+        )
+    }
+}
+
+/// Backend-stamped metadata for one plan. The model cannot set these via `todo_write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanMeta {
+    pub plan_id: String,
+    pub conversation_id: String,
+    /// Run that created the plan.
+    pub run_id: String,
+    /// Run currently working the plan (may differ after a continuation).
+    pub active_run_id: String,
+    pub origin: PlanOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<PlanTrigger>,
+    pub state: PlanState,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_card_id: Option<String>,
+}
+
+impl PlanMeta {
+    pub fn new(
+        conversation_id: impl Into<String>,
+        run_id: impl Into<String>,
+        origin: PlanOrigin,
+        trigger: Option<PlanTrigger>,
+    ) -> Self {
+        let now = crate::now_ms();
+        let run_id = run_id.into();
+        Self {
+            plan_id: crate::uid("plan"),
+            conversation_id: conversation_id.into(),
+            active_run_id: run_id.clone(),
+            run_id,
+            origin,
+            trigger,
+            state: PlanState::Active,
+            created_ms: now,
+            updated_ms: now,
+            finished_ms: None,
+            revision: 1,
+            board_card_id: None,
+        }
+    }
+
+    pub fn bump(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.updated_ms = crate::now_ms();
+    }
+
+    pub fn chat_visible(&self) -> bool {
+        self.origin == PlanOrigin::User && self.state.visible_in_chat()
+    }
+}
+
 /// How a provider gave its thinking, when that isn't the model's own words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -273,6 +430,11 @@ pub enum AcpEvent {
     /// The current attempt's streamed text is dropped. The host cuts the
     /// reply back to its length before that attempt.
     DraftDropped,
+    /// Replace the visible reply for one step (`stepId`) with `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway; what was shown of it stays. `resuming`: it
     /// goes on by itself.
     Interrupted {
@@ -287,7 +449,10 @@ pub enum AcpEvent {
     },
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
-    Todos(Vec<TodoWire>),
+    Todos {
+        todos: Vec<TodoWire>,
+        plan: PlanMeta,
+    },
     /// A findings card body (`nyx_core::findings`), shown after the reply.
     Findings(String),
     /// A panel spec (`nyx_core::panel_spec`), checked and whole, from the
@@ -2100,6 +2265,54 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn plan_meta_json_roundtrip() {
+        let meta = PlanMeta::new(
+            "conv-plan",
+            "run-abc",
+            PlanOrigin::User,
+            Some(PlanTrigger::Composer),
+        );
+        let json = serde_json::to_string(&meta).expect("serialize");
+        let back: PlanMeta = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(meta, back);
+    }
+
+    #[test]
+    fn todos_wire_event_empty_collections_omit_and_roundtrip() {
+        let meta = PlanMeta::new(
+            "conv-todos",
+            "run-todos",
+            PlanOrigin::Nyx,
+            Some(PlanTrigger::Background),
+        );
+        let todos: Vec<TodoWire> = Vec::new();
+        let value = serde_json::json!({ "todos": todos, "plan": meta });
+        let json = serde_json::to_string(&value).expect("serialize");
+        assert!(!json.contains("findings"));
+        let plan_only: PlanMeta = serde_json::from_value(value["plan"].clone()).expect("plan");
+        assert_eq!(plan_only.origin, PlanOrigin::Nyx);
+        let row = TodoWire {
+            id: "1".into(),
+            content: "Check".into(),
+            status: "pending".into(),
+            how: None,
+            source: None,
+            order: None,
+            worker: None,
+            model: None,
+            rung: None,
+            findings: Vec::new(),
+            decisions: Vec::new(),
+            verification: None,
+        };
+        let row_json = serde_json::to_string(&row).expect("row serialize");
+        assert!(!row_json.contains("findings"));
+        assert!(!row_json.contains("decisions"));
+        let back: TodoWire = serde_json::from_str(&row_json).expect("row deserialize");
+        assert_eq!(back, row);
+    }
 
     #[test]
     fn parse_single_turn_stamps_session_and_text() {

@@ -17,9 +17,14 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::{Fleet, SelfTest};
 
+pub mod engine_keys;
 mod overrides;
 mod settings;
 mod tuning;
+pub use engine_keys::{
+    EngineKeySupport, EngineTarget, EngineVersion, KeyScope, ValueShape, ValueTransform,
+    BAMBU_UNSUPPORTED_KEYS, FORBIDDEN_BAMBU_FAMILY_KEYS,
+};
 pub use overrides::Overrides;
 pub use settings::{
     catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,
@@ -99,11 +104,21 @@ pub struct Capabilities {
     pub has_calibration_toggle: bool,
     pub has_chamber_temp: bool,
     pub has_aux_fan: bool,
+    /// Softest Shore A this printer's profile still accepts without a soft-TPU warning.
+    /// `None` means the profile does not define a soft-TPU limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_tpu_min_shore_a: Option<u8>,
     /// Width, depth and height.
     pub bed_size_mm: Option<[f64; 3]>,
     /// Every nozzle the printer model has presets for.
     pub nozzle_sizes: Vec<f64>,
 }
+
+/// Vendor soft-TPU Shore A floors carried as Nyx capability overlays when the
+/// machine JSON has no `soft_tpu_min_shore_a` key. Keyed by `printer_model`
+/// from the profile (same pattern as CFS / calibration families), never by the
+/// display label string.
+const SOFT_TPU_MIN_SHORE_A: &[(&str, u8)] = &[("Creality K2 Plus", 90)];
 
 fn string<'a>(p: &'a Profile, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
@@ -388,6 +403,19 @@ impl ProfileRegistry {
             .collect();
         nozzle_sizes.sort_by(f64::total_cmp);
         nozzle_sizes.dedup();
+        let soft_tpu_min_shore_a = m
+            .get("soft_tpu_min_shore_a")
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_u64().and_then(|n| u8::try_from(n).ok()),
+                Value::String(s) => s.parse().ok(),
+                _ => None,
+            })
+            .or_else(|| {
+                SOFT_TPU_MIN_SHORE_A
+                    .iter()
+                    .find(|(name, _)| *name == model)
+                    .map(|(_, shore)| *shore)
+            });
         Ok(Capabilities {
             has_cfs: CFS_MODELS.contains(&model) || model.contains("CFS"),
             has_calibration_toggle: CALIBRATION_FAMILIES
@@ -395,6 +423,7 @@ impl ProfileRegistry {
                 .any(|family| model.starts_with(family)),
             has_chamber_temp: on("support_chamber_temp_control"),
             has_aux_fan: on("auxiliary_fan"),
+            soft_tpu_min_shore_a,
             bed_size_mm: build_volume(machine, m).map(|v| v.size),
             nozzle_sizes,
         })
@@ -919,12 +948,14 @@ mod tests {
                 has_calibration_toggle: false,
                 has_chamber_temp: false,
                 has_aux_fan: false,
+                soft_tpu_min_shore_a: None,
                 bed_size_mm: Some([220.0, 220.0, 250.0]),
                 nozzle_sizes: vec![0.4],
             }
         );
         let k2 = of(K2);
         assert!(k2.has_cfs && k2.has_calibration_toggle && k2.has_chamber_temp);
+        assert_eq!(k2.soft_tpu_min_shore_a, Some(90));
         assert_eq!(k2.bed_size_mm, Some([350.0, 350.0, 350.0]));
         assert_eq!(k2.nozzle_sizes, [0.2, 0.4, 0.6, 0.8]);
         assert_eq!(

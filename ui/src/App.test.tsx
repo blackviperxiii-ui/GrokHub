@@ -284,6 +284,13 @@ vi.mock("./Pulse", () => ({
   ),
 }));
 vi.mock("./Imagine", () => ({ Imagine: () => <p>Imagine page</p> }));
+vi.mock("./features/print-lab/PrintLab", () => ({
+  PrintLab: ({ startTab, focusPrinter }: { startTab?: string; focusPrinter?: string }) => (
+    <p>
+      Print Lab page on {startTab} at {focusPrinter ?? "no printer"}
+    </p>
+  ),
+}));
 vi.mock("./Library", () => ({ Library: () => <p>Library page</p> }));
 vi.mock("./Settings", () => ({
   Settings: ({ caps, goTo, onOpenSoul, onOpenGrowth }: { caps: Capabilities; goTo?: { section: string; model?: string; targetText?: string }; onOpenSoul?: () => void; onOpenGrowth?: () => void }) => (
@@ -1443,6 +1450,171 @@ describe("App", () => {
     await userEvent.click(within(menu).getByRole("button", { name: "Find the cause" }));
     expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
     expect(screen.getByText(/^Chat page: The "board" automation failed: API key rejected/)).toBeVisible();
+  });
+
+  /** One desktop event, as the page's own event stream delivers it. */
+  function desktopEvent(event: string, payload: unknown) {
+    act(() => dispatch(`data: ${JSON.stringify({ event, payload })}`));
+  }
+
+  it("a failed run links to its log on Automations beside Find the cause", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    ranHandlers.length = 0;
+    render(<App />);
+    await waitFor(() => expect(ranHandlers.length).toBe(1));
+    act(() => {
+      ranHandlers[0]({ id: "auto-2", name: "board", result: { text: "", error: "API key rejected", stop: "error" } });
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(within(menu).getByRole("button", { name: "Find the cause" })).toBeVisible();
+    await userEvent.click(within(menu).getByRole("button", { name: "Open Automations" }));
+    expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
+    expect(view("Automations")).toHaveAttribute("aria-current", "page");
+  });
+
+  it("a run that finished offers no Open Automations", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    ranHandlers.length = 0;
+    render(<App />);
+    await waitFor(() => expect(ranHandlers.length).toBe(1));
+    act(() => {
+      ranHandlers[0]({ id: "auto-1", name: "digest", result: { text: "3 new mails.", error: "", stop: "end_turn" } });
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    const menu = screen.getByRole("region", { name: "Notifications" });
+    expect(within(menu).getByRole("button", { name: "Ask about it" })).toBeVisible();
+    expect(within(menu).queryByRole("button", { name: "Open Automations" })).toBeNull();
+  });
+
+  describe("Print Lab alerts", () => {
+    const PRINT_LAB: Capabilities = { ...DESKTOP, printLab: true };
+    const failed = {
+      key: "192.168.1.50:7125:failed",
+      alert: "failed",
+      priority: "critical",
+      printer: "voron",
+      title: "voron print failed",
+      body: "42% · benchy.gcode",
+    };
+
+    it.each(["default", "denied"] as const)(
+      "a failed print reaches the bell and a toast with the browser's permission %s",
+      async (permission) => {
+        const BrowserNotification = Object.assign(vi.fn(), { permission });
+        vi.stubGlobal("Notification", BrowserNotification);
+        try {
+          api.getCapabilities.mockResolvedValue(PRINT_LAB);
+          render(<App />);
+          await screen.findByRole("button", { name: "Notifications" });
+          desktopEvent("print-lab://notice", failed);
+          const toast = within(screen.getByRole("list", { name: "Recent notifications" })).getByRole("alert");
+          expect(toast).toHaveTextContent("voron print failed. 42% · benchy.gcode");
+          expect(toast.closest("li")).toHaveClass("critical");
+          await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+          const menu = screen.getByRole("region", { name: "Notifications" });
+          expect(menu).toHaveTextContent("voron print failed. 42% · benchy.gcode");
+          expect(menu).toHaveTextContent("Print Lab · just now");
+          await userEvent.click(within(menu).getByRole("button", { name: "Open Print Lab" }));
+          expect(await screen.findByText("Print Lab page on printers at voron")).toBeVisible();
+          expect(BrowserNotification).not.toHaveBeenCalled();
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      },
+    );
+
+    it("a finished print is a plain toast whose button opens Print Lab in one press", async () => {
+      api.getCapabilities.mockResolvedValue(PRINT_LAB);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      desktopEvent("print-lab://notice", {
+        key: "192.168.1.50:7125:finished",
+        alert: "finished",
+        priority: "high",
+        printer: "",
+        title: "Printer finished a print",
+        body: "",
+      });
+      const toasts = screen.getByRole("list", { name: "Recent notifications" });
+      const toast = within(toasts).getByRole("status");
+      expect(toast).toHaveTextContent("Printer finished a print");
+      expect(toast.closest("li")).not.toHaveClass("critical");
+      await userEvent.click(within(toasts).getByRole("button", { name: "Open Print Lab" }));
+      expect(await screen.findByText("Print Lab page on printers at no printer")).toBeVisible();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("a payload that is not an alert shows nothing", async () => {
+      api.getCapabilities.mockResolvedValue(PRINT_LAB);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      desktopEvent("print-lab://notice", { key: "x", alert: "exploded", title: "Nope" });
+      desktopEvent("print-lab://notice", null);
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+    });
+  });
+
+  describe("a clicked desktop notification", () => {
+    const PRINT_LAB: Capabilities = { ...DESKTOP, printLab: true };
+
+    it("opens the chat it was about", async () => {
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      desktopEvent("notice://navigate", { kind: "chat", id: "shell-c9" });
+      expect(await screen.findByText("Opened shell-c9")).toBeVisible();
+      expect(view("Chat")).toHaveAttribute("aria-current", "page");
+    });
+
+    it("opens Print Lab at the printer, Automations, the Workboard and Pulse", async () => {
+      api.getCapabilities.mockResolvedValue(PRINT_LAB);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      desktopEvent("notice://navigate", { kind: "printLab", printer: "voron" });
+      expect(await screen.findByText("Print Lab page on printers at voron")).toBeVisible();
+      desktopEvent("notice://navigate", { kind: "automations" });
+      expect(view("Automations")).toHaveAttribute("aria-current", "page");
+      desktopEvent("notice://navigate", { kind: "workboard" });
+      expect(await screen.findByText("Workboard page")).toBeVisible();
+      desktopEvent("notice://navigate", { kind: "pulse" });
+      expect(await screen.findByText("Pulse page")).toBeVisible();
+    });
+
+    it("ignores a target it does not know and stays where it is", async () => {
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      desktopEvent("notice://navigate", { kind: "chat" });
+      desktopEvent("notice://navigate", { kind: "elsewhere" });
+      expect(view("Home")).toHaveAttribute("aria-current", "page");
+    });
+  });
+
+  it("an auto-resume that stopped opens the Workboard from its bell entry", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    render(<App />);
+    await screen.findByRole("button", { name: "Notifications" });
+    desktopEvent("workboard://auto-resume", { cardId: "w-1", text: "Auto-resume stopped: Morning digest." });
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    await userEvent.click(
+      within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open Workboard" }),
+    );
+    expect(await screen.findByText("Workboard page")).toBeVisible();
+  });
+
+  it("a game companion ping opens Pulse from its bell entry", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    gameNotices.length = 0;
+    render(<App />);
+    await waitFor(() => expect(gameNotices.length).toBe(1));
+    act(() => gameNotices[0]("Back to Hades · Patch 1.1."));
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    await userEvent.click(
+      within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open Pulse" }),
+    );
+    expect(await screen.findByText("Pulse page")).toBeVisible();
   });
 
   it("an auto-resume that stopped for the day lands in the bell", async () => {

@@ -91,7 +91,9 @@ fn the_queue_puts_the_everyday_model_first_and_each_draft_model_after_its_chat_m
         "{line}"
     );
     for g in Goal::ALL {
-        assert!(line.contains(&format!("{}: ", g.label())), "{line}");
+        // Coding is said only once the user asks for it.
+        let said = line.contains(&format!("{}: ", g.label()));
+        assert_eq!(said, g != Goal::Coding, "{line}");
     }
 }
 
@@ -172,7 +174,7 @@ fn lineup_line_has_no_stray_double_period_after_role_notes() {
     let l = lineup_for(&p, &[], Some(500_000));
     let line = lineup_line(&l);
     assert!(!line.contains(".."), "{line}");
-    assert_eq!(lineup_roles(&l).len(), Goal::ALL.len());
+    assert_eq!(lineup_roles(&l).len(), 5);
     assert!(lineup_head(&l).ends_with('.'), "{}", lineup_head(&l));
 }
 
@@ -257,9 +259,130 @@ fn amd_windows_video_fits_but_isnt_supported_yet() {
 fn performance_follows_the_hardware_tiers_model() {
     let p = pc(&[8_192], 32_768, 500_000);
     let rows = rows(&p, &BenchCache::new(), |_| false);
-    let t1 = recommend_for_tier(&rows, &p, None, &[], ls::model_by_id(E4B));
+    let t1 = recommend_for_tier(&rows, &p, None, &[], false, ls::model_by_id(E4B));
     assert_eq!(id(slot(&t1, Goal::Everyday)), Some(E4B));
     assert_eq!(id(slot(&t1, Goal::Performance)), None);
-    let t2 = recommend_for_tier(&rows, &p, None, &[], ls::model_by_id(G26));
+    let t2 = recommend_for_tier(&rows, &p, None, &[], false, ls::model_by_id(G26));
     assert_eq!(id(slot(&t2, Goal::Performance)), Some(G26));
+}
+
+fn unified(ram_mb: u64) -> Profile {
+    named_pc(&[], ram_mb, "", false, true)
+}
+
+fn coding_lineup(p: &Profile, on: &[&str], free: Option<u64>, skipped: &[&str]) -> Lineup {
+    let rows = rows(p, &BenchCache::new(), |m| on.contains(&m.id));
+    recommend_skipping(&rows, p, free, skipped, true)
+}
+
+const QWEN3_4B: &str = "qwen3-4b-q4_k_m";
+const CODER_7B: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+const CODER_14B: &str = "qwen2.5-coder-14b-instruct-q4_k_m";
+const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
+const NANBEIGE_IQ4: &str = "nanbeige4.3-33b-iq4_xs";
+const NANBEIGE_Q4: &str = "nanbeige4.3-33b-q4_k_m";
+const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+const NEXT_UD: &str = "qwen3-coder-next-80b-a3b-ud-iq4_xs";
+const NEXT_IQ4: &str = "qwen3-coder-next-80b-a3b-iq4_xs";
+const NEXT_Q4: &str = "qwen3-coder-next-80b-a3b-q4_k_m";
+
+#[test]
+fn the_coding_slot_takes_the_biggest_coder_each_machine_holds() {
+    let gb = |n: u64| n * 1_024;
+    let machines = [
+        // CPU only: always the small general model, however much RAM.
+        ("8 GB CPU", pc(&[], gb(8), 500_000), Some(QWEN3_4B)),
+        ("16 GB CPU", pc(&[], gb(16), 500_000), Some(QWEN3_4B)),
+        ("64 GB CPU", pc(&[], gb(64), 500_000), Some(QWEN3_4B)),
+        ("4 GB RAM CPU", pc(&[], gb(4), 500_000), None),
+        // Cards report a little under their label.
+        ("4 GB GPU", pc(&[4_096], gb(16), 500_000), Some(QWEN3_4B)),
+        ("6 GB GPU", pc(&[6_141], gb(16), 500_000), Some(CODER_7B)),
+        ("8 GB GPU", pc(&[8_188], gb(16), 500_000), Some(CODER_7B)),
+        ("10 GB GPU", pc(&[10_240], gb(32), 500_000), Some(CODER_7B)),
+        ("12 GB GPU", pc(&[12_282], gb(32), 500_000), Some(CODER_14B)),
+        ("16 GB GPU", pc(&[16_376], gb(32), 500_000), Some(DEVSTRAL)),
+        (
+            "16 GB GPU, reports less",
+            pc(&[16_303], gb(32), 500_000),
+            Some(DEVSTRAL),
+        ),
+        (
+            "20 GB GPU",
+            pc(&[20_464], gb(32), 500_000),
+            Some(NANBEIGE_IQ4),
+        ),
+        (
+            "22 GB GPU",
+            pc(&[22_528], gb(32), 500_000),
+            Some(NANBEIGE_Q4),
+        ),
+        ("24 GB GPU", pc(&[24_564], gb(32), 500_000), Some(CODER_30B)),
+        ("32 GB GPU", pc(&[32_607], gb(64), 500_000), Some(CODER_30B)),
+        (
+            "2 x 20 GB GPU",
+            pc(&[20_464, 20_464], gb(64), 500_000),
+            Some(NEXT_UD),
+        ),
+        ("48 GB GPU", pc(&[49_140], gb(64), 500_000), Some(NEXT_Q4)),
+        (
+            "2 x 24 GB GPU",
+            pc(&[24_564, 24_564], gb(64), 500_000),
+            Some(NEXT_Q4),
+        ),
+        // Unified memory runs models from 70% of it.
+        ("8 GB unified", unified(gb(8)), Some(QWEN3_4B)),
+        ("16 GB unified", unified(gb(16)), Some(CODER_14B)),
+        ("24 GB unified", unified(gb(24)), Some(DEVSTRAL)),
+        ("32 GB unified", unified(gb(32)), Some(CODER_30B)),
+        ("48 GB unified", unified(gb(48)), Some(CODER_30B)),
+        ("64 GB unified", unified(gb(64)), Some(NEXT_IQ4)),
+        ("128 GB unified", unified(gb(128)), Some(NEXT_Q4)),
+    ];
+    for (name, p, want) in machines {
+        let l = coding_lineup(&p, &[], None, &[]);
+        assert_eq!(id(slot(&l, Goal::Coding)), want, "{name}");
+        let Some(m) = slot(&l, Goal::Coding).pick else {
+            assert_eq!(
+                slot(&l, Goal::Coding).note,
+                "No coding model runs well on this PC."
+            );
+            continue;
+        };
+        assert!(m.run_mb <= p.capacity(), "{name}");
+        assert!(est_tok_s(&p, m) >= PERFORMANCE_FLOOR_TOK_S, "{name}");
+        assert_ne!(m.license, "Qwen Research License", "{name}");
+    }
+}
+
+#[test]
+fn the_coding_slot_downloads_only_when_asked_for_and_changes_no_other_slot() {
+    let p = pc(&[24_564], 65_536, 500_000);
+    let off = lineup_for(&p, &[], Some(500_000));
+    let on = coding_lineup(&p, &[], Some(500_000), &[]);
+    let queued = |l: &Lineup| l.queue.iter().any(|m| m.id == CODER_30B);
+    assert!(!queued(&off));
+    assert!(queued(&on));
+    assert_eq!(off.slots, on.slots, "off still names the pick");
+    assert_eq!(
+        lineup_roles(&on).last().map(String::as_str),
+        Some("Coding: Qwen3-Coder 30B-A3B Instruct")
+    );
+    assert!(lineup_roles(&off).iter().all(|r| !r.starts_with("Coding")));
+
+    let done = coding_lineup(&p, &[CODER_30B], Some(500_000), &[]);
+    assert!(slot(&done, Goal::Coding).on_disk);
+    assert!(!queued(&done));
+}
+
+#[test]
+fn a_coding_model_waits_for_disk_room_and_gives_way_when_it_failed_its_check() {
+    let p = pc(&[24_564], 65_536, 500_000);
+    let tight = coding_lineup(&p, &[E4B, E2B], Some(20_000), &[]);
+    assert!(tight.queue.iter().all(|m| m.id != CODER_30B));
+    let note = &slot(&tight, Goal::Coding).note;
+    assert!(note.ends_with("more free disk."), "{note}");
+
+    let l = coding_lineup(&p, &[], None, &[CODER_30B]);
+    assert_eq!(id(slot(&l, Goal::Coding)), Some(NANBEIGE_Q4));
 }

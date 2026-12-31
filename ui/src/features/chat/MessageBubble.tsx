@@ -92,7 +92,7 @@ function useLongPressReveal() {
 export const UserBubble = memo(function UserBubble({
   text,
   pictures,
-  steered,
+  steered: _steered,
   msgId,
   replyTo,
   reactions,
@@ -139,7 +139,6 @@ export const UserBubble = memo(function UserBubble({
       )}
       <div className="msg-row">
         <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
-          {steered && <span className="steer-badge">Steered</span>}
           {pictures && pictures.length > 0 && (
             <span className="sent-pictures">
               {pictures.map((pic, i) => (
@@ -207,6 +206,9 @@ export const AssistantBubble = memo(function AssistantBubble({
   "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
+  if (!streaming && !text.trim() && (!unverified || unverified.length === 0)) {
+    return null;
+  }
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
   const shown = displayText(text);
   // A list is only trailing once the reply stops, so it splits after the stream.

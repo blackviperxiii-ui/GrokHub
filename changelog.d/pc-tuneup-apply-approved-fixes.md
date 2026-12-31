@@ -1,0 +1,1 @@
+- PC tune-up: stop echoing the read-only checklist and apply approved fixes when the user says yes.

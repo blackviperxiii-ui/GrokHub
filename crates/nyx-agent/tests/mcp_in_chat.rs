@@ -192,7 +192,8 @@ fn run_qualified_with(dir: &Path, qualified: &str, arguments: &str) -> String {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let _ = run_loop(&input, &mut history, "go", None, &mut |_| {});
     history

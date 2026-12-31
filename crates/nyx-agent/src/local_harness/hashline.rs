@@ -1,6 +1,6 @@
-//! Line-anchored edits for smaller on-device models. `read_file` labels each
-//! line `n:hh|`, and `search_replace` takes one label or a range of them in
-//! `old_string`, so an edit needs no exact copy of the old text.
+//! Line-anchored edits for on-device models. `read_file` labels each line
+//! `n:hh|`, and `search_replace` and `multi_edit` take one label or a range
+//! of them in `old_string`, so an edit needs no exact copy of the old text.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -58,15 +58,24 @@ pub(crate) fn active() -> bool {
 
 const EDIT_HELP: &str = "Replace lines named by a read_file label like 12:ab or range 12:ab-15:cd in old_string, or exact text. new_string replaces those whole lines without labels.";
 
-/// Tell the model about anchors on `search_replace`.
+const MULTI_HELP: &str = "Make several edits in one file in one call. All of them apply or none does. Each old_string is a read_file label like 12:ab, a range 12:ab-15:cd, or exact text. Labels name the lines as read_file last showed them, so one read serves every edit; give each line to one edit only. new_string replaces those whole lines without labels.";
+
+const OLD_HELP: &str = "Line label like 12:ab or range 12:ab-15:cd, or exact text.";
+
+/// Tell the model about anchors on `search_replace` and `multi_edit`.
 pub(crate) fn describe(tools: &mut [Value]) {
     for t in tools {
         if t["name"] == "search_replace" {
             t["description"] = Value::String(EDIT_HELP.into());
             if let Some(p) = t["parameters"]["properties"].get_mut("old_string") {
-                p["description"] = Value::String(
-                    "Line label like 12:ab or range 12:ab-15:cd, or exact text.".into(),
-                );
+                p["description"] = Value::String(OLD_HELP.into());
+            }
+        } else if t["name"] == "multi_edit" {
+            t["description"] = Value::String(MULTI_HELP.into());
+            if let Some(p) =
+                t["parameters"]["properties"]["edits"]["items"]["properties"].get_mut("old_string")
+            {
+                p["description"] = Value::String(OLD_HELP.into());
             }
         }
     }
@@ -103,6 +112,11 @@ fn anchors(old: &str) -> Option<(Anchor<'_>, Anchor<'_>)> {
         }
     }
     None
+}
+
+/// `old` names lines by label (`12:ab`, `12:ab-15:cd`) instead of by text.
+pub(crate) fn names_lines(old: &str) -> bool {
+    anchors(old).is_some()
 }
 
 /// Find an anchor in `lines`; a label that moved no longer matches.

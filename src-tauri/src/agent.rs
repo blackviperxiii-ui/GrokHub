@@ -17,6 +17,17 @@ use nyx_agent::{
 use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
+/// Ends the learning turn-busy bit when a chat prompt returns or unwinds.
+#[cfg(desktop)]
+struct SituationalTurnGuard;
+
+#[cfg(desktop)]
+impl Drop for SituationalTurnGuard {
+    fn drop(&mut self) {
+        crate::situational::note_turn_end();
+    }
+}
+
 /// Casual chat in a Claude-plan conversation uses the native engine this turn.
 fn casual_plan_turn(text: &str) -> bool {
     let ask = nyx_agent::route::ask::read(
@@ -27,6 +38,8 @@ fn casual_plan_turn(text: &str) -> bool {
             planned_tools: 0,
             plan_mode: false,
             prior: None,
+            // No chat history in scope here; empty matches AskContext::default().
+            prior_user: &[],
         },
     );
     // A money or health decision can read as everyday chat. It is not casual.
@@ -199,6 +212,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// Replace the streaming reply for one agent step with new `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. The page keeps the words and says so under
     /// them. `resuming`: it goes on by itself.
     Interrupted {
@@ -269,6 +287,7 @@ pub enum UiEvent {
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos {
         todos: Vec<nyx_core::wire::TodoWire>,
+        plan: nyx_core::wire::PlanMeta,
     },
     /// Grok or a connector needs an answer: a question, or a connector's form
     /// or link.
@@ -615,6 +634,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::TextReplace { step_id, text } => UiEvent::TextReplace { step_id, text },
         AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
@@ -641,7 +661,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         },
         AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
-        AcpEvent::Todos(todos) => UiEvent::Todos { todos },
+        AcpEvent::Todos { todos, plan } => UiEvent::Todos { todos, plan },
         AcpEvent::Findings(body) => findings_event(&body),
         // Checked again here, so the page only ever gets a spec the core
         // rules allow (plain text, intent ids, size caps).
@@ -765,6 +785,8 @@ struct Job {
     asked_ms: u64,
     /// The desktop episode this message belongs to, or `None` for a plain turn.
     episode: Option<nyx_agent::EpisodeSeed>,
+    /// Who started this root run for Chat/Workboard plan ownership.
+    plan: nyx_agent::PlanRunCtx,
     emit: Box<dyn FnMut(UiEvent) + Send>,
     done: Sender<Result<String, String>>,
 }
@@ -1060,7 +1082,7 @@ impl Session {
     /// Runs one prompt and waits for it. Blocks while a tool waits for an
     /// answer, so call it off the UI thread. Nothing in `text` counts as
     /// typed, so its `@` references stay text: a message the person sent goes
-    /// through [`Session::prompt_typed`].
+    /// through [`Session::prompt_typed`]. Missing plan origin defaults to Nyx.
     pub fn prompt(
         &self,
         text: &str,
@@ -1083,7 +1105,36 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
-        self.prompt_with_print_lab(text, typed, attachments, route, None, emit)
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::default(),
+            emit,
+        )
+    }
+
+    /// User-origin prompt (composer / voice / remote user).
+    pub fn prompt_user(
+        &self,
+        text: &str,
+        typed: nyx_core::Typed,
+        attachments: Vec<crate::attach::Staged>,
+        route: Route,
+        trigger: nyx_core::wire::PlanTrigger,
+        emit: Box<dyn FnMut(UiEvent) + Send>,
+    ) -> Result<String, String> {
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::user(trigger),
+            emit,
+        )
     }
 
     /// [`Session::prompt_typed`] with the Print Lab selection of this turn.
@@ -1094,6 +1145,7 @@ impl Session {
         attachments: Vec<crate::attach::Staged>,
         route: Route,
         print_lab_view: Option<crate::print_lab::context::ContextRequest>,
+        plan: nyx_agent::PlanRunCtx,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
         if text.trim().is_empty() && attachments.is_empty() {
@@ -1114,6 +1166,12 @@ impl Session {
         self.desk_turn.store(route.desktop, Ordering::SeqCst);
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.busy.store(true, Ordering::SeqCst);
+        #[cfg(desktop)]
+        crate::situational::note_turn_begin();
+        // Clears the learning turn-busy bit on every exit path, including
+        // panic unwind from the worker wait.
+        #[cfg(desktop)]
+        let _turn_guard = SituationalTurnGuard;
         let ran = self
             .jobs
             .send(Job {
@@ -1124,6 +1182,7 @@ impl Session {
                 route,
                 asked_ms: nyx_core::now_ms(),
                 episode: seed,
+                plan,
                 emit,
                 done,
             })
@@ -1630,6 +1689,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             route,
             asked_ms,
             episode,
+            plan: plan_ctx,
             mut emit,
             done,
         } = job;
@@ -1730,6 +1790,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
+        // Later filter passes (desktop deltas / Done / copy) must keep drafts
+        // the user explicitly asked for — same flag as the agent stream.
+        let requested_writing = nyx_core::user_requested_writing(&text);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
@@ -1842,6 +1905,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             };
             // A message with desktop control on belongs to the chat's episode.
             engine.set_episode(episode.filter(|_| route.desktop));
+            engine.set_plan_ctx(plan_ctx);
             // The desktop Halt (the cabin's hotkey or a halt stamp) stops this prompt too.
             #[cfg(desktop)]
             engine.set_halt(Box::new(nyx_agent::StampHalt {
@@ -1919,7 +1983,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
             }
             if matches!(&ui, UiEvent::Plan { text } if !text.trim().is_empty())
-                || matches!(&ui, UiEvent::Todos { todos } if todos.len() > 1)
+                || matches!(&ui, UiEvent::Todos { todos, .. } if todos.len() > 1)
             {
                 multi_step_work = true;
             }
@@ -1947,7 +2011,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
-                    *text = nyx_core::scrub_visible_assistant_text(text);
+                    // Keep requested_writing so a draft ask survives this pass.
+                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     if text.is_empty() {
                         return;
                     }
@@ -1956,6 +2021,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::TextReplace { text, .. } => {
+                    // Finish may re-send the full buffer including a trailing
+                    // `<chips>` block. Feed the trailer so follow-ups still
+                    // parse; do not re-run marker/tool-tag filters (those already
+                    // saw the streamed deltas). `correct` keeps the draft mark.
+                    *text = trailer.feed(text);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
+                    let scrubbed =
+                        nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = scrubbed.clone();
+                    reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
@@ -2026,15 +2104,16 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text(&tail);
+                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::scrub_visible_assistant_text(
+                    reply = nyx_core::scrub_visible_assistant_text_for(
                         &nyx_core::collapse_exact_repeat(&reply),
+                        requested_writing,
                     );
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
@@ -2109,7 +2188,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         }
                     }
                 }
-                UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Error { message } => {
+                    #[cfg(desktop)]
+                    {
+                        let lower = message.to_ascii_lowercase();
+                        let stalled = lower.contains("stall")
+                            || lower.contains("kept failing")
+                            || lower.contains("repeating");
+                        crate::situational::note_turn_error(stalled);
+                    }
+                    error = Some(message.clone());
+                }
                 UiEvent::Unverified {
                     paths,
                     replaced_text,

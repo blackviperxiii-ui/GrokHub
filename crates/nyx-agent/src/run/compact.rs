@@ -36,22 +36,50 @@ pub(super) fn maybe_compact_before_step(
 ) -> Option<StopReason> {
     let sent_before = crate::compact::sent_estimate(history, state.prompt_mark);
     let mut changed = 0;
-    if !state.trimmed {
+    // A chat that runs on this computer trims for the device's window, which
+    // is the one that fills.
+    let device = (input.depth == 0)
+        .then(|| window::current(input.conversation_id, input.context_length))
+        .flatten();
+    let trim_window = crate::compact::trim_window(input.model, input.context_length);
+    let trim_window = device.map_or(trim_window, |w| w.tokens.min(trim_window));
+    // Each trim rewrites what was already sent, so the prompt cache misses
+    // once. After one, the next waits until tool outputs have added a quarter
+    // of the window: one long turn is trimmed again, but not on every step.
+    let now = crate::compact::trigger_tokens(history, state.prompt_mark);
+    let trim_armed = state
+        .last_trim_tokens
+        .is_none_or(|last| now >= last.saturating_add(trim_window / 4));
+    let mut trimmed = false;
+    if trim_armed {
         changed = crate::compact::trim_pass(
             history,
-            crate::compact::trim_window(input.model, input.context_length),
+            trim_window,
             state.prompt_mark,
             config_dir,
             input.workspace,
             input.conversation_id,
         );
-        state.trimmed = changed > 0;
+        trimmed = changed > 0;
     }
     // Old images go in the same cache break as a trim, else once per batch.
     changed += crate::compact::mask_images_pass(history, config_dir, changed > 0);
+    // One long on-device turn has no older turn to compact: at the window's
+    // compaction line its older tool outputs fold in place. No model call
+    // and no item moves, so it is a trim, not a compaction.
+    let folded = device
+        .filter(|w| w.fold_due(history) && w.due(history))
+        .map_or(0, |_| crate::compact::fold_turn(history, modified_paths));
+    changed += folded;
     if changed > 0 {
         state.prompt_mark = crate::compact::rebase_mark(state.prompt_mark, sent_before, history);
         crate::prefix_guard::note_trim(&state.guard_key);
+    }
+    if trimmed {
+        state.last_trim_tokens = Some(crate::compact::trigger_tokens(history, state.prompt_mark));
+    }
+    if folded > 0 {
+        window::settled(input.conversation_id, history);
     }
     // Compact when the context fills (or before a long-context price step).
     // Re-arm after at least one new turn since the last successful compact.
@@ -100,8 +128,11 @@ pub(super) fn maybe_compact_before_step(
                         folded: state.compacted_once.map_or(0, |kept| kept.folded) + folded,
                     });
                     state.stall.forget_seen();
+                    state.repeats.mark_compacted();
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
+                    // The history is rebuilt: the next trim goes by its size.
+                    state.last_trim_tokens = None;
                     if on_device.is_some() {
                         window::settled(input.conversation_id, history);
                     }

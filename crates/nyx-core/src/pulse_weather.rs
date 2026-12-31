@@ -781,7 +781,9 @@ pub fn retire_expired(cards: &mut [UpdateCard], now_ms: u64) -> usize {
     n
 }
 
-/// Active weather alerts sit at the top of Today while they last.
+/// Active weather alerts sit at the top of the curated selection while
+/// they last. The Pulse view groups posts by the viewer's calendar day and
+/// reads [`alert_active`] to keep an older alert above them.
 pub fn pin_alerts(
     today: &mut Vec<UpdateCard>,
     older: &mut Vec<UpdateCard>,
@@ -820,7 +822,10 @@ pub fn pin_alerts(
     *older = keep_older;
 }
 
-fn alert_active(card: &UpdateCard, now_ms: u64) -> bool {
+/// A weather alert that is still in force at `now_ms`: not dismissed, not
+/// held for quiet hours, and not past its expiry. The Pulse page sends this
+/// with each post so an alert from an earlier day can stay on top.
+pub fn alert_active(card: &UpdateCard, now_ms: u64) -> bool {
     is_alert_card(card)
         && card.status != UpdateStatus::Dismissed
         && !card.held
@@ -1009,6 +1014,31 @@ mod tests {
         today.insert(0, warning.clone());
         pin_alerts(&mut today, &mut older, AT_10, 12);
         assert_eq!(today[0].source_id, warning.source_id);
+    }
+
+    #[test]
+    fn an_alert_is_active_until_it_expires_is_dismissed_or_is_held() {
+        let alerts = parse_alerts(NWS_JSON);
+        let expires = parse_iso_ms("2026-12-20T16:00:00-06:00").expect("expires");
+        let warning = alert_card(&alerts[0], AT_10, OFFSET, false);
+        assert!(alert_active(&warning, AT_10));
+        assert!(alert_active(&warning, expires - 1));
+        assert!(!alert_active(&warning, expires), "expired at its end time");
+        assert!(!alert_active(&warning, NEXT_5), "expired the next day");
+
+        let mut open_ended = warning.clone();
+        open_ended.expires_at = None;
+        assert!(alert_active(&open_ended, NEXT_5), "no expiry stays active");
+
+        let mut dismissed = warning.clone();
+        dismissed.status = UpdateStatus::Dismissed;
+        assert!(!alert_active(&dismissed, AT_10));
+
+        let held = alert_card(&alerts[1], AT_10, OFFSET, true);
+        assert!(!alert_active(&held, AT_10), "held for quiet hours");
+
+        let news = digest_card("other", "News story here", "body text", AT_10);
+        assert!(!alert_active(&news, AT_10), "not a weather alert");
     }
 
     #[test]

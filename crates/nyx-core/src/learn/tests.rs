@@ -119,11 +119,11 @@ fn old_evidence_fades_by_half_every_thirty_days() {
     // One new vote lands on the faded counts: 6 + 1, not 12 + 1.
     b.vote(&key, true, later, "test");
     close(b.get(&key).unwrap().evidence(later), 7.0);
-    // A signal older than the last update neither fades nor rewinds.
+    // A signal a month late counts for half, and does not rewind the clock.
     b.vote(&key, false, T0, "test");
     assert_eq!(b.get(&key).unwrap().last_ms, later);
-    close(b.get(&key).unwrap().evidence(later), 8.0);
-    close(b.get(&key).unwrap().rate().unwrap(), 0.875);
+    close(b.get(&key).unwrap().evidence(later), 7.5);
+    close(b.get(&key).unwrap().rate().unwrap(), 0.933);
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn flush_saves_what_waits_and_the_users_choices_save_at_once() {
         Standing::Forgotten { at_ms: T0 + 5 }
     );
 
-    e.forget_all().unwrap();
+    e.forget_all(T0 + 5).unwrap();
     assert_eq!(store::disk_used(&dir), 0);
     assert!(store::read_signals(&dir).is_empty());
     assert!(e.beliefs().is_empty());
@@ -445,7 +445,7 @@ fn two_apps_on_one_folder_keep_what_each_learned() {
     let other = subject("chip:other");
     shell.record(Signal::new(T0 + 50, Kind::Picked, other.clone()));
     shell.flush(T0 + 51);
-    cabin.forget_all().unwrap();
+    cabin.forget_all(T0 + 55).unwrap();
     shell.record(Signal::new(T0 + 60, Kind::Picked, subject("chip:new")));
     shell.flush(T0 + 61);
     assert!(shell.beliefs().get(&other).is_none());
@@ -1366,7 +1366,7 @@ fn a_folder_new_to_the_engine_gets_one_head_start_from_the_old_logs() {
     assert!(claim(&dir));
     assert!(store::dir(&dir).join(MARK).exists());
     assert!(!claim(&dir));
-    store::forget_all(&dir).unwrap();
+    store::forget_all(&dir, T0 - 1).unwrap();
     assert!(!claim(&dir));
     let used = temp("head-start-used");
     fs::create_dir_all(store::dir(&used)).unwrap();
@@ -1520,7 +1520,7 @@ fn a_backup_moves_what_was_learned_to_another_folder_and_the_import_can_be_put_b
     fs::copy(&file, new.join("learned-backup.json")).unwrap();
     assert_eq!(b.import(T0 + 4), Ok(1));
     assert!(store::dir(&new).join(RESTORE).exists());
-    b.forget_all().unwrap();
+    b.forget_all(T0 + 5).unwrap();
     assert!(!store::dir(&new).join(RESTORE).exists());
     assert_eq!(b.restore(), Err(NO_RESTORE.to_string()));
     assert!(new.join("learned-backup.json").exists());
@@ -1922,6 +1922,24 @@ fn contextual_cards_drive_habits_beliefs_and_briefs_while_filtering_raw_chat_noi
     assert!(extracted[0].has_active_loop());
     assert!(extracted[0].learned.contains("cargo check"));
 
+    // The same card sealed, or from a source kept off the profile: no votes.
+    let clean = nodes
+        .iter()
+        .find(|n| n.category == "work")
+        .cloned()
+        .expect("the clean card");
+    let kept_out = [
+        Node {
+            sensitivity: crate::amr::Sensitivity::Personal,
+            ..clean.clone()
+        },
+        Node {
+            source: "scope:apps".into(),
+            ..clean
+        },
+    ];
+    assert_eq!(habit::context_habit_signals(&kept_out, now), Vec::new());
+
     let mut beliefs = Beliefs::default();
     assert_eq!(beliefs.apply_context_nodes(&nodes, now), 1);
     assert_eq!(beliefs.active_context_loop_count(now), 1);
@@ -1951,5 +1969,133 @@ fn contextual_cards_drive_habits_beliefs_and_briefs_while_filtering_raw_chat_noi
         super::hub::behavioral_brief_in(&dir, Some(&beliefs), now + 1, 800),
         ""
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_late_vote_weighs_what_is_left_of_it() {
+    let key = subject("skill:tidy-up");
+    let mut b = Beliefs::default();
+    votes(&mut b, &key, 1, 0, T0 + HALF_LIFE_MS);
+    // Two half-lives late: a quarter of a vote.
+    assert!(b.vote(&key, true, T0 - HALF_LIFE_MS, "test"));
+    close(b.get(&key).unwrap().evidence(T0 + HALF_LIFE_MS), 1.25);
+    // Seven late is under a hundredth: nothing, and no change to report.
+    assert!(!b.vote(&key, false, T0 - 6 * HALF_LIFE_MS, "test"));
+    assert_eq!(
+        b.get(&key).unwrap().shape,
+        Shape::Rate { yes: 1.25, no: 0.0 }
+    );
+    assert_eq!(b.get(&key).unwrap().last_ms, T0 + HALF_LIFE_MS);
+
+    // A late reading moves an average by the same share: 100, then half of
+    // a 40.
+    let speed = subject("speed:local");
+    assert!(b.measure(&speed, 100.0, T0 + HALF_LIFE_MS, "test"));
+    assert!(b.measure(&speed, 40.0, T0, "test"));
+    let Shape::Level { mean, n } = b.get(&speed).unwrap().shape else {
+        panic!("not a level");
+    };
+    close(n, 1.5);
+    close(mean, 80.0);
+    assert_eq!(b.get(&speed).unwrap().last_ms, T0 + HALF_LIFE_MS);
+    assert!(!b.measure(&speed, 40.0, T0 - 6 * HALF_LIFE_MS, "test"));
+}
+
+#[test]
+fn late_votes_neither_break_a_habit_nor_reset_a_break_in_progress() {
+    use belief::BREAK_RUN;
+    let key = subject("habit:tidy/evening");
+    let now = T0 + HALF_LIFE_MS;
+    let mut b = Beliefs::default();
+    votes(&mut b, &key, 12, 0, now);
+    // Six late no votes, more than a break takes: three votes' worth.
+    for _ in 0..6 {
+        assert!(b.vote(&key, false, T0, "test"));
+    }
+    assert_eq!(
+        b.get(&key).unwrap().shape,
+        Shape::Rate { yes: 12.0, no: 3.0 }
+    );
+    assert_eq!(b.get(&key).unwrap().against, 0);
+    // Three real ones start a run. A late yes in the middle leaves it be,
+    // and the fourth breaks the habit.
+    for _ in 1..BREAK_RUN {
+        b.vote(&key, false, now, "test");
+    }
+    b.vote(&key, true, T0, "test");
+    assert_eq!(b.get(&key).unwrap().against, 3);
+    b.vote(&key, false, now, "test");
+    assert_eq!(b.get(&key).unwrap().leans_yes(), Some(false));
+
+    // The user's own word is not touched by a late vote either.
+    let (rule, wrong) = (subject("habit:a/evening"), subject("habit:b/evening"));
+    votes(&mut b, &rule, 1, 0, now);
+    assert!(b.pin(&rule, now));
+    b.mark_wrong(&wrong, now);
+    for key in [&rule, &wrong] {
+        let before = b.get(key).cloned();
+        assert!(!b.vote(key, false, T0, "test"));
+        assert_eq!(b.get(key).cloned(), before);
+    }
+}
+
+#[test]
+fn a_signal_from_before_the_last_forget_never_brings_a_line_back() {
+    let dir = temp("forget-floor");
+    let key = subject("skill:tidy-up");
+    let used = |at| Signal::new(at, Kind::Used, key.clone());
+    let mut e = Engine::open(&dir);
+    assert!(e.record(used(T0)));
+    e.forget(&key, T0 + 100);
+    assert!(!e.record(used(T0 + 50)));
+    // A newer signal starts the line fresh; the floor holds after it too.
+    assert!(e.record(used(T0 + 200)));
+    assert!(!e.record(used(T0 + 100)));
+    assert_eq!(
+        e.beliefs().get(&key).unwrap().shape,
+        Shape::Rate { yes: 1.0, no: 0.0 }
+    );
+    // Forget everything: no line is left to hold the time, a file does.
+    e.forget_all(T0 + 300).unwrap();
+    assert!(!e.record(used(T0 + 300)));
+    assert_eq!(e.beliefs().len(), 0);
+    e.flush(T0 + 300);
+    drop(e);
+    let mut e = Engine::open(&dir);
+    assert!(!e.record(used(T0 + 250)));
+    assert_eq!(e.beliefs().len(), 0);
+    assert!(e.record(used(T0 + 301)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_card_revision_counts_once_across_a_restart() {
+    let dir = temp("revision");
+    let key = subject("context:work/0123456789abcdef");
+    let card = |at, rev| {
+        let mut s = Signal::new(at, Kind::Used, key.clone());
+        s.rev = Some(rev);
+        s
+    };
+    let yes = |e: &Engine| match e.beliefs().get(&key).unwrap().shape {
+        Shape::Rate { yes, .. } => yes,
+        Shape::Level { .. } => panic!("not a rate"),
+    };
+    let mut e = Engine::open(&dir);
+    assert!(e.record(card(T0, 7)));
+    assert!(!e.record(card(T0 + 1, 7)));
+    e.flush(T0 + 1);
+    drop(e);
+    let mut e = Engine::open(&dir);
+    assert!(!e.record(card(T0 + 2, 7)));
+    close(yes(&e), 1.0);
+    // The card says something new.
+    assert!(e.record(card(T0 + 3, 8)));
+    close(yes(&e), 2.0);
+    // Forgotten: the same card seen again does not bring it back.
+    e.forget(&key, T0 + 4);
+    assert!(!e.record(card(T0 + 5, 8)));
+    close(yes(&e), 0.0);
     let _ = fs::remove_dir_all(&dir);
 }

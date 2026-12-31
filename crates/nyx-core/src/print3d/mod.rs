@@ -28,6 +28,7 @@ mod layout;
 mod learned;
 pub mod mesh_worker;
 pub mod model_analysis;
+pub mod orient;
 pub mod paint;
 pub mod painted;
 pub mod pipeline;

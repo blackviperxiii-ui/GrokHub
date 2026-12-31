@@ -535,7 +535,8 @@ fn auto_compact_at_the_threshold_uses_the_server_path() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let out = crate::run_loop(&input, &mut items, "go", None, &mut |ev| {
         if let LoopEvent::Compact {
             started: false,

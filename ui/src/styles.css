@@ -1728,6 +1728,19 @@ span.profile-avatar {
   color: var(--muted);
 }
 
+/* Opted-out regular chat: same border width, dashed, no width change. */
+.chat-tab.not-syncing {
+  border-style: dashed;
+  border-color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-tab.not-syncing:hover:not(:disabled) {
+    border-style: dashed;
+    border-color: var(--red);
+  }
+}
+
 .chat-tab-running {
   display: inline-block;
   width: 6px;
@@ -2726,6 +2739,32 @@ button.md-copy {
   color: var(--danger-text);
 }
 
+.deferred-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.35rem 0;
+  min-width: 0;
+}
+.deferred-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+.deferred-attachments-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deferred-attachments-hint {
+  opacity: 0.75;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
 .attach-chips .note {
   flex-basis: 100%;
   margin: 0;
@@ -3939,6 +3978,91 @@ button.danger:not(:disabled)::before {
 .memory-files h2 {
   font-size: var(--font-prose);
   margin: 8px 0 0;
+}
+
+.github-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-summary {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.github-readiness-error {
+  margin: 0;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.github-readiness-details {
+  min-width: 0;
+}
+
+.github-readiness-details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.github-readiness-dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 8px 0 0;
+}
+
+@media (min-width: 720px) {
+  .github-readiness-dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.github-readiness-item {
+  min-width: 0;
+}
+
+.github-readiness-item dt {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.github-readiness-item dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-item.attention dd,
+.github-readiness-item.missing dd {
+  color: var(--danger-text);
+}
+
+.github-readiness-detail-list {
+  margin: 8px 0 0;
+  padding-left: 1.2rem;
+  overflow-wrap: anywhere;
 }
 
 .connectors .error,
@@ -5798,6 +5922,22 @@ a.feed-title:focus-visible {
   font-size: var(--font-body);
   color: var(--muted);
   padding: 8px 0;
+}
+
+/* A day's heading and the empty-today line: quiet rows of the feed list. */
+.pulse .day-head,
+.pulse .day-empty {
+  list-style: none;
+  min-width: 0;
+  font-size: var(--font-body);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pulse .day-head h3 {
+  margin: 0;
+  font: inherit;
+  color: inherit;
 }
 
 .feed-empty {
@@ -9439,9 +9579,13 @@ button.trace-row:hover {
   font-weight: 600;
 }
 
-.local-library-lineup-roles {
-  display: flex;
-  flex-wrap: wrap;
+/* One, two or three even columns as the panel widens, never more. */
+.local-library .local-library-lineup-roles {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, max(18rem, calc((100% - 2 * var(--space-8)) / 3))), 1fr)
+  );
   gap: var(--space-8);
   margin: 0;
   padding: 0;
@@ -9449,6 +9593,7 @@ button.trace-row:hover {
 }
 
 .local-library-lineup-roles li {
+  align-content: center;
   padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -9470,6 +9615,32 @@ button.trace-row:hover {
 .local-library-lineup-roles .lineup-role-busy {
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.local-library-lineup-roles .local-library-coding {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-8);
+}
+
+.local-library-coding-name {
+  flex: 1 1 auto;
+}
+
+.local-library-coding-switch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* The panel spans an ultrawide window: keep the switch beside its words. */
+.local-library-coding-switch label.toggle-row {
+  justify-content: flex-start;
+}
+
+.local-library-coding-switch .toggle-text {
+  flex: 0 1 auto;
 }
 
 .local-library-lineup-next {
@@ -12820,7 +12991,10 @@ fieldset.channel label {
   flex-wrap: wrap;
 }
 
-.pulse.page-shell .day-end {
+/* Day rows span the whole feed, so each day starts on its own row. */
+.pulse.page-shell .day-end,
+.pulse.page-shell .day-head,
+.pulse.page-shell .day-empty {
   grid-column: 1 / -1;
 }
 
@@ -13246,6 +13420,7 @@ fieldset.channel label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .todo-plan-label {
@@ -13253,12 +13428,19 @@ fieldset.channel label {
   align-items: flex-start;
   gap: 8px;
   cursor: pointer;
+  min-width: 0;
+}
+
+.todo-plan-label input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .todo-plan-open {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13269,6 +13451,13 @@ fieldset.channel label {
   cursor: pointer;
   min-width: 0;
   flex: 1;
+}
+
+.todo-plan-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .todo-plan-detail-window ul {
@@ -13290,6 +13479,27 @@ fieldset.channel label {
   justify-content: center;
 }
 
+.todo-plan-summary {
+  display: grid;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.todo-plan-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-plan-summary-toggle {
+  font: inherit;
+  text-align: left;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;
@@ -13301,6 +13511,7 @@ fieldset.channel label {
 
 .todo-plan-state {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--font-caption);
   color: var(--muted);
 }
@@ -13313,6 +13524,7 @@ fieldset.channel label {
   padding-left: 24px;
   font-size: var(--font-caption);
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .todo-plan-work-head {
@@ -13321,12 +13533,14 @@ fieldset.channel label {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .todo-plan-expand {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;

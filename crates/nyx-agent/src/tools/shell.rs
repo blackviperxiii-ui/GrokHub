@@ -27,7 +27,7 @@ pub fn schema() -> Value {
     let description = if super::registry::bound_chat_only() {
         super::pc_scope::PC_SHELL_DESCRIPTION
     } else {
-        "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it."
+        "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it. Set elevated: true for admin (native UAC/polkit/macOS); never claim you lack admin unless the user declined or no prompt showed."
     };
     json!({
         "type": "function",
@@ -40,7 +40,8 @@ pub fn schema() -> Value {
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Return a task id immediately. Read it with get_command_or_subagent_output."},
                 "working_directory": {"type": "string", "description": "Folder to run in, instead of cd. Default: workspace."},
-                "pty": {"type": "boolean", "description": "Run in a terminal, for programs that need one. No input."}
+                "pty": {"type": "boolean", "description": "Run in a terminal, for programs that need one. No input."},
+                "elevated": {"type": "boolean", "description": "Default false. Native OS admin prompt (UAC/polkit/macOS). No Nyx confirmation. Not with is_background or pty. On cancel, stop — do not retry."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -96,6 +97,202 @@ pub fn command_with_dir(args: &Value) -> Option<String> {
         format!("'{}'", rest.replace('\'', "'\\''"))
     };
     Some(format!("cd {home}{quoted} && {command}"))
+}
+
+/// Package-manager names whose Windows install puts a `.ps1` shim ahead of
+/// the `.cmd` one; PowerShell's execution policy then blocks the bare name.
+const CMD_SHIMS: &[&str] = &["npm", "npx", "pnpm", "yarn", "corepack"];
+
+/// Rewrite bare `npm` / `npx` / `pnpm` / `yarn` / `corepack` to the matching
+/// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Only rewrites
+/// tokens in command position (start of the line / after `;` `&&` `||` `|` `&`
+/// newline / `(` / a leading `KEY=value` env prefix). Arguments and quoted
+/// text are left alone. Operates on UTF-8 `&str` slices so non-ASCII text is
+/// preserved. Does not change the user's execution policy.
+pub(crate) fn prefer_cmd_shims(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 16);
+    let mut i = 0;
+    let mut at_command = true;
+    while i < command.len() {
+        let c = command[i..].chars().next().expect("i in bounds");
+        let c_len = c.len_utf8();
+
+        if c.is_whitespace() {
+            out.push(c);
+            if c == '\n' || c == '\r' {
+                at_command = true;
+            }
+            i += c_len;
+            continue;
+        }
+
+        // Command separators: `;`, `|`, `||`, `&`, `&&`, `(`, `)`.
+        if matches!(c, ';' | '|' | '&' | '(' | ')') {
+            out.push(c);
+            i += c_len;
+            if (c == '|' || c == '&') && command[i..].starts_with(c) {
+                out.push(c);
+                i += c_len;
+            }
+            at_command = true;
+            continue;
+        }
+
+        // One shell word, keeping quoted spans intact (UTF-8 safe).
+        let start = i;
+        let mut quote: Option<char> = None;
+        while i < command.len() {
+            let ch = command[i..].chars().next().expect("i in bounds");
+            let n = ch.len_utf8();
+            match quote {
+                Some(q) if ch == q => {
+                    quote = None;
+                    i += n;
+                }
+                Some(_) => i += n,
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    i += n;
+                }
+                None if ch.is_whitespace()
+                    || matches!(ch, ';' | '|' | '&' | '(' | ')') =>
+                {
+                    break;
+                }
+                None => i += n,
+            }
+        }
+        let word = &command[start..i];
+        if at_command {
+            if env_assignment_prefix(word) {
+                out.push_str(word);
+                // Still waiting for the real command after KEY=value.
+            } else if let Some(shim) = bare_cmd_shim(word) {
+                out.push_str(shim);
+                at_command = false;
+            } else {
+                out.push_str(word);
+                at_command = false;
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// `KEY=value` env prefix that keeps the next word in command position.
+fn env_assignment_prefix(word: &str) -> bool {
+    if word.starts_with(['-', '"', '\'']) {
+        return false;
+    }
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+
+fn bare_cmd_shim(word: &str) -> Option<&'static str> {
+    let bare = word.trim_matches(|c| matches!(c, '"' | '\''));
+    if bare.contains(['/', '\\']) || bare.contains('.') {
+        return None;
+    }
+    let lower = bare.to_ascii_lowercase();
+    CMD_SHIMS.iter().find_map(|name| {
+        (lower == *name).then_some(match *name {
+            "npm" => "npm.cmd",
+            "npx" => "npx.cmd",
+            "pnpm" => "pnpm.cmd",
+            "yarn" => "yarn.cmd",
+            "corepack" => "corepack.cmd",
+            _ => unreachable!(),
+        })
+    })
+}
+
+/// Hint naming the `.cmd` form when PowerShell still blocked a script shim.
+fn execution_policy_hint(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    if !(lower.contains("running scripts is disabled")
+        || lower.contains("cannot be loaded because running scripts")
+        || lower.contains("unauthorizedaccess"))
+    {
+        return None;
+    }
+    for name in CMD_SHIMS {
+        let ps1 = format!("{name}.ps1");
+        if lower.contains(&ps1) || body.contains(name) {
+            return Some(format!(
+                "PowerShell blocked `{name}.ps1`. Run `{name}.cmd` instead (execution policy was not changed)."
+            ));
+        }
+    }
+    Some(
+        "PowerShell blocked a `.ps1` shim. Run the matching `.cmd` form instead (execution policy was not changed)."
+            .into(),
+    )
+}
+
+/// Folders earlier commands or writes in this session used, so a later miss
+/// in the default workspace can name the project folder.
+static EARLIER_DIRS: Mutex<crate::lru_map::LruMap<String>> =
+    Mutex::new(crate::lru_map::LruMap::new(64));
+
+/// Remember a project folder this session's shell or file tools used.
+pub(crate) fn note_earlier_dir(session: &str, dir: &Path) {
+    if session.is_empty() {
+        return;
+    }
+    let shown = dir.to_string_lossy().replace('\\', "/");
+    if shown.is_empty() {
+        return;
+    }
+    let mut map = EARLIER_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(session, shown);
+}
+
+/// The folder earlier tools in `session` used, when it is not `workspace`.
+pub(crate) fn earlier_dir_hint(session: Option<&str>, workspace: &Path) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let mut map = EARLIER_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let earlier = map.get(session)?.clone();
+    let ws = workspace.to_string_lossy().replace('\\', "/");
+    let earlier_norm = earlier.replace('\\', "/");
+    if earlier_norm.eq_ignore_ascii_case(&ws) {
+        return None;
+    }
+    Some(earlier_norm)
+}
+
+/// Signs a failed command ran in the wrong folder (the session workspace).
+fn wrong_folder_miss(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("could not find")
+        || lower.contains("no such file")
+        || lower.contains("cannot find path")
+        || lower.contains("cannot find the path")
+        || lower.contains("not found")
+            && (lower.contains("cargo.toml")
+                || lower.contains(".ts")
+                || lower.contains(".js")
+                || lower.contains("package.json")
+                || lower.contains("src/"))
+}
+
+/// When a miss looks like the default workspace was used instead of the
+/// folder earlier commands wrote to, append that folder.
+fn maybe_folder_hint(session: Option<&str>, workspace: &Path, used_default: bool, body: &str) -> Option<String> {
+    if !used_default || !wrong_folder_miss(body) {
+        return None;
+    }
+    let earlier = earlier_dir_hint(session, workspace)?;
+    Some(format!(
+        "This command ran in the session workspace (`{}`). Earlier commands in this run used `{earlier}`. Pass working_directory for that folder (or cd there) and try again.",
+        workspace.to_string_lossy().replace('\\', "/")
+    ))
 }
 
 /// `call` without a `working_directory` that is the workspace itself, so
@@ -545,15 +742,42 @@ pub(crate) fn run_limited(
     adopt: Option<Adopt<'_>>,
     live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
-    let command = args
+    let raw_command = args
         .get("command")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    if command.is_empty() {
+    if raw_command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    let elevated = args
+        .get("elevated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if elevated {
+        if args
+            .get("is_background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return ToolOutput::err(
+                "elevated: true cannot run in the background; drop is_background and try again.",
+            );
+        }
+        if args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return ToolOutput::err(
+                "elevated: true cannot use a pty; drop pty and try again.",
+            );
+        }
+    }
+    // On Windows, prefer `.cmd` shims over blocked `.ps1` ones. Elsewhere the
+    // rewrite is a no-op for paths that already name an extension; still safe.
+    let command = if cfg!(windows) {
+        prefer_cmd_shims(&raw_command)
+    } else {
+        raw_command.clone()
+    };
     if crate::sudo_pass::names_helper(&command) {
         return ToolOutput::err(*crate::sudo_pass::HELPER_REFUSAL);
     }
@@ -567,13 +791,31 @@ pub(crate) fn run_limited(
         Ok(path) => path,
         Err(err) => return ToolOutput::err(super::workspace_unavailable_error(workspace, &err)),
     };
-    let run_in = match working_dir(&cwd, args) {
-        Ok(dir) => dir.unwrap_or_else(|| cwd.clone()),
+    let named_dir = match working_dir(&cwd, args) {
+        Ok(dir) => dir,
         Err(why) => return ToolOutput::err(why),
     };
+    let used_default = named_dir.is_none();
+    let run_in = named_dir.unwrap_or_else(|| cwd.clone());
     // Snapshot the whole workspace before any command that isn't a plain
     // read, so `/rewind step` can undo whatever it did to the tree.
     crate::file_checkpoint::before_shell(&cwd, &command);
+    if elevated {
+        // Cap after saving the whole elevated text (same as the unelevated path).
+        let mut output = run_elevated_shell(&command, &run_in, timeout_ms, stop);
+        let keep = super::spool::Keep {
+            workspace: &cwd,
+            session,
+            outside: false,
+        };
+        output.text = cap_output(&output.text, Some(&keep));
+        if let Some(session) = session.filter(|s| !s.is_empty()) {
+            if !output.failed && !used_default {
+                note_earlier_dir(session, &run_in);
+            }
+        }
+        return output;
+    }
     // Long output is cut here, where the workspace is known, and saved whole
     // first.
     OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
@@ -598,7 +840,7 @@ pub(crate) fn run_limited(
         output
     });
     let note = crate::package_age::lockfile_hint(&command, &run_in);
-    match (result, note) {
+    let mut output = match (result, note) {
         (Ok(mut output), Some(note)) => {
             output.text = format!("{}\n{note}", output.text);
             output
@@ -606,6 +848,115 @@ pub(crate) fn run_limited(
         (Ok(output), None) => output,
         (Err(err), Some(note)) => ToolOutput::err(format!("{err}\n{note}")),
         (Err(err), None) => ToolOutput::err(err),
+    };
+    if let Some(session) = session.filter(|s| !s.is_empty()) {
+        if !output.failed && !used_default {
+            note_earlier_dir(session, &run_in);
+        }
+    }
+    if output.failed {
+        if let Some(hint) = execution_policy_hint(&output.text) {
+            output.text = format!("{}\n{hint}", output.text);
+        } else if let Some(hint) =
+            maybe_folder_hint(session, &cwd, used_default, &output.text)
+        {
+            output.text = format!("{}\n{hint}", output.text);
+        } else if crate::elevate::looks_like_elevation_error(&output.text) {
+            output.text = format!("{}\n{}", output.text, crate::elevate::ELEVATION_HINT);
+        }
+    }
+    output
+}
+
+/// Run `command` behind the native OS admin prompt and return shell-shaped
+/// tool output (`exit N` + streams, or a clear dismiss / no-prompt message).
+/// Honors the caller's timeout and Stop/Halt checks.
+fn run_elevated_shell(
+    command: &str,
+    run_in: &Path,
+    timeout_ms: u64,
+    stop: StopChecks<'_>,
+) -> ToolOutput {
+    use crate::elevate::{
+        admin_ps_capture_timed, admin_sh_capture_timed, root_sh_capture_timed,
+    };
+    use std::time::Duration;
+
+    let script = elevated_script(command, run_in);
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let cancelled = || (stop.0)() || (stop.1)();
+    let captured = if cfg!(windows) {
+        admin_ps_capture_timed(&script, timeout, &cancelled)
+    } else if cfg!(target_os = "macos") {
+        admin_sh_capture_timed(&script, timeout, &cancelled)
+    } else {
+        root_sh_capture_timed(&script, timeout, &cancelled)
+    };
+    elevated_capture_to_tool(&captured)
+}
+
+/// Map a captured elevate result to shell tool output without opening a prompt.
+fn elevated_capture_to_tool(captured: &crate::elevate::ElevatedOutput) -> ToolOutput {
+    use crate::elevate::{is_stopped, is_timed_out, Elevated};
+    if is_stopped(&captured.outcome) {
+        return ToolOutput::err("Elevated command was stopped; nothing more ran.");
+    }
+    if is_timed_out(&captured.outcome) {
+        let why = match &captured.outcome {
+            Elevated::Failed(why) => why.as_str(),
+            _ => "timed out",
+        };
+        let body = merge_elevated_streams(&captured.stdout, &captured.stderr);
+        return finish(why, body.as_bytes(), true);
+    }
+    match &captured.outcome {
+        Elevated::Dismissed => ToolOutput::err(
+            "User declined the admin (UAC) prompt; nothing was changed.",
+        ),
+        Elevated::NoPrompt => ToolOutput::err(
+            "No admin prompt could be shown on this computer; nothing was changed.",
+        ),
+        Elevated::Done | Elevated::Failed(_) => {
+            let code = captured.code.unwrap_or(match &captured.outcome {
+                Elevated::Done => 0,
+                _ => 1,
+            });
+            let body = merge_elevated_streams(&captured.stdout, &captured.stderr);
+            finish(&format!("exit {code}"), body.as_bytes(), code != 0)
+        }
+    }
+}
+
+/// Build the elevated script: `cd` / `Set-Location` into `run_in`, then the
+/// user command. Windows strips `\\?\` via [`plain_dir`] and fails before the
+/// command if the directory change fails.
+fn elevated_script(command: &str, run_in: &Path) -> String {
+    if cfg!(windows) {
+        let raw = run_in.to_string_lossy().replace('/', "\\");
+        let dir = crate::elevate::escape_ps_single(&plain_dir(&raw));
+        // -ErrorAction Stop + catch: do not run the user command in the wrong folder.
+        format!(
+            "try {{ Set-Location -LiteralPath '{dir}' -ErrorAction Stop }} \
+             catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; {command}"
+        )
+    } else {
+        let dir = run_in.to_string_lossy();
+        let quoted = format!("'{}'", dir.replace('\'', "'\\''"));
+        // `cd &&` already fails closed if the folder is missing.
+        format!("cd {quoted} && {command}")
+    }
+}
+
+fn merge_elevated_streams(stdout: &str, stderr: &str) -> String {
+    let stderr = {
+        let cleaned = plain_stderr(stderr.as_bytes().to_vec());
+        String::from_utf8_lossy(&cleaned).into_owned()
+    };
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_string(),
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
     }
 }
 
@@ -1842,11 +2193,59 @@ fn with_exit_epilogue(command: &str) -> String {
     format!("{command}\n{PS_EXIT_EPILOGUE}")
 }
 
+/// True when `command` already formats objects to text (or JSON/CSV).
+#[cfg(any(windows, test))]
+fn ps_already_formats(lower: &str) -> bool {
+    lower.contains("out-string")
+        || lower.contains("format-table")
+        || lower.contains("format-list")
+        || lower.contains("format-wide")
+        || lower.contains("format-custom")
+        || lower.contains("convertto-json")
+        || lower.contains("convertto-csv")
+}
+
+/// True when `command` looks like a PowerShell object pipeline that would
+/// otherwise capture as empty text under redirected stdout.
+#[cfg(any(windows, test))]
+fn ps_object_pipeline(lower: &str) -> bool {
+    lower.contains("select-object")
+        || lower.contains("where-object")
+        || lower.contains("group-object")
+        || lower.contains("sort-object")
+        || lower.contains("measure-object")
+        || lower.contains("foreach-object")
+        || lower.contains(" get-childitem")
+        || lower.starts_with("get-childitem")
+        || lower.contains(" get-item")
+        || lower.starts_with("get-item")
+        || lower.contains(" get-process")
+        || lower.starts_with("get-process")
+        || lower.contains(" get-service")
+        || lower.starts_with("get-service")
+        || lower.contains(" get-content")
+        || lower.starts_with("get-content")
+}
+
+/// Render PowerShell object pipelines (e.g. `Select-Object FullName`) as
+/// text before capture, so a successful listing is never an empty `exit 0`.
+/// Native commands (`cargo test`, `npm.cmd`, …) stay untouched so their
+/// exit codes keep driving the epilogue.
+#[cfg(any(windows, test))]
+fn format_ps_objects(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    if ps_already_formats(&lower) || !ps_object_pipeline(&lower) {
+        return command.to_string();
+    }
+    format!("& {{ {command}\n}} | Out-String -Width 4096")
+}
+
 /// The whole script PowerShell runs for `command`: the prelude, the open
-/// guard, the command, then the epilogue.
+/// guard, the command (with object formatting), then the epilogue.
 #[cfg(any(windows, test))]
 fn ps_script(command: &str) -> String {
-    format!("{PS_PRELUDE}{PS_OPEN_GUARD}{}", with_exit_epilogue(command))
+    let body = format_ps_objects(command);
+    format!("{PS_PRELUDE}{PS_OPEN_GUARD}{}", with_exit_epilogue(&body))
 }
 
 #[cfg(test)]
@@ -3059,6 +3458,299 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bare_package_managers_prefer_cmd_shims() {
+        assert_eq!(super::prefer_cmd_shims("npm --version"), "npm.cmd --version");
+        assert_eq!(super::prefer_cmd_shims("npx --version"), "npx.cmd --version");
+        assert_eq!(
+            super::prefer_cmd_shims("cargo --version; npm --version; yarn -v"),
+            "cargo --version; npm.cmd --version; yarn.cmd -v"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("pnpm install && corepack prepare"),
+            "pnpm.cmd install && corepack.cmd prepare"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("npm test && npx tsc --noEmit"),
+            "npm.cmd test && npx.cmd tsc --noEmit"
+        );
+        assert_eq!(super::prefer_cmd_shims("npm.cmd -v"), "npm.cmd -v");
+        assert_eq!(
+            super::prefer_cmd_shims(r"C:\tools\npm.ps1 -v"),
+            r"C:\tools\npm.ps1 -v"
+        );
+        // Arguments and quoted text are not commands — leave them alone.
+        assert_eq!(super::prefer_cmd_shims("echo npm"), "echo npm");
+        assert_eq!(
+            super::prefer_cmd_shims("git commit -m \"fix npm\""),
+            "git commit -m \"fix npm\""
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("echo npx; echo yarn"),
+            "echo npx; echo yarn"
+        );
+        // Non-ASCII text must survive byte-for-byte; only the command-position
+        // shim after `&&` is rewritten.
+        assert_eq!(
+            super::prefer_cmd_shims("echo \"café — 日本語\" && npm --version"),
+            "echo \"café — 日本語\" && npm.cmd --version"
+        );
+        assert_eq!(
+            super::prefer_cmd_shims("FOO=1 npm install"),
+            "FOO=1 npm.cmd install"
+        );
+    }
+
+    #[test]
+    fn execution_policy_hint_names_the_cmd_form() {
+        let body = r"npx : File C:\Program Files\nodejs\npx.ps1 cannot be loaded because running scripts is disabled on this system.";
+        let hint = super::execution_policy_hint(body).expect("hint");
+        assert!(hint.contains("npx.cmd"), "{hint}");
+        assert!(hint.contains("execution policy was not changed"), "{hint}");
+        assert_eq!(super::execution_policy_hint("exit 0\nok"), None);
+    }
+
+    #[test]
+    fn powershell_object_pipelines_get_out_string() {
+        let wrapped = super::format_ps_objects("Get-ChildItem | Select-Object FullName");
+        assert!(wrapped.contains("Out-String -Width 4096"), "{wrapped}");
+        assert!(wrapped.contains("Select-Object FullName"), "{wrapped}");
+        let already = super::format_ps_objects("Get-ChildItem | Format-Table");
+        assert_eq!(already, "Get-ChildItem | Format-Table");
+        let script = super::ps_script("Get-ChildItem | Select-Object Name");
+        assert!(script.contains("Out-String -Width 4096"), "{script}");
+        // Native commands stay bare so LASTEXITCODE / $? stay meaningful.
+        assert_eq!(super::format_ps_objects("cargo test"), "cargo test");
+        assert_eq!(super::format_ps_objects("npm.cmd --version"), "npm.cmd --version");
+    }
+
+    #[test]
+    fn earlier_folder_hint_names_the_project_dir() {
+        let ws = std::env::temp_dir().join("gh-shell-ws-hint");
+        let project = std::env::temp_dir().join("gh-shell-project-hint");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let session = "shell-folder-hint";
+        super::note_earlier_dir(session, &project);
+        let hint = super::maybe_folder_hint(
+            Some(session),
+            &ws,
+            true,
+            "error: could not find `Cargo.toml` in the workspace",
+        )
+        .expect("hint");
+        assert!(
+            hint.contains(&project.to_string_lossy().replace('\\', "/")),
+            "{hint}"
+        );
+        assert!(hint.contains("working_directory"), "{hint}");
+        assert_eq!(
+            super::maybe_folder_hint(Some(session), &ws, false, "could not find Cargo.toml"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn schema_includes_elevated_and_documents_uac() {
+        let schema = super::schema();
+        let props = &schema["parameters"]["properties"];
+        assert_eq!(props["elevated"]["type"], "boolean");
+        let elev = props["elevated"]["description"].as_str().unwrap_or("");
+        assert!(elev.contains("UAC"), "{elev}");
+        assert!(elev.contains("do not retry"), "{elev}");
+        let desc = schema["description"].as_str().unwrap_or("");
+        assert!(desc.contains("elevated: true"), "{desc}");
+    }
+
+    #[test]
+    fn elevated_with_background_or_pty_is_refused() {
+        let dir = scratch("elev-refuse");
+        let stop = || false;
+        let bg = super::run_limited(
+            &dir,
+            None,
+            &json!({
+                "command": "echo hi",
+                "elevated": true,
+                "is_background": true,
+            }),
+            5_000,
+            (&stop, &|| false),
+            None,
+            None,
+        );
+        assert!(bg.failed, "{bg:?}");
+        assert!(
+            bg.text.contains("cannot run in the background"),
+            "{}",
+            bg.text
+        );
+
+        let pty = super::run_limited(
+            &dir,
+            None,
+            &json!({
+                "command": "echo hi",
+                "elevated": true,
+                "pty": true,
+            }),
+            5_000,
+            (&stop, &|| false),
+            None,
+            None,
+        );
+        assert!(pty.failed, "{pty:?}");
+        assert!(pty.text.contains("cannot use a pty"), "{}", pty.text);
+    }
+
+    #[test]
+    fn unelevated_permission_denied_appends_elevated_hint() {
+        let dir = scratch("elev-hint");
+        let stop = || false;
+        let command = if cfg!(windows) {
+            "Write-Output 'Access is denied.'; exit 1"
+        } else {
+            "printf '%s\\n' 'Access is denied.'; exit 1"
+        };
+        let out = super::run_limited(
+            &dir,
+            None,
+            &json!({
+                "command": command,
+                "timeout": 15000,
+            }),
+            15_000,
+            (&stop, &|| false),
+            None,
+            None,
+        );
+        assert!(out.failed, "{out:?}");
+        assert!(
+            out.text.contains(crate::elevate::ELEVATION_HINT),
+            "{}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn elevated_script_cds_into_working_directory() {
+        let dir = std::path::PathBuf::from("/tmp/nyx-elev-wd");
+        let script = super::elevated_script("echo hi", &dir);
+        if cfg!(windows) {
+            assert!(script.contains("Set-Location -LiteralPath"), "{script}");
+            assert!(script.contains("-ErrorAction Stop"), "{script}");
+            assert!(script.contains("exit 1"), "{script}");
+            assert!(script.contains("echo hi"), "{script}");
+        } else {
+            assert!(script.starts_with("cd '/tmp/nyx-elev-wd' && "), "{script}");
+            assert!(script.ends_with("echo hi"), "{script}");
+        }
+    }
+
+    #[test]
+    fn elevated_script_strips_windows_verbatim_prefix() {
+        let dir = std::path::PathBuf::from(r"\\?\C:\Users\user\ws");
+        let script = super::elevated_script("Get-Location", &dir);
+        if cfg!(windows) {
+            assert!(
+                script.contains(r"C:\Users\user\ws"),
+                "plain path missing: {script}"
+            );
+            assert!(
+                !script.contains(r"\\?\C:"),
+                "verbatim prefix left in: {script}"
+            );
+            assert!(script.contains("-ErrorAction Stop"), "{script}");
+        } else {
+            // Non-Windows still quotes the path as given.
+            assert!(script.contains("cd "), "{script}");
+        }
+    }
+
+    #[test]
+    fn merge_elevated_streams_joins_both() {
+        assert_eq!(super::merge_elevated_streams("", ""), "");
+        assert_eq!(super::merge_elevated_streams("out", ""), "out");
+        assert_eq!(super::merge_elevated_streams("", "err"), "err");
+        assert_eq!(super::merge_elevated_streams("out", "err"), "out\nerr");
+    }
+
+    #[test]
+    fn merge_elevated_streams_strips_clixml_noise() {
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">Access is denied._x000D__x000A_</S></Objs>";
+        let merged = super::merge_elevated_streams("", raw);
+        assert!(!merged.contains("CLIXML"), "{merged}");
+        assert!(merged.contains("Access is denied."), "{merged}");
+    }
+
+    #[test]
+    fn elevated_dismissed_and_done_map_to_tool_text() {
+        use crate::elevate::{Elevated, ElevatedOutput, ELEVATED_STOPPED};
+        let dismissed = ElevatedOutput {
+            outcome: Elevated::Dismissed,
+            stdout: String::new(),
+            stderr: String::new(),
+            code: Some(1223),
+        };
+        let text = super::elevated_capture_to_tool(&dismissed);
+        assert!(text.failed);
+        assert!(
+            text.text.contains("User declined the admin (UAC) prompt"),
+            "{}",
+            text.text
+        );
+
+        let done = ElevatedOutput {
+            outcome: Elevated::Done,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            code: Some(0),
+        };
+        let text = super::elevated_capture_to_tool(&done);
+        assert!(!text.failed);
+        assert!(text.text.starts_with("exit 0\n"), "{}", text.text);
+        assert!(text.text.contains("ok"), "{}", text.text);
+
+        let failed = ElevatedOutput {
+            outcome: Elevated::Failed("boom".into()),
+            stdout: String::new(),
+            stderr: "boom\n".into(),
+            code: Some(1),
+        };
+        let text = super::elevated_capture_to_tool(&failed);
+        assert!(text.failed);
+        assert!(text.text.starts_with("exit 1\n"), "{}", text.text);
+
+        let stopped = ElevatedOutput {
+            outcome: Elevated::Failed(ELEVATED_STOPPED.into()),
+            stdout: String::new(),
+            stderr: String::new(),
+            code: None,
+        };
+        let text = super::elevated_capture_to_tool(&stopped);
+        assert!(text.failed);
+        assert!(text.text.contains("was stopped"), "{}", text.text);
+
+        let timed = ElevatedOutput {
+            outcome: Elevated::Failed("timed out after 120s; it may still be running".into()),
+            stdout: "partial".into(),
+            stderr: String::new(),
+            code: None,
+        };
+        let text = super::elevated_capture_to_tool(&timed);
+        assert!(text.failed);
+        assert!(
+            text.text.contains("timed out after 120s"),
+            "{}",
+            text.text
+        );
+        assert!(text.text.contains("partial"), "{}", text.text);
+    }
 }
 
 #[cfg(windows)]
@@ -3073,7 +3765,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{ps_script, with_exit_epilogue, PS_OPEN_GUARD, PS_PRELUDE};
+    use super::{format_ps_objects, ps_script, with_exit_epilogue, PS_OPEN_GUARD, PS_PRELUDE};
     use base64::Engine;
     use windows_sys::Win32::Foundation::{
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -3822,7 +4514,8 @@ mod win {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&path, with_exit_epilogue(command).as_bytes())
+        let staged = with_exit_epilogue(&format_ps_objects(command));
+        std::fs::write(&path, staged.as_bytes())
             .map_err(|err| format!("could not stage a long command: {err}"))?;
         let quoted = path.display().to_string().replace('\'', "''");
         Ok(line(&format!(

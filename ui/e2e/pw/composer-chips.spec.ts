@@ -194,10 +194,16 @@ for (const [width, height] of SCREENS) {
     expect(row.chips.length + hidden).toBe(6);
   });
 
-  test(`${width}x${height}: a running reply keeps Stop and Send clear of the chips`, async ({ page }) => {
+  test(`${width}x${height}: a running reply hides suggestions and keeps Stop clear`, async ({ page }) => {
     await open(page, { width, height, streaming: true });
-    checkRow(await readRow(page));
-    await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
+    await expect(page.getByRole("group", { name: "Suggestions" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Continue", exact: true })).toHaveCount(0);
+    const scrolls = await page.evaluate(() => {
+      const form = document.querySelector("form.composer")!;
+      const chat = form.closest(".chat")!;
+      return [document.documentElement, chat, form].map((el) => el.scrollWidth - el.clientWidth);
+    });
+    expect(scrolls).toEqual([0, 0, 0]);
     await page.locator("form.composer").getByRole("button", { name: "Stop" }).click({ trial: true });
   });
 }

@@ -157,6 +157,13 @@ describe("tracePreview", () => {
     expect(tracePreview([thought, tool("read_file", "completed")])).toBe("Look.");
     expect(tracePreview([tool("read_file", "completed")])).toBe("");
   });
+
+  it("hides leaked rehearsal from collapsed previews", () => {
+    const leaked =
+      "This turn's required elements are checked. Now the reply per the turn's style: warm.";
+    expect(tracePreview([{ kind: "commentary", itemIndex: 0, text: leaked }])).toBe("");
+    expect(tracePreview([{ kind: "thought", text: leaked }])).toBe("");
+  });
 });
 
 describe("argPreview", () => {
@@ -339,5 +346,31 @@ describe("live output", () => {
     const running = tool("run_terminal_command", "in_progress", { live: "get\n10%\r50%" });
     expect(tracePreview([running])).toBe("50%");
     expect(tracePreview([tool("run_terminal_command", "in_progress")])).toBe("Running run_terminal_command…");
+  });
+});
+
+describe("grouped commentary helpers", () => {
+  it("formats exact minutes, live Working labels, Worked summaries, and commentary previews", async () => {
+    const { failedToolCount, nodeChannel, traceLiveLabel, traceNodes } = await import("./trace");
+    expect(seconds(540_000)).toBe("9m 0s");
+    expect(seconds(65_000)).toBe("1m 5s");
+
+    const fourteen = Array.from({ length: 14 }, (_, i) => tool(`t${i}`, i === 13 ? "running" : "done"));
+    expect(traceLiveLabel(fourteen)).toBe("Working · 14 tools");
+    expect(traceLiveLabel([tool("only", "running")])).toBe("Working · 1 tool");
+
+    const commentary = { kind: "commentary" as const, itemIndex: 1, msgId: "m1", text: "Scanning **files** now." };
+    const entries = [
+      commentary,
+      tool("t1", "failed", { startedAt: 1_000, endedAt: 541_000 }),
+      tool("t2", "failed"),
+      tool("t3", "completed"),
+    ];
+    expect(traceLabel(entries)).toBe("Worked for 9m · 3 tools");
+    expect(traceLabel([commentary, tool("t1", "completed")])).toBe("Worked · 1 tool");
+    expect(tracePreview([tool("t1", "completed"), commentary])).toBe("Scanning files now.");
+    const nodes = traceNodes(entries);
+    expect(nodeChannel(nodes[0])).toBe("commentary");
+    expect(failedToolCount(nodes)).toBe(2);
   });
 });

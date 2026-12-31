@@ -66,6 +66,23 @@
   border-left-color: var(--red);
 }
 
+/* A critical notice (a failing print) reads as one even when its kind is not
+   an error: the red edge runs the whole way round. `:root` lifts the rule
+   over the light theme's border rule above. */
+:root .toast.critical {
+  border-color: var(--red);
+}
+
+/* Two buttons leave no room beside the words: the words take the first line
+   and the buttons sit under them, so nothing is squeezed or clipped. */
+.toast.two-actions .toast-body {
+  flex-wrap: wrap;
+}
+
+.toast.two-actions .toast-text {
+  flex-basis: 100%;
+}
+
 .toast-text {
   flex: 1 1 0;
   min-width: 0;

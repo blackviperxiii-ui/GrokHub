@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FocusEvent,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import { chipOutcome, quickChips, type ChipSurface, type QuickChip, type SessionMode } from "./api";
 import { dialogOpen } from "./chatKeys";
 import { CHIP_ROW_MAX, ChipItem } from "./features/composer-chips/ChipItem";
@@ -47,6 +56,46 @@ function toStrip(chip: QuickChip): StripChip {
   };
 }
 
+/** Tells `onHold` while the pointer is over the row or the keyboard is in it,
+ * so the row can hold still until the person is done with it. */
+function useRowHold(chips: readonly StripChip[], onHold?: (held: boolean) => void) {
+  const row = useRef<HTMLElement | null>(null);
+  const over = useRef(false);
+  const told = useRef(false);
+  function tell(held: boolean) {
+    if (held === told.current) return;
+    told.current = held;
+    onHold?.(held);
+  }
+  const focused = () => row.current?.contains(document.activeElement) ?? false;
+  // A chip that goes takes its focus with it, and no blur says so.
+  const recheck = useEffectEvent(() => tell(over.current || focused()));
+  useEffect(() => recheck(), [chips]);
+  const release = useEffectEvent(() => tell(false));
+  useEffect(() => () => release(), []);
+  return {
+    onPointerEnter(event: PointerEvent<HTMLElement>) {
+      row.current = event.currentTarget;
+      over.current = true;
+      tell(true);
+    },
+    onPointerLeave() {
+      over.current = false;
+      tell(focused());
+    },
+    onFocus(event: FocusEvent<HTMLElement>) {
+      row.current = event.currentTarget;
+      tell(true);
+    },
+    onBlur(event: FocusEvent<HTMLElement>) {
+      // On to another chip of the row.
+      if (event.currentTarget.contains(event.relatedTarget)) return;
+      tell(over.current || focused());
+    },
+  };
+}
+export type RowHold = ReturnType<typeof useRowHold>;
+
 /** One shared set of quick / suggestion / fix chips. By default a centered
  * strip under a page's header, wrapping into more centered rows. Chat's
  * `composer` variant sits in the composer's button row instead, on one line
@@ -61,6 +110,7 @@ export function QuickChips({
   variant = "default",
   onTap,
   onHide,
+  onHold,
 }: {
   chips: readonly StripChip[];
   label?: string;
@@ -71,8 +121,11 @@ export function QuickChips({
   variant?: "default" | "composer";
   onTap: (chip: StripChip) => void;
   onHide?: (chip: StripChip) => void;
+  /** The pointer or the keyboard came to the row, or left it. */
+  onHold?: (held: boolean) => void;
 }) {
   const row = useRef<HTMLDivElement>(null);
+  const hold = useRowHold(chips, onHold);
   const open = chips.length > 0;
   usePeek(row, "x", chips.length);
   useLayoutEffect(() => {
@@ -124,7 +177,15 @@ export function QuickChips({
 
   if (variant === "composer") {
     return (
-      <ComposerChips chips={chips} label={label} busy={busy} onKeyDown={onKeyDown} onTap={onTap} onHide={onHide} />
+      <ComposerChips
+        chips={chips}
+        label={label}
+        busy={busy}
+        hold={hold}
+        onKeyDown={onKeyDown}
+        onTap={onTap}
+        onHide={onHide}
+      />
     );
   }
 
@@ -136,6 +197,7 @@ export function QuickChips({
       role="group"
       aria-label={label}
       aria-hidden={!open ? true : undefined}
+      {...hold}
     >
       <div ref={row} className="quick-chips-items" onKeyDown={onKeyDown}>
         {chips.map((chip, slot) => (
@@ -156,8 +218,10 @@ export function engineStripChips(chips: readonly QuickChip[]): StripChip[] {
 
 /** A surface's row from the shell's chip engine. It is asked for again when
  * the chat, its box (once typing settles), its mode or `turn` changes; while
- * `busy` or not `active` the row is empty. `picked` and `hide` teach the
- * ranker, and either one asks for a fresh row. */
+ * `busy` or not `active` the row is empty when `hideWhileBusy` is set (Chat).
+ * `picked` and `hide` teach the ranker, and either one asks for a fresh row.
+ * While `hold` says the person is on the row, it stays as it is: what changed
+ * is asked for once they leave it. */
 export function useChipRow({
   surface,
   conversationId,
@@ -166,6 +230,8 @@ export function useChipRow({
   turn = 0,
   busy = false,
   active = true,
+  hideWhileBusy = false,
+  runGen = 0,
 }: {
   surface: ChipSurface;
   conversationId?: string;
@@ -174,23 +240,57 @@ export function useChipRow({
   turn?: number;
   busy?: boolean;
   active?: boolean;
+  /** Hide chips immediately on render while busy and discard stale pre-run rows. */
+  hideWhileBusy?: boolean;
+  /** Per-conversation run generation tag so stale async responses never flash. */
+  runGen?: number;
 }) {
-  const [chipsState, setChipsState] = useState<{ chat: string | undefined; rows: QuickChip[] }>({
+  const [chipsState, setChipsState] = useState<{
+    chat: string | undefined;
+    gen: number;
+    rows: QuickChip[];
+  }>({
     chat: conversationId,
+    gen: runGen,
     rows: [],
   });
   const [nonce, setNonce] = useState(0);
+  const [held, hold] = useState(false);
+  // Non-Chat surfaces keep previous rows disabled while busy; Chat opts into
+  // hideWhileBusy so chips disappear immediately and wait for a fresh row after settlement.
+  const chips =
+    active &&
+    (!hideWhileBusy || !busy) &&
+    chipsState.chat === conversationId &&
+    (!hideWhileBusy || chipsState.gen === runGen)
+      ? chipsState.rows
+      : [];
   const wanted = active && !busy;
+  const holding = held && chips.length > 0;
+  /** What the row on the page was asked for, so letting go of an unchanged
+   * row asks nothing. */
+  const answered = useRef<string | null>(null);
   useEffect(() => {
-    if (!wanted) return;
+    if (!wanted) {
+      answered.current = null;
+      return;
+    }
+    const wants = JSON.stringify([surface, conversationId, draft, mode, turn, nonce, runGen]);
+    if (holding || answered.current === wants) return;
     let live = true;
+    const reqChat = conversationId;
+    const reqGen = runGen;
     const ask = () =>
-      quickChips(surface, conversationId, draft, mode).then(
+      quickChips(surface, reqChat, draft, mode).then(
         (row) => {
-          if (live) setChipsState({ chat: conversationId, rows: row });
+          if (!live) return;
+          answered.current = wants;
+          setChipsState({ chat: reqChat, gen: reqGen, rows: row });
         },
         () => {
-          if (live) setChipsState({ chat: conversationId, rows: [] });
+          if (!live) return;
+          answered.current = wants;
+          setChipsState({ chat: reqChat, gen: reqGen, rows: [] });
         },
       );
     const timer = setTimeout(() => void ask(), draft ? DRAFT_SETTLE_MS : 0);
@@ -198,7 +298,7 @@ export function useChipRow({
       live = false;
       clearTimeout(timer);
     };
-  }, [wanted, surface, conversationId, draft, mode, turn, nonce]);
+  }, [wanted, holding, surface, conversationId, draft, mode, turn, nonce, runGen]);
 
   // A game starting or closing changes the note offers: ask again.
   useEffect(() => {
@@ -218,7 +318,7 @@ export function useChipRow({
   }, []);
 
   function picked(chip: QuickChip) {
-    setChipsState({ chat: conversationId, rows: [] });
+    setChipsState({ chat: conversationId, gen: runGen, rows: [] });
     void chipOutcome(surface, chip.id, true).then(
       () => setNonce((n) => n + 1),
       () => setNonce((n) => n + 1),
@@ -228,7 +328,11 @@ export function useChipRow({
   function hide(chip: QuickChip) {
     setChipsState((now) => ({
       chat: conversationId,
-      rows: now.chat === conversationId ? now.rows.filter((c) => c.id !== chip.id) : [],
+      gen: runGen,
+      rows:
+        now.chat === conversationId && (!hideWhileBusy || now.gen === runGen)
+          ? now.rows.filter((c) => c.id !== chip.id)
+          : [],
     }));
     void chipOutcome(surface, chip.id, false).then(
       () => setNonce((n) => n + 1),
@@ -236,8 +340,5 @@ export function useChipRow({
     );
   }
 
-  // While a reply runs the strip stays, its chips off (QuickChips `busy`), so
-  // the layout does not drop on Send and jump back when the reply ends.
-  const chips = active && chipsState.chat === conversationId ? chipsState.rows : [];
-  return { chips, picked, hide };
+  return { chips, picked, hide, hold };
 }

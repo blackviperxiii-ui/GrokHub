@@ -1347,16 +1347,140 @@ pub fn export_sync_skills(skills_dir: &Path) -> Vec<crate::hub_sync::SkillSyncRe
             continue;
         }
         let updated_ms = file_mtime_ms(&skill_md_path);
+        let enabled = !off.contains(&key);
+        let (body_hlc, enabled_hlc) = stamp_skill_hlc(skills_dir, &key, &text, enabled, updated_ms);
         out.push(crate::hub_sync::SkillSyncRecord {
             name: key.clone(),
             skill_md: text,
             updated_ms,
-            enabled: !off.contains(&key),
+            enabled,
             archived: false,
+            enabled_hlc: Some(enabled_hlc),
+            body_hlc: Some(body_hlc),
+            helpers: Some(export_skill_helpers(&dir)),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+const SKILL_HLC_FILE: &str = ".sync-hlc.json";
+const HELPER_INLINE_MAX: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SkillHlcMeta {
+    #[serde(default)]
+    body_hash: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    body: crate::sync_clock::Hlc,
+    #[serde(default)]
+    enabled_hlc: crate::sync_clock::Hlc,
+}
+
+fn skill_hlc_path(skills_dir: &Path) -> PathBuf {
+    skills_dir.join(SKILL_HLC_FILE)
+}
+
+fn read_skill_hlc(skills_dir: &Path) -> BTreeMap<String, SkillHlcMeta> {
+    fs::read_to_string(skill_hlc_path(skills_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_skill_hlc(skills_dir: &Path, meta: &BTreeMap<String, SkillHlcMeta>) {
+    if let Ok(body) = serde_json::to_vec_pretty(meta) {
+        let _ = crate::work_file::write_private_atomic(&skill_hlc_path(skills_dir), &body);
+    }
+}
+
+fn stamp_skill_hlc(
+    skills_dir: &Path,
+    key: &str,
+    text: &str,
+    enabled: bool,
+    updated_ms: u64,
+) -> (crate::hub_sync::SyncHlc, crate::hub_sync::SyncHlc) {
+    let mut all = read_skill_hlc(skills_dir);
+    let hash = hex::encode(Sha256::digest(text.as_bytes()));
+    let entry = all.entry(key.to_string()).or_default();
+    let mut dirty = false;
+    if entry.body_hash != hash {
+        entry.body = crate::sync_clock::Hlc::from_ms(updated_ms.max(1), "local");
+        entry.body_hash = hash;
+        dirty = true;
+    }
+    if entry.enabled != enabled || entry.enabled_hlc.is_zero() {
+        let wall = crate::now_ms().max(updated_ms);
+        entry.enabled_hlc = crate::sync_clock::Hlc::from_ms(wall, "local");
+        entry.enabled = enabled;
+        dirty = true;
+    }
+    let body = (&entry.body).into();
+    let en = (&entry.enabled_hlc).into();
+    if dirty {
+        write_skill_hlc(skills_dir, &all);
+    }
+    (body, en)
+}
+
+fn export_skill_helpers(dir: &Path) -> Vec<crate::hub_sync::SkillHelperFile> {
+    let mut out = Vec::new();
+    collect_helpers(dir, dir, &mut out);
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out
+}
+
+fn collect_helpers(root: &Path, dir: &Path, out: &mut Vec<crate::hub_sync::SkillHelperFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_helpers(root, &path, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel_s) = rel.to_str() else {
+            continue;
+        };
+        if rel_s == "SKILL.md" {
+            continue;
+        }
+        let Ok(rel_ok) = validate_skill_rel_path(rel_s) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let sha = hex::encode(Sha256::digest(&bytes));
+        let data_b64 = if meta.len() <= HELPER_INLINE_MAX {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        } else {
+            String::new()
+        };
+        out.push(crate::hub_sync::SkillHelperFile {
+            rel_path: rel_ok,
+            size: meta.len(),
+            sha256: sha,
+            data_b64,
+        });
+    }
 }
 
 /// Merge synced skills from a paired peer into `skills_dir`.
@@ -1408,17 +1532,33 @@ pub fn merge_sync_skills(
             continue;
         }
 
-        // LWW check against an existing local SKILL.md; always verify before activation.
+        // Independent registers: body LWW by body HLC / mtime; enabled by enabled HLC.
         let mut effective_text = rec.skill_md.clone();
         let mut should_write = true;
+        let remote_body = rec
+            .body_hlc
+            .as_ref()
+            .map(crate::sync_clock::Hlc::from)
+            .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(rec.updated_ms, ""));
         if target_md.is_file() {
             let local_ms = file_mtime_ms(&target_md);
             if let Ok(local_raw) = fs::read_to_string(&target_md) {
                 if local_raw == rec.skill_md {
                     should_write = false;
-                } else if local_ms > rec.updated_ms && rec.updated_ms > 0 {
-                    should_write = false;
-                    effective_text = local_raw;
+                } else {
+                    let local_body = read_skill_hlc(skills_dir)
+                        .get(&key)
+                        .map(|m| m.body.clone())
+                        .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(local_ms, "local"));
+                    let local_holds = if rec.body_hlc.is_some() {
+                        local_body.cmp_total(&remote_body) != std::cmp::Ordering::Less
+                    } else {
+                        local_ms > rec.updated_ms && rec.updated_ms > 0
+                    };
+                    if local_holds {
+                        should_write = false;
+                        effective_text = local_raw;
+                    }
                 }
             }
         }
@@ -1461,23 +1601,100 @@ pub fn merge_sync_skills(
             continue;
         }
 
-        let want_off = !rec.enabled;
-        if want_off {
-            if off.insert(key) {
+        let remote_en = rec
+            .enabled_hlc
+            .as_ref()
+            .map(crate::sync_clock::Hlc::from)
+            .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(rec.updated_ms, ""));
+        let local_en = read_skill_hlc(skills_dir)
+            .get(&key)
+            .map(|m| m.enabled_hlc.clone())
+            .unwrap_or_default();
+        let apply_enabled = rec.enabled_hlc.is_none()
+            || local_en.is_zero()
+            || remote_en.cmp_total(&local_en) == std::cmp::Ordering::Greater;
+        let mut enabled_changed = false;
+        if apply_enabled {
+            let want_off = !rec.enabled;
+            if want_off {
+                if off.insert(key.clone()) {
+                    off_dirty = true;
+                    enabled_changed = true;
+                }
+            } else if off.remove(&key) {
                 off_dirty = true;
+                enabled_changed = true;
             }
-        } else if off.remove(&key) {
-            off_dirty = true;
+            let mut all = read_skill_hlc(skills_dir);
+            let entry = all.entry(key.clone()).or_default();
+            entry.enabled = rec.enabled;
+            entry.enabled_hlc = remote_en;
+            write_skill_hlc(skills_dir, &all);
         }
-        if should_write {
+        if let Some(helpers) = &rec.helpers
+            && merge_skill_helpers(&target_dir, helpers).is_err()
+        {
+            report.skipped_invalid += 1;
+            continue;
+        }
+        if should_write || enabled_changed {
             report.applied += 1;
         }
+        let _ = enabled_changed;
     }
 
     if off_dirty {
         save_off_set(skills_dir, &off).map_err(|e| format!("save .off: {e}"))?;
     }
     Ok(report)
+}
+
+fn merge_skill_helpers(
+    skill_dir: &Path,
+    helpers: &[crate::hub_sync::SkillHelperFile],
+) -> Result<(), String> {
+    fs::create_dir_all(skill_dir).map_err(|e| e.to_string())?;
+    let mut keep = std::collections::BTreeSet::new();
+    for helper in helpers {
+        let rel = validate_skill_rel_path(&helper.rel_path)?;
+        keep.insert(rel.clone());
+        let dest = skill_dir.join(&rel);
+        if dest
+            .symlink_metadata()
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!("symlink helper `{rel}`"));
+        }
+        if helper.data_b64.is_empty() {
+            continue;
+        }
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(helper.data_b64.trim())
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != helper.size && helper.size > 0 {
+            return Err(format!("helper size mismatch `{rel}`"));
+        }
+        let sha = hex::encode(Sha256::digest(&bytes));
+        if !helper.sha256.is_empty() && sha != helper.sha256 {
+            return Err(format!("helper hash mismatch `{rel}`"));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    }
+    // Manifest present: drop helpers that disappeared remotely.
+    let mut local = Vec::new();
+    collect_helpers(skill_dir, skill_dir, &mut local);
+    for helper in local {
+        if !keep.contains(&helper.rel_path) {
+            let path = skill_dir.join(&helper.rel_path);
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 /// Write a watch-and-learn skill draft under `{skills_dir}/<name>/SKILL.md`.
@@ -2650,6 +2867,7 @@ mod tests {
             updated_ms: 1_791_500_000_000,
             enabled: true,
             archived: false,
+            ..Default::default()
         });
 
         let report = merge_sync_skills(&dir_b, &incoming).unwrap();

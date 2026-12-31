@@ -199,8 +199,7 @@ fn simple_job(name: &str, job: &SliceJob<'_>) -> Result<(), SliceError> {
     Ok(())
 }
 
-const NO_ORIENT: &str =
-    "can't turn models to print better. Leave orienting off, or choose OrcaSlicer in Settings";
+const NO_ORIENT: &str = "requires an explicit placement. Apply Auto-Orient in Print Lab first";
 
 /// Slice `job` with `program` and write the result to `output`, a
 /// `.gcode.3mf`. `dir` is the job's own folder. It holds the models too: a

@@ -84,7 +84,7 @@ describe("the setup shared with Print Lab Chat", () => {
     expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
     const list = screen.getByRole("region", { name: "Changed settings" });
     expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "Infill 10 Less infill prints faster.Undo", "Ironing top The lid shows.Undo", "Supports off Nothing hangs.Undo",
+      "Infill 15 → 10 Less infill prints faster.Undo", "Ironing top The lid shows.Undo", "Supports off Nothing hangs.Undo",
     ]);
     await user.click(slice);
     expect(onSlice.mock.calls[0][0]).toMatchObject({ overrides: { infill: 10, ironing: "top", supports: false } });

@@ -95,6 +95,7 @@ vi.mock("../../api", () => ({
   listDeletedChats: vi.fn(() => Promise.resolve([])),
   chatTabSwitch: api.chatTabSwitch,
   chatTabPin: vi.fn(),
+  chatTabSetSync: vi.fn(),
   chatTabRename: vi.fn(),
   chatTabArchive: vi.fn(),
   chatTabUnarchive: vi.fn(),

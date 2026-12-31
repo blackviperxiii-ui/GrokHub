@@ -31,6 +31,8 @@ const api = vi.hoisted(() => ({
   setAutostart: vi.fn<(on: boolean) => Promise<boolean>>(),
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setPrintCriticalAlerts: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setAlertChime: vi.fn<(on: boolean) => Promise<Shape>>(),
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
@@ -565,6 +567,35 @@ describe("Settings", () => {
     expect(api.setNotifications).toHaveBeenCalledWith(false);
     await waitFor(() => expect(notify).not.toBeChecked());
     expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("Print Lab alerts get two plain switches: the failure bypass starts on, the chime off", async () => {
+    api.setPrintCriticalAlerts.mockResolvedValue(shape({ printCriticalAlerts: false }));
+    api.setAlertChime.mockResolvedValue(shape({ printCriticalAlerts: false, alertChime: true }));
+    render(<Settings caps={{ ...BASICS, printLab: true }} />);
+
+    const bypass = await screen.findByLabelText("Alert me about a failing print even in quiet hours or during a game");
+    const chime = screen.getByLabelText("Play a chime with Print Lab alerts");
+    expect(bypass).toBeChecked();
+    expect(chime).not.toBeChecked();
+
+    await userEvent.click(bypass);
+    expect(api.setPrintCriticalAlerts).toHaveBeenCalledWith(false);
+    await waitFor(() => expect(bypass).not.toBeChecked());
+    await userEvent.click(chime);
+    expect(api.setAlertChime).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(chime).toBeChecked());
+    // One press each: no confirmation, and no form asking for a limit.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("without Print Lab the Print Lab alert switches are not offered", async () => {
+    render(<Settings caps={BASICS} />);
+    await screen.findByLabelText(/Notify me when the agent finishes or is blocked/);
+    expect(screen.queryByLabelText(/failing print/)).toBeNull();
+    expect(screen.queryByLabelText(/chime/)).toBeNull();
   });
 
   it("says why the hotkey couldn't be set and leaves it off", async () => {

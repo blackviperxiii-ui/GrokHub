@@ -459,13 +459,14 @@ impl Conn {
 const RELIST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// List again the tools of each connected server whose `ttlMs` ran out. A
-/// failed re-list keeps the old tools and waits out another `ttlMs`.
-fn relist_expired(slots: &BTreeMap<String, std::sync::Arc<Mutex<SlotInner>>>) {
+/// failed re-list keeps the old tools and waits out another `ttlMs`. With
+/// `local_only`, a server that is not [`on_this_computer`] is not asked.
+fn relist_expired(slots: &BTreeMap<String, std::sync::Arc<Mutex<SlotInner>>>, local_only: bool) {
     let now = std::time::Instant::now();
     for slot in slots.values() {
         let (conn, wait) = {
             let inner = lock_slot(slot);
-            if !inner.list_expired(now) {
+            if !inner.list_expired(now) || (local_only && !on_this_computer(&inner.def.transport)) {
                 continue;
             }
             let Some(conn) = inner.conn.clone() else {
@@ -1353,6 +1354,29 @@ pub(crate) fn schema_tools(native: usize, loaded: &[String]) -> Vec<Value> {
     tools.iter().map(one_schema).collect()
 }
 
+/// The `server__tool` names a model may call with the network down: the
+/// tools of servers that run on this computer. No other server is connected
+/// to for the answer.
+pub(crate) fn local_tool_names() -> Vec<String> {
+    model_tools_from(true)
+        .into_iter()
+        .map(|tool| tool.qualified)
+        .collect()
+}
+
+/// [`schema_tools`] for a turn with the network down: only the tools
+/// [`local_tool_names`] lists.
+pub(crate) fn local_schema_tools(native: usize) -> Vec<Value> {
+    let tools = model_tools_from(true);
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    if tools.len() + native > DEFER_AFTER {
+        return discovery_schemas().to_vec();
+    }
+    tools.iter().map(one_schema).collect()
+}
+
 /// `search_tool` and `use_tool`: how the model reaches an MCP tool it was
 /// not offered in full.
 pub(crate) fn discovery_schemas() -> [Value; 2] {
@@ -1513,6 +1537,9 @@ pub(crate) fn try_dispatch(
         return Some(use_output(&tools, args, stop));
     }
     let rec = tools.into_iter().find(|tool| tool.qualified == name)?;
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, args) {
+        return Some(ToolOutput::err(why));
+    }
     #[cfg(test)]
     if test_snapshot().is_some() {
         if let Some(err) = forced_call_error() {
@@ -1602,6 +1629,7 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
             lines.push(format!("{} — {about}", tool.qualified));
         }
     }
+    rank_mcp_search_hits(&query, &mut lines);
     if lines.is_empty() {
         ToolOutput::ok("No matching MCP tools")
     } else {
@@ -1609,9 +1637,90 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
     }
 }
 
+/// Same preference as [`crate::tools::registry`]'s tool_search: core
+/// page/database tools before calendar cancel writes for a connector query.
+fn rank_mcp_search_hits(query: &str, lines: &mut [String]) {
+    if query.trim().is_empty() {
+        return;
+    }
+    lines.sort_by_key(|line| {
+        let lower = line.to_ascii_lowercase();
+        let name = lower.split_once(' ').map(|(n, _)| n).unwrap_or(&lower);
+        let demote = name.contains("calendar")
+            || name.contains("cancel")
+            || name.contains("-delete")
+            || name.contains("_delete")
+            || name.ends_with("delete")
+            || name.contains("remove-");
+        let prefer = name.contains("fetch")
+            || name.contains("search")
+            || name.contains("query")
+            || name.contains("create-page")
+            || name.contains("update-page")
+            || name.contains("create-database")
+            || name.contains("get-")
+            || name.contains("list-");
+        (u8::from(demote), u8::from(!prefer))
+    });
+}
+
 enum Resolved {
     Known { name: String, read_only: bool },
     Missing(String),
+}
+
+/// Resolved target name and read-only classification for a direct MCP call
+/// (`server__tool`) or a `use_tool` wrapper call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedMcp {
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[cfg(test)]
+type TestClassifyFn = std::sync::Arc<dyn Fn(&str, &str) -> Option<ResolvedMcp> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_CLASSIFY: std::sync::Mutex<Option<TestClassifyFn>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct TestClassifyGuard;
+
+#[cfg(test)]
+impl Drop for TestClassifyGuard {
+    fn drop(&mut self) {
+        *TEST_CLASSIFY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_classifier(
+    f: impl Fn(&str, &str) -> Option<ResolvedMcp> + Send + Sync + 'static,
+) -> TestClassifyGuard {
+    *TEST_CLASSIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
+    TestClassifyGuard
+}
+
+/// Classify a tool call as an MCP call using server metadata, including
+/// `use_tool` wrappers. Returns `None` when the call is not a known MCP tool.
+pub(crate) fn classify_call(name: &str, arguments: &str) -> Option<ResolvedMcp> {
+    #[cfg(test)]
+    if let Some(f) = TEST_CLASSIFY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if let Some(hit) = f(name, arguments) {
+            return Some(hit);
+        }
+    }
+    match resolve(name, arguments)? {
+        Resolved::Known { name, read_only } => Some(ResolvedMcp {
+            target: name,
+            read_only,
+        }),
+        Resolved::Missing(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -1764,6 +1873,9 @@ fn use_output(tools: &[ToolRec], args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         return ToolOutput::err(format!("unknown tool `{name}`"));
     };
     let call_args = normalize_args(args.get("arguments"));
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, &call_args) {
+        return ToolOutput::err(why);
+    }
     #[cfg(test)]
     if test_snapshot().is_some() {
         return ToolOutput::ok(format!("test-call {}", rec.qualified));
@@ -1789,6 +1901,9 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
     if let Some(why) = notion_attach_refusal(&rec.server, &rec.raw, args) {
         return ToolOutput::err(why);
     }
+    if let Some(why) = empty_target_write_refusal(&rec.qualified, &rec.raw, args) {
+        return ToolOutput::err(why);
+    }
     let mut out = call_qualified_inner(rec, args, stop, true);
     if out.failed {
         if let Some(note) = notion_attach_blocker(&rec.server, &rec.raw) {
@@ -1799,6 +1914,62 @@ fn call_qualified(rec: &ToolRec, args: &Value, stop: &dyn Fn() -> bool) -> ToolO
         }
     }
     out
+}
+
+/// Refuse connector write tools called with an empty target list the user
+/// never asked for (e.g. `notion-calendar-cancel-events` with `{"events":[]}`).
+fn empty_target_write_refusal(qualified: &str, raw: &str, args: &Value) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let write_shaped = lower.contains("cancel")
+        || lower.contains("delete")
+        || lower.contains("remove")
+        || lower.contains("update")
+        || lower.contains("create")
+        || lower.contains("write")
+        || lower.contains("send");
+    if !write_shaped {
+        return None;
+    }
+    let obj = args.as_object()?;
+    // Only when every list-shaped target field is empty and nothing else names
+    // a concrete id/url/page — a clear "no target" misuse.
+    let mut saw_empty_list = false;
+    for (key, value) in obj {
+        match value {
+            Value::Array(items) if items.is_empty() => {
+                let k = key.to_ascii_lowercase();
+                if matches!(
+                    k.as_str(),
+                    "events"
+                        | "ids"
+                        | "pages"
+                        | "items"
+                        | "targets"
+                        | "entries"
+                        | "records"
+                        | "files"
+                ) || k.ends_with("_ids")
+                    || k.ends_with("ids")
+                {
+                    saw_empty_list = true;
+                } else {
+                    return None;
+                }
+            }
+            Value::Array(items) if !items.is_empty() => return None,
+            Value::String(s) if !s.trim().is_empty() => return None,
+            Value::Number(_) | Value::Bool(_) => return None,
+            Value::Object(inner) if !inner.is_empty() => return None,
+            _ => {}
+        }
+    }
+    saw_empty_list.then(|| {
+        format!(
+            "`{qualified}` was called with an empty target list. Nothing ran. \
+             Pick the tool that matches what the person asked for, and only \
+             call a write/cancel tool with the concrete ids they named."
+        )
+    })
 }
 
 /// Notion create-attachment needs content, a public HTTPS URL, or an uploaded
@@ -2171,9 +2342,33 @@ pub(crate) fn expire_failed_backoff_for_test() {
     }
 }
 
+/// A server that runs on this computer and so answers with the network
+/// down: a stdio server, or an HTTP one at a loopback address.
+fn on_this_computer(transport: &TransportDef) -> bool {
+    match transport {
+        TransportDef::Stdio { .. } => true,
+        TransportDef::Http { url, .. } => http::http_origin(url).is_some_and(|origin| {
+            let host = origin.split_once("://").map_or("", |(_, host)| host);
+            let host = match host.find(']') {
+                Some(end) if host.starts_with('[') => &host[..=end],
+                _ => host.split(':').next().unwrap_or(host),
+            };
+            crate::route::local_sidecar::is_loopback_host(host)
+        }),
+    }
+}
+
 fn current_tools() -> Vec<ToolRec> {
+    tools_from(false)
+}
+
+/// Every connected tool, first connecting the servers that are not yet.
+/// With `local_only`, only the servers [`on_this_computer`]: no other server
+/// is connected to or waited on, so an offline turn never waits on one.
+fn tools_from(local_only: bool) -> Vec<ToolRec> {
     #[cfg(test)]
-    if let Some(tools) = test_snapshot() {
+    if let Some(mut tools) = test_snapshot() {
+        tools.retain(|tool| !local_only || !test_remote(&tool.server));
         return tools;
     }
     let (slots, workspace) = load_slots();
@@ -2183,6 +2378,9 @@ fn current_tools() -> Vec<ToolRec> {
         .filter(|slot| {
             let mut inner = lock_slot(slot);
             if !inner.def.enabled || inner.conn.is_some() {
+                return false;
+            }
+            if local_only && !on_this_computer(&inner.def.transport) {
                 return false;
             }
             if !inner.tried {
@@ -2224,9 +2422,17 @@ fn current_tools() -> Vec<ToolRec> {
             }
         }
     }
-    relist_expired(&slots);
+    relist_expired(&slots, local_only);
     requalify(&slots);
-    flatten(&slots)
+    let mut tools = flatten(&slots);
+    if local_only {
+        tools.retain(|tool| {
+            slots
+                .get(&tool.server)
+                .is_some_and(|slot| on_this_computer(&lock_slot(slot).def.transport))
+        });
+    }
+    tools
 }
 
 /// The tools a model may find and call: [`current_tools`] without the ones
@@ -2234,8 +2440,12 @@ fn current_tools() -> Vec<ToolRec> {
 /// own MCP App iframe calls, through [`app_call_tool`], and without tools
 /// the Connectors page turned off (`disabledTools` in `mcp.json`).
 fn model_tools() -> Vec<ToolRec> {
+    model_tools_from(false)
+}
+
+fn model_tools_from(local_only: bool) -> Vec<ToolRec> {
     let slots = slots_now();
-    current_tools()
+    tools_from(local_only)
         .into_iter()
         .filter(|tool| apps::model_visible(tool.ui.as_ref()))
         .filter(|tool| {
@@ -2546,6 +2756,37 @@ fn test_snapshot() -> Option<Vec<ToolRec>> {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_REMOTE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A test server reached over the network; the rest count as stdio servers.
+#[cfg(test)]
+fn test_remote(server: &str) -> bool {
+    TEST_REMOTE.with(|slot| slot.borrow().iter().any(|name| name == server))
+}
+
+/// Tests only: until drop, these [`install_test_tools`] servers are reached
+/// over the network.
+#[cfg(test)]
+pub(crate) struct TestRemote(Vec<String>);
+
+#[cfg(test)]
+impl TestRemote {
+    pub(crate) fn set(servers: &[&str]) -> Self {
+        let next = servers.iter().map(|name| (*name).to_string()).collect();
+        Self(TEST_REMOTE.with(|slot| slot.replace(next)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRemote {
+    fn drop(&mut self) {
+        TEST_REMOTE.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
     static FORCE_CALL_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2684,6 +2925,81 @@ mod tests {
             attended,
             desktop: false,
         }
+    }
+
+    #[test]
+    fn a_server_on_this_computer_is_stdio_or_loopback_http() {
+        use super::config::TransportDef;
+        let stdio = TransportDef::Stdio {
+            command: "my-server".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+        };
+        assert!(super::on_this_computer(&stdio));
+        let http = |url: &str, sse: bool| {
+            super::on_this_computer(&TransportDef::Http {
+                url: url.into(),
+                sse,
+            })
+        };
+        for here in [
+            "http://127.0.0.1:8931/mcp",
+            "http://localhost:3000/sse",
+            "http://LOCALHOST/mcp",
+            "http://[::1]:8080/mcp",
+            "https://user@localhost:8443/mcp",
+        ] {
+            assert!(http(here, false), "{here}");
+            assert!(http(here, true), "{here}");
+        }
+        for away in [
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com/sse",
+            // A name that only starts like this computer's.
+            "http://localhost.example.com/mcp",
+            "http://127.0.0.1.example.com/mcp",
+            // This computer's name as another host's sign-in name.
+            "https://localhost@mcp.example.com/mcp",
+            "http://192.168.1.20:8931/mcp",
+            "not a url",
+        ] {
+            assert!(!http(away, false), "{away}");
+            assert!(!http(away, true), "{away}");
+        }
+    }
+
+    #[test]
+    fn an_offline_turn_lists_only_this_computers_tools() {
+        let _tools = install_test_tools(&[
+            ("notion", "notion-search", "Search Notion", true),
+            ("files", "list", "List files", true),
+            ("files", "read", "Read a file", true),
+        ]);
+        // Unmarked test servers run on this computer.
+        assert_eq!(
+            super::local_tool_names(),
+            ["files__list", "files__read", "notion__notion-search"]
+        );
+        let _remote = super::TestRemote::set(&["notion"]);
+        assert_eq!(super::local_tool_names(), ["files__list", "files__read"]);
+        let names: Vec<String> = super::local_schema_tools(14)
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(names, ["files__list", "files__read"]);
+        // The full list is unchanged: every server, for an online turn.
+        let all: Vec<String> = schema_tools(14, &[])
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(all, ["files__list", "files__read", "notion__notion-search"]);
+        let _all_remote = super::TestRemote::set(&["notion", "files"]);
+        assert_eq!(super::local_tool_names(), Vec::<String>::new());
+        assert_eq!(
+            super::local_schema_tools(14),
+            Vec::<serde_json::Value>::new()
+        );
     }
 
     #[test]
@@ -4664,5 +4980,68 @@ mod tests {
             Some(super::NOTION_ATTACH_BLOCKER)
         );
         assert_eq!(super::notion_attach_blocker("github", "create-issue"), None);
+    }
+
+    #[test]
+    fn empty_target_connector_writes_get_a_hint_instead_of_running() {
+        let why = super::empty_target_write_refusal(
+            "notion__notion-calendar-cancel-events",
+            "notion-calendar-cancel-events",
+            &json!({"events": []}),
+        )
+        .expect("refusal");
+        assert!(why.contains("empty target"), "{why}");
+        assert!(why.contains("notion__notion-calendar-cancel-events"), "{why}");
+        assert_eq!(
+            super::empty_target_write_refusal(
+                "notion__notion-calendar-cancel-events",
+                "notion-calendar-cancel-events",
+                &json!({"events": ["evt_1"]}),
+            ),
+            None
+        );
+        assert_eq!(
+            super::empty_target_write_refusal(
+                "notion__notion-fetch",
+                "notion-fetch",
+                &json!({"id": "page"}),
+            ),
+            None
+        );
+        let _guard = install_test_tools(&[(
+            "notion",
+            "notion-calendar-cancel-events",
+            "Cancel calendar events",
+            false,
+        )]);
+        let out = try_dispatch(
+            "notion__notion-calendar-cancel-events",
+            &json!({"events": []}),
+            &|| false,
+        )
+        .expect("dispatched");
+        assert!(out.failed, "{}", out.text);
+        assert!(out.text.contains("empty target"), "{}", out.text);
+    }
+
+    #[test]
+    fn notion_search_ranks_core_tools_above_calendar_cancel() {
+        let mut lines = vec![
+            "notion__notion-calendar-cancel-events — Cancel calendar events".into(),
+            "notion__notion-fetch — Fetch a Notion page".into(),
+            "notion__notion-search — Search Notion".into(),
+            "notion__notion-create-page — Create a page".into(),
+        ];
+        super::rank_mcp_search_hits("notion", &mut lines);
+        assert!(
+            lines[0].contains("fetch")
+                || lines[0].contains("search")
+                || lines[0].contains("create-page"),
+            "core tool first: {lines:?}"
+        );
+        assert!(
+            lines.last().unwrap().contains("calendar-cancel"),
+            "calendar cancel last: {lines:?}"
+        );
     }
 }

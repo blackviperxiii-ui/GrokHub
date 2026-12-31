@@ -1,6 +1,7 @@
 use super::*;
-use crate::amr::{EdgeRel, MemoryEngine, NodeDraft, NodeType, Sensitivity};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::amr::{AmrStore, EdgeRel, MemoryEngine, NodeDraft, NodeType, Sealer, Sensitivity};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 const SECRET: &str = "sk-abcdefghijklmnopqrstuv";
 
@@ -244,6 +245,37 @@ impl Device {
             .collect::<rusqlite::Result<_>>()
             .unwrap()
     }
+
+    fn write_tabs_store(&self, body: &str) {
+        fs::write(self.dir.join(crate::chat_sync_policy::STORE_FILE), body).unwrap();
+    }
+
+    fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
+        let mut tabs = serde_json::Map::new();
+        for id in opted_out {
+            tabs.insert((*id).into(), serde_json::json!({ "syncDisabled": true }));
+        }
+        let body = serde_json::json!({
+            "mainId": main_id,
+            "tabs": tabs,
+            "syncResumeGeneration": 0,
+        });
+        self.write_tabs_store(&serde_json::to_string_pretty(&body).unwrap());
+    }
+
+    fn enable_chat_sync(&self, id: &str, generation: u64) {
+        let path = self.dir.join(crate::chat_sync_policy::STORE_FILE);
+        let mut store: serde_json::Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_else(|| serde_json::json!({ "tabs": {} }));
+        store["syncResumeGeneration"] = serde_json::json!(generation);
+        store["tabs"][id] = serde_json::json!({
+            "syncDisabled": false,
+            "syncResumeGeneration": generation,
+        });
+        fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    }
 }
 
 impl Drop for Device {
@@ -256,6 +288,8 @@ impl Drop for Device {
 /// every page and blob chunk that crossed, and able to drop mid-sync.
 struct Direct<'a> {
     peer: &'a Device,
+    from_id: String,
+    caps: crate::hub_sync::SyncCaps,
     now: u64,
     pulled: Vec<AmrDelta>,
     pushed: Vec<AmrDelta>,
@@ -269,6 +303,11 @@ impl<'a> Direct<'a> {
     fn to(peer: &'a Device, now: u64) -> Self {
         Self {
             peer,
+            from_id: String::new(),
+            caps: crate::hub_sync::SyncCaps {
+                chat_state: true,
+                personal_locations: false,
+            },
             now,
             pulled: Vec::new(),
             pushed: Vec::new(),
@@ -281,17 +320,35 @@ impl<'a> Direct<'a> {
 }
 
 impl PeerLink for Direct<'_> {
+    fn peer_id(&self) -> &str {
+        &self.peer.id
+    }
+
+    fn receiver_caps(&self) -> crate::hub_sync::SyncCaps {
+        crate::app_json::local_sync_caps(&self.peer.dir)
+    }
+
     fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
         if self.fail_after_pulls == Some(self.pulled.len()) {
             return Err(MeshError::Failed("link dropped".into()));
         }
-        let page = export_page(
+        // Puller caps: Direct does not know the local device; advertise chat
+        // state and honor the peer's own personal-locations opt-in only when
+        // the caller set both sides. Tests that need locations opt in on both.
+        let for_peer = if self.from_id.is_empty() {
+            None
+        } else {
+            Some(self.from_id.as_str())
+        };
+        let page = export_page_for(
             &self.peer.store,
             &self.peer.dir,
             since,
             &self.peer.id,
             self.now,
             max_bytes,
+            for_peer,
+            &self.caps,
         )?;
         self.pulled.push(page.delta.clone());
         Ok(PulledPage {
@@ -302,10 +359,53 @@ impl PeerLink for Direct<'_> {
     }
 
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
-        let report = apply_page(&self.peer.store, &self.peer.dir, &page.delta, self.now)?;
+        let mut report = apply_page_from(
+            &self.peer.store,
+            &self.peer.dir,
+            &page.delta,
+            self.now,
+            &self.from_id,
+        )?;
+        finish_expired_snapshot_page(
+            &self.peer.dir,
+            &self.from_id,
+            &page.delta,
+            page.more,
+            self.now,
+            &mut report,
+        )?;
         self.pushed.push(page.delta.clone());
         Ok(PushReceipt {
-            missing_blobs: report.missing_blobs,
+            missing_blobs: report
+                .missing_blobs
+                .into_iter()
+                .map(|sha| {
+                    let (offset, bitmap) = mesh_chat::pending_blob_hashes(&self.peer.dir)
+                        .into_iter()
+                        .find(|h| h == &sha)
+                        .map(|_| {
+                            let len = mesh_chat::partial_blob_len(&self.peer.dir, &sha);
+                            // Prefer bitmap resume when present.
+                            if let Some(manifest) =
+                                crate::mesh_blob_index::load_manifest(&self.peer.dir, &sha)
+                            {
+                                crate::mesh_blob_index::resume_offset(
+                                    &self.peer.dir,
+                                    &sha,
+                                    manifest.total_size,
+                                )
+                            } else {
+                                (len, None)
+                            }
+                        })
+                        .unwrap_or((0, None));
+                    MissingBlob {
+                        sha256: sha,
+                        offset,
+                        bitmap,
+                    }
+                })
+                .collect(),
         })
     }
 
@@ -339,6 +439,7 @@ struct Cursors(BTreeMap<(String, String), PeerCursors>);
 impl Cursors {
     fn sync(&mut self, me: &Device, peer: &Device, now: u64) -> SyncRun {
         let mut link = Direct::to(peer, now);
+        link.from_id = me.id.clone();
         self.sync_over(me, peer, &mut link, PAGE_BYTES).unwrap()
     }
 
@@ -352,6 +453,10 @@ impl Cursors {
         let key = (me.id.clone(), peer.id.clone());
         let mut cursors = self.0.get(&key).copied().unwrap_or_default();
         let mut saved = cursors;
+        if link.from_id.is_empty() {
+            link.from_id = me.id.clone();
+        }
+        link.caps = crate::app_json::local_sync_caps(&me.dir);
         let now = link.now;
         let out = sync_with_peer(
             &me.replica(),
@@ -483,7 +588,7 @@ fn skills_and_prefs_sync_incrementally_with_tombstones() {
     let mut cur = Cursors::default();
     a.write_skill("alpha", "Say alpha.");
     a.write_skill("beta", "Say beta.");
-    a.write_app_json(serde_json::json!({ "theme": "dark", "textSize": 14 }));
+    a.write_app_json(serde_json::json!({ "theme": "dark", "dreamHour": 3 }));
 
     let mut link = Direct::to(&a, now);
     cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
@@ -498,7 +603,7 @@ fn skills_and_prefs_sync_incrementally_with_tombstones() {
     assert_eq!(b.app_json()["theme"], "dark");
     cur.sync(&c, &b, now);
     assert!(c.skill_text("alpha").unwrap().contains("Say alpha."));
-    assert_eq!(c.app_json()["textSize"], 14);
+    assert_eq!(c.app_json()["dreamHour"], 3);
 
     // Nothing changed: nothing is sent.
     let mut link = Direct::to(&a, now);
@@ -509,7 +614,7 @@ fn skills_and_prefs_sync_incrementally_with_tombstones() {
     // One edited skill and one pref: only they are sent.
     std::thread::sleep(std::time::Duration::from_millis(20));
     a.write_skill("alpha", "Say alpha twice.");
-    a.write_app_json(serde_json::json!({ "theme": "light", "textSize": 14 }));
+    a.write_app_json(serde_json::json!({ "theme": "light", "dreamHour": 3 }));
     let mut link = Direct::to(&a, now);
     cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
     let sent: Vec<&str> = link.pulled[0]
@@ -1057,4 +1162,1762 @@ fn chat_pagination_across_small_pages_and_quiet_sync_no_echo() {
     let legacy = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
     assert!(legacy.delta.chats.is_empty());
     assert!(legacy.delta.attachments.is_empty());
+}
+
+#[test]
+fn main_chats_never_sync_in_either_direction() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.set_main_and_opt_out("shell-main-aaaa", &[]);
+    b.set_main_and_opt_out("shell-main-bbbb", &[]);
+    a.write_chat(
+        "shell-main-aaaa",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("main a private", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-main",
+        "Legacy Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("legacy main a", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-regular-a",
+        "Shared A",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("hello from a", "hi", 1200)],
+    );
+    b.write_chat(
+        "shell-main-bbbb",
+        "Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("main b private", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-main",
+        "Legacy Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("legacy main b", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-regular-b",
+        "Shared B",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("hello from b", "hi", 1200)],
+    );
+
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    let wire = serde_json::to_string(&link.pulled).unwrap();
+    assert!(!wire.contains("shell-main-aaaa"));
+    assert!(!wire.contains("main a private"));
+    assert!(!wire.contains("legacy main a"));
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular-a").exists());
+    assert!(!mesh_chat::session_path(&b.dir, "shell-main-aaaa").exists());
+    assert!(mesh_chat::session_path(&a.dir, "shell-main-aaaa").exists());
+
+    let mut rev = Direct::to(&b, now + 10);
+    cur.sync_over(&a, &b, &mut rev, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&a.dir, "shell-regular-b").exists());
+    assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
+
+    // Old-peer payload delivered directly to apply_page is still filtered.
+    let mut page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
+        id: "shell-main-oldpeer".into(),
+        header: Some(crate::hub_sync::ChatSyncHeader {
+            id: "shell-main-oldpeer".into(),
+            title: "Main".into(),
+            created: 1,
+            model: String::new(),
+            renamed: true,
+            title_updated_ms: 1,
+            forked_from: String::new(),
+        }),
+        messages: vec![],
+        updated_ms: now,
+        deleted: false,
+        deleted_at_ms: 0,
+    });
+    apply_page(&b.store, &b.dir, &page.delta, now).unwrap();
+    assert!(!mesh_chat::session_path(&b.dir, "shell-main-oldpeer").exists());
+}
+
+#[test]
+fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
+    let now = crate::now_ms();
+    let (a, b, c) = (Device::new("a"), Device::new("b"), Device::new("c"));
+    a.set_main_and_opt_out("shell-main-a", &["shell-paused"]);
+    b.set_main_and_opt_out("shell-main-b", &[]);
+    c.set_main_and_opt_out("shell-main-c", &[]);
+    a.write_chat(
+        "shell-paused",
+        "Paused",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("paused body", "ok", 1100)],
+    );
+    a.write_attach("shell-paused", "secret.bin", b"paused-bytes");
+    a.write_chat(
+        "shell-live",
+        "Live",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("live body", "ok", 1100)],
+    );
+    a.write_attach("shell-live", "ok.txt", b"live-bytes");
+
+    let mut ab = Cursors::default();
+    let mut link_ab = Direct::to(&a, now);
+    ab.sync_over(&b, &a, &mut link_ab, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
+    assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
+    assert!(b.read_attach("shell-paused", "secret.bin").is_none());
+    assert_eq!(
+        b.read_attach("shell-live", "ok.txt").unwrap(),
+        b"live-bytes"
+    );
+
+    // Three-device relay: B must not forward the excluded chat to C.
+    let mut bc = Cursors::default();
+    let mut link_bc = Direct::to(&b, now + 10);
+    bc.sync_over(&c, &b, &mut link_bc, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&c.dir, "shell-live").exists());
+    assert!(!mesh_chat::session_path(&c.dir, "shell-paused").exists());
+
+    // Incoming tombstone for the paused chat does not alter the local copy.
+    let tomb = crate::hub_sync::AmrDelta {
+        version: 1,
+        source_device_id: "peer".into(),
+        since_cursor: 0,
+        next_cursor: 1,
+        nodes: vec![],
+        edges: vec![],
+        skills: vec![],
+        prefs: vec![],
+        chats: vec![crate::hub_sync::ChatSyncRecord {
+            id: "shell-paused".into(),
+            header: None,
+            messages: vec![],
+            updated_ms: now + 50,
+            deleted: true,
+            deleted_at_ms: now + 50,
+        }],
+        attachments: vec![],
+        ..Default::default()
+    };
+    apply_page(&a.store, &a.dir, &tomb, now + 50).unwrap();
+    assert!(mesh_chat::session_path(&a.dir, "shell-paused").exists());
+    assert_eq!(a.read_chat_texts("shell-paused")[0], "paused body");
+}
+
+#[test]
+fn excluding_previously_synced_chat_creates_no_tombstones() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Simulate a Main copy that landed before this policy existed.
+    a.write_chat(
+        "shell-main-old",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("was synced", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-main-old",
+        "Main",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("was synced", "ok", 1100)],
+    );
+    a.write_chat(
+        "shell-regular",
+        "Regular",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("keep me", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular").exists());
+
+    // Seed an old item log entry for Main, then exclude both chats.
+    {
+        let mut log = read_item_log(&a.dir).unwrap();
+        bump_item(
+            &mut log,
+            &ItemKind::Chat.key("shell-main-old"),
+            "old".into(),
+            None,
+        );
+        write_item_log(&a.dir, &log).unwrap();
+    }
+    a.set_main_and_opt_out("shell-main-old", &["shell-regular"]);
+    let mut after = Direct::to(&a, now + 10);
+    cur.sync_over(&b, &a, &mut after, PAGE_BYTES).unwrap();
+    let wire = serde_json::to_string(&after.pulled).unwrap();
+    assert!(
+        !after.pulled.iter().any(|d| {
+            d.chats
+                .iter()
+                .any(|c| (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted)
+        }),
+        "exclusion must not emit deletion tombstones: {wire}"
+    );
+    assert!(mesh_chat::session_path(&a.dir, "shell-main-old").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-main-old").exists());
+    assert!(mesh_chat::session_path(&a.dir, "shell-regular").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-regular").exists());
+
+    // Pagination still progresses past excluded log entries with a tiny budget.
+    let page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 20,
+        MIN_PAGE_BYTES,
+    )
+    .unwrap();
+    assert!(page.next.items > 0 || page.delta.is_empty() || !page.more);
+}
+
+#[test]
+fn reenabled_chat_syncs_missed_changes_both_ways() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.set_main_and_opt_out("shell-main-a", &["shell-resume"]);
+    b.set_main_and_opt_out("shell-main-b", &["shell-resume"]);
+    a.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("base a", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("base b", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert_eq!(
+        b.read_chat_texts("shell-resume"),
+        vec!["base b".to_string(), "ok".to_string()]
+    );
+
+    a.append_chat_turn("shell-resume", "missed a", "ans a", 2000);
+    a.write_attach("shell-resume", "a.bin", b"attach-a");
+    b.append_chat_turn("shell-resume", "missed b", "ans b", 2100);
+    b.write_attach("shell-resume", "b.bin", b"attach-b");
+
+    a.enable_chat_sync("shell-resume", 1);
+    b.enable_chat_sync("shell-resume", 1);
+    let mut resume = Direct::to(&a, now + 10);
+    cur.sync_over(&b, &a, &mut resume, PAGE_BYTES).unwrap();
+    let mut resume2 = Direct::to(&b, now + 20);
+    cur.sync_over(&a, &b, &mut resume2, PAGE_BYTES).unwrap();
+
+    let a_texts = a.read_chat_texts("shell-resume");
+    let b_texts = b.read_chat_texts("shell-resume");
+    assert!(a_texts.iter().any(|t| t == "missed b"), "{a_texts:?}");
+    assert!(b_texts.iter().any(|t| t == "missed a"), "{b_texts:?}");
+    assert_eq!(a.read_attach("shell-resume", "b.bin").unwrap(), b"attach-b");
+    assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
+
+    let before = read_item_log(&a.dir).unwrap().cursor;
+    refresh_items(&a.dir, now + 30).unwrap();
+    let after = read_item_log(&a.dir).unwrap().cursor;
+    assert_eq!(before, after, "quiet refresh must not re-bump resume");
+}
+
+#[test]
+fn excluded_attachment_blobs_are_not_served_or_written() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.set_main_and_opt_out("shell-main-a", &["shell-excluded"]);
+    a.write_chat(
+        "shell-excluded",
+        "Excluded",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("x", "y", 1100)],
+    );
+    a.write_chat(
+        "shell-allowed",
+        "Allowed",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("x", "y", 1100)],
+    );
+    let unique = b"unique-excluded-bytes-only";
+    let shared = b"shared-bytes-for-both";
+    a.write_attach("shell-excluded", "only.bin", unique);
+    a.write_attach("shell-excluded", "shared.bin", shared);
+    a.write_attach("shell-allowed", "shared.bin", shared);
+    let unique_sha = mesh_chat::sha256_bytes(unique);
+    let shared_sha = mesh_chat::sha256_bytes(shared);
+
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+            .unwrap()
+            .is_some()
+    );
+
+    mesh_chat::add_pending_attachment(
+        &a.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-excluded".into(),
+            name: "pending.bin".into(),
+            sha256: unique_sha.clone(),
+            size: unique.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+    mesh_chat::add_pending_attachment(
+        &a.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-allowed".into(),
+            name: "pending.bin".into(),
+            sha256: unique_sha.clone(),
+            size: unique.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+    // Excluded pending is ignored; allowed still listed.
+    let hashes = mesh_chat::pending_blob_hashes(&a.dir);
+    assert_eq!(hashes, vec![unique_sha.clone()]);
+}
+
+#[test]
+fn regular_chat_titled_main_and_legacy_store_still_sync() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Legacy store JSON without new fields.
+    a.write_tabs_store(r#"{"tabs":{}}"#);
+    a.write_chat(
+        "shell-named-main",
+        "Main",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("titled main still syncs", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    assert!(mesh_chat::session_path(&b.dir, "shell-named-main").exists());
+    assert_eq!(
+        b.read_chat_texts("shell-named-main")[0],
+        "titled main still syncs"
+    );
+}
+
+#[test]
+fn sync_blob_fsync_once_on_finalize() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-fsync",
+        "Fsync",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "there", 1100)],
+    );
+    let payload = vec![7u8; mesh_chat::BLOB_CHUNK_BYTES + 50];
+    a.write_attach("shell-fsync", "chunk.bin", &payload);
+    let sha = mesh_chat::sha256_bytes(&payload);
+
+    let b = Device::new("b");
+    mesh_chat::add_pending_attachment(
+        &b.dir,
+        &crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-fsync".into(),
+            name: "chunk.bin".into(),
+            sha256: sha.clone(),
+            size: payload.len() as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        },
+    )
+    .unwrap();
+
+    crate::mesh_blob_index::reset_blob_io_counters();
+    let chunk0 = mesh_chat::read_local_blob_chunk(&a.dir, &sha, 0, mesh_chat::BLOB_CHUNK_BYTES)
+        .unwrap()
+        .unwrap();
+    let (done0, _) = apply_blob_chunk(&b.dir, &chunk0).unwrap();
+    assert!(!done0);
+    assert_eq!(
+        crate::mesh_blob_index::blob_fsyncs(),
+        0,
+        "no fsync until finalize"
+    );
+
+    let chunk1 = mesh_chat::read_local_blob_chunk(
+        &a.dir,
+        &sha,
+        mesh_chat::BLOB_CHUNK_BYTES as u64,
+        mesh_chat::BLOB_CHUNK_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    let (done1, written) = apply_blob_chunk(&b.dir, &chunk1).unwrap();
+    assert!(done1);
+    assert_eq!(written, 1);
+    assert_eq!(
+        crate::mesh_blob_index::blob_fsyncs(),
+        1,
+        "exactly one fsync on finalize"
+    );
+    assert_eq!(b.read_attach("shell-fsync", "chunk.bin").unwrap(), payload);
+}
+
+#[test]
+fn sync_lazy_blob_downloads_on_open() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-lazy",
+        "Lazy",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("attach later", "ok", 1100)],
+    );
+    // Larger than 1 MiB auto-pull threshold but under 8 MiB cap.
+    let big = vec![3u8; (crate::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES as usize) + 64];
+    a.write_attach("shell-lazy", "big.bin", &big);
+    let sha = mesh_chat::sha256_bytes(&big);
+
+    let b = Device::new("b");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    // Metadata present; bytes deferred.
+    assert!(mesh_chat::session_path(&b.dir, "shell-lazy").exists());
+    assert!(b.read_attach("shell-lazy", "big.bin").is_none());
+    assert!(mesh_chat::lazy_blob_waiting(&b.dir, &sha));
+    assert!(
+        !mesh_chat::pending_blob_hashes(&b.dir).contains(&sha),
+        "auto pull skips lazy blobs"
+    );
+
+    assert_eq!(
+        mesh_chat::ensure_attachment_bytes(&b.dir, "shell-lazy", "big.bin", true).unwrap(),
+        mesh_chat::BlobFetchStatus::Pulling
+    );
+    assert!(mesh_chat::pending_blob_hashes_filtered(&b.dir, false).contains(&sha));
+    cur.sync(&b, &a, now);
+    assert_eq!(b.read_attach("shell-lazy", "big.bin").unwrap(), big);
+}
+
+#[test]
+fn sync_lazy_blob_sync_now_includes_deferred_without_prior_request() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    a.write_chat(
+        "shell-lazy-now",
+        "Lazy now",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "ok", 1100)],
+    );
+    let big = vec![7u8; (crate::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES as usize) + 32];
+    a.write_attach("shell-lazy-now", "now.bin", &big);
+    let b = Device::new("b");
+    let mut cur = Cursors::default();
+    // Background-style pass: metadata only.
+    cur.sync(&b, &a, now);
+    assert!(b.read_attach("shell-lazy-now", "now.bin").is_none());
+
+    // Sync now: include_lazy pulls without request_blob_download.
+    let key = (b.id.clone(), a.id.clone());
+    let mut cursors = cur.0.get(&key).copied().unwrap_or_default();
+    let mut link = Direct::to(&a, now);
+    sync_with_peer_opts(
+        &b.replica(),
+        &mut link,
+        &mut cursors,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+        true,
+    )
+    .unwrap();
+    assert_eq!(b.read_attach("shell-lazy-now", "now.bin").unwrap(), big);
+}
+
+#[test]
+fn sync_blob_push_resumes_from_receiver_offset() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let mut cur = Cursors::default();
+    a.write_chat(
+        "shell-resume",
+        "Resume",
+        1000,
+        "/home/user/a",
+        false,
+        0,
+        &[("x", "y", 1100)],
+    );
+    let payload = vec![5u8; mesh_chat::BLOB_CHUNK_BYTES + 80];
+    a.write_attach("shell-resume", "r.bin", &payload);
+    let sha = mesh_chat::sha256_bytes(&payload);
+
+    // First sync: transfer metadata + start blob, then drop mid-blob.
+    let mut link = Direct::to(&a, now);
+    link.fail_after_blob_pulls = Some(1);
+    let _ = cur.sync_over(&b, &a, &mut link, PAGE_BYTES);
+    let partial = mesh_chat::partial_blob_len(&b.dir, &sha);
+    assert!(partial > 0 && partial < payload.len() as u64);
+
+    // Resume completes from receiver offset.
+    cur.sync(&b, &a, now);
+    assert_eq!(b.read_attach("shell-resume", "r.bin").unwrap(), payload);
+}
+
+#[test]
+fn sync_pass_single_amr_backup_and_single_fts_update() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    // Seed enough AMR + chat pages that a sync crosses multiple apply_page calls.
+    for i in 0..12 {
+        a.remember(
+            &format!("fact-backup-{i}"),
+            &format!("memory row {i} with enough text"),
+            "2026-12-01T00:00:00Z",
+        );
+    }
+    for i in 0..8 {
+        a.write_chat(
+            &format!("shell-page-{i}"),
+            &format!("Page {i}"),
+            1000 + i as u64,
+            "/home/user/a",
+            false,
+            0,
+            &[(
+                &format!("turn {i}"),
+                &format!("body for search index {i}"),
+                1100 + i as u64,
+            )],
+        );
+    }
+    // Priming sync so B has state (future merges create backups).
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    for i in 12..24 {
+        a.remember(
+            &format!("fact-backup-{i}"),
+            &format!("second wave {i}"),
+            "2026-12-01T01:00:00Z",
+        );
+    }
+    for i in 0..8 {
+        a.append_chat_turn(
+            &format!("shell-page-{i}"),
+            &format!("more {i}"),
+            &format!("extra searchable {i}"),
+            2000 + i as u64,
+        );
+    }
+
+    crate::mesh_sync_pass::reset_pass_counters();
+    let mut link = Direct::to(&a, now);
+    // Tiny pages force many pull iterations within one sync_with_peer.
+    cur.sync_over(&b, &a, &mut link, 4 * 1024).unwrap();
+    assert!(
+        crate::mesh_sync_pass::amr_backup_count() <= 1,
+        "at most one AMR backup per pass, got {}",
+        crate::mesh_sync_pass::amr_backup_count()
+    );
+    assert!(
+        crate::mesh_sync_pass::fts_update_count() <= 1,
+        "at most one FTS update per pass, got {}",
+        crate::mesh_sync_pass::fts_update_count()
+    );
+}
+struct LockSealer {
+    locked: AtomicBool,
+}
+
+impl Sealer for LockSealer {
+    fn seal(&self, aad: &str, plain: &str) -> Result<String, String> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err("locked".into());
+        }
+        Ok(format!("t:{}:{}", hex::encode(aad), hex::encode(plain)))
+    }
+    fn open(&self, aad: &str, sealed: &str) -> Result<String, String> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err("locked".into());
+        }
+        let rest = sealed
+            .strip_prefix(&format!("t:{}:", hex::encode(aad)))
+            .ok_or_else(|| "bad".to_string())?;
+        String::from_utf8(hex::decode(rest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+}
+
+impl Device {
+    fn attach_sealer(&mut self, sealer: Arc<LockSealer>) {
+        self.store = AmrStore::at(self.dir.join("amr")).with_sealer(sealer);
+        self.store.init().unwrap();
+    }
+
+    fn remember_personal(&self, id: &str, body: &str) {
+        let draft = NodeDraft {
+            id: id.into(),
+            node_type: NodeType::Fact,
+            created: "2026-12-01T00:00:00Z".into(),
+            updated: "2026-12-20T00:00:00Z".into(),
+            source: "user".into(),
+            confidence: 0.9,
+            tags: vec!["mesh".into()],
+            body: body.into(),
+            sensitivity: Sensitivity::Personal,
+            consent_ref: String::new(),
+        };
+        MemoryEngine::remember(&self.store, &draft).unwrap();
+    }
+}
+
+fn item_gone_at(dir: &std::path::Path, key: &str) -> Option<u64> {
+    crate::mesh_item_log::read_item_log(dir)
+        .ok()?
+        .items
+        .get(key)
+        .and_then(|m| m.gone_at_ms)
+}
+
+fn load_item_log(dir: &std::path::Path) -> ItemLog {
+    let stored = crate::mesh_item_log::read_item_log(dir).unwrap();
+    ItemLog {
+        cursor: stored.cursor,
+        items: stored
+            .items
+            .into_iter()
+            .map(|(k, m)| {
+                (
+                    k,
+                    ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest,
+                        gone_at_ms: m.gone_at_ms,
+                        origin_node: m.origin_node,
+                        origin_rev: m.origin_rev,
+                        held_by: m.held_by,
+                        gone_hlc: m.gone_hlc,
+                        edit_hlc: m.edit_hlc,
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: stored.applied_sync_resume_generation,
+        applied_chat_resume_generations: stored.applied_chat_resume_generations,
+    }
+}
+
+fn save_item_log(dir: &std::path::Path, log: &ItemLog) {
+    let converted = crate::mesh_item_log::ItemLog {
+        cursor: log.cursor,
+        items: log
+            .items
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    crate::mesh_item_log::ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest.clone(),
+                        gone_at_ms: m.gone_at_ms,
+                        origin_node: m.origin_node.clone(),
+                        origin_rev: m.origin_rev,
+                        held_by: m.held_by.clone(),
+                        gone_hlc: m.gone_hlc.clone(),
+                        edit_hlc: m.edit_hlc.clone(),
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: log.applied_sync_resume_generation,
+        applied_chat_resume_generations: log.applied_chat_resume_generations.clone(),
+    };
+    crate::mesh_item_log::write_item_log(dir, &converted).unwrap();
+}
+
+#[test]
+fn sync_sealed_amr_deferred_until_unlock() {
+    let now = crate::now_ms();
+    let mut a = Device::new("a");
+    let sealer = Arc::new(LockSealer {
+        locked: AtomicBool::new(false),
+    });
+    a.attach_sealer(sealer.clone());
+    a.remember("fact-plain", "plain note\n", "2026-12-20T00:00:00Z");
+    a.remember_personal("fact-secret", "private harbor\n");
+    sealer.locked.store(true, Ordering::SeqCst);
+    let page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    let ids: Vec<&str> = page.delta.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"fact-plain"), "{ids:?}");
+    assert!(!ids.contains(&"fact-secret"), "{ids:?}");
+    let mut b = Device::new("b");
+    b.attach_sealer(sealer.clone());
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.node_ids().contains(&"fact-plain".into()));
+    assert!(!b.body_of("fact-secret").contains("private harbor"));
+    assert!(a.store.has_sealed_deferred());
+    sealer.locked.store(false, Ordering::SeqCst);
+    cur.sync(&b, &a, now + 1);
+    assert!(
+        b.body_of("fact-secret").contains("private harbor"),
+        "sealed node exports after unlock"
+    );
+    assert!(!a.store.has_sealed_deferred());
+    assert_eq!(
+        crate::sync_clock::SEALED_LOCKED_STATUS,
+        "Private memory locked — some memory will sync after unlock"
+    );
+}
+
+#[test]
+fn sync_no_echo_to_origin_peer_but_relays_to_third_peer() {
+    let now = crate::now_ms();
+    let (a, b, c) = (Device::new("a"), Device::new("b"), Device::new("c"));
+    let mut cur = Cursors::default();
+    a.write_skill("alpha", "Say alpha.");
+    a.remember("fact-from-a", "from a\n", "2026-12-20T00:00:00Z");
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").unwrap().contains("Say alpha."));
+    let mut back = Direct::to(&a, now);
+    back.from_id = b.id.clone();
+    back.caps = crate::app_json::local_sync_caps(&b.dir);
+    let run = cur.sync_over(&b, &a, &mut back, PAGE_BYTES).unwrap();
+    let echoed = back.pushed.iter().any(|d| {
+        d.skills.iter().any(|s| s.name == "alpha") || d.nodes.iter().any(|n| n.id == "fact-from-a")
+    });
+    assert!(
+        !echoed,
+        "B must not echo A's items back to A: {:?}",
+        back.pushed
+    );
+    let _ = run;
+    cur.sync(&c, &b, now);
+    assert!(c.skill_text("alpha").unwrap().contains("Say alpha."));
+    assert_eq!(c.node_ids(), vec!["fact-from-a"]);
+}
+
+#[test]
+fn sync_blob_failure_does_not_block_outbound_push() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    b.write_chat(
+        "shell-blob",
+        "Blob chat",
+        now,
+        "/home/user/b",
+        false,
+        0,
+        &[("see file", "ok", now + 1)],
+    );
+    let bytes = b"blob-bytes-unique";
+    b.write_attach("shell-blob", "note.bin", bytes);
+    let mut cur = Cursors::default();
+    let mut link = Direct::to(&b, now);
+    link.fail_after_blob_pulls = Some(0);
+    let run = cur.sync_over(&a, &b, &mut link, PAGE_BYTES);
+    assert!(
+        b.skill_text("alpha").unwrap().contains("Say alpha."),
+        "outbound skill push still runs after blob failure"
+    );
+    assert!(run.is_err() || run.as_ref().unwrap().pages_pushed >= 1);
+    let pending = mesh_chat::pending_blob_hashes(&a.dir);
+    assert!(
+        !pending.is_empty() || a.read_attach("shell-blob", "note.bin").is_none(),
+        "failed blob stays pending, never marked complete"
+    );
+}
+
+#[test]
+fn sync_device_local_prefs_and_model_ignored_both_directions() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_app_json(serde_json::json!({
+        "theme": "dark",
+        "textSize": 18,
+        "dream_model": "local-a",
+        "notifications": true
+    }));
+    b.write_app_json(serde_json::json!({
+        "theme": "light",
+        "textSize": 12,
+        "dream_model": "local-b"
+    }));
+    a.write_chat(
+        "shell-m",
+        "Trip",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "yo", now)],
+    );
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert_eq!(b.app_json()["theme"], "dark");
+    assert_eq!(b.app_json()["textSize"], 12);
+    assert_eq!(b.app_json()["dream_model"], "local-b");
+    let raw = fs::read_to_string(mesh_chat::session_path(&b.dir, "shell-m")).unwrap();
+    let head: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    assert_ne!(head["model"], "grok-4.7");
+    cur.sync(&a, &b, now);
+    assert_eq!(a.app_json()["textSize"], 18);
+    assert_eq!(a.app_json()["dream_model"], "local-a");
+}
+
+#[test]
+fn sync_personal_locations_requires_opt_in() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_app_json(serde_json::json!({
+        "personalLocations": [{"name": "Pier"}],
+        "syncPersonalLocations": true
+    }));
+    b.write_app_json(serde_json::json!({ "theme": "dark" }));
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.app_json().get("personalLocations").is_none());
+    b.write_app_json(serde_json::json!({
+        "theme": "dark",
+        "syncPersonalLocations": true
+    }));
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert_eq!(b.app_json()["personalLocations"][0]["name"], "Pier");
+}
+
+#[test]
+fn sync_personal_locations_late_opt_in_delivers_with_preserved_cursors() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_app_json(serde_json::json!({
+        "theme": "dark",
+        "personalLocations": [{"name": "Harbor"}],
+        "syncPersonalLocations": true
+    }));
+    a.write_skill("alpha", "Say alpha.");
+    b.write_app_json(serde_json::json!({ "theme": "light" }));
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(
+        b.skill_text("alpha").unwrap().contains("Say alpha."),
+        "skills still sync while locations are withheld"
+    );
+    assert!(
+        b.app_json().get("personalLocations").is_none(),
+        "locations withheld while B has not opted in"
+    );
+    let pushed_before = cur.0.get(&(a.id.clone(), b.id.clone())).copied();
+    let pulled_before = cur.0.get(&(b.id.clone(), a.id.clone())).copied();
+    assert!(pushed_before.is_some() || pulled_before.is_some());
+    // Opt in on B without resetting cursors — previously withheld locations
+    // must still arrive.
+    b.write_app_json(serde_json::json!({
+        "theme": "light",
+        "syncPersonalLocations": true
+    }));
+    cur.sync(&b, &a, now + 1);
+    assert_eq!(
+        b.app_json()["personalLocations"][0]["name"],
+        "Harbor",
+        "late opt-in must deliver locations without a cursor reset"
+    );
+}
+
+#[test]
+fn sync_sanitize_windows_unc_linux_macos_paths_preserves_urls_and_local_copy() {
+    let cfg = std::env::temp_dir().join(format!("sanitize-{}", std::process::id()));
+    fs::create_dir_all(&cfg).unwrap();
+    let input = concat!(
+        "see https://example.test/docs and ",
+        r"C:\Users\user\secret.txt ",
+        r"\\fileserver\share\a.txt ",
+        "/home/user/notes.md ",
+        "/Users/user/notes.md ",
+        "/Volumes/Disk/notes.md ",
+        "file:///home/user/x ",
+        "sessions/shell-1/attach/local.txt ",
+        "tok mesh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    let out = mesh_chat::sanitize_sync_text(input, &cfg);
+    assert!(out.contains("https://example.test/docs"), "{out}");
+    assert!(out.contains("sessions/shell-1/attach/local.txt"), "{out}");
+    assert!(!out.contains(r"C:\Users\user"), "{out}");
+    assert!(!out.contains(r"\\fileserver"), "{out}");
+    assert!(!out.contains("/home/user/notes.md"), "{out}");
+    assert!(!out.contains("/Users/user/notes.md"), "{out}");
+    assert!(!out.contains("/Volumes/Disk"), "{out}");
+    assert!(!out.contains("file:///home/user"), "{out}");
+    assert!(!out.contains("mesh_aaaaaaaa"), "{out}");
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn sync_offline_pref_edit_keeps_original_edit_time() {
+    let a = Device::new("a");
+    crate::app_json::edit(&a.dir, |map| {
+        map.insert("theme".into(), serde_json::json!("dark"));
+    })
+    .unwrap();
+    let first = crate::app_json::export_safe_app_prefs(&a.dir, 1_000).unwrap();
+    let theme = first.iter().find(|e| e.key == "theme").unwrap();
+    let stamped = theme.updated_ms;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let later = crate::app_json::export_safe_app_prefs(&a.dir, crate::now_ms()).unwrap();
+    let theme2 = later.iter().find(|e| e.key == "theme").unwrap();
+    assert_eq!(theme2.updated_ms, stamped);
+}
+
+#[test]
+fn sync_pref_delete_propagates_tombstone() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    crate::app_json::edit(&a.dir, |map| {
+        map.insert("theme".into(), serde_json::json!("dark"));
+    })
+    .unwrap();
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert_eq!(b.app_json()["theme"], "dark");
+    crate::app_json::edit(&a.dir, |map| {
+        map.remove("theme");
+    })
+    .unwrap();
+    cur.sync(&b, &a, now + 5);
+    assert!(b.app_json().get("theme").is_none());
+}
+
+#[test]
+fn sync_skill_enabled_has_independent_hlc() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").is_some());
+    fs::write(a.dir.join("skills").join(".off"), "alpha\n").unwrap();
+    cur.sync(&b, &a, now + 2);
+    let off = fs::read_to_string(b.dir.join("skills").join(".off")).unwrap_or_default();
+    assert!(off.contains("alpha"), "{off}");
+    assert!(b.skill_text("alpha").unwrap().contains("Say alpha."));
+}
+
+#[test]
+fn sync_skill_helper_files_add_update_delete() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    let helper = a.dir.join("skills/alpha/note.txt");
+    fs::write(&helper, b"one").unwrap();
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert_eq!(
+        fs::read_to_string(b.dir.join("skills/alpha/note.txt")).unwrap(),
+        "one"
+    );
+    fs::write(&helper, b"two").unwrap();
+    cur.sync(&b, &a, now + 2);
+    assert_eq!(
+        fs::read_to_string(b.dir.join("skills/alpha/note.txt")).unwrap(),
+        "two"
+    );
+    fs::remove_file(&helper).unwrap();
+    cur.sync(&b, &a, now + 3);
+    assert!(!b.dir.join("skills/alpha/note.txt").exists());
+}
+
+#[test]
+fn sync_skill_bundle_rejects_bad_paths() {
+    let dir = Device::new("a");
+    dir.write_skill("alpha", "Say alpha.");
+    let rec = crate::hub_sync::SkillSyncRecord {
+        name: "alpha".into(),
+        skill_md: dir.skill_text("alpha").unwrap(),
+        updated_ms: 1,
+        enabled: true,
+        helpers: Some(vec![crate::hub_sync::SkillHelperFile {
+            rel_path: "../escape.txt".into(),
+            size: 1,
+            sha256: String::new(),
+            data_b64: "YQ==".into(),
+        }]),
+        ..Default::default()
+    };
+    let report = crate::skill::merge_sync_skills(&dir.dir.join("skills"), &[rec]).unwrap();
+    assert!(report.skipped_invalid >= 1);
+    assert!(!dir.dir.join("escape.txt").exists());
+    let rec2 = crate::hub_sync::SkillSyncRecord {
+        name: "alpha".into(),
+        skill_md: dir.skill_text("alpha").unwrap(),
+        updated_ms: 2,
+        enabled: true,
+        helpers: Some(vec![crate::hub_sync::SkillHelperFile {
+            rel_path: "/var/abs.txt".into(),
+            size: 1,
+            sha256: String::new(),
+            data_b64: "YQ==".into(),
+        }]),
+        ..Default::default()
+    };
+    let report = crate::skill::merge_sync_skills(&dir.dir.join("skills"), &[rec2]).unwrap();
+    assert!(report.skipped_invalid >= 1);
+}
+
+#[test]
+fn sync_skill_archive_preserves_original_tombstone() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("beta", "Say beta.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    fs::remove_dir_all(a.dir.join("skills/beta")).unwrap();
+    let later = now + 50;
+    let mut link = Direct::to(&a, later);
+    cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
+    let tomb_ms = link.pulled[0]
+        .skills
+        .iter()
+        .find(|s| s.name == "beta")
+        .map(|s| s.updated_ms)
+        .unwrap();
+    let gone = item_gone_at(&b.dir, "skill:beta").unwrap();
+    assert_eq!(gone, tomb_ms);
+    assert!(tomb_ms <= later);
+}
+
+#[test]
+fn sync_causal_delete_beats_skewed_clock() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-c",
+        "Causal",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("old", "body", now)],
+    );
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    let skew = now + 86_400_000;
+    b.append_chat_turn("shell-c", "future edit", "ok", skew);
+    fs::remove_file(mesh_chat::session_path(&a.dir, "shell-c")).unwrap();
+    let tomb = crate::hub_sync::AmrDelta {
+        version: 1,
+        source_device_id: "a".into(),
+        since_cursor: 0,
+        next_cursor: 1,
+        chats: vec![crate::hub_sync::ChatSyncRecord {
+            id: "shell-c".into(),
+            header: None,
+            messages: vec![],
+            updated_ms: now + 10,
+            deleted: true,
+            deleted_at_ms: now + 10,
+        }],
+        ..Default::default()
+    };
+    apply_page(&b.store, &b.dir, &tomb, now + 10).unwrap();
+    assert!(!mesh_chat::session_path(&b.dir, "shell-c").exists());
+}
+
+#[test]
+fn sync_concurrent_delete_edit_keeps_recoverable_copy() {
+    let now = crate::now_ms();
+    let b = Device::new("b");
+    b.write_chat(
+        "shell-d",
+        "Keep",
+        now,
+        "/home/user/b",
+        false,
+        0,
+        &[("local", "edit", now + 20)],
+    );
+    let tomb = crate::hub_sync::AmrDelta {
+        version: 1,
+        source_device_id: "a".into(),
+        chats: vec![crate::hub_sync::ChatSyncRecord {
+            id: "shell-d".into(),
+            deleted: true,
+            deleted_at_ms: now + 5,
+            updated_ms: now + 5,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    apply_page(&b.store, &b.dir, &tomb, now + 30).unwrap();
+    assert!(!mesh_chat::session_path(&b.dir, "shell-d").exists());
+    let conflict = fs::read_dir(b.dir.join("sessions"))
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains("shell-d-conflict-")
+        });
+    assert!(conflict, "concurrent edit kept as a recoverable copy");
+}
+
+#[test]
+fn sync_tombstone_gc_waits_for_all_peers() {
+    let dir = Device::new("gc");
+    crate::sync_gc::note_peer(&dir.dir, "peer-a");
+    crate::sync_gc::note_peer(&dir.dir, "peer-b");
+    let mut items = std::collections::BTreeMap::new();
+    items.insert("skill:gone".into(), (4u64, Some(1_000u64)));
+    crate::sync_gc::record_ack(&dir.dir, "peer-a", 4, 0, 2_000);
+    let removed = crate::sync_gc::collect_tombstones(
+        &dir.dir,
+        &mut items,
+        1_000 + crate::sync_gc::GC_AFTER_ACK_MS + 1,
+    );
+    assert!(removed.is_empty(), "peer-b has not acked");
+    crate::sync_gc::record_ack(&dir.dir, "peer-b", 4, 0, 2_000);
+    let removed = crate::sync_gc::collect_tombstones(
+        &dir.dir,
+        &mut items,
+        1_000 + crate::sync_gc::GC_AFTER_ACK_MS + 1,
+    );
+    assert_eq!(removed, vec!["skill:gone".to_string()]);
+}
+
+#[test]
+fn sync_expired_cursor_returns_snapshot_without_resurrection() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    fs::remove_dir_all(a.dir.join("skills/alpha")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, "b");
+    let log = load_item_log(&a.dir);
+    let meta = log.items.get("skill:alpha").unwrap();
+    let rev = meta.rev;
+    crate::sync_gc::record_ack(&a.dir, "b", rev, 0, now);
+    let mut items = std::collections::BTreeMap::new();
+    items.insert("skill:alpha".into(), (rev, meta.gone_at_ms));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    let removed = crate::sync_gc::collect_tombstones(&a.dir, &mut items, later);
+    assert!(!removed.is_empty());
+    let page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor { amr: 0, items: 1 },
+        &a.id,
+        later,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    assert!(page.delta.cursor_expired);
+    apply_page(&b.store, &b.dir, &page.delta, later).unwrap();
+    assert!(
+        b.skill_text("alpha").is_none(),
+        "snapshot must not resurrect"
+    );
+}
+
+#[test]
+fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    a.write_skill("keep", "Keep me.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").is_some());
+    assert!(b.skill_text("keep").is_some());
+
+    // A deletes alpha; refresh stamps a tombstone, then GC removes it from the
+    // item log so a full snapshot no longer carries an archive record.
+    fs::remove_dir_all(a.dir.join("skills/alpha")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let mut log = load_item_log(&a.dir);
+    let rev = log.items.get("skill:alpha").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:alpha").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:alpha".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    let removed = crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later);
+    assert!(removed.contains(&"skill:alpha".to_string()));
+    log.items.remove("skill:alpha");
+    save_item_log(&a.dir, &log);
+
+    let page = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor { amr: 0, items: 1 },
+        &a.id,
+        later,
+        PAGE_BYTES,
+        Some(b.id.as_str()),
+        &crate::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        },
+    )
+    .unwrap();
+    assert!(page.delta.cursor_expired);
+    assert!(
+        !page.delta.skills.iter().any(|s| s.name == "alpha"),
+        "GC'd tombstone must be absent from the snapshot"
+    );
+    // Single complete page: apply_page reconciles after merge.
+    apply_page(&b.store, &b.dir, &page.delta, later).unwrap();
+    assert!(
+        b.skill_text("alpha").is_none(),
+        "receiver must drop GC'd remote skill on cursor_expired"
+    );
+    assert!(
+        b.skill_text("keep")
+            .is_some_and(|t| t.contains("Keep me.")),
+        "live snapshot skills stay"
+    );
+}
+
+#[test]
+fn sync_expired_cursor_multipage_preserves_live_items_across_pages() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "y".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("pack-{i:02}"),
+            &format!("{filler} skill-{i}\n"),
+        );
+    }
+    a.write_skill("doomed", "gone soon\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    assert!(b.skill_text("pack-00").is_some());
+    assert!(b.skill_text("doomed").is_some());
+
+    fs::remove_dir_all(a.dir.join("skills/doomed")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let mut log = load_item_log(&a.dir);
+    let rev = log.items.get("skill:doomed").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:doomed").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:doomed".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later).is_empty());
+    log.items.remove("skill:doomed");
+    save_item_log(&a.dir, &log);
+
+    // Force an expired pull with a tiny budget so the snapshot spans pages.
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link, 900).unwrap();
+    assert!(
+        run.pages_pulled >= 2,
+        "expired snapshot must paginate, got {}",
+        run.pages_pulled
+    );
+    assert!(
+        link.pulled.iter().all(|d| d.cursor_expired),
+        "every expired snapshot page must set cursor_expired"
+    );
+    // Cursors advanced past page 1 (no page-1 loop).
+    let after = cur.0.get(&key).unwrap();
+    assert!(
+        after.pulled.items > 1,
+        "pagination must advance items cursor, got {}",
+        after.pulled.items
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("pack-{i:02}")).is_some(),
+            "live skill pack-{i:02} must survive multipage expired snapshot"
+        );
+    }
+    assert!(
+        b.skill_text("doomed").is_none(),
+        "GC'd skill still drops after the full snapshot"
+    );
+}
+
+#[test]
+fn sync_expired_cursor_keeps_sync_disabled_chat_on_receiver() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-shared",
+        "Shared",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("hello", "hi", now + 1)],
+    );
+    a.write_skill("marker", "mark\n");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(mesh_chat::session_path(&b.dir, "shell-shared").is_file());
+
+    // Sender stops syncing the chat (policy exclusion) and GC's an unrelated
+    // skill so the next pull is an expired snapshot that omits the chat.
+    a.set_main_and_opt_out("shell-main-a", &["shell-shared"]);
+    fs::remove_dir_all(a.dir.join("skills/marker")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 2,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let mut log = load_item_log(&a.dir);
+    let rev = log.items.get("skill:marker").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:marker").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:marker".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later).is_empty());
+    log.items.remove("skill:marker");
+    save_item_log(&a.dir, &log);
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key, stale);
+    cur.sync(&b, &a, later);
+
+    assert!(
+        mesh_chat::session_path(&b.dir, "shell-shared").is_file(),
+        "syncDisabled omission must not delete the receiver's local chat"
+    );
+    assert!(
+        b.skill_text("marker").is_none(),
+        "unrelated GC'd skill still drops"
+    );
+}
+
+/// Force-GC one skill tombstone on `owner` after peer ack; returns `now` advanced
+/// past the GC fallback window.
+fn force_gc_skill(owner: &Device, peer_id: &str, skill: &str, now: u64) -> u64 {
+    fs::remove_dir_all(owner.dir.join(format!("skills/{skill}"))).unwrap();
+    let _ = export_page(
+        &owner.store,
+        &owner.dir,
+        SyncCursor::default(),
+        &owner.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&owner.dir, peer_id);
+    let mut log = load_item_log(&owner.dir);
+    let key = format!("skill:{skill}");
+    let rev = log.items.get(&key).map(|m| m.rev).unwrap();
+    let gone_at = log.items.get(&key).and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&owner.dir, peer_id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert(key.clone(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&owner.dir, &mut gc_map, later).is_empty());
+    log.items.remove(&key);
+    save_item_log(&owner.dir, &log);
+    later
+}
+
+#[test]
+fn sync_expired_cursor_keeps_flag_past_gc_watermark() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "z".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("live-{i:02}"),
+            &format!("{filler} body-{i}\n"),
+        );
+    }
+    a.write_skill("early-gone", "tombstone seed\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    let later = force_gc_skill(&a, &b.id, "early-gone", now);
+    let watermark = crate::sync_gc::gc_watermark(&a.dir);
+    assert!(watermark > 0, "GC must raise the items watermark");
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link, 900).unwrap();
+    assert!(
+        run.pages_pulled >= 2,
+        "expected a multi-page expired snapshot, got {}",
+        run.pages_pulled
+    );
+    assert!(
+        link.pulled.iter().all(|d| d.cursor_expired),
+        "every snapshot page must keep cursor_expired after crossing the watermark ({watermark})"
+    );
+    let last_next = cur.0.get(&key).unwrap().pulled.items;
+    assert!(
+        last_next >= watermark,
+        "final items cursor {last_next} should sit at/above watermark {watermark}"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("live-{i:02}")).is_some(),
+            "live-{i:02} must survive pages past the GC watermark"
+        );
+        assert!(
+            a.skill_text(&format!("live-{i:02}")).is_some(),
+            "sender must not archive its own live-{i:02}"
+        );
+    }
+    assert!(b.skill_text("early-gone").is_none());
+}
+
+#[test]
+fn sync_expired_cursor_interrupted_resume_archives_no_live_skills() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "w".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("keep-{i:02}"),
+            &format!("{filler} keep-{i}\n"),
+        );
+    }
+    a.write_skill("doomed", "remove me\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    let later = force_gc_skill(&a, &b.id, "doomed", now);
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+
+    // Drop the link after the first expired page (cursor advanced, seen-set on disk).
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    link.fail_after_pulls = Some(1);
+    assert!(
+        cur.sync_over(&b, &a, &mut link, 900).is_err(),
+        "forced disconnect after page 1"
+    );
+    assert!(
+        b.dir.join("mesh-sync-expired-import.json").is_file(),
+        "in-progress snapshot seen-set must be durable"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("keep-{i:02}")).is_some(),
+            "interrupt must not archive keep-{i:02} on the receiver"
+        );
+        assert!(
+            a.skill_text(&format!("keep-{i:02}")).is_some(),
+            "interrupt must not archive keep-{i:02} on the sender"
+        );
+    }
+
+    // Resume: remaining pages merge into the durable set; reconcile only at !more.
+    let mut link2 = Direct::to(&a, later);
+    link2.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link2, 900).unwrap();
+    assert!(run.pages_pulled >= 1);
+    assert!(
+        !b.dir.join("mesh-sync-expired-import.json").exists(),
+        "import progress clears after a complete snapshot"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("keep-{i:02}")).is_some(),
+            "keep-{i:02} must survive interrupted+resumed expired snapshot"
+        );
+    }
+    assert!(b.skill_text("doomed").is_none());
+}
+
+#[test]
+fn finish_expired_snapshot_page_hub_style_waits_for_more_false() {
+    let now = crate::now_ms();
+    let hub = Device::new("hub");
+    let peer = "client-a";
+    hub.write_skill("from-peer", "held\n");
+    hub.write_skill("missing-remote", "gone\n");
+    let _ = export_page(
+        &hub.store,
+        &hub.dir,
+        SyncCursor::default(),
+        &hub.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    // Pretend both skills came from the peer so reconcile can consider them.
+    {
+        let mut log = load_item_log(&hub.dir);
+        for name in ["from-peer", "missing-remote"] {
+            if let Some(m) = log.items.get_mut(&format!("skill:{name}")) {
+                m.origin_node = Some(peer.into());
+                m.held_by.insert(peer.into());
+            }
+        }
+        save_item_log(&hub.dir, &log);
+    }
+
+    let page1 = AmrDelta {
+        cursor_expired: true,
+        skills: vec![SkillSyncRecord {
+            name: "from-peer".into(),
+            skill_md: "held\n".into(),
+            updated_ms: now,
+            enabled: true,
+            ..SkillSyncRecord::default()
+        }],
+        ..AmrDelta::default()
+    };
+    let mut report = ApplyReport::default();
+    finish_expired_snapshot_page(&hub.dir, peer, &page1, true, now, &mut report).unwrap();
+    assert!(
+        hub.skill_text("missing-remote").is_some(),
+        "more=true must not reconcile yet"
+    );
+    assert!(hub.dir.join("mesh-sync-expired-import.json").is_file());
+
+    let page2 = AmrDelta {
+        cursor_expired: true,
+        skills: vec![SkillSyncRecord {
+            name: "from-peer".into(),
+            skill_md: "held\n".into(),
+            updated_ms: now,
+            enabled: true,
+            ..SkillSyncRecord::default()
+        }],
+        ..AmrDelta::default()
+    };
+    finish_expired_snapshot_page(&hub.dir, peer, &page2, false, now, &mut report).unwrap();
+    assert!(
+        hub.skill_text("missing-remote").is_none(),
+        "more=false completes hub-side expired reconcile"
+    );
+    assert!(hub.skill_text("from-peer").is_some());
+    assert!(!hub.dir.join("mesh-sync-expired-import.json").exists());
+}
+
+#[test]
+fn sync_chat_trash_archive_restore_and_final_purge() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-t",
+        "Tabs",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("hello", "there", now)],
+    );
+    a.write_tabs_store(
+        &serde_json::json!({
+            "tabs": { "shell-t": { "archivedAt": now + 1 } }
+        })
+        .to_string(),
+    );
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now + 1);
+    let tabs: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.dir.join("shell-chat-tabs.json")).unwrap())
+            .unwrap();
+    assert_eq!(tabs["tabs"]["shell-t"]["archivedAt"], now + 1);
+    a.write_tabs_store(&serde_json::json!({ "tabs": { "shell-t": {} } }).to_string());
+    cur.sync(&b, &a, now + 2);
+    a.write_tabs_store(
+        &serde_json::json!({
+            "tabs": { "shell-t": { "deletedAt": now + 3 } }
+        })
+        .to_string(),
+    );
+    cur.sync(&b, &a, now + 3);
+    let tabs: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.dir.join("shell-chat-tabs.json")).unwrap())
+            .unwrap();
+    assert_eq!(tabs["tabs"]["shell-t"]["deletedAt"], now + 3);
+    fs::remove_file(mesh_chat::session_path(&a.dir, "shell-t")).unwrap();
+    cur.sync(&b, &a, now + 4);
+    assert!(!mesh_chat::session_path(&b.dir, "shell-t").exists());
+}
+
+#[test]
+fn sync_memory_writes_off_still_syncs_other_items_and_catches_up_later() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    let mut b = Device::new("b");
+    a.remember("fact-from-a", "later\n", "2026-12-20T00:00:00Z");
+    a.write_skill("alpha", "Say alpha.");
+    b.store.set_memory_writes(false);
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").unwrap().contains("Say alpha."));
+    assert!(!b.node_ids().contains(&"fact-from-a".into()));
+    b.store.set_memory_writes(true);
+    cur.sync(&b, &a, now + 1);
+    assert!(b.node_ids().contains(&"fact-from-a".into()));
+    assert_eq!(
+        crate::sync_clock::MEMORY_WRITES_OFF_STATUS,
+        "Memory sync is paused on this device; other data is still syncing."
+    );
+}
+
+#[test]
+fn sync_amr_edge_delete_and_concurrent_readd() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.remember("fact-one", "one\n", "2026-12-20T00:00:00Z");
+    a.remember("fact-two", "two\n", "2026-12-20T00:00:00Z");
+    MemoryEngine::link(&a.store, "fact-one", "fact-two", EdgeRel::References).unwrap();
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert_eq!(b.store.edges().unwrap().len(), 1);
+    crate::amr::edge_orset::remove_observed(
+        &a.dir.join("amr"),
+        "fact-one",
+        "references",
+        "fact-two",
+    )
+    .unwrap();
+    cur.sync(&b, &a, now + 1);
+    assert!(b.store.edges().unwrap().is_empty());
+    MemoryEngine::link(&b.store, "fact-one", "fact-two", EdgeRel::References).unwrap();
+    cur.sync(&a, &b, now + 2);
+    assert_eq!(a.store.edges().unwrap().len(), 1);
+    assert_eq!(b.store.edges().unwrap().len(), 1);
 }

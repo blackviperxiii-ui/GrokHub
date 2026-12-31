@@ -326,6 +326,52 @@ fn looks_like_windows_path(path: &str) -> bool {
     (path.len() >= 2 && path.as_bytes()[1] == b':') || path.starts_with('\\') || path.contains('\\')
 }
 
+/// Default parent for a newly created project folder when no configured work
+/// root is set: `<home>/Projects`, reusing an existing `projects` folder on a
+/// case-sensitive filesystem. Never creates the parent here.
+pub fn projects_root(windows: bool, home: Option<&str>, userprofile: Option<&str>) -> String {
+    match session_home(windows, home, userprofile) {
+        Some(h) => {
+            let h = h.trim_end_matches(['/', '\\']);
+            let sep = if windows && looks_like_windows_path(h) {
+                "\\"
+            } else {
+                "/"
+            };
+            let home_path = PathBuf::from(h);
+            // Prefer an existing lowercase `projects` on case-sensitive FS.
+            let lower = home_path.join("projects");
+            if lower.is_dir() {
+                return lower.to_string_lossy().replace('\\', "/");
+            }
+            let titled = home_path.join("Projects");
+            if windows && looks_like_windows_path(h) {
+                format!("{}{}Projects", h.replace('/', "\\"), sep)
+            } else if titled.is_dir() {
+                titled.to_string_lossy().into_owned()
+            } else {
+                format!("{h}{sep}Projects")
+            }
+        }
+        None => "Projects".into(),
+    }
+}
+
+/// Parent folder for auto-created projects: configured cabin work root when
+/// that folder already exists, otherwise [`projects_root`].
+pub fn default_new_project_root(
+    windows: bool,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
+    let work = cabin_work_root(windows, home, userprofile);
+    if Path::new(&work).is_dir() {
+        work
+    } else {
+        projects_root(windows, home, userprofile)
+    }
+}
+
 /// Unbound cabin tree: `{session_home}/NyxAgent-Work`, with Windows separators
 /// when the home is a drive path.
 pub fn cabin_work_root(windows: bool, home: Option<&str>, userprofile: Option<&str>) -> String {

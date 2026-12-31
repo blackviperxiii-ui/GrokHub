@@ -680,12 +680,34 @@ impl HubShare {
     /// newer rows). Memory only; the merge is slow, so call it off the main
     /// thread.
     pub fn publish(&self, snap: HubSnapshot) -> Result<(), String> {
+        let policy = nyx_core::chat_sync_policy::load_policy(self.config_dir());
+        let snap = filter_snapshot_threads(&policy, snap);
         nyx_core::swap_hub_snapshot(&self.hub, |held| {
             let merged = match held.and_then(|v| HubSnapshot::deserialize(v).ok()) {
-                Some(held) => nyx_core::merge_hub_snapshots(&snap, &held),
+                Some(held) => {
+                    let held = filter_snapshot_threads(&policy, held);
+                    nyx_core::merge_hub_snapshots(&snap, &held)
+                }
                 None => snap.clone(),
             };
+            let merged = filter_snapshot_threads(&policy, merged);
             serde_json::to_value(&merged).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Drop excluded chats from an already-published `/sync` snapshot without
+    /// touching memory, skills, or the `/inhabit` bundle.
+    pub fn prune_excluded_threads(&self) -> Result<(), String> {
+        if lock(&self.hub).snapshot.is_none() {
+            return Ok(());
+        }
+        let policy = nyx_core::chat_sync_policy::load_policy(self.config_dir());
+        nyx_core::swap_hub_snapshot(&self.hub, |held| {
+            let Some(held) = held.and_then(|v| HubSnapshot::deserialize(v).ok()) else {
+                return Ok(held.cloned().unwrap_or(Value::Null));
+            };
+            let pruned = filter_snapshot_threads(&policy, held);
+            serde_json::to_value(&pruned).map_err(|e| e.to_string())
         })
     }
 
@@ -745,6 +767,14 @@ pub struct DeviceGlance {
     pub frame: Option<String>,
 }
 
+fn filter_snapshot_threads(
+    policy: &nyx_core::chat_sync_policy::ChatSyncPolicy,
+    mut snap: HubSnapshot,
+) -> HubSnapshot {
+    snap.threads = nyx_core::chat_sync_policy::filter_hub_snapshot_threads(policy, snap.threads);
+    snap
+}
+
 /// None when sharing is off and no frame is held: the glance stays hidden.
 /// Of `frames`, the newest one that is a whole image under the frame cap wins.
 pub fn device_glance(
@@ -768,10 +798,56 @@ mod tests {
     use super::*;
     use nyx_core::a2a::Outcome;
     use nyx_core::agent_team::{Kind, Profile, TeamFile, VERSION};
+    use nyx_core::build_hub_snapshot;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn hub_snapshot_drops_excluded_chats_from_held_uploaded_and_served_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-hub-share-prune-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("shell-chat-tabs.json"),
+            r#"{"mainId":"shell-main-aaaa","tabs":{"shell-opt":{"syncDisabled":true}}}"#,
+        )
+        .unwrap();
+        let share = HubShare::on_loopback(&dir);
+        let snap = build_hub_snapshot(
+            "d1",
+            "Desk",
+            now_ms(),
+            vec![
+                serde_json::json!({"id":"shell-main-aaaa","title":"Main","updatedAt":1,"messages":[]}),
+                serde_json::json!({"id":"shell-opt","title":"Opted","updatedAt":2,"messages":[]}),
+                serde_json::json!({"id":"shell-ok","title":"Ok","updatedAt":3,"messages":[]}),
+            ],
+            serde_json::json!({"items":[]}),
+            vec![],
+            vec![],
+            vec![],
+        );
+        share.publish(snap).unwrap();
+        share.prune_excluded_threads().unwrap();
+        let held = {
+            let st = lock(&share.hub);
+            st.snapshot.clone()
+        };
+        let body = held.expect("held");
+        let threads = body["threads"].as_array().expect("threads");
+        let ids: Vec<&str> = threads
+            .iter()
+            .filter_map(|t| t.get("id").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(ids, vec!["shell-ok"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn loopback(
         state: Arc<Mutex<HubState>>,

@@ -56,6 +56,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         secs_since_use: u64::MAX,
         load_ms_per_gb: None,
         tier_model: None,
+        engine_build: None,
     }
 }
 
@@ -2849,5 +2850,229 @@ fn auto_steps_a_dense_pick_that_would_split_slowly_down_and_a_pinned_pick_stays(
             model: home,
             stand_in: None
         }
+    );
+}
+
+const QWEN4: &str = "qwen4-35b-a3b-uncensored-q4_k_m";
+const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
+const CODER_7B: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+const MINISTRAL_8B: &str = "mistral-ministral3-8b-reasoning-q4_k_m";
+
+fn on_disk_of(ids: &[&str]) -> Vec<(&'static LocalModel, PathBuf)> {
+    ids.iter().map(|id| (m(id), file(id))).collect()
+}
+
+fn loads(id: &str, stand_in: Option<StandIn>) -> Plan {
+    Plan::Load {
+        model: file(id),
+        stand_in,
+    }
+}
+
+fn huge_room() -> local_scale::Room {
+    local_scale::Room {
+        free_vram_mb: Some(80_000),
+        free_ram_mb: 120_000,
+        ..free_room()
+    }
+}
+
+#[test]
+fn a_code_turn_never_goes_to_qwen4_while_its_tool_calls_are_held() {
+    let home = file(MID);
+    let disk = on_disk_of(&[QWEN4, MID, CODER_7B]);
+    let code = Now {
+        task: Some(TaskKind::Code),
+        need: Need::Hard,
+        scale: with_room(huge_room()),
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    // Qwen4 scores higher on code (84 to 82) and is the biggest that fits.
+    assert_eq!(
+        plan(code),
+        loads(CODER_7B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    // With no coder it still isn't the step up a hard code task takes.
+    let without = on_disk_of(&[QWEN4, MID]);
+    assert_eq!(
+        plan(Now {
+            on_disk: &without,
+            ..code
+        }),
+        loads(MID, None)
+    );
+    // The same hard task with no code in it may use it.
+    assert_eq!(
+        plan(Now {
+            on_disk: &without,
+            task: None,
+            ..code
+        }),
+        loads(QWEN4, Some(StandIn::Performance))
+    );
+}
+
+#[test]
+fn a_code_turn_leaves_a_qwen4_pick_at_once_for_any_model_that_can_call_tools() {
+    let home = file(QWEN4);
+    let disk = on_disk_of(&[QWEN4, MINISTRAL_8B]);
+    let running = Now {
+        loaded: Some((&home, None)),
+        secs_since_swap: 1,
+        task: Some(TaskKind::Code),
+        scale: with_room(huge_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(running),
+        loads(MINISTRAL_8B, Some(StandIn::BestFor(TaskKind::Code))),
+        "a weaker coder that can call tools, inside the swap cooldown"
+    );
+    assert_eq!(
+        plan(Now {
+            in_flight: 1,
+            ..running
+        }),
+        Plan::Keep,
+        "never mid-reply"
+    );
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Chat),
+            ..running
+        }),
+        Plan::Keep,
+        "general chat stays on it"
+    );
+    // It is the only model here: the turn runs on it rather than on nothing.
+    let alone = on_disk_of(&[QWEN4]);
+    assert_eq!(
+        plan(Now {
+            on_disk: &alone,
+            ..running
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn gemma_4_is_not_the_coding_default_when_another_model_codes_as_well() {
+    // E4B scores 50 on code and Ministral 3 8B 52: inside the usual margin.
+    let home = file(MID);
+    let disk = on_disk_of(&[MID, MINISTRAL_8B, SMALL]);
+    let code = Now {
+        task: Some(TaskKind::Code),
+        scale: with_room(free_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(code),
+        loads(MINISTRAL_8B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    // The bigger Gemma codes better (68) than that model, so it keeps the turn.
+    let big = file(BIG);
+    let disk = on_disk_of(&[BIG, MINISTRAL_8B]);
+    assert_eq!(
+        plan(Now {
+            home: &big,
+            on_disk: &disk,
+            ..code
+        }),
+        loads(BIG, None)
+    );
+    // A light code turn on a coder never drops to a Gemma.
+    let coder = file(DEVSTRAL);
+    let disk = on_disk_of(&[DEVSTRAL, SMALL]);
+    let start = Some(start_at(TaskClass::Coding, Tier::Light, Pressure::Normal));
+    let light_code = Now {
+        home: &coder,
+        on_disk: &disk,
+        start,
+        ..code
+    };
+    assert_eq!(plan(light_code), loads(DEVSTRAL, None));
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Chat),
+            ..light_code
+        }),
+        loads(SMALL, Some(StandIn::StartLight)),
+        "a light chat still does"
+    );
+}
+
+#[test]
+fn a_code_pick_that_does_not_fit_still_steps_down_to_whatever_does() {
+    let home = file(CODER_30B);
+    let disk = on_disk_of(&[CODER_30B, SMALL]);
+    let tight = local_scale::Room {
+        free_vram_mb: Some(4_500),
+        free_ram_mb: 2_000,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Code),
+            scale: with_room(tight),
+            ..now(&home, &disk)
+        }),
+        loads(SMALL, Some(StandIn::Tight))
+    );
+}
+
+/// Offline, the lineup finds the coding model on disk, a code turn swaps to
+/// it and everyday chat stays on the pick.
+#[test]
+fn offline_the_lineup_coder_on_disk_takes_code_turns() {
+    use nyx_core::local_picker::{BenchCache, CpuSimd, Profile};
+    use nyx_core::model_lineup::{recommend_skipping, Goal};
+
+    let _offline = super::super::connectivity::ForceOffline::on();
+    let _refuse = nyx_core::offline::force_for_thread(true);
+    assert!(nyx_core::offline::refuse().is_err());
+
+    let pc = Profile {
+        gpus_vram_mb: vec![24_564],
+        unified: false,
+        ram_mb: 65_536,
+        free_disk_mb: 500_000,
+        simd: CpuSimd::Avx2,
+        llama_build: None,
+        gpu_name: String::new(),
+        amd_windows: false,
+    };
+    let here = [MID, SMALL, CODER_30B];
+    let rows = nyx_core::model_library::rows(&pc, &BenchCache::new(), |m| here.contains(&m.id));
+    let lineup = recommend_skipping(&rows, &pc, Some(500_000), &[], true);
+    let slot = lineup.slot(Goal::Coding).unwrap();
+    assert_eq!(slot.pick.map(|m| m.id), Some(CODER_30B));
+    assert!(slot.on_disk);
+    assert!(lineup.queue.iter().all(|m| m.id != CODER_30B));
+
+    let home = file(MID);
+    let disk = on_disk_of(&here);
+    let room = local_scale::Room {
+        free_vram_mb: Some(24_000),
+        ..free_room()
+    };
+    let turn = |task| Now {
+        task: Some(task),
+        scale: with_room(room),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(turn(TaskKind::Code)),
+        loads(CODER_30B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    assert_eq!(plan(turn(TaskKind::Chat)), loads(MID, None));
+    // Off, the pick answers code too.
+    assert_eq!(
+        plan(Now {
+            dynamic: false,
+            ..turn(TaskKind::Code)
+        }),
+        loads(MID, None)
     );
 }

@@ -711,7 +711,8 @@ fn the_run_loop_chains_each_tool_step_on_the_socket() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut text = String::new();
     let out = crate::run_loop(&input, &mut history, "read both files", None, &mut |ev| {

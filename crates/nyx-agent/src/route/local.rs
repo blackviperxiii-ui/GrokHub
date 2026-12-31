@@ -787,8 +787,14 @@ pub fn is_coding_local_id(id: &str) -> bool {
     nyx_core::local_setup::local_models()
         .iter()
         .filter(|m| nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding)
+        .filter(|m| !nyx_core::local_setup::facts(m.id).is_some_and(|f| f.general_model))
         .any(|m| {
             let cat = coding_key(m.id);
+            // Qwen3 is not Qwen3-Coder: a coder of a general family is only
+            // matched by a name that says so.
+            if cat.contains("coder") && !needle.contains("coder") {
+                return false;
+            }
             let name = coding_key(m.name);
             let file = coding_key(m.shards.first().map_or(m.file, |s| s.file));
             // Stock gpt-oss builds suffered Harmony tool-call parse failures;
@@ -1234,9 +1240,10 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
 }
 
 /// Provisional card for a non-catalog GGUF: size-bucket starter scores,
-/// `probation`, and the `starter` role. See [`nyx_core::local_starter`].
-pub fn starter_card(file_mb: u64) -> ModelCard {
-    let s = nyx_core::local_starter::starter_skills(file_mb);
+/// `probation`, and the `starter` role. `job` lifts a coding specialist's
+/// `code` score. See [`nyx_core::local_starter`].
+pub fn starter_card(file_mb: u64, job: nyx_core::local_setup::UseCase) -> ModelCard {
+    let s = nyx_core::local_starter::starter_skills(file_mb, job);
     ModelCard {
         caps: CapabilityScores {
             chat: Some(s.chat),
@@ -1249,6 +1256,22 @@ pub fn starter_card(file_mb: u64) -> ModelCard {
         roles: vec!["starter".into()],
         probation: true,
         ..ModelCard::default()
+    }
+}
+
+/// What a GGUF the user added is for, from its file name: a catalog coding
+/// family, or a name that says it codes.
+fn discovered_job(path: &std::path::Path) -> nyx_core::local_setup::UseCase {
+    use nyx_core::local_setup::UseCase;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let key = coding_key(stem);
+    let says_so = ["coder", "devstral", "codestral", "codellama", "codegemma"]
+        .iter()
+        .any(|w| key.contains(w));
+    if says_so || is_coding_local_id(stem) {
+        UseCase::Coding
+    } else {
+        UseCase::GeneralChat
     }
 }
 
@@ -1315,7 +1338,7 @@ pub fn discovered_model_meta(
             completion: Some(0),
             ..Prices::default()
         },
-        card: starter_card(file_mb),
+        card: starter_card(file_mb, discovered_job(path)),
         fingerprint: sha256.map(str::to_string),
         ..ModelMeta::default()
     })
@@ -1765,6 +1788,7 @@ fn start_for_turn(
     picture: bool,
     conversation_id: &str,
     own: Own,
+    prior_user: &[&str],
 ) -> super::light_start::Start {
     use super::light_start as ls;
     if own != Own::NewTurn {
@@ -1786,6 +1810,7 @@ fn start_for_turn(
         ctx_tokens,
         coding,
         picture,
+        prior_user,
     });
     let own_cpu =
         super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
@@ -1959,6 +1984,8 @@ pub(super) fn serve_request_streaming(
     } else {
         Own::Step
     };
+    let prior_owned = super::action_intent::prior_user_from_input(&req.input);
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let _start = super::light_start::StartGuard::set(Some(start_for_turn(
         class_norm,
         &text,
@@ -1966,6 +1993,7 @@ pub(super) fn serve_request_streaming(
         picture,
         &req.conversation_id,
         own,
+        &prior_refs,
     )));
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.
@@ -2071,6 +2099,9 @@ pub(super) fn serve_request_streaming(
     };
     let machine = crate::local_harness::tier_for(n_ctx);
     let coding = crate::tools::coding::wants_on_device(&req.conversation_id);
+    // The cached network state, never a probe: an offline turn spends no
+    // window on web or connector tools it can't reach.
+    let offline = crate::tools::coding::offline();
     if coding {
         if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
@@ -2083,6 +2114,9 @@ pub(super) fn serve_request_streaming(
                 crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
             }
             crate::tools::coding::apply_lean_prompt(&mut req.input);
+        }
+        if offline {
+            crate::tools::coding::drop_unreachable_mcp(&mut req.tools);
         }
     }
     // A picture ask, or a computer that can draw, keeps the picture tool
@@ -2101,7 +2135,7 @@ pub(super) fn serve_request_streaming(
     // tool. An engine that refuses a required tool call answers as usual.
     let forced = super::local_image::picture_step(&req, can_draw, ask).then(|| {
         let narrow = super::local_image::only_picture_tool(&req);
-        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep, coding, offline);
         prefix::settle_fit(&mut fitted.input);
         let _force = super::local_image::ForceGuard::set();
         // Not shown live: when this step fails, the usual one thinks again.
@@ -2122,7 +2156,7 @@ pub(super) fn serve_request_streaming(
                     hashline::describe(&mut req.tools);
                 }
             }
-            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep, coding, offline);
             prefix::settle_fit(&mut fitted.input);
             if !harness_id.is_empty() {
                 disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);

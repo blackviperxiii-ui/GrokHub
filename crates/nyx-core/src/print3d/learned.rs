@@ -140,8 +140,16 @@ impl Picker<'_> {
     }
 
     fn brim(&mut self, width: f64, why: &str) {
-        if self.job.analysis.is_some_and(|a| a.joints.articulated) {
-            return;
+        if let Some(a) = self.job.analysis {
+            if a.joints.print_in_place || a.joints.articulated {
+                if a.joints.print_in_place {
+                    let note = "Skipped learned brim on this print-in-place model so moving joints don't fuse. Clean the bed or raise the first-layer bed temperature instead.".to_string();
+                    if !self.learned_notes.contains(&note) {
+                        self.learned_notes.push(note);
+                    }
+                }
+                return;
+            }
         }
         let now = self.now(K::BrimType);
         let sure = now.as_ref().and_then(SettingValue::choice);

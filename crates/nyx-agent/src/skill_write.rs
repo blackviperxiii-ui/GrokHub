@@ -89,6 +89,7 @@ pub fn save_skill_with_meta(
     };
     nyx_core::work_file::write_private_atomic(&path, text.as_bytes())?;
     write_verify_scripts(&dir, &s.verify)?;
+    nyx_core::sync_signal::local_write();
     Ok(path)
 }
 
