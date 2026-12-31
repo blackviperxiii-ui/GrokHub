@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use crate::hub_sync::VersionVector;
+
 /// Legacy pretty-printed JSON item log (migrated away on first open).
 pub const ITEMS_JSON_FILE: &str = "mesh-sync-items.json";
 /// Compact WAL SQLite item log.
@@ -36,9 +38,13 @@ pub struct ItemMeta {
     pub gone_hlc: Option<crate::sync_clock::Hlc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_for: Option<String>,
 }
 
-/// Sync-02 fields persisted beside the core rev/digest columns.
+/// Sync-02 / Sync-06 fields persisted beside the core rev/digest columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemExtra {
@@ -52,6 +58,10 @@ struct ItemExtra {
     gone_hlc: Option<crate::sync_clock::Hlc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edit_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_for: Option<String>,
 }
 
 impl ItemMeta {
@@ -62,6 +72,8 @@ impl ItemMeta {
             held_by: self.held_by.clone(),
             gone_hlc: self.gone_hlc.clone(),
             edit_hlc: self.edit_hlc.clone(),
+            vv: self.vv.clone(),
+            resolution_for: self.resolution_for.clone(),
         }
     }
 
@@ -71,6 +83,8 @@ impl ItemMeta {
         self.held_by = extra.held_by;
         self.gone_hlc = extra.gone_hlc;
         self.edit_hlc = extra.edit_hlc;
+        self.vv = extra.vv;
+        self.resolution_for = extra.resolution_for;
         self
     }
 }
@@ -84,6 +98,8 @@ pub struct ItemLog {
     pub applied_sync_resume_generation: u64,
     #[serde(default)]
     pub applied_chat_resume_generations: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub applied_category_resume_generations: BTreeMap<String, u64>,
 }
 
 fn sqlite_path(config_dir: &Path) -> PathBuf {
@@ -113,6 +129,10 @@ fn open_db(config_dir: &Path) -> Result<rusqlite::Connection, String> {
          CREATE INDEX IF NOT EXISTS items_rev ON items(rev);
          CREATE TABLE IF NOT EXISTS chat_resume (
             session_id TEXT PRIMARY KEY NOT NULL,
+            generation INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS category_resume (
+            category TEXT PRIMARY KEY NOT NULL,
             generation INTEGER NOT NULL
          );",
     )
@@ -168,7 +188,7 @@ fn write_all_tx(conn: &mut rusqlite::Connection, log: &ItemLog) -> Result<(), St
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute_batch("DELETE FROM items; DELETE FROM chat_resume;")
+    tx.execute_batch("DELETE FROM items; DELETE FROM chat_resume; DELETE FROM category_resume;")
         .map_err(|e| e.to_string())?;
     meta_set(&tx, "cursor", &log.cursor.to_string())?;
     meta_set(
@@ -194,6 +214,13 @@ fn write_all_tx(conn: &mut rusqlite::Connection, log: &ItemLog) -> Result<(), St
         tx.execute(
             "INSERT INTO chat_resume(session_id, generation) VALUES(?1, ?2)",
             params![sid, *generation as i64],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for (category, generation) in &log.applied_category_resume_generations {
+        tx.execute(
+            "INSERT INTO category_resume(category, generation) VALUES(?1, ?2)",
+            params![category, *generation as i64],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -257,11 +284,27 @@ fn read_from_db(conn: &rusqlite::Connection) -> Result<ItemLog, String> {
             applied_chat_resume_generations.insert(sid, generation);
         }
     }
+    let mut applied_category_resume_generations = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT category, generation FROM category_resume")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (category, generation) = row.map_err(|e| e.to_string())?;
+            applied_category_resume_generations.insert(category, generation);
+        }
+    }
     Ok(ItemLog {
         cursor,
         items,
         applied_sync_resume_generation,
         applied_chat_resume_generations,
+        applied_category_resume_generations,
     })
 }
 

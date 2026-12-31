@@ -1358,6 +1358,7 @@ pub fn export_sync_skills(skills_dir: &Path) -> Vec<crate::hub_sync::SkillSyncRe
             enabled_hlc: Some(enabled_hlc),
             body_hlc: Some(body_hlc),
             helpers: Some(export_skill_helpers(&dir)),
+            ..Default::default()
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
