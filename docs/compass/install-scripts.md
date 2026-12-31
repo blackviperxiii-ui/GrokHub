@@ -12,7 +12,7 @@
 - `crates/nyx-core/src/desktop_entry.rs` and `crates/nyx-core/src/channel.rs`: more checks on `install.sh` and `sync-user-integration.sh` (`include_str!` text checks, and runs of its channel switch and package block).
 ## Change recipe
 - Edit the script, then run the core tests above: they pin strings like `update-desktop-database`, `enable --now nyx-hub.service`, `alsa-utils`, and the absence of `build-hands.sh`, `ydotoold`, and `pgrep grokhub`.
-- Keep `install.sh` and both PKGBUILDs in step; the tests check all three. Edit them in a normal PR; CI green, then the maintainer's integrator merges it into `beta` (`CLAUDE.md`). A PKGBUILD's `pkgver=` line moves only with `cargo xtask bump`.
+- Keep `install.sh` and both PKGBUILDs in step; the tests check all three. Edit them in a normal PR; local checks pass (see [AGENTS.md](../../AGENTS.md) Local build and proof), then the maintainer's integrator merges it into `beta` (`CLAUDE.md`). A PKGBUILD's `pkgver=` line moves only with `cargo xtask bump`.
 - `CARGO_TARGET_DIR`: `install.sh` and both PKGBUILDs run `realpath -m` before the build so a relative value stays one folder for the hub and the shell (tauri cds into `src-tauri`).
 - After an AUR `PKGBUILD` recipe edit, refresh `packaging/aur/.SRCINFO` with `python3 scripts/aur-srcinfo.py --write` (ci-guards compares them; `xtask bump` rewrites the version lines).
 ## What breaks it

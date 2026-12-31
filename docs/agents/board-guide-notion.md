@@ -36,13 +36,11 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 - Change Order or Priority on any card.
 
 ## Repo rules (blackviperxiii-ui/GrokHub, app "Nyx Agent")
+For verification, hold labels, coding lanes and branch updates, AGENTS.md is the current instruction. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, and paste the output in the PR body. The full command set, including the separate src-tauri workspace, lives in AGENTS.md under **Local build and proof**. Never add a hold label.
 - PRs target beta only. Never main or genesis.
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
-- No force-pushes.
-- Run fmt, lint and tests locally before pushing, then push once.
+- Never rebase or force-push. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally.
+- Run the local checks for every area you changed before pushing, paste the output in the PR body, then push once.
 - There is no open-PR count cap.
-- Merges: open the PR with the hold label and stop; auto-merge skips held PRs
-  and runs only for a PR labelled `merge-ok`. The builder never creates or applies
-  `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
-  and squash-merges once required checks pass. Never merge into main.
+- Merges: Never add a hold label. Builders open the PR into beta without a hold label, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Builders do not merge their own PRs. The maintainer's integrator reviews the PR and its local proof, and a different agent than the builder reviews every PR before the integrator squash-merges it. Never merge into main.
 - No personal info in the repo: write 'user' for names and /home/user for paths.

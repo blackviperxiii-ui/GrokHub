@@ -13,10 +13,11 @@ Phase 0 started from `beta` @ `f0a5c7a` (2026-10-23).
   cabin.
 - **Repo rules win** over any planning notes where they differ. Since #832
   (2026-10-24; confirmed 2026-10-25) those rules are:
-  - Every PR targets `beta`. Open it with the hold label
-    and stop; the maintainer's integrator verifies and squash-merges it. Only
-    promoting `beta` → `main` (and tags/releases) needs the maintainer's
-    approval.
+  - Every PR targets beta. Never add a hold label. Open the PR without a
+    hold label, put the local proof in the PR body, and stop; the
+    maintainer's integrator verifies and squash-merges it after an
+    independent review. Only promoting `beta` → `main` (and tags/releases)
+    needs the maintainer's approval.
   - `.github/`, `clippy.toml` and release-script changes ship in the PR like
     any other change.
 - **Web backend (2026-10-25):** the web app is a remote for GrokHub
@@ -34,7 +35,7 @@ Each phase is one PR into `beta`, or smaller.
 
 | Phase | Scope | Accept |
 |-------|-------|--------|
-| 0 | Decisions and baseline (this doc) | Docs-only PR, CI green |
+| 0 | Decisions and baseline (this doc) | Docs-only PR, local docs checks pass (AGENTS.md Local build and proof) |
 | 1 | Portable core: feature-gate platform code and deps | `cargo check` green for x86_64/aarch64 apple-darwin, aarch64-apple-ios, aarch64-linux-android, and wasm32-unknown-unknown (core and hub-client parts). Existing Linux and Windows tests unchanged and green |
 | 2 | Tauri desktop shell (`src-tauri/`, `ui/`) next to egui: chat, settings, tray | Linux, Windows and macOS bundles build. A tauri-driver smoke test sends a chat to a mocked model server and renders the reply |
 | 3 | Desktop parity: Pulse, Automations, approvals and consent, memory, MCP, computer-use | Approval-gate tests show that risky actions block without an OK on all three desktop OSes |
@@ -83,8 +84,8 @@ In `nyx-agent` they sit in `sudo_pass.rs`, `tools/shell.rs`,
   `grokhub-hub` and `nyx-agent` already passes clippy for both macOS
   targets, `aarch64-apple-ios` and `aarch64-linux-android`. The one fix was for
   iOS: `apple-native-keyring-store` needs its `protected` feature there.
-- CI job `cross-check` runs that clippy matrix on macOS and Ubuntu (NDK)
-  runners.
+- The disabled CI workflows define a `cross-check` job that runs that clippy
+  matrix on macOS and Ubuntu (NDK) runners; agents should not expect it to run.
 - Android keyring (Order 966): keyring's `v1` facade still has no Android
   store, so phone builds depend on `android-native-keyring-store` +
   `keyring-core` behind `cfg(target_os = "android")`. Startup calls
@@ -508,8 +509,9 @@ connectors only.
   launches the app, and reads the report back with `adb run-as` or
   `simctl get_app_container`. Normal builds leave the driver out, and their
   `phone_smoke_report` command refuses.
-- CI jobs `phone (android)` (an API 34 x86_64 emulator) and `phone (ios)` (a
-  booted iPhone simulator) run this on every PR.
+- The disabled CI workflows define `phone (android)` (an API 34 x86_64
+  emulator) and `phone (ios)` (a booted iPhone simulator) jobs; agents should
+  not expect them to run on every PR.
 - Android credentials seal in the OS Keystore via
   `android-native-keyring-store` (see Phase 1). Sign-in on phones is still
   only mocked in the smoke path so far.
@@ -550,8 +552,9 @@ the browser holds no key.
   allows the tool the mock asks for, and gets the reply. It then checks the
   browser stores are empty and that a reload asks to pair again. The mock
   has no `/remember`, so no token is saved there. The Rust tests in
-  `src-tauri/src/remote.rs` cover remembered phones. The shell CI job runs
-  the smoke test on Linux.
+  `src-tauri/src/remote.rs` cover remembered phones. The disabled CI
+  workflows define a shell job that runs the smoke test on Linux; agents
+  should not expect it to run.
 
 **Remote protocol v1.** The desktop serves the built UI and this API on one
 origin, so there's no CORS.
@@ -619,8 +622,8 @@ report).
   tiny_http's chunked writer holds 8 KB. Turning web access off ends the
   stream, and an open page keeps trying to reconnect. Once web access is back
   on, a remembered page reconnects and any other drops to the pairing screen.
-- `ui/e2e/smoke.mjs` gets a web step (`SMOKE_WEB=1`, on in the Linux CI
-  job). Settings turns web access on in the real shell, and Chromium pairs
+- `ui/e2e/smoke.mjs` gets a web step (`SMOKE_WEB=1`, defined as on in the
+  disabled Linux CI workflow jobs). Settings turns web access on in the real shell, and Chromium pairs
   from the localhost link and chats through the shell's engine and the mock
   model. The step checks that the web chat got no desktop tools while
   desktop control was on, that `set_api_key` is refused, and that turning

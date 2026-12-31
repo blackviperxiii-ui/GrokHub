@@ -10,13 +10,15 @@ alwaysApply: true
 - Do not copy vstack skills or rules into this repository.
 - Start nontrivial work with `viper-mode`; run `follow-through` on issues and board cards.
 
+For verification, hold labels, coding lanes and branch updates, AGENTS.md is the current instruction. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, and paste the output in the PR body. The full command set, including the separate src-tauri workspace, lives in AGENTS.md under **Local build and proof**. Never add a hold label. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally. Never rebase or force-push.
+
 ## PR quality gate (2026-12-09)
 
 - **One Ready card per PR.** Cards start Draft; only Ready cards (with clear done-criteria) get built. Fuzzy or large work gets a scout pass first. Keep PRs small; no grab-bag PRs.
-- **Current code.** Before starting, and again before merge, pull the latest and confirm you're on current code. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
+- **Current code.** Before starting, and again before merge, fetch origin and confirm the branch includes the latest base. Update with `git fetch origin && git merge origin/beta` (a merge commit); never rebase or force-push. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
-- **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
+- **Independent review.** A different agent than the builder reviews every PR before the integrator squash-merges it.
 - **No self-merging.** Builders never merge or approve their own PRs.
 - **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
-- **Hold.** Never merge or approve PRs labeled `hold`.
+- **Hold.** Never add a hold label. Never merge or approve a PR that already carries a legacy hold label.

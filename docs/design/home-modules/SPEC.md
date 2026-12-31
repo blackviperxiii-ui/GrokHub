@@ -95,7 +95,7 @@ Every module draws a real tile at every size it offers, in the desktop app and i
 5. **Edit Home UI**: the ✎ corner button plus an `egui::Modal`/Window dialog: slot map with drag/↑↓/Hide, a catalog with category tabs, search, Fits-size filter and live previews (modules render in preview mode, no actions), presets, Reset/Cancel/Save. The dialog edits a draft copy of HomeLayout and commits only on Save.
 6. **Ship existing-data modules first** (1-partial, 4, 6, 8, 9, 20–26, 30–33), then NEW-data ones behind `DataStatus::New` (shown in picker as "coming soon" until wired).
 7. Home chat bar + chips → Chat (new tab, sent, streams).
-Done criteria unchanged (card): Windows shots at three sizes beside slide 9, customize-flow shots with a module turned off, Send-from-Home recording, PR into beta, green CI, no Co-authored-by.
+Done criteria unchanged (card): Windows shots at three sizes beside slide 9, customize-flow shots with a module turned off, Send-from-Home recording, PR into beta, passing local checks (see AGENTS.md Local build and proof), no Co-authored-by.
 
 ## Mockups
 gallery-1 System & Performance · gallery-2 Gaming · gallery-3 AI & Usage · gallery-4 Social & Streaming · gallery-5 Productivity & Fun · layout-default · layout-streamer · layout-performance · edit-home-dialog (all PNG, HTML source in src/, rendered with headless Chrome).
