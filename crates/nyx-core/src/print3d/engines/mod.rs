@@ -38,8 +38,8 @@ use super::slicer::{ORCA_SLICER, ORCA_VERSION};
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineId {
-    #[default]
     OrcaSlicer,
+    #[default]
     CrealityPrint,
     PrusaSlicer,
     BambuStudio,
@@ -134,7 +134,7 @@ impl Engine {
     }
 }
 
-/// Every engine, default first.
+/// Every engine in [`EngineId`] order. The default engine is Creality Print.
 pub const ENGINES: &[Engine] = &[
     Engine {
         id: EngineId::OrcaSlicer,
@@ -159,7 +159,7 @@ pub const ENGINES: &[Engine] = &[
         licence: "AGPL-3.0",
         source_url: "https://github.com/CrealityOfficial/CrealityPrint",
         repo: "CrealityOfficial/CrealityPrint",
-        tag: "v7.3.3",
+        tag: "v8.0.0",
         linux: &["CrealityPrint", "crealityprint", "creality-print"],
         macos: &["CrealityPrint", "Creality Print"],
         windows: &["CrealityPrint.exe"],
@@ -274,18 +274,44 @@ struct Settings {
     /// What older files always wrote, Creality Print even when nobody chose it.
     #[serde(rename = "default", skip_serializing)]
     legacy: Option<EngineId>,
+    /// Set when the person picks a default after Creality Print became the
+    /// out-of-the-box engine. A saved OrcaSlicer without this was the old
+    /// silent rewrite and is cleared on upgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    default_asked: bool,
     custom: BTreeMap<EngineId, PathBuf>,
     checked: BTreeMap<EngineId, Checked>,
 }
 
 impl Settings {
     fn choice(&self) -> Option<EngineId> {
-        self.chosen
-            .or(self.legacy.filter(|id| *id != EngineId::CrealityPrint))
+        match self.chosen {
+            // Old builds rewrote unasked Creality Print defaults to OrcaSlicer
+            // as `chosen`. Those are not real picks until `default_asked`.
+            Some(EngineId::OrcaSlicer) if !self.default_asked => None,
+            Some(id) => Some(id),
+            None => {
+                // Older files wrote "default" without "chosen". An unasked Orca
+                // or Creality entry follows today's default (Creality Print).
+                // Any other engine left in "default" was a real choice and is kept.
+                self.legacy
+                    .filter(|id| !matches!(id, EngineId::OrcaSlicer | EngineId::CrealityPrint))
+            }
+        }
     }
 
     fn engine(&self) -> EngineId {
         self.choice().unwrap_or_default()
+    }
+
+    /// Drop a silent OrcaSlicer `chosen` left by the old migration.
+    fn migrate_silent_orca(&mut self) -> bool {
+        if self.chosen == Some(EngineId::OrcaSlicer) && !self.default_asked {
+            self.chosen = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -310,20 +336,35 @@ impl Checked {
     }
 }
 
-fn read_settings(config: &Path) -> Settings {
+fn read_settings_file(config: &Path) -> Settings {
     std::fs::read(config.join(SETTINGS_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
+fn write_settings_file(config: &Path, settings: &Settings) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&config.join(SETTINGS_FILE), &bytes)
+}
+
+/// Load settings, clearing a silent OrcaSlicer default once on upgrade.
+fn read_settings(config: &Path) -> Settings {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut settings = read_settings_file(config);
+    if settings.migrate_silent_orca() {
+        let _ = write_settings_file(config, &settings);
+    }
+    settings
+}
+
 fn edit_settings(config: &Path, edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut settings = read_settings(config);
+    let mut settings = read_settings_file(config);
+    let _ = settings.migrate_silent_orca();
     settings.chosen = settings.choice();
     edit(&mut settings);
-    let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-    crate::work_file::write_private_atomic(&config.join(SETTINGS_FILE), &bytes)
+    write_settings_file(config, &settings)
 }
 
 pub fn default_engine(config: &Path) -> EngineId {
@@ -331,7 +372,10 @@ pub fn default_engine(config: &Path) -> EngineId {
 }
 
 pub fn set_default(config: &Path, id: EngineId) -> Result<(), String> {
-    edit_settings(config, |s| s.chosen = Some(id))
+    edit_settings(config, |s| {
+        s.chosen = Some(id);
+        s.default_asked = true;
+    })
 }
 
 fn custom_path(config: &Path, id: EngineId) -> Option<PathBuf> {
@@ -468,15 +512,18 @@ pub fn list(config: &Path, host: &Host) -> Vec<EngineView> {
                 .as_ref()
                 .filter(|f| headless_switch(e.id, &f.path).is_some())
                 .and_then(|f| build::creality_version(&f.path));
-            let version = checked
-                .and_then(|c| c.health.version.clone())
-                .or(inside)
-                .or_else(|| tag.and_then(install::parse_version))
-                .or_else(|| {
-                    found
-                        .as_ref()
-                        .and_then(|f| detect::version_in_path(&f.path))
-                });
+            // Files beat a stale start-check (8.0 used to cache "7.3" from a
+            // truncated Creality_Print V7.3. fragment). Take the higher.
+            let version = build::higher_version(
+                checked.and_then(|c| c.health.version.clone()),
+                inside,
+            )
+            .or_else(|| tag.and_then(install::parse_version))
+            .or_else(|| {
+                found
+                    .as_ref()
+                    .and_then(|f| detect::version_in_path(&f.path))
+            });
             let custom_path = set.custom.get(&e.id).cloned();
             EngineView {
                 id: e.id,

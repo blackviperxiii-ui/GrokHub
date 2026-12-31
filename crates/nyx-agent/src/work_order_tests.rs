@@ -11,7 +11,9 @@ fn full() -> Value {
         },
         "steps": ["Add a test", "Fix parse"],
         "constraints": ["No new dependencies"],
-        "target": {"writes": ["src/parse.rs"], "reads": ["src/lib.rs"]},
+        "invariants": ["public API stable"],
+        "verify": "cargo test -p parse",
+        "target": {"writes": ["src/parse.rs"], "reads": ["src/lib.rs"], "symbols": ["parse"]},
         "acceptance": [
             {"kind": "command", "run": "cargo test -p parse", "expect": "ok"},
             {"kind": "file", "path": "src/parse.rs"},
@@ -34,6 +36,10 @@ fn a_full_order_parses_every_field() {
     assert_eq!(order.title, "Fix the parser");
     assert_eq!(order.context.read_first, vec!["src/parse.rs"]);
     assert_eq!(order.target.reads, vec!["src/lib.rs"]);
+    assert_eq!(order.target.symbols, vec!["parse"]);
+    assert_eq!(order.invariants, vec!["public API stable"]);
+    assert_eq!(order.verify, "cargo test -p parse");
+    assert_eq!(order.verify_command(), Some("cargo test -p parse"));
     assert_eq!(order.acceptance.len(), 5);
     assert_eq!(order.report.format, Format::Markdown);
     assert_eq!(order.report.max_words, Some(5));
@@ -181,8 +187,11 @@ fn the_rendered_task_carries_the_whole_order() {
          Continues task t0.\n\
          Steps:\n1. Add a test\n2. Fix parse\n\
          Constraints:\n- No new dependencies\n\
+         Invariants:\n- public API stable\n\
          You may change:\n- src/parse.rs\n\
          Read only:\n- src/lib.rs\n\
+         Symbols:\n- parse\n\
+         Verify with: `cargo test -p parse`\n\
          Done when every check passes:\n\
          - `cargo test -p parse` exits 0 and its output matches `ok`\n\
          - `src/parse.rs` exists\n\

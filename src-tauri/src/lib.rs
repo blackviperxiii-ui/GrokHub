@@ -2849,6 +2849,7 @@ fn chip_row(
             excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
         }
         // Surface priority: explicit chat ask > Home > chips > proactive.
+        // On Home, open loops already fill Needs Attention — never also as chips.
         if surface == chips::HOME {
             for loop_ in &store.loops {
                 if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
@@ -6191,6 +6192,7 @@ pub fn run() {
             commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
+            commands::pulse::playbook_mismatch_summary,
             commands::pulse::forget_learned_patterns,
             commands::pulse::learned_say,
             commands::pulse::get_interests,

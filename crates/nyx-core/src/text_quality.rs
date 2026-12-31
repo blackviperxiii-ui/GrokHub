@@ -597,7 +597,17 @@ fn novel_action(proposal: &str, source: &str) -> bool {
     let src: HashSet<String> = content_tokens(source).into_iter().collect();
     content_tokens(proposal)
         .iter()
-        .any(|tok| !src.contains(tok) && !IMPERATIVE.contains(&tok.as_str()))
+        .any(|tok| !src.contains(tok) && !non_novel_token(tok))
+}
+
+/// Tokens that never rescue an echo: action verbs already required, plus
+/// hollow person-references that add no concrete next step.
+fn non_novel_token(tok: &str) -> bool {
+    IMPERATIVE.contains(&tok)
+        || matches!(
+            tok,
+            "user" | "them" | "their" | "they" | "he" | "she" | "him" | "her" | "his"
+        )
 }
 
 fn repeats_words(proposal: &str, source: &str) -> bool {
@@ -1216,8 +1226,10 @@ const IMPERATIVE: &[&str] = &[
     "debug",
     "decide",
     "deploy",
+    "describe",
     "draft",
     "email",
+    "explain",
     "file",
     "finish",
     "fix",
@@ -1226,6 +1238,7 @@ const IMPERATIVE: &[&str] = &[
     "install",
     "investigate",
     "land",
+    "list",
     "measure",
     "merge",
     "open",
@@ -1244,6 +1257,7 @@ const IMPERATIVE: &[&str] = &[
     "reply",
     "resolve",
     "respond",
+    "retry",
     "review",
     "run",
     "schedule",
@@ -1251,9 +1265,11 @@ const IMPERATIVE: &[&str] = &[
     "send",
     "set",
     "ship",
+    "show",
     "sign",
     "start",
     "submit",
+    "summarize",
     "sync",
     "test",
     "try",
@@ -1750,6 +1766,26 @@ mod tests {
             }
             QualityVerdict::Reject(r) => panic!("{r:?}"),
         }
+    }
+
+    #[test]
+    fn user_them_their_never_rescue_an_echo() {
+        let source = "my K2 Plus first layer keeps failing";
+        assert!(is_echo(
+            "Fix K2 Plus first layer keeps failing for user",
+            source
+        ));
+        assert!(is_echo(
+            "Fix their K2 Plus first layer keeps failing",
+            source
+        ));
+        let r = reasons(evaluate_with(
+            Surface::QuickChip,
+            "Fix K2 Plus first layer keeps failing for user",
+            &[source],
+            false,
+        ));
+        assert!(r.contains(&RejectReason::EchoesSource), "{r:?}");
     }
 
     #[test]

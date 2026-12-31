@@ -106,6 +106,7 @@ pub mod log;
 pub mod match_ask;
 pub mod online_availability;
 pub mod orchestration;
+pub mod planner_executor;
 pub mod policy;
 pub mod prefs;
 mod private_text;
@@ -116,9 +117,11 @@ pub mod refresh;
 pub mod refusal_retry;
 pub mod route_mode;
 pub mod score;
+pub mod sequence;
 pub mod session_metrics;
 pub mod signals;
 pub mod sizing;
+pub mod gru_gate;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
@@ -161,6 +164,12 @@ pub fn register_learn_forget_hooks() {
     nyx_core::learn::hub::register_forget_hook("route_bandit", bandit::forget_all);
     nyx_core::learn::hub::register_forget_hook("route_knn", knn::forget_all);
     nyx_core::learn::hub::register_forget_hook("route_feedback", feedback::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_sequence", sequence::forget_all);
+    nyx_core::learn::hub::register_forget_hook("local_habit", local_habit::forget_all);
+    nyx_core::learn::hub::register_forget_hook("playbook_log", |_| {
+        nyx_core::learn::playbook_log::forget_sessions();
+        Ok(())
+    });
 }
 pub use log::{Chosen, RouteRecord};
 

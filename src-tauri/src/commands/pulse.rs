@@ -46,6 +46,18 @@ pub(crate) async fn forget_learned_patterns(
     .await?
 }
 
+/// Local-only playbook mismatch review (developer diagnostic). No Chat, no
+/// notifications — hashed ids and counts only.
+#[tauri::command]
+pub(crate) async fn playbook_mismatch_summary(
+    state: State<'_, ShellState>,
+    limit: Option<u32>,
+) -> Result<nyx_core::learn::playbook_log::MismatchSummary, String> {
+    let dir = state.config_dir.clone();
+    let lim = limit.unwrap_or(nyx_core::learn::playbook_log::MISMATCH_TOP_N as u32) as usize;
+    off_main(move || nyx_core::learn::playbook_log::summarize(&dir, lim)).await
+}
+
 /// Local-only private learning timeline; not part of paired-web commands.
 #[tauri::command]
 pub(crate) async fn get_growth(

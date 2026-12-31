@@ -1407,28 +1407,29 @@ mod tests {
         let full = ToolSet::FULL;
         let cases = [
             (
+                // WorkOrder gained invariants/verify/symbols (+136 B schema).
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_844,
+                20_980,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_844,
+                20_980,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                13_167,
+                13_190,
             ),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                12_324,
+                12_460,
             ),
         ];
         for (label, gate, set, budget) in cases {

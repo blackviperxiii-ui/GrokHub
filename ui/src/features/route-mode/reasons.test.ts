@@ -57,6 +57,9 @@ describe("route why tooltip", () => {
     expect(pillLabel("free", "GLM 5.3")).toBe("Free · GLM 5.3");
     expect(pillLabel("cloud", "Grok 4.7")).toBe("Cloud · Grok 4.7");
     expect(pillLabel(undefined, "Grok 4.7")).toBe("Grok 4.7");
+    expect(pillLabel("local", "Planned: Free Cloud · Executed: Local")).toBe(
+      "Planned: Free Cloud · Executed: Local",
+    );
   });
 
   it("uses honest trigger-specific copy for stage4 escalations and prefers dynamic detail", () => {

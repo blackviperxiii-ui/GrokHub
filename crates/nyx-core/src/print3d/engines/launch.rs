@@ -285,7 +285,7 @@ mod tests {
         let dir = crate::print3d::plate::Scratch::new().unwrap();
         let program = dir.0.join("CrealityPrint");
         fs::write(&program, b"\0Creality_Print V7.2.1.5476\0").unwrap();
-        let why = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+        let why = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings.";
         for id in [EngineId::CrealityPrint, EngineId::OrcaSlicer] {
             assert_eq!(
                 command_for(id, &program, None, &["--slice"]).unwrap_err(),

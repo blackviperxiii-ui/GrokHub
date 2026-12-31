@@ -728,6 +728,8 @@ pub struct StoredEvent {
     pub outcome: Option<bool>,
     pub outcome_kind: Option<String>,
     pub weight: f64,
+    /// Present when the writer set a dedupe key (playbook meta, chip rows, …).
+    pub dedupe_key: Option<String>,
 }
 
 /// Stored row in `decisions` (read-back for tests / replay).
@@ -1590,7 +1592,7 @@ impl EventStore {
             .conn
             .prepare(
                 "SELECT id, at_ms, kind, subject, context, context_hash, origin,
-                        correlation_id, value, outcome, outcome_kind, weight
+                        correlation_id, value, outcome, outcome_kind, weight, dedupe_key
                  FROM events ORDER BY id ASC",
             )
             .map_err(err)?;
@@ -1610,6 +1612,7 @@ impl EventStore {
                     outcome: outcome.map(|v| v != 0),
                     outcome_kind: r.get(10)?,
                     weight: r.get(11)?,
+                    dedupe_key: r.get(12)?,
                 })
             })
             .map_err(err)?
