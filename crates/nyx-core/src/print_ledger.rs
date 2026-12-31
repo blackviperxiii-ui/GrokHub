@@ -18,7 +18,7 @@ use crate::work_file::{lock_board, write_private_atomic};
 mod ratings;
 pub use ratings::{
     rate, record_vision_outcome, Outcome, PastPrints, Rated, RatedFilament, Rating, RatingSource,
-    Wanted,
+    VisionIngest, Wanted,
 };
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";

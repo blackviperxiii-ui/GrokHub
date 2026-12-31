@@ -176,16 +176,28 @@ fn file_fits(job: &Job, want: &str) -> bool {
         || same(base_name(&job.job.name), base_name(want))
 }
 
-/// Tag the matching active or newest matching job on `printer` with a Vision Guard
-/// outcome (`source: RatingSource::Vision`). Returns `Ok(true)` if tagged, `Ok(false)`
-/// if no matching job is in the ledger yet or the user already set a manual rating.
+/// Result of trying to attach a Vision Guard outcome to a ledger job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionIngest {
+    /// The matching active job was tagged.
+    Recorded,
+    /// No matching active job is in the ledger yet — retry later.
+    Pending,
+    /// A person already rated the matching job — do not retry or overwrite.
+    Skipped,
+}
+
+/// Tag the matching *active* job on `printer` with a Vision Guard outcome
+/// (`source: RatingSource::Vision`). Never falls back to an older completed
+/// print of the same file name; callers should retry [`VisionIngest::Pending`]
+/// until the live job reaches the ledger.
 pub fn record_vision_outcome(
     config_dir: &Path,
     printer: &str,
     file: Option<&str>,
     outcome: Outcome,
     now_ms: u64,
-) -> Result<bool, String> {
+) -> Result<VisionIngest, String> {
     edit(config_dir, |ledger| {
         let want_file = file.map(str::trim).filter(|f| !f.is_empty());
         let newest = |pred: &dyn Fn(&Job) -> bool| -> Option<usize> {
@@ -197,25 +209,26 @@ pub fn record_vision_outcome(
                 .max_by_key(|(_, j)| j.job.started)
                 .map(|(idx, _)| idx)
         };
+        // Only the live print. File-name equality alone does not identify a job,
+        // so never tag an arbitrarily old completed reprint of the same file.
         let target = if let Some(want) = want_file {
             newest(&|j| j.job.end == JobEnd::Running && file_fits(j, want))
-                .or_else(|| newest(&|j| file_fits(j, want)))
         } else {
             newest(&|j| j.job.end == JobEnd::Running)
         };
         let Some(idx) = target else {
-            return Ok(false);
+            return Ok(VisionIngest::Pending);
         };
         let found = &mut ledger.jobs[idx];
         if found.rating.is_some_and(|r| r.source == RatingSource::User) {
-            return Ok(false);
+            return Ok(VisionIngest::Skipped);
         }
         found.rating = Some(Rating {
             outcome,
             at_ms: now_ms,
             source: RatingSource::Vision,
         });
-        Ok(true)
+        Ok(VisionIngest::Recorded)
     })
 }
 
@@ -324,18 +337,28 @@ impl Ledger {
             .filter(|r| same_printer(r) && r.filaments.iter().any(this_one))
             .take(RECENT)
             .collect();
-        let resolved = scoped.len() >= RESOLVED_STREAK
-            && scoped[..RESOLVED_STREAK]
-                .iter()
-                .all(|r| r.rating.outcome == Outcome::Great);
+        // Newest-first: index of the first rating older than the newest
+        // RESOLVED_STREAK of Greats. Failures at/after that index stay resolved
+        // even when a newer unrelated failure lands after the streak.
+        let resolved_from = (scoped.len() >= RESOLVED_STREAK)
+            .then(|| {
+                (0..=scoped.len() - RESOLVED_STREAK).find(|&i| {
+                    scoped[i..i + RESOLVED_STREAK]
+                        .iter()
+                        .all(|r| r.rating.outcome == Outcome::Great)
+                })
+            })
+            .flatten()
+            .map(|i| i + RESOLVED_STREAK);
+        let resolved_before_ms = resolved_from.map(|i| scoped[i - 1].rating.at_ms);
 
         let mut seen = BTreeMap::new();
         let mut vision_outcomes = BTreeSet::new();
-        for r in &scoped {
+        for (i, r) in scoped.iter().enumerate() {
             let outcome = r.rating.outcome;
             if outcome == Outcome::Great {
                 *seen.entry(outcome).or_insert(0) += 1;
-            } else if !resolved && outcome.is_printer_scoped() {
+            } else if outcome.is_printer_scoped() && resolved_from.is_none_or(|cutoff| i < cutoff) {
                 *seen.entry(outcome).or_insert(0) += 1;
                 if r.rating.source == RatingSource::Vision {
                     vision_outcomes.insert(outcome);
@@ -345,21 +368,23 @@ impl Ledger {
 
         let mut same_warps = 0usize;
         let mut other_warps = 0usize;
-        if !resolved {
-            for r in all
-                .iter()
-                .filter(|r| r.filaments.iter().any(of_material))
-                .take(RECENT)
-            {
-                if r.rating.outcome == Outcome::Warping {
-                    if same_printer(r) {
-                        same_warps += 1;
-                    } else {
-                        other_warps += 1;
-                    }
-                    if r.rating.source == RatingSource::Vision {
-                        vision_outcomes.insert(Outcome::Warping);
-                    }
+        for r in all
+            .iter()
+            .filter(|r| r.filaments.iter().any(of_material))
+            .take(RECENT)
+        {
+            if r.rating.outcome == Outcome::Warping {
+                let older_than_streak = resolved_before_ms.is_some_and(|ms| r.rating.at_ms < ms);
+                if older_than_streak {
+                    continue;
+                }
+                if same_printer(r) {
+                    same_warps += 1;
+                } else {
+                    other_warps += 1;
+                }
+                if r.rating.source == RatingSource::Vision {
+                    vision_outcomes.insert(Outcome::Warping);
                 }
             }
         }

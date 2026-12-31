@@ -12,7 +12,7 @@ use nyx_core::local_discover::{self, FoundModel, Source};
 use nyx_core::print_alerts::vision::{
     VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
 };
-use nyx_core::print_ledger::Outcome;
+use nyx_core::print_ledger::{Outcome, VisionIngest};
 use tauri::State;
 
 use super::notice::PrintNotice;
@@ -25,6 +25,8 @@ struct Session {
     target: Target,
     guard: Mutex<VisionGuard>,
     stopped: AtomicBool,
+    /// Alert still waiting for its active ledger job (missing sync).
+    pending_alert: Mutex<Option<VisionAlert>>,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
@@ -58,9 +60,14 @@ fn classify_vision_outcome(alert: &VisionAlert) -> Outcome {
     }
 }
 
-/// Record a Vision Guard critical alert on the matching ledger job without failing
-/// when the job is not in the ledger yet.
-fn ingest_vision_alert(dir: &Path, printer: &str, alert: &VisionAlert) -> Result<bool, String> {
+/// Record a Vision Guard critical alert on the matching active ledger job.
+/// [`VisionIngest::Pending`] means retry once the job reaches the ledger;
+/// [`VisionIngest::Skipped`] means a person already rated it.
+fn ingest_vision_alert(
+    dir: &Path,
+    printer: &str,
+    alert: &VisionAlert,
+) -> Result<VisionIngest, String> {
     super::ledger::tag_vision_failure(
         dir,
         printer,
@@ -92,6 +99,7 @@ fn start(dir: &Path, name: &str, config: VisionConfig) -> Result<String, String>
             target,
             guard: Mutex::new(guard),
             stopped: AtomicBool::new(false),
+            pending_alert: Mutex::new(None),
         }),
     );
     Ok(id)
@@ -155,13 +163,26 @@ fn frame(
         return Err(ENDED.into());
     }
     if let Ok(ref status) = result {
-        if let Some(alert) = status
+        let mut pending = s.pending_alert.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = status
             .alert
             .as_ref()
             .filter(|a| prev_alert_id != Some(a.id))
-        {
-            if let Err(err) = ingest_vision_alert(dir, &s.printer, alert) {
-                eprintln!("vision guard: couldn't record alert to ledger: {err}");
+            .cloned();
+        if let Some(alert) = fresh {
+            *pending = Some(alert);
+        }
+        if let Some(alert) = pending.clone() {
+            match ingest_vision_alert(dir, &s.printer, &alert) {
+                Ok(VisionIngest::Recorded) | Ok(VisionIngest::Skipped) => {
+                    *pending = None;
+                }
+                Ok(VisionIngest::Pending) => {
+                    // Keep retrying on later frames until the active job syncs in.
+                }
+                Err(err) => {
+                    eprintln!("vision guard: couldn't record alert to ledger: {err}");
+                }
             }
         }
     }

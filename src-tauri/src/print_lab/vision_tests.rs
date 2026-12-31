@@ -156,7 +156,9 @@ fn vision_alert_tags_matching_ledger_job_and_handles_missing_job_safely() {
     use nyx_core::print3d::profiles::ProfileRegistry;
     use nyx_core::print3d::session::{Selection, Session, SessionFilament, TuneRequest};
     use nyx_core::print_alerts::vision::WARMUP_FRAMES;
-    use nyx_core::print_ledger::{self, Job, Ledger, RatingSource, Spool, Use, LEDGER_FILE};
+    use nyx_core::print_ledger::{
+        self, Job, Ledger, RatingSource, Spool, Use, VisionIngest, LEDGER_FILE,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -168,7 +170,7 @@ fn vision_alert_tags_matching_ledger_job_and_handles_missing_job_safely() {
     std::fs::create_dir_all(&dir.0).unwrap();
     save(&dir.0, "127.0.0.1");
 
-    // No matching job in ledger yet: never crashes or errors.
+    // No matching job in ledger yet: Pending (retry later), never crashes.
     let early_alert = VisionAlert {
         id: 1,
         file: Some("plate.gcode".into()),
@@ -178,7 +180,7 @@ fn vision_alert_tags_matching_ledger_job_and_handles_missing_job_safely() {
     };
     assert_eq!(
         ingest_vision_alert(&dir.0, "K2 Plus", &early_alert),
-        Ok(false)
+        Ok(VisionIngest::Pending)
     );
 
     // Seed ledger with a running job and spool.
@@ -340,9 +342,10 @@ fn vision_alert_tags_matching_ledger_job_and_handles_missing_job_safely() {
         nyx_core::now_ms(),
     )
     .unwrap();
+    // Finished + user-rated: no Running match, so Pending (not an overwrite).
     assert_eq!(
         ingest_vision_alert(&dir.0, "K2 Plus", &early_alert),
-        Ok(false)
+        Ok(VisionIngest::Pending)
     );
     assert_eq!(
         print_ledger::load(&dir.0).unwrap().jobs[0]
@@ -351,4 +354,150 @@ fn vision_alert_tags_matching_ledger_job_and_handles_missing_job_safely() {
             .outcome,
         Outcome::Warping
     );
+}
+
+#[test]
+fn vision_frame_retries_pending_alert_until_active_job_is_in_ledger() {
+    use nyx_core::creality::{GramsFrom, JobEnd, PastJob, ToolUse};
+    use nyx_core::print_alerts::vision::WARMUP_FRAMES;
+    use nyx_core::print_ledger::{self, Job, Ledger, RatingSource, Spool, Use, LEDGER_FILE};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "print-lab-vision-retry-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    save(&dir.0, "127.0.0.1");
+
+    // Ledger starts empty — alert must stay pending across frames.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let text = String::from_utf8_lossy(&req[..n]);
+            if let Some(raw_img) = text
+                .split("img=")
+                .nth(1)
+                .and_then(|s| s.split([' ', '&', '\r', '\n']).next())
+            {
+                let img_url = raw_img
+                    .replace("%3A", ":")
+                    .replace("%3a", ":")
+                    .replace("%2F", "/")
+                    .replace("%2f", "/");
+                let _ = nyx_core::http::agent(nyx_core::http::Opts::default())
+                    .get(&img_url)
+                    .call();
+            }
+            let body = r#"{"detections":[["failure",0.95]]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let config = VisionConfig {
+        enabled: true,
+        obico_port: port,
+        docker_bridge: false,
+        vlm: None,
+    };
+    let id = start(&dir.0, "K2 Plus", config).unwrap();
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut image, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpeg = base64::engine::general_purpose::STANDARD.encode(image.into_inner());
+    let job = VisionJob {
+        state: "printing".into(),
+        file: Some("plate.gcode".into()),
+        ..VisionJob::default()
+    };
+    for _ in 0..(WARMUP_FRAMES + 2) {
+        let _ = frame(&dir.0, &id, job.clone(), Some(jpeg.clone()), false).unwrap();
+    }
+    assert!(
+        print_ledger::load(&dir.0).is_err()
+            || print_ledger::load(&dir.0)
+                .unwrap()
+                .jobs
+                .iter()
+                .all(|j| j.rating.is_none()),
+        "alert must not be lost onto a missing/wrong job before sync"
+    );
+
+    // Sync the active job in; later frames retry the pending alert without
+    // another Obico call (jpeg=None keeps status + runs ledger ingest).
+    let spool = Spool {
+        id: "sp1".into(),
+        name: "Test PLA".into(),
+        material: "PLA".into(),
+        color: "#ff0000".into(),
+        grams: 500.0,
+        printer: "K2 Plus".into(),
+        since: 1,
+        placed: 1,
+        ..Spool::default()
+    };
+    let seeded = Ledger {
+        spools: vec![spool],
+        jobs: vec![Job {
+            printer: "K2 Plus".into(),
+            job: PastJob {
+                key: "moonraker:1:100".into(),
+                file: "plate.gcode".into(),
+                name: "plate.gcode".into(),
+                end: JobEnd::Running,
+                cause: None,
+                started: 100,
+                ended: None,
+                print_secs: None,
+                uses: Vec::new(),
+                file_kept: false,
+                bytes: None,
+            },
+            spent: vec![Use {
+                need: ToolUse {
+                    tool: 0,
+                    material: Some("PLA".into()),
+                    color: Some("#ff0000".into()),
+                    grams: Some(15.0),
+                    from: GramsFrom::Slicer,
+                },
+                taken: None,
+                by_hand: false,
+            }],
+            ran_ms: Some(100_000),
+            over_ms: None,
+            rating: None,
+        }],
+        ..Ledger::default()
+    };
+    std::fs::write(
+        dir.0.join(LEDGER_FILE),
+        serde_json::to_vec(&seeded).unwrap(),
+    )
+    .unwrap();
+
+    let status = frame(&dir.0, &id, job.clone(), None, false).unwrap();
+    assert!(status.alert.is_some(), "alert stays visible while pending");
+    stop(&dir.0, &id);
+    let _ = server.join();
+
+    let after = print_ledger::load(&dir.0).unwrap();
+    let rating = after.jobs[0]
+        .rating
+        .expect("pending Vision Guard alert must tag once the active job syncs");
+    assert_eq!(rating.outcome, Outcome::Spaghetti);
+    assert_eq!(rating.source, RatingSource::Vision);
 }
