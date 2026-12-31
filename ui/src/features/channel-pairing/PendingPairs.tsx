@@ -8,7 +8,7 @@ import {
   refreshPendingPairs,
   usePendingPairs,
   type PendingPair,
-} from "./pendingPairs";
+} from "./pairingStore";
 
 export type PendingPairsProps = {
   /** Keep typed code / tokens; parent applies the returned Channels view. */

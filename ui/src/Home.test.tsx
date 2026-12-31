@@ -65,6 +65,7 @@ import {
   writeCachedHomePage,
 } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
+import { resetPendingPairsForTest } from "./features/channel-pairing/pairingStore";
 import homeTilesCss from "./features/home-tiles/home-tiles-visuals.css?raw";
 
 const XP: Xp = {
@@ -243,6 +244,8 @@ describe("Home", () => {
     api.homeSetup.mockReset().mockResolvedValue("Frame Rate is set up and counting frames.");
     api.homeSetupSteps.mockReset().mockResolvedValue("sudo setcap cap_perfmon+ep /usr/local/lib/loadout/fps-probe");
     api.openUrl.mockReset().mockResolvedValue();
+    resetPendingPairsForTest();
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
   });
 
   it("renders the layout's tiles in order from the fixture", async () => {
@@ -792,6 +795,46 @@ describe("Home", () => {
     await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("2 waiting to pair")));
     expect(phoneBtn).toHaveTextContent("2");
     expect(phoneBtn).toHaveTextContent("2 waiting to pair");
+  });
+
+  it("drops the Home phone badge from 1 to 0 when a pending request expires without busy polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      transportMock.inShell.mockReturnValue(true);
+      api.getHome.mockResolvedValue(PAGE);
+      const start = Date.now();
+      pairingApi.getChannelPairingRequests.mockResolvedValue([
+        {
+          id: "r-exp",
+          channel: "telegram",
+          channelName: "Telegram",
+          label: "@soon",
+          expiresMs: start + 60_000,
+          notified: true,
+        },
+      ]);
+      render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+      const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+      await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("1 waiting to pair")));
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(59_000);
+      });
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      pairingApi.getChannelPairingRequests.mockResolvedValue([]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      await waitFor(() => expect(phoneBtn.querySelector(".home-phone-badge")).toBeNull());
+      expect(phoneBtn).not.toHaveTextContent("waiting to pair");
+      expect(phoneBtn.getAttribute("aria-description") ?? "").not.toContain("waiting to pair");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

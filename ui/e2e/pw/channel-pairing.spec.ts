@@ -181,8 +181,7 @@ test.describe("channel pairing layout", () => {
       });
       expect(overflow).toBe(false);
 
-      const shot = `/opt/cursor/artifacts/channel-pairing-${size.width}x${size.height}.png`;
-      await page.screenshot({ path: shot, fullPage: false });
+      await section.scrollIntoViewIfNeeded();
       await page.screenshot({
         path: testInfo.outputPath(`channel-pairing-${size.width}x${size.height}.png`),
         fullPage: false,

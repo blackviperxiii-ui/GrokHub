@@ -20,7 +20,7 @@ import {
 } from "./channelsApi";
 import { PRODUCT_NAME } from "./brand";
 import { PendingPairs } from "./features/channel-pairing/PendingPairs";
-import { PAIRING_CHANGED_EVENT, refreshPendingPairs } from "./features/channel-pairing/pendingPairs";
+import { PAIRING_CHANGED_EVENT, refreshPendingPairs } from "./features/channel-pairing/pairingStore";
 import { copyText } from "./features/clipboard/copyText";
 import { startPoll } from "./features/poll/startPoll";
 import { subscribe } from "./transport";
@@ -84,6 +84,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [copied, setCopied] = useState<"link" | "secret" | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const lastFocusedTrigger = useRef(0);
   const copyTimer = useRef<number | undefined>(undefined);
   const busyRef = useRef(false);
   const telegramPairedAtQr = useRef(0);
@@ -136,7 +137,8 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   }
 
   useEffect(() => {
-    if (!focusTrigger || !shown) return;
+    if (!focusTrigger || !shown || lastFocusedTrigger.current === focusTrigger) return;
+    lastFocusedTrigger.current = focusTrigger;
     sectionRef.current?.scrollIntoView?.({ block: "start" });
     sectionRef.current?.focus({ preventScroll: true });
   }, [focusTrigger, shown]);

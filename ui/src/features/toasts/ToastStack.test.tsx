@@ -149,6 +149,27 @@ describe("ToastStack", () => {
     ]);
   });
 
+  it("holds startup pairing notices while ready is false and suppresses them when hush arrives", () => {
+    const onAction = vi.fn();
+    const notices = pushNotice(NO_NOTICES, "info", "@alice on Telegram wants to message Nyx", 0, {
+      priority: "high",
+      category: "system",
+      dedupKey: "channel-pair:req-1",
+      action: { kind: "channelPair", label: "Pair", id: "req-1" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-1" },
+      ...TOAST,
+    });
+    const { rerender } = render(
+      <ToastStack notices={notices} onAction={onAction} ready={false} allowToast={() => true} />,
+    );
+    expect(screen.queryByText("@alice on Telegram wants to message Nyx")).toBeNull();
+
+    rerender(
+      <ToastStack notices={notices} onAction={onAction} ready={true} allowToast={() => false} />,
+    );
+    expect(screen.queryByText("@alice on Telegram wants to message Nyx")).toBeNull();
+  });
+
   it("runs Undo from the toast, dismisses it, and the action is spent", async () => {
     const onAction = vi.fn();
     let notices: Notices = pushToastOnly(NO_NOTICES, "info", "Tidied 3 cards.", 0, { action: undoAction, from: "Home" });

@@ -135,6 +135,7 @@ export function ToastStack({
   suppressed = false,
   bellOpen = false,
   allowToast,
+  ready = true,
 }: {
   notices: Notices;
   /** `action` is the button pressed: the notice's `action` or its `secondary`. */
@@ -148,9 +149,11 @@ export function ToastStack({
   /** Extra interruption gate (DND, Quiet Hours, category). Skipped notices are
    * not replayed when the gate opens again. */
   allowToast?: (notice: Notice) => boolean;
+  /** False while startup notification/hush state is still loading. */
+  ready?: boolean;
 }) {
   const [state, setState] = useState(NO_TOASTS);
-  const next = syncToasts(state, notices, bellOpen, allowToast);
+  const next = syncToasts(state, notices, bellOpen, allowToast, ready);
   if (next !== state) setState(next);
   const shown = visibleToasts(next, notices);
   const lastShownRef = useRef<Notice[]>([]);

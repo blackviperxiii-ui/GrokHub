@@ -46,6 +46,9 @@ export function notifyChannel(notice: Notice): NotifyChannel {
       return "replies";
     case "system":
     case undefined: {
+      if (notice.dedupKey?.startsWith("channel-pair:")) {
+        return "replies";
+      }
       if (notice.dedupKey?.startsWith("update:") || notice.from === "Settings › About") {
         return "updates";
       }

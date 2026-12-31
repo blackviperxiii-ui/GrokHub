@@ -503,7 +503,7 @@ describe("Phone and chat apps", () => {
     ]);
     api.ignoreChannelPairing.mockResolvedValue({ ...none, status: "Ignored that pairing request." });
     await act(async () => {
-      const { refreshPendingPairs } = await import("./features/channel-pairing/pendingPairs");
+      const { refreshPendingPairs } = await import("./features/channel-pairing/pairingStore");
       await refreshPendingPairs();
     });
     await userEvent.click(await screen.findByRole("button", { name: "Ignore @other on Telegram" }));

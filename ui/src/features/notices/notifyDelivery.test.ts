@@ -87,6 +87,7 @@ describe("toastAllowed", () => {
     expect(toastAllowed(pairing, prefs(), { dnd: true, quiet: false, gaming: false })).toBe(false);
     expect(toastAllowed(pairing, prefs(), { dnd: false, quiet: true, gaming: false })).toBe(false);
     expect(toastAllowed(pairing, prefs(), { dnd: false, quiet: false, gaming: true })).toBe(false);
+    expect(toastAllowed(pairing, prefs({ notifyReplies: false }), NO_HUSH)).toBe(false);
     expect(toastAllowed(pairing, prefs(), NO_HUSH)).toBe(true);
   });
 

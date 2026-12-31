@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { NO_NOTICES, pushNotice, type Notices } from "../../notices";
+import { COALESCE_MS, markNoticeRead, NO_NOTICES, pushNotice, type Notices } from "../../notices";
 import {
   clearPairingNotice,
   pairingDedupKey,
   pairingNoticeText,
   reconcilePairingNotices,
-} from "./pendingPairs";
+} from "./pairingStore";
 
 const row = (id: string, label = "@user", notified = false) => ({
   id,
@@ -34,13 +34,45 @@ describe("channel pairing notices", () => {
     }
   });
 
-  it("does not re-raise for notified or duplicate ids", () => {
-    const first = reconcilePairingNotices(NO_NOTICES, [row("a")]);
-    const again = reconcilePairingNotices(first.notices, [row("a")]);
-    expect(again.notices.items).toHaveLength(1);
-    expect(again.notices.items[0].id).toBe(first.notices.items[0].id);
+  it("does not re-raise or modify an existing notice for notified or duplicate ids", () => {
+    const t0 = 1_000;
+    const first = reconcilePairingNotices(NO_NOTICES, [row("a", "@alice")], t0);
+    const noticeId = first.notices.items[0].id;
 
-    const skip = reconcilePairingNotices(NO_NOTICES, [row("a", "@user", true)]);
+    // Push a newer notice so "a" sits at index 1 while still unread and unseen.
+    const unreadBaseline = pushNotice(first.notices, "info", "Later event", t0 + 1_000);
+    const readBaseline = markNoticeRead(unreadBaseline, noticeId);
+
+    for (const [label, baseline, expectedRead, expectedSeen] of [
+      ["unread", unreadBaseline, false, false],
+      ["read", readBaseline, true, true],
+    ] as const) {
+      const expectedOrder = baseline.items.map((n) => n.id);
+      const expectedNotice = { ...baseline.items.find((n) => n.id === noticeId)! };
+      expect(expectedOrder[1], `${label} order`).toBe(noticeId);
+      expect(expectedNotice.read, `${label} read`).toBe(expectedRead);
+      expect(expectedNotice.seen, `${label} seen`).toBe(expectedSeen);
+
+      // Repeat both inside COALESCE_MS and past COALESCE_MS with a changed label.
+      for (const repeatAt of [t0 + 5_000, t0 + COALESCE_MS + 10_000]) {
+        const repeatLabel = repeatAt === t0 + 5_000 ? "@alice-renamed" : "@alice-again";
+        const again = reconcilePairingNotices(baseline, [row("a", repeatLabel)], repeatAt);
+        expect(again.notices.items).toHaveLength(2);
+        expect(again.notices.next).toBe(baseline.next);
+        expect(again.notices.items.map((n) => n.id)).toEqual(expectedOrder);
+        const matches = again.notices.items.filter((n) => n.dedupKey === pairingDedupKey("a"));
+        expect(matches).toHaveLength(1);
+        expect(matches[0]).toEqual(expectedNotice);
+        expect(matches[0].id).toBe(noticeId);
+        expect(matches[0].text).toBe("@alice on Telegram wants to message Nyx");
+        expect(matches[0].at).toBe(t0);
+        expect(matches[0].count).toBe(1);
+        expect(matches[0].read).toBe(expectedRead);
+        expect(matches[0].seen).toBe(expectedSeen);
+      }
+    }
+
+    const skip = reconcilePairingNotices(NO_NOTICES, [row("a", "@user", true)], t0);
     expect(skip.notices.items).toHaveLength(0);
     expect(skip.acknowledge).toEqual([]);
   });

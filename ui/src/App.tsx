@@ -30,7 +30,7 @@ import {
   pairPending,
   refreshPendingPairs,
   useChannelPairingNotices,
-} from "./features/channel-pairing/pendingPairs";
+} from "./features/channel-pairing/pairingStore";
 import { setLowFilamentPrefs } from "./features/print-lab/lowFilamentApi";
 import { announceProviders } from "./features/openrouter/providersChanged";
 import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
@@ -353,6 +353,9 @@ export function App() {
     printCriticalAlerts: true,
   });
   const [notifyHush, setNotifyHush] = useState<NotifyHush>(NO_HUSH);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [hushLoaded, setHushLoaded] = useState(false);
+  const hushReady = capsLoaded && settingsLoaded && (!caps.notifications || hushLoaded);
   const [activityOpen, setActivityOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "denied",
@@ -500,7 +503,7 @@ export function App() {
       );
     }, []),
   );
-  useChannelPairingNotices(inShell() && !caps.remote, setNotices);
+  useChannelPairingNotices(inShell() && !caps.remote, setNotices, hushReady);
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
     (kind: NoticeKind, conversationId: string, words: (name: string) => string, label: string) => {
@@ -580,7 +583,9 @@ export function App() {
         notifyProactive: s.notifyProactive,
         printCriticalAlerts: s.printCriticalAlerts,
       });
-      setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      if (typeof s.dnd === "boolean") {
+        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      }
     };
     getSettings().then(
       (s) => {
@@ -588,8 +593,11 @@ export function App() {
         setDockPanels(s.dockPanels ?? false);
         if (s.dockLayout) setDockLayout(s.dockLayout);
         applyNotify(s);
+        if (!dropped) setSettingsLoaded(true);
       },
-      () => {},
+      () => {
+        if (!dropped) setSettingsLoaded(true);
+      },
     );
     // A local read, so a chat's dock item can open its work card.
     getWorkboard().then(
@@ -639,7 +647,9 @@ export function App() {
           notifyProactive: s.notifyProactive,
           printCriticalAlerts: s.printCriticalAlerts,
         });
-        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+        if (typeof s.dnd === "boolean") {
+          setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+        }
       },
       () => {},
     );
@@ -648,16 +658,25 @@ export function App() {
   // muted mark and toast gate in sync.
   useEffect(() => {
     if (!caps.notifications || caps.remote) return;
+    let alive = true;
     const read = () =>
       getNotificationStatus().then(
         (status) => {
+          if (!alive) return;
           setNotifyHush({ dnd: status.dnd, quiet: status.quiet, gaming: status.gaming });
           setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          setHushLoaded(true);
         },
-        () => {},
+        () => {
+          if (alive) setHushLoaded(true);
+        },
       );
     void read();
-    return startPoll(() => void read(), { intervalMs: 30_000 });
+    const stop = startPoll(() => void read(), { intervalMs: 30_000 });
+    return () => {
+      alive = false;
+      stop();
+    };
   }, [caps.notifications, caps.remote]);
   // Read the name and picture again with each view, as above; Settings and
   // Get to know you also hand over a change the moment it lands.
@@ -1867,6 +1886,7 @@ export function App() {
         suppressed={modalOpen || activityOpen}
         bellOpen={noticeOpen}
         allowToast={(n) => toastAllowed(n, notifyPrefs, notifyHush)}
+        ready={hushReady}
       />
     </div>
   );

@@ -42,7 +42,7 @@ import { useReroll } from "./features/home-tiles/useReroll";
 import "./features/home-tiles/home-tiles-visuals.css";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
-import { pendingPairCount, usePendingPairs } from "./features/channel-pairing/pendingPairs";
+import { pendingPairCount, usePendingPairs } from "./features/channel-pairing/pairingStore";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { COMPANION_NAME } from "./brand";

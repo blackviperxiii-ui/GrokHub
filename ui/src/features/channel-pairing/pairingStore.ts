@@ -18,19 +18,61 @@ export type PendingPair = PairingRequest;
 
 type Listener = (rows: PendingPair[]) => void;
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 let cached: PendingPair[] = [];
 const listeners = new Set<Listener>();
 let refreshing: Promise<PendingPair[]> | null = null;
 let subscribed = false;
+let loaded = false;
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearExpiryTimer() {
+  if (expiryTimer !== null) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+}
+
+function liveOnly(rows: PendingPair[], now = Date.now()): PendingPair[] {
+  return rows.some((r) => r.expiresMs <= now) ? rows.filter((r) => r.expiresMs > now) : rows;
+}
+
+function scheduleExpiryTimer() {
+  clearExpiryTimer();
+  if (listeners.size === 0 || cached.length === 0) return;
+  const nearest = Math.min(...cached.map((r) => r.expiresMs));
+  const wait = Math.min(Math.max(1, nearest - Date.now()), MAX_TIMEOUT_MS);
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    const stillLive = liveOnly(cached);
+    if (stillLive.length !== cached.length) {
+      publish(stillLive);
+      void refreshPendingPairs();
+    } else {
+      scheduleExpiryTimer();
+    }
+  }, wait);
+}
 
 function publish(rows: PendingPair[]) {
-  cached = rows;
-  for (const listener of listeners) listener(rows);
+  cached = liveOnly(rows);
+  for (const listener of listeners) listener(cached);
+  scheduleExpiryTimer();
+}
+
+/** Reset module-level store state between unit tests. */
+export function resetPendingPairsForTest() {
+  clearExpiryTimer();
+  cached = [];
+  refreshing = null;
+  loaded = false;
+  subscribed = false;
 }
 
 /** Live pending count across all channels (for the Home badge). */
-export function pendingPairCount(rows: PendingPair[] = cached): number {
-  return rows.length;
+export function pendingPairCount(rows: PendingPair[] = cached, now = Date.now()): number {
+  return rows.filter((r) => r.expiresMs > now).length;
 }
 
 export function getCachedPendingPairs(): PendingPair[] {
@@ -39,14 +81,16 @@ export function getCachedPendingPairs(): PendingPair[] {
 
 export async function refreshPendingPairs(): Promise<PendingPair[]> {
   if (!inShell()) {
+    loaded = true;
     publish([]);
     return [];
   }
   refreshing ??= getChannelPairingRequests()
     .then((rows) => {
+      loaded = true;
       const next = rows ?? [];
       publish(next);
-      return next;
+      return cached;
     })
     .catch(() => {
       publish(cached);
@@ -59,11 +103,14 @@ export async function refreshPendingPairs(): Promise<PendingPair[]> {
 }
 
 export function subscribePendingPairs(listener: Listener): () => void {
+  cached = liveOnly(cached);
   listeners.add(listener);
   listener(cached);
   ensureEventSubscription();
+  scheduleExpiryTimer();
   return () => {
     listeners.delete(listener);
+    if (listeners.size === 0) clearExpiryTimer();
   };
 }
 
@@ -182,25 +229,37 @@ export function expiresInLabel(expiresMs: number, now = Date.now()): string {
   return `Expires in ${hours} h`;
 }
 
-/** Mount from App when desktop and not remote: subscribe, reconcile notices. */
+/** Mount from App when desktop and not remote: subscribe, reconcile notices.
+ * Waits for `hushReady` before raising startup pairing notices so DND, Quiet
+ * Hours, and gaming suppress toasts regardless of fetch arrival order. */
 export function useChannelPairingNotices(
   enabled: boolean,
   setNotices: (update: (now: Notices) => Notices) => void,
+  hushReady = true,
 ): void {
   const acknowledging = useRef(false);
   useEffect(() => {
     if (!enabled) return;
-    let alive = true;
-    const stopListen = subscribePendingPairs(() => {});
-    const run = async () => {
-      const rows = await refreshPendingPairs();
-      if (!alive) return;
-      const toAck: string[] = [];
-      setNotices((now) => {
-        const { notices, acknowledge } = reconcilePairingNotices(now, rows);
-        toAck.push(...acknowledge);
-        return notices;
-      });
+    void refreshPendingPairs();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void refreshPendingPairs();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    const stopEvent = subscribe(PAIRING_CHANGED_EVENT, () => {
+      void refreshPendingPairs();
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      void stopEvent.then((u) => u());
+    };
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled || !hushReady) return;
+    return subscribePendingPairs((rows) => {
+      if (!loaded) return;
+      const toAck = rows.filter((r) => Boolean(r.id) && !r.notified).map((r) => r.id);
+      setNotices((now) => reconcilePairingNotices(now, rows).notices);
       if (toAck.length && !acknowledging.current) {
         acknowledging.current = true;
         void markChannelPairingNotified(toAck).finally(() => {
@@ -208,22 +267,8 @@ export function useChannelPairingNotices(
           void refreshPendingPairs();
         });
       }
-    };
-    void run();
-    const onVis = () => {
-      if (document.visibilityState === "visible") void run();
-    };
-    document.addEventListener("visibilitychange", onVis);
-    const stopEvent = subscribe(PAIRING_CHANGED_EVENT, () => {
-      void run();
     });
-    return () => {
-      alive = false;
-      stopListen();
-      document.removeEventListener("visibilitychange", onVis);
-      void stopEvent.then((u) => u());
-    };
-  }, [enabled, setNotices]);
+  }, [enabled, hushReady, setNotices]);
 }
 
 /** React hook for the live pending list (Channels + Home). */
