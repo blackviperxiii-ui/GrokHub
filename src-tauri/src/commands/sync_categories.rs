@@ -101,7 +101,10 @@ pub(crate) async fn claim_routine_ownership(
             "Start share once so this computer has a device id before claiming a routine."
                 .to_string()
         })?;
-        nyx_core::mesh_collections::transfer_routine_owner(&dir, &name, &me)
+        match nyx_core::mesh_collections::claim_routine_owner(&dir, &name, &me)? {
+            nyx_core::mesh_collections::RoutineClaimOutcome::Taken { epoch }
+            | nyx_core::mesh_collections::RoutineClaimOutcome::Pending { epoch } => Ok(epoch),
+        }
     })
     .await?
 }

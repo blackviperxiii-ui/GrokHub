@@ -355,6 +355,7 @@ fn skip_echo(meta: &ItemMeta, for_peer: Option<&str>) -> bool {
 fn excluded_session_for_key(key: &str) -> Option<&str> {
     match ItemKind::parse(key) {
         Some((ItemKind::Chat, id)) => Some(id),
+        Some((ItemKind::ChatPin, id)) => Some(id),
         Some((ItemKind::ChatMsg, rest)) => rest.split_once('/').map(|(sid, _)| sid),
         Some((ItemKind::Attachment, rel)) => rel.split_once('/').map(|(sid, _)| sid),
         _ => None,
@@ -1889,7 +1890,9 @@ pub fn apply_page_from(
         }
     }
 
-    let _ = refresh_items(config_dir, "local", now_ms);
+    // Never pass the literal "local" — that would lock unassigned routines.
+    let refresh_id = mesh_collections::local_hub_device_id(config_dir).unwrap_or_default();
+    let _ = refresh_items(config_dir, &refresh_id, now_ms);
     if !peer_id.is_empty() {
         let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut log) = read_item_log(config_dir) {

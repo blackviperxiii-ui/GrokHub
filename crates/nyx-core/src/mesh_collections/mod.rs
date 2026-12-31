@@ -26,10 +26,12 @@ pub use payloads::{
     WorkCardPayload, SCHEMA_VERSION,
 };
 pub use sync_ops::{
-    apply_collections, category_for_kind_token, collection_digest, local_device_may_run_automation,
-    local_device_may_run_routine, local_hub_device_id, record_print_usage, retained_present_keys,
-    routine_owner_meta, scan_live_collections, set_chat_pin_explicit,
+    acknowledge_routine_claim, apply_collections, category_for_kind_token, claim_routine_owner,
+    collection_digest, is_placeholder_device_id, local_device_may_run_automation,
+    local_device_may_run_routine, local_hub_device_id, portable_trigger_label, record_print_usage,
+    retained_present_keys, routine_owner_meta, scan_live_collections, set_chat_pin_explicit,
     strip_unsupported_collections, this_device_owns_automation, this_device_owns_routine,
-    transfer_routine_owner, RoutineSyncMeta, AUTOMATION_OWNERS_FILE, CHAT_STATE_FILE,
-    NOTICE_STATE_FILE, PRINT_PRINTERS_FILE, PRINT_USAGE_FILE, ROUTINE_SYNC_SIDECAR,
+    transfer_routine_owner, RoutineClaimOutcome, RoutineSyncMeta, AUTOMATION_OWNERS_FILE,
+    CHAT_STATE_FILE, COLLECTION_META_FILE, NOTICE_STATE_FILE, PRINT_PRINTERS_FILE, PRINT_USAGE_FILE,
+    ROUTINE_SYNC_SIDECAR, WORK_DELETED_FILE,
 };

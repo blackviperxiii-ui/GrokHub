@@ -12,7 +12,8 @@ use crate::mesh_chat;
 use crate::workboard::BoardCard;
 
 use super::category::{category_enabled, peer_accepts_kind, SyncCategory};
-use super::hlc::{hlc_dominates, hlc_now};
+use super::hlc::{hlc_cmp, hlc_dominates, hlc_now};
+use std::cmp::Ordering;
 use super::payloads::{
     AutomationPayload, ChatStatePayload, LearningBeliefPayload, LearningHabitPayload,
     NoticeStatePayload, OpenLoopPayload, PrintPayload, RoutinePayload, WorkCardPayload,
@@ -28,6 +29,12 @@ pub const AUTOMATION_OWNERS_FILE: &str = "mesh-automation-owners.json";
 pub const PINS_FILE: &str = "shell-pins.json";
 pub const UPDATES_FILE: &str = "updates.json";
 pub const WORKBOARD_FILE: &str = "workboard.json";
+/// Stable per-item content digests + HLCs so rescans do not bump clocks.
+pub const COLLECTION_META_FILE: &str = "mesh-collection-meta.json";
+/// Workboard card ids deleted via sync (survive local rescans).
+pub const WORK_DELETED_FILE: &str = "mesh-work-deleted.json";
+/// Optional loop key → source chat id (for exclusion filtering).
+pub const LOOP_META_FILE: &str = "mesh-loop-meta.json";
 
 const SENSITIVE_LEARN_PREFIXES: &[&str] = &[
     "health:",
@@ -125,6 +132,58 @@ pub struct RoutineSyncMeta {
     pub owner_device_id: String,
     #[serde(default)]
     pub ownership_epoch: u64,
+    /// Claimant waiting for the current owner to acknowledge a handoff.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_owner: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pending_epoch: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineClaimOutcome {
+    /// Ownership assigned or refreshed on this device.
+    Taken { epoch: u64 },
+    /// Claim queued; current owner must acknowledge before ownership moves.
+    Pending { epoch: u64 },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionMetaEntry {
+    content_digest: String,
+    hlc: SyncHlc,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionMetaStore {
+    #[serde(default)]
+    entries: BTreeMap<String, CollectionMetaEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkDeletedStore {
+    #[serde(default)]
+    ids: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoopMetaStore {
+    /// loop key → source chat session id
+    #[serde(default)]
+    source_chats: BTreeMap<String, String>,
+}
+
+/// Placeholder device ids must never be persisted as routine owners.
+pub fn is_placeholder_device_id(id: &str) -> bool {
+    let t = id.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("local")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -203,13 +262,57 @@ fn envelope(
     }
 }
 
-fn digest_record(rec: &CollectionSyncRecord) -> String {
-    let body = serde_json::to_vec(rec).unwrap_or_default();
+/// Content digest excludes volatile HLC / parents / origin so rescans at a new
+/// wall clock do not look like content changes (echo suppression).
+pub fn collection_digest(rec: &CollectionSyncRecord) -> String {
+    let stable = json!({
+        "kind": rec.kind,
+        "id": rec.id,
+        "schemaVersion": rec.schema_version,
+        "deleted": rec.deleted,
+        "deletedAtMs": rec.deleted_at_ms,
+        "payload": rec.payload,
+    });
+    let body = serde_json::to_vec(&stable).unwrap_or_default();
     mesh_chat::digest_parts(&[&body])
 }
 
-pub fn collection_digest(rec: &CollectionSyncRecord) -> String {
-    digest_record(rec)
+fn load_collection_meta(config_dir: &Path) -> CollectionMetaStore {
+    read_json(&config_dir.join(COLLECTION_META_FILE))
+}
+
+fn save_collection_meta(config_dir: &Path, store: &CollectionMetaStore) -> Result<(), String> {
+    write_json(&config_dir.join(COLLECTION_META_FILE), store)
+}
+
+/// Reuse the prior HLC when content is unchanged; otherwise advance past it.
+fn stabilize_envelope(
+    config_dir: &Path,
+    key: &str,
+    device_id: &str,
+    now_ms: u64,
+    mut rec: CollectionSyncRecord,
+) -> CollectionSyncRecord {
+    let digest = collection_digest(&rec);
+    let mut store = load_collection_meta(config_dir);
+    if let Some(prev) = store.entries.get(key) {
+        if prev.content_digest == digest {
+            rec.hlc = prev.hlc.clone();
+            rec.parents.clear();
+            return rec;
+        }
+        rec.hlc = hlc_now(device_id, now_ms, Some(&prev.hlc));
+        rec.parents = vec![prev.hlc.clone()];
+    }
+    store.entries.insert(
+        key.to_string(),
+        CollectionMetaEntry {
+            content_digest: digest,
+            hlc: rec.hlc.clone(),
+        },
+    );
+    let _ = save_collection_meta(config_dir, &store);
+    rec
 }
 
 /// Map ItemKind-like token to category.
@@ -231,11 +334,129 @@ fn kind_enabled(config_dir: &Path, kind: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn finalize(config_dir: &Path, mut rec: CollectionSyncRecord) -> CollectionSyncRecord {
+fn finalize(
+    config_dir: &Path,
+    key: &str,
+    device_id: &str,
+    now_ms: u64,
+    mut rec: CollectionSyncRecord,
+) -> CollectionSyncRecord {
     if let Some(payload) = rec.payload.as_mut() {
         sanitize_value(config_dir, payload);
     }
-    rec
+    stabilize_envelope(config_dir, key, device_id, now_ms, rec)
+}
+
+fn work_deleted_ids(config_dir: &Path) -> BTreeSet<String> {
+    let store: WorkDeletedStore = read_json(&config_dir.join(WORK_DELETED_FILE));
+    store.ids
+}
+
+fn mark_work_deleted(config_dir: &Path, id: &str) -> Result<(), String> {
+    let mut store: WorkDeletedStore = read_json(&config_dir.join(WORK_DELETED_FILE));
+    store.ids.insert(id.to_string());
+    write_json(&config_dir.join(WORK_DELETED_FILE), &store)
+}
+
+fn clear_work_deleted(config_dir: &Path, id: &str) -> Result<(), String> {
+    let mut store: WorkDeletedStore = read_json(&config_dir.join(WORK_DELETED_FILE));
+    if store.ids.remove(id) {
+        write_json(&config_dir.join(WORK_DELETED_FILE), &store)?;
+    }
+    Ok(())
+}
+
+fn workboard_unreadable(config_dir: &Path) -> bool {
+    let path = config_dir.join(WORKBOARD_FILE);
+    match crate::work_file::read_board(&path) {
+        Ok(_) => false,
+        Err(_) => path.exists(),
+    }
+}
+
+fn open_loops_unreadable(config_dir: &Path) -> bool {
+    let path = crate::anticipation::open_loops_path(config_dir);
+    match fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(raw) if raw.trim().is_empty() => false,
+        Ok(raw) => {
+            serde_json::from_str::<crate::anticipation::OpenLoopsStore>(
+                raw.trim_start_matches('\u{feff}'),
+            )
+            .is_err()
+        }
+    }
+}
+
+fn print_ledger_unreadable(config_dir: &Path) -> bool {
+    match crate::print_ledger::load(config_dir) {
+        Ok(_) => false,
+        Err(_) => config_dir.join(crate::print_ledger::LEDGER_FILE).exists(),
+    }
+}
+
+fn loop_source_chat(config_dir: &Path, key: &str) -> Option<String> {
+    let store: LoopMetaStore = read_json(&config_dir.join(LOOP_META_FILE));
+    store
+        .source_chats
+        .get(key)
+        .cloned()
+        .or_else(|| store.source_chats.get(&crate::anticipation::normalize_loop_key(key)).cloned())
+}
+
+fn remember_loop_source_chat(config_dir: &Path, key: &str, source_chat: Option<&str>) {
+    let Some(chat) = source_chat.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut store: LoopMetaStore = read_json(&config_dir.join(LOOP_META_FILE));
+    store
+        .source_chats
+        .insert(key.to_string(), chat.to_string());
+    let _ = write_json(&config_dir.join(LOOP_META_FILE), &store);
+}
+
+/// True when this open-loop must stay local (excluded chat / Main / paused chats).
+fn loop_excluded_from_sync(
+    config_dir: &Path,
+    policy: &crate::chat_sync_policy::ChatSyncPolicy,
+    key: &str,
+) -> bool {
+    let canonical = crate::anticipation::normalize_loop_key(key);
+    if let Some(chat) = loop_source_chat(config_dir, key) {
+        if !crate::chat_sync_policy::chat_sync_allowed(policy, &chat) {
+            return true;
+        }
+    }
+    for candidate in [key, canonical.as_str()] {
+        if let Some(rest) = candidate.strip_prefix("chat:") {
+            let sid = rest.split('/').next().unwrap_or(rest);
+            if !crate::chat_sync_policy::chat_sync_allowed(policy, sid) {
+                return true;
+            }
+        }
+    }
+    for excluded in policy.retained_excluded_ids() {
+        if key.contains(&excluded) || canonical.contains(&excluded) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Portable trigger labels — never raw Debug or local filesystem paths.
+pub fn portable_trigger_label(trigger: &crate::routine::Trigger) -> String {
+    match trigger {
+        crate::routine::Trigger::Timer(timer) => {
+            format!("timer:{}", String::from(*timer))
+        }
+        crate::routine::Trigger::Webhook(_) => "webhook".into(),
+        crate::routine::Trigger::File { glob, .. } => {
+            // Folder paths stay local; only the glob pattern is portable.
+            format!("file:{glob}")
+        }
+        crate::routine::Trigger::Chat => "chat".into(),
+    }
 }
 
 fn load_pins(config_dir: &Path) -> BTreeSet<String> {
@@ -260,9 +481,16 @@ fn scan_workboard(
         return;
     }
     let path = config_dir.join(WORKBOARD_FILE);
-    let cards = crate::work_file::read_board(&path).unwrap_or_default();
+    // Unreadable board must not look empty — retained_present_keys keeps prior items.
+    let Ok(cards) = crate::work_file::read_board(&path) else {
+        return;
+    };
+    let deleted = work_deleted_ids(config_dir);
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     for card in cards {
+        if deleted.contains(&card.id) {
+            continue;
+        }
         let thread_id = card.thread_id.as_ref().and_then(|tid| {
             if crate::chat_sync_policy::chat_sync_allowed(&policy, tid) {
                 Some(tid.clone())
@@ -289,18 +517,16 @@ fn scan_workboard(
             labels: Vec::new(),
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let key = format!("work:{}", card.id);
+        let wall = now_ms.max(card.rev);
         let rec = finalize(
             config_dir,
-            envelope(
-                "work",
-                &card.id,
-                device_id,
-                now_ms.max(card.rev),
-                None,
-                value,
-            ),
+            &key,
+            device_id,
+            wall,
+            envelope("work", &card.id, device_id, wall, None, value),
         );
-        out.insert(format!("work:{}", card.id), rec);
+        out.insert(key, rec);
     }
 }
 
@@ -313,16 +539,17 @@ fn scan_loops(
     if !category_enabled(config_dir, SyncCategory::Workboard) {
         return;
     }
+    if open_loops_unreadable(config_dir) {
+        return;
+    }
     let store = crate::anticipation::load(config_dir);
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     for loop_item in store.loops {
-        // Exclude loops derived from Main / scratch / local-only chats when key embeds chat id.
-        if let Some(chat) = loop_item.key.strip_prefix("chat:") {
-            let sid = chat.split('/').next().unwrap_or(chat);
-            if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
-                continue;
-            }
+        if loop_excluded_from_sync(config_dir, &policy, &loop_item.key) {
+            continue;
         }
+        let source_chat = loop_source_chat(config_dir, &loop_item.key)
+            .filter(|sid| crate::chat_sync_policy::chat_sync_allowed(&policy, sid));
         let payload = OpenLoopPayload {
             key: loop_item.key.clone(),
             summary: mesh_chat::sanitize_sync_text(&loop_item.summary, config_dir),
@@ -335,21 +562,19 @@ fn scan_loops(
             closed_ms: loop_item.closed_ms,
             pinned: loop_item.pinned,
             accepted: loop_item.accepted,
-            source_chat: None,
+            source_chat,
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let key = format!("loop:{}", loop_item.key);
+        let wall = now_ms.max(loop_item.opened_ms);
         let rec = finalize(
             config_dir,
-            envelope(
-                "loop",
-                &loop_item.key,
-                device_id,
-                now_ms.max(loop_item.opened_ms),
-                None,
-                value,
-            ),
+            &key,
+            device_id,
+            wall,
+            envelope("loop", &loop_item.key, device_id, wall, None, value),
         );
-        out.insert(format!("loop:{}", loop_item.key), rec);
+        out.insert(key, rec);
     }
 }
 
@@ -418,18 +643,23 @@ fn scan_chat_state(
             folder_hlc: row.folder_hlc.clone(),
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let key = format!("chatpin:{id}");
+        let wall = now_ms.max(row.pinned_hlc.physical_ms);
         let rec = finalize(
             config_dir,
+            &key,
+            device_id,
+            wall,
             envelope(
                 "chatpin",
                 &id,
                 device_id,
-                now_ms.max(row.pinned_hlc.physical_ms),
+                wall,
                 Some(&row.pinned_hlc),
                 value,
             ),
         );
-        out.insert(format!("chatpin:{id}"), rec);
+        out.insert(key, rec);
     }
 }
 
@@ -501,18 +731,23 @@ fn scan_notices(
             state_hlc: row.state_hlc.clone(),
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let item_key = format!("notice:{key}");
+        let wall = now_ms.max(row.state_hlc.physical_ms);
         let rec = finalize(
             config_dir,
+            &item_key,
+            device_id,
+            wall,
             envelope(
                 "notice",
                 &key,
                 device_id,
-                now_ms.max(row.state_hlc.physical_ms),
+                wall,
                 Some(&row.state_hlc),
                 value,
             ),
         );
-        out.insert(format!("notice:{key}"), rec);
+        out.insert(item_key, rec);
     }
 }
 
@@ -584,18 +819,16 @@ fn scan_print(
             calibration: None,
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let id = format!("spool:{}", spool.id);
+        let key = format!("print:{id}");
         let rec = finalize(
             config_dir,
-            envelope(
-                "print",
-                &format!("spool:{}", spool.id),
-                device_id,
-                now_ms,
-                None,
-                value,
-            ),
+            &key,
+            device_id,
+            now_ms,
+            envelope("print", &id, device_id, now_ms, None, value),
         );
-        out.insert(format!("print:spool:{}", spool.id), rec);
+        out.insert(key, rec);
     }
     let usage: UsageLedger = read_json(&config_dir.join(PRINT_USAGE_FILE));
     for (entry_id, entry) in usage.entries {
@@ -616,18 +849,16 @@ fn scan_print(
             calibration: None,
         };
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let id = format!("usage:{entry_id}");
+        let key = format!("print:{id}");
         let rec = finalize(
             config_dir,
-            envelope(
-                "print",
-                &format!("usage:{entry_id}"),
-                device_id,
-                now_ms,
-                None,
-                value,
-            ),
+            &key,
+            device_id,
+            now_ms,
+            envelope("print", &id, device_id, now_ms, None, value),
         );
-        out.insert(format!("print:usage:{entry_id}"), rec);
+        out.insert(key, rec);
     }
 }
 
@@ -641,6 +872,30 @@ fn belief_portable(subject: &str) -> bool {
         && !lower.contains("situational")
 }
 
+fn emit_learning_belief(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+    payload: LearningBeliefPayload,
+    out: &mut BTreeMap<String, CollectionSyncRecord>,
+) {
+    if !belief_portable(&payload.subject) {
+        return;
+    }
+    let sub = payload.subject.clone();
+    let wall = now_ms.max(payload.last_ms);
+    let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+    let key = format!("learnbelief:{sub}");
+    let rec = finalize(
+        config_dir,
+        &key,
+        device_id,
+        wall,
+        envelope("learnbelief", &sub, device_id, wall, None, value),
+    );
+    out.insert(key, rec);
+}
+
 fn scan_learning(
     config_dir: &Path,
     device_id: &str,
@@ -651,6 +906,7 @@ fn scan_learning(
         return;
     }
     if crate::learn::store::paused(config_dir) {
+        // Paused store must not look empty — retained_present_keys keeps prior items.
         return;
     }
     let beliefs = crate::learn::store::load_beliefs(config_dir);
@@ -665,29 +921,59 @@ fn scan_learning(
             crate::learn::belief::Standing::Pinned => "pinned",
             crate::learn::belief::Standing::Forgotten { .. } => "forgotten",
         };
-        let payload = LearningBeliefPayload {
-            subject: sub.to_string(),
-            source: belief.source.clone(),
-            standing: standing.to_string(),
-            first_ms: belief.first_ms,
-            last_ms: belief.last_ms,
-            origin_digests: vec![format!("{device_id}:{}", belief.last_ms)],
-            shape: serde_json::to_value(belief.shape).ok(),
-        };
+        emit_learning_belief(
+            config_dir,
+            device_id,
+            now_ms,
+            LearningBeliefPayload {
+                subject: sub.to_string(),
+                source: belief.source.clone(),
+                standing: standing.to_string(),
+                first_ms: belief.first_ms,
+                last_ms: belief.last_ms,
+                origin_digests: vec![format!("{device_id}:{}", belief.last_ms)],
+                shape: serde_json::to_value(belief.shape).ok(),
+            },
+            out,
+        );
+    }
+    // Received mesh overlays must be re-exported so refresh does not tombstone them.
+    let overlay_path = config_dir.join("learn").join("mesh-beliefs.json");
+    let overlay: BTreeMap<String, LearningBeliefPayload> = read_json(&overlay_path);
+    for (subject, payload) in overlay {
+        let key = format!("learnbelief:{subject}");
+        if out.contains_key(&key) {
+            continue;
+        }
+        emit_learning_belief(config_dir, device_id, now_ms, payload, out);
+    }
+    let habits_path = config_dir.join("learn").join("mesh-habits.json");
+    let habits: BTreeMap<String, LearningHabitPayload> = read_json(&habits_path);
+    for (subject, payload) in habits {
         let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let key = format!("learnhabit:{subject}");
         let rec = finalize(
             config_dir,
-            envelope(
-                "learnbelief",
-                sub,
-                device_id,
-                now_ms.max(belief.last_ms),
-                None,
-                value,
-            ),
+            &key,
+            device_id,
+            now_ms,
+            envelope("learnhabit", &subject, device_id, now_ms, None, value),
         );
-        out.insert(format!("learnbelief:{sub}"), rec);
+        out.insert(key, rec);
     }
+}
+
+fn assign_owner_if_unassigned(meta: &mut RoutineSyncMeta, device_id: &str) -> bool {
+    if !meta.owner_device_id.trim().is_empty() {
+        return false;
+    }
+    if is_placeholder_device_id(device_id) {
+        // Leave unassigned so local routines keep running.
+        return false;
+    }
+    meta.owner_device_id = device_id.to_string();
+    meta.ownership_epoch = meta.ownership_epoch.max(1);
+    true
 }
 
 fn scan_routines(
@@ -708,50 +994,87 @@ fn scan_routines(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let routine_path = entry.path().join(crate::routine::FILE);
-        let Ok(raw) = fs::read_to_string(&routine_path) else {
-            continue;
-        };
-        let Ok(routine) = serde_json::from_str::<crate::routine::Routine>(&raw) else {
-            continue;
-        };
+        let key = format!("routine:{name}");
         let meta_path = entry.path().join(ROUTINE_SYNC_SIDECAR);
         let mut meta: RoutineSyncMeta = read_json(&meta_path);
-        if meta.owner_device_id.trim().is_empty() {
-            meta.owner_device_id = device_id.to_string();
-            meta.ownership_epoch = 1;
-            let _ = write_json(&meta_path, &meta);
-        }
-        let portable_steps: Vec<String> = routine
-            .steps
-            .iter()
-            .filter_map(|s| {
-                // Keep only non-shell portable labels.
-                let label = s.id.clone();
-                if label.is_empty() {
-                    None
-                } else {
-                    Some(mesh_chat::sanitize_sync_text(&label, config_dir))
+        let routine_path = entry.path().join(crate::routine::FILE);
+        if let Ok(raw) = fs::read_to_string(&routine_path) {
+            if let Ok(routine) = serde_json::from_str::<crate::routine::Routine>(&raw) {
+                if assign_owner_if_unassigned(&mut meta, device_id) {
+                    let _ = write_json(&meta_path, &meta);
                 }
-            })
-            .collect();
-        let trigger_labels: Vec<String> =
-            routine.triggers.iter().map(|t| format!("{t:?}")).collect();
-        let payload = RoutinePayload {
-            name: routine.name.clone(),
-            about: mesh_chat::sanitize_sync_text(&routine.about, config_dir),
-            owner_device_id: meta.owner_device_id.clone(),
-            ownership_epoch: meta.ownership_epoch,
-            trigger_labels,
-            portable_steps,
-            timezone: String::new(),
-        };
-        let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
-        let rec = finalize(
-            config_dir,
-            envelope("routine", &name, device_id, now_ms, None, value),
-        );
-        out.insert(format!("routine:{name}"), rec);
+                let portable_steps: Vec<String> = routine
+                    .steps
+                    .iter()
+                    .filter_map(|s| {
+                        let label = s.id.clone();
+                        if label.is_empty() {
+                            None
+                        } else {
+                            Some(mesh_chat::sanitize_sync_text(&label, config_dir))
+                        }
+                    })
+                    .collect();
+                let trigger_labels: Vec<String> = routine
+                    .triggers
+                    .iter()
+                    .map(portable_trigger_label)
+                    .collect();
+                let owner = if is_placeholder_device_id(&meta.owner_device_id) {
+                    String::new()
+                } else {
+                    meta.owner_device_id.clone()
+                };
+                // Skip export until we have a real owner — still keep unassigned local.
+                if owner.is_empty() {
+                    continue;
+                }
+                let payload = RoutinePayload {
+                    name: routine.name.clone(),
+                    about: mesh_chat::sanitize_sync_text(&routine.about, config_dir),
+                    owner_device_id: owner,
+                    ownership_epoch: meta.ownership_epoch.max(1),
+                    trigger_labels,
+                    portable_steps,
+                    timezone: String::new(),
+                };
+                let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+                let rec = finalize(
+                    config_dir,
+                    &key,
+                    device_id,
+                    now_ms,
+                    envelope("routine", &name, device_id, now_ms, None, value),
+                );
+                out.insert(key, rec);
+                continue;
+            }
+        }
+        // Received portable definition without local scripts — still export so
+        // refresh does not tombstone the synced routine.
+        let portable_path = entry.path().join("routine.portable.json");
+        if let Ok(raw) = fs::read_to_string(&portable_path) {
+            if let Ok(mut parsed) = serde_json::from_str::<RoutinePayload>(&raw) {
+                if parsed.owner_device_id.trim().is_empty() {
+                    parsed.owner_device_id = meta.owner_device_id.clone();
+                }
+                if parsed.ownership_epoch == 0 {
+                    parsed.ownership_epoch = meta.ownership_epoch.max(1);
+                }
+                if is_placeholder_device_id(&parsed.owner_device_id) {
+                    continue;
+                }
+                let value = serde_json::to_value(&parsed).unwrap_or(Value::Null);
+                let rec = finalize(
+                    config_dir,
+                    &key,
+                    device_id,
+                    now_ms,
+                    envelope("routine", &name, device_id, now_ms, None, value),
+                );
+                out.insert(key, rec);
+            }
+        }
     }
     // Automations
     let autos_path = config_dir.join("automations.json");
@@ -766,16 +1089,22 @@ fn scan_routines(
                     auto.id.clone()
                 };
                 let meta = owners.owners.entry(id.clone()).or_insert_with(|| {
-                    dirty = true;
-                    RoutineSyncMeta {
-                        owner_device_id: device_id.to_string(),
-                        ownership_epoch: 1,
+                    if is_placeholder_device_id(device_id) {
+                        RoutineSyncMeta::default()
+                    } else {
+                        dirty = true;
+                        RoutineSyncMeta {
+                            owner_device_id: device_id.to_string(),
+                            ownership_epoch: 1,
+                            ..RoutineSyncMeta::default()
+                        }
                     }
                 });
-                if meta.owner_device_id.trim().is_empty() {
-                    meta.owner_device_id = device_id.to_string();
-                    meta.ownership_epoch = meta.ownership_epoch.max(1);
+                if assign_owner_if_unassigned(meta, device_id) {
                     dirty = true;
+                }
+                if is_placeholder_device_id(&meta.owner_device_id) {
+                    continue;
                 }
                 let payload = AutomationPayload {
                     id: id.clone(),
@@ -788,15 +1117,53 @@ fn scan_routines(
                     enabled: auto.enabled,
                 };
                 let value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+                let key = format!("automation:{id}");
                 let rec = finalize(
                     config_dir,
+                    &key,
+                    device_id,
+                    now_ms,
                     envelope("automation", &id, device_id, now_ms, None, value),
                 );
-                out.insert(format!("automation:{id}"), rec);
+                out.insert(key, rec);
             }
             if dirty {
                 let _ = write_json(&config_dir.join(AUTOMATION_OWNERS_FILE), &owners);
             }
+        }
+    }
+    // Synced automation payloads without a local automations.json entry.
+    if let Ok(entries) = fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name
+                .strip_prefix("mesh-automation-")
+                .and_then(|s| s.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let key = format!("automation:{id}");
+            if out.contains_key(&key) {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<AutomationPayload>(&raw) else {
+                continue;
+            };
+            if is_placeholder_device_id(&parsed.owner_device_id) {
+                continue;
+            }
+            let value = serde_json::to_value(&parsed).unwrap_or(Value::Null);
+            let rec = finalize(
+                config_dir,
+                &key,
+                device_id,
+                now_ms,
+                envelope("automation", id, device_id, now_ms, None, value),
+            );
+            out.insert(key, rec);
         }
     }
 }
@@ -821,33 +1188,67 @@ pub fn scan_live_collections(
 /// Keys that must stay present (no tombstone) even when not exported.
 pub fn retained_present_keys(config_dir: &Path, log_keys: &BTreeSet<String>) -> BTreeSet<String> {
     let mut keep = BTreeSet::new();
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let learning_paused =
+        category_enabled(config_dir, SyncCategory::Learning) && crate::learn::store::paused(config_dir);
+    let work_bad = category_enabled(config_dir, SyncCategory::Workboard)
+        && (workboard_unreadable(config_dir) || open_loops_unreadable(config_dir));
+    let print_bad =
+        category_enabled(config_dir, SyncCategory::PrintLab) && print_ledger_unreadable(config_dir);
     for key in log_keys {
-        let Some((kind, _)) = key.split_once(':') else {
+        let Some((kind, id)) = key.split_once(':') else {
             continue;
         };
         if let Some(cat) = category_for_kind_token(kind) {
             if !category_enabled(config_dir, cat) {
                 keep.insert(key.clone());
+                continue;
             }
+        }
+        match kind {
+            "chatpin" => {
+                if crate::chat_sync_policy::is_main_chat_id(id)
+                    || !crate::chat_sync_policy::chat_sync_allowed(&policy, id)
+                {
+                    keep.insert(key.clone());
+                }
+            }
+            "loop" => {
+                if loop_excluded_from_sync(config_dir, &policy, id) || work_bad {
+                    keep.insert(key.clone());
+                }
+            }
+            "work" => {
+                if work_bad {
+                    keep.insert(key.clone());
+                }
+            }
+            "learnbelief" | "learnhabit" if learning_paused => {
+                keep.insert(key.clone());
+            }
+            "print" if print_bad => {
+                keep.insert(key.clone());
+            }
+            _ => {}
         }
     }
     keep
 }
 
 fn apply_work(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
-    let Some(payload) = rec.payload.as_ref() else {
-        // Tombstone: archive/dismiss locally without starting work.
+    let Some(payload) = rec.payload.as_ref().filter(|_| !rec.deleted) else {
+        // True deletion: remove the card and remember the id so rescans stay deleted.
         let path = config_dir.join(WORKBOARD_FILE);
         let _ = crate::work_file::update_board(&path, |cards| {
-            if let Some(card) = cards.iter_mut().find(|c| c.id == rec.id) {
-                card.status = crate::workboard::BoardStatus::Dismissed;
-            }
+            cards.retain(|c| c.id != rec.id);
             Ok(())
         });
+        mark_work_deleted(config_dir, &rec.id)?;
         return Ok(true);
     };
     let parsed: WorkCardPayload =
         serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    clear_work_deleted(config_dir, &parsed.id)?;
     let path = config_dir.join(WORKBOARD_FILE);
     crate::work_file::update_board(&path, |cards| {
         let status = crate::workboard::BoardStatus::parse(&parsed.status)
@@ -906,6 +1307,7 @@ fn apply_loop(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, Str
     };
     let parsed: OpenLoopPayload =
         serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    remember_loop_source_chat(config_dir, &parsed.key, parsed.source_chat.as_deref());
     crate::anticipation::update_store(config_dir, |store| {
         let status = crate::anticipation::LoopStatus::parse(&parsed.status);
         if let Some(existing) = store.loops.iter_mut().find(|l| l.key == parsed.key) {
@@ -1291,8 +1693,8 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
     if rec.kind == "routine" {
         let parsed: RoutinePayload =
             serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
-        if parsed.owner_device_id.trim().is_empty() {
-            return Err("routine requires ownerDeviceId".into());
+        if is_placeholder_device_id(&parsed.owner_device_id) {
+            return Err("routine requires a real ownerDeviceId".into());
         }
         let dir = config_dir.join("routines").join(&parsed.name);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1307,6 +1709,8 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
             &RoutineSyncMeta {
                 owner_device_id: parsed.owner_device_id.clone(),
                 ownership_epoch: parsed.ownership_epoch,
+                pending_owner: existing.pending_owner,
+                pending_epoch: existing.pending_epoch,
             },
         )?;
         // Portable definition sidecar for non-owner read-only display.
@@ -1317,8 +1721,8 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
     if rec.kind == "automation" {
         let parsed: AutomationPayload =
             serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
-        if parsed.owner_device_id.trim().is_empty() {
-            return Err("automation requires ownerDeviceId".into());
+        if is_placeholder_device_id(&parsed.owner_device_id) {
+            return Err("automation requires a real ownerDeviceId".into());
         }
         let mut owners: AutomationOwners = read_json(&config_dir.join(AUTOMATION_OWNERS_FILE));
         let prev = owners.owners.get(&parsed.id).cloned().unwrap_or_default();
@@ -1330,6 +1734,8 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
             RoutineSyncMeta {
                 owner_device_id: parsed.owner_device_id.clone(),
                 ownership_epoch: parsed.ownership_epoch,
+                pending_owner: prev.pending_owner,
+                pending_epoch: prev.pending_epoch,
             },
         );
         write_json(&config_dir.join(AUTOMATION_OWNERS_FILE), &owners)?;
@@ -1343,6 +1749,9 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
 }
 
 /// Apply remote collection records. Never starts agents, prints, or routines.
+///
+/// Last-writer-wins by envelope HLC: stale or equal envelopes are ignored so
+/// replays cannot overwrite newer local data.
 pub fn apply_collections(
     config_dir: &Path,
     _device_id: &str,
@@ -1350,9 +1759,18 @@ pub fn apply_collections(
     _now_ms: u64,
 ) -> Result<usize, String> {
     let mut applied = 0usize;
+    let mut meta = load_collection_meta(config_dir);
+    let mut meta_dirty = false;
     for rec in records {
         if !kind_enabled(config_dir, &rec.kind) {
             continue;
+        }
+        let key = format!("{}:{}", rec.kind, rec.id);
+        if let Some(prev) = meta.entries.get(&key) {
+            if hlc_cmp(&rec.hlc, &prev.hlc) != Ordering::Greater {
+                // Stale or equal envelope — ignore (last-writer-wins by HLC).
+                continue;
+            }
         }
         let ok = match rec.kind.as_str() {
             "work" => apply_work(config_dir, rec)?,
@@ -1365,8 +1783,19 @@ pub fn apply_collections(
             _ => false,
         };
         if ok {
+            meta.entries.insert(
+                key,
+                CollectionMetaEntry {
+                    content_digest: collection_digest(rec),
+                    hlc: rec.hlc.clone(),
+                },
+            );
+            meta_dirty = true;
             applied += 1;
         }
+    }
+    if meta_dirty {
+        save_collection_meta(config_dir, &meta)?;
     }
     Ok(applied)
 }
@@ -1423,8 +1852,8 @@ pub fn this_device_owns_routine(
             .join(routine_name)
             .join(ROUTINE_SYNC_SIDECAR),
     );
-    if meta.owner_device_id.trim().is_empty() {
-        // Pre-opt-in local routine: current device owns it.
+    if is_placeholder_device_id(&meta.owner_device_id) {
+        // Unassigned / placeholder: any local device may run it.
         return true;
     }
     meta.owner_device_id == this_device_id
@@ -1461,19 +1890,114 @@ pub fn local_device_may_run_automation(config_dir: &Path, automation_id: &str) -
     }
 }
 
-/// Explicit ownership handoff / takeover. Increments epoch.
-pub fn transfer_routine_owner(
+/// Claim routine ownership. Unassigned routines (or re-claims by the current
+/// owner) take effect immediately. Claims against another active owner are
+/// queued as `pending_*` until that owner acknowledges — never a silent hijack.
+pub fn claim_routine_owner(
     config_dir: &Path,
     routine_name: &str,
-    new_owner: &str,
+    claimer: &str,
+) -> Result<RoutineClaimOutcome, String> {
+    if is_placeholder_device_id(claimer) {
+        return Err("cannot claim a routine as device \"local\"".into());
+    }
+    let path = config_dir
+        .join("routines")
+        .join(routine_name)
+        .join(ROUTINE_SYNC_SIDECAR);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut meta: RoutineSyncMeta = read_json(&path);
+    if meta.owner_device_id.trim().is_empty() || meta.owner_device_id == claimer {
+        meta.owner_device_id = claimer.to_string();
+        meta.ownership_epoch = meta.ownership_epoch.max(1);
+        meta.pending_owner.clear();
+        meta.pending_epoch = 0;
+        write_json(&path, &meta)?;
+        return Ok(RoutineClaimOutcome::Taken {
+            epoch: meta.ownership_epoch,
+        });
+    }
+    meta.pending_owner = claimer.to_string();
+    meta.pending_epoch = meta.ownership_epoch.saturating_add(1).max(1);
+    write_json(&path, &meta)?;
+    Ok(RoutineClaimOutcome::Pending {
+        epoch: meta.pending_epoch,
+    })
+}
+
+/// Current owner acknowledges a pending claim, transferring ownership.
+pub fn acknowledge_routine_claim(
+    config_dir: &Path,
+    routine_name: &str,
+    as_owner: &str,
 ) -> Result<u64, String> {
     let path = config_dir
         .join("routines")
         .join(routine_name)
         .join(ROUTINE_SYNC_SIDECAR);
     let mut meta: RoutineSyncMeta = read_json(&path);
+    if meta.owner_device_id != as_owner {
+        return Err("only the current owner can acknowledge a claim".into());
+    }
+    if meta.pending_owner.trim().is_empty() {
+        return Err("no pending ownership claim".into());
+    }
+    if is_placeholder_device_id(&meta.pending_owner) {
+        return Err("pending claim has an invalid device id".into());
+    }
+    meta.owner_device_id = meta.pending_owner.clone();
+    meta.ownership_epoch = meta.pending_epoch.max(meta.ownership_epoch.saturating_add(1));
+    meta.pending_owner.clear();
+    meta.pending_epoch = 0;
+    write_json(&path, &meta)?;
+    Ok(meta.ownership_epoch)
+}
+
+/// Explicit ownership handoff by the current owner (or bootstrap when unassigned).
+/// Non-owners are routed through [`claim_routine_owner`] so they cannot hijack.
+pub fn transfer_routine_owner(
+    config_dir: &Path,
+    routine_name: &str,
+    new_owner: &str,
+) -> Result<u64, String> {
+    if is_placeholder_device_id(new_owner) {
+        return Err("cannot assign routine ownership to device \"local\"".into());
+    }
+    let path = config_dir
+        .join("routines")
+        .join(routine_name)
+        .join(ROUTINE_SYNC_SIDECAR);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut meta: RoutineSyncMeta = read_json(&path);
+    let me = local_hub_device_id(config_dir);
+    if !meta.owner_device_id.trim().is_empty() {
+        match me.as_deref() {
+            Some(id) if id == meta.owner_device_id => {
+                // Voluntary handoff by current owner.
+            }
+            Some(_) => {
+                // Not the owner — queue a claim instead of hijacking.
+                return match claim_routine_owner(config_dir, routine_name, new_owner)? {
+                    RoutineClaimOutcome::Taken { epoch } => Ok(epoch),
+                    RoutineClaimOutcome::Pending { epoch } => Ok(epoch),
+                };
+            }
+            None => {
+                return Err(
+                    "Start share once so this computer has a device id before transferring a routine."
+                        .into(),
+                );
+            }
+        }
+    }
     meta.owner_device_id = new_owner.to_string();
     meta.ownership_epoch = meta.ownership_epoch.saturating_add(1).max(1);
+    meta.pending_owner.clear();
+    meta.pending_epoch = 0;
     write_json(&path, &meta)?;
     Ok(meta.ownership_epoch)
 }

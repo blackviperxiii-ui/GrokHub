@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::hub_sync::{AmrDelta, CollectionSyncRecord, SyncHlc};
 use crate::mesh_collections::{
-    apply_collections, category_enabled, collection_digest, list_categories, peer_accepts_kind,
-    record_peer_kinds, record_print_usage, scan_live_collections, set_category,
-    set_chat_pin_explicit, strip_unsupported_collections, this_device_owns_routine,
-    transfer_routine_owner, SyncCategory, WorkCardPayload, SCHEMA_VERSION,
+    acknowledge_routine_claim, apply_collections, category_enabled, claim_routine_owner,
+    collection_digest, list_categories, peer_accepts_kind, portable_trigger_label,
+    record_peer_kinds, record_print_usage, retained_present_keys, scan_live_collections,
+    set_category, set_chat_pin_explicit, strip_unsupported_collections, this_device_owns_routine,
+    transfer_routine_owner, RoutineClaimOutcome, SyncCategory, WorkCardPayload, SCHEMA_VERSION,
 };
+use crate::routine::Trigger;
 use crate::mesh_sync::ItemKind;
 use crate::workboard::BoardCard;
 
@@ -78,20 +80,44 @@ fn sync_collection_roundtrip_delete_and_replay() {
     assert_eq!(boards[0].title, "Ship sync");
     assert_eq!(boards[0].queued_ms, 0);
 
-    let tomb = CollectionSyncRecord {
+    let mut tomb = CollectionSyncRecord {
         deleted: true,
         deleted_at_ms: 2_000,
         payload: None,
         ..rec.clone()
     };
+    tomb.hlc.physical_ms = 2_000;
+    tomb.hlc.logical = rec.hlc.logical.saturating_add(1);
     apply_collections(&b, "dev-a", &[tomb], 2_100).unwrap();
     let boards = crate::work_file::read_board(&b.join("workboard.json")).unwrap();
-    assert_eq!(boards[0].status, crate::workboard::BoardStatus::Dismissed);
+    assert!(boards.is_empty(), "deleted work card is removed, not just dismissed");
+    // Rescan must not resurrect the deleted card.
+    let live_b = scan_live_collections(&b, "dev-b", 3_000);
+    assert!(!live_b.contains_key(&key), "tombstoned work card stays gone across rescans");
 
     // Replay same live record is idempotent digest-wise.
     let d1 = collection_digest(&rec);
     let d2 = collection_digest(&rec);
     assert_eq!(d1, d2);
+}
+
+fn write_hub_device(dir: &std::path::Path, device_id: &str) {
+    fs::write(
+        dir.join("hub-state.json"),
+        serde_json::json!({
+            "deviceId": device_id,
+            "deviceName": "test",
+            "sharing": false,
+            "port": 1,
+            "pair": null,
+            "peers": [],
+            "inbox": [],
+            "lastIncomingAt": 0,
+            "inhabit": null
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -586,6 +612,7 @@ fn sync_routine_requires_owner_and_only_owner_executes() {
 fn sync_routine_owner_transfer_prevents_double_fire() {
     let dir = tmp("routine-xfer");
     set_category(&dir, SyncCategory::Routines, true).unwrap();
+    write_hub_device(&dir, "dev-a");
     let owned = collection(
         "routine",
         "nightly",
@@ -602,6 +629,7 @@ fn sync_routine_owner_transfer_prevents_double_fire() {
         }),
     );
     apply_collections(&dir, "a", &[owned], 1).unwrap();
+    // Voluntary handoff by current owner.
     let epoch = transfer_routine_owner(&dir, "nightly", "dev-b").unwrap();
     assert_eq!(epoch, 2);
     assert!(!this_device_owns_routine(&dir, "dev-a", "nightly"));
@@ -668,4 +696,342 @@ fn item_kind_parses_collection_prefixes() {
         ItemKind::parse("learnbelief:setting:theme"),
         Some((ItemKind::LearningBelief, "setting:theme"))
     ));
+}
+
+#[test]
+fn sync_collection_digest_ignores_volatile_hlc_and_preserves_stable_clock() {
+    let dir = tmp("digest-stable");
+    set_category(&dir, SyncCategory::Workboard, true).unwrap();
+    crate::work_file::update_board(&dir.join("workboard.json"), |cards| {
+        let mut c = BoardCard::new("Stable", "", "");
+        c.id = "w-stable".into();
+        cards.push(c);
+        Ok(())
+    })
+    .unwrap();
+
+    let live1 = scan_live_collections(&dir, "dev", 1_000);
+    let rec1 = live1.get("work:w-stable").unwrap().clone();
+    let live2 = scan_live_collections(&dir, "dev", 9_999);
+    let rec2 = live2.get("work:w-stable").unwrap().clone();
+    assert_eq!(
+        collection_digest(&rec1),
+        collection_digest(&rec2),
+        "unchanged content keeps the same digest across wall clocks"
+    );
+    assert_eq!(
+        rec1.hlc, rec2.hlc,
+        "unchanged content must reuse the prior HLC (echo suppression)"
+    );
+}
+
+#[test]
+fn sync_collection_apply_rejects_stale_and_equal_hlc() {
+    let dir = tmp("hlc-lww");
+    set_category(&dir, SyncCategory::Workboard, true).unwrap();
+    let newer = collection(
+        "work",
+        "w-lww",
+        "dev-b",
+        200,
+        serde_json::json!({
+            "id": "w-lww",
+            "title": "newer",
+            "status": "todo",
+            "orderKey": "1",
+            "detail": "",
+            "notes": "",
+            "priority": ""
+        }),
+    );
+    assert_eq!(
+        apply_collections(&dir, "dev-b", std::slice::from_ref(&newer), 200).unwrap(),
+        1
+    );
+    let mut stale = newer.clone();
+    stale.hlc.physical_ms = 100;
+    stale.payload = Some(serde_json::json!({
+        "id": "w-lww",
+        "title": "stale",
+        "status": "todo",
+        "orderKey": "1",
+        "detail": "",
+        "notes": "",
+        "priority": ""
+    }));
+    assert_eq!(
+        apply_collections(&dir, "dev-a", &[stale], 300).unwrap(),
+        0,
+        "stale HLC must not overwrite"
+    );
+    let equal = newer.clone();
+    assert_eq!(
+        apply_collections(&dir, "dev-b", &[equal], 400).unwrap(),
+        0,
+        "equal HLC replay must be ignored"
+    );
+    let boards = crate::work_file::read_board(&dir.join("workboard.json")).unwrap();
+    assert_eq!(boards[0].title, "newer");
+}
+
+#[test]
+fn sync_learning_overlay_survives_rescan_without_tombstone() {
+    let dir = tmp("learn-sidecar");
+    set_category(&dir, SyncCategory::Learning, true).unwrap();
+    let belief = collection(
+        "learnbelief",
+        "setting:theme",
+        "peer",
+        10,
+        serde_json::json!({
+            "subject": "setting:theme",
+            "source": "signals",
+            "standing": "live",
+            "firstMs": 1,
+            "lastMs": 10,
+            "originDigests": ["peer:10"]
+        }),
+    );
+    assert_eq!(
+        apply_collections(&dir, "peer", std::slice::from_ref(&belief), 10).unwrap(),
+        1
+    );
+    assert!(dir.join("learn/mesh-beliefs.json").is_file());
+    let live = scan_live_collections(&dir, "local-dev", 20);
+    assert!(
+        live.contains_key("learnbelief:setting:theme"),
+        "received learning overlay must be scanned so refresh does not tombstone it"
+    );
+    let log_keys: std::collections::BTreeSet<String> =
+        ["learnbelief:setting:theme".into()].into_iter().collect();
+    // With overlay present, key is live — retained set is for absent export cases.
+    let retained = retained_present_keys(&dir, &log_keys);
+    assert!(!retained.contains("learnbelief:setting:theme") || live.contains_key("learnbelief:setting:theme"));
+}
+
+#[test]
+fn sync_routine_portable_sidecar_survives_rescan() {
+    let dir = tmp("routine-sidecar");
+    set_category(&dir, SyncCategory::Routines, true).unwrap();
+    let owned = collection(
+        "routine",
+        "evening",
+        "peer",
+        5,
+        serde_json::json!({
+            "name": "evening",
+            "about": "portable",
+            "ownerDeviceId": "peer",
+            "ownershipEpoch": 1,
+            "triggerLabels": ["timer:daily 09:00"],
+            "portableSteps": ["step"],
+            "timezone": ""
+        }),
+    );
+    apply_collections(&dir, "peer", &[owned], 5).unwrap();
+    let live = scan_live_collections(&dir, "receiver", 50);
+    assert!(
+        live.contains_key("routine:evening"),
+        "received portable routine must be re-exported"
+    );
+}
+
+#[test]
+fn sync_excluded_chatpin_and_loop_are_retained_not_tombstoned() {
+    let dir = tmp("exclude-retain");
+    set_category(&dir, SyncCategory::ChatOrg, true).unwrap();
+    set_category(&dir, SyncCategory::Workboard, true).unwrap();
+    set_chat_pin_explicit(&dir, "dev", "shell-private-1", true, 1_000).unwrap();
+    // Disable sync for that chat (shell chat tabs policy store).
+    fs::write(
+        dir.join("shell-chat-tabs.json"),
+        serde_json::json!({
+            "tabs": {
+                "shell-private-1": { "syncDisabled": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Seed a loop tied to the excluded chat via source meta.
+    fs::create_dir_all(dir.join("learn")).unwrap();
+    crate::anticipation::update_store(&dir, |store| {
+        store.loops.push(crate::anticipation::OpenLoop {
+            key: "ship-it".into(),
+            summary: "Ship".into(),
+            next_action: None,
+            why_now: None,
+            target_artifact: None,
+            status: crate::anticipation::LoopStatus::Open,
+            opened_ms: 1,
+            closed_ms: None,
+            expires_ms: 1_000_000,
+            pinned: false,
+            accepted: false,
+            time_bound: false,
+            extended_window_start_ms: None,
+            snoozed_until_ms: None,
+            content_fingerprint: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    fs::write(
+        dir.join("mesh-loop-meta.json"),
+        serde_json::json!({
+            "sourceChats": { "ship-it": "shell-private-1" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let live = scan_live_collections(&dir, "dev", 2_000);
+    assert!(
+        !live.contains_key("chatpin:shell-private-1"),
+        "excluded chat pin must not export"
+    );
+    assert!(
+        !live.contains_key("loop:ship-it"),
+        "excluded source-chat loop must not export"
+    );
+    let log_keys: std::collections::BTreeSet<String> = [
+        "chatpin:shell-private-1".into(),
+        "loop:ship-it".into(),
+    ]
+    .into_iter()
+    .collect();
+    let retained = retained_present_keys(&dir, &log_keys);
+    assert!(
+        retained.contains("chatpin:shell-private-1"),
+        "excluded pin retained (no tombstone / no ID export via gone)"
+    );
+    assert!(
+        retained.contains("loop:ship-it"),
+        "excluded loop retained without false tombstone"
+    );
+}
+
+#[test]
+fn sync_paused_learning_and_unreadable_workboard_retain_keys() {
+    let dir = tmp("pause-unread");
+    set_category(&dir, SyncCategory::Learning, true).unwrap();
+    set_category(&dir, SyncCategory::Workboard, true).unwrap();
+    crate::learn::store::set_paused(&dir, true).unwrap();
+    // Corrupt workboard so reads fail.
+    fs::write(dir.join("workboard.json"), "{not-json").unwrap();
+
+    let log_keys: std::collections::BTreeSet<String> = [
+        "learnbelief:setting:theme".into(),
+        "work:w1".into(),
+        "loop:open-1".into(),
+    ]
+    .into_iter()
+    .collect();
+    let retained = retained_present_keys(&dir, &log_keys);
+    assert!(retained.contains("learnbelief:setting:theme"));
+    assert!(retained.contains("work:w1"));
+    assert!(retained.contains("loop:open-1"));
+    let live = scan_live_collections(&dir, "dev", 1);
+    assert!(
+        live.keys().all(|k| !k.starts_with("learnbelief:")),
+        "paused learning exports nothing"
+    );
+    assert!(
+        live.keys().all(|k| !k.starts_with("work:")),
+        "unreadable workboard exports nothing (no false empties)"
+    );
+}
+
+#[test]
+fn sync_routine_never_persists_local_owner_and_claims_need_ack() {
+    let dir = tmp("owner-ack");
+    set_category(&dir, SyncCategory::Routines, true).unwrap();
+    fs::create_dir_all(dir.join("routines/morning")).unwrap();
+    fs::write(
+        dir.join("routines/morning/routine.json"),
+        serde_json::json!({
+            "version": 1,
+            "name": "morning",
+            "about": "",
+            "triggers": [],
+            "steps": [{ "id": "a", "tool": "notify", "args": {} }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Scan with placeholder device id must leave ownership unassigned.
+    let live = scan_live_collections(&dir, "local", 1_000);
+    assert!(
+        !live.contains_key("routine:morning"),
+        "unassigned routine is not exported under placeholder owner"
+    );
+    let meta_path = dir.join("routines/morning/routine.sync.json");
+    assert!(
+        !meta_path.exists()
+            || {
+                let raw = fs::read_to_string(&meta_path).unwrap_or_default();
+                !raw.contains("\"ownerDeviceId\": \"local\"")
+                    && !raw.contains("\"ownerDeviceId\":\"local\"")
+            },
+        "must never persist owner \"local\""
+    );
+    assert!(
+        this_device_owns_routine(&dir, "dev-a", "morning"),
+        "unassigned local routine still runs"
+    );
+
+    write_hub_device(&dir, "dev-a");
+    // Bootstrap claim by first real device.
+    match claim_routine_owner(&dir, "morning", "dev-a").unwrap() {
+        RoutineClaimOutcome::Taken { epoch } => assert_eq!(epoch, 1),
+        other => panic!("expected Taken, got {other:?}"),
+    }
+    // Second device queues a pending claim — does not hijack.
+    match claim_routine_owner(&dir, "morning", "dev-b").unwrap() {
+        RoutineClaimOutcome::Pending { epoch } => assert_eq!(epoch, 2),
+        other => panic!("expected Pending, got {other:?}"),
+    }
+    assert!(this_device_owns_routine(&dir, "dev-a", "morning"));
+    assert!(!this_device_owns_routine(&dir, "dev-b", "morning"));
+    let epoch = acknowledge_routine_claim(&dir, "morning", "dev-a").unwrap();
+    assert_eq!(epoch, 2);
+    assert!(this_device_owns_routine(&dir, "dev-b", "morning"));
+    assert!(!this_device_owns_routine(&dir, "dev-a", "morning"));
+}
+
+#[test]
+fn sync_routine_trigger_labels_strip_local_paths() {
+    let label = portable_trigger_label(&Trigger::File {
+        folder: "/home/user/Documents/inbox".into(),
+        glob: "*.pdf".into(),
+    });
+    assert_eq!(label, "file:*.pdf");
+    assert!(!label.contains("/home/"));
+    assert!(!label.contains("Documents"));
+
+    let timer = portable_trigger_label(&Trigger::Timer(crate::routine::Timer::Daily {
+        at_min: 9 * 60,
+    }));
+    assert_eq!(timer, "timer:daily 09:00");
+
+    let dir = tmp("trigger-san");
+    set_category(&dir, SyncCategory::Routines, true).unwrap();
+    fs::create_dir_all(dir.join("routines/watch")).unwrap();
+    fs::write(
+        dir.join("routines/watch/routine.json"),
+        serde_json::json!({
+            "version": 1,
+            "name": "watch",
+            "about": "",
+            "triggers": [{ "file": { "folder": "/var/secret/path", "glob": "*.csv" } }],
+            "steps": [{ "id": "a", "tool": "notify", "args": {} }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let live = scan_live_collections(&dir, "dev-real", 1_000);
+    let rec = live.get("routine:watch").expect("exported");
+    let body = serde_json::to_string(rec).unwrap();
+    assert!(!body.contains("/var/secret"));
+    assert!(body.contains("file:*.csv"));
 }
