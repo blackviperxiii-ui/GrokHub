@@ -1,47 +1,79 @@
 // Ephemeral toasts: the on-screen echo of a notice. The bell (notices.ts)
 // stays the record; a toast only says "this just happened" for a few seconds.
 
-import { channelOf, type Notice, type Notices } from "../../notices";
+import type { Notice, Notices } from "../../notices";
 
 /** At most this many toasts are on screen; the oldest drop first. */
 export const MAX_TOASTS = 3;
+/** A burst: once MAX_TOASTS have been raised within this long, the rest of
+    the burst goes to the bell without a toast. */
+export const TOAST_BURST_MS = 800;
 
 /** How long a plain toast stays (ms). */
 export const TOAST_MS = 4_000;
 /** A toast carrying a button gets longer to be reached. */
 export const TOAST_ACTION_MS = 10_000;
-/** A critical toast (a failing print) stays until it has surely been seen. */
-export const TOAST_CRITICAL_MS = 30_000;
-
-/** Which notice last raised a toast, and how many times it had folded. */
-export interface ToastSeen {
-  id: number;
-  count: number;
-}
 
 export interface ToastState {
   /** Notice ids showing, oldest first. */
   ids: number[];
-  seen: ToastSeen | null;
+  /** Every notice up to this id has had its chance to raise a toast. */
+  lastSeenId: number;
+  /** When the newest toasts were raised (ms), for the burst guard. */
+  raisedAt: number[];
 }
 
-export const NO_TOASTS: ToastState = { ids: [], seen: null };
+export const NO_TOASTS: ToastState = { ids: [], lastSeenId: 0, raisedAt: [] };
 
-export function toastDuration(notice: Notice): number {
-  if (notice.durationMs !== undefined) return notice.durationMs;
-  if (notice.priority === "critical") return TOAST_CRITICAL_MS;
-  return notice.action ? TOAST_ACTION_MS : TOAST_MS;
+/** A critical failure stays until it is dismissed. */
+export function isSticky(notice: Notice): boolean {
+  return notice.priority === "critical";
 }
 
-/** Raises a toast when the newest notice is one not yet shown, or folded
-    another repeat into the one on screen (its count went up). A notice on
-    the bell channel (a Yes / No question) waits in the bell instead, so it
-    never pops up over the page. */
-export function syncToasts(state: ToastState, notices: Notices): ToastState {
-  const top = notices.items.find((n) => channelOf(n) !== "bell");
-  if (!top || (state.seen?.id === top.id && state.seen.count === top.count)) return state;
-  const ids = [...state.ids.filter((id) => id !== top.id), top.id].slice(-MAX_TOASTS);
-  return { ids, seen: { id: top.id, count: top.count } };
+/** How long the toast stays (ms), or null when it waits to be dismissed. */
+export function toastDuration(notice: Notice): number | null {
+  if (isSticky(notice)) return null;
+  return notice.durationMs ?? (notice.action ? TOAST_ACTION_MS : TOAST_MS);
+}
+
+/** Raises a toast for every notice added since the last look whose delivery
+    asks for one, so several landing in one render all show. A bell-only
+    notice (low or normal news, a Yes / No question) never pops up over the
+    page. While the bell is open nothing shows, and what arrived meanwhile
+    stays in the bell: toasts resume with the next new notice after it closes. */
+export function syncToasts(state: ToastState, notices: Notices, bellOpen = false): ToastState {
+  const lastSeenId = notices.next - 1;
+  if (bellOpen) {
+    return state.ids.length === 0 && state.lastSeenId === lastSeenId ? state : { ...state, ids: [], lastSeenId };
+  }
+  if (lastSeenId <= state.lastSeenId) return state;
+  const fresh = notices.items
+    .filter((n) => n.id > state.lastSeenId && n.delivery !== "bell")
+    .sort((a, b) => a.id - b.id);
+  let { ids, raisedAt } = state;
+  for (const notice of fresh) {
+    // The echo of a click is nowhere but its toast, so the burst guard never drops it.
+    if (!notice.toastOnly) {
+      const recent = raisedAt.filter((at) => notice.at - at < TOAST_BURST_MS);
+      if (recent.length >= MAX_TOASTS) continue;
+      raisedAt = [...recent, notice.at];
+    }
+    ids = [...ids, notice.id];
+  }
+  const byId = new Map(notices.items.map((n) => [n.id, n]));
+  ids = ids.filter((id) => byId.has(id));
+  // Over the limit the oldest goes first, but a toast that waits to be dismissed
+  // outlasts the rest, and the echo of a click is never dropped before it has
+  // shown: it is nowhere else, while a waiting toast is still in the bell.
+  const unshown = (n: Notice) => n.toastOnly === true && n.id > state.lastSeenId;
+  while (ids.length > MAX_TOASTS) {
+    const gone =
+      ids.find((id) => !isSticky(byId.get(id)!) && !unshown(byId.get(id)!)) ??
+      ids.find((id) => !byId.get(id)!.toastOnly) ??
+      ids[0];
+    ids = ids.filter((id) => id !== gone);
+  }
+  return { ids, lastSeenId, raisedAt };
 }
 
 export function dismissToast(state: ToastState, id: number): ToastState {

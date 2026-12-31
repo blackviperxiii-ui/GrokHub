@@ -70,10 +70,16 @@ pub fn skip_remember_line(text: &str) -> bool {
 
 /// Why a line must never become a node, or `None` when it may.
 pub fn unsafe_to_learn(text: &str) -> Option<&'static str> {
-    if redact_secrets(text) != text {
+    if redact_secrets(text) != text || crate::redact::holds_secret(text) {
         return Some("holds a secret");
     }
     let lower = text.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key") {
+        return Some("holds a private key");
+    }
+    if crate::pii::has_financial_or_gov_id(text) {
+        return Some("holds a card, national ID, or bank detail");
+    }
     let words: Vec<&str> = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .filter(|w| !w.is_empty())

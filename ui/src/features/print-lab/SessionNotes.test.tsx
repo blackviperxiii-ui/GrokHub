@@ -253,6 +253,28 @@ describe("SessionNotes", () => {
     }
     expect(names).toEqual(["Use 230 °C", "Undo Layer height", "Undo Infill", "Undo Supports", "Show all 5 changes", "Undo all"]);
   });
+
+  it("formats plain units and renders blocking warnings ahead of notes and changed settings", () => {
+    const { rows } = notes({
+      warnings: [NO_FIX, TOO_HOT],
+      notes: ["Skipped Elephant foot compensation: a raft is enabled."],
+      settings: [
+        { key: "elephantFoot", label: "Elephant foot compensation", group: "fit", value: 0.25, preset: 0.1, unit: "mm", source: "ai", why: "Joint gap is 0.25 mm." },
+        { key: "partFan", label: "Part cooling fan", group: "temperature", value: 40, unit: "%", source: "user", recommended: { value: 40, why: "Capped at 40%." } },
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 80, preset: 200, unit: "mm/s", source: "ai", why: "Slower overhangs." },
+      ],
+    });
+    expect(rows()).toEqual([
+      "Elephant foot compensation 0.1 mm → 0.25 mm Joint gap is 0.25 mm.",
+      "Part cooling fan 40% Set by you. AI suggests 40%.",
+      "Outer wall speed 200 mm/s → 80 mm/s Slower overhangs.",
+    ]);
+    const block = screen.getByText("300 °C is over what this filament takes.");
+    const note = screen.getByText("Skipped Elephant foot compensation: a raft is enabled.");
+    const list = screen.getByRole("list");
+    expect(block.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(note.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });
 
 describe("SafetyWarning", () => {

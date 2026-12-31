@@ -14,7 +14,10 @@
 //! - `learn.lock`: held while the beliefs are read, changed and written, so
 //!   two apps on one folder never write over each other.
 //!
-//! Local only. Nothing here is synced or sent anywhere.
+//! Portable beliefs and habits may sync across paired computers when the
+//! Adaptive Learning category is opted in (Devices → What syncs). Raw
+//! `signals.jsonl`, `decisions.json`, GPU calibration, health/location
+//! beliefs, and live situational context stay on this computer.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};

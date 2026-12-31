@@ -337,7 +337,12 @@ const RAW_CHAT_COMMAND_MARKERS: &[&str] = &[
 /// questions, redirects, and QA/shell command prompts.
 pub fn sanitize_context_field(raw: &str, allow_action_verb: bool) -> Option<String> {
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() || !crate::is_plain_text(&clean) {
+    if clean.is_empty()
+        || !crate::is_plain_text(&clean)
+        || crate::text_quality::contains_tier_a(&clean)
+        || crate::text_quality::classify_sensitivity(&clean)
+            == crate::text_quality::Sensitivity::PersonalSensitive
+    {
         return None;
     }
     let lower = clean.to_ascii_lowercase();
@@ -363,6 +368,8 @@ pub fn is_eligible_context_node(node: &Node, now_ms: u64) -> bool {
         || is_raw_chat_noise_node(node)
         || node.is_stale(now_ms)
         || node.tags.iter().any(|t| t == PROPOSED_TAG)
+        || crate::amr::node_is_private_sensitive(node)
+        || crate::amr::node_contains_tier_a_secret(node)
     {
         return false;
     }

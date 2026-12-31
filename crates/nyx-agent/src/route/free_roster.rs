@@ -119,8 +119,11 @@ pub fn window(config_dir: &Path) -> Option<u64> {
 }
 
 /// The free models the router may give a step on its own, first to last.
-/// `account` and `providers` are what this decision already read. None until
-/// OpenRouter's own list was read: the bundled one may name models it dropped.
+/// `account` and `providers` are what this decision already read.
+///
+/// When OpenRouter's list has been fetched, that order wins. Until then, free
+/// models already in the local registry are enough: routing never waits on a
+/// network probe for availability.
 pub(super) fn lane_models(
     config_dir: &Path,
     need: &Need,
@@ -131,14 +134,37 @@ pub(super) fn lane_models(
 ) -> Vec<String> {
     let ready = providers.iter().any(|id| id == openrouter::ID)
         && account.permits(true)
-        && account.limited_until_ms <= now_ms
-        && read_at(config_dir) > 0;
+        && account.limited_until_ms <= now_ms;
     if !ready {
         return Vec::new();
     }
     let need = cost_aware::with_room(*need);
     let mut order = next(config_dir, &need, None, private, now_ms);
     order.retain(|wire| cost_aware::may_send(wire, &need, private));
+    if read_at(config_dir) > 0 {
+        return order;
+    }
+    // Bundled list only: keep models the registry already knows, and add any
+    // other free OpenRouter rows already saved so a just-connected account
+    // still gets free-before-paid without a listing fetch.
+    let reg = nyx_core::model_registry::store::load_registry(config_dir);
+    let prefix = format!("{}/", openrouter::ID);
+    let mut known: Vec<String> = reg
+        .models
+        .keys()
+        .filter_map(|id| {
+            let wire = id.strip_prefix(&prefix)?;
+            providers::is_free_model(id)
+                .then(|| wire.to_string())
+                .filter(|w| cost_aware::may_send(w, &need, private))
+        })
+        .collect();
+    order.retain(|w| known.iter().any(|k| k == w));
+    for w in known.drain(..) {
+        if !order.iter().any(|o| o == &w) {
+            order.push(w);
+        }
+    }
     order
 }
 

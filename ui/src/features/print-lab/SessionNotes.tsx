@@ -5,6 +5,9 @@ function shown(value: SettingValue | null | undefined, unit?: string): string {
   if (value === null || value === undefined) return "the slicer's own";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (Array.isArray(value)) return value.map((c) => `filament ${c.filament} from ${c.z} mm`).join(", ") || "none";
+  if (typeof value === "number" && unit) {
+    return ["%", "°", "°C", "×"].includes(unit) ? `${value}${unit}` : `${value} ${unit}`;
+  }
   const text = String(value);
   return unit && unit.trim() ? `${text} ${unit.trim()}` : text;
 }
@@ -27,7 +30,11 @@ export function SafetyWarning({ finding, onFix }: { finding: SafetyFinding; onFi
 const FEW = 3;
 
 /** What the Rules layer, AI review, or the person changed and why, with a way back, and what is unsafe. */
-export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix }: {
+export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix, pins = [], invalidPins = {}, skipped = [], onPin }: {
+  pins?: string[];
+  invalidPins?: Record<string, string>;
+  skipped?: string[];
+  onPin?: (key: string, value: SettingValue | null) => void;
   settings: SettingState[];
   warnings: SafetyFinding[];
   notes: string[];
@@ -37,15 +44,18 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
 }) {
   const [all, setAll] = useState(false);
   const changed = settings.filter((s) => s.source !== "preset" || hasStageDiff(s));
-  if (changed.length + warnings.length + notes.length === 0 && !error) return null;
+  if (changed.length + warnings.length + notes.length + skipped.length + Object.keys(invalidPins).length === 0 && !error) return null;
   const sortedWarnings = [...warnings].sort((a, b) => Number(b.severity === "block") - Number(a.severity === "block"));
   /** The person's value goes back to the AI's when there is one. */
   const undo = (s: SettingState) => onRevert([s.key], s.source === "user" && s.recommended ? "ai" : "preset");
   return (
     <section className="slice-session" aria-label="Changed settings">
       {error && <p role="alert">{error}</p>}
-      {notes.map((note) => <p key={note} className="slice-note">{note}</p>)}
       {sortedWarnings.map((w) => <SafetyWarning key={w.rule + w.message} finding={w} onFix={onFix} />)}
+      {notes.map((note) => <p key={note} className="slice-note">{note}</p>)}
+      {Object.entries(invalidPins).map(([key, reason]) => (
+        <p key={key}>{reason} <button type="button" className="quiet" onClick={() => onPin?.(key, null)}>Unpin {settings.find((s) => s.key === key)?.label ?? key}</button></p>
+      ))}
       {changed.length > 0 && (
         <ul>
           {(all ? changed : changed.slice(0, FEW)).map((s) => {
@@ -83,22 +93,30 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
                       </span>
                     )}
                   </div>
-                  <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
+                  <div className="slice-row-actions">
+                    {onPin && s.value !== null && (
+                      <button type="button" className="quiet" aria-label={`${pins.includes(s.key) ? "Unpin" : "Pin"} ${s.label}`}
+                        onClick={() => onPin(s.key, pins.includes(s.key) ? null : s.value)}>
+                        {pins.includes(s.key) ? "Unpin" : "Pin"}
+                      </button>
+                    )}
+                    {!pins.includes(s.key) && <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>}
+                  </div>
                 </li>
               );
             }
-            const hasDiff = s.source === "ai" && s.preset !== undefined && shown(s.preset) !== shown(s.value);
+            const hasDiff = s.source === "ai" && s.preset !== undefined && shown(s.preset, s.unit) !== shown(s.value, s.unit);
             const perFil = s.perFilament && s.perFilament.length > 1
-              ? ` (${s.perFilament.map((v, i) => `F${i + 1}: ${shown(v)}`).join(", ")})`
+              ? ` (${s.perFilament.map((v, i) => `F${i + 1}: ${shown(v, s.unit)}`).join(", ")})`
               : "";
-            const suggested = s.source === "user" && s.recommended ? shown(s.recommended.value) : null;
+            const suggested = s.source === "user" && s.recommended ? shown(s.recommended.value, s.unit) : null;
             return (
               <li key={s.key}>
                 <span>
                   <strong>{s.label}</strong>{" "}
                   {hasDiff
-                    ? <span className="slice-diff">{shown(s.preset ?? null)} → {shown(s.value)}</span>
-                    : shown(s.value)}
+                    ? <span className="slice-diff">{shown(s.preset ?? null, s.unit)} → {shown(s.value, s.unit)}</span>
+                    : shown(s.value, s.unit)}
                   {perFil}{" "}
                   <span className="slice-note">
                     {s.source === "ai"
@@ -109,7 +127,7 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
                   </span>
                 </span>
                 <div className="slice-row-actions">
-                  {suggested !== null && (
+                  {suggested !== null && !pins.includes(s.key) && (
                     <button
                       type="button"
                       className="quiet slice-use-ai"
@@ -119,7 +137,13 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
                       Use AI ({suggested})
                     </button>
                   )}
-                  <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>
+                  {onPin && s.value !== null && (
+                    <button type="button" className="quiet" aria-label={`${pins.includes(s.key) ? "Unpin" : "Pin"} ${s.label}`}
+                      onClick={() => onPin(s.key, pins.includes(s.key) ? null : s.value)}>
+                      {pins.includes(s.key) ? "Unpin" : "Pin"}
+                    </button>
+                  )}
+                  {!pins.includes(s.key) && <button type="button" className="quiet" aria-label={`Undo ${s.label}`} onClick={() => undo(s)}>Undo</button>}
                 </div>
               </li>
             );
@@ -136,6 +160,9 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
           <button type="button" className="quiet" onClick={() => onRevert(null, "preset")}>Undo all</button>
         </div>
       )}
+      {skipped.length > 0 && <details><summary>Skipped settings ({skipped.length})</summary>
+        {skipped.map((reason, i) => <p key={i}>{reason}</p>)}
+      </details>}
     </section>
   );
 }

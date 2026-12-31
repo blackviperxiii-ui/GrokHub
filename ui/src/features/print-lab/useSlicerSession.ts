@@ -471,6 +471,13 @@ export function useSlicerSession(
           .finally(() => setTuning(false)),
       );
     }, [start, flushSync, invalidateAiReview]),
+    pin: useCallback(
+      (key: string, value: SettingValue | null) => {
+        invalidateAiReview();
+        send(() => sessionEdit({ [key]: value }, key));
+      },
+      [send, invalidateAiReview],
+    ),
     edit: useCallback(
       (edits: Record<string, SettingValue | null>) => {
         invalidateAiReview();

@@ -381,14 +381,18 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                     },
                 );
                 let writing = nyx_core::user_requested_writing(&last_user_ask);
+                let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
                 let (text, picture) = match creative {
                     Some((caption, picture)) => (caption, Some(picture)),
                     None => (
-                        nyx_core::scrub_visible_assistant_text_for(
-                            &nyx_core::objectives::without_markers(
-                                &nyx_core::split_chip_trailer(&text).0,
+                        nyx_core::collapse_exact_repeat_with(
+                            &nyx_core::scrub_visible_assistant_text_for(
+                                &nyx_core::objectives::without_markers(
+                                    &nyx_core::split_chip_trailer(&text).0,
+                                ),
+                                writing,
                             ),
-                            writing,
+                            keep,
                         ),
                         None,
                     ),

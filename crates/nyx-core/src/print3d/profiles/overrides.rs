@@ -204,6 +204,10 @@ fn encode_value(key: SettingKey, value: &SettingValue, transform: ValueTransform
         (ValueTransform::WholeInt, _, SettingValue::Number(n)) => {
             format!("{}", n.round() as i64)
         }
+        (ValueTransform::ShrinkageAmount, _, SettingValue::Number(n)) => (100.0 - n).to_string(),
+        (ValueTransform::InverseMeasuredSize, _, SettingValue::Number(n)) => {
+            (10000.0 / n).to_string()
+        }
         (ValueTransform::PercentSuffix, _, SettingValue::Number(n)) => format!("{n}%"),
         (ValueTransform::RatioToPercent, _, SettingValue::Number(n)) => {
             let pct = (n * 100.0 * 1000.0).round() / 1000.0;
@@ -506,6 +510,12 @@ impl ResolvedProfiles {
                                 Some(0),
                             );
                         }
+                        if key == SettingKey::BridgeFan
+                            && target.engine == EngineId::OrcaSlicer
+                            && target.version >= super::EngineVersion::new(2, 3, 0)
+                        {
+                            put_filament(filament, "internal_bridge_fan_speed", text.as_str());
+                        }
                         match (key, value) {
                             (SettingKey::NozzleTemp, _) => {
                                 put_filament(
@@ -707,14 +717,15 @@ impl ResolvedProfiles {
             SettingKind::Number { .. } => {
                 let raw = first_owned(profile, name)?;
                 // `50%` of another setting is not a number of this one.
-                if raw.ends_with('%') && key != SettingKey::Infill {
+                if raw.ends_with('%') && key != SettingKey::Infill && !key.measured_size() {
                     return None;
                 }
                 let num = first_number(profile, name)?;
-                let num = if binding.transform == ValueTransform::RatioToPercent {
-                    ((num / 100.0) * 1000.0).round() / 1000.0
-                } else {
-                    num
+                let num = match binding.transform {
+                    ValueTransform::RatioToPercent => ((num / 100.0) * 1000.0).round() / 1000.0,
+                    ValueTransform::ShrinkageAmount => 100.0 - num,
+                    ValueTransform::InverseMeasuredSize => 10000.0 / num,
+                    _ => num,
                 };
                 Some(SettingValue::Number(num))
             }
@@ -833,12 +844,34 @@ impl ResolvedProfiles {
             .filter(|h| *h > 0.0)
     }
 
+    /// Number of raft layers configured on the process profile (0 when raft is off).
+    pub(crate) fn raft_layers(&self) -> f64 {
+        first_number(&self.process, "raft_layers")
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    /// Whether a raft is enabled on the process profile.
+    pub(crate) fn has_raft(&self) -> bool {
+        self.raft_layers() > 0.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_process_raw(&mut self, key: &str, value: Value) {
+        self.process.insert(key.to_string(), value);
+    }
+
     /// Set one filament's own value, for a limit that belongs to its material.
     pub(crate) fn set_filament(&mut self, filament: usize, key: SettingKey, value: f64) {
         if let (Target::Filament(name), Some(profile)) =
             (key.spec().target, self.filaments.get_mut(filament))
         {
-            put_filament(profile, name, value.to_string());
+            let text = if key.measured_size() {
+                format!("{value}%")
+            } else {
+                value.to_string()
+            };
+            put_filament(profile, name, text);
         }
     }
 }
@@ -941,6 +974,7 @@ mod tests {
             "elephantFoot": 0.15, "xyHole": 0.05, "xyContour": -0.05,
             "filamentFlowRatio": 0.98, "filamentShrinkageZ": 99.5,
             "flushMultiplier": 0.6, "flushIntoInfill": true, "flushIntoSupport": true, "primeVolume": 30,
+            "filamentShrink": 99,
             "colorChanges": [{"z": 3.0, "filament": 1}]
         }"#;
         let chosen: Overrides = serde_json::from_str(all).unwrap();
@@ -982,9 +1016,9 @@ mod tests {
             ("overhang_fan_speed", "90"),
             ("internal_bridge_fan_speed", "70"),
             ("filament_flow_ratio", "0.98"),
-            ("filament_shrinkage_compensation_z", "99.5"),
+            ("filament_shrinkage_compensation_z", "99.5%"),
         ] {
-            assert_eq!(filament[key], json!([value]), "{key}");
+            assert_eq!(first(filament, key), Some(value), "{key}");
         }
         // Bundled Creality K2 Plus Hyper PLA preset stores these three keys as scalar strings, so shape preservation keeps them scalar.
         for (key, value) in [

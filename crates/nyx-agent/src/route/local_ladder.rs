@@ -119,7 +119,7 @@ pub fn model_tier(id: &str) -> LocalTier {
 }
 
 /// Approximate memory footprint used to rank models within a tier.
-fn rank_mb(id: &str) -> u64 {
+pub(crate) fn rank_mb(id: &str) -> u64 {
     let raw = id.trim();
     let bare = bare_id(raw);
     if let Some(m) = local_setup::model_by_id(bare) {

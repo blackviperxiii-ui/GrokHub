@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use super::super::engines::EngineId;
 use super::super::layout::main_entry;
 use super::super::painted::{attr, broken, open, read_named};
-use super::super::profiles::{ResolvedProfiles, SettingKind, SETTINGS};
+use super::super::profiles::{engine_keys, ResolvedProfiles, SettingKind, SETTINGS};
 use super::super::slicer::SliceError;
 use super::job::{MAX_INFLATED, PARTS, PRESET_ONLY, PROJECT_SETTINGS};
 use super::settings::{plain, text};
@@ -318,40 +318,14 @@ pub fn sanitize_map(
         engine,
         EngineId::OrcaSlicer | EngineId::BambuStudio | EngineId::CrealityPrint
     ) {
-        let forbidden: Vec<String> = map
-            .keys()
-            .filter(|k| {
-                super::super::profiles::FORBIDDEN_BAMBU_FAMILY_KEYS.contains(&k.as_str())
-                    || (engine == EngineId::BambuStudio
-                        && super::super::profiles::BAMBU_UNSUPPORTED_KEYS.contains(&k.as_str()))
-            })
-            .cloned()
-            .collect();
-        for key in forbidden {
-            let old = value_summary(map.get(&key));
-            map.remove(&key);
-            let (label, _) = setting_label_and_unit(&key);
-            record_repair(
-                repairs,
-                SettingRepair {
-                    key,
-                    label,
-                    old_value: old,
-                    new_value: String::new(),
-                    reason: "removed setting unsupported by slicer".into(),
-                },
-            );
-            changed = true;
-        }
-    }
-
-    if matches!(engine, EngineId::OrcaSlicer | EngineId::BambuStudio) {
         let unknown: Vec<String> = map
             .keys()
             .filter(|k| {
-                FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
-                    || k.starts_with("creality_")
-                    || k.starts_with("slic3rpe_")
+                engine_keys::unsupported_json(engine, k)
+                    || (engine != EngineId::CrealityPrint
+                        && (FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
+                            || k.starts_with("creality_")
+                            || k.starts_with("slic3rpe_")))
             })
             .cloned()
             .collect();

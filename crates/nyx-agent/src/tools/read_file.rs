@@ -110,8 +110,14 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     }
     // A long shell output this workspace's command saved, named in its
     // answer's marker. Everything else stays inside the workspace.
-    let spooled = super::spool::find(workspace, &raw);
-    let path = match &spooled {
+    let spooled = super::spool::find(workspace, &raw).or_else(|| {
+        session
+            .and_then(super::project_folder::initial_workspace)
+            .filter(|init| init.as_path() != workspace)
+            .and_then(|init| super::spool::find(&init, &raw))
+    });
+    let mut fallback_ws: Option<std::path::PathBuf> = None;
+    let mut path = match &spooled {
         Some((path, _)) => path.clone(),
         None => match reach(workspace, &raw) {
             Ok(p) => p,
@@ -121,14 +127,37 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     let bytes = match read_regular_file(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return ToolOutput::err_kind(
-                format!("read {}: {e}", path.display()),
-                super::ToolErrorKind::NotFound,
-                "Check the path or create the file.",
-            );
+            let norm = raw.replace('\\', "/");
+            let norm = norm.strip_prefix("./").unwrap_or(&norm);
+            let is_compact_spool = norm.starts_with(crate::compact::TOOL_OUTPUT_SPOOL_DIR)
+                && !Path::new(&raw).is_absolute();
+            let fallback = if spooled.is_none() && is_compact_spool {
+                session
+                    .and_then(super::project_folder::initial_workspace)
+                    .filter(|init| init.as_path() != workspace)
+                    .and_then(|init| {
+                        let p = reach(&init, &raw).ok()?;
+                        let b = read_regular_file(&p).ok()?;
+                        Some((init, p, b))
+                    })
+            } else {
+                None
+            };
+            if let Some((init, p, b)) = fallback {
+                path = p;
+                fallback_ws = Some(init);
+                b
+            } else {
+                return ToolOutput::err_kind(
+                    format!("read {}: {e}", path.display()),
+                    super::ToolErrorKind::NotFound,
+                    "Check the path or create the file.",
+                );
+            }
         }
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
     };
+    let ws_for_fence = fallback_ws.as_deref().unwrap_or(workspace);
     // What the chat now knows of the file: an edit of it is refused once it
     // changes on disk, until the chat reads it again.
     super::seen::note(session, &path, &bytes);
@@ -181,11 +210,11 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     // Workspace reads stay plain for coding. Outside-workspace text (if a
     // future path allows it) is fenced as untrusted data, and so is a file
     // the agent wrote from outside text (a stored-injection mark).
-    if super::taint::is_tainted(workspace, &path) {
+    if super::taint::is_tainted(ws_for_fence, &path) {
         return ToolOutput::ok(super::fence::fence("read_file:stored", &out));
     }
     ToolOutput::ok(super::fence::fence_if_outside(
-        workspace,
+        ws_for_fence,
         &path,
         "read_file",
         &out,
@@ -580,5 +609,28 @@ mod tests {
     fn check_read_size_enforces_cap() {
         assert!(check_read_size(MAX_READ_BYTES).is_ok());
         assert!(check_read_size(MAX_READ_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn reads_compact_spool_from_initial_workspace_after_switch() {
+        let root = crate::harness::test_dir("read-spool-fallback");
+        let initial_ws = root.join("initial");
+        let bound_ws = root.join("bound");
+        let rel = format!(
+            "{}/sess-fallback/call-1.txt",
+            crate::compact::TOOL_OUTPUT_SPOOL_DIR
+        );
+        let spool_path = initial_ws.join(&rel);
+        fs::create_dir_all(spool_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&bound_ws).unwrap();
+        fs::write(&spool_path, "saved line one\nsaved line two\n").unwrap();
+        let session = format!("read-spool-fallback-{}", std::process::id());
+        super::super::project_folder::set_initial_workspace(&session, &initial_ws);
+
+        let result = run(&bound_ws, Some(&session), &json!({"target_file": rel}));
+        assert!(!result.failed, "{}", result.text);
+        assert!(result.text.contains("saved line one"), "{}", result.text);
+        assert!(result.text.contains("saved line two"), "{}", result.text);
+        let _ = fs::remove_dir_all(root);
     }
 }

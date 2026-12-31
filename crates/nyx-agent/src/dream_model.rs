@@ -73,11 +73,12 @@ pub fn sleep_dream(
         phase = phase
             .advance(DreamStep::RunModel)
             .map_err(|err| err.to_string())?;
+        let active_lines = active_prompt_lines(store);
         match one_call(
             client,
             cancel,
             model,
-            store,
+            &active_lines,
             &dream_report,
             model_opts.output_token_cap,
         ) {
@@ -86,8 +87,15 @@ pub fn sleep_dream(
                 let capped = cap_text(&text, model_opts.output_token_cap);
                 match parse_reply(&capped) {
                     Ok(reply) => {
-                        apply_lessons(config_dir, &reply.lessons, &mut report);
-                        apply_insights(store, now_ms, &dream_report, &reply.insights, &mut report);
+                        apply_lessons(config_dir, &reply.lessons, &active_lines, &mut report);
+                        apply_insights(
+                            store,
+                            now_ms,
+                            &dream_report,
+                            &reply.insights,
+                            &active_lines,
+                            &mut report,
+                        );
                         phase = phase
                             .advance(DreamStep::ModelParsed {
                                 had_items: !reply.lessons.is_empty() || !reply.insights.is_empty(),
@@ -136,7 +144,7 @@ fn one_call(
     client: &dyn ModelClient,
     cancel: &CancelToken,
     model: &str,
-    store: &nyx_core::amr::AmrStore,
+    active_lines: &[String],
     report: &DreamReport,
     cap: u32,
 ) -> Result<String, ()> {
@@ -152,7 +160,10 @@ fn one_call(
             },
             InputItem::Message {
                 role: "user".into(),
-                content: vec![ContentPart::InputText(user_prompt(store, report))],
+                content: vec![ContentPart::InputText(user_prompt_from_lines(
+                    active_lines,
+                    report,
+                ))],
             },
         ],
         conversation_id: "background:dream".into(),
@@ -172,26 +183,44 @@ A lesson is {{\"text\",\"source\"}}. An insight is {{\"block\":\"user\" or \"sou
 Boundary rules: \"soul\" is strictly for synthesized assistant identity, tone, voice, and communication style \
 (never one-off task prompts, tool or shell instructions, QA checks, or raw user chat turns). \
 \"user\" is strictly for durable synthesized facts or preferences about the user \
-(never noisy chitchat, greetings, or one-off task commands). \
+(never noisy chitchat, greetings, ephemeral status updates, or one-off task commands). \
+Anti-echo rule: propose only genuinely novel, synthesized lessons or insights — do not copy or repeat \
+existing active lines or transient chat turns. \
+Privacy rules: NEVER store Tier A secrets or PII (passwords, API keys, tokens, private keys, card numbers, \
+SSNs, national IDs, bank details, emails, phone numbers, street addresses). DO NOT auto-save Tier B sensitive \
+personal topics (health, ethnicity, religion, politics, trade union, genetics/biometrics, sex life/orientation, \
+gender identity, emotional venting, HR, legal, financial, or relationship matters). \
 Synthesize concise lines grounded in the active facts. Do not copy raw imperative prompts. \
 Do not invent facts. Do not agree with a wrong claim. Do not drop a stored fact. Stay under {cap} output tokens."
     )
 }
 
-fn user_prompt(store: &nyx_core::amr::AmrStore, report: &DreamReport) -> String {
+fn active_prompt_lines(store: &nyx_core::amr::AmrStore) -> Vec<String> {
     let (rows, _) = memory_rows(store);
-    let mut lines = String::new();
-    for row in rows
-        .into_iter()
+    rows.into_iter()
         .filter(|row| {
             row.in_use()
+                && !row.private_sensitive
+                && !nyx_core::text_quality::contains_tier_a_secret(&row.text)
+                && nyx_core::text_quality::classify_sensitivity(&row.text)
+                    != nyx_core::text_quality::Sensitivity::PersonalSensitive
                 && !nyx_core::learn_notes::is_imperative_task_prompt(&row.text)
                 && !nyx_core::learn_notes::is_noisy_chat_chatter(&row.text)
         })
         .take(24)
-    {
-        let text: String = row.text.chars().take(120).collect();
-        lines.push_str(&text);
+        .map(|row| row.text.chars().take(120).collect())
+        .collect()
+}
+
+#[cfg(test)]
+fn user_prompt(store: &nyx_core::amr::AmrStore, report: &DreamReport) -> String {
+    user_prompt_from_lines(&active_prompt_lines(store), report)
+}
+
+fn user_prompt_from_lines(active_lines: &[String], report: &DreamReport) -> String {
+    let mut lines = String::new();
+    for text in active_lines {
+        lines.push_str(text);
         lines.push('\n');
     }
     format!(
@@ -237,12 +266,21 @@ fn short_refusal(err: &str) -> String {
         "lesson refused: longmem".into()
     } else if err.contains("unsafe") {
         "lesson refused: unsafe".into()
+    } else if err.contains("sensitive") {
+        "lesson refused: sensitive".into()
+    } else if err.contains("echo") {
+        "lesson refused: echo".into()
     } else {
         "lesson refused".into()
     }
 }
 
-fn apply_lessons(config_dir: &Path, lessons: &[LessonItem], report: &mut ModelDreamReport) {
+fn apply_lessons(
+    config_dir: &Path,
+    lessons: &[LessonItem],
+    active_lines: &[String],
+    report: &mut ModelDreamReport,
+) {
     if !allows_lesson_write(true, CoreWriter::DreamPass) {
         return;
     }
@@ -251,7 +289,7 @@ fn apply_lessons(config_dir: &Path, lessons: &[LessonItem], report: &mut ModelDr
         if text.is_empty() {
             continue;
         }
-        match apply_lesson(config_dir, text, lesson.source.trim()) {
+        match apply_lesson(config_dir, text, lesson.source.trim(), active_lines) {
             Ok(true) => report.lessons_applied += 1,
             Ok(false) => {}
             Err(why) => report.lessons_refused.push(short_refusal(&why)),
@@ -259,22 +297,53 @@ fn apply_lessons(config_dir: &Path, lessons: &[LessonItem], report: &mut ModelDr
     }
 }
 
-fn apply_lesson(config_dir: &Path, line: &str, source: &str) -> Result<bool, String> {
+fn apply_lesson(
+    config_dir: &Path,
+    line: &str,
+    source: &str,
+    active_lines: &[String],
+) -> Result<bool, String> {
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, dedup_key, evaluate_with, QualityVerdict,
+        Sensitivity, Surface,
+    };
     let note = source.lines().next().unwrap_or("").trim();
     let stored = if note.is_empty() {
         line.to_string()
     } else {
         format!("{line} ({note})")
     };
-    if nyx_core::amr::unsafe_to_learn(&stored).is_some() {
+    if unsafe_to_learn(&stored).is_some() || contains_tier_a(&stored) {
         return Err("lesson refused: unsafe".into());
+    }
+    if classify_sensitivity(&stored) == Sensitivity::PersonalSensitive {
+        return Err("lesson refused: sensitive".into());
+    }
+    let active_refs: Vec<&str> = active_lines.iter().map(String::as_str).collect();
+    let key = match evaluate_with(Surface::MemoryCard, line, &active_refs, false) {
+        QualityVerdict::Accept { dedup_key, .. } => dedup_key,
+        QualityVerdict::Reject(_) => return Err("lesson refused: echo".into()),
+    };
+    if !key.is_empty()
+        && active_lines
+            .iter()
+            .any(|existing| dedup_key(existing) == key)
+    {
+        return Ok(false);
     }
     let path = config_dir
         .join("skills")
         .join(skill_dir_name(LESSON_SKILL))
         .join("SKILL.md");
     let old = std::fs::read_to_string(&path).unwrap_or_default();
-    if !old.is_empty() && old.contains(&stored) {
+    if !old.is_empty()
+        && (old.contains(&stored)
+            || (!key.is_empty()
+                && old.lines().any(|existing| {
+                    let body = existing.rsplit_once(" (").map_or(existing, |(b, _)| b);
+                    dedup_key(body) == key
+                })))
+    {
         return Ok(false);
     }
     let body = if old.trim().is_empty() {
@@ -308,13 +377,21 @@ fn apply_insights(
     now_ms: u64,
     dream: &DreamReport,
     insights: &[InsightItem],
+    active_lines: &[String],
     report: &mut ModelDreamReport,
 ) {
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, dedup_key, evaluate_with, is_transient_memory,
+        QualityVerdict, Sensitivity, Surface,
+    };
     let date = if dream.date.is_empty() {
         "night"
     } else {
         dream.date.as_str()
     };
+    let active_refs: Vec<&str> = active_lines.iter().map(String::as_str).collect();
+    let mut seen_keys: std::collections::BTreeSet<String> =
+        active_lines.iter().map(|line| dedup_key(line)).collect();
     for insight in insights {
         let block = match insight.block.trim() {
             "user" => "user",
@@ -328,8 +405,18 @@ fn apply_insights(
         if text.is_empty() {
             continue;
         }
-        if unsafe_to_learn(text).is_some() {
+        if unsafe_to_learn(text).is_some() || contains_tier_a(text) {
             report.refused.push("insight refused: unsafe".into());
+            continue;
+        }
+        if classify_sensitivity(text) == Sensitivity::PersonalSensitive {
+            report.refused.push("insight refused: sensitive".into());
+            continue;
+        }
+        if is_transient_memory(text) {
+            report
+                .refused
+                .push(format!("insight refused: {block} boundary"));
             continue;
         }
         let boundary_ok = match block {
@@ -345,6 +432,17 @@ fn apply_insights(
             report
                 .refused
                 .push(format!("insight refused: {block} boundary"));
+            continue;
+        }
+        let key = match evaluate_with(Surface::MemoryCard, text, &active_refs, false) {
+            QualityVerdict::Accept { dedup_key, .. } => dedup_key,
+            QualityVerdict::Reject(_) => {
+                report.refused.push("insight refused: echo".into());
+                continue;
+            }
+        };
+        if !key.is_empty() && !seen_keys.insert(key) {
+            report.refused.push("insight skipped".into());
             continue;
         }
         let bit = insight.source.trim();
@@ -727,5 +825,48 @@ mod tests {
         let sys = system_prompt(MODEL_DREAM_OUTPUT_TOKEN_CAP);
         assert!(sys.contains("identity, tone, voice"), "{sys}");
         assert!(sys.contains("Do not copy raw imperative prompts"), "{sys}");
+    }
+
+    #[test]
+    fn dream_filters_tier_a_b_from_prompt_and_rejects_echoes_and_sensitive_items() {
+        let (cfg, _ws, _guard) = pair("anti-echo");
+        let store = AmrStore::at(cfg.join("amr"));
+        store.init().unwrap();
+        remember_line(&store, &line("Prefers concise Rust answers"), NOW).unwrap();
+        remember_line(&store, &line("Takes insulin for diabetes daily"), NOW).unwrap();
+        let prompt = user_prompt(&store, &DreamReport::default());
+        assert!(prompt.contains("Prefers concise Rust answers"), "{prompt}");
+        assert!(!prompt.contains("insulin"), "{prompt}");
+
+        let payload = serde_json::json!({
+            "lessons": [
+                { "text": "Prefers concise Rust answers", "source": "chat:dup#1" },
+                { "text": "IBAN DE89 3704 0044 0532 0130 00", "source": "chat:sec#1" },
+                { "text": "Takes insulin for diabetes daily", "source": "chat:sens#1" }
+            ],
+            "insights": [
+                { "block": "user", "text": "Prefers concise Rust answers", "source": "chat:dup#1" },
+                { "block": "user", "text": "Waiting on usage reset", "source": "chat:tmp#1" },
+                { "block": "user", "text": "Attends therapy every Tuesday", "source": "chat:sens#1" }
+            ]
+        })
+        .to_string();
+        let script = Script::new(&payload);
+        let out = sleep_dream(
+            &script,
+            &CancelToken::new(),
+            "grok-4.7",
+            &cfg,
+            &store,
+            NOW,
+            &opts(),
+            &ModelDreamOpts {
+                enabled: true,
+                output_token_cap: MODEL_DREAM_OUTPUT_TOKEN_CAP,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.report.lessons_applied, 0, "{:?}", out.report);
+        assert!(out.report.proposed.is_empty(), "{:?}", out.report.proposed);
     }
 }

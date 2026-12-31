@@ -89,6 +89,8 @@ export function AutoTuneCard({
   intent,
   onIntentChange,
   onTune,
+  onOrient,
+  onUndoOrientation,
   orientation,
   children,
 }: {
@@ -112,7 +114,10 @@ export function AutoTuneCard({
   intent?: string;
   onIntentChange?: (value: string) => void;
   onTune: (goal: TuneGoal) => void;
-  /** Offline Auto-Orient suggestions beside the Auto-Tune summary. */
+  /** Apply the measured overhang orientation when the reduction is large enough. */
+  onOrient?: () => void;
+  onUndoOrientation?: () => void;
+  /** Portal host for the interactive OrientationSuggestion on the plate. */
   orientation?: ReactNode;
   /** The review panel, changes and warnings, one by one. */
   children?: ReactNode;
@@ -123,6 +128,8 @@ export function AutoTuneCard({
   const waiting = !syncing ? null
     : measuring ? "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile."
     : "Syncing the plate and presets…";
+  const suggestion = analysis && !analysis.joints.printInPlace && !analysis.joints.articulated
+    && analysis.overhangs.unsupportedAreaMm2 > 100 ? analysis.overhangs.orientation : undefined;
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   const skipped = tuned?.adjusted ?? [];
   const geometryNotes = analysis ? geometryHints(analysis, nozzleMm) : [];
@@ -189,8 +196,18 @@ export function AutoTuneCard({
           </p>
         ))}
       </div>
-      {orientation && analysis && !analysis.joints.printInPlace && analysis.overhangs.unsupportedAreaMm2 >= 1 && (
-        <p className="slice-note">Check whether another face needs less support.</p>
+      {onUndoOrientation ? (
+        <button type="button" className="orient-action" disabled={running || tuning} onClick={onUndoOrientation}>
+          Undo orientation
+        </button>
+      ) : onOrient && suggestion && suggestion.reductionPct >= 40 && !waiting && (
+        <div className="orient-suggestion">
+          <button type="button" className="orient-action" disabled={running || tuning}
+            aria-describedby={`${id}-orient`} onClick={onOrient}>
+            Orient for fewer supports
+          </button>
+          <span className="slice-note" id={`${id}-orient`}>{Math.round(suggestion.reductionPct)}% less unsupported area</span>
+        </div>
       )}
       {orientation}
       {children}

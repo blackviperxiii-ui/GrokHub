@@ -18,10 +18,11 @@ const api = vi.hoisted(() => ({
   runRoutineNow: vi.fn<(name: string) => Promise<RunResult>>(),
   applyRoutineFix: vi.fn<(name: string) => Promise<string>>(),
   dismissRoutineFix: vi.fn<(name: string) => Promise<RoutineRow[]>>(),
+  claimRoutineOwnership: vi.fn<(name: string) => Promise<number>>(),
 }));
 vi.mock("./routinesApi", () => api);
 
-import { Routines, ROUTINES_EMPTY, consentLine, runsLine } from "./Routines";
+import { Routines, ROUTINES_EMPTY, consentLine, runsLine, runsOnLine } from "./Routines";
 
 function row(over: Partial<RoutineRow> = {}): RoutineRow {
   return {
@@ -107,6 +108,36 @@ describe("Routines", () => {
       within(card.getByRole("group", { name: "Allow greet to change things?" })).getByRole("button", { name: "Allow" }),
     );
     expect(api.allowRoutine).toHaveBeenLastCalledWith("greet", "9c1e");
+  });
+
+  it("shows runs on another device and offers Run on this device", async () => {
+    api.listRoutines.mockResolvedValue([
+      row({ name: "remote-job", runsHere: false, ownerDeviceName: "Laptop", on: true }),
+    ]);
+    api.claimRoutineOwnership.mockResolvedValue(2);
+    api.listRoutines
+      .mockResolvedValueOnce([
+        row({ name: "remote-job", runsHere: false, ownerDeviceName: "Laptop", on: true }),
+      ])
+      .mockResolvedValueOnce([
+        row({
+          name: "remote-job",
+          runsHere: false,
+          ownerDeviceName: "Laptop",
+          ownershipPending: true,
+          on: true,
+        }),
+      ]);
+    const user = userEvent.setup();
+    render(<Routines />);
+    const card = within(await screen.findByRole("listitem", { name: "remote-job" }));
+    expect(card.getByText("Runs on Laptop")).toBeInTheDocument();
+    expect(card.getByRole("switch")).toBeDisabled();
+    expect(card.queryByRole("button", { name: "Run now" })).toBeNull();
+    await user.click(card.getByRole("button", { name: "Run on this device" }));
+    expect(api.claimRoutineOwnership).toHaveBeenCalledWith("remote-job");
+    expect(await card.findByText("Waiting for Laptop to hand off")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Waiting for owner…" })).toBeDisabled();
   });
 
   it("switches a routine off", async () => {
@@ -326,5 +357,8 @@ describe("lines", () => {
     expect(runsLine(row({ runs: 3, modelCalls: 1, lastAtMs: now - 2 * 3_600_000, lastOk: false }), now)).toBe(
       "3 runs, 1 model call. Last 2h ago, stopped.",
     );
+    expect(runsOnLine(row({ runsHere: false, ownerDeviceName: "Laptop" }))).toBe("Runs on Laptop");
+    expect(runsOnLine(row({ runsHere: false, ownerDeviceName: null }))).toBe("Runs on another device");
+    expect(runsOnLine(row())).toBeNull();
   });
 });

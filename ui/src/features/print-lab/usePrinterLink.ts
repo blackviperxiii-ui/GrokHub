@@ -101,6 +101,11 @@ export function loadedSlots(link: PrinterLink): Record<string, string> {
   return bySlot(link, (s) => s.material);
 }
 
+/** Retain the firmware coordinates, including nonconsecutive CFS box ids. */
+export function slotAddresses(link: PrinterLink): Record<string, string> {
+  return bySlot(link, (s) => `${s.boxId}/${s.slotId}`);
+}
+
 /** The color in each slot that says one, by slot name. */
 export function slotColors(link: PrinterLink): Record<string, string> {
   const colors = Object.entries(bySlot(link, (s) => s.color ?? ""));

@@ -183,20 +183,15 @@ pub struct DeliveryInput {
 pub struct DeliveryDecision {
     /// The OS notification, only while the window is not the one in front.
     pub os_toast: bool,
-    /// The silent unread mark on the tray. It stays on for a notice that
-    /// quiet hours or a game held back, so nothing is lost.
-    pub tray_dot: bool,
     /// The chime, for a Print Lab alert that may interrupt now.
     pub chime: bool,
 }
 
-/// Pure notification gate deciding the OS toast, the tray unread badge and
-/// the chime.
+/// Pure notification gate deciding the OS toast and the chime.
 pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
     if !input.enabled || input.remote_owned {
         return DeliveryDecision {
             os_toast: false,
-            tray_dot: false,
             chime: false,
         };
     }
@@ -211,23 +206,17 @@ pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
     } else {
         tier(input.kind)
     };
-    // `wanted`: the person's settings keep this notice. `allowed`: it may
-    // interrupt right now.
-    let (wanted, allowed) = match tier {
-        NotificationTier::Critical => (true, true),
-        NotificationTier::Urgent => (true, !hushed),
-        NotificationTier::Standard => (!input.notify_important, !input.notify_important && !hushed),
-        NotificationTier::Quiet => {
-            let ok = match input.kind {
-                NotificationKind::GameLaunch => !input.quiet,
-                _ => !hushed,
-            };
-            (ok, ok)
-        }
+    let allowed = match tier {
+        NotificationTier::Critical => true,
+        NotificationTier::Urgent => !hushed,
+        NotificationTier::Standard => !input.notify_important && !hushed,
+        NotificationTier::Quiet => match input.kind {
+            NotificationKind::GameLaunch => !input.quiet,
+            _ => !hushed,
+        },
     };
     DeliveryDecision {
         os_toast: allowed && !input.focused,
-        tray_dot: wanted && !input.focused,
         chime: allowed && print && input.chime,
     }
 }
@@ -235,13 +224,7 @@ pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
 static UNREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAKE_LISTENING: AtomicBool = AtomicBool::new(false);
 
-/// Current count of unread background notifications shown on the tray tooltip.
-#[cfg(test)]
-pub fn unread_count() -> usize {
-    UNREAD_COUNT.load(Ordering::Relaxed)
-}
-
-/// Tray tooltip string reflecting unread background notification count.
+/// Tray tooltip string reflecting the bell's unread count.
 pub fn tray_tooltip(unread: usize) -> String {
     let product = nyx_core::brand::product_name();
     if unread == 0 {
@@ -262,10 +245,18 @@ pub fn tray_tooltip_with_mic(unread: usize, wake_listening: bool) -> String {
     }
 }
 
-fn sync_tray_unread(app: &AppHandle, count: usize) {
+/// The tooltip for what the window last reported: the bell's unread count and
+/// whether the local mic gate is listening.
+fn current_tray_tooltip() -> String {
+    tray_tooltip_with_mic(
+        UNREAD_COUNT.load(Ordering::Relaxed),
+        WAKE_LISTENING.load(Ordering::Relaxed),
+    )
+}
+
+fn sync_tray_tooltip(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
-        let wake = WAKE_LISTENING.load(Ordering::Relaxed);
-        let _ = tray.set_tooltip(Some(tray_tooltip_with_mic(count, wake)));
+        let _ = tray.set_tooltip(Some(current_tray_tooltip()));
     }
 }
 
@@ -273,22 +264,15 @@ fn sync_tray_unread(app: &AppHandle, count: usize) {
 /// actively listening.
 pub fn sync_tray_wake(app: &AppHandle, wake_listening: bool) {
     WAKE_LISTENING.store(wake_listening, Ordering::Relaxed);
-    sync_tray_unread(app, UNREAD_COUNT.load(Ordering::Relaxed));
+    sync_tray_tooltip(app);
 }
 
-/// Increments the tray unread badge when a background notification fires.
-pub fn mark_unread(app: &AppHandle) {
-    let next = UNREAD_COUNT
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    sync_tray_unread(app, next);
-}
-
-/// Clears any unread tray indicator once the person returns to any app window.
-pub fn clear_unread(app: &AppHandle) {
-    if UNREAD_COUNT.swap(0, Ordering::Relaxed) > 0 {
-        sync_tray_unread(app, 0);
-    }
+/// The window's bell is the one count of unread notifications. It reports the
+/// number here whenever it changes, so the tray tooltip always matches it.
+#[tauri::command]
+pub async fn set_tray_unread(app: AppHandle, count: usize) {
+    UNREAD_COUNT.store(count, Ordering::Relaxed);
+    sync_tray_tooltip(&app);
 }
 
 /// True when any webview window in this app currently holds focus.
@@ -548,13 +532,13 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
     if let Some(ask) = answered {
         let _ = app.emit(
             CHAT_EVENT,
-            ChatEvent {
-                conversation_id: &ask.conversation_id,
-                event: &UiEvent::Answered {
+            ChatEvent::new(
+                &ask.conversation_id,
+                &UiEvent::Answered {
                     id: ask.call_id,
                     answer: crate::agent::answer_word(answer).to_string(),
                 },
-            },
+            ),
         );
     }
 }
@@ -634,9 +618,6 @@ fn send(
     if decision.chime {
         crate::chime::play();
     }
-    if decision.tray_dot {
-        mark_unread(app);
-    }
     if !decision.os_toast {
         return false;
     }
@@ -649,7 +630,7 @@ fn send(
 }
 
 /// Single desktop notification delivery gate checking focus, settings, quiet hours,
-/// gaming guard, and remote session ownership, and updating the tray unread dot.
+/// gaming guard, and remote session ownership.
 fn deliver(app: &AppHandle, note: Note<'_>, id_fn: impl FnOnce() -> i32) -> bool {
     // Catch-up sync must not spam OS notifications or badge bursts.
     if crate::hub_join::catchup_suppressing() {
@@ -713,7 +694,7 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
                 },
             );
         }
-        UiEvent::Done { stop, worked } => {
+        UiEvent::Done { stop, worked, .. } => {
             let retired = state.notified.end(conversation_id);
             if !retired.is_empty() {
                 let _ = app.notification().remove_active(retired);
@@ -1610,25 +1591,17 @@ mod tests {
     };
     const SHOWN: DeliveryDecision = DeliveryDecision {
         os_toast: true,
-        tray_dot: true,
         chime: false,
     };
     const NOTHING: DeliveryDecision = DeliveryDecision {
         os_toast: false,
-        tray_dot: false,
-        chime: false,
-    };
-    /// Held back for now: no popup, but the tray keeps the unread mark.
-    const HELD: DeliveryDecision = DeliveryDecision {
-        os_toast: false,
-        tray_dot: true,
         chime: false,
     };
 
     #[test]
     fn deliver_gate_suppresses_when_focused_and_enforces_tier_rules() {
         assert_eq!(decide_delivery(BASE), SHOWN);
-        // Any focused app window suppresses both toast and unread tray badge.
+        // Any focused app window suppresses the toast.
         assert_eq!(
             decide_delivery(DeliveryInput {
                 focused: true,
@@ -1705,7 +1678,7 @@ mod tests {
                     quiet: true,
                     ..BASE
                 }),
-                HELD,
+                NOTHING,
                 "{kind:?} in quiet hours"
             );
             assert_eq!(
@@ -1714,7 +1687,7 @@ mod tests {
                     gaming: true,
                     ..BASE
                 }),
-                HELD,
+                NOTHING,
                 "{kind:?} mid-game"
             );
             assert_eq!(decide_delivery(DeliveryInput { kind, ..BASE }), SHOWN);
@@ -1746,7 +1719,7 @@ mod tests {
                 kind: NotificationKind::PrintFailure,
                 ..off
             }),
-            HELD,
+            NOTHING,
             "with the switch off a failing print waits out quiet hours"
         );
         assert_eq!(
@@ -1756,7 +1729,7 @@ mod tests {
                 gaming: true,
                 ..off
             }),
-            HELD
+            NOTHING
         );
         // Still important: "Only important" never hides a failing print.
         assert_eq!(
@@ -1801,7 +1774,6 @@ mod tests {
             }),
             DeliveryDecision {
                 os_toast: false,
-                tray_dot: false,
                 chime: true
             }
         );
@@ -1945,14 +1917,27 @@ mod tests {
     }
 
     #[test]
+    fn the_tray_tooltip_shows_the_count_the_bell_last_reported() {
+        let product = nyx_core::brand::product_name();
+        // What `set_tray_unread` stores is the whole count, never an increment.
+        UNREAD_COUNT.store(4, Ordering::Relaxed);
+        assert_eq!(current_tray_tooltip(), format!("{product} • 4 unread"));
+        UNREAD_COUNT.store(1, Ordering::Relaxed);
+        WAKE_LISTENING.store(true, Ordering::Relaxed);
+        assert_eq!(
+            current_tray_tooltip(),
+            format!("{product} • 1 unread • Mic listening locally")
+        );
+        WAKE_LISTENING.store(false, Ordering::Relaxed);
+        UNREAD_COUNT.store(0, Ordering::Relaxed);
+        assert_eq!(current_tray_tooltip(), product);
+    }
+
+    #[test]
     fn tray_tooltip_shows_unread_count_only_when_nonzero() {
         let product = nyx_core::brand::product_name();
         assert_eq!(tray_tooltip(0), product);
         assert_eq!(tray_tooltip(3), format!("{product} • 3 unread"));
-        UNREAD_COUNT.store(2, Ordering::Relaxed);
-        assert_eq!(unread_count(), 2);
-        UNREAD_COUNT.store(0, Ordering::Relaxed);
-        assert_eq!(unread_count(), 0);
         assert_eq!(
             tray_tooltip_with_mic(0, true),
             format!("{product} • Mic listening locally")

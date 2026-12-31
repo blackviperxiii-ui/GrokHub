@@ -46,6 +46,36 @@ fn set_live(session: &str, path: &Path) {
         .insert(session.to_string(), path.to_path_buf());
 }
 
+fn initial_map() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static MAP: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the workspace a session started with (first write wins) so relative
+/// compact spool files written before a mid-turn folder bind remain readable.
+pub fn set_initial_workspace(session: &str, path: &Path) {
+    if session.is_empty() || path.as_os_str().is_empty() {
+        return;
+    }
+    initial_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(session.to_string())
+        .or_insert_with(|| path.to_path_buf());
+}
+
+/// Workspace `session` started with before any mid-turn project folder bind.
+pub fn initial_workspace(session: &str) -> Option<PathBuf> {
+    if session.is_empty() {
+        return None;
+    }
+    initial_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .cloned()
+}
+
 /// Path bound by the latest successful [`run`] on this thread, if any.
 pub fn take_bound() -> Option<PathBuf> {
     LAST_BOUND.with(|slot| slot.borrow_mut().take())

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nyx_core::creality::{act, Action, Axes, ControlDraft, Fleet, Link, Pace, Target};
+use nyx_core::creality::{act, Action, Axes, ControlDraft, Fan, Fleet, Link, Pace, Target};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -34,6 +34,24 @@ pub enum HomeAxes {
     Z,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanKind {
+    Part,
+    Aux,
+    Case,
+}
+
+impl From<FanKind> for Fan {
+    fn from(kind: FanKind) -> Self {
+        match kind {
+            FanKind::Part => Self::Part,
+            FanKind::Aux => Self::Aux,
+            FanKind::Case => Self::Case,
+        }
+    }
+}
+
 /// Only the controls the Printers tab offers. No raw G-code.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -49,6 +67,16 @@ pub enum Control {
     },
     Light {
         on: bool,
+    },
+    Fan {
+        fan: FanKind,
+        percent: u8,
+    },
+    Speed {
+        percent: u16,
+    },
+    Flow {
+        percent: u16,
     },
     Home {
         axes: HomeAxes,
@@ -74,6 +102,12 @@ impl From<Control> for Action {
                 chamber,
             },
             Control::Light { on } => Self::Light(on),
+            Control::Fan { fan, percent } => Self::Fan {
+                fan: fan.into(),
+                percent,
+            },
+            Control::Speed { percent } => Self::Speed { percent },
+            Control::Flow { percent } => Self::Flow { percent },
             Control::Home { axes } => Self::Home(match axes {
                 HomeAxes::All => Axes::All,
                 HomeAxes::Xy => Axes::Xy,
@@ -150,6 +184,9 @@ fn tier(action: &Action) -> u8 {
         | Action::Resume
         | Action::Temps { .. }
         | Action::Light(_)
+        | Action::Fan { .. }
+        | Action::Speed { .. }
+        | Action::Flow { .. }
         | Action::Home(_) => 1,
         // ControlDraft::prepare refuses jogs and G-code here.
         Action::Cancel | Action::ExcludeObject(_) | Action::Jog { .. } | Action::Gcode(_) => 2,
@@ -196,6 +233,23 @@ fn describe(draft: &ControlDraft) -> (String, Vec<String>, &'static str) {
         }
         Action::Light(true) => ("Turn the light on?".to_string(), "Turn light on"),
         Action::Light(false) => ("Turn the light off?".to_string(), "Turn light off"),
+        Action::Fan { fan, percent } => {
+            let label = match fan {
+                Fan::Part => "Part fan",
+                Fan::Aux => "Aux fan",
+                Fan::Case => "Chamber fan",
+            };
+            details.push(format!("{label}: {percent}%"));
+            (format!("Set {label} to {percent}%?"), "Set fan")
+        }
+        Action::Speed { percent } => {
+            details.push(format!("Print speed: {percent}%"));
+            (format!("Set print speed to {percent}%?"), "Set speed")
+        }
+        Action::Flow { percent } => {
+            details.push(format!("Flow: {percent}%"));
+            (format!("Set flow to {percent}%?"), "Set flow")
+        }
         Action::Home(axes) => {
             details.push("The printer will move. Check that the build plate is clear.".into());
             let title = match axes {
@@ -392,6 +446,8 @@ mod tests {
                             "webhooks": {"state": "ready"},
                             "print_stats": {"state": "printing", "filename": "two-parts.gcode"},
                             "extruder": {"temperature": 200.0, "target": 200.0},
+                            "gcode_move": {"speed_factor": 1.0, "extrude_factor": 1.0},
+                            "fan": {"speed": 0.5},
                             "exclude_object": {
                                 "objects": [{"name": "LEFT"}, {"name": "RIGHT"}],
                                 "excluded_objects": []
@@ -457,6 +513,10 @@ mod tests {
         assert!(
             serde_json::from_value::<Control>(json!({"kind": "pause", "extra": true})).is_err()
         );
+        assert!(serde_json::from_value::<Control>(
+            json!({"kind": "fan", "fan": "part", "percent": 50, "extra": 1})
+        )
+        .is_err());
 
         let card = prepare(&dir, request(json!({"kind": "cancel"}))).unwrap();
         assert_eq!(card.tier, 2);
@@ -481,6 +541,9 @@ mod tests {
                 json!({"kind": "temps", "nozzle": 210.0, "bed": null, "chamber": null}),
                 1,
             ),
+            (json!({"kind": "fan", "fan": "part", "percent": 75}), 1),
+            (json!({"kind": "speed", "percent": 125}), 1),
+            (json!({"kind": "flow", "percent": 95}), 1),
             (json!({"kind": "exclude_object", "name": "LEFT"}), 2),
         ] {
             let card = prepare(&dir, request(control)).unwrap();
@@ -490,6 +553,12 @@ mod tests {
         for action in [
             Action::Resume,
             Action::Light(false),
+            Action::Fan {
+                fan: Fan::Part,
+                percent: 50,
+            },
+            Action::Speed { percent: 100 },
+            Action::Flow { percent: 100 },
             Action::Home(Axes::All),
         ] {
             assert_eq!(tier(&action), 1, "{action:?}");

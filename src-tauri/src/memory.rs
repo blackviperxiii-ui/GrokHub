@@ -86,6 +86,8 @@ pub struct Row {
     pub user_edited: bool,
     /// Rolling summary slot key when present.
     pub slot_key: Option<String>,
+    /// True when the memory is Tier B sensitive and must stay off ambient surfaces.
+    pub private_sensitive: bool,
 }
 
 /// The groups a line can be added to, as (key the page sends, name it shows).
@@ -306,6 +308,7 @@ fn learned_rows() -> Vec<Row> {
             pinned: row.pinned,
             user_edited: row.user_edited,
             slot_key: row.slot_key,
+            private_sensitive: row.private_sensitive,
         })
         .collect()
 }

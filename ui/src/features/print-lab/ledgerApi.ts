@@ -15,7 +15,20 @@ export type SpoolTag =
   | { kind: "percent"; percent: number }
   | { kind: "grams"; percent: number; grams: number; off: boolean };
 
-export type Outcome = "great" | "stringing" | "adhesion" | "supportMarks" | "warping";
+export type RatingSource = "user" | "vision";
+
+export type Outcome =
+  | "great"
+  | "stringing"
+  | "adhesion"
+  | "supportMarks"
+  | "warping"
+  | "fusedJoints"
+  | "poorOverhangs"
+  | "underExtrusion"
+  | "overExtrusion"
+  | "layerShift"
+  | "spaghetti";
 
 export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "great", label: "Great" },
@@ -23,9 +36,34 @@ export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "adhesion", label: "Adhesion issue" },
   { id: "supportMarks", label: "Support marks" },
   { id: "warping", label: "Warping" },
+  { id: "fusedJoints", label: "Fused joints" },
+  { id: "poorOverhangs", label: "Poor overhangs" },
+  { id: "underExtrusion", label: "Under-extrusion" },
+  { id: "overExtrusion", label: "Over-extrusion" },
+  { id: "layerShift", label: "Layer shift" },
+  { id: "spaghetti", label: "Spaghetti" },
 ];
 
+/** Each edit replaces only one printer/nozzle pair. Empty values clear it. */
+export interface Measurement {
+  material: string;
+  printer: string;
+  nozzle: number;
+  pressureAdvance?: number | null;
+  flowRatio?: number | null;
+  maxVolumetricSpeed?: number | null;
+  shrinkagePct?: number | null;
+  shrinkageZPct?: number | null;
+}
+
+export interface Calibration extends Measurement {
+  measuredAtMs: number;
+  paSource?: "userMeasured" | "calibrationTest" | "unknown" | null;
+  sizeUnit?: "measuredPercent" | "unknown" | null;
+}
+
 export interface Spool {
+  calibrations?: Calibration[];
   id: string;
   name: string;
   vendor: string;
@@ -61,7 +99,10 @@ export interface FilamentLedger {
 }
 
 /** A field left out keeps its saved value. No `id` adds a spool. */
-export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag" | "went">> & { capacity?: number };
+export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag" | "went" | "calibrations">> & {
+  capacity?: number;
+  measurements?: Measurement[];
+};
 export type ResinEdit = Partial<Omit<Resin, "capacity">> & { capacity?: number };
 
 export type JobEnd = "running" | "finished" | "stopped" | "failed" | "unfinished";
@@ -91,8 +132,8 @@ export interface PastPrint {
   spent: FilamentUse[];
   /** The exact sliced file can still be copied from the printer. */
   fileKept: boolean;
-  /** How the person said it turned out. */
-  rating?: { outcome: Outcome; atMs: number } | null;
+  /** How the person or Vision Guard said it turned out. */
+  rating?: { outcome: Outcome; atMs: number; source?: RatingSource } | null;
 }
 
 export interface UntrackedSlot {
@@ -128,8 +169,8 @@ export function printLabFilament(): Promise<FilamentLedger> {
   return call<FilamentLedger>("print_lab_filament");
 }
 
-export function saveSpool(spool: SpoolEdit): Promise<void> {
-  return call<void>("print_lab_save_spool", { spool });
+export function saveSpool({ measurements, ...spool }: SpoolEdit): Promise<void> {
+  return call<void>("print_lab_save_spool", { spool, measurements });
 }
 
 export function removeSpool(id: string): Promise<void> {

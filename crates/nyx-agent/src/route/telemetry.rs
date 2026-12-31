@@ -211,7 +211,13 @@ fn verdict_from_rule(rule: &str, local: bool) -> Option<Verdict> {
         "stage3:cold" => (Side::Frontier, Reason::Cold),
         "stage3:cold_load" => (Side::Local, Reason::ColdLoad),
         "stage3:fits" => (Side::Local, Reason::Fits),
-        "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
+        "stage4:repeat_loop"
+        | "stage4:tool_errors"
+        | "stage4:edit_misses"
+        | "stage4:check_failures"
+        | "stage4:contended"
+        | "stage4:no_capable_local"
+        | "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
         _ => return None,
     };
     Some(Verdict { side, reason })
@@ -228,8 +234,18 @@ fn runtime_reason(rec: &RouteRecord, local: bool) -> Option<&'static str> {
     if local {
         return None;
     }
-    if rec.rule_ids.iter().any(|r| r == "stage4:two_strikes") {
-        return Some("stage4:two_strikes");
+    for rule in [
+        "stage4:repeat_loop",
+        "stage4:tool_errors",
+        "stage4:edit_misses",
+        "stage4:check_failures",
+        "stage4:contended",
+        "stage4:no_capable_local",
+        "stage4:two_strikes",
+    ] {
+        if rec.rule_ids.iter().any(|r| r == rule) {
+            return Some(rule);
+        }
     }
     if rec.rule_ids.iter().any(|r| r == "local:escalate_verify") {
         return Some("local:escalate_verify");

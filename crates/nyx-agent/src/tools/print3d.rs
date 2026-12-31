@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use nyx_core::creality::{
     self, Action, ActionPermit, Axes, BoxKind, ControlError, Feed, Fingerprint, Fleet,
-    FleetPrinter, JobFacts, Link, Pace, Ports, PreflightAsk, Receipt, SelfTest, SlotPlan, SlotRef,
-    SlotState, SlotWatch, Snapshot, StartPermit, Target, UserTap, Verdict,
+    FleetPrinter, JobFacts, Link, Pace, Ports, PreflightAsk, Receipt, SlotPlan, SlotRef, SlotState,
+    SlotWatch, Snapshot, StartPermit, Target, UserTap, Verdict,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -455,7 +455,7 @@ fn preflight(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
     let Some(receipt) = done.receipt else {
         return Err(format!("{name} can't start this print yet.\n{checks}"));
     };
-    let mut lines: Vec<String> = done
+    let lines: Vec<String> = done
         .checks
         .iter()
         .filter(|c| c.what != "File")
@@ -464,11 +464,6 @@ fn preflight(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
             _ => format!("• {}: {}", c.what, one_line(&c.detail, 240)),
         })
         .collect();
-    match receipt.self_test() {
-        Some(SelfTest::On) => lines.push("• It levels and calibrates first.".into()),
-        Some(SelfTest::Off) => lines.push("• It skips leveling and calibration.".into()),
-        None => {}
-    }
     bench(|b| b.receipts.insert(key, (receipt, lines.join("\n"), count)));
     Ok(format!(
         "{name} is ready to start.\n{checks}\nCall {START} next: it shows these on a card, and the print starts only when the person presses Start print there."
