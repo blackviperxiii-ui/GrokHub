@@ -1,10 +1,20 @@
 import { useEffect, useRef, useState } from "react";
+import { copyText } from "../clipboard/copyText";
 import { errorText } from "../../errorText";
 import { printLabTelemetry, type TelemetryView } from "./api";
 import { usePrinterControl } from "./usePrinterControl";
 import {
+  DETECTOR_HOWTO,
+  DETECTOR_NOT_RUNNING,
+  VISION_ALERT_PLAIN,
+  dockerSetupCommand,
+  mapVisionError,
+  visionErrorHasDetails,
+} from "./visionCopy";
+import {
   dismissVisionAlert,
   loadVisionSettings,
+  probeVisionDetector,
   saveVisionSettings,
   startVisionMonitor,
   stopVisionMonitor,
@@ -52,6 +62,58 @@ function statusText(view: VisionView | null): string {
   }
 }
 
+type Copied = "no" | "yes" | "failed";
+
+const COPY_LABEL: Record<Copied, string> = {
+  no: "Copy setup command",
+  yes: "Copied",
+  failed: "Couldn't copy",
+};
+const COPY_SAID: Record<Copied, string> = {
+  no: "",
+  yes: "Setup command copied.",
+  failed: "Couldn't copy the setup command.",
+};
+
+function SetupCopyButton({ command }: { command: string }) {
+  const [copied, setCopied] = useState<Copied>("no");
+  useEffect(() => {
+    if (copied === "no") return;
+    const timer = setTimeout(() => setCopied("no"), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <span className="print-lab-vision-copy">
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => void copyText(command).then((ok) => setCopied(ok ? "yes" : "failed"))}
+      >
+        {COPY_LABEL[copied]}
+      </button>
+      <span className="sr-only" role="status">
+        {COPY_SAID[copied]}
+      </span>
+    </span>
+  );
+}
+
+function PlainError({ raw }: { raw: string }) {
+  const plain = mapVisionError(raw);
+  const details = visionErrorHasDetails(raw);
+  return (
+    <div className="print-lab-fault" role="alert">
+      <p>{plain}</p>
+      {details && (
+        <details>
+          <summary>Details</summary>
+          <p className="print-lab-vision-muted">{raw}</p>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function VisionGuard({
   printer,
   link,
@@ -75,7 +137,9 @@ export function VisionGuard({
   const [modelsError, setModelsError] = useState<string | null>(null);
   const looking = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [detectorMissing, setDetectorMissing] = useState(false);
   const on = view !== null && view.phase !== "off";
+  const setupCommand = dockerSetupCommand(dockerBridge);
 
   useEffect(() => {
     if (view && view.phase !== "off" && view.link !== link) {
@@ -99,6 +163,7 @@ export function VisionGuard({
 
   function toggle(checked: boolean) {
     setError(null);
+    setDetectorMissing(false);
     if (!checked) {
       stopVisionMonitor(printer);
       return;
@@ -115,9 +180,15 @@ export function VisionGuard({
       dockerBridge,
       vlm: model && server !== null ? { model, port: server } : null,
     });
+    // Non-blocking loopback probe: warn right away when the detector isn't up.
+    void probeVisionDetector(detector).then(
+      () => setDetectorMissing(false),
+      () => setDetectorMissing(true),
+    );
   }
 
   const status = view?.status;
+  const shownError = error || (detectorMissing ? null : view?.error);
   return (
     <section className="print-lab-vision" aria-label={`${printer} vision failure guard`}>
       <div className="print-lab-vision-head">
@@ -138,20 +209,14 @@ export function VisionGuard({
         and turns off when the app restarts.
       </p>
       {on && <p role="status">{statusText(view)}</p>}
-      {on && status && status.score !== null && (
-        <p className="print-lab-vision-muted">Last failure score: {status.score.toFixed(2)}</p>
+      {detectorMissing && (
+        <div className="print-lab-fault" role="alert">
+          <p>{DETECTOR_NOT_RUNNING}</p>
+          <p className="print-lab-vision-muted">{DETECTOR_HOWTO}</p>
+          <SetupCopyButton command={setupCommand} />
+        </div>
       )}
-      {on && status?.verdict && !status.alert && (
-        <p className="print-lab-vision-muted">Vision model: {status.verdict.verdict}. {status.verdict.reason}</p>
-      )}
-      {on && status?.vlmError && !status.alert && (
-        <p className="print-lab-vision-muted">Vision model unavailable: {status.vlmError}</p>
-      )}
-      {(error || view?.error) && (
-        <p className="print-lab-fault" role="alert">
-          {error || view?.error}
-        </p>
-      )}
+      {shownError && <PlainError raw={shownError} />}
       {on && status?.alert && (
         <VisionAlertPanel
           key={status.alert.id}
@@ -166,16 +231,17 @@ export function VisionGuard({
           if (event.currentTarget.open) void findModels();
         }}
       >
-        <summary>Detector settings</summary>
+        <summary>Advanced detector settings</summary>
         <fieldset disabled={on}>
           <div className="print-lab-vision-fields">
             <label>
-              Obico port
+              Detector port
               <input
                 type="number"
                 min={1}
                 max={65535}
                 value={obicoPort}
+                aria-label="Obico port"
                 onChange={(event) => {
                   setObicoPort(event.target.value);
                   const valid = port(event.target.value);
@@ -240,13 +306,13 @@ export function VisionGuard({
           {models?.length === 0 && (
             <p className="print-lab-vision-muted">
               No vision model is installed on this computer. The guard works without one. To add a second opinion,
-              download a model that reads pictures, with its vision projector.
+              download a model that reads pictures.
             </p>
           )}
           {model && (
             <p className="print-lab-vision-muted">
-              Start the selected model with its vision projector in a local OpenAI-compatible server.
-              The model reviews only frames that Obico flags.
+              Start the selected model in a local server that speaks the usual chat API. The model reviews only frames
+              the detector flags.
             </p>
           )}
           <p className="print-lab-vision-muted">
@@ -254,17 +320,10 @@ export function VisionGuard({
               ? "Run the separate Obico detector (AGPL-3.0) with bridge networking. Use it with Docker Desktop on Windows and macOS. On Linux, it uses the docker0 bridge."
               : "Run the separate Obico detector (AGPL-3.0) with host networking:"}
           </p>
-          {dockerBridge ? (
-            <code>
-              docker run -d --name obico-ml-api --add-host=host.docker.internal:host-gateway
-              -p 127.0.0.1:3333:3333 ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
-            </code>
-          ) : (
-            <code>
-              docker run -d --name obico-ml-api --network host
-              ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
-            </code>
-          )}
+          <div className="print-lab-vision-setup">
+            <code>{setupCommand}</code>
+            <SetupCopyButton command={setupCommand} />
+          </div>
         </fieldset>
       </details>
     </section>
@@ -297,17 +356,20 @@ function VisionAlertPanel({
   return (
     <div className="print-lab-vision-alert">
       <div role="alert">
-        <strong>Possible print failure on {printer}</strong>
-        <p>
-          Two consecutive camera frames were flagged (failure score {alert.score.toFixed(2)}).
-          {alert.file ? ` Print: ${alert.file}.` : ""}
-        </p>
-        {alert.verdict && (
-          <p>
-            Vision model: {alert.verdict.verdict}. {alert.verdict.reason}
-          </p>
-        )}
-        {alert.vlmError && <p>Vision model unavailable: {alert.vlmError}</p>}
+        <strong>{VISION_ALERT_PLAIN}</strong>
+        {alert.file ? <p>Print: {alert.file}.</p> : null}
+        <details>
+          <summary>Details</summary>
+          <p className="print-lab-vision-muted">Last failure score: {alert.score.toFixed(2)}</p>
+          {alert.verdict && (
+            <p className="print-lab-vision-muted">
+              Vision model: {alert.verdict.verdict}. {alert.verdict.reason}
+            </p>
+          )}
+          {alert.vlmError && (
+            <p className="print-lab-vision-muted">Vision model unavailable: {alert.vlmError}</p>
+          )}
+        </details>
       </div>
       <div className="print-lab-vision-actions">
         <button type="button" disabled={disabled || working} onClick={pause}>
@@ -335,7 +397,7 @@ export function VisionAlertsBanner({ onOpen }: { onOpen: () => void }) {
   return (
     <div className="print-lab-vision-banner" role="alert">
       {alerts.map((view) => (
-        <p key={view.printer}>Possible print failure on {view.printer}.</p>
+        <p key={view.printer}>{VISION_ALERT_PLAIN}</p>
       ))}
       <button type="button" onClick={onOpen}>
         Open Printers &amp; CFS

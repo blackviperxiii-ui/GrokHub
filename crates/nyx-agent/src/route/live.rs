@@ -1468,21 +1468,50 @@ fn decide_inspect_inner(
         .map(String::as_str)
         .filter(|id| super::local::is_local_model(&reg, id) && !user_bench.matches_model(id))
         .collect();
-    // What casual chat would start on a computer with nothing loaded yet.
-    let to_start = super::local_ladder::pick_for_tier(
-        super::local_ladder::LocalSurface::Chat,
-        super::local_ladder::LocalTier::Light,
-        &installed
-            .iter()
-            .copied()
-            .filter(|id| !super::local::TIERS.contains(id))
-            .collect::<Vec<_>>(),
-    );
+    let coding_turn = code_surface
+        || ask.as_ref().is_some_and(|a| {
+            matches!(
+                a.kind,
+                super::ask::AskKind::CodeSmall
+                    | super::ask::AskKind::CodeMulti
+                    | super::ask::AskKind::Debug
+                    | super::ask::AskKind::Plan
+                    | super::ask::AskKind::Design
+            )
+        })
+        || call.class.trim().starts_with("code:")
+        || call.class.trim() == "debug";
+    // What casual chat or a cold coding turn would start with nothing loaded yet.
+    let start_candidates: Vec<&str> = installed
+        .iter()
+        .copied()
+        .filter(|id| !super::local::TIERS.contains(id))
+        .collect();
+    let to_start = if coding_turn {
+        super::local_ladder::pick_for_tier(
+            super::local_ladder::LocalSurface::Code,
+            super::local_ladder::LocalTier::Standard,
+            &start_candidates,
+        )
+        .or_else(|| {
+            super::local_ladder::pick_for_tier(
+                super::local_ladder::LocalSurface::Chat,
+                super::local_ladder::LocalTier::Light,
+                &start_candidates,
+            )
+        })
+    } else {
+        super::local_ladder::pick_for_tier(
+            super::local_ladder::LocalSurface::Chat,
+            super::local_ladder::LocalTier::Light,
+            &start_candidates,
+        )
+    };
     let could_start = judged
         && !warm
         && super::local::installed()
         && !off_device
-        && !code_holds_local
+        && (!code_holds_local || !chat_online_first)
         && !installed.is_empty()
         && local_gate.enabled
         && !local_gate.hard_tool;
@@ -1554,6 +1583,7 @@ fn decide_inspect_inner(
                     }),
                 warm,
                 online_kind: ask.as_ref().is_some_and(|a| a.kind.online_only()),
+                coding: coding_turn,
                 throttled: matches!(
                     local_gate.capacity.level,
                     nyx_core::local_governor::Level::Throttle
@@ -1763,7 +1793,7 @@ fn decide_inspect_inner(
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),
-        local: local_gate,
+        local: local_gate.clone(),
         goal: goal.clone(),
         text: call.text,
         prior_user: &prior_refs,
@@ -1791,7 +1821,11 @@ fn decide_inspect_inner(
         local_coding_first: !chat_online_first
             && !code_local_only
             && !off_device
-            && super::local::warm_runtime().is_some()
+            && (super::local::warm_runtime().is_some()
+                || (local_gate.enabled
+                    && super::local::installed()
+                    && !installed.is_empty()
+                    && stage.is_none_or(super::stages::Verdict::takes_it_here)))
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
         // (PR 3) and the turn's explicitness, decided by the call site.
@@ -2085,8 +2119,10 @@ fn decide_inspect_inner(
                 Router::choose(&ask_paid, &view, &profiles, &table, now_ms)
             })
             .filter(|r| !r.no_route && view.get(&r.model).is_some());
-        // Free-automatic never pays, even when a paid model is signed in.
-        let paid = paid_route.is_some() && !super::free_roster::on(config_dir);
+        // Free-automatic normally never pays; leaving the free lane on strikes
+        // still permits a signed-in paid provider to finish the turn.
+        let paid = paid_route.is_some()
+            && (!super::free_roster::on(config_dir) || matches!(pin, Pin::LeftFree(_)));
         let need = nyx_core::model_registry::free_roster::Need {
             tools: call.needs_tools,
             vision: call.needs_image || call.images > 0,
@@ -2118,7 +2154,8 @@ fn decide_inspect_inner(
             input.local.enabled && has_model,
             warm,
             off_device || (code_holds_local && chat_online_first),
-        );
+        )
+        .with_tier(limits.map(|l| l.tier));
         // The stages lock a loop to its side only where no pin or busy machine
         // speaks first. Away from this computer those change nothing.
         let looping = match stage.map(|v| v.reason) {
@@ -2625,18 +2662,8 @@ pub fn heavy_skill_preflight(
 /// True when a cloud route can answer: network is not offline and there is a
 /// signed-in plan, API key, or an added provider with a key and grant.
 pub fn online_usable(config_dir: &Path) -> bool {
-    if matches!(
-        super::connectivity::state(),
-        super::connectivity::NetState::Offline
-    ) {
-        return false;
-    }
-    let (reg, _) = snapshot(config_dir);
-    if reg.entitlement.credential != nyx_core::model_registry::Credential::None {
-        return true;
-    }
-    !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
-        || crate::chatgpt_plan::usable(config_dir, super::providers::CALL_DATA)
+    let now_ms = nyx_core::now_ms();
+    super::online_availability::snapshot(config_dir, now_ms).any_available(now_ms)
 }
 
 /// Long-reasoning online/offline confirm when both sides are usable and no
@@ -3675,9 +3702,7 @@ pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputI
 
 /// Whether a paid model can take over from a free one ([`frontier_ready`]).
 pub(crate) fn paid_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
-    !super::free_roster::on(config_dir)
-        && super::providers::openrouter::pick(config_dir).is_none()
-        && cloud_takes_over(config_dir, session, history, true)
+    cloud_takes_over(config_dir, session, history, true)
 }
 
 fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], paid: bool) -> bool {
@@ -3693,6 +3718,14 @@ fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], pai
         return false;
     }
     let now_ms = nyx_core::now_ms();
+    let avail = super::online_availability::snapshot(config_dir, now_ms);
+    if paid {
+        if !avail.any_paid_available(now_ms) {
+            return false;
+        }
+    } else if !avail.any_available(now_ms) {
+        return false;
+    }
     let (reg, profiles) = snapshot(config_dir);
     let mut reg = paced(config_dir, reg, now_ms);
     if paid {
@@ -4627,6 +4660,7 @@ pub(crate) fn stream_routed_for_turn(
                         || (!active_alt && xai_cant_answer(&err)))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
+                    super::online_availability::note_failure(&dir, &active_model, retry_now);
                     if !active_alt {
                         super::grok_skip::note_failure(
                             &dir,
@@ -4931,7 +4965,12 @@ pub(crate) fn stream_routed_for_turn(
     // Failover PR 7: the step's hand-off chain learns how this call ended —
     // who served it, or who failed it last — for the resume packet.
     match &out {
-        Ok(_) => super::handoff::note_served(&req.conversation_id, call.model),
+        Ok(_) => {
+            super::handoff::note_served(&req.conversation_id, call.model);
+            if !active_on_device {
+                super::online_availability::note_success(&dir, call.model, nyx_core::now_ms());
+            }
+        }
         Err(e) if !matches!(e, ClientError::Cancelled) => {
             super::handoff::note_failure(&req.conversation_id, call.model, e)
         }

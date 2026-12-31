@@ -160,6 +160,52 @@ pub fn rate(
                 at_ms: now_ms,
                 source: RatingSource::User,
             });
+            if crate::learn::events::started() {
+                let subj = crate::learn::events::hash_subject("print", &format!("{printer}:{job}"));
+                let ctx = crate::learn::events::EventContext::from_live(
+                    crate::learn::events::Surface::PrintLab,
+                    crate::learn::events::LaneTag::Unknown,
+                    now_ms,
+                );
+                let (ev_outcome, value) = match outcome {
+                    Some(Outcome::Great) => (Some(true), 1.0),
+                    Some(_) => (Some(false), 0.0),
+                    None => (None, 0.0),
+                };
+                let okind = if outcome.is_some() {
+                    crate::learn::events::OutcomeKind::Explicit
+                } else {
+                    crate::learn::events::OutcomeKind::Censored
+                };
+                crate::learn::events::record_event(crate::learn::events::EventRecord {
+                    at_ms: now_ms,
+                    kind: crate::learn::events::EventKind::PrintRated,
+                    subject: subj.clone(),
+                    context: ctx,
+                    origin: crate::learn::events::EventOrigin::UserTyped,
+                    correlation_id: Some(format!("print:{subj}")),
+                    value,
+                    outcome: ev_outcome,
+                    outcome_kind: Some(okind),
+                    weight: crate::learn::sequence::WEIGHT_EXPLICIT,
+                    dedupe_key: Some(format!("print-rate:{subj}:{now_ms}")),
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Clear learned print ratings while preserving spools, resins, printer config,
+/// and physical print job history needed for safety.
+pub fn forget_learned_ratings(config_dir: &Path) -> Result<(), String> {
+    if !config_dir.join(super::LEDGER_FILE).exists() {
+        return Ok(());
+    }
+    edit(config_dir, |ledger| {
+        ledger.rated.clear();
+        for job in &mut ledger.jobs {
+            job.rating = None;
         }
         Ok(())
     })

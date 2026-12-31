@@ -96,6 +96,83 @@ pub fn signal_for(
 /// file starts. IO errors are ignored.
 pub fn append_signal(dir: &Path, signal: &CardSignal) {
     crate::learn::hub::note_all(crate::learn::sources::card(signal));
+    if crate::learn::events::started() {
+        use crate::learn::events::{
+            self, AttributionComponent, DecisionRecord, DecisionSettlement, EligibilityFlags,
+            EventContext, EventKind, EventOrigin, EventRecord, LaneTag, OutcomeKind, ShadowPick,
+            Surface,
+        };
+        let kind = match signal.event {
+            CardEvent::Opened | CardEvent::FollowUp | CardEvent::Ran | CardEvent::Completed => {
+                Some((EventKind::NotifyOpen, Some(true), OutcomeKind::Explicit))
+            }
+            CardEvent::Dismissed if signal.after_open == Some(true) => None,
+            CardEvent::Dismissed | CardEvent::Rejected | CardEvent::Hidden => {
+                Some((EventKind::NotifyDismiss, Some(false), OutcomeKind::Explicit))
+            }
+            CardEvent::More => Some((
+                EventKind::ExplicitFeedback,
+                Some(true),
+                OutcomeKind::Explicit,
+            )),
+            CardEvent::Less => Some((
+                EventKind::ExplicitFeedback,
+                Some(false),
+                OutcomeKind::Explicit,
+            )),
+            CardEvent::Unhidden => None,
+        };
+        if let Some((ev_kind, outcome, okind)) = kind {
+            let subj = events::hash_subject("card", &signal.card_id);
+            let did = format!("notify:{subj}");
+            let ctx = EventContext::from_live(Surface::Notification, LaneTag::Unknown, signal.ts);
+            let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+            events::record_event(EventRecord {
+                at_ms: signal.ts,
+                kind: ev_kind,
+                subject: subj.clone(),
+                context: ctx,
+                origin: EventOrigin::Card,
+                correlation_id: Some(did.clone()),
+                value: if outcome == Some(true) { 1.0 } else { 0.0 },
+                outcome,
+                outcome_kind: Some(okind),
+                weight: crate::learn::sequence::WEIGHT_EXPLICIT,
+                dedupe_key: Some(format!("card:{did}:{ev_kind:?}:{}", signal.ts)),
+            });
+            events::record_decision(DecisionRecord::new(
+                did.clone(),
+                signal.ts,
+                "notifications",
+                1,
+                subj.clone(),
+                vec![subj],
+                None,
+                false,
+                ctx.context_hash,
+                events::CONTEXT_SCHEMA_VERSION,
+                format!(r#"{{"kind":"{}"}}"#, signal.kind),
+                vec![ShadowPick {
+                    learner: "notifications".into(),
+                    action: "deliver".into(),
+                    p: 0.5,
+                }],
+                EligibilityFlags::default(),
+                rec_gen,
+                true,
+                Some(signal.ts.saturating_add(events::NOTIFY_EXPIRY_MS)),
+            ));
+            events::settle_decision(DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: Some(signal.ts),
+                outcome: outcome.map(|b| if b { 1.0 } else { 0.0 }),
+                outcome_kind: okind,
+                component: AttributionComponent::Notification,
+                supersedes: false,
+                recording_gen: rec_gen,
+            });
+        }
+    }
     if let Err(_err) = append_signal_inner(dir, signal) {
         // A full disk or a locked folder must not panic or stall the UI.
     }

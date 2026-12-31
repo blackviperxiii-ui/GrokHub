@@ -19,10 +19,10 @@ mod memory;
 pub use memory::{set_pin, Calibration, PaSource, Pin, SizeUnit};
 mod ratings;
 pub use ratings::{
-    change_direction, link_ai_review_to_job, rate, record_ai_review_decisions,
-    record_vision_outcome, remove_review_pins, remove_setting_pin, save_setting_pin,
-    AiReviewDecision, ConfidenceLevel, Outcome, PastPrints, Rated, RatedFilament, Rating,
-    RatingSource, SettingPin, SettingPreferenceSummary, VisionIngest, Wanted,
+    change_direction, forget_learned_ratings, link_ai_review_to_job, rate,
+    record_ai_review_decisions, record_vision_outcome, remove_review_pins, remove_setting_pin,
+    save_setting_pin, AiReviewDecision, ConfidenceLevel, Outcome, PastPrints, Rated, RatedFilament,
+    Rating, RatingSource, SettingPin, SettingPreferenceSummary, VisionIngest, Wanted,
     MAX_AI_REVIEWS_PER_PAIR, PREFERENCE_HALF_LIFE_DECISIONS, RESOLVED_GREAT_STREAK,
     SUPPRESS_SKIP_THRESHOLD,
 };

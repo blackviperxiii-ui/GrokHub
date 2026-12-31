@@ -10,7 +10,7 @@ use nyx_core::creality::Target;
 use nyx_core::gguf::split_shard_paths;
 use nyx_core::local_discover::{self, FoundModel, Source};
 use nyx_core::print_alerts::vision::{
-    VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
+    probe_detector, VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
 };
 use nyx_core::print_ledger::{Outcome, VisionIngest};
 use tauri::State;
@@ -245,6 +245,15 @@ pub(crate) async fn print_lab_vision_models(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     crate::off_main(move || installed_models(&dir)).await
+}
+
+/// Short loopback probe so turning the guard on can warn before a print.
+#[tauri::command]
+pub(crate) async fn print_lab_vision_probe(port: u16) -> Result<(), String> {
+    require_print_lab()?;
+    tauri::async_runtime::spawn_blocking(move || probe_detector(port))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

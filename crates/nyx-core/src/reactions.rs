@@ -390,6 +390,17 @@ pub fn save(path: &Path, state: &Reactions) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
+/// Reset all learned reaction scores under `config_dir`.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let p = config_dir.join(FILE_NAME);
+    if !p.exists() {
+        return Ok(());
+    }
+    let mut state = load(&p);
+    state.reset();
+    save(&p, &state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

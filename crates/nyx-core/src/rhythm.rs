@@ -324,6 +324,18 @@ pub fn save(path: &Path, state: &Rhythm) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
+/// Reset learned daily-rhythm counts while preserving user toggles, brief hour,
+/// and accepted offers. User quiet hours live elsewhere and are untouched.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let p = config_dir.join(FILE_NAME);
+    if !p.exists() {
+        return Ok(());
+    }
+    let mut state = load(&p);
+    state.reset();
+    save(&p, &state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

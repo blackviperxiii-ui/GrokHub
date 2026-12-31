@@ -468,8 +468,34 @@ pub fn blend_turn(
             }
         };
         let redo = nyx_core::outcome::is_correction(text) || ask::asks_redo(text);
-        if let Some(entry) = prev.and_then(|p| settled(&p, redo, now_ms)) {
-            record(config_dir, entry);
+        if let Some(prev_p) = prev {
+            let entry = settled(&prev_p, redo, now_ms);
+            if nyx_core::learn::events::started() {
+                let ep_hash = nyx_core::learn::events::hash_subject("ep", key);
+                let did = format!("knn:{ep_hash}:{}", prev_p.turn);
+                let (outcome, outcome_kind, settled_at_ms) = match &entry {
+                    Some(e) => (
+                        Some(if e.ok { 1.0 } else { 0.0 }),
+                        nyx_core::learn::events::OutcomeKind::Implicit,
+                        Some(now_ms),
+                    ),
+                    None => (None, nyx_core::learn::events::OutcomeKind::Censored, None),
+                };
+                nyx_core::learn::events::settle_decision(
+                    nyx_core::learn::events::DecisionSettlement {
+                        decision_id: did,
+                        settled_at_ms,
+                        outcome,
+                        outcome_kind,
+                        component: nyx_core::learn::events::AttributionComponent::Knn,
+                        supersedes: false,
+                        recording_gen: nyx_core::learn::hub::recording_generation().unwrap_or(0),
+                    },
+                );
+            }
+            if let Some(entry) = entry {
+                record(config_dir, entry);
+            }
         }
     }
     // 18+ and banned turns never touch the bank.
@@ -484,6 +510,53 @@ pub fn blend_turn(
         blend(read, &v, seed.iter().chain(grown.iter()), cx)
     });
     if !key.is_empty() {
+        if nyx_core::learn::events::started() {
+            let ep_hash = nyx_core::learn::events::hash_subject("ep", key);
+            let did = format!("knn:{ep_hash}:{turn}");
+            let ctx_hash = nyx_core::learn::hub::context().context_hash();
+            let rec_gen = nyx_core::learn::hub::recording_generation().unwrap_or(0);
+            let stakes = read.stakes != Stakes::None;
+            let action = read.lane().to_string();
+            let rec = nyx_core::learn::events::DecisionRecord::new(
+                did.clone(),
+                now_ms,
+                "route_knn",
+                BANK_SCHEMA,
+                action.clone(),
+                vec![action.clone()],
+                None,
+                false,
+                ctx_hash,
+                nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+                format!(r#"{{"stakes":{stakes}}}"#),
+                vec![nyx_core::learn::events::ShadowPick {
+                    learner: "route_knn".into(),
+                    action,
+                    p: 0.0,
+                }],
+                nyx_core::learn::events::EligibilityFlags {
+                    guard: stakes,
+                    holdout: false,
+                    privacy_stage: 0,
+                },
+                rec_gen,
+                true,
+                None,
+            );
+            nyx_core::learn::events::record_decision(rec);
+            nyx_core::learn::events::put_pending_decision(
+                nyx_core::learn::events::PendingDecision {
+                    decision_id: did,
+                    learner: "route_knn".into(),
+                    scope_key: ep_hash,
+                    created_at_ms: now_ms,
+                    expires_at_ms: None,
+                    shown_or_delivered: true,
+                    recording_gen: rec_gen,
+                    payload_json: format!(r#"{{"turn":{turn}}}"#),
+                },
+            );
+        }
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if pending.len() >= PENDING_CAP {
             pending.clear();
@@ -571,4 +644,20 @@ pub fn forget(key: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(key);
+}
+
+/// Clear all kNN learned bank entries, pending turns, and in-memory caches.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.clear();
+    }
+    if let Ok(mut grown) = GROWN.lock() {
+        *grown = None;
+    }
+    let path = bank_path(config_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }

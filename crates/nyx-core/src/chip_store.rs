@@ -353,8 +353,86 @@ pub(crate) fn shown_signals(
     {
         let shown = prev.shown.clone();
         crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
+        if crate::learn::events::started() {
+            let ctx = crate::learn::events::EventContext::from_live(
+                crate::learn::events::Surface::Chat,
+                crate::learn::events::LaneTag::Unknown,
+                now,
+            );
+            for s in &shown {
+                let subj = crate::learn::events::hash_subject("chip", &s.key);
+                let did = format!("chip:{surface}:{}:{subj}", prev.at);
+                crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+                    decision_id: did,
+                    settled_at_ms: Some(now),
+                    outcome: Some(0.0),
+                    outcome_kind: crate::learn::events::OutcomeKind::Implicit,
+                    component: crate::learn::events::AttributionComponent::Chips,
+                    supersedes: false,
+                    recording_gen: crate::learn::hub::recording_generation().unwrap_or(0),
+                });
+                let _ = ctx;
+            }
+        }
         let keys = shown.iter().map(|s| s.key.as_str());
         told.extend(crate::learn::sources::chips_passed_over(surface, keys, now));
+    }
+    if crate::learn::events::started() {
+        let ctx = crate::learn::events::EventContext::from_live(
+            crate::learn::events::Surface::Chat,
+            crate::learn::events::LaneTag::Unknown,
+            now,
+        );
+        let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+        let cands: Vec<String> = shown
+            .iter()
+            .map(|s| crate::learn::events::hash_subject("chip", &s.key))
+            .collect();
+        for (idx, s) in shown.iter().enumerate() {
+            let subj = &cands[idx];
+            let did = format!("chip:{surface}:{now}:{subj}");
+            let prop = (s.p.is_finite() && s.p > 0.0 && s.p < 1.0).then_some(f64::from(s.p));
+            crate::learn::events::record_event(crate::learn::events::EventRecord {
+                at_ms: now,
+                kind: crate::learn::events::EventKind::ChipShown,
+                subject: subj.clone(),
+                context: ctx,
+                origin: crate::learn::events::EventOrigin::Chip,
+                correlation_id: Some(did.clone()),
+                value: f64::from(s.slot),
+                outcome: None,
+                outcome_kind: Some(crate::learn::events::OutcomeKind::Censored),
+                weight: 0.0,
+                dedupe_key: Some(format!("chip-shown:{did}")),
+            });
+            let rec = crate::learn::events::DecisionRecord::new(
+                did,
+                now,
+                "chip_rank",
+                1,
+                subj.clone(),
+                cands.clone(),
+                prop,
+                false,
+                ctx.context_hash,
+                crate::learn::events::CONTEXT_SCHEMA_VERSION,
+                format!(r#"{{"slot":{},"source":"{}"}}"#, s.slot, s.source),
+                vec![crate::learn::events::ShadowPick {
+                    learner: "chip_rank".into(),
+                    action: subj.clone(),
+                    p: if s.p.is_finite() {
+                        f64::from(s.p.clamp(0.0, 1.0))
+                    } else {
+                        0.0
+                    },
+                }],
+                crate::learn::events::EligibilityFlags::default(),
+                rec_gen,
+                true,
+                None,
+            );
+            crate::learn::events::record_decision(rec);
+        }
     }
     let keys = shown.iter().map(|s| s.key.as_str());
     told.extend(crate::learn::sources::chips_shown(surface, keys, now));
@@ -407,7 +485,43 @@ pub(crate) fn outcome_signals(
         .iter()
         .find(|s| s.key == key)
         .map_or(0, |s| s.slot);
+    let event_at = event.at;
     let told = crate::learn::sources::chip_outcome(surface, &key, picked, now);
+    if crate::learn::events::started() {
+        let subj = crate::learn::events::hash_subject("chip", &key);
+        let did = format!("chip:{surface}:{event_at}:{subj}");
+        let ctx = crate::learn::events::EventContext::from_live(
+            crate::learn::events::Surface::Chat,
+            crate::learn::events::LaneTag::Unknown,
+            now,
+        );
+        crate::learn::events::record_event(crate::learn::events::EventRecord {
+            at_ms: now,
+            kind: if picked {
+                crate::learn::events::EventKind::ChipPick
+            } else {
+                crate::learn::events::EventKind::ChipDismiss
+            },
+            subject: subj,
+            context: ctx,
+            origin: crate::learn::events::EventOrigin::Chip,
+            correlation_id: Some(did.clone()),
+            value: f64::from(slot),
+            outcome: Some(picked),
+            outcome_kind: Some(crate::learn::events::OutcomeKind::Explicit),
+            weight: crate::learn::sequence::WEIGHT_EXPLICIT,
+            dedupe_key: Some(format!("chip-out:{did}:{picked}")),
+        });
+        crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+            decision_id: did,
+            settled_at_ms: Some(now),
+            outcome: Some(if picked { 1.0 } else { 0.0 }),
+            outcome_kind: crate::learn::events::OutcomeKind::Explicit,
+            component: crate::learn::events::AttributionComponent::Chips,
+            supersedes: false,
+            recording_gen: crate::learn::hub::recording_generation().unwrap_or(0),
+        });
+    }
     // A habit chip's tap or hide is also the answer to its rule.
     if let Some(rule) = crate::learn::habit::chip_rule(&chip.id) {
         use crate::learn::decide::Outcome;
@@ -427,6 +541,38 @@ pub(crate) fn outcome_signals(
     event.outcome = Some(outcome.clone());
     crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, Some(&outcome));
     told
+}
+
+/// Clear learned chip rankings, transitions, intents, and event history while
+/// preserving permanently dismissed chips so the user is not re-shown them.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let path = chip_store_path(config_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut mem = load_chip_memory(config_dir);
+    mem.hits.retain(|h| h.dismisses > 0);
+    for hit in &mut mem.hits {
+        hit.uses = 0;
+        hit.typed_uses = 0;
+        hit.picks = 0;
+        hit.last_used_at = 0;
+        hit.hour_hits.clear();
+        hit.successes = 0;
+        hit.failures = 0;
+    }
+    mem.transitions.clear();
+    mem.intents.clear();
+    mem.events.clear();
+    mem.ranker = crate::chip_rank::ChipRanker::default();
+    mem.reply_picks.clear();
+    mem.trailer_off_at = 0;
+    mem.last_chip_key = None;
+    mem.last_slash = None;
+    mem.last_surface = None;
+    mem.total_events = 0;
+    mem.updated_at = 0;
+    save_chip_memory(config_dir, &mem).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

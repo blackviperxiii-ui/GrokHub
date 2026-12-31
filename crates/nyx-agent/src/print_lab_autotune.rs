@@ -722,9 +722,9 @@ impl OnlineReviewBackend for LiveOnlineBackend<'_> {
             return None;
         }
         snap.providers
-            .into_iter()
+            .into_values()
             .filter(|p| p.ready_at(now_ms) && (p.id != "xai" || self.xai_client.is_some()))
-            .max_by_key(|p| (p.free, p.healthy))
+            .max_by_key(|p| (p.free(), p.healthy()))
             .map(|p| p.id)
     }
 
@@ -801,7 +801,7 @@ impl OnlineReviewBackend for LiveOnlineBackend<'_> {
     }
 
     fn note_success(&self, provider_id: &str) {
-        online_availability::note_success(&self.config_dir, provider_id);
+        online_availability::note_success(&self.config_dir, provider_id, nyx_core::now_ms());
     }
 }
 

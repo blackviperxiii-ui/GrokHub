@@ -622,8 +622,11 @@ fn a_question_about_what_was_said_before_needs_the_untrimmed_chat() {
             ..chat.say(turn, ask)
         })
     };
+    // Look-back asks need the whole chat (`needs_whole_chat`), but casual
+    // chat still stays on this computer even when the untrimmed window is
+    // long — length never sends a casual turn to the cloud.
     here(&route(2, 1), GENERAL);
-    away(&route(60, 2), "stage2:context");
+    here(&route(60, 2), GENERAL);
 }
 
 #[test]

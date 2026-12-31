@@ -18,8 +18,23 @@ pub const WARM_BONUS: u8 = 12;
 pub const CTX_PERCENT: u64 = 85;
 /// The longest prompt read worth waiting for on the device, in seconds.
 pub const PREFILL_MAX_SECS: f64 = 10.0;
+/// Coding prompt read allowance on Tier 0/1 hardware (gives `--cache-reuse` time to warm).
+pub const CODING_PREFILL_MAX_SECS_LOW_TIER: f64 = 30.0;
+/// Coding prompt read allowance on Tier 2/3 hardware.
+pub const CODING_PREFILL_MAX_SECS_HIGH_TIER: f64 = 20.0;
 /// This many pictures in one ask go to a frontier model on every tier.
 pub const MANY_IMAGES: u32 = 3;
+
+/// Maximum acceptable prompt prefill wait in seconds for `tier` and task kind.
+pub fn prefill_max_secs(tier: HardwareTier, coding: bool) -> f64 {
+    if !coding {
+        return PREFILL_MAX_SECS;
+    }
+    match tier {
+        HardwareTier::Tier0 | HardwareTier::Tier1 => CODING_PREFILL_MAX_SECS_LOW_TIER,
+        HardwareTier::Tier2 | HardwareTier::Tier3 => CODING_PREFILL_MAX_SECS_HIGH_TIER,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -145,6 +160,8 @@ pub struct StageInput {
     /// Kept so callers can still say the ask used to be online-only.
     /// A fitting local model wins anyway.
     pub online_kind: bool,
+    /// Coding turns get a tier-aware prefill allowance so repo context can warm the cache.
+    pub coding: bool,
     /// The local governor is holding the device back.
     pub throttled: bool,
     /// The loaded model can't see pictures.
@@ -214,9 +231,10 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
         .ctx_ceiling
         .saturating_sub(super::local_fit::reply_reserve(limits.ctx_ceiling));
     let read = input.tokens.min(room);
+    let max_prefill = prefill_max_secs(limits.tier, input.coding);
     if limits
         .prefill_tok_s
-        .is_some_and(|rate| rate > 0.0 && read as f64 / rate > PREFILL_MAX_SECS)
+        .is_some_and(|rate| rate > 0.0 && read as f64 / rate > max_prefill)
     {
         return Verdict::frontier(Reason::Prefill);
     }
@@ -584,5 +602,80 @@ mod tests {
             ..warm(TIER2)
         };
         assert_eq!(rule(input), Some((Side::Local, "stage3:cold_load")));
+    }
+
+    #[test]
+    fn coding_turns_get_tier_aware_prefill_ceilings_and_offline_never_enforces_them() {
+        let at = |tier, coding, local_only, tokens, rate| {
+            let input = warm(tier);
+            rule(StageInput {
+                coding,
+                local_only,
+                tokens,
+                limits: input.limits.map(|l| Limits {
+                    prefill_tok_s: Some(rate),
+                    ..l
+                }),
+                ..input
+            })
+        };
+        // Non-coding stays at 10s.
+        assert_eq!(prefill_max_secs(HardwareTier::Tier0, false), 10.0);
+        assert_eq!(prefill_max_secs(HardwareTier::Tier2, false), 10.0);
+        // Coding: 30s on Tier 0/1, 20s on Tier 2/3.
+        assert_eq!(prefill_max_secs(HardwareTier::Tier0, true), 30.0);
+        assert_eq!(prefill_max_secs(HardwareTier::Tier1, true), 30.0);
+        assert_eq!(prefill_max_secs(HardwareTier::Tier2, true), 20.0);
+        assert_eq!(prefill_max_secs(HardwareTier::Tier3, true), 20.0);
+        // Tier 0 coding at 100 tok/s: 3000 tokens = 30s fits, 3001 leaves.
+        assert_eq!(
+            at(HardwareTier::Tier0, true, false, 3_000, 100.0),
+            Some((Side::Local, "stage3:fits"))
+        );
+        assert_eq!(
+            at(HardwareTier::Tier0, true, false, 3_001, 100.0),
+            Some((Side::Frontier, "stage2:prefill"))
+        );
+        // Tier 2 coding at 100 tok/s: 2000 tokens = 20s fits, 2001 leaves.
+        assert_eq!(
+            at(HardwareTier::Tier2, true, false, 2_000, 100.0),
+            Some((Side::Local, "stage3:fits"))
+        );
+        assert_eq!(
+            at(HardwareTier::Tier2, true, false, 2_001, 100.0),
+            Some((Side::Frontier, "stage2:prefill"))
+        );
+        // Offline never enforces prefill.
+        assert_eq!(
+            at(HardwareTier::Tier0, true, true, 6_000, 10.0),
+            Some((Side::Local, "stage0:local_only"))
+        );
+    }
+
+    #[test]
+    fn cold_coding_turn_on_tier2_and_tier3_starts_local_when_not_contended() {
+        for tier in [HardwareTier::Tier2, HardwareTier::Tier3] {
+            let input = StageInput {
+                warm: false,
+                coding: true,
+                contended: false,
+                score: 60,
+                ..warm(tier)
+            };
+            assert_eq!(
+                rule(input),
+                Some((Side::Local, "stage3:cold_load")),
+                "{tier:?}"
+            );
+            let busy = StageInput {
+                contended: true,
+                ..input
+            };
+            assert_eq!(
+                rule(busy),
+                Some((Side::Frontier, "stage1:contended")),
+                "{tier:?}"
+            );
+        }
     }
 }

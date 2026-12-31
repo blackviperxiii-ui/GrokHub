@@ -179,17 +179,82 @@ pub fn tier_for_turn(
     }
 }
 
+/// Known engine tool-call standing for a local model on `engine_build`.
+/// Reads catalog capability metadata first, then falls back to family guards
+/// for non-catalog ids (Qwen4 #34529 -> Held; Gemma 4 open tool bugs -> NotDefault).
+pub fn coding_tool_standing(
+    id: &str,
+    engine_build: Option<u32>,
+) -> nyx_core::local_facts::ToolStanding {
+    use nyx_core::local_facts::ToolStanding;
+    let bare = bare_id(id);
+    if let Some(f) = local_setup::facts(bare) {
+        return f.tool_standing(engine_build);
+    }
+    let low = bare.to_ascii_lowercase();
+    if low.contains("qwen4") {
+        ToolStanding::Held
+    } else if low.contains("gemma-4") || low.contains("gemma4") {
+        ToolStanding::NotDefault
+    } else {
+        ToolStanding::Clear
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENGINE_BUILD_FOR_TESTS: std::cell::Cell<Option<Option<u32>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct EngineBuildForTests(Option<Option<u32>>);
+
+#[cfg(test)]
+impl EngineBuildForTests {
+    pub(crate) fn set(build: Option<u32>) -> Self {
+        Self(ENGINE_BUILD_FOR_TESTS.with(|c| c.replace(Some(build))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for EngineBuildForTests {
+    fn drop(&mut self) {
+        ENGINE_BUILD_FOR_TESTS.with(|c| c.set(self.0));
+    }
+}
+
+/// Currently installed llama.cpp build number, when known.
+pub fn current_engine_build() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(over) = ENGINE_BUILD_FOR_TESTS.with(std::cell::Cell::get) {
+        return over;
+    }
+    nyx_core::runtime_download::marked_build(&crate::perm::app_config_dir())
+}
+
 /// Pick the best candidate for `(surface, tier)` from `candidates`.
 ///
-/// Filters `candidates` by [`fits_surface`]. Code never picks a non-coding
-/// model; Chat picks a coding one only when no general model is there. If the
-/// requested tier is not installed in `candidates`, falls back to the other
-/// tier within the same surface.
+/// Filters `candidates` by [`fits_surface`]. On [`LocalSurface::Code`],
+/// models with `ToolStanding::Held` (e.g. Qwen4 while llama.cpp #34529 applies)
+/// are skipped, and `ToolStanding::Clear` models are preferred over
+/// `ToolStanding::NotDefault` (e.g. Gemma 4).
 pub fn pick_for_tier<'a>(
     surface: LocalSurface,
     tier: LocalTier,
     candidates: &[&'a str],
 ) -> Option<&'a str> {
+    pick_for_tier_with_build(surface, tier, candidates, current_engine_build())
+}
+
+/// Pure variant of [`pick_for_tier`] parameterized by `engine_build`.
+pub fn pick_for_tier_with_build<'a>(
+    surface: LocalSurface,
+    tier: LocalTier,
+    candidates: &[&'a str],
+    engine_build: Option<u32>,
+) -> Option<&'a str> {
+    use nyx_core::local_facts::ToolStanding;
     let of = |kind: LocalSurface| -> Vec<&'a str> {
         candidates
             .iter()
@@ -200,6 +265,17 @@ pub fn pick_for_tier<'a>(
     let mut eligible = of(surface);
     if eligible.is_empty() && surface == LocalSurface::Chat {
         eligible = of(LocalSurface::Code);
+    }
+    if surface == LocalSurface::Code {
+        eligible.retain(|id| coding_tool_standing(id, engine_build) != ToolStanding::Held);
+        let clear: Vec<&'a str> = eligible
+            .iter()
+            .copied()
+            .filter(|id| coding_tool_standing(id, engine_build) == ToolStanding::Clear)
+            .collect();
+        if !clear.is_empty() {
+            eligible = clear;
+        }
     }
     if eligible.is_empty() {
         return None;
@@ -852,5 +928,44 @@ mod tests {
         assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
         assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-mmproj").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_tool_standing_skips_qwen4_and_avoids_gemma4_as_default() {
+        use nyx_core::local_facts::ToolStanding;
+        assert_eq!(
+            coding_tool_standing("qwen4-35b-a3b-uncensored-q4_k_m", None),
+            ToolStanding::Held
+        );
+        assert_eq!(
+            coding_tool_standing("qwen4-custom-30b", None),
+            ToolStanding::Held
+        );
+        assert_eq!(
+            coding_tool_standing("gemma-4-26b-a4b-it-abliterated-q4_k", None),
+            ToolStanding::NotDefault
+        );
+        assert_eq!(
+            coding_tool_standing("devstral-small2-24b-q4_k_m", None),
+            ToolStanding::Clear
+        );
+        let cands = [
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "devstral-small2-24b-q4_k_m",
+        ];
+        assert_eq!(
+            pick_for_tier_with_build(LocalSurface::Code, LocalTier::Standard, &cands, None),
+            Some("devstral-small2-24b-q4_k_m")
+        );
+        assert_eq!(
+            pick_for_tier_with_build(
+                LocalSurface::Code,
+                LocalTier::Standard,
+                &["qwen4-35b-a3b-uncensored-q4_k_m"],
+                None
+            ),
+            None
+        );
     }
 }

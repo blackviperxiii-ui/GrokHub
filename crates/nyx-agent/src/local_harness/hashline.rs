@@ -29,9 +29,18 @@ pub(crate) fn label(n: usize, line: &str) -> String {
 
 /// Whether `session`'s files are read and edited by anchors.
 pub(crate) fn on_for(session: Option<&str>) -> bool {
-    session
-        .and_then(super::edit_tier)
-        .is_some_and(super::Tier::hashline)
+    let Some(id) = session else {
+        return false;
+    };
+    if !super::edit_tier(id).is_some_and(super::Tier::hashline) {
+        return false;
+    }
+    if let Some(model_id) = super::session(id).and_then(|s| s.model_id) {
+        if super::edit_format::prefer_search_replace(&crate::perm::app_config_dir(), &model_id) {
+            return false;
+        }
+    }
+    true
 }
 
 thread_local! {

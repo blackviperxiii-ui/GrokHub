@@ -86,6 +86,16 @@ pub fn save(config_dir: &Path, store: &FeedbackStore) {
     let _ = write_json(&feedback_path(config_dir), store);
 }
 
+/// Clear learned attention-feedback bias under `config_dir`.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    let path = feedback_path(config_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Fold recent outcomes into escalate bias. `attn_by_episode` maps episode id →
 /// attention rule that fired (`attn:stay`, `attn:escalate:host`, …).
 pub fn absorb_outcomes(
