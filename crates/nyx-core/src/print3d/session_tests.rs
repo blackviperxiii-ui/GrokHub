@@ -734,6 +734,38 @@ fn four_color_bands_from_the_ai_bring_their_filaments_and_survive_a_goal() {
     assert_eq!(setting(&s, "colorChanges"), json!([[], "preset", null]));
 }
 
+#[test]
+fn cfs_slot_and_color_sync_keeps_ai_color_bands() {
+    let mut s = Session::new(&registry(), K2);
+    let bands =
+        json!([{"z": 5.0, "filament": 2}, {"z": 10.0, "filament": 3}, {"z": 15.0, "filament": 4}]);
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "colorChanges", "value": bands, "why": "Four stripes."}]}),
+    );
+    assert_eq!(s.selection().filaments.len(), 4);
+
+    // The UI assigns CFS slots, loaded materials, and colors after Auto-Tune
+    // adds the band filaments. That routing must not wipe ColorChanges.
+    let mut routed = s.selection().clone();
+    for (i, filament) in routed.filaments.iter_mut().enumerate() {
+        filament.slot = Some(format!("A{}", i + 1));
+        filament.loaded = Some("PLA".into());
+        filament.color = Some(format!("#{:02x}{:02x}{:02x}", i * 40, 80, 120));
+    }
+    routed.keep_slots = true;
+    s.select(&registry(), routed).unwrap();
+    assert_eq!(
+        setting(&s, "colorChanges"),
+        json!([bands, "ai", "Four stripes."])
+    );
+    assert_eq!(
+        s.selection().filaments[0].slot.as_deref(),
+        Some("A1"),
+        "slot sync must stick"
+    );
+}
+
 fn nested_star(gap: f64) -> ModelAnalysis {
     use crate::print3d::model_analysis::{
         Bridges, FlatUndersides, Joints, Overhangs, Stance, Thin,
@@ -976,6 +1008,412 @@ fn articulated_tpu_still_skips_calibration() {
     s.see_shape(nested_star(1.5));
     tune(&mut s, json!({"goal": "quality"}));
     assert_eq!(setting(&s, "calibration")[0], json!(false));
+}
+
+#[test]
+fn ai_review_subset_apply_revert_pin_undo_and_stale_discard() {
+    use crate::print_ledger::{
+        record_ai_review_decisions, ConfidenceLevel, Outcome, RESOLVED_GREAT_STREAK,
+    };
+
+    let reg = registry();
+    let mut s = Session::new(&reg, K2);
+    let mut sel = s.selection().clone();
+    sel.model = Some("widget.stl".into());
+    sel.printer = Some("Box".into());
+    sel.filaments = vec![SessionFilament {
+        name: PLA.into(),
+        ..SessionFilament::default()
+    }];
+    s.select(&reg, sel).unwrap();
+    tune(&mut s, json!({"goal": "balanced"}));
+
+    let ctx = s
+        .build_ai_review_context(&reg, Goal::Balanced, Some("strong"))
+        .unwrap();
+    let walls_curr = ctx.rules_effective.setting(SettingKey::Walls).unwrap();
+    let infill_curr = ctx.rules_effective.setting(SettingKey::Infill).unwrap();
+    let proposals = vec![
+        ValidatedProposal {
+            key: SettingKey::Walls,
+            label: "Walls".into(),
+            unit: "".into(),
+            from: Some(walls_curr.clone()),
+            value: SettingValue::Number(4.0),
+            original_value: None,
+            clamped: false,
+            clamp_note: None,
+            reason: "Extra wall for strength.".into(),
+            confidence: ConfidenceLevel::High,
+            source: "local".into(),
+        },
+        ValidatedProposal {
+            key: SettingKey::Infill,
+            label: "Infill".into(),
+            unit: "%".into(),
+            from: Some(infill_curr),
+            value: SettingValue::Number(25.0),
+            original_value: None,
+            clamped: false,
+            clamp_note: None,
+            reason: "Denser infill supports load.".into(),
+            confidence: ConfidenceLevel::Medium,
+            source: "local".into(),
+        },
+    ];
+
+    // Stale fingerprint is ignored.
+    assert!(!s.stage_ai_review(
+        "rev-stale".into(),
+        "deadbeef",
+        ReviewModelSource::Local,
+        ReviewVerdict::Changes,
+        proposals.clone(),
+        vec![],
+        vec![],
+        Goal::Balanced,
+        Some("strong".into()),
+    ));
+    assert!(s.staged_review().is_none());
+
+    // Matching fingerprint stages proposals without changing settings yet.
+    assert!(s.stage_ai_review(
+        "rev-1".into(),
+        &ctx.fingerprint,
+        ReviewModelSource::Local,
+        ReviewVerdict::Changes,
+        proposals,
+        vec![],
+        vec![],
+        Goal::Balanced,
+        Some("strong".into()),
+    ));
+    assert_eq!(setting(&s, "walls")[0], json!(walls_curr));
+
+    // Accept Walls + Pin Walls, reject Infill.
+    let (reply, decisions, saved_pins, removed_pins, conflicts) = s
+        .apply_ai_review_decisions(
+            &reg,
+            "rev-1",
+            &[SettingKey::Walls],
+            &[SettingKey::Infill],
+            &[SettingKey::Walls],
+            &[],
+            1_000,
+        )
+        .unwrap();
+    assert!(conflicts.is_empty());
+    assert_eq!(reply.applied.len(), 1);
+    assert_eq!(setting(&s, "walls")[0], json!(4.0));
+    assert_eq!(saved_pins.len(), 1);
+    assert!(removed_pins.is_empty());
+    assert_eq!(decisions.len(), 2);
+    assert!(
+        decisions
+            .iter()
+            .find(|d| d.setting == SettingKey::Walls)
+            .unwrap()
+            .accepted
+    );
+    assert!(
+        !decisions
+            .iter()
+            .find(|d| d.setting == SettingKey::Infill)
+            .unwrap()
+            .accepted
+    );
+
+    // Undo restores accepted_review AND removes pin created by rev-1.
+    assert_eq!(s.undo_ai_review(), Some("rev-1".into()));
+    assert_eq!(setting(&s, "walls")[0], json!(walls_curr));
+    assert!(
+        !s.state(&reg)
+            .unwrap()
+            .settings
+            .iter()
+            .find(|x| x.key == SettingKey::Walls)
+            .unwrap()
+            .pinned
+    );
+
+    // Re-stage & apply Walls without pin, then revert just Walls.
+    assert!(s.stage_ai_review(
+        "rev-2".into(),
+        &ctx.fingerprint,
+        ReviewModelSource::Local,
+        ReviewVerdict::Changes,
+        vec![ValidatedProposal {
+            key: SettingKey::Walls,
+            label: "Walls".into(),
+            unit: "".into(),
+            from: Some(walls_curr.clone()),
+            value: SettingValue::Number(5.0),
+            original_value: None,
+            clamped: false,
+            clamp_note: None,
+            reason: "Extra wall.".into(),
+            confidence: ConfidenceLevel::High,
+            source: "local".into(),
+        }],
+        vec![],
+        vec![],
+        Goal::Balanced,
+        Some("strong".into()),
+    ));
+    s.apply_ai_review_decisions(&reg, "rev-2", &[SettingKey::Walls], &[], &[], &[], 2_000)
+        .unwrap();
+    assert_eq!(setting(&s, "walls")[0], json!(5.0));
+    assert!(s.revert_review_setting(SettingKey::Walls));
+    assert_eq!(setting(&s, "walls")[0], json!(walls_curr));
+
+    // Persistence + legacy numeric confidence + printer/filament isolation + 3-Great resolution.
+    let dir = Scratch::new().unwrap();
+    let legacy_json = json!({
+        "spools": [],
+        "resins": [],
+        "jobs": [],
+        "rated": []
+    });
+    std::fs::write(
+        dir.0.join(print_ledger::LEDGER_FILE),
+        legacy_json.to_string(),
+    )
+    .unwrap();
+    assert!(print_ledger::load(&dir.0).unwrap().ai_reviews.is_empty());
+
+    record_ai_review_decisions(&dir.0, &decisions).unwrap();
+    // Idempotent retry does not duplicate.
+    record_ai_review_decisions(&dir.0, &decisions).unwrap();
+    let loaded = print_ledger::load(&dir.0).unwrap();
+    assert_eq!(loaded.ai_reviews.len(), 2);
+
+    // Legacy numeric confidence deserializes to Low/Medium/High.
+    let low: ConfidenceLevel = serde_json::from_value(json!(0.2)).unwrap();
+    let med: ConfidenceLevel = serde_json::from_value(json!(0.6)).unwrap();
+    let high: ConfidenceLevel = serde_json::from_value(json!(0.9)).unwrap();
+    assert_eq!(
+        (low, med, high),
+        (
+            ConfidenceLevel::Low,
+            ConfidenceLevel::Medium,
+            ConfidenceLevel::High
+        )
+    );
+
+    // Scoped strictly to printer + filament.
+    let same_prefs = loaded.ai_review_preferences("Box", PLA, "PLA", None);
+    assert_eq!(same_prefs.len(), 2);
+    assert!(loaded
+        .ai_review_preferences("OtherPrinter", PLA, "PLA", None)
+        .is_empty());
+    assert!(loaded
+        .ai_review_preferences("Box", TPU, "TPU", None)
+        .is_empty());
+
+    // 2 skips in same direction suppress repetition.
+    let mut skip2 = decisions
+        .iter()
+        .find(|d| d.setting == SettingKey::Infill)
+        .unwrap()
+        .clone();
+    skip2.review_id = "rev-skip-2".into();
+    skip2.at_ms = 2_000;
+    record_ai_review_decisions(&dir.0, &[skip2]).unwrap();
+    let prefs_after_2 = print_ledger::load(&dir.0)
+        .unwrap()
+        .ai_review_preferences("Box", PLA, "PLA", None);
+    let infill_pref = prefs_after_2
+        .iter()
+        .find(|p| p.setting == SettingKey::Infill)
+        .unwrap();
+    assert!(!infill_pref.suppress_directions.is_empty());
+
+    // 3 consecutive Great prints clear the older negative preference.
+    let mut ledger = print_ledger::load(&dir.0).unwrap();
+    for i in 0..RESOLVED_GREAT_STREAK {
+        ledger.jobs.push(print_ledger::Job {
+            printer: "Box".into(),
+            job: crate::creality::PastJob {
+                key: format!("job-{i}"),
+                file: format!("job-{i}.gcode.3mf"),
+                name: format!("job-{i}.gcode.3mf"),
+                end: crate::creality::JobEnd::Finished,
+                cause: None,
+                started: 2900 + i as u64,
+                ended: Some(3000 + i as u64),
+                print_secs: None,
+                file_kept: false,
+                bytes: None,
+                uses: vec![],
+            },
+            spent: vec![print_ledger::Use {
+                need: crate::creality::ToolUse {
+                    tool: 0,
+                    material: Some("PLA".into()),
+                    color: None,
+                    grams: Some(10.0),
+                    from: crate::creality::GramsFrom::Slicer,
+                },
+                taken: None,
+                by_hand: false,
+            }],
+            ran_ms: None,
+            over_ms: None,
+            rating: Some(print_ledger::Rating {
+                outcome: Outcome::Great,
+                at_ms: 3_000 + i as u64 * 100,
+                source: print_ledger::RatingSource::User,
+            }),
+        });
+    }
+    let resolved = ledger.ai_review_preferences("Box", PLA, "PLA", None);
+    let infill_resolved = resolved
+        .iter()
+        .find(|p| p.setting == SettingKey::Infill)
+        .unwrap();
+    assert!(infill_resolved.resolved_by_great);
+    assert!(infill_resolved.suppress_directions.is_empty());
+}
+
+#[test]
+fn saved_pins_restore_only_for_the_same_library_model_and_printer() {
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let open = |model: &str, printer: &str| {
+        with(config, |s, r| {
+            let mut next = Session::new(r, K2).selection;
+            next.model = Some(model.into());
+            next.printer = Some(printer.into());
+            s.select(r, next)
+        })
+        .unwrap()
+        .1
+    };
+    let pin = |value| with(config, |s, r| s.pin(config, r, SettingKey::Walls, value)).unwrap();
+    let restart = || {
+        sessions().as_mut().unwrap().remove(config);
+    };
+    open("arm.stl", "Shop");
+    pin(Some(6.0.into()));
+    for _ in 0..2 {
+        let (job, _) = with(config, |s, r| {
+            s.tune(r, TuneRequest::default())?;
+            s.ready(r)
+        })
+        .unwrap();
+        assert_eq!(job.setting(SettingKey::Walls), Some(6.0.into()));
+    }
+    restart();
+    assert!(open("leg.stl", "Shop").pins.is_empty());
+    assert!(open("arm.stl", "Second").pins.is_empty());
+    assert_eq!(open("arm.stl", "Shop").pins, vec![SettingKey::Walls]);
+    pin(None);
+    restart();
+    assert!(open("arm.stl", "Shop").pins.is_empty());
+    print_ledger::set_pin(
+        config,
+        "arm.stl",
+        "Shop",
+        SettingKey::Walls,
+        Some(999.0.into()),
+    )
+    .unwrap();
+    restart();
+    let state = open("arm.stl", "Shop");
+    assert!(state.invalid_pins.contains_key(&SettingKey::Walls));
+    assert!(!state.settings.iter().any(|s| s.source == Source::User));
+    pin(None);
+}
+
+#[test]
+fn measured_spool_applies_only_to_its_own_slot_and_clears_on_reload() {
+    use print_ledger::{Calibration, PaSource, SizeUnit, Spool};
+    let mut session = Session::new(&registry(), K2);
+    let mut next = session.selection.clone();
+    next.printer = Some("Shop".into());
+    next.filaments = ["first", "second"]
+        .map(|id| SessionFilament {
+            name: PLA.into(),
+            spool_id: Some(id.into()),
+            ..Default::default()
+        })
+        .to_vec();
+    session.select(&registry(), next).unwrap();
+    let entry = Calibration {
+        printer: "Shop".into(),
+        nozzle: 0.4,
+        material: "PLA".into(),
+        pressure_advance: Some(0.036),
+        pa_source: Some(PaSource::UserMeasured),
+        flow_ratio: Some(0.98),
+        max_volumetric_speed: Some(14.0),
+        shrinkage_pct: Some(94.0),
+        size_unit: Some(SizeUnit::MeasuredPercent),
+        ..Default::default()
+    };
+    let ledger = Ledger {
+        spools: vec![Spool {
+            id: "second".into(),
+            material: "PLA".into(),
+            calibrations: vec![entry],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    session.remember(&registry(), &ledger);
+    tune(&mut session, json!({}));
+    let job = session.ready(&registry()).unwrap();
+    assert!(!job.measured_pa(0));
+    assert!(job.measured_pa(1));
+    assert_eq!(job.self_test(), crate::creality::SelfTest::Off);
+    assert_eq!(
+        job.filament_setting(SettingKey::FilamentFlowRatio, 1),
+        Some(0.98.into())
+    );
+    assert_eq!(
+        job.filament_setting(SettingKey::FilamentShrink, 1),
+        Some(94.0.into())
+    );
+    assert_eq!(
+        job.filament_setting(SettingKey::MaxFlow, 1),
+        Some(14.0.into())
+    );
+    session.remember(&registry(), &Ledger::default());
+    let cleared = session.ready(&registry()).unwrap();
+    assert!(!cleared.measured_pa(1));
+    assert_eq!(cleared.self_test(), crate::creality::SelfTest::On);
+}
+
+#[test]
+fn failed_pin_save_keeps_this_sessions_value() {
+    let dir = Scratch::new().unwrap();
+    let file = dir.0.join("not-a-directory");
+    std::fs::write(&file, b"existing").unwrap();
+    let mut session = Session::new(&registry(), K2);
+    session.selection.model = Some("arm.stl".into());
+    session
+        .pin(&file, &registry(), SettingKey::Walls, Some(6.0.into()))
+        .unwrap();
+    let state = session.state(&registry()).unwrap();
+    assert!(state.save_error.is_some());
+    assert_eq!(setting(&session, "walls")[0], json!(6.0));
+}
+
+#[test]
+fn ai_cannot_supply_a_measurement_or_opt_out_of_printer_calibration() {
+    let mut session = Session::new(&registry(), K2);
+    assert!(serde_json::from_value::<TuneRequest>(
+        json!({"settings":[{"key":"pressureAdvance","value":0.036,"why":"Guess"}]})
+    )
+    .is_err());
+    let reply = tune(
+        &mut session,
+        json!({"settings":[{"key":"calibration","value":false,"why":"Guess"}]}),
+    );
+    assert!(!reply.adjusted.is_empty());
+    let job = session.ready(&registry()).unwrap();
+    assert!(!job.measured_pa(0));
+    assert_eq!(job.self_test(), crate::creality::SelfTest::On);
 }
 
 #[test]

@@ -3,6 +3,84 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SafetyWarning, SessionNotes } from "./SessionNotes";
 import type { SafetyFinding, SettingState } from "./sessionApi";
+const STAGE_SETTINGS: SettingState[] = [
+  {
+    key: "walls",
+    label: "Walls",
+    group: "strength",
+    unit: "",
+    preset: 2,
+    rulesValue: 3,
+    aiReviewValue: 4,
+    aiReviewWhy: "Thin pins need extra shell strength.",
+    value: 4,
+    source: "ai",
+    pinned: true,
+  },
+  {
+    key: "infill",
+    label: "Infill",
+    group: "strength",
+    unit: "%",
+    preset: 15,
+    rulesValue: 20,
+    value: 20,
+    source: "ai",
+    why: "Functional goal adds infill.",
+  },
+  {
+    key: "layerHeight",
+    label: "Layer height",
+    group: "quality",
+    unit: "mm",
+    preset: 0.2,
+    rulesValue: 0.2,
+    value: 0.16,
+    source: "user",
+  },
+  {
+    key: "supports",
+    label: "Supports",
+    group: "supports",
+    unit: "",
+    preset: true,
+    rulesValue: false,
+    value: false,
+    source: "ai",
+    why: "No overhangs require support.",
+  },
+];
+
+describe("SessionNotes Preset -> Rules -> AI review diff", () => {
+  it("shows Rules and AI review stages, unchanged marker, Set by you, Pinned, and Show all expander", async () => {
+    const user = userEvent.setup();
+    const onRevert = vi.fn();
+    render(
+      <SessionNotes
+        settings={STAGE_SETTINGS}
+        warnings={[]}
+        notes={[]}
+        error={null}
+        onRevert={onRevert}
+        onFix={vi.fn()}
+      />,
+    );
+
+    const region = screen.getByRole("region", { name: "Changed settings" });
+    expect(within(region).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(region).getByText("Pinned")).toBeVisible();
+    expect(within(region).getAllByText("unchanged").length).toBeGreaterThanOrEqual(1);
+    expect(within(region).getAllByText("Set by you.").length).toBeGreaterThanOrEqual(1);
+    expect(within(region).getAllByText("Rules").length).toBeGreaterThanOrEqual(1);
+    expect(within(region).getAllByText("AI review").length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole("button", { name: "Show all 4 changes" }));
+    expect(within(region).getAllByRole("listitem")).toHaveLength(4);
+
+    await user.click(screen.getByRole("button", { name: "Undo Walls" }));
+    expect(onRevert).toHaveBeenCalledWith(["walls"], "preset");
+  });
+});
 
 const PRESET: SettingState = { key: "speed", label: "Speed", group: "speed", value: 200, source: "preset" };
 const AI: SettingState[] = [
@@ -174,6 +252,28 @@ describe("SessionNotes", () => {
       names.push(at.getAttribute("aria-label") ?? at.textContent ?? "");
     }
     expect(names).toEqual(["Use 230 °C", "Undo Layer height", "Undo Infill", "Undo Supports", "Show all 5 changes", "Undo all"]);
+  });
+
+  it("formats plain units and renders blocking warnings ahead of notes and changed settings", () => {
+    const { rows } = notes({
+      warnings: [NO_FIX, TOO_HOT],
+      notes: ["Skipped Elephant foot compensation: a raft is enabled."],
+      settings: [
+        { key: "elephantFoot", label: "Elephant foot compensation", group: "fit", value: 0.25, preset: 0.1, unit: "mm", source: "ai", why: "Joint gap is 0.25 mm." },
+        { key: "partFan", label: "Part cooling fan", group: "temperature", value: 40, unit: "%", source: "user", recommended: { value: 40, why: "Capped at 40%." } },
+        { key: "outerWallSpeed", label: "Outer wall speed", group: "speed", value: 80, preset: 200, unit: "mm/s", source: "ai", why: "Slower overhangs." },
+      ],
+    });
+    expect(rows()).toEqual([
+      "Elephant foot compensation 0.1 mm → 0.25 mm Joint gap is 0.25 mm.",
+      "Part cooling fan 40% Set by you. AI suggests 40%.",
+      "Outer wall speed 200 mm/s → 80 mm/s Slower overhangs.",
+    ]);
+    const block = screen.getByText("300 °C is over what this filament takes.");
+    const note = screen.getByText("Skipped Elephant foot compensation: a raft is enabled.");
+    const list = screen.getByRole("list");
+    expect(block.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(note.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 

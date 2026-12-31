@@ -81,6 +81,7 @@ pub mod plugins;
 mod post_check;
 pub mod prefix_cache;
 pub mod prefix_guard;
+pub mod print_lab_autotune;
 mod print_lab_chat;
 pub mod temporal_memory;
 pub use print_lab_chat::fence_context as fence_print_lab_context;
@@ -260,15 +261,15 @@ pub use run::{
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, ensure_background_chat,
-    export_markdown, forget_message, fork_session, format_cost_ticks, history_generation,
-    list_session_heads, list_sessions, load_session, local_title, media_dir as session_media_dir,
-    memory_docs_generation, merge_history, message_pairs, notify_history_changed,
-    notify_memory_docs_changed, reaction_rows, record_background_result, record_compacted_turn,
-    record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
-    session_intact, set_memory_docs_change_hook, shown_pairs, shown_rows, transcript_pairs,
-    turn_is_open, turn_routes, turn_was_interrupted, usage_label, user_lines, BackgroundSave,
-    Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo, ShownRow, TurnOrigin,
-    TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
+    export_markdown, finalize_interrupted_turn, forget_message, fork_session, format_cost_ticks,
+    history_generation, list_session_heads, list_sessions, load_session, local_title,
+    media_dir as session_media_dir, merge_history, message_pairs, memory_docs_generation, notify_history_changed,
+    notify_memory_docs_changed,
+    reaction_rows, record_background_result, record_compacted_turn, record_compaction, record_turn,
+    rename_session, reply_links, resume_input, session_file, session_intact, set_memory_docs_change_hook, shown_pairs,
+    shown_rows, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted, usage_label,
+    user_lines, BackgroundSave, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
+    ShownRow, TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, chat_plan_for, chat_projection, mark_plan_done, match_workflow,

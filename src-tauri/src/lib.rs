@@ -265,7 +265,7 @@ use std::time::Duration;
 use nyx_agent::{AuthKind, ServiceTier, XaiClient};
 use nyx_core::review_pass::SuggestedTile;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use settings::ShellSettings;
 #[cfg(desktop)]
@@ -367,11 +367,47 @@ pub struct SettingsView {
     pub prefix_cache_warning: Option<String>,
 }
 
+/// Identity for one chat event. Older pages ignore unknown fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ChatEvent<'a> {
+pub(crate) struct ChatEvent<'a> {
     conversation_id: &'a str,
     event: &'a agent::UiEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<EventMeta>,
+}
+
+impl<'a> ChatEvent<'a> {
+    pub(crate) fn new(conversation_id: &'a str, event: &'a agent::UiEvent) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: None,
+        }
+    }
+
+    fn with_meta(conversation_id: &'a str, event: &'a agent::UiEvent, meta: EventMeta) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: Some(meta),
+        }
+    }
 }
 
 fn view(settings: &ShellSettings) -> SettingsView {
@@ -1205,6 +1241,13 @@ fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
     client.with_service_tier(ServiceTier::from_config(config_dir))
 }
 
+/// Optional xAI client for Print Lab AI pre-slice review (never blocks or prompts).
+pub(crate) fn model_client_for_review(config_dir: &Path) -> Option<XaiClient> {
+    model_client()
+        .ok()
+        .map(|(client, _)| with_service_tier(client, config_dir))
+}
+
 /// [`model_client`] for a chat turn. With no usable sign-in or key and either
 /// Local AI or an added provider ready, the client has no xAI bearer and the
 /// router answers on that route instead.
@@ -1579,27 +1622,24 @@ pub(crate) async fn chat_turn(
         if let Some(reply) =
             maybe_handle_bench_turn_to_disk(&state.config_dir, &conversation_id, &text, &bench_cwd)?
         {
-            let text_ev = agent::UiEvent::Text { text: reply };
+            let text_ev = agent::UiEvent::Text {
+                text: reply.clone(),
+            };
             inbox::note(&conversation_id, &text_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &text_ev,
-                },
+                ChatEvent::new(&conversation_id, &text_ev),
             );
             let stop = "end_turn".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: Some(vec![reply]),
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1647,23 +1687,18 @@ pub(crate) async fn chat_turn(
             inbox::note(&conversation_id, &confirm_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &confirm_ev,
-                },
+                ChatEvent::new(&conversation_id, &confirm_ev),
             );
             let stop = "needs_confirm".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: None,
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1681,8 +1716,11 @@ pub(crate) async fn chat_turn(
     if capabilities::current().pulse && !scratch {
         // What the person says in chat steers the Feed writer's taste note and interest graph.
         pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, nyx_core::now_ms());
-        // Typed asks also feed the repeated-ask automate offers.
-        pulse_digests::note_ask(&config_dir, &text, nyx_core::now_ms());
+        // Only words the person actually typed feed repeated-ask automate offers.
+        let typed_words = typed.as_str().trim();
+        if !typed_words.is_empty() {
+            pulse_digests::note_ask(&config_dir, typed_words, nyx_core::now_ms());
+        }
     }
     // "That was wrong" fails the chat's last task before this turn runs; the
     // turn's own outcome is written when it ends (as the cabin does).
@@ -1752,6 +1790,8 @@ pub(crate) async fn chat_turn(
             })
         });
         let board_dir = config_dir.clone();
+        let run_id = format!("{id}-{started}");
+        let seq = std::sync::atomic::AtomicU64::new(0);
         let stop = session.prompt_with_print_lab(
             &text,
             typed,
@@ -1783,12 +1823,18 @@ pub(crate) async fn chat_turn(
                     agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
                 );
                 if forward {
+                    let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = app.emit(
                         CHAT_EVENT,
-                        ChatEvent {
-                            conversation_id: &id,
-                            event: &event,
-                        },
+                        ChatEvent::with_meta(
+                            &id,
+                            &event,
+                            EventMeta {
+                                run_id: Some(run_id.clone()),
+                                seq: Some(n),
+                                ..EventMeta::default()
+                            },
+                        ),
                     );
                 }
             }),
@@ -2909,8 +2955,9 @@ async fn quick_chips(
     .await
 }
 
-/// A tap (`picked`) or a hide on a chip of the row `surface` last showed.
-/// Teaches the ranker and the habits; the page acts on the tap itself.
+/// A tap (`picked`) or a hide on a chip of the row `surface` last showed. A
+/// tap teaches the ranker and the habits, and the page acts on it itself; a
+/// hide is "not now" ([`chips::settle_hidden_chip`] undoes it or makes it final).
 #[tauri::command]
 async fn chip_outcome(
     app: AppHandle,
@@ -3260,10 +3307,14 @@ fn hub_slash(
     match send {
         slash::HubSend::Sync => {
             let local_id = share.fleet().0;
-            let report = hub_join::sync_all_peers(config_dir, &local_id);
-            Ok(slash::Effect::Notice {
-                text: report.message,
-            })
+            let snap = hub_join::sync_all_now(config_dir, &local_id)?;
+            let peers = snap.peers.len();
+            let text = match peers {
+                0 => "Open Devices to pair another computer, then sync.".to_string(),
+                1 => "Encrypted sync finished with your paired computer.".to_string(),
+                n => format!("Encrypted sync finished with your {n} paired computers."),
+            };
+            Ok(slash::Effect::Notice { text })
         }
         slash::HubSend::Inhabit { .. } => hub_send::check(config_dir, &share, send),
     }
@@ -4647,6 +4698,14 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "clock")?,
             true,
         ))?),
+        "settle_hidden_chip" => out(block_on(chips::settle_hidden_chip_from(
+            app.clone(),
+            arg(args, "surface")?,
+            arg(args, "id")?,
+            arg(args, "answer")?,
+            arg(args, "clock")?,
+            true,
+        ))?),
         "get_behavior" => out(commands::privacy::get_behavior(state)),
         "get_privacy" => out(block_on(commands::privacy::get_privacy(state))?),
         "get_background" => out(block_on(commands::privacy::get_background(state))?),
@@ -5009,7 +5068,6 @@ async fn set_automations_service(on: bool) -> Result<bool, String> {
 
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
-    os_extras::clear_unread(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -5572,10 +5630,14 @@ pub fn run() {
                 });
             }
             #[cfg(desktop)]
-            hub_join::start(
-                app.state::<ShellState>().config_dir.clone(),
-                Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
-            );
+            {
+                hub_join::bind_app(app.handle().clone());
+                hub_join::register_app_handle(app.handle().clone());
+                hub_join::start(
+                    app.state::<ShellState>().config_dir.clone(),
+                    Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
+                );
+            }
             let web = Arc::new(remote::WebAccess::default());
             app.manage(Arc::clone(&web));
             #[cfg(desktop)]
@@ -5761,9 +5823,6 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let WindowEvent::Focused(focused) = event {
-                if *focused {
-                    os_extras::clear_unread(window.app_handle());
-                }
                 if window.label() == "main" {
                     let state = window.state::<ShellState>();
                     let on = pc_helpers::read(&state.config_dir).focus_help;
@@ -5846,6 +5905,7 @@ pub fn run() {
             onboard_identity,
             quick_chips,
             chip_outcome,
+            chips::settle_hidden_chip,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,
@@ -6304,6 +6364,10 @@ pub fn run() {
             commands::fleet::get_devices,
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
+            commands::sync_categories::get_sync_categories,
+            commands::sync_categories::set_mesh_collection_category,
+            #[cfg(desktop)]
+            commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
             commands::fleet::get_share,
             #[cfg(desktop)]
@@ -6345,9 +6409,13 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_service::get_fleet_links,
             #[cfg(desktop)]
+            fleet_service::get_sync_recovery_status,
+            #[cfg(desktop)]
             fleet_service::unpair_fleet_peer,
             #[cfg(desktop)]
             fleet_service::sync_fleet_peer,
+            fleet_service::ensure_chat_attachment,
+            fleet_service::list_chat_deferred_attachments,
             #[cfg(desktop)]
             fleet_service::unpair_share_peer,
             #[cfg(desktop)]
@@ -6356,6 +6424,9 @@ pub fn run() {
             fleet_service::set_fleet_service,
             #[cfg(desktop)]
             fleet_service::retry_snapshot_cleanup,
+            fleet_service::get_sync_personal_locations,
+            #[cfg(desktop)]
+            fleet_service::set_sync_personal_locations,
             #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]
@@ -6366,6 +6437,44 @@ pub fn run() {
             commands::fleet::get_fleet_rows,
             #[cfg(desktop)]
             commands::fleet::set_fleet_row,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_status,
+            #[cfg(desktop)]
+            commands::fleet::sync_all_fleet_peers,
+            #[cfg(desktop)]
+            commands::fleet::set_fleet_peer_paused,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_settings,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_category,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_attachment_max_mb,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_auto_download_attachments,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::clear_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_conflicts,
+            #[cfg(desktop)]
+            commands::fleet::resolve_sync_conflict,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_item_history,
+            #[cfg(desktop)]
+            commands::fleet::get_share_qr,
+            #[cfg(desktop)]
+            commands::fleet::parse_pair_qr,
+            #[cfg(desktop)]
+            commands::fleet::start_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::confirm_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::poll_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::get_share_pending_pair,
+            #[cfg(desktop)]
+            commands::fleet::confirm_share_pair,
             commands::updates::get_update_status,
             commands::updates::set_update_channel,
             commands::updates::check_shell_update,
@@ -6401,6 +6510,8 @@ pub fn run() {
             os_extras::set_print_critical_alerts,
             #[cfg(desktop)]
             os_extras::set_alert_chime,
+            #[cfg(desktop)]
+            os_extras::set_tray_unread,
             commands::personalities::nyx_look,
             commands::personalities::nyx_tiles,
             #[cfg(desktop)]
@@ -6703,6 +6814,9 @@ pub fn run() {
             print_lab::state::print_lab_session_sync,
             print_lab::state::print_lab_session_edit,
             print_lab::state::print_lab_session_tune,
+            print_lab::state::print_lab_session_ai_review,
+            print_lab::state::print_lab_session_ai_review_decide,
+            print_lab::state::print_lab_session_ai_review_cancel,
             print_lab::state::print_lab_session_tab,
             print_lab::state::print_lab_session_model,
             print_lab::state::print_lab_session_revert,
@@ -6712,6 +6826,18 @@ pub fn run() {
             print_lab::send::print_lab_send_prepare_print,
             print_lab::send::print_lab_send_approve_print,
             print_lab::send::print_lab_send_discard_card,
+            print_lab::plate_queue::print_lab_queue_list,
+            print_lab::plate_queue::print_lab_queue_add,
+            print_lab::plate_queue::print_lab_queue_reorder,
+            print_lab::plate_queue::print_lab_queue_remove,
+            print_lab::plate_queue::print_lab_queue_restore,
+            print_lab::plate_queue::print_lab_queue_skip,
+            print_lab::plate_queue::print_lab_queue_observe,
+            print_lab::plate_queue::print_lab_queue_prepare_start,
+            print_lab::plate_queue::print_lab_queue_approve_start,
+            print_lab::plate_queue::print_lab_queue_cancel_approval,
+            print_lab::plate_queue::print_lab_queue_get_cooldown_prefs,
+            print_lab::plate_queue::print_lab_queue_set_cooldown_prefs,
             cfs_tray::cfs_tray_edit,
             printer_controls::printer_control_prepare,
             printer_controls::printer_control_approve,

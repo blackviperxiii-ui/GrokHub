@@ -139,6 +139,44 @@ impl Peer {
     }
 }
 
+/// In-memory-only pending mutual-verification pairing handshake. Never written
+/// to `hub-state.json` and cleared/zeroized on cancel, mismatch, expiry, or completion.
+#[derive(Clone)]
+pub struct PendingHubPair {
+    pub session_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_os: Option<String>,
+    pub peer_public_key: Option<String>,
+    pub server_sync_pk_hex: String,
+    pub root_key: Arc<crate::fleet_sync_crypto::SyncRootKey>,
+    pub sas: crate::pair_verify::VerificationSas,
+    pub expires_at: u64,
+    pub attempts: u32,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub state: crate::pair_verify::PairSessionState,
+    pub issued_token: Option<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for PendingHubPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHubPair")
+            .field("session_id", &self.session_id)
+            .field("peer_id", &self.peer_id)
+            .field("peer_name", &self.peer_name)
+            .field("state", &self.state)
+            .field("local_confirmed", &self.local_confirmed)
+            .field("remote_confirmed", &self.remote_confirmed)
+            .field("root_key", &"[REDACTED]")
+            .field(
+                "issued_token",
+                &self.issued_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubState {
@@ -164,6 +202,9 @@ pub struct HubState {
     /// Monotonic E2EE sync epoch counter; incremented whenever a peer is revoked.
     #[serde(default = "default_sync_epoch")]
     pub sync_epoch: u64,
+    /// In-memory pending verified pairing handshake (never persisted).
+    #[serde(skip)]
+    pub pending_pair: Option<PendingHubPair>,
 }
 
 impl HubState {
@@ -182,6 +223,7 @@ impl HubState {
             fleet: vec![],
             identity_public_key: None,
             sync_epoch: 1,
+            pending_pair: None,
         }
     }
 
@@ -296,6 +338,149 @@ impl HubState {
             peer.public_key = stored.public_key.clone();
         }
         Ok(peer)
+    }
+
+    /// Validate a pairing code and device identity for verified pairing without
+    /// inserting into `self.peers` or clearing `self.pair` yet.
+    pub fn validate_pair_for_verify(
+        &mut self,
+        code: &str,
+        device_id: &str,
+        device_name: &str,
+    ) -> Result<(String, String), PairError> {
+        let want = self
+            .pair
+            .as_ref()
+            .filter(|p| p.expires_at >= now_ms())
+            .map(|p| normalize_code(&p.code))
+            .unwrap_or_default();
+        if want.is_empty() {
+            return Err(PairError::NoCode);
+        }
+        if !ct_eq(normalize_code(code).as_bytes(), want.as_bytes()) {
+            if let Some(p) = self.pair.as_mut() {
+                p.tries = p.tries.saturating_add(1);
+                if p.tries >= crate::pair::PAIR_MAX_TRIES {
+                    self.pair = None;
+                }
+            }
+            return Err(PairError::Mismatch);
+        }
+        let id = if device_id.trim().is_empty() {
+            uid("d")
+        } else {
+            device_id.trim().to_string()
+        };
+        if id == self.device_id {
+            return Err(PairError::ReservedId);
+        }
+        if is_phone_name(device_name) {
+            return Err(PairError::Phone);
+        }
+        let name: String = {
+            let n = device_name.trim();
+            let n = if n.is_empty() { "Computer" } else { n };
+            n.chars().take(48).collect()
+        };
+        Ok((id, name))
+    }
+
+    /// Clear and zeroize any pending mutual-verification pairing session.
+    pub fn clear_pending_pair(&mut self) {
+        if let Some(mut pending) = self.pending_pair.take() {
+            pending.issued_token = None;
+            pending.state = crate::pair_verify::PairSessionState::Cancelled;
+        }
+    }
+
+    /// Record local user confirmation on the pending verified pairing session.
+    pub fn confirm_pending_pair_local(&mut self, session_id: &str) -> bool {
+        let now = now_ms();
+        let Some(p) = self.pending_pair.as_mut() else {
+            return false;
+        };
+        if p.session_id != session_id || now >= p.expires_at {
+            if now >= p.expires_at {
+                p.state = crate::pair_verify::PairSessionState::Expired;
+            }
+            return false;
+        }
+        if p.state != crate::pair_verify::PairSessionState::Verifying {
+            return false;
+        }
+        p.local_confirmed = true;
+        true
+    }
+
+    /// Reject/cancel a pending verified pairing session locally and drop secrets.
+    pub fn reject_pending_pair_local(&mut self, session_id: &str) -> bool {
+        let matches = self
+            .pending_pair
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id);
+        if matches {
+            self.clear_pending_pair();
+        }
+        matches
+    }
+
+    /// Promote a mutually confirmed `PendingHubPair` into `self.peers` and
+    /// return the issued `Peer` (with plaintext token in memory for the reply).
+    /// Does not disturb already-paired peers.
+    pub fn finalize_pending_pair_peer(
+        &mut self,
+        session_id: &str,
+    ) -> Option<(Peer, Arc<crate::fleet_sync_crypto::SyncRootKey>)> {
+        let pending = self.pending_pair.as_ref()?;
+        if pending.session_id != session_id
+            || !pending.local_confirmed
+            || !pending.remote_confirmed
+            || now_ms() >= pending.expires_at
+        {
+            return None;
+        }
+        let pending = self.pending_pair.take()?;
+        let token = pending
+            .issued_token
+            .as_ref()
+            .map(|t| t.to_string())
+            .unwrap_or_else(new_token);
+        let token_sha256 = crate::companion_nodes::token_hash(&token);
+        let now = now_ms();
+        let sync_epoch = self.sync_epoch.max(1);
+        let key_id = pending.root_key.key_id();
+        let out_peer =
+            if let Some(existing) = self.peers.iter_mut().find(|p| p.id == pending.peer_id) {
+                existing.name = pending.peer_name;
+                existing.token = token;
+                existing.token_sha256 = token_sha256;
+                if pending.peer_public_key.is_some() {
+                    existing.public_key = pending.peer_public_key;
+                }
+                existing.sync_key_id = Some(key_id);
+                existing.sync_epoch = sync_epoch;
+                existing.last_seen = now;
+                existing.last_heartbeat_ms = now;
+                existing.mesh_link = false;
+                existing.clone()
+            } else {
+                let peer = Peer {
+                    id: pending.peer_id,
+                    name: pending.peer_name,
+                    token,
+                    token_sha256,
+                    public_key: pending.peer_public_key,
+                    sync_key_id: Some(key_id),
+                    sync_epoch,
+                    last_seen: now,
+                    last_heartbeat_ms: now,
+                    mesh_link: false,
+                };
+                self.peers.push(peer.clone());
+                peer
+            };
+        self.pair = None;
+        Some((out_peer, pending.root_key))
     }
 
     /// Open this hub to a computer it joined (a mesh link), so that computer
@@ -510,6 +695,7 @@ pub fn state_for_disk(st: &HubState) -> HubState {
         fleet: vec![],
         identity_public_key: None,
         sync_epoch: st.sync_epoch.max(1),
+        pending_pair: None,
     }
 }
 

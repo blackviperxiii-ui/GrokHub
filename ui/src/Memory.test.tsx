@@ -56,6 +56,7 @@ const api = vi.hoisted(() => ({
   wipePersonal:
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
   onMemoryDocsChanged: vi.fn<(handler: () => void) => Promise<() => void>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./features/personal-locations/api", () => ({
@@ -1483,4 +1484,44 @@ describe("Memory", () => {
     expect(within(banner).getByRole("button", { name: "Load the file" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("shows a Private pill on privateSensitive rows and hides duplicated metadata", async () => {
+    const privateRow: MemoryRow = {
+      ...DOG,
+      id: "mem-private",
+      text: "Uses quiet evening routines",
+      group: "About you",
+      category: "about",
+      whySaved: "Uses quiet evening routines.",
+      learned: "Uses quiet evening routines",
+      continueLearning: "Confirm if weekend schedules differ",
+      privateSensitive: true,
+    };
+    const distinctRow: MemoryRow = {
+      ...DOG,
+      id: "mem-distinct",
+      text: "Always use K2 Plus calibration except for TPU",
+      group: "What you like",
+      category: "hardware",
+      whySaved: "Standing slicer preference",
+      learned: "K2 Plus is default except TPU",
+      continueLearning: "",
+      privateSensitive: false,
+    };
+    api.getMemory.mockResolvedValue(notes({ rows: [privateRow, distinctRow] }));
+    render(<Memory />);
+
+    const privateCard = (await screen.findByText("Uses quiet evening routines")).closest("li")!;
+    const pill = within(privateCard).getByText("Private");
+    expect(pill).toHaveClass("memory-badge-private");
+    expect(within(privateCard).queryByText("Why saved")).toBeNull();
+    expect(within(privateCard).queryByText("What was learned")).toBeNull();
+    expect(within(privateCard).getByText("Confirm if weekend schedules differ")).toBeInTheDocument();
+
+    const distinctCard = screen.getByText("Always use K2 Plus calibration except for TPU").closest("li")!;
+    expect(within(distinctCard).queryByText("Private")).toBeNull();
+    expect(within(distinctCard).getByText("Standing slicer preference")).toBeInTheDocument();
+    expect(within(distinctCard).getByText("K2 Plus is default except TPU")).toBeInTheDocument();
+  });
 });
+

@@ -223,6 +223,7 @@ pub(super) fn edited_tags(old: &[String]) -> Vec<String> {
         .filter(|t| {
             t.as_str() == PREF_TAG
                 || t.as_str() == super::user_model::PINNED_TAG
+                || t.as_str() == crate::text_quality::PRIVATE_SENSITIVE_TAG
                 || t.starts_with(KIND_PREFIX)
                 || t.starts_with(super::user_model::SLOT_TAG_PREFIX)
         })

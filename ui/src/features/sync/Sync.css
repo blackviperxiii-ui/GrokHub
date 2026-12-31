@@ -1,0 +1,442 @@
+/* Sync 06: calm, fluid Devices & Sync UI aligned to Nyx Agent design tokens. */
+
+/* Global chrome status chip (outside Chat layout). */
+.sync-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 2px var(--space-8);
+  min-height: 24px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: var(--raised);
+  color: var(--steel);
+  font-size: var(--font-caption);
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+
+.sync-chip:hover {
+  border-color: color-mix(in srgb, var(--steel) 48%, var(--border));
+  color: var(--text);
+}
+
+.sync-chip:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--ring);
+}
+
+.sync-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: none;
+}
+
+.sync-chip--synced .sync-chip-dot {
+  background: var(--ok);
+}
+
+.sync-chip--syncing .sync-chip-dot,
+.sync-chip--catching_up .sync-chip-dot {
+  background: var(--steel);
+}
+
+.sync-chip--attention_needed {
+  color: var(--warn-text);
+  background: var(--amber-wash);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+}
+
+.sync-chip--attention_needed .sync-chip-dot {
+  background: var(--amber);
+}
+
+.sync-chip--offline_saved,
+.sync-chip--paused,
+.sync-chip--not_paired {
+  color: var(--muted);
+  background: var(--raised);
+}
+
+.sync-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 18rem;
+}
+
+/* Devices header with single page-level Sync all now button. */
+.devices-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12) var(--space-16);
+}
+
+.devices-page-header .page-head {
+  flex: 1 1 240px;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+/* Fluid grids across laptop, 1080p, 1440p, ultrawide. */
+.sync-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: var(--space-16);
+  align-items: stretch;
+}
+
+/* What syncs settings panel. */
+.sync-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.sync-category-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: var(--space-12);
+}
+
+.sync-category-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: var(--panel);
+}
+
+.sync-category-help {
+  margin: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+  line-height: var(--lh-body);
+}
+
+/* Discrete attachment max-size slider (native range). */
+.sync-attachment-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: var(--panel);
+}
+
+.sync-slider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.sync-slider-value {
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sync-slider {
+  width: 100%;
+  min-height: 28px;
+  cursor: pointer;
+  accent-color: var(--ok);
+}
+
+.sync-slider:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--ring);
+  border-radius: var(--radius-xs);
+}
+
+.sync-slider-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--font-caption);
+  color: var(--muted);
+  gap: var(--space-4);
+}
+
+/* Never synced read-only list. */
+.sync-never-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: var(--space-8) var(--space-16);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sync-never-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 48%, transparent);
+  background: color-mix(in srgb, var(--panel) 55%, var(--bg));
+}
+
+.sync-never-label {
+  font-size: var(--font-caption);
+  font-weight: 600;
+  color: var(--steel);
+}
+
+.sync-never-reason {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+/* Persistent redacted activity log (no nested scroll trap). */
+.sync-activity-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.sync-activity-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8) var(--space-12);
+}
+
+.sync-activity-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.sync-activity-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.sync-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sync-activity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  background: var(--panel);
+}
+
+.sync-activity-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  font-size: var(--font-caption);
+}
+
+.sync-activity-summary {
+  font-size: var(--font-caption);
+  color: var(--steel);
+  overflow-wrap: anywhere;
+}
+
+.sync-activity-status--error {
+  color: var(--danger-text);
+}
+
+.sync-activity-status--conflict {
+  color: var(--warn-text);
+}
+
+.sync-activity-status--ok {
+  color: var(--ok-text);
+}
+
+/* Inline "2 versions" conflict badge & expansion. */
+.sync-conflict-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
+  max-width: 100%;
+}
+
+.sync-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 2px var(--space-8);
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-wash);
+  color: var(--warn-text);
+  font-family: var(--font-family-display);
+  font-size: var(--font-badge);
+  font-weight: 600;
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.sync-conflict-badge:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--ring);
+}
+
+.sync-conflict-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  width: 100%;
+  padding: var(--space-12);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--amber) 38%, var(--border));
+  background: var(--raised);
+  box-sizing: border-box;
+}
+
+.sync-conflict-preview {
+  margin: 0;
+  padding: var(--space-8);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  font-size: var(--font-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sync-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+/* Local QR pairing & mutual SAS verification. */
+.sync-qr-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-16);
+}
+
+.sync-qr-svg {
+  width: 168px;
+  height: 168px;
+  padding: var(--space-8);
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sync-qr-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.sync-verify-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
+  background: var(--raised);
+}
+
+.sync-verify-emojis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-12);
+  align-items: center;
+}
+
+.sync-verify-emoji-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 44px;
+}
+
+.sync-verify-emoji-glyph {
+  font-size: 1.75rem;
+  line-height: 1.2;
+}
+
+.sync-verify-emoji-label {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.sync-verify-code {
+  font-family: var(--font-family-display);
+  font-size: var(--font-section);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--text);
+}
+
+.sync-peer-error {
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.sync-peer-meta {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.sync-qr-video {
+  width: 100%;
+  max-width: 320px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: var(--bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sync-chip {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .sync-chip {
+  transition: none;
+}

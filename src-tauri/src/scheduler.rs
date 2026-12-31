@@ -87,7 +87,7 @@ pub fn utc_offset() -> Option<i32> {
 }
 
 /// Minutes east of UTC, from the OS time zone.
-fn os_offset() -> i32 {
+pub(crate) fn os_offset() -> i32 {
     chrono::Local::now().offset().local_minus_utc() / 60
 }
 
@@ -467,7 +467,11 @@ fn tick_live(
         &mut preflight,
     )?;
     // Routines' timer and file triggers, under the same lease.
-    fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    // Catch-up sync suppresses routine triggers so a flood of applied items
+    // does not fire automations mid-import.
+    if !crate::hub_join::catchup_suppressing() {
+        fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    }
     Ok(fired)
 }
 

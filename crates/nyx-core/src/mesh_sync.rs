@@ -22,7 +22,7 @@
 //! Pages are bounded by a JSON byte budget, so no reply has a fixed size cap.
 //! Attachment blobs transfer separately in content-addressed chunks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,14 +32,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::amr::{AmrError, AmrStore};
 use crate::hub_sync::{
-    AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, ChatSyncMessage, ChatSyncRecord,
-    MemoryDocSyncRecord, SkillSyncRecord, SyncPrefEntry, CAP_MEMORY_DOCS,
+    AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, CausalOrder, ChatSyncMessage,
+    ChatSyncRecord, CollectionSyncRecord, EditableItemRecord, MemoryDocSyncRecord,
+    ResetRequired, SkillSyncRecord, SyncCaps, SyncConflictCopy, SyncHlc, SyncLogIds,
+    SyncPrefEntry, VersionVector, CAP_MEMORY_DOCS,
 };
-use crate::mesh_chat::{self, ParsedChat};
+use crate::mesh_chat::{self, ChatApplyOutcome, ParsedChat};
 use crate::mesh_docs;
+use crate::mesh_collections;
+use crate::sync_recovery::{self, RecoveryPhase};
 
-/// Item-log file in the config directory.
+/// Legacy item-log file (migrated to SQLite on first open).
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
+/// Compact WAL SQLite item log.
+pub const ITEMS_SQLITE_FILE: &str = "mesh-sync-items.sqlite";
+
+/// Per-peer flag: sender is mid expired-cursor snapshot export (`more` still true).
+const EXPIRED_EXPORT_FILE: &str = "mesh-sync-expired-export.json";
+/// Accumulated skill/chat ids seen while receiving an expired snapshot.
+const EXPIRED_IMPORT_FILE: &str = "mesh-sync-expired-import.json";
 
 /// Plaintext JSON budget for one page. Matches the order of Syncthing's index
 /// batches (250 KiB) and keeps a sealed, base64 page well under 1 MiB.
@@ -57,7 +68,8 @@ pub const LEGACY_PAGE_BYTES: usize = 32 * 1024;
 /// the next run, so one large first sync can't hold a peer's lock forever.
 pub const MAX_PAGES_PER_RUN: usize = 64;
 
-/// Capabilities negotiated between paired mesh peers.
+
+/// Capabilities negotiated between paired mesh peers (orthogonal to [`SyncCaps`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCapabilities {
@@ -106,25 +118,66 @@ pub struct SyncCursor {
     pub items: u64,
 }
 
-/// One device's view of one peer: how far it has pulled the peer's logs and
-/// how far the peer has received its own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// One device's view of one peer: how far it has pulled the peer's logs,
+/// how far the peer has received its own, and the last-seen `logId` generation
+/// UUIDs for each direction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCursors {
     #[serde(default)]
     pub pulled: SyncCursor,
     #[serde(default)]
     pub pushed: SyncCursor,
-    /// True once a baseline of `SOUL.md`/`USER.md` has been sent to a peer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_items_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_items_log_id: Option<String>,
+    /// True once a peer responded without `logId` fields (legacy build).
+    #[serde(default)]
+    pub legacy_peer: bool,
+    /// True once a baseline of SOUL.md/USER.md has been sent to a peer
     /// that advertised [`CAP_MEMORY_DOCS`].
     #[serde(default)]
     pub memory_docs_baseline_sent: bool,
+    /// True while a staged snapshot sync from cursor 0 is still paging.
+    #[serde(default)]
+    pub snapshot_in_progress: bool,
+}
+
+/// Current local cursor and generation UUID for both sync logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLogState {
+    pub amr_cursor: u64,
+    pub amr_log_id: String,
+    pub items_cursor: u64,
+    pub items_log_id: String,
+}
+
+/// Read this device's current AMR + item log cursors and generation UUIDs.
+pub fn local_log_state(store: &AmrStore, config_dir: &Path) -> Result<LocalLogState, MeshError> {
+    let (amr_cursor, amr_log_id) = store.sync_cursor_and_log_id().map_err(amr_err)?;
+    let log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+    Ok(LocalLogState {
+        amr_cursor,
+        amr_log_id,
+        items_cursor: log.cursor,
+        items_log_id: log.log_id,
+    })
+}
+
+/// Mint a fresh item-log generation UUID (forces peers into a snapshot reset).
+pub fn rotate_item_log_id(config_dir: &Path) -> Result<String, String> {
+    crate::mesh_item_log::rotate_item_log_id(config_dir)
 }
 
 /// One page of a device's changes after a [`SyncCursor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPage {
-    /// AMR nodes and edges plus skills, prefs, chats, attachments, and memory docs.
+    /// AMR nodes and edges plus skills, prefs, chats, and attachments.
     /// `next_cursor` is the AMR part of [`Self::next`].
     pub delta: AmrDelta,
     /// The cursor after this page.
@@ -141,7 +194,20 @@ pub enum ItemKind {
     Chat,
     ChatMsg,
     Attachment,
+    ChatState,
+    EditableDoc,
+    /// SOUL.md / USER.md (mesh_docs). Shares doc: prefix with EditableDoc.
     MemoryDoc,
+    ConflictCopy,
+    WorkCard,
+    OpenLoop,
+    ChatPin,
+    NotificationState,
+    PrintLab,
+    LearningBelief,
+    LearningHabit,
+    Routine,
+    Automation,
 }
 
 impl ItemKind {
@@ -152,7 +218,19 @@ impl ItemKind {
             Self::Chat => "chat:",
             Self::ChatMsg => "chatmsg:",
             Self::Attachment => "attach:",
+            Self::ChatState => "chatstate:",
+            Self::EditableDoc => "doc:",
             Self::MemoryDoc => "doc:",
+            Self::ConflictCopy => "conflict:",
+            Self::WorkCard => "work:",
+            Self::OpenLoop => "loop:",
+            Self::ChatPin => "chatpin:",
+            Self::NotificationState => "notice:",
+            Self::PrintLab => "print:",
+            Self::LearningBelief => "learnbelief:",
+            Self::LearningHabit => "learnhabit:",
+            Self::Routine => "routine:",
+            Self::Automation => "automation:",
         }
     }
 
@@ -160,17 +238,51 @@ impl ItemKind {
         format!("{}{name}", self.prefix())
     }
 
-    fn parse(key: &str) -> Option<(Self, &str)> {
+    pub(crate) fn parse(key: &str) -> Option<(Self, &str)> {
+        if let Some(rest) = key.strip_prefix("doc:") {
+            if mesh_docs::is_allowed_memory_doc(rest) {
+                return Some((Self::MemoryDoc, rest));
+            }
+        }
+
+        // Longer / more specific prefixes first where needed.
         [
+            Self::LearningBelief,
+            Self::LearningHabit,
+            Self::NotificationState,
+            Self::ChatState,
+            Self::ChatPin,
+            Self::ChatMsg,
+            Self::Attachment,
+            Self::WorkCard,
+            Self::OpenLoop,
+            Self::PrintLab,
+            Self::Routine,
+            Self::Automation,
             Self::Skill,
             Self::Pref,
             Self::Chat,
-            Self::ChatMsg,
-            Self::Attachment,
+            Self::EditableDoc,
             Self::MemoryDoc,
+            Self::ConflictCopy,
         ]
         .into_iter()
         .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
+    }
+
+    fn is_collection(self) -> bool {
+        matches!(
+            self,
+            Self::WorkCard
+                | Self::OpenLoop
+                | Self::ChatPin
+                | Self::NotificationState
+                | Self::PrintLab
+                | Self::LearningBelief
+                | Self::LearningHabit
+                | Self::Routine
+                | Self::Automation
+        )
     }
 }
 
@@ -182,6 +294,18 @@ fn attach_key(session_id: &str, name: &str) -> String {
     format!("{}{session_id}/{name}", ItemKind::Attachment.prefix())
 }
 
+fn editable_doc_key(kind: &str, item_id: &str) -> String {
+    format!("{}{kind}/{item_id}", ItemKind::EditableDoc.prefix())
+}
+
+fn editable_doc_category(kind: &str) -> crate::sync_settings::SyncCategory {
+    match kind {
+        "workboard_card" => crate::sync_settings::SyncCategory::Workboard,
+        "routine" => crate::sync_settings::SyncCategory::Routines,
+        _ => crate::sync_settings::SyncCategory::Memory,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemMeta {
@@ -190,11 +314,28 @@ struct ItemMeta {
     /// When an item was deleted/archived (its tombstone), else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gone_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_node: Option<String>,
+    #[serde(default)]
+    origin_rev: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    held_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit_hlc: Option<crate::sync_clock::Hlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemLog {
+    /// Persistent random UUID identifying this log generation (Sync 01).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    log_id: String,
     cursor: u64,
     items: BTreeMap<String, ItemMeta>,
     /// Highest store-level `syncResumeGeneration` already applied as a one-time
@@ -204,6 +345,9 @@ struct ItemLog {
     /// Per-chat resume generation already bumped into this log (one-time).
     #[serde(default)]
     applied_chat_resume_generations: BTreeMap<String, u64>,
+    /// Per-category resume generation already bumped into this log (one-time).
+    #[serde(default)]
+    applied_category_resume_generations: BTreeMap<String, u64>,
 }
 
 /// The current body of every live item, keyed like the item log.
@@ -213,66 +357,500 @@ struct LiveItems {
     chats: BTreeMap<String, ParsedChat>,
     chat_msgs: BTreeMap<String, (String, ChatSyncMessage)>,
     attachments: BTreeMap<String, AttachmentSyncRecord>,
+    chat_states: BTreeMap<String, crate::hub_sync::ChatStateRecord>,
+    gone_prefs: BTreeMap<String, crate::hub_sync::GonePref>,
+    editable_docs: BTreeMap<String, EditableItemRecord>,
+    conflict_copies: BTreeMap<String, SyncConflictCopy>,
+    collections: BTreeMap<String, CollectionSyncRecord>,
     memory_docs: BTreeMap<String, MemoryDocSyncRecord>,
 }
 
 static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
-
-fn items_path(config_dir: &Path) -> PathBuf {
-    config_dir.join(ITEMS_FILE)
-}
 
 fn skills_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("skills")
 }
 
 fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
-    match fs::read_to_string(items_path(config_dir)) {
-        Ok(raw) if raw.trim().is_empty() => Ok(ItemLog::default()),
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{ITEMS_FILE}: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ItemLog::default()),
-        Err(e) => Err(format!("{ITEMS_FILE}: {e}")),
-    }
+    crate::mesh_item_log::read_item_log(config_dir).map(|log| ItemLog {
+        log_id: log.log_id,
+        cursor: log.cursor,
+        items: log
+            .items
+            .into_iter()
+            .map(|(k, m)| {
+                (
+                    k,
+                    ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest,
+                        gone_at_ms: m.gone_at_ms,
+                        origin_node: m.origin_node,
+                        origin_rev: m.origin_rev,
+                        held_by: m.held_by,
+                        gone_hlc: m.gone_hlc,
+                        edit_hlc: m.edit_hlc,
+                        vv: m.vv,
+                        resolution_for: m.resolution_for,
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: log.applied_sync_resume_generation,
+        applied_chat_resume_generations: log.applied_chat_resume_generations,
+        applied_category_resume_generations: log.applied_category_resume_generations,
+    })
 }
 
 fn write_item_log(config_dir: &Path, log: &ItemLog) -> Result<(), String> {
-    fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let body = serde_json::to_vec_pretty(log).map_err(|e| e.to_string())?;
-    crate::work_file::write_private_atomic(&items_path(config_dir), &body)
+    let converted = crate::mesh_item_log::ItemLog {
+        log_id: log.log_id.clone(),
+        cursor: log.cursor,
+        items: log
+            .items
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    crate::mesh_item_log::ItemMeta {
+                        rev: m.rev,
+                        digest: m.digest.clone(),
+                        gone_at_ms: m.gone_at_ms,
+                        origin_node: m.origin_node.clone(),
+                        origin_rev: m.origin_rev,
+                        held_by: m.held_by.clone(),
+                        gone_hlc: m.gone_hlc.clone(),
+                        edit_hlc: m.edit_hlc.clone(),
+                        vv: m.vv.clone(),
+                        resolution_for: m.resolution_for.clone(),
+                    },
+                )
+            })
+            .collect(),
+        applied_sync_resume_generation: log.applied_sync_resume_generation,
+        applied_chat_resume_generations: log.applied_chat_resume_generations.clone(),
+        applied_category_resume_generations: log.applied_category_resume_generations.clone(),
+    };
+    crate::mesh_item_log::write_item_log(config_dir, &converted)
 }
 
 fn digest(parts: &[&[u8]]) -> String {
     mesh_chat::digest_parts(parts)
 }
 
-fn bump_item(log: &mut ItemLog, key: &str, digest: String, gone_at_ms: Option<u64>) -> bool {
-    let unchanged = log
-        .items
-        .get(key)
+fn bump_item_for(
+    log: &mut ItemLog,
+    key: &str,
+    digest: String,
+    gone_at_ms: Option<u64>,
+    node_id: &str,
+) -> bool {
+    let prev = log.items.get(key).cloned();
+    let unchanged = prev
+        .as_ref()
         .is_some_and(|m| m.digest == digest && m.gone_at_ms.is_some() == gone_at_ms.is_some());
     if unchanged {
         return false;
     }
     log.cursor = log.cursor.saturating_add(1);
     let rev = log.cursor;
+    let mut vv = prev.as_ref().and_then(|m| m.vv.clone()).unwrap_or_default();
+    let nid = if node_id.trim().is_empty() {
+        "local"
+    } else {
+        node_id.trim()
+    };
+    vv.bump(nid);
     log.items.insert(
         key.to_string(),
         ItemMeta {
             rev,
             digest,
             gone_at_ms,
+            origin_node: None,
+            origin_rev: rev,
+            held_by: BTreeSet::new(),
+            gone_hlc: gone_at_ms.map(|ms| crate::sync_clock::Hlc::from_ms(ms, nid)),
+            edit_hlc: gone_at_ms
+                .is_none()
+                .then(|| crate::sync_clock::Hlc::from_ms(crate::now_ms(), nid)),
+            vv: Some(vv),
+            resolution_for: prev.as_ref().and_then(|m| m.resolution_for.clone()),
         },
     );
     true
+}
+
+fn bump_item(log: &mut ItemLog, key: &str, digest: String, gone_at_ms: Option<u64>) -> bool {
+    bump_item_for(log, key, digest, gone_at_ms, "local")
+}
+
+/// Bump the item log after resolving a conflict so the resolution and active
+/// item propagate to peers and clear conflict badges everywhere.
+pub fn bump_conflict_resolution(
+    config_dir: &Path,
+    conflict_id: &str,
+    kind: &str,
+    item_id: &str,
+    hlc: SyncHlc,
+    vv: VersionVector,
+    now_ms: u64,
+) {
+    let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut log) = read_item_log(config_dir) else {
+        return;
+    };
+    log.cursor = log.cursor.saturating_add(1);
+    let crev = log.cursor;
+    log.items.insert(
+        ItemKind::ConflictCopy.key(conflict_id),
+        ItemMeta {
+            rev: crev,
+            digest: format!("resolved:{conflict_id}:{}", hlc.physical_ms),
+            edit_hlc: Some(crate::sync_clock::Hlc::from(&hlc)),
+            vv: Some(vv.clone()),
+            resolution_for: Some(conflict_id.to_string()),
+            ..ItemMeta::default()
+        },
+    );
+    let item_key = match kind {
+        "skill" => Some(ItemKind::Skill.key(item_id)),
+        "memory_doc" | "workboard_card" | "routine" => Some(editable_doc_key(kind, item_id)),
+        _ => None,
+    };
+    if let Some(ikey) = item_key {
+        log.cursor = log.cursor.saturating_add(1);
+        let irev = log.cursor;
+        let prev = log.items.get(&ikey).cloned().unwrap_or_default();
+        log.items.insert(
+            ikey,
+            ItemMeta {
+                rev: irev,
+                digest: format!("{}:resolved:{now_ms}", prev.digest),
+                edit_hlc: Some(crate::sync_clock::Hlc::from(&hlc)),
+                vv: Some(vv),
+                resolution_for: Some(conflict_id.to_string()),
+                ..ItemMeta::default()
+            },
+        );
+    }
+    let _ = write_item_log(config_dir, &log);
+}
+
+/// Count unpushed item-log entries eligible for `peer_id` after `since_items`.
+pub fn count_pending_items_for(config_dir: &Path, peer_id: &str, since_items: u64) -> usize {
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let now_ms = crate::now_ms();
+    let device_id = mesh_collections::local_hub_device_id(config_dir).unwrap_or_default();
+    let Ok((log, _)) = refresh_items(config_dir, &device_id, now_ms) else {
+        return 0;
+    };
+    let peer = if peer_id.trim().is_empty() {
+        None
+    } else {
+        Some(peer_id.trim())
+    };
+    log.items
+        .iter()
+        .filter(|(key, meta)| {
+            if meta.rev <= since_items || skip_echo(meta, peer) {
+                return false;
+            }
+            if let Some(sid) = excluded_session_for_key(key) {
+                if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
+                    return false;
+                }
+            }
+            match ItemKind::parse(key) {
+                Some((ItemKind::Skill, _)) => settings.categories.skills,
+                Some((ItemKind::Pref, name)) => {
+                    if name == "personalLocations" {
+                        settings.categories.saved_locations
+                    } else {
+                        settings.categories.preferences
+                    }
+                }
+                Some((ItemKind::Chat | ItemKind::ChatMsg | ItemKind::ChatState, _)) => {
+                    settings.categories.chats
+                }
+                Some((ItemKind::Attachment, _)) => {
+                    settings.categories.chats && settings.categories.attachments
+                }
+                Some((ItemKind::EditableDoc, rest)) => {
+                    let kind = rest.split_once('/').map(|(k, _)| k).unwrap_or("memory_doc");
+                    settings.categories.is_enabled(editable_doc_category(kind))
+                }
+                Some((ItemKind::MemoryDoc, _)) => settings.categories.memory,
+                Some((ItemKind::ConflictCopy, _)) => true,
+                Some((
+                    kind @ (ItemKind::WorkCard
+                    | ItemKind::OpenLoop
+                    | ItemKind::ChatPin
+                    | ItemKind::NotificationState
+                    | ItemKind::PrintLab
+                    | ItemKind::LearningBelief
+                    | ItemKind::LearningHabit
+                    | ItemKind::Routine
+                    | ItemKind::Automation),
+                    _,
+                )) => {
+                    let token = kind.prefix().trim_end_matches(':');
+                    mesh_collections::category_for_kind_token(token)
+                        .map(|c| mesh_collections::category_enabled(config_dir, c))
+                        .unwrap_or(false)
+                }
+                None => false,
+            }
+        })
+        .count()
+}
+
+fn mark_from_peer(log: &mut ItemLog, key: &str, peer: &str) {
+    if peer.is_empty() {
+        return;
+    }
+    if let Some(meta) = log.items.get_mut(key) {
+        meta.origin_node = Some(peer.to_string());
+        meta.held_by.insert(peer.to_string());
+    }
+}
+
+fn mark_held_by(log: &mut ItemLog, key: &str, peer: &str) {
+    if peer.is_empty() {
+        return;
+    }
+    if let Some(meta) = log.items.get_mut(key) {
+        meta.held_by.insert(peer.to_string());
+    }
+}
+
+fn mark_page_held_by(config_dir: &Path, page: &SyncPage, peer: &str) {
+    if peer.is_empty() {
+        return;
+    }
+    let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut log) = read_item_log(config_dir) else {
+        return;
+    };
+    let mut dirty = false;
+    for rec in &page.delta.skills {
+        mark_held_by(&mut log, &ItemKind::Skill.key(&rec.name), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.prefs {
+        mark_held_by(&mut log, &ItemKind::Pref.key(&rec.key), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.chats {
+        mark_held_by(&mut log, &ItemKind::Chat.key(&rec.id), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.chat_states {
+        mark_held_by(&mut log, &ItemKind::ChatState.key(&rec.id), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.attachments {
+        mark_held_by(&mut log, &attach_key(&rec.session_id, &rec.name), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.editable_items {
+        mark_held_by(&mut log, &editable_doc_key(&rec.kind, &rec.item_id), peer);
+        dirty = true;
+    }
+    for rec in &page.delta.conflict_copies {
+        mark_held_by(
+            &mut log,
+            &ItemKind::ConflictCopy.key(&rec.conflict_id),
+            peer,
+        );
+        dirty = true;
+    }
+    for rec in &page.delta.collections {
+        mark_held_by(&mut log, &format!("{}:{}", rec.kind, rec.id), peer);
+        dirty = true;
+    }
+    if dirty {
+        let _ = write_item_log(config_dir, &log);
+    }
+}
+
+fn skip_echo(meta: &ItemMeta, for_peer: Option<&str>) -> bool {
+    for_peer.is_some_and(|p| meta.held_by.contains(p))
 }
 
 /// Session id for a chat / chat-msg / attachment item-log key, if any.
 fn excluded_session_for_key(key: &str) -> Option<&str> {
     match ItemKind::parse(key) {
         Some((ItemKind::Chat, id)) => Some(id),
+        Some((ItemKind::ChatPin, id)) => Some(id),
         Some((ItemKind::ChatMsg, rest)) => rest.split_once('/').map(|(sid, _)| sid),
         Some((ItemKind::Attachment, rel)) => rel.split_once('/').map(|(sid, _)| sid),
         _ => None,
+    }
+}
+
+fn scan_editable_docs(config_dir: &Path, now_ms: u64) -> BTreeMap<String, EditableItemRecord> {
+    let mut out = BTreeMap::new();
+    // memory/SOUL.md and memory/USER.md
+    for name in ["SOUL.md", "USER.md"] {
+        let p = config_dir.join("memory").join(name);
+        if let Ok(body) = fs::read_to_string(&p) {
+            let hash = crate::sync_conflicts::body_hash(&body);
+            let mtime = file_mtime_ms(&p);
+            out.insert(
+                editable_doc_key("memory_doc", name),
+                EditableItemRecord {
+                    kind: "memory_doc".into(),
+                    item_id: name.into(),
+                    title: name.into(),
+                    body,
+                    content_hash: hash,
+                    updated_ms: if mtime > 0 { mtime } else { now_ms },
+                    hlc: None,
+                    vv: None,
+                    resolution_for: None,
+                    deleted: false,
+                    deleted_at_ms: 0,
+                },
+            );
+        }
+    }
+    // workboard.json cards
+    let wb_path = config_dir.join("workboard.json");
+    if let Ok(raw) = fs::read_to_string(&wb_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(items) = val.get("items").and_then(|v| v.as_array())
+    {
+        for card in items {
+            let Some(id) = card
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let title = card
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let updated_ms = card
+                .get("updatedAt")
+                .or_else(|| card.get("createdAt"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| file_mtime_ms(&wb_path).max(1));
+            let body = serde_json::to_string_pretty(card).unwrap_or_default();
+            let hash = crate::sync_conflicts::body_hash(&body);
+            out.insert(
+                editable_doc_key("workboard_card", id),
+                EditableItemRecord {
+                    kind: "workboard_card".into(),
+                    item_id: id.into(),
+                    title,
+                    body,
+                    content_hash: hash,
+                    updated_ms,
+                    hlc: None,
+                    vv: None,
+                    resolution_for: None,
+                    deleted: false,
+                    deleted_at_ms: 0,
+                },
+            );
+        }
+    }
+    // routines/<name>/routine.json
+    let rdir = crate::routine::routines_dir(config_dir);
+    if let Ok(entries) = fs::read_dir(&rdir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || !entry.path().is_dir() {
+                continue;
+            }
+            let rpath = entry.path().join(crate::routine::FILE);
+            if let Ok(body) = fs::read_to_string(&rpath) {
+                let hash = crate::sync_conflicts::body_hash(&body);
+                let mtime = file_mtime_ms(&rpath);
+                out.insert(
+                    editable_doc_key("routine", &name),
+                    EditableItemRecord {
+                        kind: "routine".into(),
+                        item_id: name.clone(),
+                        title: name,
+                        body,
+                        content_hash: hash,
+                        updated_ms: if mtime > 0 { mtime } else { now_ms },
+                        hlc: None,
+                        vv: None,
+                        resolution_for: None,
+                        deleted: false,
+                        deleted_at_ms: 0,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+fn write_editable_doc(config_dir: &Path, rec: &EditableItemRecord) -> Result<(), String> {
+    match rec.kind.as_str() {
+        "memory_doc" => {
+            if !matches!(rec.item_id.as_str(), "SOUL.md" | "USER.md") {
+                return Ok(());
+            }
+            let dir = config_dir.join("memory");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            crate::work_file::write_private_atomic(&dir.join(&rec.item_id), rec.body.as_bytes())
+        }
+        "workboard_card" => {
+            if rec.item_id.trim().is_empty() || rec.item_id.contains(['/', '\\', '\0']) {
+                return Ok(());
+            }
+            let path = config_dir.join("workboard.json");
+            let mut doc: serde_json::Value = fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| serde_json::json!({ "items": [] }));
+            let card: serde_json::Value =
+                serde_json::from_str(&rec.body).map_err(|e| format!("workboard card: {e}"))?;
+            let list = doc
+                .as_object_mut()
+                .ok_or_else(|| "workboard.json must be an object".to_string())?
+                .entry("items")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .ok_or_else(|| "workboard.json items must be an array".to_string())?;
+            if let Some(slot) = list
+                .iter_mut()
+                .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(rec.item_id.as_str()))
+            {
+                *slot = card;
+            } else {
+                list.push(card);
+            }
+            let text = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+            crate::work_file::write_private_atomic(&path, &text)
+        }
+        "routine" => {
+            if rec.item_id.trim().is_empty()
+                || rec.item_id.starts_with('.')
+                || rec.item_id.contains(['/', '\\', '\0'])
+                || rec.item_id.contains("..")
+            {
+                return Ok(());
+            }
+            let dir = crate::routine::routines_dir(config_dir).join(&rec.item_id);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            crate::work_file::write_private_atomic(
+                &dir.join(crate::routine::FILE),
+                rec.body.as_bytes(),
+            )
+        }
+        _ => Ok(()),
     }
 }
 
@@ -307,10 +885,6 @@ pub fn tombstone_memory_doc_and_log(
     Ok(())
 }
 
-/// Scan skills, safe prefs, chats, safe attachments, and memory docs, bump the
-/// item log for every change, and return the log with the live bodies.
-///
-/// Lock order: [`crate::chat_sync_policy`] gate (inside `load_policy`), then
 /// [`ITEM_LOG_LOCK`]. Never hold the policy gate across network I/O.
 fn refresh_items(
     config_dir: &Path,
@@ -318,6 +892,8 @@ fn refresh_items(
     now_ms: u64,
 ) -> Result<(ItemLog, LiveItems), String> {
     let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    let node_id = crate::sync_clock::local_vv_node_id(config_dir, "");
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut log = read_item_log(config_dir)?;
     let skills_dir = skills_dir(config_dir);
@@ -327,32 +903,77 @@ fn refresh_items(
         chats: BTreeMap::new(),
         chat_msgs: BTreeMap::new(),
         attachments: BTreeMap::new(),
+        chat_states: BTreeMap::new(),
+        gone_prefs: BTreeMap::new(),
+        editable_docs: BTreeMap::new(),
+        conflict_copies: BTreeMap::new(),
+        collections: BTreeMap::new(),
         memory_docs: BTreeMap::new(),
     };
-    for rec in crate::skill::export_sync_skills(&skills_dir) {
-        live.skills.insert(ItemKind::Skill.key(&rec.name), rec);
+    if settings.categories.skills {
+        for rec in crate::skill::export_sync_skills(&skills_dir) {
+            live.skills.insert(ItemKind::Skill.key(&rec.name), rec);
+        }
     }
-    for entry in crate::app_json::export_safe_app_prefs(config_dir, now_ms)? {
-        live.prefs.insert(ItemKind::Pref.key(&entry.key), entry);
+    if settings.categories.preferences || settings.categories.saved_locations {
+        // Scan without stamping: sync_with_peer refreshes before pull/apply, and a
+        // fresh local HLC would beat an equal-time inbound edit. Wire export stamps
+        // via `export_safe_app_prefs` inside `export_page_for` when building a page.
+        for entry in crate::app_json::scan_safe_app_prefs(config_dir, now_ms)? {
+            live.prefs.insert(ItemKind::Pref.key(&entry.key), entry);
+        }
+        for gone in crate::app_json::export_gone_prefs(config_dir) {
+            live.gone_prefs.insert(format!("gone:{}", gone.key), gone);
+        }
     }
-    for (name, rec) in mesh_docs::scan_live_memory_docs(config_dir, device_id, now_ms)? {
-        live.memory_docs.insert(ItemKind::MemoryDoc.key(&name), rec);
+    if settings.categories.chats {
+        for rec in crate::chat_state::export_chat_states(config_dir, now_ms, &node_id) {
+            live.chat_states
+                .insert(ItemKind::ChatState.key(&rec.id), rec);
+        }
     }
-    // Excluded chats stay in `present_*` so stopping sync never tombstones them.
-    // Corrupt policy pauses chat/attachment export while memory/skills/prefs continue.
+    // Excluded or disabled-category chats stay in `present_*` so stopping sync
+    // never tombstones peers. Corrupt policy pauses chat/attachment export while
+    // memory/skills/prefs continue.
     let (mut present_chats, parsed_chats) = mesh_chat::scan_live_chats(config_dir);
     for id in policy.retained_excluded_ids() {
         present_chats.insert(id);
     }
-    if !policy.chats_paused() {
-        for (id, chat) in parsed_chats {
+    if !settings.categories.chats {
+        for key in log.items.keys() {
+            if let Some((ItemKind::Chat, id)) = ItemKind::parse(key) {
+                present_chats.insert(id.to_string());
+            }
+        }
+    }
+    if settings.categories.chats && !policy.chats_paused() {
+        for (id, mut chat) in parsed_chats {
             if crate::chat_sync_policy::chat_sync_allowed(&policy, &id) {
+                // Digests and outbound pages must match the wire form so
+                // secrets/paths never leave and peers do not re-pull forever.
+                let aliases =
+                    mesh_chat::repair_provable_partial_duplicates(&mut chat, config_dir);
+                if !aliases.is_empty() {
+                    let _ = mesh_chat::record_sync_aliases(config_dir, &id, &aliases);
+                }
+                let path = mesh_chat::session_path(config_dir, &id);
+                let wire_header = mesh_chat::export_wire_header(&chat, config_dir);
+                let (wire_messages, _deferred) =
+                    mesh_chat::exportable_wire_messages(&chat, &path, config_dir);
+                let max_wire_ts = wire_messages.iter().map(|m| m.ts_ms).max().unwrap_or(0);
+                chat.header = wire_header;
+                chat.messages = wire_messages;
+                chat.updated_ms = chat
+                    .header
+                    .created
+                    .max(chat.header.title_updated_ms)
+                    .max(max_wire_ts);
                 live.chats.insert(ItemKind::Chat.key(&id), chat);
             } else {
                 let _ = mesh_chat::remove_pending_for_session(config_dir, &id);
             }
         }
-    } else {
+    } else if policy.chats_paused() {
         for id in present_chats.iter() {
             let _ = mesh_chat::remove_pending_for_session(config_dir, id);
         }
@@ -361,17 +982,19 @@ fn refresh_items(
     for rel in safe_attaches.keys() {
         present_attaches.insert(rel.clone());
     }
-    // Keep excluded attachment keys present so they are never tombstoned.
+    // Keep excluded or disabled-category attachment keys present so they are never tombstoned.
     for key in log.items.keys() {
         if let Some((ItemKind::Attachment, rel)) = ItemKind::parse(key) {
-            if let Some((sid, _)) = rel.split_once('/') {
+            if !settings.categories.attachments || !settings.categories.chats {
+                present_attaches.insert(rel.to_string());
+            } else if let Some((sid, _)) = rel.split_once('/') {
                 if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
                     present_attaches.insert(rel.to_string());
                 }
             }
         }
     }
-    if !policy.chats_paused() {
+    if settings.categories.chats && settings.categories.attachments && !policy.chats_paused() {
         for (rel, rec) in safe_attaches {
             if crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.session_id) {
                 live.attachments
@@ -379,123 +1002,226 @@ fn refresh_items(
             }
         }
     }
+    for (k, rec) in scan_editable_docs(config_dir, now_ms) {
+        if settings
+            .categories
+            .is_enabled(editable_doc_category(&rec.kind))
+        {
+            live.editable_docs.insert(k, rec);
+        }
+    }
+    if settings.categories.memory {
+        for (name, rec) in mesh_docs::scan_live_memory_docs(config_dir, device_id, now_ms)? {
+            live.memory_docs.insert(ItemKind::MemoryDoc.key(&name), rec);
+        }
+    }
+    for copy in crate::sync_conflicts::list_all_conflicts(config_dir) {
+        live.conflict_copies
+            .insert(ItemKind::ConflictCopy.key(&copy.conflict_id), copy);
+    }
 
     let mut dirty = false;
     for (key, rec) in &live.skills {
         let enabled: &[u8] = if rec.enabled { b"on" } else { b"off" };
-        dirty |= bump_item(
+        let helpers = rec
+            .helpers
+            .as_ref()
+            .map(|hs| {
+                hs.iter()
+                    .map(|h| format!("{}:{}:{}", h.rel_path, h.size, h.sha256))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        dirty |= bump_item_for(
             &mut log,
             key,
-            digest(&[rec.skill_md.as_bytes(), enabled]),
+            digest(&[rec.skill_md.as_bytes(), enabled, helpers.as_bytes()]),
             None,
+            &node_id,
         );
     }
     for (key, entry) in &live.prefs {
         let value = serde_json::to_vec(&entry.value).unwrap_or_default();
-        dirty |= bump_item(&mut log, key, digest(&[&value]), None);
-    }
-    for (key, rec) in &live.memory_docs {
-        let gone = rec.deleted.then_some(rec.deleted_at_ms);
-        dirty |= bump_item(&mut log, key, memory_doc_digest(rec), gone);
+        dirty |= bump_item_for(&mut log, key, digest(&[&value]), None, &node_id);
     }
     for (key, chat) in &live.chats {
-        dirty |= bump_item(&mut log, key, mesh_chat::header_digest(&chat.header), None);
+        dirty |= bump_item_for(
+            &mut log,
+            key,
+            mesh_chat::header_digest(&chat.header),
+            None,
+            &node_id,
+        );
         for msg in &chat.messages {
             let mkey = chat_msg_key(&chat.header.id, &msg.id);
-            dirty |= bump_item(&mut log, &mkey, mesh_chat::message_digest(msg), None);
+            dirty |= bump_item_for(
+                &mut log,
+                &mkey,
+                mesh_chat::message_digest(msg),
+                None,
+                &node_id,
+            );
             live.chat_msgs
                 .insert(mkey, (chat.header.id.clone(), msg.clone()));
         }
     }
     for (key, rec) in &live.attachments {
-        dirty |= bump_item(
+        dirty |= bump_item_for(
             &mut log,
             key,
             mesh_chat::attachment_digest(&rec.sha256, rec.size),
             None,
+            &node_id,
         );
     }
-    // One-time re-export after a chat is re-enabled: bump header, messages, and
-    // attachments exactly once per resume generation so missed changes leave.
-    dirty |= apply_resume_bumps(&mut log, &live, &policy);
-    // A skill whose folder is gone (deleted, or archived by the curator) gets a
-    // tombstone. One that only stopped exporting (quarantined, unsafe, too big)
-    // keeps its last entry, so a local problem never deletes it on peers.
-    let present = present_skill_keys(&skills_dir);
-    let gone_skills: Vec<String> = log
-        .items
-        .iter()
-        .filter(|(key, meta)| meta.gone_at_ms.is_none() && !live.skills.contains_key(*key))
-        .filter_map(|(key, _)| match ItemKind::parse(key) {
-            Some((ItemKind::Skill, name)) if !present.contains(name) => Some(key.clone()),
-            _ => None,
-        })
-        .collect();
-    for key in gone_skills {
-        dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
+    for (key, rec) in &live.chat_states {
+        let body = format!("{}:{}:{}", rec.state, rec.archived_at_ms, rec.deleted_at_ms);
+        dirty |= bump_item_for(&mut log, key, digest(&[body.as_bytes()]), None, &node_id);
     }
-    // A chat whose `.jsonl` file is gone gets a tombstone; unreadable files and
-    // excluded/opted-out chats stay in `present_chats` so they are never
-    // falsely deleted. Permanently deleted opted-out chats keep their
-    // exclusion marker and never emit a deletion tombstone.
-    let gone_chats: Vec<String> = log
-        .items
-        .iter()
-        .filter(|(_, meta)| meta.gone_at_ms.is_none())
-        .filter_map(|(key, _)| match ItemKind::parse(key) {
-            Some((ItemKind::Chat, id)) if !present_chats.contains(id) => {
-                if !crate::chat_sync_policy::chat_sync_allowed(&policy, id) {
-                    None
-                } else {
-                    Some(id.to_string())
-                }
-            }
-            _ => None,
-        })
-        .collect();
-    for id in gone_chats {
-        dirty |= bump_item(
+    for (key, gone) in &live.gone_prefs {
+        dirty |= bump_item_for(
             &mut log,
-            &ItemKind::Chat.key(&id),
-            String::new(),
-            Some(now_ms),
+            &ItemKind::Pref.key(&gone.key),
+            digest(&[b"gone", gone.key.as_bytes()]),
+            Some(gone.updated_ms),
+            &node_id,
         );
-        let msg_prefix = format!("{}{id}/", ItemKind::ChatMsg.prefix());
-        let old_len = log.items.len();
-        log.items.retain(|k, _| !k.starts_with(&msg_prefix));
-        dirty |= log.items.len() != old_len;
-        let _ = mesh_chat::remove_pending_for_session(config_dir, &id);
-        let attach_prefix = format!("{}{id}/", ItemKind::Attachment.prefix());
-        let live_attaches: Vec<String> = log
+        let _ = key;
+    }
+    for (key, rec) in &live.editable_docs {
+        dirty |= bump_item_for(&mut log, key, rec.content_hash.clone(), None, &node_id);
+    }
+    for (key, rec) in &live.memory_docs {
+        let gone = rec.deleted.then_some(rec.deleted_at_ms);
+        dirty |= bump_item_for(&mut log, key, memory_doc_digest(rec), gone, &node_id);
+    }
+    live.collections = mesh_collections::scan_live_collections(config_dir, device_id, now_ms);
+    for (key, rec) in &live.collections {
+        dirty |= bump_item_for(
+            &mut log,
+            key,
+            mesh_collections::collection_digest(rec),
+            None,
+            &node_id,
+        );
+    }
+    for (key, copy) in &live.conflict_copies {
+        let flag = if copy.resolved { "resolved" } else { "open" };
+        let res_ts = copy.resolved_hlc.as_ref().map_or(0, |h| h.physical_ms);
+        dirty |= bump_item_for(
+            &mut log,
+            key,
+            digest(&[
+                copy.conflict_id.as_bytes(),
+                flag.as_bytes(),
+                copy.other_hash.as_bytes(),
+                &res_ts.to_le_bytes(),
+            ]),
+            None,
+            &node_id,
+        );
+    }
+    // One-time re-export after a chat or category is re-enabled.
+    dirty |= apply_resume_bumps(&mut log, &live, &policy, &settings);
+    // Disabled categories never emit tombstones.
+    if settings.categories.skills {
+        let present = present_skill_keys(&skills_dir);
+        let gone_skills: Vec<String> = log
             .items
             .iter()
-            .filter(|(k, m)| k.starts_with(&attach_prefix) && m.gone_at_ms.is_none())
-            .map(|(k, _)| k.clone())
+            .filter(|(key, meta)| meta.gone_at_ms.is_none() && !live.skills.contains_key(*key))
+            .filter_map(|(key, _)| match ItemKind::parse(key) {
+                Some((ItemKind::Skill, name)) if !present.contains(name) => Some(key.clone()),
+                _ => None,
+            })
             .collect();
-        for akey in live_attaches {
-            dirty |= bump_item(&mut log, &akey, String::new(), Some(now_ms));
+        for key in gone_skills {
+            dirty |= bump_item_for(&mut log, &key, String::new(), Some(now_ms), &node_id);
         }
     }
-    // An attachment whose file is gone gets a tombstone; skipped secret/oversized
-    // files and excluded-chat attachments stay in `present_attaches`.
-    let gone_attaches: Vec<(String, String, String)> = log
+    if settings.categories.chats {
+        let gone_chats: Vec<String> = log
+            .items
+            .iter()
+            .filter(|(_, meta)| meta.gone_at_ms.is_none())
+            .filter_map(|(key, _)| match ItemKind::parse(key) {
+                Some((ItemKind::Chat, id)) if !present_chats.contains(id) => {
+                    if !crate::chat_sync_policy::chat_sync_allowed(&policy, id) {
+                        None
+                    } else {
+                        Some(id.to_string())
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        for id in gone_chats {
+            dirty |= bump_item_for(
+                &mut log,
+                &ItemKind::Chat.key(&id),
+                String::new(),
+                Some(now_ms),
+                &node_id,
+            );
+            let msg_prefix = format!("{}{id}/", ItemKind::ChatMsg.prefix());
+            let old_len = log.items.len();
+            log.items.retain(|k, _| !k.starts_with(&msg_prefix));
+            dirty |= log.items.len() != old_len;
+            let _ = mesh_chat::remove_pending_for_session(config_dir, &id);
+            let attach_prefix = format!("{}{id}/", ItemKind::Attachment.prefix());
+            let live_attaches: Vec<String> = log
+                .items
+                .iter()
+                .filter(|(k, m)| k.starts_with(&attach_prefix) && m.gone_at_ms.is_none())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for akey in live_attaches {
+                dirty |= bump_item_for(&mut log, &akey, String::new(), Some(now_ms), &node_id);
+            }
+        }
+    }
+    if settings.categories.chats && settings.categories.attachments {
+        let gone_attaches: Vec<(String, String, String)> = log
+            .items
+            .iter()
+            .filter(|(_, meta)| meta.gone_at_ms.is_none())
+            .filter_map(|(key, _)| match ItemKind::parse(key) {
+                Some((ItemKind::Attachment, rel)) if !present_attaches.contains(rel) => {
+                    let (sid, name) = rel.split_once('/')?;
+                    if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
+                        return None;
+                    }
+                    Some((key.clone(), sid.to_string(), name.to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (key, sid, name) in gone_attaches {
+            dirty |= bump_item_for(&mut log, &key, String::new(), Some(now_ms), &node_id);
+            let _ = mesh_chat::remove_pending_attachment(config_dir, &sid, &name);
+        }
+    }
+
+    let log_keys: std::collections::BTreeSet<String> = log.items.keys().cloned().collect();
+    let retained = mesh_collections::retained_present_keys(config_dir, &log_keys);
+    let gone_collections: Vec<String> = log
         .items
         .iter()
         .filter(|(_, meta)| meta.gone_at_ms.is_none())
         .filter_map(|(key, _)| match ItemKind::parse(key) {
-            Some((ItemKind::Attachment, rel)) if !present_attaches.contains(rel) => {
-                let (sid, name) = rel.split_once('/')?;
-                if !crate::chat_sync_policy::chat_sync_allowed(&policy, sid) {
-                    return None;
+            Some((kind, _)) if kind.is_collection() => {
+                if live.collections.contains_key(key) || retained.contains(key) {
+                    None
+                } else {
+                    Some(key.clone())
                 }
-                Some((key.clone(), sid.to_string(), name.to_string()))
             }
             _ => None,
         })
         .collect();
-    for (key, sid, name) in gone_attaches {
+    for key in gone_collections {
         dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
-        let _ = mesh_chat::remove_pending_attachment(config_dir, &sid, &name);
     }
     if dirty {
         write_item_log(config_dir, &log)?;
@@ -503,11 +1229,12 @@ fn refresh_items(
     Ok((log, live))
 }
 
-/// Force a one-time revision bump for chats that were just re-enabled.
+/// Force a one-time revision bump for chats or categories that were just re-enabled.
 fn apply_resume_bumps(
     log: &mut ItemLog,
     live: &LiveItems,
     policy: &crate::chat_sync_policy::ChatSyncPolicy,
+    settings: &crate::sync_settings::SyncSettings,
 ) -> bool {
     let mut dirty = false;
     let mut chats_to_bump: Vec<String> = Vec::new();
@@ -541,6 +1268,7 @@ fn apply_resume_bumps(
                     rev,
                     digest: mesh_chat::header_digest(&chat.header),
                     gone_at_ms: None,
+                    ..ItemMeta::default()
                 },
             );
             for msg in &chat.messages {
@@ -553,6 +1281,7 @@ fn apply_resume_bumps(
                         rev,
                         digest: mesh_chat::message_digest(msg),
                         gone_at_ms: None,
+                        ..ItemMeta::default()
                     },
                 );
             }
@@ -573,6 +1302,7 @@ fn apply_resume_bumps(
                             rev,
                             digest: mesh_chat::attachment_digest(&rec.sha256, rec.size),
                             gone_at_ms: None,
+                            ..ItemMeta::default()
                         },
                     );
                 }
@@ -583,6 +1313,53 @@ fn apply_resume_bumps(
     }
     if policy.sync_resume_generation > log.applied_sync_resume_generation {
         log.applied_sync_resume_generation = policy.sync_resume_generation;
+        dirty = true;
+    }
+    for (cat_key, &cat_gen) in &settings.category_resume_generations {
+        let applied = log
+            .applied_category_resume_generations
+            .get(cat_key)
+            .copied()
+            .unwrap_or(0);
+        if cat_gen <= applied {
+            continue;
+        }
+        let matching_keys: Vec<String> = log
+            .items
+            .iter()
+            .filter(|(k, m)| {
+                m.gone_at_ms.is_none()
+                    && match ItemKind::parse(k) {
+                        Some((ItemKind::Skill, _)) => cat_key == "skills",
+                        Some((ItemKind::Pref, name)) => {
+                            if name == "personalLocations" {
+                                cat_key == "savedLocations"
+                            } else {
+                                cat_key == "preferences"
+                            }
+                        }
+                        Some((ItemKind::Chat | ItemKind::ChatMsg | ItemKind::ChatState, _)) => {
+                            cat_key == "chats"
+                        }
+                        Some((ItemKind::Attachment, _)) => cat_key == "attachments",
+                        Some((ItemKind::EditableDoc, rest)) => {
+                            let kind = rest.split_once('/').map(|(d, _)| d).unwrap_or("memory_doc");
+                            editable_doc_category(kind).key() == cat_key
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching_keys {
+            if let Some(meta) = log.items.get_mut(&key) {
+                log.cursor = log.cursor.saturating_add(1);
+                meta.rev = log.cursor;
+                meta.held_by.clear();
+            }
+        }
+        log.applied_category_resume_generations
+            .insert(cat_key.clone(), cat_gen);
         dirty = true;
     }
     dirty
@@ -632,43 +1409,141 @@ pub fn export_page(
     now_ms: u64,
     max_bytes: usize,
 ) -> Result<SyncPage, MeshError> {
-    export_page_with_caps(
+    export_page_for(
         store,
         config_dir,
         since,
         device_id,
         now_ms,
         max_bytes,
-        PeerCapabilities::local(),
-        false,
+        None,
+        &SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+            attachment_max_bytes: Some(crate::sync_settings::effective_attachment_max_bytes(
+                config_dir,
+            )),
+        },
     )
 }
 
-/// Export a page filtered by negotiated [`PeerCapabilities`]. When
-/// `include_memory_docs_baseline` is true and `caps.memory_docs` is enabled,
-/// existing `SOUL.md` / `USER.md` records are included even when their item-log
-/// revision is not newer than `since.items` (peer just upgraded).
-#[allow(clippy::too_many_arguments)]
-pub fn export_page_with_caps(
+/// Export a page for one peer, skipping echoes and honoring receiver caps.
+pub fn export_page_for(
     store: &AmrStore,
     config_dir: &Path,
     since: SyncCursor,
     device_id: &str,
     now_ms: u64,
     max_bytes: usize,
-    caps: PeerCapabilities,
-    include_memory_docs_baseline: bool,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
 ) -> Result<SyncPage, MeshError> {
-    export_page_in(
+    export_page_for_peer(
         store,
         config_dir,
         since,
         device_id,
         now_ms,
         max_bytes,
-        false,
+        for_peer,
         caps,
+        PeerCapabilities::default(),
+        false,
+    )
+}
+
+/// Like [`export_page_for`], with mesh peer capability tokens (e.g. memory docs)
+/// and an optional one-shot baseline of SOUL.md/USER.md for a newly capable peer.
+pub fn export_page_for_peer(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+    peer_caps: PeerCapabilities,
+    include_memory_docs_baseline: bool,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        None,
+        device_id,
+        now_ms,
+        max_bytes,
+        false,
+        for_peer,
+        caps,
+        peer_caps,
         include_memory_docs_baseline,
+        true,
+    )
+}
+
+/// Like [`export_page_for`], but validates the requester's expected `logId`s and
+/// cursors against this device's current logs. On mismatch or cursor ahead of
+/// this device, returns [`MeshError::ResetRequired`].
+///
+/// `for_peer` and `caps` must be the same values [`export_page_for`] would get:
+/// echo suppression, held-by marks, expired-snapshot peer state, and
+/// personal-locations gating all key off them.
+pub fn export_page_with_expected(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    expected: Option<&SyncLogIds>,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_with_expected_peer(
+        store,
+        config_dir,
+        since,
+        expected,
+        device_id,
+        now_ms,
+        max_bytes,
+        for_peer,
+        caps,
+        PeerCapabilities::default(),
+        false,
+    )
+}
+
+/// Like [`export_page_with_expected`], with mesh peer capability tokens.
+pub fn export_page_with_expected_peer(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    expected: Option<&SyncLogIds>,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+    peer_caps: PeerCapabilities,
+    include_memory_docs_baseline: bool,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        expected,
+        device_id,
+        now_ms,
+        max_bytes,
+        false,
+        for_peer,
+        caps,
+        peer_caps,
+        include_memory_docs_baseline,
+        true,
     )
 }
 
@@ -694,12 +1569,150 @@ pub fn export_legacy_page(
         now_ms,
         LEGACY_PAGE_BYTES,
         true,
-        PeerCapabilities::default(),
-        false,
+        None,
+        &SyncCaps::default(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// True when `since_items` matches a live item-log rev (a cursor we issued on
+/// an earlier snapshot page), so pagination must continue instead of resetting.
+fn snapshot_cursor_continues(config_dir: &Path, since_items: u64) -> bool {
+    if since_items == 0 {
+        return true;
+    }
+    read_item_log(config_dir)
+        .ok()
+        .is_some_and(|log| log.items.values().any(|m| m.rev == since_items))
+}
+
+fn peer_state_key(peer: Option<&str>) -> String {
+    peer.filter(|s| !s.is_empty()).unwrap_or("").to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredExportState {
+    /// Peer id → snapshot export still has pages left.
+    #[serde(default)]
+    peers: BTreeMap<String, bool>,
+}
+
+fn read_expired_export(config_dir: &Path) -> ExpiredExportState {
+    fs::read_to_string(config_dir.join(EXPIRED_EXPORT_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_expired_export(config_dir: &Path, state: &ExpiredExportState) {
+    let path = config_dir.join(EXPIRED_EXPORT_FILE);
+    if state.peers.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = fs::write(&path, bytes);
+    }
+}
+
+fn snapshot_export_active(config_dir: &Path, peer: Option<&str>) -> bool {
+    let key = peer_state_key(peer);
+    read_expired_export(config_dir)
+        .peers
+        .get(&key)
+        .copied()
+        .unwrap_or(false)
+}
+
+fn set_snapshot_export_active(config_dir: &Path, peer: Option<&str>, active: bool) {
+    let key = peer_state_key(peer);
+    let mut state = read_expired_export(config_dir);
+    if active {
+        state.peers.insert(key, true);
+    } else {
+        state.peers.remove(&key);
+    }
+    write_expired_export(config_dir, &state);
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredImportPeer {
+    #[serde(default)]
+    skills: BTreeSet<String>,
+    #[serde(default)]
+    chats: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredImportState {
+    #[serde(default)]
+    peers: BTreeMap<String, ExpiredImportPeer>,
+}
+
+fn read_expired_import(config_dir: &Path) -> ExpiredImportState {
+    fs::read_to_string(config_dir.join(EXPIRED_IMPORT_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_expired_import(config_dir: &Path, state: &ExpiredImportState) {
+    let path = config_dir.join(EXPIRED_IMPORT_FILE);
+    if state.peers.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = fs::write(&path, bytes);
+    }
+}
+
+fn clear_expired_import(config_dir: &Path, peer_id: &str) {
+    let key = peer_state_key(Some(peer_id));
+    let mut state = read_expired_import(config_dir);
+    state.peers.remove(&key);
+    write_expired_import(config_dir, &state);
+}
+
+/// Merge one `cursor_expired` page into the durable seen-set for `peer_id`.
+/// When `more` is false, reconcile against the full accumulated set and clear
+/// progress. A non-expired page abandons in-progress state without deleting.
+///
+/// Used by [`sync_with_peer`], single-page [`apply_page`], and the hub push path.
+pub fn finish_expired_snapshot_page(
+    config_dir: &Path,
+    peer_id: &str,
+    delta: &AmrDelta,
+    more: bool,
+    now_ms: u64,
+    report: &mut ApplyReport,
+) -> Result<(), MeshError> {
+    let key = peer_state_key(Some(peer_id));
+    if !delta.cursor_expired {
+        clear_expired_import(config_dir, peer_id);
+        return Ok(());
+    }
+    let mut state = read_expired_import(config_dir);
+    let entry = state.peers.entry(key.clone()).or_default();
+    for rec in &delta.skills {
+        entry.skills.insert(rec.name.clone());
+    }
+    for rec in &delta.chats {
+        entry.chats.insert(rec.id.clone());
+    }
+    if more {
+        write_expired_import(config_dir, &state);
+        return Ok(());
+    }
+    let skills = entry.skills.clone();
+    let chats = entry.chats.clone();
+    state.peers.remove(&key);
+    write_expired_import(config_dir, &state);
+    reconcile_expired_snapshot(config_dir, &skills, &chats, peer_id, now_ms, report)
+}
+
 fn export_page_in(
     store: &AmrStore,
     config_dir: &Path,
@@ -708,13 +1721,201 @@ fn export_page_in(
     now_ms: u64,
     max_bytes: usize,
     newest_first: bool,
-    caps: PeerCapabilities,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        None,
+        device_id,
+        now_ms,
+        max_bytes,
+        newest_first,
+        for_peer,
+        caps,
+        PeerCapabilities::default(),
+        false,
+        true,
+    )
+}
+
+/// Snapshot page body: same as [`export_page_in`] but never re-enters the
+/// `cursor_expired` restart gate (used for paginated expired snapshots).
+fn export_page_snapshot(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        None,
+        device_id,
+        now_ms,
+        max_bytes,
+        newest_first,
+        None,
+        caps,
+        PeerCapabilities::default(),
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_page_in_gated(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    expected: Option<&SyncLogIds>,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+    peer_caps: PeerCapabilities,
     include_memory_docs_baseline: bool,
+    check_expired: bool,
 ) -> Result<SyncPage, MeshError> {
     let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
-    let (mut delta, amr_more) = store
-        .export_delta_page_at(since.amr, device_id, now_ms, max_bytes)
-        .map_err(amr_err)?;
+    // Run startup SQLite integrity checks once per process before first export.
+    let _ = crate::sqlite_wal::run_startup_sync_db_checks(config_dir, Some(store), now_ms);
+    let local = local_log_state(store, config_dir)?;
+    if let Some(exp) = expected {
+        let amr_mismatch = exp
+            .amr
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != local.amr_log_id)
+            || (exp.amr.as_deref().is_none_or(str::is_empty) && since.amr > 0)
+            || since.amr > local.amr_cursor;
+        let items_mismatch = exp
+            .items
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != local.items_log_id)
+            || (exp.items.as_deref().is_none_or(str::is_empty) && since.items > 0)
+            || since.items > local.items_cursor;
+        if amr_mismatch || items_mismatch {
+            let reason = match (amr_mismatch, items_mismatch) {
+                (true, true) => "both AMR and item sync logs reset or diverged",
+                (true, false) => "AMR sync log reset or cursor ahead of sender",
+                (false, true) => "item sync log reset or cursor ahead of sender",
+                (false, false) => unreachable!(),
+            };
+            return Err(MeshError::ResetRequired(ResetRequired {
+                reason: reason.to_string(),
+                amr_log_id: Some(local.amr_log_id),
+                items_log_id: Some(local.items_log_id),
+                reset_amr: amr_mismatch,
+                reset_items: items_mismatch,
+            }));
+        }
+    }
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    let _local_node_id = crate::sync_clock::local_vv_node_id(config_dir, device_id);
+    if for_peer.is_some_and(|p| settings.paused_peers.contains(p))
+        || sync_recovery::is_outbound_paused(config_dir)
+    {
+        return Ok(SyncPage {
+            delta: AmrDelta {
+                version: crate::hub_sync::AMR_DELTA_VERSION,
+                source_device_id: device_id.trim().to_string(),
+                since_cursor: since.amr,
+                next_cursor: since.amr,
+                amr_log_id: Some(local.amr_log_id.clone()),
+                items_log_id: Some(local.items_log_id.clone()),
+                caps: Some(crate::app_json::local_sync_caps(config_dir)),
+                snapshot: false,
+                ..AmrDelta::default()
+            },
+            next: since,
+            more: false,
+        });
+    }
+    let mid_snapshot = snapshot_export_active(config_dir, for_peer);
+    if check_expired && (crate::sync_gc::cursor_expired(config_dir, since.items) || mid_snapshot) {
+        // Stale cursor or an in-progress expired export for this peer: stay in
+        // full-snapshot mode (no skip_echo, cursor_expired on every page) until
+        // `!more`, even after `since.items` crosses the GC watermark.
+        let start = if mid_snapshot
+            || since.items == 0
+            || snapshot_cursor_continues(config_dir, since.items)
+        {
+            SyncCursor {
+                amr: 0,
+                items: if mid_snapshot || snapshot_cursor_continues(config_dir, since.items) {
+                    since.items
+                } else {
+                    0
+                },
+            }
+        } else {
+            SyncCursor::default()
+        };
+        let page = export_page_snapshot(
+            store,
+            config_dir,
+            start,
+            device_id,
+            now_ms,
+            max_bytes,
+            newest_first,
+            caps,
+        )?;
+        let mut delta = page.delta;
+        delta.cursor_expired = true;
+        set_snapshot_export_active(config_dir, for_peer, page.more);
+        let out = SyncPage {
+            delta,
+            next: page.next,
+            more: page.more,
+        };
+        if let Some(peer) = for_peer {
+            mark_page_held_by(config_dir, &out, peer);
+        }
+        return Ok(out);
+    }
+    let (mut delta, amr_more) = if !settings.categories.memory {
+        (
+            AmrDelta {
+                version: crate::hub_sync::AMR_DELTA_VERSION,
+                source_device_id: device_id.to_string(),
+                since_cursor: since.amr,
+                next_cursor: since.amr,
+                ..AmrDelta::default()
+            },
+            false,
+        )
+    } else {
+        match store.export_delta_page_for(since.amr, device_id, now_ms, max_bytes, for_peer) {
+            Ok(pair) => pair,
+            Err(AmrError::WritesOff) => (
+                AmrDelta {
+                    version: crate::hub_sync::AMR_DELTA_VERSION,
+                    source_device_id: device_id.to_string(),
+                    since_cursor: since.amr,
+                    next_cursor: since.amr,
+                    ..AmrDelta::default()
+                },
+                false,
+            ),
+            Err(e) => return Err(amr_err(e)),
+        }
+    };
+    delta.amr_log_id = Some(local.amr_log_id.clone());
+    delta.items_log_id = Some(local.items_log_id.clone());
+    if since.amr == 0 && since.items == 0 {
+        delta.snapshot = true;
+    }
+    delta.caps = Some(crate::app_json::local_sync_caps(config_dir));
     let mut next = SyncCursor {
         amr: delta.next_cursor,
         items: since.items,
@@ -726,7 +1927,20 @@ fn export_page_in(
             more: true,
         });
     }
-    let (log, live) = refresh_items(config_dir, device_id, now_ms).map_err(MeshError::Failed)?;
+    let (log, mut live) =
+        refresh_items(config_dir, device_id, now_ms).map_err(MeshError::Failed)?;
+    // Persist pref HLCs only when building an outbound page (refresh scans
+    // without stamping so inbound apply is not beaten by a fresh local stamp).
+    for entry in crate::app_json::export_safe_app_prefs(config_dir, now_ms)
+        .map_err(MeshError::Failed)?
+    {
+        live.prefs
+            .insert(ItemKind::Pref.key(&entry.key), entry);
+    }
+    let local_attach_max = crate::sync_settings::effective_attachment_max_bytes(config_dir);
+    let max_attach_export = caps
+        .attachment_max_bytes
+        .map_or(local_attach_max, |peer_max| local_attach_max.min(peer_max));
     // Re-read policy for this page so a mid-sync opt-out is honored before send.
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     let mut changed: Vec<(&String, &ItemMeta)> = log
@@ -750,15 +1964,23 @@ fn export_page_in(
                 continue;
             }
         }
+        if skip_echo(meta, for_peer) {
+            last_rev = meta.rev;
+            continue;
+        }
         let taken = !delta.skills.is_empty()
             || !delta.prefs.is_empty()
             || !delta.chats.is_empty()
             || !delta.attachments.is_empty()
+            || !delta.editable_items.is_empty()
+            || !delta.conflict_copies.is_empty()
+            || !delta.chat_states.is_empty()
+            || !delta.collections.is_empty()
             || !delta.memory_docs.is_empty();
         let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
         match ItemKind::parse(key) {
             Some((ItemKind::MemoryDoc, _)) => {
-                if newest_first || !caps.memory_docs {
+                if newest_first || !peer_caps.memory_docs || !settings.categories.memory {
                     last_rev = meta.rev;
                     continue;
                 }
@@ -773,7 +1995,11 @@ fn export_page_in(
                 }
             }
             Some((ItemKind::Skill, name)) => {
-                let rec = match (&meta.gone_at_ms, live.skills.get(key)) {
+                if !settings.categories.skills {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let mut rec = match (&meta.gone_at_ms, live.skills.get(key)) {
                     (None, Some(rec)) => rec.clone(),
                     (Some(at), _) => SkillSyncRecord {
                         name: name.to_string(),
@@ -781,12 +2007,15 @@ fn export_page_in(
                         updated_ms: *at,
                         enabled: false,
                         archived: true,
+                        ..SkillSyncRecord::default()
                     },
                     (None, None) => {
                         last_rev = meta.rev;
                         continue;
                     }
                 };
+                rec.vv = meta.vv.clone();
+                rec.resolution_for = meta.resolution_for.clone();
                 let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
                 if !fits(len) {
                     more = true;
@@ -795,8 +2024,29 @@ fn export_page_in(
                 used = used.saturating_add(len);
                 delta.skills.push(rec);
             }
-            Some((ItemKind::Pref, _)) => {
-                if let Some(entry) = live.prefs.get(key) {
+            Some((ItemKind::Pref, pref_key)) => {
+                let is_loc = pref_key == "personalLocations";
+                if is_loc {
+                    if !(caps.personal_locations
+                        && settings.categories.saved_locations
+                        && crate::app_json::bool_or(
+                            config_dir,
+                            crate::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+                            false,
+                        ))
+                    {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                } else if !settings.categories.preferences {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if meta.gone_at_ms.is_some() {
+                    if let Some(gone) = live.gone_prefs.get(&format!("gone:{pref_key}")) {
+                        delta.gone_prefs.push(gone.clone());
+                    }
+                } else if let Some(entry) = live.prefs.get(key) {
                     let len = serde_json::to_vec(entry).map_or(0, |v| v.len());
                     if !fits(len) {
                         more = true;
@@ -806,8 +2056,17 @@ fn export_page_in(
                     delta.prefs.push(entry.clone());
                 }
             }
+            Some((ItemKind::ChatState, _)) => {
+                if !caps.chat_state || !settings.categories.chats {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if let Some(rec) = live.chat_states.get(key) {
+                    delta.chat_states.push(rec.clone());
+                }
+            }
             Some((ItemKind::Chat, id)) => {
-                if newest_first {
+                if newest_first || !settings.categories.chats {
                     last_rev = meta.rev;
                     continue;
                 }
@@ -842,7 +2101,11 @@ fn export_page_in(
                     } else {
                         let rec = ChatSyncRecord {
                             id: id.to_string(),
-                            header: Some(chat.header.clone()),
+                            header: Some({
+                                let mut h = chat.header.clone();
+                                h.model.clear();
+                                h
+                            }),
                             messages: Vec::new(),
                             updated_ms: chat.updated_ms,
                             deleted: false,
@@ -856,13 +2119,21 @@ fn export_page_in(
                     }
                     used = used.saturating_add(len);
                     if let Some(idx) = existing_idx {
-                        delta.chats[idx].header = Some(chat.header.clone());
+                        delta.chats[idx].header = Some({
+                            let mut h = chat.header.clone();
+                            h.model.clear();
+                            h
+                        });
                         delta.chats[idx].updated_ms =
                             delta.chats[idx].updated_ms.max(chat.updated_ms);
                     } else {
                         delta.chats.push(ChatSyncRecord {
                             id: id.to_string(),
-                            header: Some(chat.header.clone()),
+                            header: Some({
+                                let mut h = chat.header.clone();
+                                h.model.clear();
+                                h
+                            }),
                             messages: Vec::new(),
                             updated_ms: chat.updated_ms,
                             deleted: false,
@@ -886,7 +2157,11 @@ fn export_page_in(
                     } else {
                         let rec = ChatSyncRecord {
                             id: sid.clone(),
-                            header: chat_meta.map(|c| c.header.clone()),
+                            header: chat_meta.map(|c| {
+                                let mut h = c.header.clone();
+                                h.model.clear();
+                                h
+                            }),
                             messages: vec![msg.clone()],
                             updated_ms: chat_meta.map_or(msg.ts_ms, |c| c.updated_ms),
                             deleted: false,
@@ -903,7 +2178,11 @@ fn export_page_in(
                         if delta.chats[idx].header.is_none()
                             && let Some(c) = chat_meta
                         {
-                            delta.chats[idx].header = Some(c.header.clone());
+                            delta.chats[idx].header = Some({
+                                let mut h = c.header.clone();
+                                h.model.clear();
+                                h
+                            });
                         }
                         delta.chats[idx].updated_ms = delta.chats[idx]
                             .updated_ms
@@ -912,7 +2191,11 @@ fn export_page_in(
                     } else {
                         delta.chats.push(ChatSyncRecord {
                             id: sid.clone(),
-                            header: chat_meta.map(|c| c.header.clone()),
+                            header: chat_meta.map(|c| {
+                                let mut h = c.header.clone();
+                                h.model.clear();
+                                h
+                            }),
                             messages: vec![msg.clone()],
                             updated_ms: chat_meta.map_or(msg.ts_ms, |c| c.updated_ms),
                             deleted: false,
@@ -922,12 +2205,18 @@ fn export_page_in(
                 }
             }
             Some((ItemKind::Attachment, rel)) => {
-                if newest_first {
+                if newest_first || !settings.categories.chats || !settings.categories.attachments {
                     last_rev = meta.rev;
                     continue;
                 }
                 let rec = match (&meta.gone_at_ms, live.attachments.get(key)) {
-                    (None, Some(rec)) => rec.clone(),
+                    (None, Some(rec)) => {
+                        if rec.size > max_attach_export {
+                            last_rev = meta.rev;
+                            continue;
+                        }
+                        rec.clone()
+                    }
                     (Some(at), _) => {
                         let Some((sid, name)) = rel.split_once('/') else {
                             last_rev = meta.rev;
@@ -956,11 +2245,107 @@ fn export_page_in(
                 used = used.saturating_add(len);
                 delta.attachments.push(rec);
             }
+            Some((
+                ItemKind::WorkCard
+                | ItemKind::OpenLoop
+                | ItemKind::ChatPin
+                | ItemKind::NotificationState
+                | ItemKind::PrintLab
+                | ItemKind::LearningBelief
+                | ItemKind::LearningHabit
+                | ItemKind::Routine
+                | ItemKind::Automation,
+                _,
+            )) => {
+                // Legacy peers (newest_first) never receive collection kinds.
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let rec = match (&meta.gone_at_ms, live.collections.get(key)) {
+                    (None, Some(rec)) => rec.clone(),
+                    (Some(at), _) => {
+                        let (kind_token, id) = key
+                            .split_once(':')
+                            .map(|(k, i)| (k.to_string(), i.to_string()))
+                            .unwrap_or_else(|| ("unknown".into(), key.clone()));
+                        CollectionSyncRecord {
+                            kind: kind_token,
+                            id,
+                            schema_version: mesh_collections::SCHEMA_VERSION,
+                            hlc: crate::hub_sync::SyncHlc {
+                                physical_ms: *at,
+                                logical: 0,
+                                node_id: device_id.to_string(),
+                            },
+                            parents: Vec::new(),
+                            origin_device: device_id.to_string(),
+                            deleted: true,
+                            deleted_at_ms: *at,
+                            payload: None,
+                        }
+                    }
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                };
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
+                delta.collections.push(rec);
+            }
+            Some((ItemKind::EditableDoc, rest)) => {
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let doc_kind = rest.split_once('/').map(|(k, _)| k).unwrap_or("memory_doc");
+                if !settings
+                    .categories
+                    .is_enabled(editable_doc_category(doc_kind))
+                {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if let Some(mut rec) = live.editable_docs.get(key).cloned() {
+                    rec.hlc = meta.edit_hlc.as_ref().map(SyncHlc::from);
+                    rec.vv = meta.vv.clone();
+                    rec.resolution_for = meta.resolution_for.clone();
+                    let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    delta.editable_items.push(rec);
+                }
+            }
+            Some((ItemKind::ConflictCopy, _)) => {
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if let Some(copy) = live.conflict_copies.get(key) {
+                    let len = serde_json::to_vec(copy).map_or(0, |v| v.len());
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    delta.conflict_copies.push(copy.clone());
+                }
+            }
             None => {}
         }
         last_rev = meta.rev;
     }
-    if include_memory_docs_baseline && caps.memory_docs && !newest_first && !more {
+    // One-shot baseline: when a peer newly advertises memory_docs, include
+    // SOUL.md/USER.md even if their item-log revs already sit behind `since`.
+    if include_memory_docs_baseline && peer_caps.memory_docs && !newest_first && !more {
         for (key, rec) in &live.memory_docs {
             if delta.memory_docs.iter().any(|d| d.name == rec.name) {
                 continue;
@@ -973,6 +2358,10 @@ fn export_page_in(
                 || !delta.prefs.is_empty()
                 || !delta.chats.is_empty()
                 || !delta.attachments.is_empty()
+                || !delta.editable_items.is_empty()
+                || !delta.conflict_copies.is_empty()
+                || !delta.chat_states.is_empty()
+                || !delta.collections.is_empty()
                 || !delta.memory_docs.is_empty();
             let len = serde_json::to_vec(rec).map_or(0, |v| v.len());
             if taken && used.saturating_add(len) > max_bytes {
@@ -983,23 +2372,62 @@ fn export_page_in(
             delta.memory_docs.push(rec.clone());
         }
     }
+    // Late receiver opt-in: re-emit personalLocations even when its rev is
+    // already behind `since.items` (it was withheld while the peer opted out).
+    if caps.personal_locations
+        && crate::app_json::bool_or(
+            config_dir,
+            crate::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+            false,
+        )
+        && let Some((key, meta)) = log.items.iter().find(|(k, _)| {
+            ItemKind::parse(k)
+                .is_some_and(|(kind, name)| kind == ItemKind::Pref && name == "personalLocations")
+        })
+        && meta.gone_at_ms.is_none()
+        && !skip_echo(meta, for_peer)
+        && !delta.prefs.iter().any(|p| p.key == "personalLocations")
+        && let Some(entry) = live.prefs.get(key)
+    {
+        let len = serde_json::to_vec(entry).map_or(0, |v| v.len());
+        let taken = !delta.skills.is_empty()
+            || !delta.prefs.is_empty()
+            || !delta.chats.is_empty()
+            || !delta.attachments.is_empty()
+            || !delta.chat_states.is_empty()
+            || !delta.collections.is_empty()
+            || !delta.memory_docs.is_empty();
+        if !taken || used.saturating_add(len) <= max_bytes {
+            delta.prefs.push(entry.clone());
+        } else {
+            more = true;
+        }
+    }
     if newest_first {
         // An older peer keeps no items cursor; it gets the newest that fit.
-        return Ok(SyncPage {
+        let page = SyncPage {
             delta,
             next: SyncCursor {
                 amr: next.amr,
                 items: log.cursor,
             },
             more: false,
-        });
+        };
+        if let Some(peer) = for_peer {
+            mark_page_held_by(config_dir, &page, peer);
+        }
+        return Ok(page);
     }
     next.items = if more {
         last_rev
     } else {
         log.cursor.max(since.items)
     };
-    Ok(SyncPage { delta, next, more })
+    let page = SyncPage { delta, next, more };
+    if let Some(peer) = for_peer {
+        mark_page_held_by(config_dir, &page, peer);
+    }
+    Ok(page)
 }
 
 /// What one applied page changed here.
@@ -1010,14 +2438,20 @@ pub struct ApplyReport {
     pub skills_archived: usize,
     pub quarantined_skills: Vec<String>,
     pub prefs_applied: usize,
+    pub memory_docs_applied: usize,
+    pub memory_docs_deleted: usize,
+    pub memory_docs_conflicts: usize,
     pub chats_applied: usize,
     pub chats_deleted: usize,
     pub attachments_applied: usize,
     pub attachments_deleted: usize,
+    pub collections_applied: usize,
     pub missing_blobs: Vec<String>,
-    pub memory_docs_applied: usize,
-    pub memory_docs_deleted: usize,
-    pub memory_docs_conflicts: usize,
+    pub paused: bool,
+    pub conflicts_created: usize,
+    pub conflicts_resolved: usize,
+    pub skipped_by_category: usize,
+    pub skipped_by_size: usize,
 }
 
 fn push_unique(list: &mut Vec<String>, val: String) {
@@ -1040,17 +2474,20 @@ fn bump_tombstone(log: &mut ItemLog, key: &str, deleted_at_ms: u64) -> bool {
             rev,
             digest: String::new(),
             gone_at_ms: Some(deleted_at_ms),
+            gone_hlc: Some(crate::sync_clock::Hlc::from_ms(deleted_at_ms, "local")),
+            ..ItemMeta::default()
         },
     );
     true
 }
 
 fn target_has_hash(config_dir: &Path, session_id: &str, name: &str, sha256: &str) -> bool {
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
     let target = mesh_chat::attach_file_path(config_dir, session_id, name);
     fs::symlink_metadata(&target)
         .ok()
         .filter(|m| !m.file_type().is_symlink() && m.is_file())
-        .filter(|m| m.len() <= mesh_chat::MAX_ATTACHMENT_BYTES)
+        .filter(|m| m.len() <= max_bytes)
         .and_then(|_| fs::read(&target).ok())
         .is_some_and(|bytes| mesh_chat::sha256_bytes(&bytes) == sha256)
 }
@@ -1065,83 +2502,473 @@ fn file_mtime_ms(path: &Path) -> u64 {
 
 /// Merge one page from a peer: memory through the AMR CRDT, skills through the
 /// mandatory verify-and-quarantine path (a tombstone archives the local copy,
-/// never deletes it), allowlisted prefs by last-writer-wins, `SOUL.md`/`USER.md`
-/// via HLC + encrypted conflict copies, chats by append-only message merge with
-/// tombstones, and content-addressed attachments.
+/// never deletes it), allowlisted prefs by last-writer-wins, chats by
+/// append-only message merge with tombstones, and content-addressed attachments.
+///
+/// A single-page `cursor_expired` delta is treated as a complete snapshot and
+/// reconciled here. Multi-page expired snapshots must go through
+/// [`sync_with_peer`] / [`finish_expired_snapshot_page`], which reconcile only
+/// after every page arrives (`more == false`).
 pub fn apply_page(
     store: &AmrStore,
     config_dir: &Path,
     delta: &AmrDelta,
     now_ms: u64,
 ) -> Result<ApplyReport, MeshError> {
-    apply_page_for_device(store, config_dir, delta, "local", now_ms)
+    let mut report = apply_page_from(store, config_dir, delta, now_ms, "")?;
+    if delta.cursor_expired {
+        finish_expired_snapshot_page(config_dir, "", delta, false, now_ms, &mut report)?;
+    }
+    Ok(report)
 }
 
-/// Like [`apply_page`], but attributes local HLC refreshes and tie-breakers to
-/// `local_device_id` instead of the remote sender's id.
-pub fn apply_page_for_device(
+/// Resolve a VV-tracked edit collision for skills or editable docs.
+/// Returns `(apply_remote, merged_vv, merged_resolution_for)`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_vv_collision(
+    config_dir: &Path,
+    kind: &str,
+    item_id: &str,
+    title: &str,
+    local_body: &str,
+    local_meta: Option<&ItemMeta>,
+    remote_body: &str,
+    remote_updated_ms: u64,
+    remote_hlc: Option<&SyncHlc>,
+    remote_vv: Option<&VersionVector>,
+    remote_res: Option<&str>,
+    source_device: &str,
+    now_ms: u64,
+    report: &mut ApplyReport,
+) -> (bool, Option<VersionVector>, Option<String>) {
+    let local_vv = local_meta.and_then(|m| m.vv.clone());
+    let mut out_vv = local_vv.clone();
+    if let Some(rvv) = remote_vv {
+        let slot = out_vv.get_or_insert_with(VersionVector::default);
+        slot.merge(rvv);
+    }
+    let local_res = local_meta.and_then(|m| m.resolution_for.as_deref());
+    let out_res = remote_res
+        .map(str::to_string)
+        .or_else(|| local_res.map(str::to_string));
+
+    if let Some(cid) = remote_res
+        && crate::sync_conflicts::mark_conflict_resolved_remote(
+            config_dir,
+            cid,
+            remote_hlc.cloned(),
+            out_vv.clone(),
+        )
+        .unwrap_or(false)
+    {
+        report.conflicts_resolved += 1;
+    }
+
+    if let (Some(lvv), Some(rvv)) = (&local_vv, remote_vv) {
+        match lvv.compare(rvv) {
+            CausalOrder::Before => return (true, out_vv, out_res),
+            CausalOrder::After | CausalOrder::Equal => return (false, out_vv, out_res),
+            CausalOrder::Concurrent => {
+                let local_hash = crate::sync_conflicts::body_hash(local_body);
+                let remote_hash = crate::sync_conflicts::body_hash(remote_body);
+                if local_hash == remote_hash {
+                    return (false, out_vv, out_res);
+                }
+                let l_hlc = local_meta
+                    .and_then(|m| m.edit_hlc.clone())
+                    .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(0, "local"));
+                let r_hlc = remote_hlc
+                    .map(crate::sync_clock::Hlc::from)
+                    .unwrap_or_else(|| {
+                        crate::sync_clock::Hlc::from_ms(remote_updated_ms, source_device)
+                    });
+                let remote_wins = match r_hlc.cmp_total(&l_hlc) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => remote_hash > local_hash,
+                };
+                // Concurrent resolutions of the same conflict converge deterministically
+                // without creating a duplicate conflict badge.
+                if remote_res.is_some() || local_res.is_some() {
+                    if let Some(cid) = remote_res.or(local_res) {
+                        let win_hlc = if remote_wins {
+                            SyncHlc::from(&r_hlc)
+                        } else {
+                            SyncHlc::from(&l_hlc)
+                        };
+                        let _ = crate::sync_conflicts::mark_conflict_resolved_remote(
+                            config_dir,
+                            cid,
+                            Some(win_hlc),
+                            out_vv.clone(),
+                        );
+                    }
+                    return (remote_wins, out_vv, out_res);
+                }
+                let (loser_body, loser_hash, loser_device, loser_ms, loser_hlc, loser_vv) =
+                    if remote_wins {
+                        (
+                            local_body.to_string(),
+                            local_hash.clone(),
+                            crate::sync_clock::local_vv_node_id(config_dir, ""),
+                            l_hlc.physical_ms,
+                            SyncHlc::from(&l_hlc),
+                            lvv.clone(),
+                        )
+                    } else {
+                        (
+                            remote_body.to_string(),
+                            remote_hash.clone(),
+                            source_device.to_string(),
+                            remote_updated_ms,
+                            SyncHlc::from(&r_hlc),
+                            rvv.clone(),
+                        )
+                    };
+                let cid = crate::sync_conflicts::stable_conflict_id(
+                    kind,
+                    item_id,
+                    &local_hash,
+                    &remote_hash,
+                );
+                let _ = crate::sync_conflicts::record_version_history(
+                    config_dir,
+                    kind,
+                    item_id,
+                    &loser_body,
+                    &loser_hash,
+                    &loser_device,
+                    now_ms,
+                );
+                if crate::sync_conflicts::record_conflict_copy(
+                    config_dir,
+                    SyncConflictCopy {
+                        conflict_id: cid,
+                        kind: kind.to_string(),
+                        item_id: item_id.to_string(),
+                        title: title.to_string(),
+                        other_body: loser_body,
+                        other_hash: loser_hash,
+                        other_device: loser_device,
+                        other_updated_ms: loser_ms,
+                        other_hlc: Some(loser_hlc),
+                        other_vv: Some(loser_vv),
+                        blob_refs: Vec::new(),
+                        resolved: false,
+                        resolved_hlc: None,
+                        resolved_vv: None,
+                    },
+                )
+                .unwrap_or(false)
+                {
+                    report.conflicts_created += 1;
+                }
+                return (remote_wins, out_vv, out_res);
+            }
+        }
+    }
+    (true, out_vv, out_res)
+}
+
+fn record_memory_doc_outcome(
+    config_dir: &Path,
+    rec: &MemoryDocSyncRecord,
+    outcome: mesh_docs::DocApplyOutcome,
+    report: &mut ApplyReport,
+) -> Result<(), MeshError> {
+    match outcome {
+        mesh_docs::DocApplyOutcome::Applied => {
+            report.memory_docs_applied += 1;
+        }
+        mesh_docs::DocApplyOutcome::Deleted => {
+            report.memory_docs_deleted += 1;
+        }
+        mesh_docs::DocApplyOutcome::Conflict { .. } => {
+            report.memory_docs_conflicts += 1;
+        }
+        mesh_docs::DocApplyOutcome::Unchanged | mesh_docs::DocApplyOutcome::Deferred => {}
+    }
+    let gone = if rec.deleted {
+        Some(rec.deleted_at_ms.max(1))
+    } else {
+        None
+    };
+    let key = ItemKind::MemoryDoc.key(&rec.name);
+    if let Ok(mut log) = read_item_log(config_dir) {
+        if bump_item(&mut log, &key, memory_doc_digest(rec), gone) {
+            let _ = write_item_log(config_dir, &log);
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_page_from(
     store: &AmrStore,
     config_dir: &Path,
     delta: &AmrDelta,
-    local_device_id: &str,
     now_ms: u64,
+    peer_id: &str,
 ) -> Result<ApplyReport, MeshError> {
     let mut report = ApplyReport::default();
-    if !delta.nodes.is_empty() || !delta.edges.is_empty() {
-        let memory = AmrDelta {
-            version: delta.version,
-            source_device_id: delta.source_device_id.clone(),
-            since_cursor: delta.since_cursor,
-            next_cursor: delta.next_cursor,
-            nodes: delta.nodes.clone(),
-            edges: delta.edges.clone(),
-            skills: Vec::new(),
-            prefs: Vec::new(),
-            chats: Vec::new(),
-            attachments: Vec::new(),
-            memory_docs: Vec::new(),
-        };
-        report.memory = store.merge_delta(&memory, now_ms).map_err(amr_err)?;
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    if (!peer_id.trim().is_empty() && settings.paused_peers.contains(peer_id.trim()))
+        || (!delta.source_device_id.trim().is_empty()
+            && settings
+                .paused_peers
+                .contains(delta.source_device_id.trim()))
+    {
+        report.paused = true;
+        return Ok(report);
+    }
+    let local_attach_max = crate::sync_settings::effective_attachment_max_bytes(config_dir);
+    // Track merged VVs + digests so the trailing refresh never spuriously bumps local VV.
+    type MergedItemMeta = (
+        Option<VersionVector>,
+        Option<String>,
+        Option<crate::sync_clock::Hlc>,
+    );
+    let mut merged_item_meta: BTreeMap<String, MergedItemMeta> = BTreeMap::new();
+
+    if !delta.nodes.is_empty() || !delta.edges.is_empty() || !delta.edge_tombstones.is_empty() {
+        if !settings.categories.memory {
+            report.skipped_by_category +=
+                delta.nodes.len() + delta.edges.len() + delta.edge_tombstones.len();
+        } else {
+            let memory = AmrDelta {
+                version: delta.version,
+                source_device_id: delta.source_device_id.clone(),
+                since_cursor: delta.since_cursor,
+                next_cursor: delta.next_cursor,
+                nodes: delta.nodes.clone(),
+                edges: delta.edges.clone(),
+                edge_tombstones: delta.edge_tombstones.clone(),
+                skills: Vec::new(),
+                prefs: Vec::new(),
+                chats: Vec::new(),
+                attachments: Vec::new(),
+                ..AmrDelta::default()
+            };
+            match store.merge_delta(&memory, now_ms) {
+                Ok(summary) => report.memory = summary,
+                Err(AmrError::WritesOff) => {
+                    report.memory.skipped_locked = report.memory.skipped_locked.saturating_add(1);
+                }
+                Err(e) => return Err(amr_err(e)),
+            }
+        }
     }
     let skills_dir = skills_dir(config_dir);
-    let (gone, live): (Vec<&SkillSyncRecord>, Vec<&SkillSyncRecord>) =
-        delta.skills.iter().partition(|rec| rec.archived);
-    if !live.is_empty() {
-        let live: Vec<SkillSyncRecord> = live.into_iter().cloned().collect();
-        let merged =
-            crate::skill::merge_sync_skills(&skills_dir, &live).map_err(MeshError::Failed)?;
-        report.skills_applied = merged.applied;
-        report.quarantined_skills = merged.quarantined_names;
-    }
-    for rec in gone {
-        if archive_synced_skill(&skills_dir, &rec.name, rec.updated_ms)
-            .map_err(MeshError::Failed)?
-        {
-            report.skills_archived += 1;
+    if !delta.skills.is_empty() {
+        if !settings.categories.skills {
+            report.skipped_by_category += delta.skills.len();
+        } else {
+            let (gone, live_all): (Vec<&SkillSyncRecord>, Vec<&SkillSyncRecord>) =
+                delta.skills.iter().partition(|rec| rec.archived);
+            let mut to_apply: Vec<SkillSyncRecord> = Vec::new();
+            let current_log = read_item_log(config_dir).unwrap_or_default();
+            for rec in live_all {
+                let skey = ItemKind::Skill.key(&rec.name);
+                let local_md_path = skills_dir
+                    .join(crate::skill::skill_dir_name(&rec.name))
+                    .join("SKILL.md");
+                let local_body = fs::read_to_string(&local_md_path).unwrap_or_default();
+                let (apply, mv, mr) = if !local_body.is_empty() {
+                    resolve_vv_collision(
+                        config_dir,
+                        "skill",
+                        &rec.name,
+                        &rec.name,
+                        &local_body,
+                        current_log.items.get(&skey),
+                        &rec.skill_md,
+                        rec.updated_ms,
+                        rec.body_hlc.as_ref(),
+                        rec.vv.as_ref(),
+                        rec.resolution_for.as_deref(),
+                        &delta.source_device_id,
+                        now_ms,
+                        &mut report,
+                    )
+                } else {
+                    (true, rec.vv.clone(), rec.resolution_for.clone())
+                };
+                merged_item_meta.insert(
+                    skey,
+                    (
+                        mv,
+                        mr,
+                        rec.body_hlc.as_ref().map(crate::sync_clock::Hlc::from),
+                    ),
+                );
+                if apply {
+                    to_apply.push(rec.clone());
+                }
+            }
+            if !to_apply.is_empty() {
+                let merged = crate::skill::merge_sync_skills(&skills_dir, &to_apply)
+                    .map_err(MeshError::Failed)?;
+                report.skills_applied = merged.applied;
+                report.quarantined_skills = merged.quarantined_names;
+            }
+            for rec in gone {
+                if archive_synced_skill(&skills_dir, &rec.name, rec.updated_ms)
+                    .map_err(MeshError::Failed)?
+                {
+                    report.skills_archived += 1;
+                }
+                let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+                if bump_tombstone(&mut log, &ItemKind::Skill.key(&rec.name), rec.updated_ms) {
+                    write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+                }
+            }
         }
     }
     if !delta.prefs.is_empty() {
-        report.prefs_applied =
-            crate::app_json::merge_safe_app_prefs(config_dir, &delta.prefs, now_ms)
-                .map_err(MeshError::Failed)?;
+        let allowed_prefs: Vec<SyncPrefEntry> = delta
+            .prefs
+            .iter()
+            .filter(|entry| {
+                let ok = if entry.key == "personalLocations" {
+                    settings.categories.saved_locations
+                } else {
+                    settings.categories.preferences
+                };
+                if !ok {
+                    report.skipped_by_category += 1;
+                }
+                ok
+            })
+            .cloned()
+            .collect();
+        if !allowed_prefs.is_empty() {
+            report.prefs_applied =
+                crate::app_json::merge_safe_app_prefs(config_dir, &allowed_prefs, now_ms)
+                    .map_err(MeshError::Failed)?;
+        }
     }
-    let deferred_outcomes =
-        mesh_docs::apply_deferred_memory_docs(store, config_dir, local_device_id, now_ms)?;
-    for (rec, outcome) in deferred_outcomes {
-        record_doc_outcome(config_dir, &rec, outcome, &mut report)?;
+    if !delta.gone_prefs.is_empty() {
+        let allowed_gone: Vec<crate::hub_sync::GonePref> = delta
+            .gone_prefs
+            .iter()
+            .filter(|entry| {
+                let ok = if entry.key == "personalLocations" {
+                    settings.categories.saved_locations
+                } else {
+                    settings.categories.preferences
+                };
+                if !ok {
+                    report.skipped_by_category += 1;
+                }
+                ok
+            })
+            .cloned()
+            .collect();
+        if !allowed_gone.is_empty() {
+            report.prefs_applied +=
+                crate::app_json::merge_gone_prefs(config_dir, &allowed_gone, now_ms)
+                    .map_err(MeshError::Failed)?;
+        }
     }
-    for rec in &delta.memory_docs {
-        let outcome = mesh_docs::apply_memory_doc(store, config_dir, rec, local_device_id, now_ms)?;
-        record_doc_outcome(config_dir, rec, outcome, &mut report)?;
+    {
+        let local_device_id = crate::sync_clock::local_vv_node_id(config_dir, "");
+        let deferred_outcomes =
+            mesh_docs::apply_deferred_memory_docs(store, config_dir, &local_device_id, now_ms)?;
+        for (rec, outcome) in deferred_outcomes {
+            record_memory_doc_outcome(config_dir, &rec, outcome, &mut report)?;
+        }
+        for rec in &delta.memory_docs {
+            let outcome =
+                mesh_docs::apply_memory_doc(store, config_dir, rec, &local_device_id, now_ms)?;
+            record_memory_doc_outcome(config_dir, rec, outcome, &mut report)?;
+        }
     }
-    if !delta.chats.is_empty() || !delta.attachments.is_empty() {
+    if !delta.chat_states.is_empty() {
+        if !settings.categories.chats {
+            report.skipped_by_category += delta.chat_states.len();
+        } else {
+            let _ = crate::chat_state::apply_chat_states(
+                config_dir,
+                &delta.chat_states,
+                now_ms,
+                "local",
+            );
+        }
+    }
+    if !delta.editable_items.is_empty() {
+        let current_log = read_item_log(config_dir).unwrap_or_default();
+        let current_docs = scan_editable_docs(config_dir, now_ms);
+        for rec in &delta.editable_items {
+            if !settings
+                .categories
+                .is_enabled(editable_doc_category(&rec.kind))
+            {
+                report.skipped_by_category += 1;
+                continue;
+            }
+            let dkey = editable_doc_key(&rec.kind, &rec.item_id);
+            let local_body = current_docs
+                .get(&dkey)
+                .map(|d| d.body.as_str())
+                .unwrap_or("");
+            let (apply, mv, mr) = if !local_body.is_empty() {
+                resolve_vv_collision(
+                    config_dir,
+                    &rec.kind,
+                    &rec.item_id,
+                    &rec.title,
+                    local_body,
+                    current_log.items.get(&dkey),
+                    &rec.body,
+                    rec.updated_ms,
+                    rec.hlc.as_ref(),
+                    rec.vv.as_ref(),
+                    rec.resolution_for.as_deref(),
+                    &delta.source_device_id,
+                    now_ms,
+                    &mut report,
+                )
+            } else {
+                (true, rec.vv.clone(), rec.resolution_for.clone())
+            };
+            merged_item_meta.insert(
+                dkey,
+                (mv, mr, rec.hlc.as_ref().map(crate::sync_clock::Hlc::from)),
+            );
+            if apply {
+                let _ = write_editable_doc(config_dir, rec);
+            }
+        }
+    }
+    for copy in &delta.conflict_copies {
+        if let Ok((created, resolved)) =
+            crate::sync_conflicts::merge_remote_conflict_copy(config_dir, copy.clone())
+        {
+            if created {
+                report.conflicts_created += 1;
+            }
+            if resolved {
+                report.conflicts_resolved += 1;
+            }
+        }
+    }
+    if (!delta.chats.is_empty() && settings.categories.chats)
+        || (!delta.attachments.is_empty()
+            && settings.categories.chats
+            && settings.categories.attachments)
+    {
         // Policy gate first, then item-log lock. Skipping excluded records
         // advances the peer cursor quietly so other chats keep syncing.
         let policy = crate::chat_sync_policy::load_policy(config_dir);
         let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
         let mut log_dirty = false;
-        for rec in &delta.chats {
+        let chats_iter = if settings.categories.chats {
+            delta.chats.as_slice()
+        } else {
+            &[]
+        };
+        for rec in chats_iter {
             if !mesh_chat::safe_session_id(&rec.id) {
                 continue;
             }
@@ -1163,11 +2990,30 @@ pub fn apply_page_for_device(
                     &rec.id,
                     config_dir,
                 );
-                if local
-                    .as_ref()
-                    .is_some_and(|c| c.updated_ms > rec.deleted_at_ms)
+                let local_hlc = log
+                    .items
+                    .get(&ckey)
+                    .and_then(|m| m.edit_hlc.clone())
+                    .unwrap_or_else(|| {
+                        crate::sync_clock::Hlc::from_ms(
+                            local.as_ref().map_or(0, |c| c.updated_ms),
+                            "",
+                        )
+                    });
+                let delete_hlc = crate::sync_clock::Hlc::from_ms(rec.deleted_at_ms, peer_id);
+                if local.is_some()
+                    && local_hlc.cmp_total(&delete_hlc) == std::cmp::Ordering::Greater
                 {
-                    continue;
+                    // Concurrent edit after the delete stamp: keep a recoverable copy.
+                    if let Some(chat) = &local {
+                        let copy_id = format!("{}-conflict-{}", rec.id, rec.deleted_at_ms);
+                        if mesh_chat::safe_session_id(&copy_id) {
+                            let mut copy = chat.clone();
+                            copy.header.id = copy_id.clone();
+                            copy.header.title = format!("{} (conflict)", chat.header.title);
+                            let _ = mesh_chat::write_merged_session(config_dir, &copy);
+                        }
+                    }
                 }
                 let removed = mesh_chat::remove_session_files(config_dir, &rec.id)
                     .map_err(MeshError::Failed)?;
@@ -1200,36 +3046,53 @@ pub fn apply_page_for_device(
                         .map_or(0, |h| h.created.max(h.title_updated_ms)),
                 )
                 .max(rec.messages.iter().map(|m| m.ts_ms).max().unwrap_or(0));
-            if log
-                .items
-                .get(&ckey)
-                .and_then(|m| m.gone_at_ms)
-                .is_some_and(|at| at >= incoming_ts)
-            {
+            if log.items.get(&ckey).and_then(|m| m.gone_at_ms).is_some() {
+                // Tombstone dominates a concurrent or later edit; keep a copy.
+                if let Some(header) = &rec.header {
+                    let copy_id = format!("{}-conflict-{}", rec.id, incoming_ts);
+                    if mesh_chat::safe_session_id(&copy_id) {
+                        let parsed = mesh_chat::merge_chat(None, rec).0;
+                        let mut copy = parsed;
+                        copy.header.id = copy_id;
+                        copy.header.title = format!("{} (conflict)", header.title);
+                        let _ = mesh_chat::write_merged_session(config_dir, &copy);
+                    }
+                }
                 continue;
             }
-            let local = mesh_chat::parse_local_session(
-                &mesh_chat::session_path(config_dir, &rec.id),
-                &rec.id,
-                config_dir,
-            );
-            let (merged, changed) = mesh_chat::merge_chat(local, rec);
-            if changed {
-                if !crate::chat_sync_policy::chat_sync_allowed(&policy, &merged.header.id) {
-                    continue;
+            match mesh_chat::apply_remote_chat_locked(config_dir, rec, false)
+                .map_err(MeshError::Failed)?
+            {
+                ChatApplyOutcome::Deferred => {
+                    // Durably queued; cursor may safely advance and drain runs on turn close / startup.
                 }
-                mesh_chat::write_merged_session(config_dir, &merged).map_err(MeshError::Failed)?;
-                log_dirty |= bump_item(
-                    &mut log,
-                    &ckey,
-                    mesh_chat::header_digest(&merged.header),
-                    None,
-                );
-                for msg in &merged.messages {
-                    let mkey = chat_msg_key(&merged.header.id, &msg.id);
-                    log_dirty |= bump_item(&mut log, &mkey, mesh_chat::message_digest(msg), None);
+                ChatApplyOutcome::NoOp(_) => {}
+                ChatApplyOutcome::Deleted(_) => {
+                    // Deletion handled in the deleted branch above.
                 }
-                report.chats_applied += 1;
+                ChatApplyOutcome::Applied(merged, _aliases) => {
+                    if !crate::chat_sync_policy::chat_sync_allowed(&policy, &merged.header.id) {
+                        continue;
+                    }
+                    let wire_header = mesh_chat::export_wire_header(&merged, config_dir);
+                    log_dirty |= bump_item(
+                        &mut log,
+                        &ckey,
+                        mesh_chat::header_digest(&wire_header),
+                        None,
+                    );
+                    for msg in &merged.messages {
+                        let wire_msg = mesh_chat::export_wire_message(msg, config_dir);
+                        let mkey = chat_msg_key(&merged.header.id, &wire_msg.id);
+                        log_dirty |= bump_item(
+                            &mut log,
+                            &mkey,
+                            mesh_chat::message_digest(&wire_msg),
+                            None,
+                        );
+                    }
+                    report.chats_applied += 1;
+                }
             }
         }
         for rec in &delta.attachments {
@@ -1264,9 +3127,11 @@ pub fn apply_page_for_device(
                 }
                 continue;
             }
-            if !mesh_chat::valid_sha256_hex(&rec.sha256)
-                || rec.size > mesh_chat::MAX_ATTACHMENT_BYTES
-            {
+            if !mesh_chat::valid_sha256_hex(&rec.sha256) {
+                continue;
+            }
+            if rec.size > local_attach_max {
+                report.skipped_by_size += 1;
                 continue;
             }
             if log
@@ -1316,7 +3181,171 @@ pub fn apply_page_for_device(
         }
     }
     if report.chats_applied > 0 || report.chats_deleted > 0 {
-        mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
+        // Only defer FTS for the device that owns this sync pass. Direct-test
+        // and hub apply_page calls for a *peer* config_dir must rebuild now.
+        if crate::mesh_sync_pass::in_pass_for(config_dir) {
+            crate::mesh_sync_pass::mark_fts_full_rebuild();
+            for chat in &delta.chats {
+                crate::mesh_sync_pass::mark_fts_dirty_session(&chat.id);
+            }
+        } else {
+            mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
+            crate::mesh_sync_pass::note_fts_update();
+        }
+    }
+    if !peer_id.is_empty() {
+        let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut log) = read_item_log(config_dir) {
+            let mut dirty = false;
+            for rec in &delta.skills {
+                mark_from_peer(&mut log, &ItemKind::Skill.key(&rec.name), peer_id);
+                dirty = true;
+            }
+            for rec in &delta.prefs {
+                mark_from_peer(&mut log, &ItemKind::Pref.key(&rec.key), peer_id);
+                dirty = true;
+            }
+            for rec in &delta.chats {
+                mark_from_peer(&mut log, &ItemKind::Chat.key(&rec.id), peer_id);
+                dirty = true;
+            }
+            for rec in &delta.chat_states {
+                mark_from_peer(&mut log, &ItemKind::ChatState.key(&rec.id), peer_id);
+                dirty = true;
+            }
+            for rec in &delta.attachments {
+                mark_from_peer(&mut log, &attach_key(&rec.session_id, &rec.name), peer_id);
+                dirty = true;
+            }
+            for rec in &delta.editable_items {
+                mark_from_peer(
+                    &mut log,
+                    &editable_doc_key(&rec.kind, &rec.item_id),
+                    peer_id,
+                );
+                dirty = true;
+            }
+            for copy in &delta.conflict_copies {
+                mark_from_peer(
+                    &mut log,
+                    &ItemKind::ConflictCopy.key(&copy.conflict_id),
+                    peer_id,
+                );
+                dirty = true;
+            }
+            for rec in &delta.collections {
+                mark_from_peer(&mut log, &format!("{}:{}", rec.kind, rec.id), peer_id);
+                dirty = true;
+            }
+            if dirty {
+                let _ = write_item_log(config_dir, &log);
+            }
+        }
+    }
+
+    if !delta.collections.is_empty() {
+        let applied = mesh_collections::apply_collections(
+            config_dir,
+            &delta.source_device_id,
+            &delta.collections,
+            now_ms,
+        )
+        .map_err(MeshError::Failed)?;
+        report.collections_applied = applied;
+        if applied > 0 {
+            let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+            let mut dirty = false;
+            for rec in &delta.collections {
+                let key = format!("{}:{}", rec.kind, rec.id);
+                if rec.deleted {
+                    dirty |= bump_tombstone(&mut log, &key, rec.deleted_at_ms.max(1));
+                } else {
+                    dirty |= bump_item(
+                        &mut log,
+                        &key,
+                        mesh_collections::collection_digest(rec),
+                        None,
+                    );
+                }
+            }
+            if dirty {
+                write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+            }
+        }
+    }
+
+    // Never pass the literal "local" — that would lock unassigned routines.
+    let refresh_id = mesh_collections::local_hub_device_id(config_dir).unwrap_or_default();
+    let _ = refresh_items(config_dir, &refresh_id, now_ms);
+    if !peer_id.is_empty() || !merged_item_meta.is_empty() {
+        let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut log) = read_item_log(config_dir) {
+            for (key, (vv, res, hlc)) in &merged_item_meta {
+                if let Some(meta) = log.items.get_mut(key) {
+                    if let Some(v) = vv {
+                        meta.vv = Some(v.clone());
+                    }
+                    if res.is_some() {
+                        meta.resolution_for = res.clone();
+                    }
+                    if let Some(h) = hlc {
+                        meta.edit_hlc = Some(h.clone());
+                    }
+                }
+            }
+            if !peer_id.is_empty() {
+                for rec in &delta.skills {
+                    mark_from_peer(&mut log, &ItemKind::Skill.key(&rec.name), peer_id);
+                }
+                for rec in &delta.prefs {
+                    mark_from_peer(&mut log, &ItemKind::Pref.key(&rec.key), peer_id);
+                }
+                for rec in &delta.chats {
+                    mark_from_peer(&mut log, &ItemKind::Chat.key(&rec.id), peer_id);
+                }
+                for rec in &delta.chat_states {
+                    mark_from_peer(&mut log, &ItemKind::ChatState.key(&rec.id), peer_id);
+                }
+                for rec in &delta.attachments {
+                    mark_from_peer(&mut log, &attach_key(&rec.session_id, &rec.name), peer_id);
+                }
+                for rec in &delta.editable_items {
+                    mark_from_peer(
+                        &mut log,
+                        &editable_doc_key(&rec.kind, &rec.item_id),
+                        peer_id,
+                    );
+                }
+                for copy in &delta.conflict_copies {
+                    mark_from_peer(
+                        &mut log,
+                        &ItemKind::ConflictCopy.key(&copy.conflict_id),
+                        peer_id,
+                    );
+                }
+            }
+            for rec in &delta.collections {
+                mark_from_peer(&mut log, &format!("{}:{}", rec.kind, rec.id), peer_id);
+            }
+            let _ = write_item_log(config_dir, &log);
+        }
+    }
+    let mut gc_map: BTreeMap<String, (u64, Option<u64>)> = BTreeMap::new();
+    if let Ok(log) = read_item_log(config_dir) {
+        for (k, m) in &log.items {
+            gc_map.insert(k.clone(), (m.rev, m.gone_at_ms));
+        }
+        let removed = crate::sync_gc::collect_tombstones(config_dir, &mut gc_map, now_ms);
+        if !removed.is_empty() {
+            let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut log) = read_item_log(config_dir) {
+                for k in removed {
+                    log.items.remove(&k);
+                }
+                let _ = write_item_log(config_dir, &log);
+            }
+        }
     }
     Ok(report)
 }
@@ -1325,6 +3354,18 @@ pub fn apply_page_for_device(
 /// targets in the item log so they relay on and track future local deletes.
 /// Returns `(complete, written_targets_count)`.
 pub fn apply_blob_chunk(config_dir: &Path, chunk: &BlobChunk) -> Result<(bool, usize), MeshError> {
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    if !settings.categories.attachments {
+        return Err(MeshError::Locked(
+            "Attachment sync is turned off on this device.".into(),
+        ));
+    }
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
+    if chunk.total_size > max_bytes {
+        return Err(MeshError::Failed(
+            "Attachment exceeds this device's max attachment size.".into(),
+        ));
+    }
     let outcome = mesh_chat::receive_blob_chunk(config_dir, chunk).map_err(MeshError::Failed)?;
     if !outcome.complete {
         return Ok((false, 0));
@@ -1348,6 +3389,65 @@ pub fn apply_blob_chunk(config_dir: &Path, chunk: &BlobChunk) -> Result<(bool, u
     Ok((true, outcome.written_targets.len()))
 }
 
+/// After a **complete** `cursor_expired` snapshot (every page collected), drop
+/// locally held skills the peer no longer lists (tombstones already GC'd on
+/// their side). Concurrent local-authored edits stay as recoverable copies.
+///
+/// Chats are never deleted from omission alone: a sender marking `syncDisabled`
+/// or excluding Main must only stop syncing, and explicit chat tombstones still
+/// flow through the normal apply path. Call only once the full multi-page
+/// snapshot is in `snap_skills` / `snap_chats`.
+fn reconcile_expired_snapshot(
+    config_dir: &Path,
+    snap_skills: &BTreeSet<String>,
+    snap_chats: &BTreeSet<String>,
+    peer_id: &str,
+    now_ms: u64,
+    report: &mut ApplyReport,
+) -> Result<(), MeshError> {
+    let _ = snap_chats; // reserved: omission must not delete chats (syncDisabled).
+    let skills_dir = skills_dir(config_dir);
+    let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+    let mut dirty = false;
+    let keys: Vec<(String, ItemMeta)> = log
+        .items
+        .iter()
+        .map(|(k, m)| (k.clone(), m.clone()))
+        .collect();
+    for (key, meta) in keys {
+        if meta.gone_at_ms.is_some() {
+            continue;
+        }
+        let was_remote =
+            !meta.held_by.is_empty() || meta.origin_node.as_ref().is_some_and(|o| !o.is_empty());
+        if !peer_id.is_empty() {
+            let from_this =
+                meta.origin_node.as_deref() == Some(peer_id) || meta.held_by.contains(peer_id);
+            if !from_this {
+                continue;
+            }
+        } else if !was_remote {
+            continue;
+        }
+        match ItemKind::parse(&key) {
+            Some((ItemKind::Skill, name)) if !snap_skills.contains(name) => {
+                if archive_synced_skill(&skills_dir, name, now_ms).map_err(MeshError::Failed)? {
+                    report.skills_archived += 1;
+                }
+                dirty |= bump_tombstone(&mut log, &key, now_ms);
+            }
+            // Chats / chatstate / attachments: never hard-delete from snapshot
+            // omission (policy exclusion must not wipe peers).
+            _ => {}
+        }
+    }
+    if dirty {
+        write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+    }
+    Ok(())
+}
+
 /// Move `skills/<name>` into `skills/.archived/` when a peer's tombstone is
 /// newer than the local copy. Returns whether it moved.
 fn archive_synced_skill(skills_dir: &Path, name: &str, gone_at_ms: u64) -> Result<bool, String> {
@@ -1364,14 +3464,6 @@ fn archive_synced_skill(skills_dir: &Path, name: &str, gone_at_ms: u64) -> Resul
         return Ok(false);
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Ok(false);
-    }
-    let local_ms = fs::metadata(dir.join("SKILL.md"))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as u64);
-    if local_ms > gone_at_ms {
         return Ok(false);
     }
     let archive = crate::skill_curator::archived_dir(skills_dir);
@@ -1392,6 +3484,9 @@ pub enum MeshError {
     /// The peer has no encrypted sync for this device (not set up, or an
     /// older pairing); nothing is wrong on this side.
     Unavailable(String),
+    /// Peer's `logId` changed or our cursor is ahead of the peer's current log;
+    /// requester must transition to a staged snapshot sync from cursor 0.
+    ResetRequired(ResetRequired),
     /// Anything else, in words for the Devices page.
     Failed(String),
 }
@@ -1400,6 +3495,7 @@ impl std::fmt::Display for MeshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Locked(why) | Self::Unavailable(why) | Self::Failed(why) => f.write_str(why),
+            Self::ResetRequired(r) => write!(f, "sync reset required: {}", r.reason),
         }
     }
 }
@@ -1410,42 +3506,30 @@ pub struct PulledPage {
     pub delta: AmrDelta,
     pub next: SyncCursor,
     pub more: bool,
+    pub amr_log_id: Option<String>,
+    pub items_log_id: Option<String>,
 }
 
-fn record_doc_outcome(
-    config_dir: &Path,
-    rec: &MemoryDocSyncRecord,
-    outcome: mesh_docs::DocApplyOutcome,
-    report: &mut ApplyReport,
-) -> Result<(), MeshError> {
-    let mut bump = false;
-    match outcome {
-        mesh_docs::DocApplyOutcome::Applied => {
-            report.memory_docs_applied += 1;
-            bump = true;
-        }
-        mesh_docs::DocApplyOutcome::Deleted => {
-            report.memory_docs_deleted += 1;
-            bump = true;
-        }
-        mesh_docs::DocApplyOutcome::Conflict { winner_changed } => {
-            report.memory_docs_conflicts += 1;
-            if winner_changed {
-                bump = true;
-            }
-        }
-        mesh_docs::DocApplyOutcome::Unchanged | mesh_docs::DocApplyOutcome::Deferred => {}
-    }
-    if bump {
-        let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
-        let key = ItemKind::MemoryDoc.key(&rec.name);
-        let gone = rec.deleted.then_some(rec.deleted_at_ms);
-        if bump_item(&mut log, &key, memory_doc_digest(rec), gone) {
-            write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+/// One blob the receiver still needs, with an optional resume offset/bitmap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingBlob {
+    pub sha256: String,
+    #[serde(default)]
+    pub offset: u64,
+    /// Base64 chunk bitmap from an upgraded peer; absent for legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap: Option<String>,
+}
+
+impl MissingBlob {
+    pub fn sha(sha256: impl Into<String>) -> Self {
+        Self {
+            sha256: sha256.into(),
+            offset: 0,
+            bitmap: None,
         }
     }
-    Ok(())
 }
 
 /// Receipt returned by a peer after accepting a pushed page.
@@ -1453,16 +3537,34 @@ fn record_doc_outcome(
 pub struct PushReceipt {
     /// Content-addressed attachment hashes referenced in the page that the
     /// peer does not yet have locally and expects via [`PeerLink::push_blob_chunk`].
-    pub missing_blobs: Vec<String>,
+    pub missing_blobs: Vec<MissingBlob>,
 }
 
 /// The wire to one peer. HTTP+E2EE in the app; direct calls in tests.
 pub trait PeerLink {
     /// The peer's changes after `since`, about `max_bytes` of JSON at most.
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError>;
+    /// `expected` carries the requester's last-seen `logId`s for the peer's logs.
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError>;
     /// Deliver one page of this device's changes; `Ok` once the peer merged it.
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError>;
-    /// Capabilities advertised by the peer (discovered during `pull`).
+    /// Peer id this link talks to, used for echo suppression.
+    fn peer_id(&self) -> &str {
+        ""
+    }
+    /// Caps this side advertises when pulling.
+    fn receiver_caps(&self) -> SyncCaps {
+        SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+            attachment_max_bytes: None,
+        }
+    }
+    /// Capability tokens the peer has advertised (e.g. memory_docs).
     fn peer_capabilities(&self) -> PeerCapabilities {
         PeerCapabilities::default()
     }
@@ -1501,6 +3603,10 @@ pub struct SyncRun {
     pub applied: ApplyReport,
     /// Pages were left for the next run (see [`MAX_PAGES_PER_RUN`]).
     pub more_pending: bool,
+    /// True when a `logId` mismatch or cursor-ahead reset triggered a snapshot pull.
+    pub snapshot_reset: bool,
+    /// True when sync was skipped because this peer is locally paused.
+    pub paused: bool,
 }
 
 /// Pull the peer's pages after `cursors.pulled` and merge them, fetch any
@@ -1517,48 +3623,220 @@ pub fn sync_with_peer(
     page_bytes: usize,
     save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
 ) -> Result<SyncRun, MeshError> {
+    sync_with_peer_opts(me, link, cursors, now_ms, page_bytes, save, false)
+}
+
+/// Like [`sync_with_peer`], optionally pulling deferred large attachments
+/// (manual Sync now / on-demand open). Background passes keep `include_lazy` false.
+pub fn sync_with_peer_opts(
+    me: &Replica<'_>,
+    link: &mut dyn PeerLink,
+    cursors: &mut PeerCursors,
+    now_ms: u64,
+    page_bytes: usize,
+    save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
+    include_lazy: bool,
+) -> Result<SyncRun, MeshError> {
+    let catchup = cursors.pulled.amr == 0
+        && cursors.pulled.items == 0
+        && cursors.pushed.amr == 0
+        && cursors.pushed.items == 0;
+    let pass = crate::mesh_sync_pass::SyncPassGuard::begin(me.config_dir, catchup);
+    // One scan at the start of the pass; later export_page calls reuse the
+    // on-disk item log without a full attachment re-hash when the scan cache hits.
+    let _ = refresh_items(me.config_dir, me.device_id, now_ms).map_err(MeshError::Failed)?;
+    pass.mark_refresh_done();
     let mut run = SyncRun::default();
+    let settings = crate::sync_settings::load_sync_settings(me.config_dir);
+    if !link.peer_id().trim().is_empty() && settings.paused_peers.contains(link.peer_id().trim()) {
+        run.paused = true;
+        run.applied.paused = true;
+        return Ok(run);
+    }
     let chunk_bytes =
         page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
+    let mut did_reset_pull = false;
     loop {
         if run.pages_pulled == MAX_PAGES_PER_RUN {
             run.more_pending = true;
             break;
         }
-        let page = link.pull(cursors.pulled, page_bytes)?;
-        let report =
-            apply_page_for_device(me.store, me.config_dir, &page.delta, me.device_id, now_ms)?;
+        let expected = if cursors.legacy_peer {
+            SyncLogIds::default()
+        } else {
+            SyncLogIds {
+                amr: cursors.pulled_amr_log_id.clone(),
+                items: cursors.pulled_items_log_id.clone(),
+            }
+        };
+        let page = match link.pull(cursors.pulled, &expected, page_bytes) {
+            Ok(p) => p,
+            Err(MeshError::ResetRequired(reset)) => {
+                if did_reset_pull {
+                    return Err(MeshError::Failed(format!(
+                        "Peer sync log reset repeatedly: {}",
+                        reset.reason
+                    )));
+                }
+                did_reset_pull = true;
+                run.snapshot_reset = true;
+                if reset.reset_amr {
+                    cursors.pulled.amr = 0;
+                }
+                if reset.reset_items {
+                    cursors.pulled.items = 0;
+                }
+                if reset.amr_log_id.is_some() {
+                    cursors.pulled_amr_log_id = reset.amr_log_id;
+                }
+                if reset.items_log_id.is_some() {
+                    cursors.pulled_items_log_id = reset.items_log_id;
+                }
+                cursors.legacy_peer = false;
+                cursors.snapshot_in_progress = true;
+                save(cursors, &ApplyReport::default());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let peer_amr = page
+            .amr_log_id
+            .clone()
+            .or_else(|| page.delta.amr_log_id.clone());
+        let peer_items = page
+            .items_log_id
+            .clone()
+            .or_else(|| page.delta.items_log_id.clone());
+        if peer_amr.is_none() && peer_items.is_none() {
+            cursors.legacy_peer = true;
+        } else {
+            let amr_changed = (peer_amr.is_some()
+                && cursors.pulled_amr_log_id.is_some()
+                && cursors.pulled_amr_log_id != peer_amr)
+                || (peer_amr.is_some()
+                    && cursors.pulled_amr_log_id.is_none()
+                    && cursors.pulled.amr > 0);
+            let items_changed = (peer_items.is_some()
+                && cursors.pulled_items_log_id.is_some()
+                && cursors.pulled_items_log_id != peer_items)
+                || (peer_items.is_some()
+                    && cursors.pulled_items_log_id.is_none()
+                    && cursors.pulled.items > 0);
+            if (amr_changed || items_changed) && !did_reset_pull {
+                did_reset_pull = true;
+                run.snapshot_reset = true;
+                if amr_changed {
+                    cursors.pulled.amr = 0;
+                }
+                if items_changed {
+                    cursors.pulled.items = 0;
+                }
+                cursors.pulled_amr_log_id = peer_amr;
+                cursors.pulled_items_log_id = peer_items;
+                cursors.legacy_peer = false;
+                cursors.snapshot_in_progress = true;
+                save(cursors, &ApplyReport::default());
+                continue;
+            }
+            if peer_amr.is_some() {
+                cursors.pulled_amr_log_id = peer_amr;
+            }
+            if peer_items.is_some() {
+                cursors.pulled_items_log_id = peer_items;
+            }
+            cursors.legacy_peer = false;
+        }
+        let mut report = {
+            // Peer data must not wake a local-write sync loop.
+            let _remote = crate::sync_signal::remote_apply();
+            apply_page_from(me.store, me.config_dir, &page.delta, now_ms, link.peer_id())?
+        };
+        // Durable seen-set: survive disconnect / MAX_PAGES_PER_RUN. Reconcile
+        // only when this expired snapshot ends (`!more` on a flagged page).
+        finish_expired_snapshot_page(
+            me.config_dir,
+            link.peer_id(),
+            &page.delta,
+            page.more,
+            now_ms,
+            &mut report,
+        )?;
         run.pages_pulled += 1;
-        cursors.pulled = page.next;
+        if report.memory.skipped_locked > 0 {
+            // WritesOff or locked private memory: keep the AMR cursor.
+            cursors.pulled.items = page.next.items;
+        } else {
+            cursors.pulled = page.next;
+        }
+        if !page.more {
+            cursors.snapshot_in_progress = false;
+        }
         save(cursors, &report);
         merge_report(&mut run.applied, report);
         if !page.more {
             break;
         }
     }
-    for sha256 in mesh_chat::pending_blob_hashes(me.config_dir) {
-        let mut offset = mesh_chat::partial_blob_len(me.config_dir, &sha256);
-        loop {
-            match link.pull_blob_chunk(&sha256, offset, chunk_bytes) {
-                Ok(chunk) => {
-                    let raw_len = base64::engine::general_purpose::STANDARD
-                        .decode(chunk.data_b64.trim())
-                        .map_err(|_| MeshError::Failed("invalid blob chunk base64".into()))?
-                        .len() as u64;
-                    let (complete, written) = apply_blob_chunk(me.config_dir, &chunk)?;
-                    if complete {
-                        run.applied.attachments_applied += written;
+    if !run.more_pending {
+        let rec_status = sync_recovery::load_recovery_status(me.config_dir);
+        if matches!(
+            rec_status.phase,
+            RecoveryPhase::Recovering | RecoveryPhase::Resyncing
+        ) {
+            sync_recovery::mark_recovery_settled(me.config_dir);
+        }
+    }
+    let mut blob_drop: Option<MeshError> = None;
+    let download_blobs = settings.categories.attachments && settings.auto_download_attachments;
+    if download_blobs {
+        for sha256 in mesh_chat::pending_blob_hashes_filtered(me.config_dir, include_lazy) {
+            if mesh_chat::blob_retry_waiting(me.config_dir, &sha256, now_ms) {
+                continue;
+            }
+            let mut offset = mesh_chat::partial_blob_len(me.config_dir, &sha256);
+            loop {
+                match link.pull_blob_chunk(&sha256, offset, chunk_bytes) {
+                    Ok(chunk) => {
+                        let raw_len = match base64::engine::general_purpose::STANDARD
+                            .decode(chunk.data_b64.trim())
+                        {
+                            Ok(bytes) => bytes.len() as u64,
+                            Err(_) => {
+                                mesh_chat::note_blob_retry(me.config_dir, &sha256, "corrupt", now_ms);
+                                break;
+                            }
+                        };
+                        match apply_blob_chunk(me.config_dir, &chunk) {
+                            Ok((complete, written)) => {
+                                if complete {
+                                    run.applied.attachments_applied += written;
+                                    break;
+                                }
+                                if raw_len == 0 {
+                                    mesh_chat::note_blob_retry(me.config_dir, &sha256, "empty", now_ms);
+                                    break;
+                                }
+                                offset = chunk.offset.saturating_add(raw_len);
+                            }
+                            Err(_) => {
+                                mesh_chat::note_blob_retry(me.config_dir, &sha256, "corrupt", now_ms);
+                                break;
+                            }
+                        }
+                    }
+                    Err(MeshError::Unavailable(why))
+                        if why.to_ascii_lowercase().contains("auth")
+                            || why.to_ascii_lowercase().contains("pair") =>
+                    {
                         break;
                     }
-                    if raw_len == 0 {
-                        return Err(MeshError::Failed(
-                            "peer returned empty incomplete blob chunk".into(),
-                        ));
+                    Err(MeshError::Unavailable(_)) => break,
+                    Err(e) => {
+                        mesh_chat::note_blob_retry(me.config_dir, &sha256, "peer", now_ms);
+                        blob_drop = Some(e);
+                        break;
                     }
-                    offset = chunk.offset.saturating_add(raw_len);
                 }
-                Err(MeshError::Unavailable(_)) => break,
-                Err(e) => return Err(e),
             }
         }
     }
@@ -1570,19 +3848,26 @@ pub fn sync_with_peer(
             run.more_pending = true;
             break;
         }
-        let mut page = export_page_with_caps(
+        let mut page = export_page_for_peer(
             me.store,
             me.config_dir,
             cursors.pushed,
             me.device_id,
             now_ms,
             page_bytes,
+            Some(link.peer_id()).filter(|s| !s.is_empty()),
+            &link.receiver_caps(),
             peer_caps,
             send_baseline,
         )?;
         // Recheck immediately before push: if any included chat became
         // excluded since export started, strip those records.
         strip_excluded_from_page(me.config_dir, &mut page);
+        mesh_collections::strip_unsupported_collections(
+            &mut page.delta,
+            me.config_dir,
+            link.peer_id(),
+        );
         if page.delta.is_empty() {
             cursors.pushed = page.next;
             if peer_caps.memory_docs {
@@ -1592,34 +3877,73 @@ pub fn sync_with_peer(
             break;
         }
         let receipt = link.push(&page)?;
-        for sha256 in receipt.missing_blobs {
-            let mut offset = 0u64;
-            let mut unavailable = false;
-            while let Some(chunk) =
-                mesh_chat::read_local_blob_chunk(me.config_dir, &sha256, offset, chunk_bytes)
-                    .map_err(MeshError::Failed)?
-            {
-                let raw_len = base64::engine::general_purpose::STANDARD
-                    .decode(chunk.data_b64.trim())
-                    .map_err(|_| MeshError::Failed("invalid local blob chunk".into()))?
-                    .len() as u64;
-                let total = chunk.total_size;
-                match link.push_blob_chunk(&chunk) {
-                    Ok(()) => {
-                        offset = offset.saturating_add(raw_len);
-                        if offset >= total || raw_len == 0 {
-                            break;
+        mark_page_held_by(me.config_dir, &page, link.peer_id());
+        if settings.categories.attachments {
+            for missing in receipt.missing_blobs {
+                let mut offset = missing.offset;
+                let mut unavailable = false;
+                // Upgraded peers may ask for non-contiguous chunks via bitmap; walk
+                // missing bits when present, else sequential from offset.
+                let mut next_offsets: Vec<u64> = Vec::new();
+                if let Some(b64) = missing.bitmap.as_deref() {
+                    if let Some(bitmap) = crate::mesh_blob_index::ChunkBitmap::from_base64(b64) {
+                        // Need total size from a local probe.
+                        if let Ok(Some(probe)) = mesh_chat::read_local_blob_chunk(
+                            me.config_dir,
+                            &missing.sha256,
+                            0,
+                            mesh_chat::MIN_BLOB_CHUNK_BYTES,
+                        ) {
+                            let n = crate::mesh_blob_index::chunk_count(probe.total_size);
+                            for i in 0..n {
+                                if !bitmap.get(i) {
+                                    next_offsets
+                                        .push((i as u64) * mesh_chat::BLOB_CHUNK_BYTES as u64);
+                                }
+                            }
                         }
                     }
-                    Err(MeshError::Unavailable(_)) => {
-                        unavailable = true;
+                }
+                if next_offsets.is_empty() {
+                    next_offsets.push(offset);
+                }
+                for start in next_offsets {
+                    offset = start;
+                    while let Some(chunk) = mesh_chat::read_local_blob_chunk(
+                        me.config_dir,
+                        &missing.sha256,
+                        offset,
+                        chunk_bytes,
+                    )
+                    .map_err(MeshError::Failed)?
+                    {
+                        let raw_len = base64::engine::general_purpose::STANDARD
+                            .decode(chunk.data_b64.trim())
+                            .map_err(|_| MeshError::Failed("invalid local blob chunk".into()))?
+                            .len() as u64;
+                        let total = chunk.total_size;
+                        match link.push_blob_chunk(&chunk) {
+                            Ok(()) => {
+                                offset = offset.saturating_add(raw_len);
+                                // Sequential within this requested offset run.
+                                if missing.bitmap.is_some() || offset >= total || raw_len == 0 {
+                                    break;
+                                }
+                            }
+                            Err(MeshError::Unavailable(_)) => {
+                                unavailable = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if unavailable {
                         break;
                     }
-                    Err(e) => return Err(e),
                 }
-            }
-            if unavailable {
-                break;
+                if unavailable {
+                    break;
+                }
             }
         }
         pushed += 1;
@@ -1627,12 +3951,23 @@ pub fn sync_with_peer(
         if peer_caps.memory_docs && !page.more {
             cursors.memory_docs_baseline_sent = true;
         }
+        crate::sync_gc::record_ack(
+            me.config_dir,
+            link.peer_id(),
+            page.next.items,
+            page.next.amr,
+            now_ms,
+        );
         save(cursors, &ApplyReport::default());
         if !page.more {
             break;
         }
     }
     run.pages_pushed = pushed;
+    if let Some(err) = blob_drop {
+        return Err(err);
+    }
+    crate::sync_signal::remote_applied(crate::sync_signal::Applied::of(&run.applied), catchup);
     Ok(run)
 }
 
@@ -1668,6 +4003,11 @@ fn merge_report(total: &mut ApplyReport, page: ApplyReport) {
     total.memory_docs_applied += page.memory_docs_applied;
     total.memory_docs_deleted += page.memory_docs_deleted;
     total.memory_docs_conflicts += page.memory_docs_conflicts;
+    total.paused |= page.paused;
+    total.conflicts_created += page.conflicts_created;
+    total.conflicts_resolved += page.conflicts_resolved;
+    total.skipped_by_category += page.skipped_by_category;
+    total.skipped_by_size += page.skipped_by_size;
     for name in page.quarantined_skills {
         push_unique(&mut total.quarantined_skills, name);
     }

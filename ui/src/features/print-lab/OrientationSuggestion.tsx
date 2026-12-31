@@ -26,6 +26,36 @@ function rotated(object: Object3D, volume: BuildVolume, pose: ModelPose, option:
 
 const rounded = (n: number) => Math.round(n).toLocaleString();
 
+/** Plain name for a face normal in Z-up, front=-Y, right=+X bed coordinates. */
+export function faceDirectionLabel(normal: Vec3): string {
+  const [x, y, z] = normal;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  if (az >= ax && az >= ay) return z >= 0 ? "Top" : "Bottom";
+  if (ay >= ax) return y <= 0 ? "Front" : "Back";
+  return x >= 0 ? "Right side" : "Left side";
+}
+
+/** Plain picker labels with area in mm²; raw normals live only in the tooltip title. */
+export function formatFaceOptions(faces: { normal: Vec3; area: number }[]): { label: string; title: string }[] {
+  const names = faces.map((f) => faceDirectionLabel(f.normal));
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return faces.map((f, i) => {
+    const base = names[i];
+    const total = counts.get(base) ?? 0;
+    const next = (seen.get(base) ?? 0) + 1;
+    seen.set(base, next);
+    const name = total > 1 ? `${base} ${next}` : base;
+    return {
+      label: `${name} · ${rounded(f.area)} mm²`,
+      title: `Normal: ${f.normal.map((n) => n.toFixed(2)).join(", ")}`,
+    };
+  });
+}
+
 export function OrientationSuggestion({ name, object, source, pose, volume, disabled, onPreview, onApply, onPick, scope, onUndo, onOpen }: {
   name: string; object: Object3D; source: ArrayBuffer; pose: ModelPose; volume: BuildVolume;
   disabled?: boolean; scope?: string;
@@ -47,6 +77,14 @@ export function OrientationSuggestion({ name, object, source, pose, volume, disa
   const generation = useRef(0);
   const key = JSON.stringify([name, pose, volume, scope, disabled]);
   const faces = useMemo(() => picking ? faceDirections(object) : [], [object, picking]);
+  const faceChoices = useMemo(
+    () => faces.map((f) => ({ area: f.area, worldNormal: posedFaceNormal(object, pose, f.normal) })),
+    [faces, object, pose],
+  );
+  const faceOptions = useMemo(
+    () => formatFaceOptions(faceChoices.map((c) => ({ normal: c.worldNormal, area: c.area }))),
+    [faceChoices],
+  );
   const result = reply?.result;
   useEffect(() => {
     if (!face || picking) return;
@@ -137,18 +175,24 @@ export function OrientationSuggestion({ name, object, source, pose, volume, disa
     }
   }
 
-  const title = busy ? "Checking orientations…" : error || (result?.kind === "protected" ? "Print-in-place model: keeping it flat as placed."
+  const status = busy ? "Checking orientations…"
+    : error ? ""
+    : result?.kind === "protected" ? "Print-in-place model: keeping it flat as placed."
     : result?.kind === "noFit" ? "No orientation fits the active build volume."
     : result?.kind === "optimal" ? "Current orientation is already a good choice."
-    : result ? "Better orientation found" : undo ? "Orientation applied." : "");
-  return <section className="orientation" data-open={!!title} aria-label="Orientation">
+    : result ? "Better orientation found"
+    : undo ? "Orientation applied."
+    : "";
+  const showError = !busy && error;
+  return <section className="orientation" data-open={Boolean(status || showError)} aria-label="Orientation">
     <div className="print-lab-plate-row">
       <button type="button" disabled={disabled || busy} onClick={() => void run()}>Auto-Orient</button>
       {busy && <button type="button" onClick={close}>Cancel</button>}
       {error && <button type="button" onClick={() => void run(face)}>Retry</button>}
       {undo && !busy && !result && <button type="button" onClick={() => { close(); if (onUndo) onUndo(); else onApply(undo.before); setUndo(undefined); }}>Undo</button>}
     </div>
-    {title && <strong role="status">{title}</strong>}
+    {status && <strong role="status">{status}</strong>}
+    {showError && <p className="error orientation-error" role="alert">{error}</p>}
     {!busy && (result?.kind === "suggestions" || result?.kind === "optimal") && <>
       <div className="print-lab-plate-row">
         <button type="button" aria-pressed={picking} onClick={() => {
@@ -160,11 +204,11 @@ export function OrientationSuggestion({ name, object, source, pose, volume, disa
         {face && <button type="button" onClick={() => void run()}>Clear</button>}
       </div>
       {picking && <select aria-label="Decorative face" value="" onChange={(event) => {
-        const choice = faces[Number(event.target.value)];
-        if (choice) void run(posedFaceNormal(object, pose, choice.normal));
+        const choice = faceChoices[Number(event.target.value)];
+        if (choice) void run(choice.worldNormal);
       }}>
         <option value="" disabled>Click a face or choose one</option>
-        {faces.map((f, i) => <option key={i} value={i}>Face {i + 1} · {rounded(f.area)} mm² · {f.normal.map((n) => n.toFixed(2)).join(", ")}</option>)}
+        {faceOptions.map((opt, i) => <option key={i} value={i} title={opt.title}>{opt.label}</option>)}
       </select>}
       {result.kind === "suggestions" && !picking && <>
         <div className="print-lab-plate-row">

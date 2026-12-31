@@ -738,13 +738,14 @@ impl AmrStore {
         }
 
         for m in &report.merges {
-            self.link(&m.kept, &m.merged, EdgeRel::Supersedes)?;
             let id = NodeId::parse(&m.merged)?;
             self.write_tombstone(
                 &id,
                 now_ms,
                 &format!("by: dream {date}\nmerged into: {}\n", m.kept),
             )?;
+            // Tombstone drops incident edges; the supersedes link is the merge record.
+            self.link(&m.kept, &m.merged, EdgeRel::Supersedes)?;
         }
         for r in &report.retired {
             let id = NodeId::parse(&r.id)?;

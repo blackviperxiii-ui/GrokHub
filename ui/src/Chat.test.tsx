@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
         autocomplete: false,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -88,6 +89,7 @@ const api = vi.hoisted(() => ({
   revealSaved: vi.fn(),
   quickChips: vi.fn<(surface: string, id?: string, draft?: string, mode?: SessionMode) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
+  settleHiddenChip: vi.fn<(surface: string, id: string, answer: string) => Promise<boolean>>(),
   codeSessionPlan: vi.fn<(id: string) => Promise<string | null>>(),
   decisionInbox: vi.fn(() => Promise.resolve([])),
   answerInbox: vi.fn(() => Promise.resolve("answered")),
@@ -189,6 +191,7 @@ vi.mock("./api", () => ({
   revealSaved: api.revealSaved,
   quickChips: api.quickChips,
   chipOutcome: api.chipOutcome,
+  settleHiddenChip: api.settleHiddenChip,
   decisionInbox: api.decisionInbox,
   answerInbox: api.answerInbox,
   replyPick: api.replyPick,
@@ -227,6 +230,9 @@ vi.mock("./api", () => ({
   stageAttachmentPaths: vi.fn(),
   pickAttachments: vi.fn(),
   removeAttachment: vi.fn(),
+  listChatDeferredAttachments: vi.fn(() => Promise.resolve([])),
+  ensureChatAttachment: vi.fn(),
+  onSyncApplied: () => Promise.resolve(() => {}),
   // Chat mounts useShellUpdate; idle keeps the strip quiet in these tests.
   getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
   onShellUpdateProgress: () => Promise.resolve(() => {}),
@@ -237,6 +243,7 @@ vi.mock("./api", () => ({
 import {
   AGENT_EMPTY,
   AGENT_PLACEHOLDER,
+  applyDoneReply,
   applyEvent,
   Chat,
   CHAT_EMPTY,
@@ -343,8 +350,8 @@ async function startTurn(text: string) {
   return api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
 }
 
-function emit(conversationId: string, event: ChatEvent) {
-  act(() => api.handler?.({ conversationId, event }));
+function emit(conversationId: string, event: ChatEvent, meta?: ChatEnvelope["meta"]) {
+  act(() => api.handler?.({ conversationId, event, meta }));
 }
 
 /** A question card; with `labels` it offers them as buttons. */
@@ -377,6 +384,22 @@ function localAi(state: string, on: boolean): LocalAiView {
       ],
     },
   } as unknown as LocalAiView;
+}
+
+/** Settings → Behavior → Send reply suggestions on click. */
+function sendReplyChips(on: boolean) {
+  api.getBehavior.mockResolvedValue({
+    closeToTray: true,
+    behavior: {
+      autocomplete: false,
+      composerGlow: false,
+      suggestions: true,
+      sendReplyChips: on,
+      quietStart: "",
+      quietEnd: "",
+      lane: "coding",
+    },
+  });
 }
 
 describe("Chat", () => {
@@ -426,6 +449,7 @@ describe("Chat", () => {
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getBehavior.mockReset().mockResolvedValue({
       closeToTray: true,
@@ -433,6 +457,7 @@ describe("Chat", () => {
         autocomplete: false,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -477,6 +502,7 @@ describe("Chat", () => {
         autocomplete: true,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -514,6 +540,7 @@ describe("Chat", () => {
         autocomplete: false,
         composerGlow: true,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -670,25 +697,48 @@ describe("Chat", () => {
     expect(box).toHaveValue("keep me in the box");
   });
 
-  it("a send prefill (a page's ask-now run) goes as a chat message, leaving the box alone", async () => {
+  it("a send prefill (a page's ask-now run) goes as an untyped chat message, leaving the box alone", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
     await userEvent.type(box, "half typed");
     rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Run this: ls", n: 1, send: true }} />);
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    expect(api.sendChat.mock.calls[0].slice(1)).toEqual(["Run this: ls", "chat"]);
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
+      "Run this: ls",
+      "chat",
+      [],
+      ["Run this: ls"],
+    ]);
     expect(box).toHaveValue("half typed");
   });
 
-  it("a send prefill with shown displays the friendly label while sending the full prompt", async () => {
+  it("a typed send prefill (Devices task box) keeps provenance as typed", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     rerender(
       <Chat
         onOpenSettings={() => {}}
+        prefill={{ text: "check patch notes on the device", n: 1, send: true, typed: true }}
+      />,
+    );
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    // Typed send: mode is chat, no untyped array (contrast the untyped send prefill).
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
+      "check patch notes on the device",
+      "chat",
+    ]);
+  });
+
+  it("a send prefill with shown displays the friendly label while sending the full untyped prompt", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const prompt = 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}';
+    rerender(
+      <Chat
+        onOpenSettings={() => {}}
         prefill={{
-          text: 'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
+          text: prompt,
           shown: "Review uncommitted changes",
           n: 1,
           send: true,
@@ -696,12 +746,23 @@ describe("Chat", () => {
       />,
     );
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
-    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([
-      'Review the uncommitted changes. Reply with JSON: {"verdict":"approve"}',
-      "chat",
-    ]);
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([prompt, "chat", [], [prompt]]);
     expect(screen.getByText("Review uncommitted changes")).toBeInTheDocument();
     expect(screen.queryByText(/Reply with JSON/)).not.toBeInTheDocument();
+  });
+
+  it("marks a goal follow-up send prefill as untyped while a typed message stays typed", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const followUp =
+      "Help me pick a night this week for my next World of Warcraft session. My goal there: clear the raid.";
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: followUp, n: 1, send: true }} />);
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0].slice(1)).toEqual([followUp, "chat", [], [followUp]]);
+
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "check patch notes{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual(["check patch notes", undefined]);
   });
 
   it("a send prefill with shown uses the concise label when steering a running reply", async () => {
@@ -748,7 +809,9 @@ describe("Chat", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    await waitFor(() => expect(api.sendChat).toHaveBeenLastCalledWith(id, "Run this: ls", undefined));
+    await waitFor(() =>
+      expect(api.sendChat).toHaveBeenLastCalledWith(id, "Run this: ls", undefined, [], ["Run this: ls"]),
+    );
   });
 
   it("Run selected sends the chosen fix as the next turn and leaves the box alone", async () => {
@@ -771,6 +834,8 @@ describe("Chat", () => {
     expect(api.sendChat.mock.calls[1].slice(1)).toEqual([
       "Fix port 53 conflict: Stop the other service",
       undefined,
+      [],
+      ["Fix port 53 conflict: Stop the other service"],
     ]);
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("leave this");
     expect(await screen.findByText("Fix port 53 conflict: Stop the other service")).toHaveAttribute(
@@ -799,7 +864,12 @@ describe("Chat", () => {
     finish();
     await userEvent.click(screen.getByRole("button", { name: "Do all" }));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1].slice(1)).toEqual(["Fix 1/2\nFix 2/2", undefined]);
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual([
+      "Fix 1/2\nFix 2/2",
+      undefined,
+      [],
+      ["Fix 1/2\nFix 2/2"],
+    ]);
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
   });
 
@@ -823,6 +893,8 @@ describe("Chat", () => {
         id,
         "Fix port 53 conflict: Stop the other service",
         undefined,
+        [],
+        ["Fix port 53 conflict: Stop the other service"],
       ),
     );
   });
@@ -1085,6 +1157,27 @@ describe("Chat", () => {
     expect(screen.getByText("read_file")).toBeVisible();
   });
 
+  it("recap keeps a user-requested draft that streaming already showed", () => {
+    const draft =
+      "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    let items: Item[] = [{ kind: "user", text: "Draft an email to the team about the outage." }];
+    items = applyEvent(items, { kind: "text", text: draft });
+    expect(items.some((it) => it.kind === "assistant" && it.text.includes("Dear team"))).toBe(true);
+    items = applyEvent(items, {
+      kind: "recap",
+      body: draft,
+      lines: [],
+      needsYou: [],
+      undo: [],
+      steps: [],
+    });
+    const assistant = items.find((it) => it.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind !== "assistant") return;
+    expect(assistant.text).toContain("Dear team");
+    expect(assistant.text).toContain("Count: ~60 words");
+  });
+
   it("a finished turn does not show an Evidence strip", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -1121,7 +1214,7 @@ describe("Chat", () => {
       { kind: "thought", text: "Need a snapshot." },
       { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" },
       { kind: "thought", text: "Now write." },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 
@@ -1138,7 +1231,12 @@ describe("Chat", () => {
       items = applyEvent(items, event);
     }
     expect(items.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Let me write it. Done.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Let me write it. Done.",
+        streamBuf: "Let me write it. Done.",
+        streaming: true,
+      },
     ]);
     expect(items.map((item) => item.kind)).toEqual(["user", "tool", "thought", "assistant", "recap"]);
     expect(items[2]).toEqual({ kind: "thought", text: "Waiting for the model to come back." });
@@ -1973,7 +2071,13 @@ describe("Chat", () => {
 
     await userEvent.type(screen.getByLabelText("Message"), "{Enter}");
     await waitFor(() =>
-      expect(api.sendChat).toHaveBeenLastCalledWith("shell-m1", "Mission from my decision journal: Q", undefined),
+      expect(api.sendChat).toHaveBeenLastCalledWith(
+        "shell-m1",
+        "Mission from my decision journal: Q",
+        undefined,
+        [],
+        ["Mission from my decision journal: Q"],
+      ),
     );
 
     rerender(<Chat onOpenSettings={() => {}} prefill={{ ...mission, text: "again", n: 2 }} />);
@@ -2015,12 +2119,13 @@ describe("Chat", () => {
     expect(onOpenView).toHaveBeenCalledWith("objectives");
   });
 
-  it("a reply's follow-ups join the composer's chips, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the composer's chips, and with sending on a tap sends one in its reply's mode", async () => {
+    sendReplyChips(true);
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
     emit(id, { kind: "text", text: "TypeError in parse_row." });
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
     api.quickChips.mockResolvedValue([
       chip("reply-0", "Fix the cause", "Fix the root cause in parse_row.", { mode: "plan" }),
       chip("reply-1", "Add a test", "Add a test for parse_row."),
@@ -2030,7 +2135,7 @@ describe("Chat", () => {
     emit(id, { kind: "suggestions", items: [] });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(api.quickChips).toHaveBeenLastCalledWith("composer", id, "", undefined);
     const taps = () =>
       within(row)
@@ -2050,8 +2155,71 @@ describe("Chat", () => {
       expect(api.sendChat).toHaveBeenLastCalledWith(id, "Fix the root cause in parse_row.", "plan"),
     );
     expect(screen.getByText("Fix the root cause in parse_row.")).toHaveAttribute("data-role", "user");
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
     finish();
+  });
+
+  it("a reply's own suggestion goes in the box to edit first, and still plans", async () => {
+    api.quickChips.mockResolvedValue([
+      chip("reply-0", "Add a test", "Add a test for parse_row."),
+      chip("reply-1", "Fix the cause", "Fix the root cause.", { mode: "plan" }),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    await userEvent.click(await screen.findByRole("button", { name: "Add a test" }));
+    expect(box).toHaveValue("Add a test for parse_row.");
+    await waitFor(() => expect(box).toHaveFocus());
+    await waitFor(() => expect(box.selectionStart).toBe("Add a test for parse_row.".length));
+    expect(api.chipOutcome).toHaveBeenCalledWith("composer", "reply-0", true);
+    expect(api.sendChat).not.toHaveBeenCalled();
+    await userEvent.clear(box);
+    await userEvent.click(await screen.findByRole("button", { name: "Fix the cause" }));
+    expect(box).toHaveValue("/plan Fix the root cause.");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("a starter sends on a click, and Shift+click or Alt+click never does, whatever the setting", async () => {
+    sendReplyChips(true);
+    api.sendChat.mockResolvedValue("end_turn");
+    api.quickChips.mockResolvedValue([
+      chip("seed-1", "Find a duo", "Find a duo."),
+      chip("reply-0", "Add a test", "Add a test."),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    fireEvent.click(await screen.findByRole("button", { name: "Add a test" }), { shiftKey: true, detail: 1 });
+    expect(box).toHaveValue("Add a test.");
+    await userEvent.clear(box);
+    fireEvent.click(await screen.findByRole("button", { name: "Find a duo" }), { altKey: true, detail: 1 });
+    expect(box).toHaveValue("Find a duo.");
+    expect(api.sendChat).not.toHaveBeenCalled();
+    await userEvent.clear(box);
+    await userEvent.click(await screen.findByRole("button", { name: "Find a duo" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0][1]).toBe("Find a duo.");
+    expect(box).toHaveValue("");
+  });
+
+  it("× offers Undo above the box, one Shift+Tab away, and Undo goes back to typing", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    (await screen.findByRole("button", { name: "Explain it" })).focus();
+    api.quickChips.mockResolvedValue([]);
+    await userEvent.keyboard("{Delete}");
+    expect(box).toHaveFocus();
+    const note = screen.getByRole("group", { name: "Hidden suggestion" });
+    expect(note).toHaveTextContent("Chip hidden");
+    expect(note.closest("form.composer")).not.toBeNull();
+    await userEvent.tab({ shift: true });
+    expect(within(note).getByRole("button", { name: "Don't suggest again" })).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    expect(within(note).getByRole("button", { name: "Undo" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(box).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Explain it" })).toBeVisible();
+    await waitFor(() => expect(api.settleHiddenChip.mock.calls).toEqual([["composer", "pred-1", "undo"]]));
+    expect(api.sendChat).not.toHaveBeenCalled();
   });
 
   it("a chip adds to what is typed, Go opens its page, and × hides one", async () => {
@@ -2061,7 +2229,7 @@ describe("Chat", () => {
       { ...chip("nav-1", "Automations", "__nav:night"), action: "go", view: "automations" },
     ]);
     render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     await userEvent.type(screen.getByLabelText("Message"), "half typed");
     await userEvent.click(within(row).getByRole("button", { name: "Explain it" }));
     expect(screen.getByLabelText("Message")).toHaveValue("half typed Explain the error.");
@@ -2081,7 +2249,7 @@ describe("Chat", () => {
     ]);
     api.companionSetNote.mockResolvedValue("beat Megaera next");
     render(<Chat onOpenSettings={() => {}} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     await userEvent.click(within(row).getByRole("button", { name: "Note for Hades" }));
     const dialog = await screen.findByRole("dialog", { name: "Note for Hades" });
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "game:note:7", true);
@@ -2117,7 +2285,7 @@ describe("Chat", () => {
       { ...chip("nav-1", "Automations", "__nav:night"), action: "go", view: "automations" },
     ]);
     render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
-    await screen.findByRole("group", { name: "Suggestions" });
+    await screen.findByRole("toolbar", { name: "Suggestions" });
     fireEvent.keyDown(window, { key: "™", code: "Digit2", altKey: true });
     expect(onOpenView).toHaveBeenCalledWith("automations");
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "nav-1", true);
@@ -2126,7 +2294,7 @@ describe("Chat", () => {
   it("the chips sit in the composer between its side buttons, once, with no strip left on top", async () => {
     api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
     const { container } = render(<Chat onOpenSettings={() => {}} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(container.querySelectorAll(".quick-chips")).toHaveLength(1);
     expect(container.querySelector(".chat > .quick-chips")).toBeNull();
     expect(row.closest("form.composer")).not.toBeNull();
@@ -2156,7 +2324,7 @@ describe("Chat", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Hide Explain it" }));
     expect(api.chipOutcome.mock.calls).toEqual([["composer", "pred-1", false]]);
     await userEvent.click(await screen.findByRole("button", { name: "Hide Add a test" }));
-    await waitFor(() => expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull());
     expect(api.sendChat).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Message")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
@@ -2166,7 +2334,7 @@ describe("Chat", () => {
     api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await screen.findByRole("group", { name: "Suggestions" });
+    await screen.findByRole("toolbar", { name: "Suggestions" });
     await startTurn("the build failed");
     expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Explain it" })).toBeNull();
@@ -2189,7 +2357,7 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
     expect(screen.getByText("There are 12 files.")).toBeVisible();
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
   });
 
   it("/scratch opens a scratch chat that says it reads and saves no memory", async () => {
@@ -2936,7 +3104,7 @@ describe("Chat", () => {
     api.sendChat.mockResolvedValue("end_turn");
     api.quickChips.mockResolvedValue([chip("start", "Start here", "Start here")]);
     render(<Chat onOpenSettings={() => {}} remote />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(within(row).getByRole("button", { name: "Start here" })).toBeVisible();
     // The computer refuses chips for a chat this browser has not sent in.
     expect(api.quickChips.mock.calls.map(([surface, id]) => [surface, id])).toEqual([["composer", undefined]]);
@@ -3401,7 +3569,7 @@ describe("applyEvent", () => {
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     expect(once.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Hey there.", streaming: true },
+      { kind: "assistant", text: "Hey there.", streamBuf: "Hey there.", streaming: true },
     ]);
     let two: Item[] = [
       { kind: "user", text: "hey, what's up" },
@@ -3418,7 +3586,93 @@ describe("applyEvent", () => {
   it("does not collapse a mid-stream append that lacks . ! ?", () => {
     let items: Item[] = [{ kind: "assistant", text: "haha", streaming: true }];
     items = applyEvent(items, { kind: "text", text: "haha" });
-    expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
+    expect(items).toEqual([
+      { kind: "assistant", text: "hahahaha", streamBuf: "hahahaha", streaming: true },
+    ]);
+  });
+
+  it("folds a substantial blank-line duplicate in one streaming bubble", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    let items: Item[] = [{ kind: "user", text: "what are you wearing" }];
+    items = applyEvent(items, { kind: "text", text: unit });
+    items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
+    expect(items.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: unit, streamBuf: unit, streaming: true },
+    ]);
+  });
+
+  it("Done replaces duplicated live text with the canonical reply, twice the same", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const live: Item[] = [
+      { kind: "user", text: "what are you wearing" },
+      { kind: "assistant", text: `${unit}\n\n${unit}`, streaming: true },
+    ];
+    const once = applyDoneReply(live, [unit]);
+    expect(once).toEqual([
+      { kind: "user", text: "what are you wearing" },
+      { kind: "assistant", text: unit, streaming: false },
+    ]);
+    expect(applyDoneReply(once, [unit])).toEqual(once);
+  });
+
+  it("Done keeps narration above a tool card and the final answer below it", () => {
+    const live: Item[] = [
+      { kind: "user", text: "check the file" },
+      { kind: "assistant", text: "Let me read the file.", streaming: false },
+      { kind: "tool", id: "c1", title: "read_file", status: "done", detail: "" },
+      { kind: "assistant", text: "The file is valid.", streaming: true },
+    ];
+    const done = applyDoneReply(live, ["Let me read the file.", "The file is valid."]);
+    expect(done.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(done.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Let me read the file.",
+      "The file is valid.",
+    ]);
+    // A single joined segment must not fold the final answer up above the tool.
+    const joined = applyDoneReply(live, ["Let me read the file.The file is valid."]);
+    expect(joined.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(joined.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Let me read the file.",
+      "The file is valid.",
+    ]);
+  });
+
+  it("Done does not put a Finished block back after a recap card took it", () => {
+    const live: Item[] = [
+      { kind: "user", text: "fix it" },
+      { kind: "assistant", text: "Fixed it.", streaming: false },
+      {
+        kind: "recap",
+        body: "Fixed it.",
+        lines: [{ status: "done", text: "Read the file" }],
+        needsYou: [],
+        undo: [],
+        steps: [],
+      },
+    ];
+    const withFinished = applyDoneReply(live, [
+      "Fixed it.\n\nFinished\n- Done: Read the file",
+    ]);
+    expect(withFinished.find((item) => item.kind === "assistant")).toEqual({
+      kind: "assistant",
+      text: "Fixed it.",
+      streaming: false,
+    });
+    expect(withFinished.some((item) => item.kind === "recap")).toBe(true);
+  });
+
+  it("keeps a user-requested repeat when collapsing a streaming bubble", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const kept = `${unit}\n\n${unit}`;
+    let items: Item[] = [{ kind: "user", text: "please say it twice" }];
+    items = applyEvent(items, { kind: "text", text: unit });
+    items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
+    expect(items.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: kept, streamBuf: kept, streaming: true },
+    ]);
   });
 
   it("folds a failed draft into a thought so one bubble shows only the final attempt", () => {
@@ -3431,7 +3685,12 @@ describe("applyEvent", () => {
       { kind: "user", text: "what is the card?" },
       { kind: "thought", text: "Draft one: I'll check the card.", draft: true },
       { kind: "thought", text: "Look it up this time." },
-      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Final answer: the card is 0.09.",
+        streamBuf: "Final answer: the card is 0.09.",
+        streaming: true,
+      },
     ]);
   });
 
@@ -3479,7 +3738,12 @@ describe("applyEvent", () => {
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
-      { kind: "assistant", text: "It maps names to addresses.", streaming: true },
+      {
+        kind: "assistant",
+        text: "It maps names to addresses.",
+        streamBuf: "It maps names to addresses.",
+        streaming: true,
+      },
       {
         kind: "modelLine",
         text: "Gemma 4 E2B",
@@ -3610,9 +3874,9 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "text", text: "Done." });
     expect(items).toEqual([
       { kind: "user", text: "go" },
-      { kind: "assistant", text: "Looking.", streaming: true },
+      { kind: "assistant", text: "Looking.", streamBuf: "Looking.", streaming: true },
       { kind: "tool", id: "t", title: "read_file", status: "completed", detail: "a.txt" },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 
@@ -3992,6 +4256,24 @@ describe("Chat history", () => {
       { kind: "user", text: "attach the file" },
       { kind: "assistant", text: "switching to Get self", streaming: false },
     ]);
+  });
+
+  it("itemsFrom never restores raw think tags when the filter strips the answer", () => {
+    const thoughtOnly: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "hi" },
+        { role: "assistant", text: "<think>private reasoning</think>" },
+      ],
+    };
+    const items = itemsFrom(thoughtOnly);
+    expect(JSON.stringify(items)).not.toContain("<think>");
+    expect(JSON.stringify(items)).not.toContain("private reasoning</think>");
+    const assistants = items.filter((it) => it.kind === "assistant");
+    expect(assistants).toHaveLength(0);
+    expect(items.some((it) => it.kind === "thought" && it.text.includes("private reasoning"))).toBe(
+      true,
+    );
   });
 
   it("hides compaction summary, ledger and standing rules on reload", () => {
@@ -4597,6 +4879,7 @@ describe("Chat steering", () => {
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.cancelChat.mockReset().mockResolvedValue();
     // The reply turns words away unless a test says it takes them, as one
@@ -4980,7 +5263,7 @@ describe("Chat steering", () => {
         : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
     );
     const labels = async () =>
-      within(await screen.findByRole("group", { name: "Suggestions" }))
+      within(await screen.findByRole("toolbar", { name: "Suggestions" }))
         .getAllByRole("button")
         .filter((b) => !b.getAttribute("aria-label")?.startsWith("Hide"))
         .map((b) => b.textContent);
@@ -5008,7 +5291,7 @@ describe("Chat steering", () => {
         : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
     );
     render(<Chat onOpenSettings={() => {}} />);
-    const group = await screen.findByRole("group", { name: "Suggestions" });
+    const group = await screen.findByRole("toolbar", { name: "Suggestions" });
     await waitFor(() => expect(within(group).getByRole("button", { name: "Run the tests" })).toBeInTheDocument());
     expect(api.quickChips.mock.calls.some(([surface]) => surface === "code")).toBe(true);
     projectGet.mockResolvedValue(null);
@@ -5134,6 +5417,7 @@ describe("Chat activity density", () => {
     api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.handler = null;
     localStorage.clear();
   });
@@ -5681,5 +5965,23 @@ describe("Chat planStore sync, literal Steered text, and mid-run UX", () => {
     expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
     expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
     await act(async () => finish());
+  });
+
+  it("ignores a duplicate event identity and Done replaces the live duplicate", async () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("what are you wearing");
+    emit(id, { kind: "text", text: unit }, { runId: "run-1", seq: 0 });
+    emit(id, { kind: "text", text: unit }, { runId: "run-1", seq: 0 });
+    expect(await screen.findByText(unit)).toBeVisible();
+    expect(screen.queryByText(`${unit}${unit}`)).toBeNull();
+    emit(id, { kind: "text", text: `\n\n${unit}` }, { runId: "run-1", seq: 1 });
+    emit(id, { kind: "done", stop: "end_turn", reply: [unit] }, { runId: "run-1", seq: 2 });
+    emit(id, { kind: "done", stop: "end_turn", reply: [unit] }, { runId: "run-1", seq: 2 });
+    expect(await screen.findByText(unit)).toBeVisible();
+    expect(screen.queryByText(`${unit}\n\n${unit}`)).toBeNull();
+    finish();
   });
 });

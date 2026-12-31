@@ -1171,6 +1171,7 @@ fn resolved_waiting_loop_closes_in_anticipation_store() {
             why_now: (!l.why_now.is_empty()).then(|| l.why_now.clone()),
             target_artifact: (!l.target_artifact.is_empty()).then(|| l.target_artifact.clone()),
             status: l.status.clone(),
+            source_chat: None,
         })
         .collect();
     nyx_core::anticipation::ingest(&mut store, &drafts, &[], T0 + 60_000);
@@ -1178,4 +1179,97 @@ fn resolved_waiting_loop_closes_in_anticipation_store() {
         store.loops[0].status,
         nyx_core::anticipation::LoopStatus::Closed
     );
+}
+
+#[test]
+fn sanitize_output_enforces_tier_a_tier_b_anti_echo_and_dedup_on_memories() {
+    let sources = [
+        "Always use K2 Plus calibration except for TPU",
+        "I'm feeling overwhelmed today",
+    ];
+    let raw = DialogueReflectOutput {
+        personal_updates: vec![
+            PersonalUpdate {
+                group: "Preferences".into(),
+                slot_key: "calibration".into(),
+                summary: "Always use K2 Plus calibration except for TPU".into(),
+                confidence: 0.9,
+            },
+            PersonalUpdate {
+                group: "Preferences".into(),
+                slot_key: "calibration".into(),
+                summary: "Always use K2 Plus calibration except for TPU.".into(),
+                confidence: 0.9,
+            },
+            PersonalUpdate {
+                group: "About".into(),
+                slot_key: "health".into(),
+                summary: "Takes insulin for diabetes daily".into(),
+                confidence: 0.9,
+            },
+            PersonalUpdate {
+                group: "About".into(),
+                slot_key: "bank".into(),
+                summary: "IBAN DE89 3704 0044 0532 0130 00".into(),
+                confidence: 0.9,
+            },
+        ],
+        memory_cards: vec![
+            MemoryCardDraft {
+                summary: "Always use K2 Plus calibration except for TPU".into(),
+                category: "hardware".into(),
+                why_saved: "Standing calibration rule".into(),
+                replaces: None,
+            },
+            MemoryCardDraft {
+                summary: "Always use K2 Plus calibration except for TPU.".into(),
+                category: "hardware".into(),
+                why_saved: "Duplicate rule".into(),
+                replaces: None,
+            },
+            MemoryCardDraft {
+                summary: "User is feeling overwhelmed today".into(),
+                category: "about".into(),
+                why_saved: "Mood".into(),
+                replaces: None,
+            },
+        ],
+        temporal_memories: vec![
+            crate::temporal_memory::ReflectedMemory {
+                content: "Always use K2 Plus calibration except for TPU".into(),
+                aspect_type: "preference".into(),
+                topic: "user:calibration".into(),
+                source_turns: vec![1],
+                ..Default::default()
+            },
+            crate::temporal_memory::ReflectedMemory {
+                content: "Waiting on usage reset".into(),
+                aspect_type: "event".into(),
+                topic: "user:status".into(),
+                source_turns: vec![2],
+                ..Default::default()
+            },
+        ],
+        what_worked: vec![
+            "Clear calibration guidance".into(),
+            "Takes insulin daily".into(),
+        ],
+        ..Default::default()
+    };
+
+    let (clean, _) = sanitize_output_with_sources(raw, &sources);
+    assert_eq!(
+        clean.personal_updates.len(),
+        1,
+        "{:?}",
+        clean.personal_updates
+    );
+    assert_eq!(clean.memory_cards.len(), 1, "{:?}", clean.memory_cards);
+    assert_eq!(
+        clean.temporal_memories.len(),
+        1,
+        "{:?}",
+        clean.temporal_memories
+    );
+    assert_eq!(clean.what_worked, vec!["Clear calibration guidance"]);
 }

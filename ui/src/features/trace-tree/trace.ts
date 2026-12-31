@@ -3,6 +3,7 @@
 // says. TraceTree.tsx draws it.
 import type { ChatEvent, ThoughtSource, TranscriptLine } from "../../api";
 import type { Item } from "../../Chat";
+import { hasLeakSignal, isLeakedAssistantText, visibleReplyText } from "../chat/visibleReply";
 
 /** A tree's fold, once the person chose one. */
 export type Fold = "expanded" | "minimized";
@@ -304,11 +305,90 @@ export function traceChannels(nodes: readonly TraceNode[]): Channel[] {
   return channels.length > 1 ? channels : [];
 }
 
-/** Count of failed tool steps inside a trace. */
+const SHELL_TOOL_NAMES = new Set([
+  "run_terminal_command",
+  "run terminal command",
+  "shell",
+  "bash",
+  "terminal",
+  "powershell",
+  "pwsh",
+  "cmd",
+  "edit_verify",
+  "edit verify",
+]);
+
+const INFRA_ERROR_SIGNS = [
+  "exit 126",
+  "exit 127",
+  "exit 9009",
+  "timed out",
+  "cancelled",
+  "canceled",
+  "command not found",
+  "is not recognized as",
+  "commandnotfoundexception",
+  "parsererror",
+  "denied by permission policy",
+  "no workspace in this chat",
+  "not executed:",
+];
+
+const TEST_RUNNER_CMD =
+  /\b(?:cargo\s+(?:test|nextest)|pytest|python3?\s+-m\s+(?:pytest|unittest)|unittest|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|vitest|jest|mocha|go\s+test|dotnet\s+test|bun\s+test|deno\s+test|node\s+--test|rspec|phpunit|ctest|mvn\s+test|gradle\s+test)\b/i;
+
+function commandFromArgs(args: string | undefined): string {
+  if (!args) return "";
+  try {
+    const parsed = JSON.parse(args) as { command?: unknown };
+    if (typeof parsed?.command === "string") return parsed.command;
+  } catch {
+    // Raw preview string rather than JSON arguments.
+  }
+  return args;
+}
+
+/** True when a shell/verification tool exited non-zero because of test failures
+ * in clean test output (e.g. reproducing a baseline failing test before fixing
+ * it), rather than a broken command, timeout, cancellation, or tool error. */
+export function isExpectedTestExit(tool: ToolItem): boolean {
+  if (toolState(tool.status) !== "failed") return false;
+  if (!SHELL_TOOL_NAMES.has(tool.title.trim().toLowerCase())) return false;
+  const detail = tool.detail ?? "";
+  const low = detail.toLowerCase();
+  if (INFRA_ERROR_SIGNS.some((sign) => low.includes(sign))) return false;
+  const lines = low
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const body = lines[0]?.startsWith("exit ") ? lines.slice(1).join("\n") : lines.join("\n");
+  if (!body) return false;
+  const cmd = commandFromArgs(tool.args);
+  if (cmd && TEST_RUNNER_CMD.test(cmd)) return true;
+  if (
+    [
+      "test result: failed",
+      "failed (failures=",
+      "=== failures ===",
+      "--- fail:",
+      "test files ",
+      "assertionerror",
+      "short test summary info",
+      "failing tests:",
+    ].some((marker) => body.includes(marker))
+  ) {
+    return true;
+  }
+  return /\b\d+\s+failed\b/.test(body) && /\b(?:passed|tests?|specs?|assertions?|failures?)\b/.test(body);
+}
+
+/** Count of failed tool steps inside a trace, excluding expected baseline test-runner exits. */
 export function failedToolCount(nodes: readonly TraceNode[]): number {
   let count = 0;
   for (const node of nodes) {
-    if (node.kind === "tool" && toolState(node.tool.status) === "failed") count += 1;
+    if (node.kind === "tool" && toolState(node.tool.status) === "failed" && !isExpectedTestExit(node.tool)) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -375,7 +455,11 @@ export function tracePreview(items: readonly TraceEntry[]): string {
       return line || `Running ${node.tool.title}…`;
     }
     if (node.kind === "commentary" || node.kind === "thought") {
-      const lines = node.text.split("\n").map(plain).filter(Boolean);
+      if (hasLeakSignal(node.text) || isLeakedAssistantText(node.text)) {
+        continue;
+      }
+      const body = visibleReplyText(node.text);
+      const lines = body.split("\n").map(plain).filter(Boolean);
       if (lines.length > 0) return lines[lines.length - 1];
     }
   }

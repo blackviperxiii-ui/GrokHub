@@ -1,0 +1,1 @@
+- Chat: scrub leak monologue on context-overflow resume, and keep prior truncated reply text across handoff retries.

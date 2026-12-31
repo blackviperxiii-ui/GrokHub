@@ -136,6 +136,7 @@ pub struct SliceStart {
     process: String,
     /// In the model's filament order.
     filaments: Vec<FilamentChoice>,
+    printer: Option<String>,
     purpose: Purpose,
     supports: bool,
     brim: bool,
@@ -160,6 +161,9 @@ pub struct SliceStart {
     /// Turn off the calibration before the print.
     #[serde(default)]
     skip_calibration: bool,
+    /// Optional AI review id to link accepted decisions to the sliced job.
+    #[serde(default)]
+    review_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -295,21 +299,37 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         return Err(format!("Download {name} to slice this model."));
     }
     let names: Vec<&str> = request.filaments.iter().map(|f| f.name.as_str()).collect();
-    let advance: Vec<Option<f64>> = request
+    let selected: Vec<_> = request
         .filaments
         .iter()
-        .map(|f| f.pressure_advance)
+        .enumerate()
+        .map(|(n, f)| session::SessionFilament {
+            name: f.name.clone(),
+            spool_id: f.spool_id.clone(),
+            pressure_advance: f.pressure_advance,
+            loaded: request.loaded.get(n).cloned(),
+            ..Default::default()
+        })
         .collect();
+    let ledger = if selected.iter().any(|f| f.spool_id.is_some()) {
+        nyx_core::print_ledger::load(&config)?
+    } else {
+        Default::default()
+    };
     let registry = ProfileRegistry::load(&config)?;
     let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
-    preset.tune(
+    let recall = session::calibrated_tune(
+        &mut preset,
         Tuning {
             purpose: request.purpose,
             supports: request.supports,
             brim: request.brim,
             waste: request.waste,
         },
-        &advance,
+        engine,
+        request.printer.as_deref(),
+        &selected,
+        &ledger,
     )?;
     safety::correct_presets(&mut preset);
     let mut profiles = preset.clone();
@@ -329,6 +349,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             ..FilamentFacts::default()
         })
         .collect();
+    super::state::cancel_active_review(&config);
     let placed: Vec<session::PlacedModel> = request
         .layout
         .iter()
@@ -339,14 +360,29 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         })
         .collect();
     let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
+    let capabilities = registry.capabilities(&request.machine)?;
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
-        capabilities: &registry.capabilities(&request.machine)?,
+        capabilities: &capabilities,
         analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
+    let has_measured_pa = recall.measured_pa
+        || selected
+            .iter()
+            .any(|f| f.pressure_advance.is_some());
+    nyx_core::print3d::ai_review::validate_final_overrides(
+        engine,
+        &capabilities,
+        &preset,
+        &request.overrides,
+        &filaments,
+        has_measured_pa,
+        cached.as_ref(),
+        request.brim,
+    )?;
 
     let mut current = lock(&JOB);
     if current
@@ -446,6 +482,9 @@ fn slice(
     let done = nyx_agent::slice_print_lab_models(config, &job, stop, &mut |p| {
         report(Some(p.percent), p.message)
     })?;
+    if let Some(review_id) = request.review_id.as_deref() {
+        let _ = nyx_core::print_ledger::link_ai_review_to_job(config, review_id, &done.saved);
+    }
     // The print start decides from the filaments the file uses, not from every
     // one that was picked.
     let materials: Vec<&str> = done
@@ -453,10 +492,10 @@ fn slice(
         .iter()
         .filter_map(|f| f.need.material.as_deref())
         .collect();
-    let measured = done.filaments.iter().any(|f| {
-        let picked = request.filaments.get(usize::from(f.need.tool));
-        picked.is_some_and(|c| c.pressure_advance.is_some())
-    });
+    let measured = done
+        .filaments
+        .iter()
+        .any(|f| profiles.measured_pa(usize::from(f.need.tool)));
     // The printer skips it for a file with a measured value, whatever was chosen.
     let chosen = request.overrides.0.get(&SettingKey::Calibration);
     let opt_out = request.skip_calibration || measured || chosen.is_some_and(|v| !v.is_on());

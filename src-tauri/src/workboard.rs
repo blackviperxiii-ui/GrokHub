@@ -1337,10 +1337,7 @@ pub(crate) async fn session_toggle_todo(
     };
     let _ = app.emit(
         crate::CHAT_EVENT,
-        crate::ChatEvent {
-            conversation_id: &conversation_id,
-            event: &event,
-        },
+        crate::ChatEvent::new(&conversation_id, &event),
     );
     Ok(rows)
 }

@@ -167,6 +167,16 @@ pub fn class_need(class: &str) -> ClassNeed {
             tools: 4,
             require_reasoning: true,
         },
+        "print_lab:autotune_review" => ClassNeed {
+            reasoning: 6,
+            code: 1,
+            speed: 5,
+            cost: 7,
+            vision: 0,
+            long_context: 2,
+            tools: 0,
+            require_reasoning: true,
+        },
         "background:dream" => ClassNeed {
             reasoning: 5,
             code: 0,

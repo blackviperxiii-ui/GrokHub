@@ -21,8 +21,9 @@ pub const NO_BOARD: &str = "No board is configured";
 pub const QUERY_HINT: &str = "Use board_cards to read the board.";
 
 const QUERY: &str = "notion-query-data-sources";
+const SEARCH: &str = "notion-search";
 const FETCH: &str = "notion-fetch";
-const KEYS: &[&str] = &["assigned", "status", "order", "with_body"];
+const KEYS: &[&str] = &["assigned", "status", "order", "with_body", "title"];
 
 pub fn schema() -> Value {
     json!({
@@ -52,6 +53,13 @@ pub fn schema() -> Value {
             "additionalProperties": false
         }
     })
+}
+
+/// True when the Notion MCP connector is currently connected.
+pub fn notion_connected() -> bool {
+    crate::mcp::connected_service_names()
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("notion"))
 }
 
 /// True when the goal names a board card: "card" with "board" / "command
@@ -101,36 +109,74 @@ pub fn board_choice_prompt(workspace: &Path) -> Option<String> {
             }
         })
         .collect();
-    Some(format!(
-        "Which board should I use: {}?",
-        names.join(", ")
-    ))
+    Some(format!("Which board should I use: {}?", names.join(", ")))
 }
 
 pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     if let Some(why) = unknown_argument(args) {
         return ToolOutput::err(why);
     }
-    let Some(board) = configured_board(workspace) else {
-        if let Some(ask) = board_choice_prompt(workspace) {
-            return ToolOutput::ok(ask);
-        }
-        return ToolOutput::err(NO_BOARD);
-    };
     let assigned = opt_str(args, "assigned");
     let status = opt_str(args, "status");
+    let title = opt_str(args, "title");
     let order = args.get("order").and_then(Value::as_f64);
     let with_body = args
         .get("with_body")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let call = caller();
-    let queried = match call.call(QUERY, &query_args(&board, assigned, status)) {
+    let Some(board) = configured_board(workspace) else {
+        if let Some(ask) = board_choice_prompt(workspace) {
+            return ToolOutput::ok(ask);
+        }
+        return fallback_search(&*caller(), title, assigned, status, order, with_body);
+    };
+    query_board(
+        &*caller(),
+        &board,
+        assigned,
+        status,
+        title,
+        order,
+        with_body,
+    )
+}
+
+fn query_board(
+    call: &dyn crate::board_notion::NotionCall,
+    board: &ProjectBoard,
+    assigned: Option<&str>,
+    status: Option<&str>,
+    title: Option<&str>,
+    order: Option<f64>,
+    with_body: bool,
+) -> ToolOutput {
+    let queried = match call.call(QUERY, &query_args(board, assigned, status)) {
         Ok(value) => value,
         Err(err) => return ToolOutput::err(err),
     };
+    let rows = filter_rows(
+        call, board, &queried, assigned, status, title, order, with_body,
+    );
+    match serde_json::to_string(&rows) {
+        Ok(text) => ToolOutput::ok(text),
+        Err(err) => ToolOutput::err(err.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_rows(
+    call: &dyn crate::board_notion::NotionCall,
+    board: &ProjectBoard,
+    queried: &Value,
+    assigned: Option<&str>,
+    status: Option<&str>,
+    title: Option<&str>,
+    order: Option<f64>,
+    with_body: bool,
+) -> Vec<Value> {
+    let title_low = title.map(|t| t.to_ascii_lowercase());
     let mut rows = Vec::new();
-    for row in result_rows(&queried) {
+    for row in result_rows(queried) {
         if let Some(who) = assigned {
             let got = text_field(&row, &[&board.assignee_property, "Assigned", "assigned"]);
             if got != who {
@@ -140,6 +186,12 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         if let Some(want) = status {
             let got = text_field(&row, &[&board.status_property, "Status", "status"]);
             if got != want {
+                continue;
+            }
+        }
+        if let Some(ref want) = title_low {
+            let got = text_field(&row, &["Name", "title", "Title"]).to_ascii_lowercase();
+            if !got.contains(want) {
                 continue;
             }
         }
@@ -155,16 +207,233 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
                 continue;
             }
         }
-        let mut body = None;
-        if with_body {
-            body = Some(card_body(&*call, &row));
+        let body = with_body.then(|| card_body(call, &row));
+        rows.push(card_row(board, &row, body));
+    }
+    rows
+}
+
+fn unwrap_notion_payload(raw: &Value) -> Value {
+    if let Some(structured) = raw.get("structuredContent") {
+        return structured.clone();
+    }
+    if let Some(text) = raw
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+    {
+        return serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    }
+    raw.clone()
+}
+
+fn fallback_search(
+    call: &dyn crate::board_notion::NotionCall,
+    title: Option<&str>,
+    assigned: Option<&str>,
+    status: Option<&str>,
+    order: Option<f64>,
+    with_body: bool,
+) -> ToolOutput {
+    let first_raw = match call.call(
+        SEARCH,
+        &json!({
+            "query": "Command Center",
+            "query_type": "internal",
+            "page_size": 25
+        }),
+    ) {
+        Ok(value) => value,
+        Err(_) => return ToolOutput::err(NO_BOARD),
+    };
+    let first_payload = unwrap_notion_payload(&first_raw);
+    let boards = crate::board_notion::boards_from_search(&first_payload);
+    if !boards.is_empty() {
+        let pick = boards
+            .iter()
+            .find(|b| {
+                let low = b.title.to_ascii_lowercase();
+                low.contains("command center") || low.contains("command centre")
+            })
+            .unwrap_or(&boards[0]);
+        let temp_board =
+            ProjectBoard::notion("notion-fallback", &pick.id, assigned.unwrap_or("Nyx"));
+        let queried = call.call(QUERY, &query_args(&temp_board, assigned, status));
+        if let Ok(value) = queried {
+            let rows = filter_rows(
+                call,
+                &temp_board,
+                &value,
+                assigned,
+                status,
+                title,
+                order,
+                with_body,
+            );
+            return match serde_json::to_string(&rows) {
+                Ok(text) => ToolOutput::ok(text),
+                Err(err) => ToolOutput::err(err.to_string()),
+            };
         }
-        rows.push(card_row(&board, &row, body));
+    }
+    let query = title
+        .map(str::to_string)
+        .or_else(|| order.map(|o| format!("{o}")))
+        .or_else(|| match (status, assigned) {
+            (Some(s), Some(a)) => Some(format!("{s} {a}")),
+            (Some(s), None) => Some(s.to_string()),
+            (None, Some(a)) => Some(a.to_string()),
+            (None, None) => None,
+        })
+        .unwrap_or_else(|| "Command Center".to_string());
+    let payload = if query.eq_ignore_ascii_case("Command Center") {
+        first_payload
+    } else {
+        match call.call(
+            SEARCH,
+            &json!({
+                "query": query,
+                "query_type": "internal",
+                "page_size": 25
+            }),
+        ) {
+            Ok(raw) => unwrap_notion_payload(&raw),
+            Err(_) => first_payload,
+        }
+    };
+    let title_low = title.map(|t| t.to_ascii_lowercase());
+    let temp_board = ProjectBoard::notion("notion-fallback", "", assigned.unwrap_or("Nyx"));
+    let mut rows = Vec::new();
+    for row in result_rows(&payload) {
+        let kind = row
+            .get("type")
+            .or_else(|| row.get("object"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if kind == "database" || kind == "data_source" || kind == "user" {
+            continue;
+        }
+        if let Some(ref want) = title_low {
+            let got =
+                text_field(&row, &["Name", "title", "Title", "highlight"]).to_ascii_lowercase();
+            if !got.is_empty() && !got.contains(want) {
+                continue;
+            }
+        }
+        if let Some(want) = status {
+            let got = text_field(&row, &["Status", "status"]);
+            if !got.is_empty() && got != want {
+                continue;
+            }
+        }
+        if let Some(who) = assigned {
+            let got = text_field(&row, &["Assigned", "assigned"]);
+            if !got.is_empty() && got != who {
+                continue;
+            }
+        }
+        if let Some(want) = order {
+            if let Some(got) = row
+                .get("Order")
+                .or_else(|| row.get("order"))
+                .and_then(Value::as_f64)
+            {
+                if (got - want).abs() > 1e-9 {
+                    continue;
+                }
+            }
+        }
+        let body = with_body.then(|| card_body(call, &row));
+        rows.push(card_row(&temp_board, &row, body));
     }
     match serde_json::to_string(&rows) {
         Ok(text) => ToolOutput::ok(text),
         Err(err) => ToolOutput::err(err.to_string()),
     }
+}
+
+/// True when `name` (direct or wrapped in `use_tool`) reads cards/pages from Notion or `board_cards`.
+pub(crate) fn is_notion_card_read_tool(name: &str, arguments: &str) -> bool {
+    if name == NAME {
+        return true;
+    }
+    let target = if name == "use_tool" {
+        serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        name.to_string()
+    };
+    let Some((server, raw)) = target.split_once("__") else {
+        return false;
+    };
+    server.eq_ignore_ascii_case("notion")
+        && matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "notion-fetch" | "notion-query-data-sources" | "notion-search" | "fetch" | "search"
+        )
+}
+
+/// When a fetched card explicitly states it is verifier-only or must not be
+/// handed to Nyx, returns the stop-and-ask message to show the user.
+pub(crate) fn verifier_only_card_notice(text: &str) -> Option<String> {
+    let norm = text
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_ascii_lowercase();
+    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let explicit = [
+        "do not give this card to nyx",
+        "don't give this card to nyx",
+        "do not hand this card to nyx",
+        "don't hand this card to nyx",
+        "do not give to nyx",
+        "don't give to nyx",
+        "do not run this card as nyx",
+        "don't run this card as nyx",
+        "verifier-only card",
+        "verifier only card",
+        "for verifier only",
+    ]
+    .iter()
+    .any(|phrase| collapsed.contains(phrase));
+    let contextual_verifier = (collapsed.contains("verifier-only")
+        || collapsed.contains("verifier only"))
+        && [
+            "card",
+            "do not",
+            "don't",
+            "not for nyx",
+            "fixture",
+            "grader",
+            "operator",
+            "human",
+            "only:",
+        ]
+        .iter()
+        .any(|k| collapsed.contains(k));
+    let not_for_nyx = collapsed.contains("not for nyx")
+        && ["card", "verifier", "do not", "don't"]
+            .iter()
+            .any(|k| collapsed.contains(k));
+    (explicit || contextual_verifier || not_for_nyx).then(|| {
+        "This card is marked verifier-only / not for Nyx, so I stopped before making any changes. Did you mean a different card, or do you want me to proceed on this one anyway?".to_string()
+    })
+}
+
+/// True only when the user explicitly overrides the verifier-only card guard.
+pub(crate) fn user_overrides_verifier_guard(user_text: &str) -> bool {
+    let low = user_text.to_ascii_lowercase();
+    [
+        "proceed anyway",
+        "ignore the verifier-only",
+        "ignore verifier-only",
+        "override verifier",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
 /// Append [`QUERY_HINT`] when a failed Notion board query named a collection
@@ -335,6 +604,11 @@ fn unknown_argument(args: &Value) -> Option<String> {
     if let Some(value) = obj.get("with_body") {
         if !value.is_boolean() {
             return Some("unknown argument with_body".into());
+        }
+    }
+    if let Some(value) = obj.get("title") {
+        if !value.is_string() {
+            return Some("unknown argument title".into());
         }
     }
     None
@@ -741,16 +1015,113 @@ mod tests {
 
     #[test]
     fn no_board_returns_the_exact_error() {
-        let tape = Arc::new(Tape {
-            calls: Mutex::new(Vec::new()),
-            answer: page(),
-        });
-        let _notion = NotionForTests::set(tape.clone());
+        struct Disconnected;
+        impl crate::board_notion::NotionCall for Disconnected {
+            fn call(&self, tool: &str, _args: &Value) -> Result<Value, String> {
+                assert_eq!(tool, SEARCH);
+                Err("Notion connector is not connected".into())
+            }
+        }
+        let _notion = NotionForTests::set(Arc::new(Disconnected));
         let _board = BoardForTests::set(None);
         let out = run(Path::new("/tmp/loadout"), &json!({"assigned": "Nyx"}));
         assert!(out.failed);
         assert_eq!(out.text, NO_BOARD);
-        assert!(tape.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn no_board_falls_back_to_command_center_database_and_queries_rows() {
+        struct SearchThenQuery {
+            calls: Mutex<Vec<(String, Value)>>,
+        }
+        impl crate::board_notion::NotionCall for SearchThenQuery {
+            fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((tool.to_string(), args.clone()));
+                match tool {
+                    SEARCH => Ok(json!({
+                        "results": [{
+                            "type": "data_source",
+                            "data_source_url": format!("collection://{BOARD_ID}"),
+                            "title": "Command Center"
+                        }]
+                    })),
+                    QUERY => Ok(page()),
+                    other => Err(format!("unexpected tool {other}")),
+                }
+            }
+        }
+        let mock = Arc::new(SearchThenQuery {
+            calls: Mutex::new(Vec::new()),
+        });
+        let _notion = NotionForTests::set(mock.clone());
+        let _board = BoardForTests::set(None);
+        let out = run(
+            Path::new("/tmp/loadout"),
+            &json!({"assigned": "Nyx", "status": "Ready"}),
+        );
+        assert!(!out.failed, "{}", out.text);
+        let rows: Vec<Value> = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], json!(TITLE));
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls[0].0, SEARCH);
+        assert_eq!(calls[1].0, QUERY);
+    }
+
+    #[test]
+    fn no_board_falls_back_to_page_search_by_title_and_status() {
+        let tape = Arc::new(Tape {
+            calls: Mutex::new(Vec::new()),
+            answer: json!({
+                "results": [
+                    {
+                        "type": "page",
+                        "title": "Coding Gate Smoke",
+                        "Status": "Ready",
+                        "Assigned": "Nyx",
+                        "url": "https://example.com/p/gate-smoke"
+                    },
+                    {
+                        "type": "page",
+                        "title": "Other Task",
+                        "Status": "Done",
+                        "Assigned": "Nyx",
+                        "url": "https://example.com/p/other"
+                    }
+                ]
+            }),
+        });
+        let _notion = NotionForTests::set(tape.clone());
+        let _board = BoardForTests::set(None);
+        let out = run(
+            Path::new("/tmp/loadout"),
+            &json!({"title": "Coding Gate", "status": "Ready"}),
+        );
+        assert!(!out.failed, "{}", out.text);
+        let rows: Vec<Value> = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "Coding Gate Smoke");
+    }
+
+    #[test]
+    fn verifier_only_cards_trigger_stop_notice_and_normal_cards_do_not() {
+        assert!(verifier_only_card_notice("Do not give this card to Nyx.").is_some());
+        assert!(
+            verifier_only_card_notice("Don\u{2019}t give this card to Nyx — verifier-only.")
+                .is_some()
+        );
+        assert!(verifier_only_card_notice(
+            "Verifier-only card: run fixture grader after Nyx finishes."
+        )
+        .is_some());
+        assert!(verifier_only_card_notice("Fix the button color on Settings.").is_none());
+        assert!(user_overrides_verifier_guard("Proceed anyway on this card"));
+        assert!(!user_overrides_verifier_guard(
+            "Work on the next card on my board"
+        ));
     }
 
     #[test]

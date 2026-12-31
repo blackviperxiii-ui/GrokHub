@@ -559,6 +559,7 @@ fn turn(grok: &Grok, dir: &Path, session: &str, mut history: Vec<InputItem>) -> 
         plan: Default::default(),
 };
     let (mut breaks, mut shown) = (Vec::new(), String::new());
+    let mut mark = 0usize;
     let out = crate::run::run_loop(
         &input,
         &mut history,
@@ -566,7 +567,12 @@ fn turn(grok: &Grok, dir: &Path, session: &str, mut history: Vec<InputItem>) -> 
         None,
         &mut |ev| match ev {
             crate::run::LoopEvent::Interrupted { resuming } => breaks.push(resuming),
-            crate::run::LoopEvent::Text(t) => shown.push_str(&t),
+            crate::run::LoopEvent::DraftDropped => shown.truncate(mark),
+            crate::run::LoopEvent::Text(t) => {
+                shown.push_str(&t);
+                // A tool-free resume replaces from mark 0 (start of this attempt).
+            }
+            crate::run::LoopEvent::Tool { .. } => mark = shown.len(),
             _ => {}
         },
     );
@@ -607,8 +613,9 @@ fn a_reply_that_breaks_off_goes_on_with_the_next_free_model_once() {
     let t = turn(&grok, &dir, "req-turn-goes-on", Vec::new());
     assert_eq!(t.stop, crate::run::StopReason::EndTurn);
     assert_eq!(t.breaks, [true]);
-    assert_eq!(t.shown, "Half anhello for free");
-    assert_eq!(replies(&t.history), ["Half an", "hello for free"]);
+    // A rewrite on the next free model replaces the cut-off draft.
+    assert_eq!(t.shown, "hello for free");
+    assert_eq!(replies(&t.history), ["hello for free"]);
     assert_eq!(wire.asked(), [GLM, FLINT]);
     // The next model is given the words already on screen.
     let next = wire.sent()[1]["messages"].to_string();
@@ -630,7 +637,8 @@ fn a_second_break_ends_the_turn_and_keeps_both_parts() {
         crate::run::StopReason::Error("The response was interrupted.".into())
     );
     assert_eq!(t.breaks, [true, false]);
-    assert_eq!(replies(&t.history), ["Half an", "Half an"]);
+    // Identical cut-off retries keep one partial in history.
+    assert_eq!(replies(&t.history), ["Half an"]);
     assert_eq!(wire.asked(), [GLM, FLINT]);
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);
 }

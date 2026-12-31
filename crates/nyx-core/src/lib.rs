@@ -47,6 +47,7 @@ pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
 pub mod chat_signals;
+pub mod chat_state;
 pub mod chat_view;
 pub mod chatgpt_siwc;
 pub mod chip_health;
@@ -179,9 +180,14 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod mesh_blob_index;
 pub mod mesh_chat;
+pub mod mesh_collections;
 pub mod mesh_docs;
+pub mod mesh_item_log;
+pub mod mesh_scan_cache;
 pub mod mesh_sync;
+pub mod mesh_sync_pass;
 pub mod mission;
 pub mod model_download;
 pub mod model_drop;
@@ -211,6 +217,7 @@ pub mod osrs_hiscores;
 pub mod outbound_webhooks;
 pub mod outcome;
 pub mod pair;
+pub mod pair_verify;
 pub mod panel_spec;
 pub mod paths;
 pub mod pc_health;
@@ -278,6 +285,7 @@ pub mod skills_hub;
 pub mod slash;
 pub mod small_talk;
 pub mod sqlite_wal;
+pub mod sync_recovery;
 pub mod ssrf;
 pub mod stardew_saves;
 pub mod startup_apps;
@@ -289,6 +297,14 @@ pub mod steam_wishlist;
 pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
+pub mod surface_dedup;
+pub mod sync_activity;
+pub mod sync_clock;
+pub mod sync_conflicts;
+pub mod sync_gc;
+pub mod sync_settings;
+pub mod sync_signal;
+pub mod sync_status;
 pub mod systems_brief;
 pub mod talk;
 pub mod task;
@@ -305,6 +321,7 @@ pub mod update_feed;
 pub mod usage;
 pub mod user_files;
 pub mod verify;
+pub mod visible_reply;
 pub mod voice;
 pub mod voice_engine;
 pub mod voice_flow;
@@ -338,13 +355,19 @@ pub use amr::{
     NodeHit, NodeId, NodeType, AMR_SCHEMA,
 };
 pub use ask_offers::{
-    append_ask, automate_accept_seed, build_offer_card, clock_token, cluster_asks,
-    cluster_key_from_source, dismiss_cluster, is_ask_offer_card, may_log_ask, offer_preview,
-    suggestion_title, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
-    AskOfferSettings, OfferKind, TickInput as AskOfferTickInput, TickOutput as AskOfferTickOutput,
-    DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX, LEDGER_FILE as ASK_OFFERS_FILE, OFFER_MIN_COUNT,
-    SOURCE_PREFIX as ASK_OFFER_PREFIX, TICK_EVERY_MS as ASK_OFFER_TICK_MS,
-    WINDOW_MS as ASK_OFFER_WINDOW_MS,
+    append_ask, append_ask_with_origin, automate_accept_seed, build_offer_card,
+    circular_mean_minutes, clean_task_phrase, cleanup_ledger, clock_label_hm, clock_token,
+    cluster_asks, cluster_key_from_source, dismiss_cluster, dismiss_cluster_at, evidence_line,
+    is_ask_offer_card, is_casual_chatter, is_nyx_template_prompt, may_log_ask, may_say_most,
+    offer_preview, part_of_day_label, prune_invalid_offer_cards, suggestion_title,
+    suppress_all_until, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
+    AskOfferSettings, AskOrigin, OfferKind, TickInput as AskOfferTickInput,
+    TickOutput as AskOfferTickOutput, DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX,
+    DISMISS_COOLDOWN_MS as ASK_OFFER_DISMISS_COOLDOWN_MS, LEDGER_FILE as ASK_OFFERS_FILE,
+    LEDGER_SCHEMA_VERSION as ASK_OFFER_SCHEMA_VERSION,
+    NOT_INTERESTED_COOLDOWN_MS as ASK_OFFER_MUTE_COOLDOWN_MS, OFFER_BAND_SHARE_PCT, OFFER_MIN_ASKS,
+    OFFER_MIN_COUNT, OFFER_MIN_DAYS, SOURCE_PREFIX as ASK_OFFER_PREFIX,
+    TICK_EVERY_MS as ASK_OFFER_TICK_MS, WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
     attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,
@@ -446,7 +469,8 @@ pub use chat_signals::{
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
-    chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
+    chat_find_step, cluster_gap, collapse_exact_repeat, collapse_exact_repeat_with,
+    effective_thought_fold, ends_for_collapse,
     is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
     prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
     session_thoughts_start_collapsed, split_thought, stretch_saved_skill, strip_known_prompt_echo,
@@ -454,8 +478,9 @@ pub use chat_view::{
     thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
     thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
     visible_turn_count_from, BubbleDelete, ChatKind, ChatView, MessageOrigin, PromptEcho,
-    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES,
-    CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
+    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, user_asked_to_repeat,
+    CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES, CHAT_TAIL_SLACK, REPEAT_MIN_CHARS, REPEAT_MIN_WORDS,
+    SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
 };
 pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
@@ -463,9 +488,9 @@ pub use chip_health::{
 };
 pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX};
 pub use chip_store::{
-    chip_log_key, chip_store_path, load_chip_memory, log_chip_outcome, log_chips_shown,
-    migrate_chip_memory, save_chip_memory, ChipClient, ChipEvent, ChipOutcome, ShownChip,
-    CHIP_LOG_MAX, CHIP_STORE_FILE,
+    chip_log_key, chip_snoozed, chip_store_path, load_chip_memory, log_chip_outcome,
+    log_chips_shown, migrate_chip_memory, save_chip_memory, set_row_aside, snooze_chip, unsnooze_chip, ChipClient,
+    ChipEvent, ChipOutcome, ShownChip, CHIP_LOG_MAX, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
     chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
@@ -554,7 +579,7 @@ pub use harness_view::{
     hide_from_transcript, is_blocked_harness_instruction, is_compaction_artifact_text,
     is_discarded_attempt_text, is_harness_steering_text, plain_tool_words,
     scrub_assistant_tool_ids, scrub_blocked_harness_instruction, scrub_visible_assistant_text,
-    strip_harness_steering, DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
+    scrub_visible_assistant_text_for, strip_harness_steering, DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
 };
 pub use heartbeat::{
     heartbeat_acts, heartbeat_due, next_heartbeat_wait_ms, HeartbeatAct, HEARTBEAT_MS,
@@ -839,8 +864,9 @@ pub use stream::{
 pub use task::{HubTask, Receipt};
 pub use text_quality::{
     classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
-    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
-    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+    explicit_private_recall_ask, has_actionable_value, has_time_bound_hint, is_echo,
+    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
+    Surface,
 };
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,
@@ -856,8 +882,9 @@ pub use trajectory::{
 };
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
-    encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
-    strip_turn_labels, thought_text, tool_detail_is_status, tool_display_title, tool_group_label,
+    encode_turn, has_turn_label, is_expected_test_exit, label_holdback, last_say, live_reply_text,
+    split_at_last_sentence, strip_turn_labels, strip_turn_labels_keep_blank, thought_text,
+    tool_detail_is_status, tool_display_title, tool_group_label, tool_row_failed,
     tool_status_failed, tool_status_running, turn_needs_timeline, turn_says, views_up_to_last_user,
     LiveBlock, LiveKind, ToolRow, TurnPart,
 };
@@ -893,6 +920,11 @@ pub use usage::{
 pub use verify::{
     can_mark_done, has_goal_complete, has_verify_ok, interpret_verify, verify_ok_after_user_turn,
     verify_script_path, VerifyResult,
+};
+pub use visible_reply::{
+    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
+    user_requested_writing, visible_reply_text, visible_reply_text_for, StepMeta, StepRole,
+    VisibleParts, VisibleReplyFilter, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
 };
 pub use voice::{
     cabin_eyes_for_turn, dedicated_voice_model, hey_grok_on_press, hey_grok_route,

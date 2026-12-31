@@ -11,7 +11,6 @@ import {
   printLabPurge,
   printLabRename,
   printLabRestore,
-  printLabRepairMesh,
   printLabSplit,
   type MeshWorkerProgress,
   type ModelFile,
@@ -27,6 +26,7 @@ import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { sliceable, type PlateStart } from "./SliceForm";
+import { useMeshRepair } from "./useMeshRepair";
 import { DEFAULT_BUILD_VOLUME, formatSize, type BuildVolume } from "./volume";
 import type { Object3D } from "three";
 import type { FitVerdict, ModelPose } from "./ViewportScene";
@@ -339,7 +339,9 @@ export function Viewport({
   const [localPicked, setLocalPicked] = useState<string>("");
   const picked = controlledPicked ?? localPicked;
   const currentPicked = useRef(picked);
-  currentPicked.current = picked;
+  useEffect(() => {
+    currentPicked.current = picked;
+  }, [picked]);
   const actions = useRef<PlateActions>(null);
   const [setup, setSetup] = useState<PlateSetup | null>(null);
   const [selectedVolume, setSelectedVolume] = useState<BuildVolume>(DEFAULT_BUILD_VOLUME);
@@ -353,7 +355,14 @@ export function Viewport({
   const [revision, setRevision] = useState(0);
   const [previewRevision, setPreviewRevision] = useState(0);
   const [mutating, setMutating] = useState(false);
-  const [repairing, setRepairing] = useState(false);
+  const { repairing, repair: repairMesh } = useMeshRepair({
+    onStart: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSaved: (saved, source) => savedCopy(saved, source),
+    onError: setActionError,
+  });
   const [notice, setNotice] = useState<string | null>(null);
   const listRequest = useRef(0);
   const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
@@ -600,20 +609,9 @@ export function Viewport({
     }
   }
 
-  async function repairModel(volume: BuildVolume) {
+  function repairModel(volume: BuildVolume) {
     if (busy || !picked) return;
-    const source = picked;
-    setRepairing(true);
-    setActionError(null);
-    setNotice(null);
-    try {
-      const saved = await printLabRepairMesh(source, volume.size);
-      await savedCopy(saved, source);
-    } catch (err) {
-      setActionError(errorText(err));
-    } finally {
-      setRepairing(false);
-    }
+    void repairMesh(picked, volume.size);
   }
 
   async function openFolder() {

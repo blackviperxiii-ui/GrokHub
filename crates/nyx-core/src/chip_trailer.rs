@@ -244,6 +244,10 @@ pub fn review_chip_trailer(mem: &mut ChipMemory, now_ms: u64) -> bool {
     let since = mem.trailer_off_at;
     let (mut reply_shown, mut reply_picked, mut other_shown, mut other_picked) = (0, 0, 0, 0);
     for e in mem.events.iter().filter(|e| e.at > since) {
+        // × says "not now", which is no loss.
+        if e.set_aside && e.outcome.is_none() {
+            continue;
+        }
         let picked = match &e.outcome {
             Some(ChipOutcome::Picked { key, .. }) => Some(key.as_str()),
             _ => None,
@@ -445,6 +449,14 @@ mod tests {
         assert!(chip_trailer_on(&mem, 5));
         // Too few showings to judge.
         mem.events = (1..20).map(|i| row(i, "reply", true)).collect();
+        assert!(!review_chip_trailer(&mut mem, 100));
+        // A row × was pressed on is no loss, so twenty are left to judge.
+        mem.events = (1..=40)
+            .map(|i| ChipEvent {
+                set_aside: i % 2 == 1,
+                ..row(i, "reply", i % 2 == 0)
+            })
+            .collect();
         assert!(!review_chip_trailer(&mut mem, 100));
         // Forty showings, never picked, while the chip beside them often is.
         mem.events = (1..=40).map(|i| row(i, "reply", i % 2 == 0)).collect();

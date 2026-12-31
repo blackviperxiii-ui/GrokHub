@@ -35,6 +35,7 @@ describe("AutoTuneCard", () => {
   it("with nothing picked, says what a tune does and shows no measuring", () => {
     const { lines, go } = card({ settings: [], hasModel: false, analysis: undefined });
     expect(lines()).toEqual(["Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it."]);
+    expect(screen.queryByText("Measuring your model…")).toBeNull();
     expect(screen.queryByText("Measuring mesh…")).toBeNull();
     expect(go).toBeEnabled();
   });
@@ -42,30 +43,37 @@ describe("AutoTuneCard", () => {
   it("shows a measuring pill while the picked model has no measurements, and holds the tune until the app has caught up", () => {
     const { lines, go, rerender, onTune } = card({ analysis: undefined, syncing: true });
     expect(lines()).toEqual([
-      "Measuring mesh…",
-      "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.",
+      "Measuring your model…",
+      "Auto-Tune is ready once your model is measured. Everything else works meanwhile.",
     ]);
-    expect(screen.getByText("Measuring mesh…")).toHaveClass("studio-pill");
-    expect(screen.getByText("Measuring mesh…")).toHaveAttribute("data-tone", "busy");
+    expect(screen.getByText("Measuring your model…")).toHaveClass("studio-pill");
+    expect(screen.getByText("Measuring your model…")).toHaveAttribute("data-tone", "busy");
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
     expect(go).toBeDisabled();
 
     // The app answered without the measurements, which a tune takes itself.
     rerender(<AutoTuneCard settings={PRESET} hasModel analysis={null} tuned={null} tuning={false} goal="balanced" syncing={false} onTune={onTune} />);
     expect(lines()).toEqual([
-      "Measuring mesh…",
+      "Measuring your model…",
       "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
     ]);
     expect(go).toBeEnabled();
 
     rerender(<AutoTuneCard settings={PRESET} hasModel analysis={CUBE} tuned={null} tuning={false} goal="balanced" syncing={false} onTune={onTune} />);
-    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(screen.queryByText("Measuring your model…")).toBeNull();
     expect(lines()[0]).toBe("Your model: 20 × 20 × 120 mm and nothing that needs supports.");
   });
 
-  it("tells syncing the presets apart from measuring the mesh", () => {
+  it("does not repeat the measuring label when tuning and measuring happen together", () => {
+    card({ analysis: undefined, tuning: true, syncing: false });
+    expect(screen.getAllByText("Measuring your model…")).toHaveLength(1);
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+  });
+
+  it("tells syncing the presets apart from measuring the model", () => {
     const { lines, go } = card({ syncing: true });
     expect(lines()).toEqual(["Your model: 20 × 20 × 120 mm and nothing that needs supports.", "Syncing the plate and presets…"]);
-    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(screen.queryByText("Measuring your model…")).toBeNull();
     expect(go).toBeDisabled();
   });
 
@@ -77,7 +85,7 @@ describe("AutoTuneCard", () => {
     expect(lines()).toEqual([
       "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
     ]);
-    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(screen.queryByText("Measuring your model…")).toBeNull();
     expect(go).toBeEnabled();
   });
 
@@ -151,7 +159,7 @@ describe("AutoTuneCard", () => {
     expect(go).toHaveAttribute("type", "button");
     expect(go.getAttribute("aria-describedby")).toBe(summary.id);
     expect(go).toHaveAccessibleDescription(
-      "Measuring mesh… Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.",
+      "Measuring your model… Auto-Tune is ready once your model is measured. Everything else works meanwhile.",
     );
     // The pill is read once, by the summary that holds it.
     expect(summary.querySelector("[role='status'], [role='alert'], [aria-live]")).toBeNull();
@@ -164,10 +172,71 @@ describe("AutoTuneCard", () => {
     expect(region.querySelector(".auto-tune-summary")!.compareDocumentPosition(notes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(region.querySelector(".auto-tune-summary")).not.toContainElement(notes);
   });
+
+  it("offers an inline Repair copy button with no confirmation popup when mesh edges need repair", async () => {
+    const user = userEvent.setup();
+    const onRepair = vi.fn();
+    const broken: ModelAnalysis = { ...CUBE, meshIssues: { openEdges: 2, nonManifoldEdges: 1 } };
+    const { region, rerender, onTune } = card({ analysis: broken, onRepair });
+    const button = within(region).getByRole("button", { name: "Repair copy" });
+    await user.click(button);
+    expect(onRepair).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    rerender(
+      <AutoTuneCard settings={PRESET} hasModel analysis={broken} tuned={null} tuning={false} goal="balanced" syncing={false}
+        onTune={onTune} onRepair={onRepair} repairing />,
+    );
+    const busy = within(region).getByRole("button", { name: "Repairing copy…" });
+    expect(busy).toBeDisabled();
+
+    rerender(
+      <AutoTuneCard settings={PRESET} hasModel analysis={broken} tuned={null} tuning={false} goal="balanced" syncing={false}
+        onTune={onTune} onRepair={onRepair} repairError="The repaired mesh isn't watertight." />,
+    );
+    const alert = within(region).getByRole("alert");
+    expect(alert).toHaveClass("error");
+    expect(alert).toHaveTextContent("The repaired mesh isn't watertight.");
+    expect(region.querySelector(".auto-tune-summary")).not.toContainElement(alert);
+  });
+
+  it("hides the Repair copy button when the mesh has no open or non-manifold edges", () => {
+    const clean: ModelAnalysis = { ...CUBE, meshIssues: { openEdges: 0, nonManifoldEdges: 0 } };
+    const { region } = card({ analysis: clean, onRepair: vi.fn() });
+    expect(within(region).queryByRole("button", { name: "Repair copy" })).toBeNull();
+  });
+
+  it("shows Vision Guard learned notes inline and keeps raft/no-analysis skips collapsed after changes", async () => {
+    const user = userEvent.setup();
+    const { region } = card({
+      settings: TUNED,
+      tuned: {
+        ...REPORT,
+        learned: [
+          "Test Spool had spaghetti (detected by Vision Guard) on a recent print, so this tune allows for it.",
+        ],
+        adjusted: [
+          "Skipped Elephant foot compensation: a raft is enabled, so first-layer elephant-foot compensation has no effect.",
+          "Part cooling fan stayed at most 40% (active profile and material fan band) instead of 70% for poor overhangs.",
+        ],
+      },
+      children: <section aria-label="Changed settings"><p>Suggested changes</p></section>,
+    });
+    const visionNote = within(region).getByText(/detected by Vision Guard/);
+    expect(visionNote).toHaveClass("auto-tune-learned");
+    const changes = within(region).getByRole("region", { name: "Changed settings" });
+    const details = region.querySelector<HTMLDetailsElement>("details.auto-tune-skipped")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(changes.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(within(details).getByText("Skipped & adjusted settings (2)"));
+    expect(within(details).getByText(/raft is enabled/)).toBeVisible();
+    expect(within(details).getByText(/at most 40%/)).toBeVisible();
+  });
 });
 
 describe("what the card says", () => {
-  it("names everything measured that matters for the print using backend thresholds", () => {
+  it("names everything measured that matters for the print using backend thresholds without doubling facts in hints", () => {
     expect(measuredWords({
       sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 30 },
       stance: { heightToBase: 5 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
@@ -184,27 +253,40 @@ describe("what the card says", () => {
     }, 0.6)).toBe("Your model: 40 × 40 × 40 mm, nothing that needs supports and walls as thin as 1.5 mm.");
     expect(measuredWords({ ...CUBE, bodies: 4, joints: { printInPlace: true } }))
       .toBe("Your model: 20 × 20 × 120 mm, joints that print in place and nothing that needs supports.");
-    expect(measuredWords({
-      ...CUBE,
-      floatingBodies: 1,
-      bridges: { count: 1, longestMm: 22 },
-      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
-      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
-    })).toContain("1 piece floating above the bed");
-    expect(measuredWords({
-      ...CUBE,
-      floatingBodies: 1,
-      bridges: { count: 1, longestMm: 22 },
-      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
-      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
-    })).toContain("bridges up to 22 mm");
-    expect(measuredWords({
-      ...CUBE,
-      floatingBodies: 1,
-      bridges: { count: 1, longestMm: 22 },
-      thin: { thinnestWallMm: null, thinnestPinMm: 1.1 },
-      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
-    })).toContain("pins as thin as 1.1 mm");
+    const fixtures: ModelAnalysis[] = [
+      { ...CUBE, floatingBodies: 1 },
+      { ...CUBE, floatingBodies: 2 },
+      { ...CUBE, meshIssues: { openEdges: 2, nonManifoldEdges: 0 } },
+      { ...CUBE, meshIssues: { openEdges: 0, nonManifoldEdges: 3 } },
+      {
+        ...CUBE,
+        floatingBodies: 2,
+        bridges: { count: 1, longestMm: 18 },
+        thin: { thinnestWallMm: null, thinnestPinMm: 0.9 },
+        meshIssues: { openEdges: 1, nonManifoldEdges: 1 },
+        joints: { printInPlace: true, tightestGapMm: 0.29 },
+      },
+    ];
+    for (const fixture of fixtures) {
+      const summary = measuredWords(fixture);
+      const hints = geometryHints(fixture);
+      expect(summary).not.toMatch(/need repair/i);
+      for (const hint of hints) {
+        expect(hint.text).not.toMatch(/floating above the bed|sits? above the bed|open or non-manifold edges/i);
+        expect(summary.toLowerCase()).not.toContain(hint.text.toLowerCase());
+      }
+      if (fixture.bridges?.longestMm) {
+        expect(summary).toContain(`bridges up to ${Math.round(fixture.bridges.longestMm)} mm`);
+        expect(hints.find((h) => h.kind === "long-bridge")?.text).not.toContain(`${Math.round(fixture.bridges.longestMm)} mm`);
+      }
+      if (fixture.thin.thinnestPinMm != null) {
+        expect(summary).toContain(`pins as thin as ${fixture.thin.thinnestPinMm.toFixed(1)} mm`);
+        expect(hints.find((h) => h.kind === "thin-pin")?.text).not.toContain(`${fixture.thin.thinnestPinMm.toFixed(1)} mm`);
+      }
+    }
+    expect(measuredWords({ ...CUBE, meshIssues: { openEdges: 2, nonManifoldEdges: 0 } })).toContain("open edges");
+    expect(measuredWords({ ...CUBE, meshIssues: { openEdges: 0, nonManifoldEdges: 3 } })).toContain("non-manifold edges");
+    expect(measuredWords({ ...CUBE, meshIssues: { openEdges: 1, nonManifoldEdges: 1 } })).toContain("open and non-manifold edges");
     expect(geometryHints({
       ...CUBE,
       floatingBodies: 2,
@@ -213,11 +295,11 @@ describe("what the card says", () => {
       meshIssues: { openEdges: 1, nonManifoldEdges: 1 },
       joints: { printInPlace: true, tightestGapMm: 0.29 },
     })).toEqual([
-      "2 pieces sit above the bed — drop them down or add supports.",
-      "Open or non-manifold edges found — use Print Lab's built-in repair before slicing.",
-      "Thin pin (0.9 mm): outer wall slows to keep the tip from melting.",
-      "Long bridge (18 mm): overhang slowdown and bridge cooling stay on.",
-      "Print-in-place gap is 0.29 mm (under 0.30 mm) — parts may fuse.",
+      { kind: "floating", text: "Drop those pieces onto the bed or add supports." },
+      { kind: "repair", text: "Save a repaired copy before slicing." },
+      { kind: "thin-pin", text: "Outer wall slows on narrow tips to keep them from melting." },
+      { kind: "long-bridge", text: "Overhang slowdown and bridge cooling stay on for long spans." },
+      { kind: "tight-gap", text: "Print-in-place gap is 0.29 mm (under 0.30 mm) — parts may fuse." },
     ]);
   });
 
@@ -262,5 +344,47 @@ describe("Auto-Tune articulated summary", () => {
       <AutoTuneCard settings={brimOff} hasModel analysis={star} tuned={null} tuning={false} goal="quality" syncing={false} onTune={vi.fn()} />,
     );
     expect(screen.getByText(/This model has 4 parts that need to move, so the brim stays off/)).toBeVisible();
+  });
+});
+
+describe("Auto-Tune orientation", () => {
+  const model: ModelAnalysis = {
+    ...star, bodies: 1, joints: { printInPlace: false },
+    overhangs: {
+      steepestDeg: 90, unsupportedAreaMm2: 500,
+      orientation: { normal: [0, 0, 1], reductionPct: 40 },
+    },
+  };
+  const props = { settings: [], tuned: null, tuning: false, goal: "balanced" as const, hasModel: true, syncing: false, onTune: vi.fn() };
+  it("only changes the pose on request, with a single-click undo", async () => {
+    const user = userEvent.setup();
+    const orient = vi.fn();
+    const undo = vi.fn();
+    const view = render(<AutoTuneCard {...props} analysis={model} onOrient={orient} />);
+    expect(orient).not.toHaveBeenCalled();
+    const chip = screen.getByRole("button", { name: "Orient for fewer supports" });
+    expect(chip).toHaveAccessibleDescription("40% less unsupported area");
+    await user.click(chip);
+    expect(orient).toHaveBeenCalledOnce();
+    view.rerender(<AutoTuneCard {...props} onUndoOrientation={undo} />);
+    await user.click(screen.getByRole("button", { name: "Undo orientation" }));
+    expect(undo).toHaveBeenCalledOnce();
+  });
+
+  it("never suggests turning a joint, an optimal model or an unverified pose", () => {
+    const orient = vi.fn();
+    const view = render(<AutoTuneCard {...props} analysis={model} />);
+    const chip = () => screen.queryByRole("button", { name: "Orient for fewer supports" });
+    expect(chip()).toBeNull();
+    for (const analysis of [
+      { ...model, joints: { printInPlace: true } },
+      { ...model, joints: star.joints },
+      { ...model, overhangs: star.overhangs },
+      { ...model, overhangs: { ...model.overhangs, unsupportedAreaMm2: 100 } },
+      { ...model, overhangs: { ...model.overhangs, orientation: { ...model.overhangs.orientation!, reductionPct: 39.99 } } },
+    ]) {
+      view.rerender(<AutoTuneCard {...props} analysis={analysis} onOrient={orient} />);
+      expect(chip()).toBeNull();
+    }
   });
 });

@@ -51,6 +51,9 @@ pub enum QualityVerdict {
     Reject(Vec<RejectReason>),
 }
 
+/// Privacy tag applied to Tier B sensitive memories saved explicitly by the user.
+pub const PRIVATE_SENSITIVE_TAG: &str = "private:sensitive";
+
 /// Evaluate `candidate` for `surface` with no source turns.
 ///
 /// [`Surface::MemoryCard`] treats the call as private in-chat storage.
@@ -59,11 +62,21 @@ pub fn evaluate(surface: Surface, candidate: &str) -> QualityVerdict {
     evaluate_with(surface, candidate, &[], private)
 }
 
+/// True when `text` contains Tier A secrets (API keys, tokens, passwords,
+/// private keys, credentials, card numbers, SSNs, national IDs, or bank details)
+/// that must never be stored in any generated memory or fed into new generations.
+pub fn contains_tier_a_secret(text: &str) -> bool {
+    !is_plain_text(text)
+        || crate::redact::holds_secret(text)
+        || crate::amr::unsafe_to_learn(text).is_some()
+        || crate::pii::has_financial_or_gov_id(text)
+}
+
 /// True when `text` contains Tier A secrets or personal identifiers
 /// (API keys, tokens, passwords, private keys, emails, phones, SSNs, cards,
-/// or street addresses).
+/// national IDs, bank details, or street addresses).
 pub fn contains_tier_a(text: &str) -> bool {
-    !is_plain_text(text) || crate::pii::redact_pii(text).1 > 0
+    contains_tier_a_secret(text) || crate::pii::redact_pii(text).1 > 0
 }
 
 /// Evaluate a structured open loop (`next_action`, optional `why_now`,
@@ -172,20 +185,46 @@ pub fn evaluate_with(
     if trimmed.chars().count() > max_chars(surface) {
         reasons.push(RejectReason::TooLong);
     }
-    if contains_tier_a(trimmed) {
+    if contains_tier_a(trimmed) || sources.iter().any(|source| contains_tier_a_secret(source)) {
         reasons.push(RejectReason::SecretOrNonPlainText);
     }
-    if sources.iter().any(|source| is_echo(trimmed, source)) {
-        reasons.push(RejectReason::EchoesSource);
-    }
-    if third_person_surface(surface) && is_third_person_user_narration(trimmed) {
-        reasons.push(RejectReason::ThirdPersonUserNarration);
-    }
-    if action_surface(surface) && !has_actionable_value(trimmed) {
-        reasons.push(RejectReason::PassiveOrNotActionable);
+
+    let sensitivity = if classify_sensitivity(trimmed) == Sensitivity::PersonalSensitive
+        || sources
+            .iter()
+            .any(|source| classify_sensitivity(source) == Sensitivity::PersonalSensitive)
+    {
+        Sensitivity::PersonalSensitive
+    } else {
+        Sensitivity::Normal
+    };
+
+    if matches!(surface, Surface::MemoryCard) {
+        let explicit_private =
+            private_surface_only && sensitivity == Sensitivity::PersonalSensitive;
+        if !explicit_private {
+            if is_transient_memory(trimmed) {
+                reasons.push(RejectReason::PassiveOrNotActionable);
+                if is_third_person_user_narration(trimmed) {
+                    reasons.push(RejectReason::ThirdPersonUserNarration);
+                }
+            }
+            if sources.iter().any(|source| is_memory_echo(trimmed, source)) {
+                reasons.push(RejectReason::EchoesSource);
+            }
+        }
+    } else {
+        if sources.iter().any(|source| is_echo(trimmed, source)) {
+            reasons.push(RejectReason::EchoesSource);
+        }
+        if third_person_surface(surface) && is_third_person_user_narration(trimmed) {
+            reasons.push(RejectReason::ThirdPersonUserNarration);
+        }
+        if action_surface(surface) && !has_actionable_value(trimmed) {
+            reasons.push(RejectReason::PassiveOrNotActionable);
+        }
     }
 
-    let sensitivity = classify_sensitivity(trimmed);
     if sensitivity == Sensitivity::PersonalSensitive
         && rejects_sensitive(surface, private_surface_only)
     {
@@ -200,6 +239,143 @@ pub fn evaluate_with(
     } else {
         QualityVerdict::Reject(reasons)
     }
+}
+
+/// True when `candidate` on [`Surface::MemoryCard`] is a verbatim or near-verbatim
+/// echo of a transient chat turn (or an un-synthesized raw first-person line).
+/// Durable preferences are allowed to share words with the user's statement.
+pub fn is_memory_echo(candidate: &str, source: &str) -> bool {
+    if !is_echo(candidate, source) {
+        return false;
+    }
+    is_transient_memory(source)
+        || is_transient_memory(candidate)
+        || is_raw_first_person_ephemeral_echo(candidate)
+}
+
+fn is_raw_first_person_ephemeral_echo(text: &str) -> bool {
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    const STANDING_PREFIXES: &[&str] = &[
+        "always ",
+        "never ",
+        "i prefer ",
+        "i use ",
+        "i usually ",
+        "i always ",
+        "i never ",
+        "i live in ",
+        "i play ",
+        "i work at ",
+        "i work as ",
+        "i own ",
+        "i run ",
+        "i code ",
+        "i write ",
+        "i build ",
+        "i collect ",
+        "i enjoy ",
+        "my favorite ",
+        "my favourite ",
+        "my timezone ",
+        "my primary ",
+        "my editor ",
+        "my browser ",
+        "my os ",
+        "my gpu ",
+        "my setup ",
+    ];
+    if STANDING_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    const RAW_FIRST_PERSON: &[&str] = &["i'm ", "im ", "i am ", "i've ", "i was ", "i feel "];
+    RAW_FIRST_PERSON.iter().any(|p| lower.starts_with(p))
+}
+
+/// True when `text` is an ephemeral status update, venting/emotional state,
+/// one-off task status, non-durable chat noise, or third-person narration of a
+/// transient chat turn. Durable facts, preferences, and constraints return `false`.
+pub fn is_transient_memory(text: &str) -> bool {
+    if crate::learning::classify_non_durable(text).is_some() {
+        return true;
+    }
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    if has_waiting_stem(&lower) || has_hard_passive_stem(&lower) || has_vague_waiting_filler(&lower)
+    {
+        return true;
+    }
+    const TRANSIENT_PHRASES: &[&str] = &[
+        // Usage / quota / rate-limit status
+        "usage reset",
+        "usage to reset",
+        "quota reset",
+        "rate limit",
+        "hit my usage",
+        "usage cap",
+        // Emotional / mood / venting states
+        "feeling ",
+        "feels ",
+        "felt ",
+        "stressed out",
+        "burned out",
+        "burnt out",
+        "exhausted",
+        "tired today",
+        "so tired",
+        "really tired",
+        "frustrated",
+        "annoyed",
+        "venting",
+        "rough day",
+        "bad day",
+        "rough morning",
+        "tough day",
+        "long day",
+        "overwhelmed",
+        "anxious",
+        "freaking out",
+        "losing my mind",
+        "bored right now",
+        "hungry right now",
+        "sleepy",
+        "mood is",
+        // One-off task / turn status
+        "currently working on",
+        "currently debugging",
+        "currently fixing",
+        "currently running",
+        "currently stuck",
+        "stuck on ",
+        "just finished ",
+        "just started ",
+        "about to grab",
+        "grabbing coffee",
+        "on my way",
+        "be right back",
+        "right now",
+        "at the moment",
+        "for now",
+        // Third-person chat-turn narration of transient/meta events
+        "check if user",
+        "user mentioned",
+        "the user mentioned",
+        "user said",
+        "the user said",
+        "user asked",
+        "the user asked",
+        "user feels",
+        "the user feels",
+        "user is feeling",
+        "the user is feeling",
+        "user is waiting",
+        "the user is waiting",
+        "user wants to know",
+        "the user wants to know",
+    ];
+    TRANSIENT_PHRASES
+        .iter()
+        .any(|p| contains_word_phrase(&lower, p.trim_end()))
+        && !lower.starts_with("always ")
+        && !lower.starts_with("never ")
 }
 
 /// True when `proposal` repeats `source` closely enough to drop.
@@ -285,17 +461,61 @@ pub fn has_actionable_value(text: &str) -> bool {
 /// Deterministic local classifier. No model call.
 pub fn classify_sensitivity(text: &str) -> Sensitivity {
     let lower = text.to_ascii_lowercase();
-    if pip_is_personal(text, &lower) || panic_is_personal(&lower) {
+    if pip_is_personal(text, &lower)
+        || panic_is_personal(&lower)
+        || collections_is_personal(&lower)
+        || conservative_is_personal(&lower)
+    {
         return Sensitivity::PersonalSensitive;
     }
-    if SENSITIVE
-        .iter()
-        .any(|n| *n != "pip" && *n != "panic" && contains_phrase(&lower, n))
-    {
+    if SENSITIVE.iter().any(|n| {
+        *n != "pip"
+            && *n != "panic"
+            && *n != "collections"
+            && *n != "conservative"
+            && contains_phrase(&lower, n)
+    }) {
         Sensitivity::PersonalSensitive
     } else {
         Sensitivity::Normal
     }
+}
+
+/// True when the user is explicitly asking Chat to recall private/personal
+/// memory (Tier B). Ambient prompts and ordinary turns must not surface those
+/// rows; only an ask like this may inject them.
+pub fn explicit_private_recall_ask(user_text: &str) -> bool {
+    let lower = user_text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "what do you remember",
+        "what you've remembered",
+        "what you remember",
+        "do you remember",
+        "recall my",
+        "recall what",
+        "recall the",
+        "remind me what you know",
+        "what do you know about me",
+        "what you know about me",
+        "tell me what you know about",
+        "tell me what you remember",
+        "what's in my memory",
+        "whats in my memory",
+        "from your memory",
+        "check your memory",
+        "look up what you know",
+        "pull up what you remember",
+        "remember about my",
+        "memories about",
+        "my saved memory",
+        "my private memory",
+        "what have you saved about",
+        "what did you save about",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
 }
 
 /// Stopword-stripped stem hash. Casing, punctuation, and stopwords drop out.
@@ -874,6 +1094,79 @@ fn panic_technical(lower: &str) -> bool {
         || contains_word(lower, "unwrap")
 }
 
+/// "collections" is financial Tier B only with debt/agency context; programming
+/// uses (Rust/Java collections, immutable collections) stay Normal.
+fn collections_is_personal(lower: &str) -> bool {
+    if !contains_word(lower, "collections") || collections_technical(lower) {
+        return false;
+    }
+    contains_word_phrase(lower, "in collections")
+        || contains_word_phrase(lower, "to collections")
+        || contains_word_phrase(lower, "collections agency")
+        || contains_word_phrase(lower, "collections call")
+        || contains_word(lower, "debt")
+        || contains_word(lower, "creditor")
+        || contains_word(lower, "owe")
+        || contains_word(lower, "owing")
+        || contains_word(lower, "bill")
+        || contains_word(lower, "bills")
+}
+
+fn collections_technical(lower: &str) -> bool {
+    contains_word(lower, "rust")
+        || contains_word(lower, "java")
+        || contains_word(lower, "python")
+        || contains_word(lower, "typescript")
+        || contains_word(lower, "javascript")
+        || contains_word(lower, "immutable")
+        || contains_word(lower, "mutable")
+        || contains_word_phrase(lower, "data structure")
+        || contains_word(lower, "hashmap")
+        || contains_word(lower, "hashset")
+        || contains_word(lower, "arraylist")
+        || contains_word(lower, "stdlib")
+        || contains_word(lower, "programming")
+        || contains_word_phrase(lower, "garbage collection")
+        || contains_word_phrase(lower, "garbage collector")
+}
+
+/// "conservative" is political Tier B only with political/identity context;
+/// engineering uses ("conservative CPU power limits") stay Normal.
+fn conservative_is_personal(lower: &str) -> bool {
+    if !contains_word(lower, "conservative") || conservative_technical(lower) {
+        return false;
+    }
+    contains_word(lower, "party")
+        || contains_word(lower, "vote")
+        || contains_word(lower, "voted")
+        || contains_word(lower, "voting")
+        || contains_word(lower, "politics")
+        || contains_word(lower, "political")
+        || contains_word(lower, "republican")
+        || contains_word(lower, "democrat")
+        || contains_word(lower, "ideology")
+        || contains_word(lower, "belief")
+        || contains_word_phrase(lower, "i am a")
+        || contains_word_phrase(lower, "i'm a")
+        || contains_word_phrase(lower, "as a conservative")
+}
+
+fn conservative_technical(lower: &str) -> bool {
+    contains_word(lower, "cpu")
+        || contains_word(lower, "gpu")
+        || contains_word(lower, "power")
+        || contains_word(lower, "estimate")
+        || contains_word(lower, "timeout")
+        || contains_word(lower, "threshold")
+        || contains_word(lower, "limit")
+        || contains_word(lower, "limits")
+        || contains_word(lower, "approach")
+        || contains_word(lower, "strategy")
+        || contains_word(lower, "allocation")
+        || contains_word(lower, "gc")
+        || contains_word(lower, "scheduler")
+}
+
 fn contains_word(hay: &str, word: &str) -> bool {
     let mut from = 0;
     while let Some(i) = hay[from..].find(word) {
@@ -1005,6 +1298,175 @@ const THE_USER_OBJECT: &[&str] = &[
 ];
 
 const SENSITIVE: &[&str] = &[
+    // Racial / ethnic origin (avoid bare `black`, `white`, `race`)
+    "ethnicity",
+    "ethnic origin",
+    "racial",
+    "ancestry",
+    "indigenous",
+    "hispanic",
+    "latino",
+    "latina",
+    "african american",
+    "asian american",
+    "caucasian",
+    "black heritage",
+    "jewish heritage",
+    // Political opinions
+    "political",
+    "politics",
+    "democrat",
+    "republican",
+    "libertarian",
+    "socialist",
+    "conservative",
+    "liberal",
+    "voted for",
+    "voting for",
+    "political party",
+    "election",
+    "pro-life",
+    "pro-choice",
+    "gun control",
+    // Religious / philosophical beliefs
+    "religion",
+    "religious",
+    "christian",
+    "muslim",
+    "islam",
+    "islamic",
+    "jewish",
+    "judaism",
+    "hindu",
+    "buddhist",
+    "atheist",
+    "agnostic",
+    "catholic",
+    "protestant",
+    "mormon",
+    "church",
+    "mosque",
+    "synagogue",
+    "temple",
+    "pray",
+    "praying",
+    "prayer",
+    "bible",
+    "quran",
+    "torah",
+    "faith",
+    "spiritual belief",
+    // Trade-union membership (avoid bare `union`)
+    "trade union",
+    "labor union",
+    "labour union",
+    "union member",
+    "unionizing",
+    "unionize",
+    "union rep",
+    "collective bargaining",
+    "picket line",
+    "shop steward",
+    // Genetic / biometric data
+    "genetic",
+    "dna test",
+    "23andme",
+    "ancestrydna",
+    "genome",
+    "brca",
+    "biometric",
+    "fingerprint scan",
+    "retina scan",
+    "iris scan",
+    "faceid template",
+    "voiceprint",
+    "blood type",
+    // Health & mental health (avoid bare `disabled`)
+    "overwhelmed",
+    "anxious",
+    "anxiety",
+    "depressed",
+    "depression",
+    "panic",
+    "grief",
+    "therapy",
+    "therapist",
+    "psychiatrist",
+    "psychologist",
+    "counseling",
+    "counselling",
+    "diagnosis",
+    "diagnosed",
+    "cancer",
+    "diabetes",
+    "diabetic",
+    "prescription",
+    "adhd",
+    "autism",
+    "autistic",
+    "bipolar",
+    "ptsd",
+    "ocd",
+    "schizophrenia",
+    "insomnia",
+    "migraine",
+    "asthma",
+    "epilepsy",
+    "pregnant",
+    "pregnancy",
+    "miscarriage",
+    "infertility",
+    "chronic pain",
+    "disability",
+    "medication",
+    "antidepressant",
+    "ssri",
+    "insulin",
+    "chemotherapy",
+    "surgery",
+    "hospitalized",
+    "hospitalization",
+    "medical condition",
+    "health condition",
+    "mental health",
+    "suicidal",
+    "self-harm",
+    "eating disorder",
+    "addiction",
+    "rehab",
+    "sobriety",
+    "alcoholic",
+    "doctor appointment",
+    "oncologist",
+    "cardiologist",
+    "blood pressure",
+    "cholesterol",
+    "autoimmune",
+    "allergic to",
+    "allergy",
+    // Sex life, sexual orientation, and gender identity
+    "sexual orientation",
+    "sex life",
+    "gay",
+    "lesbian",
+    "bisexual",
+    "queer",
+    "asexual",
+    "pansexual",
+    "lgbt",
+    "lgbtq",
+    "lgbtqia",
+    "transgender",
+    "non-binary",
+    "nonbinary",
+    "gender identity",
+    "gender dysphoria",
+    "transitioning",
+    "hormone therapy",
+    "hrt",
+    "coming out",
+    "pronouns are",
+    // HR / employment disputes
     "fire them",
     "fired",
     "pip",
@@ -1012,23 +1474,87 @@ const SENSITIVE: &[&str] = &[
     "builds a case",
     "laid off",
     "layoff",
-    "overwhelmed",
-    "anxious",
-    "depressed",
-    "panic",
-    "grief",
-    "therapy",
-    "diagnosis",
-    "diagnosed",
-    "cancer",
-    "diabetes",
-    "prescription",
+    "hr complaint",
+    "hr investigation",
+    "hostile work environment",
+    "wrongful termination",
+    "severance",
+    "furlough",
+    "furloughed",
+    "written up",
+    "disciplinary",
+    "retaliation",
+    "whistleblower",
+    "harassment",
+    "discrimination",
+    "job hunting secretly",
+    // Relationship / family sensitive
     "divorce",
     "custody",
     "breakup",
+    "break up",
+    "broke up",
+    "affair",
+    "cheating on",
+    "cheated on",
+    "restraining order",
+    "domestic violence",
+    "abusive",
+    "estranged",
+    "child support",
+    "alimony",
+    "marriage counseling",
+    "couples therapy",
+    "separated from my",
+    "ex-wife",
+    "ex-husband",
+    "ex-partner",
+    // Legal
+    "lawsuit",
+    "sued",
+    "suing",
+    "arrested",
+    "convicted",
+    "felony",
+    "misdemeanor",
+    "probation",
+    "parole",
+    "criminal record",
+    "court date",
+    "subpoena",
+    "attorney",
+    "lawyer",
+    "legal dispute",
+    "indicted",
+    "bail",
+    "immigration status",
+    "visa status",
+    "deportation",
+    "asylum",
+    // Financial distress / private finances
     "bankrupt",
+    "bankruptcy",
     "eviction",
     "debt collector",
+    "foreclosure",
+    "collections",
+    "garnished",
+    "wage garnishment",
+    "credit score",
+    "in debt",
+    "credit card debt",
+    "student loan debt",
+    "medical debt",
+    "tax audit",
+    "irs audit",
+    "back taxes",
+    "overdue rent",
+    "can't pay rent",
+    "cant pay rent",
+    "salary is",
+    "net worth",
+    "annual income",
+    "paycheck to paycheck",
 ];
 
 #[cfg(test)]
@@ -1263,6 +1789,31 @@ mod tests {
     }
 
     #[test]
+    fn technical_collections_and_conservative_are_not_personal() {
+        assert_eq!(
+            classify_sensitivity("Prefers immutable collections in Rust"),
+            Sensitivity::Normal
+        );
+        assert_eq!(
+            classify_sensitivity("Use conservative CPU power limits"),
+            Sensitivity::Normal
+        );
+        assert_eq!(
+            classify_sensitivity("Account was sent to collections over medical debt"),
+            Sensitivity::PersonalSensitive
+        );
+        assert_eq!(
+            classify_sensitivity("I am a conservative voter"),
+            Sensitivity::PersonalSensitive
+        );
+        assert!(explicit_private_recall_ask(
+            "What do you remember about my therapy schedule?"
+        ));
+        assert!(!explicit_private_recall_ask("What's the weather today?"));
+        assert!(!explicit_private_recall_ask("therapy tips for focus"));
+    }
+
+    #[test]
     fn user_interface_and_username_are_not_third_person_narration() {
         assert!(!is_third_person_user_narration("Review the user interface"));
         assert!(!is_third_person_user_narration(
@@ -1410,5 +1961,67 @@ mod tests {
             &[],
         ));
         assert!(r_3p.contains(&RejectReason::ThirdPersonUserNarration));
+    }
+
+    #[test]
+    fn memory_card_gate_enforces_tier_a_tier_b_and_anti_echo() {
+        // Tier A secrets are rejected even when private_surface_only is true.
+        for secret in [
+            "Use IBAN DE89 3704 0044 0532 0130 00 for payouts",
+            "National ID: AB1234567",
+            "my password is super-secret-value",
+        ] {
+            let r = reasons(evaluate_with(Surface::MemoryCard, secret, &[], true));
+            assert!(
+                r.contains(&RejectReason::SecretOrNonPlainText),
+                "{secret}: {r:?}"
+            );
+        }
+
+        // Tier B sensitive topics are rejected on automatic MemoryCard extraction,
+        // allowed only when explicitly saved as private_surface_only.
+        for sensitive in [
+            "Takes insulin for diabetes daily",
+            "Attends trade union meetings every week",
+            "Going through a divorce right now",
+            "Identifies as non-binary",
+        ] {
+            let auto = reasons(evaluate_with(Surface::MemoryCard, sensitive, &[], false));
+            assert!(
+                auto.contains(&RejectReason::SensitiveOnAmbientSurface),
+                "{sensitive}: {auto:?}"
+            );
+            let explicit = evaluate_with(Surface::MemoryCard, sensitive, &[], true);
+            assert_eq!(
+                explicit,
+                QualityVerdict::Accept {
+                    dedup_key: dedup_key(sensitive),
+                    sensitivity: Sensitivity::PersonalSensitive,
+                },
+                "{sensitive}"
+            );
+        }
+
+        // Durable standing preference is accepted even when sharing words with the source.
+        accepted(evaluate_with(
+            Surface::MemoryCard,
+            "Always use K2 Plus calibration except for TPU",
+            &["Always use K2 Plus calibration except for TPU"],
+            false,
+        ));
+
+        // Transient status updates and third-person narration of transient turns are rejected.
+        for bad in [
+            "Waiting on usage reset",
+            "User is feeling overwhelmed today",
+            "Check if user got their reset",
+            "I'm stressed out today",
+        ] {
+            let verdict = evaluate_with(Surface::MemoryCard, bad, &[bad], false);
+            assert!(
+                matches!(verdict, QualityVerdict::Reject(_)),
+                "expected reject for: {bad}, got {verdict:?}"
+            );
+        }
     }
 }

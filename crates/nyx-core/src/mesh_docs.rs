@@ -236,7 +236,7 @@ fn write_state(config_dir: &Path, state: &MemoryDocsState) -> Result<(), String>
 }
 
 fn next_hlc(prev: Option<&SyncHlc>, now_ms: u64, device_id: &str) -> SyncHlc {
-    let prev_wall = prev.map_or(0, |h| h.wall_ms);
+    let prev_wall = prev.map_or(0, |h| h.physical_ms);
     let wall_ms = now_ms.max(prev_wall);
     let logical = if wall_ms == prev_wall {
         prev.map_or(0, |h| h.logical.saturating_add(1))
@@ -244,9 +244,9 @@ fn next_hlc(prev: Option<&SyncHlc>, now_ms: u64, device_id: &str) -> SyncHlc {
         0
     };
     SyncHlc {
-        wall_ms,
+        physical_ms: wall_ms,
         logical,
-        device_id: device_id.to_string(),
+        node_id: device_id.to_string(),
     }
 }
 
@@ -307,8 +307,8 @@ fn save_conflict_copy(
     now_ms: u64,
 ) -> Result<DocConflictRecord, MeshError> {
     let hash = sha256_bytes(content.as_bytes());
-    let dev = safe_device_segment(&hlc.device_id);
-    let file_name = format!("{doc_name}.{}.{}.{dev}.conflict", hlc.wall_ms, hlc.logical);
+    let dev = safe_device_segment(&hlc.node_id);
+    let file_name = format!("{doc_name}.{}.{}.{dev}.conflict", hlc.physical_ms, hlc.logical);
     let dir = conflicts_dir(config_dir);
     fs::create_dir_all(&dir).map_err(|e| MeshError::Failed(e.to_string()))?;
     let aad = conflict_aad(doc_name, &file_name);
@@ -391,7 +391,7 @@ pub fn scan_live_memory_docs(
                     } else {
                         None
                     };
-                    let prev_hlc = (!entry.hlc.device_id.is_empty()).then_some(&entry.hlc);
+                    let prev_hlc = (!entry.hlc.node_id.is_empty()).then_some(&entry.hlc);
                     let hlc = next_hlc(prev_hlc, now_ms, device_id);
                     entry.last_local_hash = raw_hash;
                     entry.rev_hash = content_hash.clone();
@@ -429,7 +429,7 @@ pub fn scan_live_memory_docs(
                             parent_rev: None,
                             is_default: false,
                             deleted: true,
-                            deleted_at_ms: tomb_hlc.wall_ms,
+                            deleted_at_ms: tomb_hlc.physical_ms,
                         },
                     );
                 }
@@ -462,7 +462,7 @@ pub fn tombstone_memory_doc(
         Err(e) => return Err(e.to_string()),
     }
     let entry = state.docs.entry(name.to_string()).or_default();
-    let prev_hlc = (!entry.hlc.device_id.is_empty()).then_some(&entry.hlc);
+    let prev_hlc = (!entry.hlc.node_id.is_empty()).then_some(&entry.hlc);
     let hlc = next_hlc(prev_hlc, now_ms, device_id);
     entry.last_local_hash.clear();
     entry.rev_hash.clear();
@@ -536,7 +536,7 @@ pub fn apply_memory_doc(
             } else {
                 None
             };
-            let prev_hlc = (!entry.hlc.device_id.is_empty()).then_some(&entry.hlc);
+            let prev_hlc = (!entry.hlc.node_id.is_empty()).then_some(&entry.hlc);
             entry.hlc = next_hlc(prev_hlc, now_ms, local_device_id);
             entry.last_local_hash = raw_hash;
             entry.rev_hash = local_content_hash;

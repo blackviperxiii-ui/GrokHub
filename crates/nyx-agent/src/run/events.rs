@@ -24,10 +24,13 @@ pub(super) fn drop_failed_draft(
     history: &mut [InputItem],
     on_event: &mut dyn FnMut(LoopEvent),
     attempt_text: &str,
+    overlap_prior: &mut Option<String>,
 ) {
     if attempt_text.trim().is_empty() {
         return;
     }
+    // The dropped bubble must not suppress the retry's identical stream.
+    *overlap_prior = None;
     on_event(LoopEvent::DraftDropped);
     for item in history.iter_mut().rev() {
         match item {
@@ -51,8 +54,10 @@ pub(super) fn drop_refused_draft(
     step_start: usize,
     on_event: &mut dyn FnMut(LoopEvent),
     attempt_text: &str,
+    overlap_prior: &mut Option<String>,
 ) {
     if !attempt_text.trim().is_empty() {
+        *overlap_prior = None;
         on_event(LoopEvent::DraftDropped);
     }
     history.truncate(step_start);

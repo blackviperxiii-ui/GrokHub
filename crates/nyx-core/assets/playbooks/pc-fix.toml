@@ -133,7 +133,7 @@ probe = "pending_updates"
 os = ["macos"]
 
 [[phase.step]]
-name = "A permission-denied answer means the check needs admin rights, not that something is missing; say that plainly"
+name = "A permission-denied answer means the check needs admin rights, not that something is missing; say that plainly, then re-run the command with elevated: true so the native OS admin prompt appears (never give up claiming you lack admin unless the user declined UAC or no prompt is available)"
 
 [[phase]]
 name = "Back up"

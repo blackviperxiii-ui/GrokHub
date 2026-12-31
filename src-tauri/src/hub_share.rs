@@ -74,6 +74,35 @@ pub struct ShareView {
     pub tunnel_url: Option<String>,
 }
 
+/// Locally generated pairing QR code for the Share card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareQrView {
+    pub uri: String,
+    pub svg: String,
+    pub code: String,
+    pub address: String,
+}
+
+/// Incoming mutual-verification pairing handshake shown on the Share host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairView {
+    pub session_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_os: Option<String>,
+    pub state: nyx_core::pair_verify::PairSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<nyx_core::pair_verify::VerificationSas>,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A paired computer as the file knows it: its id and its token. A computer
 /// that pairs again keeps its id and gets a new token.
 type PeerKey = (String, String);
@@ -605,6 +634,95 @@ impl HubShare {
             peers: peer_views(&st),
             tunnel_url,
         }
+    }
+
+    /// Locally generated pairing QR SVG and `nyx-pair://v1?...` URI (zero external calls).
+    pub fn share_qr(&self) -> Result<ShareQrView, String> {
+        let view = self.read();
+        if !view.on || view.code.is_empty() || view.address.is_empty() {
+            return Err("Start sharing to generate a pairing QR code.".into());
+        }
+        let hub_id = lock(&self.hub).device_id.clone();
+        let cert_fp = self.mesh_endpoint().map(|(_, fp)| fp);
+        let uri = nyx_core::pair_verify::encode_pair_qr_payload(
+            &view.address,
+            &view.code,
+            Some(&hub_id),
+            cert_fp.as_deref(),
+        )?;
+        let svg = nyx_core::pair_verify::render_pair_qr_svg(&uri)?;
+        Ok(ShareQrView {
+            uri,
+            svg,
+            code: view.code,
+            address: view.address,
+        })
+    }
+
+    /// Current incoming mutual-verification pairing session, if any.
+    pub fn pending_pair_view(&self) -> Option<PendingPairView> {
+        let st = lock(&self.hub);
+        let p = st.pending_pair.as_ref()?;
+        let state = if nyx_core::now_ms() >= p.expires_at {
+            nyx_core::pair_verify::PairSessionState::Expired
+        } else if p.local_confirmed && p.remote_confirmed {
+            nyx_core::pair_verify::PairSessionState::Paired
+        } else {
+            p.state
+        };
+        Some(PendingPairView {
+            session_id: p.session_id.clone(),
+            peer_id: p.peer_id.clone(),
+            peer_name: p.peer_name.clone(),
+            peer_os: p.peer_os.clone(),
+            state,
+            verification: Some(p.sas.clone()),
+            local_confirmed: p.local_confirmed,
+            remote_confirmed: p.remote_confirmed,
+            expires_at: p.expires_at,
+            error: None,
+        })
+    }
+
+    /// Confirm (`accept = true`) or reject/cancel (`accept = false`) an incoming
+    /// mutual-verification pairing handshake. Leaving `pending_pair` in place on
+    /// accept allows the joining peer's `/v1/pair/verify` call to finalize and
+    /// receive its bearer token.
+    pub fn confirm_pending_pair(
+        &self,
+        session_id: &str,
+        accept: bool,
+    ) -> Result<Option<PendingPairView>, String> {
+        let out = {
+            let mut st = lock(&self.hub);
+            if accept {
+                if !st.confirm_pending_pair_local(session_id) {
+                    return Err("Pairing verification session is missing or expired.".into());
+                }
+                st.pending_pair.as_ref().map(|p| PendingPairView {
+                    session_id: p.session_id.clone(),
+                    peer_id: p.peer_id.clone(),
+                    peer_name: p.peer_name.clone(),
+                    peer_os: p.peer_os.clone(),
+                    state: if p.local_confirmed && p.remote_confirmed {
+                        nyx_core::pair_verify::PairSessionState::Paired
+                    } else {
+                        p.state
+                    },
+                    verification: Some(p.sas.clone()),
+                    local_confirmed: p.local_confirmed,
+                    remote_confirmed: p.remote_confirmed,
+                    expires_at: p.expires_at,
+                    error: None,
+                })
+            } else {
+                st.reject_pending_pair_local(session_id);
+                None
+            }
+        };
+        self.save();
+        crate::hub_join::emit_sync_status(self.config_dir(), true);
+        Ok(out)
     }
 
     /// The paired computers, as the Team page's share list shows them.

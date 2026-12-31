@@ -59,7 +59,7 @@ pub enum Rule {
     SoftTpuPrinter,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Severity {
     /// The job doesn't slice like this.
@@ -118,19 +118,20 @@ pub struct Job<'a> {
 }
 
 /// What a material family takes, in °C.
-struct Limits {
-    name: &'static str,
-    nozzle: (f64, f64),
-    bed: (f64, f64),
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialLimits {
+    pub name: &'static str,
+    pub nozzle: (f64, f64),
+    pub bed: (f64, f64),
 }
 
-const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> Limits {
-    Limits { name, nozzle, bed }
+const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> MaterialLimits {
+    MaterialLimits { name, nozzle, bed }
 }
 
 /// Longer names first where one starts with another. The ranges hold every
 /// preset that ships with the app and the makers' usual advice.
-const FAMILIES: [Limits; 14] = [
+const FAMILIES: [MaterialLimits; 14] = [
     limits("PLA", (180.0, 240.0), (0.0, 70.0)),
     limits("PETG", (215.0, 275.0), (50.0, 95.0)),
     limits("PET", (205.0, 320.0), (50.0, 100.0)),
@@ -157,18 +158,12 @@ fn tokens(material: &str) -> Vec<String> {
 }
 
 fn is_soft_token(tok: &str) -> bool {
-    if tok == "TPU"
-        || tok.starts_with("TPU")
-        || tok == "TPE"
-        || tok.starts_with("TPE")
-        || tok == "FLEX"
-        || tok.ends_with("FLEX")
-        || tok == "NINJAFLEX"
-    {
-        return true;
-    }
-    tok.strip_suffix('A')
-        .and_then(|n| n.parse::<u8>().ok())
+    matches!(
+        tok,
+        "TPU" | "TPE" | "FLEX" | "PEBA" | "NINJAFLEX" | "85A" | "95A"
+    ) || tok
+        .strip_suffix('A')
+        .and_then(|value| value.parse::<u8>().ok())
         .is_some_and(|n| (70..=98).contains(&n))
 }
 
@@ -263,9 +258,14 @@ pub(crate) fn family_name(material: &str) -> Option<&'static str> {
     None
 }
 
-fn family(material: &str) -> Option<&'static Limits> {
+fn family(material: &str) -> Option<&'static MaterialLimits> {
     let name = family_name(material)?;
     FAMILIES.iter().find(|f| f.name == name)
+}
+
+/// Shared material temperature limits for both safety checks and the AI review guard.
+pub fn material_family_limits(material: &str) -> Option<MaterialLimits> {
+    family(material).copied()
 }
 
 /// Whether a material is too soft for a CFS and for the calibration lines.
@@ -388,6 +388,11 @@ pub fn correct_presets(profiles: &mut ResolvedProfiles) {
 
 fn needs_cool_chamber(material: &str) -> bool {
     family(material).is_some_and(|f| matches!(f.name, "PLA" | "PETG"))
+}
+
+/// Shared check for materials that soften/clog in a heated chamber (> COOL_CHAMBER °C).
+pub fn material_needs_cool_chamber(material: &str) -> bool {
+    needs_cool_chamber(material)
 }
 
 /// Why a job can't slice, when something has to change first.
@@ -573,7 +578,7 @@ impl Job<'_> {
                 fix: None,
             });
         };
-        let known: Vec<(usize, &Limits)> = presets
+        let known: Vec<(usize, &MaterialLimits)> = presets
             .iter()
             .enumerate()
             .filter_map(|(n, m)| Some((n, family(m)?)))
@@ -610,7 +615,7 @@ impl Job<'_> {
                 rule: Rule::TpuCalibration,
                 severity: Severity::Block,
                 settings: vec![SettingKey::Calibration],
-                message: "Calibration is on for a TPU print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
+                message: "Calibration is on for a soft filament print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
                 fix: fix("Turn calibration off", &[(SettingKey::Calibration, Some(false.into()))]),
             });
         }
@@ -619,7 +624,9 @@ impl Job<'_> {
     fn check_shape(&self, a: &ModelAnalysis, presets: &[String], found: &mut Vec<Finding>) {
         if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
             let [w, d, h] = a.size_mm;
-            let rotated = a.fits_bed_rotated.unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
+            let rotated = a
+                .fits_bed_rotated
+                .unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
             if rotated {
                 found.push(Finding {
                     rule: Rule::TooBig,

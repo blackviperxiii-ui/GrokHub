@@ -241,7 +241,14 @@ pub fn run(config_dir: &Path) -> i32 {
                 headers: &cf_headers,
                 min_epoch: meta.sync_epoch,
                 epoch: meta.sync_epoch.max(1),
-                peer_caps: PeerCapabilities::from_list(&meta.peer_capabilities),
+                max_auto_blob: None,
+                fault: None,
+                peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+                    chat_state: true,
+                    personal_locations: false,
+                    attachment_max_bytes: None,
+                }),
+                peer_capabilities: PeerCapabilities::from_list(&meta.peer_capabilities),
             };
             let mut cursors = PeerCursors {
                 pulled: SyncCursor {
@@ -253,6 +260,7 @@ pub fn run(config_dir: &Path) -> i32 {
                     items: meta.local_pushed_items_cursor,
                 },
                 memory_docs_baseline_sent: meta.memory_docs_baseline_sent,
+                ..PeerCursors::default()
             };
             let replica = Replica {
                 config_dir,
@@ -279,7 +287,7 @@ pub fn run(config_dir: &Path) -> i32 {
                 Ok(_) => {
                     meta.sync_epoch = meta.sync_epoch.max(link.epoch);
                     meta.peer_capabilities = link
-                        .peer_caps
+                        .peer_capabilities
                         .to_list()
                         .into_iter()
                         .map(str::to_string)

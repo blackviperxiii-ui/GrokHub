@@ -566,10 +566,10 @@ pub fn parse_nl_automation(text: &str) -> Option<Automation> {
     let mut toks = clock_src.split_whitespace();
     let first = toks.next().unwrap_or("9:00");
     // "9 pm" splits into two words; "9pm" does not.
-    let (hh, mm) = match toks
-        .next()
-        .filter(|s| matches!(s.trim_end_matches(','), "am" | "pm"))
-    {
+    let (hh, mm) = match toks.next().filter(|s| {
+        let half = s.trim_end_matches(',');
+        half.eq_ignore_ascii_case("am") || half.eq_ignore_ascii_case("pm")
+    }) {
         Some(half) => parse_clock_token(&format!("{first}{half}")),
         None => parse_clock_token(first),
     }

@@ -349,7 +349,9 @@ export function MemoryMap({
             })}
             {layout.placed.map(({ node, x, y }, index) => {
               const name = nodeLabel(node);
+              const isPrivate = Boolean(node.privateSensitive || rowOf.get(node.id)?.privateSensitive);
               const state = [
+                isPrivate && !node.sealed ? "private, stays off dashboards" : "",
                 node.proposed ? "a guess, not used" : "",
                 node.paused ? "not used" : "",
                 node.superseded ? "replaced" : "",
@@ -455,19 +457,30 @@ export function MemoryMap({
               <div key={kind} className="memory-group">
                 <h3>{kindLabel(kind)}</h3>
                 <ul aria-label={kindLabel(kind)}>
-                  {list.map(({ node }) => (
-                    <li key={node.id}>
-                      <button type="button" className="link" onClick={() => setPicked(node.id)}>
-                        {nodeLabel(node)}
-                      </button>
-                      {linkLines(node.id, edges, nameOf).map((line) => (
-                        <span key={line} className="memory-map-link">
-                          {" "}
-                          · {line}
-                        </span>
-                      ))}
-                    </li>
-                  ))}
+                  {list.map(({ node }) => {
+                    const isPrivate = Boolean(node.privateSensitive || rowOf.get(node.id)?.privateSensitive);
+                    return (
+                      <li key={node.id}>
+                        <button type="button" className="link" onClick={() => setPicked(node.id)}>
+                          {nodeLabel(node)}
+                        </button>
+                        {isPrivate && !node.sealed && (
+                          <span
+                            className="memory-badge memory-badge-private"
+                            title="Private memory — kept off Home, Pulse, and dashboards"
+                          >
+                            Private
+                          </span>
+                        )}
+                        {linkLines(node.id, edges, nameOf).map((line) => (
+                          <span key={line} className="memory-map-link">
+                            {" "}
+                            · {line}
+                          </span>
+                        ))}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             );
@@ -508,10 +521,28 @@ function Picked({
     panelRef.current?.focus();
   }, [node.id]);
   const versions = versionsOf(node.id, edges);
+  const isPrivate = Boolean(node.privateSensitive || row?.privateSensitive);
   return (
     <div ref={panelRef} tabIndex={-1} className="memory-map-picked" role="group" aria-label={`Picked: ${nodeLabel(node)}`}>
       <h3>{kindLabel(node.kind)}</h3>
-      {row && !node.sealed ? <ul className="rows">{renderRow(row)}</ul> : <p className="note">{node.sealed ? MAP_PRIVATE_NOTE : nodeLabel(node)}</p>}
+      {row && !node.sealed ? (
+        <ul className="rows">{renderRow(row)}</ul>
+      ) : (
+        <p className="note">
+          {node.sealed ? MAP_PRIVATE_NOTE : nodeLabel(node)}
+          {isPrivate && !node.sealed && (
+            <>
+              {" "}
+              <span
+                className="memory-badge memory-badge-private"
+                title="Private memory — kept off Home, Pulse, and dashboards"
+              >
+                Private
+              </span>
+            </>
+          )}
+        </p>
+      )}
       {versions.length > 1 && (
         <div className="memory-map-versions">
           <p className="note">Versions, newest first:</p>

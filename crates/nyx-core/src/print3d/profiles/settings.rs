@@ -97,6 +97,7 @@ pub enum SettingKey {
     XyHole,
     XyContour,
     FilamentFlowRatio,
+    FilamentShrink,
     FilamentShrinkageZ,
     FlushMultiplier,
     FlushIntoInfill,
@@ -311,7 +312,7 @@ pub const SETTINGS: &[SettingSpec] = {
         spec(K::WallOrder, Strength, "Wall order", Choice(WALL_ORDERS), Process("wall_sequence")),
         spec(K::WallGenerator, Quality, "Wall generator", Choice(WALL_GENERATORS), Process("wall_generator")),
         spec(K::PreciseOuterWall, Quality, "Precise outer wall", Toggle, Process("precise_outer_wall")),
-        spec(K::SmallAreaFlow, Quality, "Small area flow compensation", Toggle, Process("small_area_infill_flow_compensation")),
+        spec(K::SmallAreaFlow, Quality, "Small-infill flow compensation", Toggle, Process("small_area_infill_flow_compensation")),
         spec(K::Infill, Strength, "Infill", number(0.0, 100.0, "%"), Process("sparse_infill_density")),
         spec(K::InfillPattern, Strength, "Infill pattern", Choice(PATTERNS), Process("sparse_infill_pattern")),
         spec(K::TopLayers, Strength, "Top layers", whole(0.0, 30.0, ""), Process("top_shell_layers")),
@@ -354,7 +355,8 @@ pub const SETTINGS: &[SettingSpec] = {
         spec(K::XyHole, Fit, "Hole compensation", number(-1.0, 1.0, "mm"), Process("xy_hole_compensation")),
         spec(K::XyContour, Fit, "Contour compensation", number(-1.0, 1.0, "mm"), Process("xy_contour_compensation")),
         spec(K::FilamentFlowRatio, Fit, "Filament flow ratio", number(0.5, 1.5, "×"), Filament("filament_flow_ratio")),
-        spec(K::FilamentShrinkageZ, Fit, "Z shrinkage compensation", number(80.0, 120.0, "%"), Filament("filament_shrinkage_compensation_z")),
+        spec(K::FilamentShrink, Fit, "Measured XY size", number(50.0, 150.0, "%"), Filament("filament_shrink")),
+        spec(K::FilamentShrinkageZ, Fit, "Measured Z size", number(50.0, 150.0, "%"), Filament("filament_shrinkage_compensation_z")),
         spec(K::FlushMultiplier, Multicolor, "Flush multiplier", number(0.1, 3.0, "×"), Process("flush_multiplier")),
         spec(K::FlushIntoInfill, Multicolor, "Flush into infill", Toggle, Process("flush_into_infill")),
         spec(K::FlushIntoSupport, Multicolor, "Flush into supports", Toggle, Process("flush_into_support")),
@@ -366,12 +368,38 @@ pub const SETTINGS: &[SettingSpec] = {
 const MAX_COLOR_CHANGES: usize = 64;
 
 impl SettingKey {
+    pub(crate) fn measured_size(self) -> bool {
+        matches!(self, Self::FilamentShrink | Self::FilamentShrinkageZ)
+    }
+
     pub fn spec(self) -> &'static SettingSpec {
         &SETTINGS[self as usize]
     }
 
     pub fn label(self) -> &'static str {
         self.spec().label
+    }
+
+    /// Display unit for numeric settings, or empty string otherwise.
+    pub fn unit(self) -> &'static str {
+        match self.spec().kind {
+            SettingKind::Number { unit, .. } => unit,
+            _ => "",
+        }
+    }
+
+    /// Settings locked from automatic AI review proposals (design edits).
+    pub fn is_locked_for_ai(self) -> bool {
+        matches!(self, Self::ColorChanges)
+    }
+
+    /// Whether the given slicer engine accepts this setting key at all.
+    pub fn supported_by_engine(self, engine: super::super::engines::EngineId) -> bool {
+        use super::engine_keys::{resolve, EngineKeySupport, EngineTarget};
+        matches!(
+            resolve(EngineTarget::pinned(engine), self, None),
+            EngineKeySupport::Supported(_)
+        )
     }
 
     /// Whether PrusaSlicer and CuraEngine get this value too (routed through `engine_keys`).

@@ -363,6 +363,7 @@ pub fn begin_deferred_turn(session: &str) {
 /// Item 33: count a chat's session in its workspace and freeze the workspace's
 /// up-front tool list for it. A chat already started keeps its list.
 pub fn start_workspace_session(session: &str, workspace: &Path) {
+    project_folder::set_initial_workspace(session, workspace);
     // Tests that share a config folder would count each other's sessions.
     if cfg!(test) && crate::perm::pinned_config().is_none() {
         return;
@@ -564,6 +565,15 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .get("is_background")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let elevated = args
+        .get("elevated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if elevated && background {
+        return ToolOutput::err(
+            "elevated: true cannot run in the background; drop is_background and try again.",
+        );
+    }
     if !background {
         // Asking `stop` first lets a halt seen there reach the tasks.
         let halted = || {

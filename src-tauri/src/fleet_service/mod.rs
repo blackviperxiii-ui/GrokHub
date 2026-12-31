@@ -246,10 +246,7 @@ fn windows_legacy_task_registered() -> bool {
 
 fn install_windows_run(exe: &Path) -> Result<(), String> {
     let args = reg_add_args(exe);
-    run(
-        "reg",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    )?;
+    run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     // Drop any elevated-era Task Scheduler entry so login doesn't start twice.
     let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
     stop_headless_instances();
@@ -259,10 +256,7 @@ fn install_windows_run(exe: &Path) -> Result<(), String> {
 
 fn remove_windows_run() {
     let args = reg_delete_args();
-    let _ = run(
-        "reg",
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
+    let _ = run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>());
     stop_headless_instances();
     let _ = run("schtasks", &["/End", "/TN", task()]);
     let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
@@ -276,13 +270,12 @@ fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = nyx_core::proc_util::command(exe);
         cmd.arg(FLEET_SERVICE_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        nyx_core::proc_util::silence_windows_hard_errors();
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("Couldn't start the Fleet background service: {e}"))
@@ -448,6 +441,14 @@ pub(crate) async fn get_fleet_links(
 }
 
 #[tauri::command]
+pub(crate) async fn get_sync_recovery_status(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_recovery::SyncRecoveryStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_recovery::load_recovery_status(&dir)).await
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_fleet_peer(
     state: State<'_, ShellState>,
     share: State<'_, Arc<hub_share::HubShare>>,
@@ -481,6 +482,31 @@ pub(crate) async fn sync_fleet_peer(
 }
 
 #[tauri::command]
+pub(crate) async fn ensure_chat_attachment(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    name: String,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::ensure_chat_attachment(&dir, &conversation_id, &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_chat_deferred_attachments(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_core::mesh_chat::DeferredAttachment>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(hub_join::list_chat_deferred_attachments(
+            &dir,
+            &conversation_id,
+        ))
+    })
+    .await?
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_share_peer(
     share: State<'_, Arc<hub_share::HubShare>>,
     peer_id: String,
@@ -506,6 +532,46 @@ pub(crate) async fn get_fleet_service(
         snapshot_cleanup_error,
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_sync_personal_locations(
+    state: State<'_, ShellState>,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(nyx_core::app_json::bool_or(
+            &dir,
+            nyx_core::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+            false,
+        ))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_sync_personal_locations(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_core::app_json::patch(
+            &dir,
+            &[(
+                nyx_core::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+                serde_json::Value::Bool(on),
+            )],
+        )?;
+        let _ = nyx_core::sync_settings::set_category_enabled(
+            &dir,
+            nyx_core::sync_settings::SyncCategory::SavedLocations,
+            on,
+        );
+        hub_join::emit_sync_status(&dir, true);
+        Ok(on)
+    })
+    .await?
 }
 
 #[tauri::command]

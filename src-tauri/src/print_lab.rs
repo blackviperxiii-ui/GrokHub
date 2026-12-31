@@ -34,6 +34,8 @@ mod mesh_jobs;
 pub(crate) mod notice;
 #[path = "print_lab/plate.rs"]
 pub(crate) mod plate;
+#[path = "print_lab/plate_queue.rs"]
+pub(crate) mod plate_queue;
 #[path = "print_lab/resin.rs"]
 pub(crate) mod resin;
 #[path = "print_lab/send.rs"]
@@ -118,6 +120,25 @@ pub struct CfsBoxView {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FansView {
+    pub part: Option<u8>,
+    pub aux: Option<u8>,
+    pub case: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlCapabilitiesView {
+    pub fan_percent: bool,
+    pub part_fan: bool,
+    pub aux_fan: bool,
+    pub case_fan: bool,
+    pub speed: bool,
+    pub flow: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryView {
@@ -143,6 +164,14 @@ pub struct TelemetryView {
     pub exclude_object: Option<ExcludeObjectView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub light: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fans: Option<FansView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_pct: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_pct: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ControlCapabilitiesView>,
     pub box_status: Option<BoxStatusView>,
     pub boxes: Vec<CfsBoxView>,
     pub sampled_at_ms: Option<u64>,
@@ -292,9 +321,27 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         thumbnail,
         exclude_object,
         light,
+        fans,
+        speed_pct,
+        flow_pct,
+        capabilities,
         box_status,
         ..
     } = snap.telemetry;
+    let fans_view =
+        (fans.part.is_some() || fans.aux.is_some() || fans.case.is_some()).then_some(FansView {
+            part: fans.part,
+            aux: fans.aux,
+            case: fans.case,
+        });
+    let capabilities_view = Some(ControlCapabilitiesView {
+        fan_percent: capabilities.fan_percent,
+        part_fan: capabilities.part_fan,
+        aux_fan: capabilities.aux_fan,
+        case_fan: capabilities.case_fan,
+        speed: capabilities.speed,
+        flow: capabilities.flow,
+    });
     TelemetryView {
         name: name.to_string(),
         reachable: true,
@@ -317,6 +364,10 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         message,
         exclude_object: exclude_object_view(exclude_object),
         light: light.filter(|_| snap.fingerprint.creality_ws),
+        fans: fans_view,
+        speed_pct,
+        flow_pct,
+        capabilities: capabilities_view,
         box_status: box_status_view(box_status),
         boxes: boxes_of(snap.cfs.as_ref()),
         sampled_at_ms: now_ms(),
@@ -346,6 +397,10 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         message: None,
         exclude_object: None,
         light: None,
+        fans: None,
+        speed_pct: None,
+        flow_pct: None,
+        capabilities: None,
         box_status: None,
         boxes: Vec::new(),
         sampled_at_ms: None,
@@ -1080,6 +1135,10 @@ mod tests {
                 chamber: None,
                 limits: Limits::default(),
                 light: None,
+                fans: nyx_core::creality::Fans::default(),
+                speed_pct: None,
+                flow_pct: None,
+                capabilities: nyx_core::creality::ControlCapabilities::default(),
                 message: Some("printer fault: errcode 9042, key BX9042".into()),
                 thumbnail: None,
                 nozzle_material_status: None,

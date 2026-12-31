@@ -399,6 +399,10 @@ fn secrets_passwords_and_codes_never_reach_a_node() {
     assert_eq!(store.node_file_count(), 1);
     assert_eq!(unsafe_to_learn("Book the 9:30 standup"), None);
     assert_eq!(unsafe_to_learn("Review code 4 PRs"), None);
+    assert_eq!(unsafe_to_learn("the pier pin is blue"), None);
+    assert_eq!(unsafe_to_learn("the quay lamp is green"), None);
+    assert!(unsafe_to_learn("my PIN is 4471").is_some());
+    assert!(unsafe_to_learn("ATM pin code 9912").is_some());
 }
 
 #[test]
@@ -1611,6 +1615,69 @@ fn wipe_closes_both_cleanup_undos_and_preserves_unrelated_backup_nodes() {
         assert!(!path.join("nodes/noise-wipe-fixture.md").exists());
         assert!(path.join("nodes/project-wipe-fixture.md").is_file());
     }
+}
+
+#[test]
+fn same_topic_value_change_supersedes_unprotected_inferred_memory() {
+    use crate::amr::write::{remember_context, Remembered};
+
+    let tmp = Tmp::new("topic-value-change");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let first = ContextCard {
+        summary: "Uses 16 GB RAM".into(),
+        category: "hardware".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let old = remember_context(&store, &first, time).unwrap();
+    assert!(matches!(old, Remembered::New(_)), "{old:?}");
+    let updated = ContextCard {
+        summary: "Uses 32 GB RAM".into(),
+        category: "hardware".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let next = remember_context(&store, &updated, time + 1).unwrap();
+    assert!(matches!(next, Remembered::New(_)), "{next:?}");
+    assert_ne!(next.id(), old.id());
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].text, "Uses 32 GB RAM");
+    assert!(store.superseded_ids().contains(old.id()));
+}
+
+#[test]
+fn automatic_dedup_never_deletes_user_authored_memory() {
+    use crate::amr::write::{remember_context, Remembered};
+
+    let tmp = Tmp::new("user-authored-kept");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let user = remember_line(
+        &store,
+        &LineWrite {
+            text: "Uses 16 GB RAM",
+            source: "user",
+            tags: vec!["explicit".into()],
+            confidence: 0.95,
+            revive: false,
+        },
+        time,
+    )
+    .unwrap();
+    let auto = ContextCard {
+        summary: "Uses 32 GB RAM".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let result = remember_context(&store, &auto, time + 1).unwrap();
+    assert_eq!(result.id(), user.id());
+    assert!(matches!(result, Remembered::Known(_)));
+    let saved = store.live_node(user.id()).unwrap();
+    assert_eq!(saved.body.trim(), "Uses 16 GB RAM");
+    assert_eq!(store.recallable().0.len(), 1);
+    assert!(!store.superseded_ids().contains(user.id()));
 }
 
 #[test]

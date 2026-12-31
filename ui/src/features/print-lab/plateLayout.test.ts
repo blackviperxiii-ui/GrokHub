@@ -23,6 +23,8 @@ describe("plate transforms", () => {
     const placed = footprint(box(), layOnFace(RESTING, [1, 0, 0]), BED);
     expect(round(sizeOf(placed))).toEqual([5, 10, 20]);
     expect(round(placed.min)[2]).toBe(0);
+    const across = footprint(box(), layOnFace(RESTING, [1, 0, 0], true), BED);
+    expect(round(sizeOf(across))).toEqual([10, 5, 20]);
   });
 
   it("hands the slicer a bed matrix and the chosen filament", () => {

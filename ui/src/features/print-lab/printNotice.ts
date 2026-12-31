@@ -2,12 +2,12 @@
 // src-tauri/src/print_lab/notice.rs): a printer poll's finished, failed,
 // paused or out-of-filament, or the vision failure guard's alert. App puts
 // each one in the bell and the toasts; the desktop sends the OS notification.
-import type { NoticeAction, NoticeExtras, NoticeKind } from "../../notices";
+import type { NoticeAction, NoticeKind, NoticeOptions } from "../../notices";
 import { subscribe, type UnlistenFn } from "../../transport";
 
 export const PRINT_NOTICE_EVENT = "print-lab://notice";
 
-export type PrintAlert = "failed" | "vision" | "filament" | "finished" | "paused";
+export type PrintAlert = "failed" | "vision" | "filament" | "finished" | "paused" | "bedCooled";
 
 export interface PrintLabNotice {
   /** One alert, one key. */
@@ -20,7 +20,7 @@ export interface PrintLabNotice {
   body: string;
 }
 
-const ALERTS: readonly string[] = ["failed", "vision", "filament", "finished", "paused"];
+const ALERTS: readonly string[] = ["failed", "vision", "filament", "finished", "paused", "bedCooled"];
 
 /** Reads the desktop's payload; anything else is no notice. */
 export function parsePrintNotice(payload: unknown): PrintLabNotice | null {
@@ -43,19 +43,27 @@ export function printNoticeEntry(notice: PrintLabNotice): {
   kind: NoticeKind;
   text: string;
   action: NoticeAction;
-  extras: NoticeExtras;
+  extras: Pick<NoticeOptions, "priority" | "category" | "title">;
 } {
   const kind: NoticeKind =
-    notice.priority === "critical" ? "error" : notice.alert === "finished" ? "success" : "info";
+    notice.priority === "critical"
+      ? "error"
+      : notice.alert === "finished" || notice.alert === "bedCooled"
+        ? "success"
+        : "info";
   return {
     kind,
-    text: notice.body ? `${notice.title}. ${notice.body}` : notice.title,
+    text: notice.body || notice.title,
     action: {
       kind: "printLab",
       label: "Open Print Lab",
       ...(notice.printer ? { printer: notice.printer } : {}),
     },
-    extras: { priority: notice.priority },
+    extras: {
+      priority: notice.priority,
+      category: "printLab",
+      ...(notice.body ? { title: notice.title } : {}),
+    },
   };
 }
 

@@ -21,7 +21,9 @@ export const AUTOCOMPLETE_NOTE =
   "Muted ghost text finishes your line in the composer; Tab accepts. Off by default.";
 export const COMPOSER_GLOW_NOTE = "Soft light around the composer while a reply comes in. Off by default.";
 export const SUGGESTIONS_NOTE =
-  "A few next steps to tap under the chat header, on Home and after replies. They learn from what you pick.";
+  "A few next steps to tap in the composer, on Home and after replies. They learn from what you pick.";
+export const SEND_REPLY_CHIPS_NOTE =
+  "Off puts a reply's own suggestions in the box, so you can edit them before you send. Other chips send on click. Shift+click or Alt+click always puts a chip's text in the box.";
 export const ACTIVITY_DENSITY_NOTE =
   "How much tool and thinking activity the chat log shows. Formerly under the chat header.";
 export const LANE_NOTE =
@@ -130,6 +132,8 @@ export function Behavior({
         <dd>{b.suggestions ? "On" : "Off"}</dd>
         {b.suggestions && (
           <>
+            <dt>Send reply suggestions on click</dt>
+            <dd>{b.sendReplyChips ? "On" : "Off"}</dd>
             <dt>Suggestions lean toward</dt>
             <dd>{laneLabel(b.lane)}</dd>
           </>
@@ -146,7 +150,7 @@ export function Behavior({
 
   function enqueueSave(
     build: (base: BehaviorPage) => { closeToTray: boolean; next: Shape },
-    done: string,
+    done: string | null,
     scope: "chat" | "notifications",
     syncQuiet = false,
   ) {
@@ -164,7 +168,7 @@ export function Behavior({
     return run;
   }
 
-  function change(over: Partial<Shape>, done: string) {
+  function change(over: Partial<Shape>, done: string | null) {
     void enqueueSave(
       (base) => ({ closeToTray: base.closeToTray, next: { ...base.behavior, ...over } }),
       done,
@@ -197,6 +201,13 @@ export function Behavior({
         <p className="note">{SUGGESTIONS_NOTE}</p>
         {b.suggestions && (
           <>
+            <Toggle
+              checked={b.sendReplyChips}
+              onChange={(on) => change({ sendReplyChips: on }, null)}
+            >
+              Send reply suggestions on click
+            </Toggle>
+            <p className="note">{SEND_REPLY_CHIPS_NOTE}</p>
             <label>
               Suggestions lean toward
               <select

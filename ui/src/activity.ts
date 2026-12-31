@@ -58,6 +58,7 @@ export function chatActivity(
   const restart = fresh ? { ...base, steps: 0 } : base;
   switch (event.kind) {
     case "draftDropped":
+    case "textReplace":
     case "toolOutput":
       return prev;
     case "text":

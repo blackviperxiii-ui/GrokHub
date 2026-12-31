@@ -253,10 +253,20 @@ pub(crate) async fn print_lab_filament(state: State<'_, ShellState>) -> Result<L
 pub(crate) async fn print_lab_save_spool(
     state: State<'_, ShellState>,
     spool: SpoolEdit,
+    measurements: Option<Vec<ledger::Calibration>>,
 ) -> Result<(), String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || ledger::save_spool(&dir, spool, nyx_core::now_ms()).map(drop)).await?
+    off_main(move || {
+        ledger::save_spool_with_measurements(
+            &dir,
+            spool,
+            measurements.unwrap_or_default(),
+            nyx_core::now_ms(),
+        )
+        .map(drop)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -328,6 +338,16 @@ fn rate(
 ) -> Result<Vec<Job>, String> {
     ledger::rate(config, printer, job, outcome, nyx_core::now_ms())?;
     Ok(ledger::jobs_of(&ledger::load(config)?, printer))
+}
+
+/// Tag the matching active job with a Vision Guard critical failure outcome.
+pub(super) fn tag_vision_failure(
+    config: &Path,
+    printer: &str,
+    file: Option<&str>,
+    outcome: Outcome,
+) -> Result<ledger::VisionIngest, String> {
+    ledger::record_vision_outcome(config, printer, file, outcome, nyx_core::now_ms())
 }
 
 /// Save how a print turned out, or with `null` take that back. Returns the

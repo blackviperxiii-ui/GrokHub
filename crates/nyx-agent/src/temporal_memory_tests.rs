@@ -450,3 +450,115 @@ fn wipe_prevents_pending_chats_from_restoring_memory() {
         vec!["Prefers black coffee."]
     );
 }
+
+#[test]
+fn tier_a_rejected_even_explicit_and_tier_b_tagged_private_and_excluded_from_ambient() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    let vault = crate::harness::LearnedVault::new(dir);
+    let now = parse_time("2026-04-10T09:00:00Z").unwrap() as u64;
+    let ctx = crate::self_manage::SelfCtx {
+        config_dir: dir,
+        now_ms: now,
+        session: Some("chat-privacy"),
+        origin: crate::harness::Origin::User,
+    };
+
+    // Tier A secret rejected even on explicit remember tool call.
+    let err = run(
+        &ctx,
+        "remember",
+        &serde_json::json!({ "content": "My IBAN is DE89 3704 0044 0532 0130 00" }),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_lowercase().contains("bank detail")
+            || err.to_lowercase().contains("national id")
+            || err.to_lowercase().contains("secret"),
+        "{err}"
+    );
+
+    // Tier B auto-save skipped in reflection and local_fact.
+    save_user_turn("chat-tier-b", "I take insulin for diabetes every day");
+    let info = crate::session::load_session("chat-tier-b").unwrap();
+    let (exchanges, _) = crate::reflect_pass::extract_redacted_exchanges(&info);
+    reflect(
+        dir,
+        "chat-tier-b",
+        &exchanges,
+        &crate::dialogue_reflect::DialogueReflectOutput {
+            temporal_memories: vec![ReflectedMemory {
+                content: "Takes insulin for diabetes daily".into(),
+                aspect_type: "fact".into(),
+                topic: "user:health".into(),
+                source_turns: vec![1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert!(Store::at(dir)
+        .with_sealer(&vault)
+        .query(&Query::default(), now as i64)
+        .unwrap()
+        .is_empty());
+
+    // Tier B explicit remember succeeds and is tagged private:sensitive.
+    let saved = run(
+        &ctx,
+        "remember",
+        &serde_json::json!({ "content": "Attends therapy on Tuesdays" }),
+    )
+    .unwrap();
+    assert!(
+        saved.contains(nyx_core::text_quality::PRIVATE_SENSITIVE_TAG),
+        "{saved}"
+    );
+    assert!(saved.contains("\"private_sensitive\":true"), "{saved}");
+
+    // Ambient follow-ups exclude Tier B while explicit chat recall can still answer.
+    let store = Store::at(dir).with_sealer(&vault);
+    store
+        .add_followup(
+            "Ask about therapy session",
+            Some(now as i64),
+            &["chat:chat-privacy#1".into()],
+            None,
+            now as i64,
+        )
+        .unwrap();
+    assert!(due_followups(dir, now).is_empty());
+    // Ordinary keyword match must not inject private:sensitive into the prompt.
+    let ambient = injection("therapy tips for focus today");
+    assert!(
+        ambient
+            .iter()
+            .all(|line| !line.to_lowercase().contains("therapy")),
+        "{ambient:?}"
+    );
+    // Explicit recall ask may surface the private memory.
+    let recalled = injection("What do you remember about my therapy schedule?");
+    assert!(
+        recalled.iter().any(|line| line.contains("therapy")),
+        "{recalled:?}"
+    );
+
+    // Explicit memory is not overwritten by automatic reflection with the same topic.
+    run(
+        &ctx,
+        "remember",
+        &serde_json::json!({
+            "content": "Uses K2 Plus calibration except for TPU",
+            "topic": "user:calibration"
+        }),
+    )
+    .unwrap();
+    let mut auto = Draft::new("Uses generic slicer defaults", vec!["chat:other#1".into()]);
+    auto.topic = Some("user:calibration".into());
+    auto.explicit = false;
+    let kept = store.remember(auto, (now + 1000) as i64).unwrap().unwrap();
+    assert_eq!(kept.content, "Uses K2 Plus calibration except for TPU");
+}

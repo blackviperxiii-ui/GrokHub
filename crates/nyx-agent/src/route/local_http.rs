@@ -516,6 +516,7 @@ fn parse_embeddings(v: &Value) -> Result<Vec<Vec<f32>>, String> {
 struct Lean {
     max_tokens: u32,
     schema: Value,
+    temperature: Option<f32>,
 }
 
 /// Room for a JSON label and score, or a difficulty.
@@ -525,6 +526,7 @@ impl Lean {
     fn classify(labels: &[&str]) -> Self {
         Lean {
             max_tokens: LABEL_TOKENS,
+            temperature: None,
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -541,6 +543,7 @@ impl Lean {
     fn summarize(max_words: u32) -> Self {
         Lean {
             max_tokens: max_words.saturating_mul(2).saturating_add(32),
+            temperature: None,
             schema: json!({
                 "type": "object",
                 "properties": { "summary": { "type": "string" } },
@@ -553,6 +556,7 @@ impl Lean {
     fn difficulty() -> Self {
         Lean {
             max_tokens: LABEL_TOKENS,
+            temperature: None,
             schema: json!({
                 "type": "object",
                 "properties": { "d": { "type": "number" } },
@@ -562,12 +566,23 @@ impl Lean {
         }
     }
 
+    fn custom(schema: Value, max_tokens: u32, temperature: f32) -> Self {
+        Lean {
+            max_tokens,
+            temperature: Some(temperature),
+            schema: crate::local_harness::grammar::sanitize(&schema),
+        }
+    }
+
     fn apply(&self, body: &mut Value) {
         let Some(o) = body.as_object_mut() else {
             return;
         };
         o.remove("reasoning_effort");
         o.insert("max_tokens".into(), json!(self.max_tokens));
+        if let Some(temp) = self.temperature {
+            o.insert("temperature".into(), json!(temp));
+        }
         o.insert(
             "response_format".into(),
             json!({
@@ -781,6 +796,39 @@ impl LocalRuntime for HttpLocalRuntime {
         let system =
             "Reply with one JSON object only: {\"d\": <0.0-1.0>} for task difficulty. No markdown.";
         self.ask_json(system, text, &Lean::difficulty())
+    }
+
+    fn structured_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        max_tokens: u32,
+        temperature: f32,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let messages = [
+            ChatMessage {
+                role: "system".into(),
+                content: system.into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: user.into(),
+            },
+        ];
+        let slot = self
+            .background_slot()
+            .or_else(|| super::local_kv::side_slot(&self.token, false));
+        let lean = Lean::custom(schema.clone(), max_tokens, temperature);
+        let text = self.chat_once(&messages, slot, Some(&lean))?;
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        Ok(text)
     }
 
     fn chat_stream(

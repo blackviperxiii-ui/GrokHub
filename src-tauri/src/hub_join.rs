@@ -35,12 +35,98 @@ use serde_json::{json, Value};
 
 /// How often the card goes out while joined.
 pub const SEND_EVERY: Duration = Duration::from_secs(60);
-/// How often background sync runs per connected peer.
+/// How often background sync runs per connected peer under normal conditions.
 pub const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// Fallback poll when event-driven wakes are quiet (missed local signals).
+pub const SYNC_FALLBACK: Duration = Duration::from_secs(5 * 60);
+/// Debounce window after a local write before waking sync.
+pub const SYNC_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Maximum wait before a debounced wake still fires under continuous writes.
+pub const SYNC_WAKE_MAX_WAIT: Duration = Duration::from_secs(10);
+/// Background sync interval while battery/gaming/metered throttling is on.
+pub const SYNC_THROTTLED: Duration = Duration::from_secs(7 * 60);
+/// How many peers may sync in parallel when the OS is not throttling.
+pub const SYNC_PEER_CONCURRENCY: usize = 2;
+/// How many peers may sync in parallel while battery/gaming throttling is on.
+pub const SYNC_PEER_CONCURRENCY_THROTTLED: usize = 1;
+/// Coalesced UI event when a peer's applied data should refresh Settings/theme/memory.
+pub const SYNC_APPLIED_EVENT: &str = "sync://applied";
 const FILE: &str = "hub-join.json";
 const SYNC_CURSORS_FILE: &str = "fleet-sync-cursors.json";
 const KEYRING_ACCOUNT: &str = "hub-join-token";
 const KEYRING_CERT_ACCOUNT: &str = "hub-join-cert-fingerprint";
+
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static CATCHUP_SUPPRESS: AtomicBool = AtomicBool::new(false);
+static APPLIED_PENDING: Mutex<nyx_core::sync_signal::Applied> =
+    Mutex::new(nyx_core::sync_signal::Applied {
+        prefs: false,
+        memory: false,
+        chats: false,
+        skills: false,
+    });
+
+/// Give the background worker an app handle so it can emit live UI reloads.
+pub fn bind_app(app: tauri::AppHandle) {
+    let _ = APP.set(app);
+}
+
+/// True while a catch-up sync is applying: suppress per-item toasts, OS
+/// notifications, badge bursts, and routine triggers.
+pub fn catchup_suppressing() -> bool {
+    CATCHUP_SUPPRESS.load(Ordering::Relaxed) || nyx_core::mesh_sync_pass::catchup_active()
+}
+
+fn on_remote_applied(kinds: nyx_core::sync_signal::Applied, catchup: bool) {
+    if catchup {
+        CATCHUP_SUPPRESS.store(true, Ordering::Relaxed);
+    } else if !nyx_core::mesh_sync_pass::catchup_active() {
+        CATCHUP_SUPPRESS.store(false, Ordering::Relaxed);
+    }
+    if !kinds.any() {
+        return;
+    }
+    {
+        let mut pending = APPLIED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.merge(kinds);
+    }
+    // Coalesce: flush on a short timer so a multi-page catch-up emits once.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(250));
+        flush_applied_event();
+    });
+}
+
+fn flush_applied_event() {
+    let kinds = {
+        let mut pending = APPLIED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let out = *pending;
+        *pending = nyx_core::sync_signal::Applied::default();
+        out
+    };
+    if !kinds.any() {
+        return;
+    }
+    let Some(app) = APP.get() else {
+        return;
+    };
+    use tauri::Emitter;
+    let payload = json!({
+        "prefs": kinds.prefs,
+        "memory": kinds.memory,
+        "chats": kinds.chats,
+        "skills": kinds.skills,
+        "catchup": catchup_suppressing(),
+    });
+    let _ = app.emit(SYNC_APPLIED_EVENT, payload);
+    if kinds.memory {
+        // Same in-process channel Personal already listens on.
+        // The UI also hears the Tauri event.
+    }
+    if !nyx_core::mesh_sync_pass::catchup_active() {
+        CATCHUP_SUPPRESS.store(false, Ordering::Relaxed);
+    }
+}
 
 /// The hub this computer joined, as the file keeps it. The token is in the
 /// keychain.
@@ -89,11 +175,43 @@ pub struct JoinView {
     pub host_gpu: Option<HostGpuBadge>,
 }
 
+pub const SYNC_STATUS_EVENT: &str = "sync://status-changed";
+
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static LAST_EMIT_MS: Mutex<u64> = Mutex::new(0);
+
+/// Register the Tauri app handle so coalesced sync status events reach the UI chrome.
+pub fn register_app_handle(app: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(app);
+}
+
+/// Emit a coalesced `sync://status-changed` event (150ms throttle; immediate on terminal transitions).
+pub fn emit_sync_status(config_dir: &Path, immediate: bool) {
+    use tauri::Emitter;
+    let Some(app) = APP_HANDLE.get() else {
+        return;
+    };
+    let now = nyx_core::now_ms();
+    if !immediate {
+        let mut last = LAST_EMIT_MS.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(*last) < 150 {
+            return;
+        }
+        *last = now;
+    } else {
+        *LAST_EMIT_MS.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    }
+    let snapshot = sync_status_snapshot(config_dir);
+    let _ = app.emit(SYNC_STATUS_EVENT, snapshot);
+}
+
 #[derive(Default)]
 struct Sends {
     last_sent_at: Option<u64>,
     last_error: Option<String>,
     states: HashMap<String, PeerReconnectState>,
+    phases: HashMap<String, String>,
+    pending_inbound: HashMap<String, usize>,
 }
 
 static SENDS: OnceLock<Mutex<Sends>> = OnceLock::new();
@@ -113,12 +231,22 @@ pub struct FleetLinkView {
     pub using_host_gpu: bool,
     pub last_sync_at: Option<u64>,
     pub last_sync_error: Option<String>,
-    /// `"idle"`, `"synced"`, `"offline_queued"`, `"paused"`, or `"error"`.
+    /// `"idle"`, `"syncing"`, `"synced"`, `"offline_queued"`, `"paused"`, or `"error"`.
     pub sync_state: String,
     pub quarantined_skills: Vec<String>,
     /// This row is the other computer's hub opened back to this one after it
     /// joined here (a mesh link), not a join made on this computer.
     pub mesh_link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub pending_outbound: usize,
+    #[serde(default)]
+    pub pending_blobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_phase: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -164,14 +292,26 @@ struct PeerSyncMeta {
     /// Saved items cursor to restore after a resume replay finishes.
     #[serde(default)]
     replay_saved_items_cursor: u64,
-    /// True when the user paused sync for this peer (distinct from locked memory).
+    /// Last-seen `logId` for the peer's AMR log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_amr_log_id: Option<String>,
+    /// Last-seen `logId` for the peer's item log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_items_log_id: Option<String>,
+    /// Local AMR `logId` last pushed to this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_pushed_amr_log_id: Option<String>,
+    /// Local item-log `logId` last pushed to this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_pushed_items_log_id: Option<String>,
+    /// True once this peer replied without `logId` fields (legacy build).
     #[serde(default)]
-    paused: bool,
-    /// Capabilities advertised by this peer on its most recent sync pull.
+    legacy_peer: bool,
+    /// True while a staged snapshot sync from cursor 0 is still paging.
     #[serde(default)]
-    peer_capabilities: Vec<String>,
-    /// True once a baseline of `SOUL.md`/`USER.md` has been sent to this peer
-    /// after it advertised `memory_docs`.
+    snapshot_in_progress: bool,
+    /// True once a SOUL.md/USER.md baseline has been pushed to a peer that
+    /// advertised `memory_docs`.
     #[serde(default)]
     memory_docs_baseline_sent: bool,
 }
@@ -182,21 +322,41 @@ fn sync_cursors_path(config_dir: &Path) -> PathBuf {
 
 static SYNC_CURSORS_LOCK: Mutex<()> = Mutex::new(());
 
-fn load_sync_cursors_checked(config_dir: &Path) -> Result<BTreeMap<String, PeerSyncMeta>, String> {
-    let raw = match std::fs::read_to_string(sync_cursors_path(config_dir)) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    if raw.trim().is_empty() {
-        return Ok(BTreeMap::new());
+fn load_or_recover_sync_cursors(
+    config_dir: &Path,
+) -> Result<BTreeMap<String, PeerSyncMeta>, String> {
+    let path = sync_cursors_path(config_dir);
+    match nyx_core::sync_recovery::read_json_checked::<BTreeMap<String, PeerSyncMeta>>(&path) {
+        Ok(Some(map)) => Ok(map),
+        Ok(None) => Ok(BTreeMap::new()),
+        Err(nyx_core::sync_recovery::StoreReadError::Io(msg)) => Err(msg.to_string()),
+        Err(nyx_core::sync_recovery::StoreReadError::Corrupt(why)) => {
+            let now_ms = nyx_core::now_ms();
+            let quarantined = nyx_core::sync_recovery::quarantine_file(&path, now_ms)?;
+            let q_name = quarantined
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(SYNC_CURSORS_FILE)
+                .to_string();
+            std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+            nyx_core::work_file::write_private_atomic(&path, b"{}\n").map_err(|e| e.to_string())?;
+            nyx_core::sync_recovery::record_store_repaired(
+                config_dir,
+                "Sync cursors",
+                &q_name,
+                now_ms,
+                nyx_core::sync_recovery::RecoveryPhase::Resyncing,
+                Some(why),
+                false,
+            );
+            Ok(BTreeMap::new())
+        }
     }
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 fn load_sync_cursors(config_dir: &Path) -> BTreeMap<String, PeerSyncMeta> {
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    load_sync_cursors_checked(config_dir).unwrap_or_default()
+    load_or_recover_sync_cursors(config_dir).unwrap_or_default()
 }
 
 fn save_sync_cursors(
@@ -225,7 +385,7 @@ fn update_peer_sync_meta(
         return;
     }
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+    let Ok(mut map) = load_or_recover_sync_cursors(config_dir) else {
         eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
         return;
     };
@@ -239,18 +399,34 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
         return;
     }
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+    let Ok(mut map) = load_or_recover_sync_cursors(config_dir) else {
         eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
         return;
     };
     if map.remove(hub_id).is_some() {
         let _ = save_sync_cursors(config_dir, &map);
     }
+    nyx_core::sync_gc::forget_peer(config_dir, hub_id);
 }
 
 fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
     static WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
     WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+struct WakeDebounce {
+    first_request_ms: u64,
+    last_request_ms: u64,
+}
+
+fn wake_debounce() -> &'static Mutex<WakeDebounce> {
+    static D: OnceLock<Mutex<WakeDebounce>> = OnceLock::new();
+    D.get_or_init(|| {
+        Mutex::new(WakeDebounce {
+            first_request_ms: 0,
+            last_request_ms: 0,
+        })
+    })
 }
 
 /// Wake the background reconnect worker immediately (e.g. after pairing,
@@ -260,6 +436,48 @@ pub fn notify_wake() {
     let mut signaled = lock.lock().unwrap_or_else(|e| e.into_inner());
     *signaled = true;
     cvar.notify_all();
+}
+
+/// Schedule a debounced sync wake after a local write (2–3s, max 10s).
+pub fn request_sync_wake() {
+    let now = nyx_core::now_ms();
+    let mut d = wake_debounce().lock().unwrap_or_else(|e| e.into_inner());
+    if d.first_request_ms == 0 {
+        d.first_request_ms = now;
+    }
+    d.last_request_ms = now;
+    let due_debounce =
+        now.saturating_sub(d.last_request_ms) >= SYNC_WAKE_DEBOUNCE.as_millis() as u64;
+    let due_max = now.saturating_sub(d.first_request_ms) >= SYNC_WAKE_MAX_WAIT.as_millis() as u64;
+    // Always arm a delayed wake via notify; the worker checks readiness.
+    drop(d);
+    let _ = (due_debounce, due_max);
+    // Spawn a short timer thread so continuous writes still flush within max wait.
+    std::thread::spawn(|| {
+        std::thread::sleep(SYNC_WAKE_DEBOUNCE);
+        let now = nyx_core::now_ms();
+        let mut d = wake_debounce().lock().unwrap_or_else(|e| e.into_inner());
+        if d.last_request_ms == 0 {
+            return;
+        }
+        let since_last = now.saturating_sub(d.last_request_ms);
+        let since_first = now.saturating_sub(d.first_request_ms);
+        if since_last >= SYNC_WAKE_DEBOUNCE.as_millis() as u64
+            || since_first >= SYNC_WAKE_MAX_WAIT.as_millis() as u64
+        {
+            d.first_request_ms = 0;
+            d.last_request_ms = 0;
+            drop(d);
+            notify_wake();
+        }
+    });
+}
+
+/// OS-detected throttle: stretch background sync and defer large auto blobs.
+pub fn sync_throttled() -> bool {
+    // Prefer learn/now signals when available; missing signals → normal.
+    let snap = nyx_core::learn::hub::now();
+    snap.on_battery || snap.gaming
 }
 
 fn sends() -> std::sync::MutexGuard<'static, Sends> {
@@ -455,6 +673,7 @@ fn load_all_records(config_dir: &Path) -> Vec<PeerIdentityRecord> {
                 cloudflare_url: None,
                 joined_at: joined.joined_at,
                 mesh_link: false,
+                os: None,
             };
             let _ = upsert_peer(config_dir, rec.clone());
             records.push(rec);
@@ -659,6 +878,7 @@ pub fn join_with_access(
         cloudflare_url: None,
         joined_at: now,
         mesh_link: false,
+        os: None,
     };
     match transport {
         TransportPath::LanMdns | TransportPath::LanDirect => {
@@ -833,6 +1053,12 @@ pub fn unpair_peer(
 pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
     let records = load_all_records(config_dir);
     let cursors = load_sync_cursors(config_dir);
+    let recovery = nyx_core::sync_recovery::load_recovery_status(config_dir);
+    let recovery_active = matches!(
+        recovery.phase,
+        nyx_core::sync_recovery::RecoveryPhase::Recovering
+            | nyx_core::sync_recovery::RecoveryPhase::Resyncing
+    );
     let sends = sends();
     let active_gpu = current_host_gpu_badge();
     records
@@ -866,10 +1092,35 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
             };
             let using_host_gpu = status == "connected"
                 && active_gpu.as_ref().is_some_and(|b| b.hub_id == rec.hub_id);
-            let sync_state = sync
-                .map(|m| m.sync_state.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "idle".to_string());
+            let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
+            let mut sync_state = if paused {
+                "paused".to_string()
+            } else {
+                sync.map(|m| m.sync_state.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "idle".to_string())
+            };
+            if sync_state != "error"
+                && sync_state != "paused"
+                && (recovery_active || sync.is_some_and(|m| m.snapshot_in_progress))
+            {
+                sync_state = "recovering".to_string();
+            }
+            let store = nyx_core::amr::AmrStore::at(config_dir.join("amr"));
+            let pushed = sync
+                .map(|m| nyx_core::mesh_sync::SyncCursor {
+                    amr: m.local_pushed_cursor,
+                    items: m.local_pushed_items_cursor,
+                })
+                .unwrap_or_default();
+            let pending_outbound = nyx_core::sync_status::count_pending_outbound(
+                config_dir,
+                &store,
+                &rec.hub_id,
+                pushed,
+            );
+            let pending_blobs = nyx_core::sync_status::count_pending_blobs(config_dir);
+            let current_phase = sends.phases.get(&rec.hub_id).cloned();
             FleetLinkView {
                 mesh_link: rec.mesh_link,
                 hub_id: rec.hub_id,
@@ -886,6 +1137,11 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
                 quarantined_skills: sync
                     .map(|m| m.quarantined_skills.clone())
                     .unwrap_or_default(),
+                os: rec.os,
+                paused,
+                pending_outbound,
+                pending_blobs,
+                current_phase,
             }
         })
         .collect()
@@ -1147,6 +1403,12 @@ pub fn reconnect_pass_with(
                 .or_insert_with(|| PeerReconnectState::new(r, now));
         }
     }
+    let sync_cap = if sync_throttled() {
+        SYNC_PEER_CONCURRENCY_THROTTLED
+    } else {
+        SYNC_PEER_CONCURRENCY
+    };
+    let mut syncs_this_pass = 0usize;
     for mut rec in records {
         let peer_lock = peer_op_lock(&rec.hub_id);
         let Ok(_peer_guard) = peer_lock.try_lock() else {
@@ -1156,11 +1418,20 @@ pub fn reconnect_pass_with(
             .get(&rec.hub_id)
             .cloned()
             .unwrap_or_default();
+        let sync_interval = if sync_meta.sync_state == "syncing" {
+            // more_pending continuation: retry promptly
+            Duration::from_millis(500)
+        } else if sync_throttled() {
+            SYNC_THROTTLED
+        } else {
+            SYNC_FALLBACK
+        };
         let sync_due = sync_meta.sync_state == "offline_queued"
+            || sync_meta.sync_state == "syncing"
             || sync_meta
                 .last_sync_at
-                .is_none_or(|at| now.saturating_sub(at) >= SYNC_EVERY.as_millis() as u64);
-        let (due, need_card, connected) = {
+                .is_none_or(|at| now.saturating_sub(at) >= sync_interval.as_millis() as u64);
+        let (due, need_card, connected, upgrade, active_address, active_transport) = {
             let s = sends();
             let Some(st) = s.states.get(&rec.hub_id) else {
                 continue;
@@ -1173,9 +1444,13 @@ pub fn reconnect_pass_with(
                 due,
                 card_due,
                 st.status == nyx_core::fleet_reconnect::LinkStatus::Connected,
+                st.upgrade_due(now),
+                st.active_address.clone(),
+                st.active_transport,
             )
         };
-        if !due && !(sync_due && connected) {
+        // Heartbeat due, transport upgrade check, or connected sync.
+        if !due && !upgrade && !(sync_due && connected) {
             continue;
         }
         let Some(token) = peer_token(&rec, &card.id) else {
@@ -1189,7 +1464,26 @@ pub fn reconnect_pass_with(
             }
             continue;
         };
-        let candidates = resolve_candidates(&rec, mdns_hits, tailscale_peers);
+        if upgrade {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                st.note_upgrade_check(now);
+            }
+        }
+        // Sticky active path while connected, unless an upgrade rediscovery is due
+        // or the link needs a fresh reconnect pass.
+        let candidates = if connected && !upgrade && !due {
+            match nyx_core::fleet_reconnect::validate_peer_endpoint(&active_address) {
+                Ok((norm, _)) => vec![nyx_core::fleet_reconnect::ResolvedCandidate {
+                    address: norm,
+                    transport: active_transport,
+                    from_identity_match: false,
+                }],
+                Err(_) => resolve_candidates(&rec, mdns_hits, tailscale_peers),
+            }
+        } else {
+            resolve_candidates(&rec, mdns_hits, tailscale_peers)
+        };
         let mut succeeded: Option<(String, TransportPath)> = None;
         let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
         for cand in candidates {
@@ -1223,12 +1517,19 @@ pub fn reconnect_pass_with(
                     if !rec.mesh_link {
                         sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     }
-                    let peer_paused = load_sync_cursors(config_dir)
-                        .get(&rec.hub_id)
-                        .is_some_and(|m| m.paused);
-                    if sync_due && !peer_paused {
+                    let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
+                    if sync_due && !paused && syncs_this_pass < sync_cap {
+                        syncs_this_pass += 1;
                         match sync_peer_at_endpoint(
-                            config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
+                            config_dir,
+                            &rec,
+                            &base,
+                            &token,
+                            &card.id,
+                            is_cf,
+                            cf_ref,
+                            now,
+                            /* defer_large_blobs */ sync_throttled(),
                         ) {
                             Ok(SyncOutcome::Synced(meta)) => {
                                 update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
@@ -1249,6 +1550,7 @@ pub fn reconnect_pass_with(
                                 });
                             }
                         }
+                        emit_sync_status(config_dir, false);
                     }
                     succeeded = Some((cand.address, cand.transport));
                     break;
@@ -1298,6 +1600,21 @@ pub fn reconnect_pass_with(
             }
         }
     }
+    // Periodic blob GC (24h grace; never deletes active/deferred partials).
+    maybe_gc_blobs(config_dir, now);
+}
+
+/// How often reconnect passes run blob GC (cheap no-op when empty).
+const BLOB_GC_EVERY_MS: u64 = 60 * 60 * 1000;
+
+fn maybe_gc_blobs(config_dir: &Path, now: u64) {
+    static LAST_GC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prev = LAST_GC_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < BLOB_GC_EVERY_MS {
+        return;
+    }
+    LAST_GC_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    let _ = nyx_core::mesh_blob_index::gc_blobs(config_dir, now);
 }
 
 #[cfg(test)]
@@ -1338,12 +1655,11 @@ impl nyx_core::amr::Sealer for TestSyncSealer {
 fn open_local_sync_store(config_dir: &Path) -> Result<nyx_core::amr::AmrStore, String> {
     let amr_dir = config_dir.join("amr");
     #[cfg(test)]
-    let mut store = nyx_core::amr::AmrStore::at(amr_dir).with_sealer(Arc::new(TestSyncSealer));
+    let store = nyx_core::amr::AmrStore::at(amr_dir).with_sealer(Arc::new(TestSyncSealer));
     #[cfg(not(test))]
-    let mut store = nyx_core::amr::AmrStore::at(amr_dir)
+    let store = nyx_core::amr::AmrStore::at(amr_dir)
         .with_sealer(Arc::new(nyx_agent::harness::LearnedVault::new(config_dir)));
     store.init().map_err(|e| e.to_string())?;
-    store.set_memory_writes(nyx_core::mesh_docs::memory_writes_enabled_in(config_dir));
     Ok(store)
 }
 
@@ -1351,173 +1667,6 @@ enum SyncOutcome {
     Synced(Box<PeerSyncMeta>),
     Unavailable,
     Locked(String),
-}
-
-/// Per-peer coalescing coordinator: overlapping sync requests for the same
-/// `hub_id` join the active pass and trigger at most one follow-up pass,
-/// instead of running duplicate parallel HTTP sync loops.
-#[derive(Default)]
-struct PeerSyncSlot {
-    running: bool,
-    followup: bool,
-    generation: u64,
-    last_result: Option<Result<Vec<FleetLinkView>, String>>,
-}
-
-type PeerSyncSlotHandle = Arc<(Mutex<PeerSyncSlot>, Condvar)>;
-
-#[derive(Default)]
-struct PeerSyncCoordinator {
-    slots: Mutex<HashMap<String, PeerSyncSlotHandle>>,
-}
-
-impl PeerSyncCoordinator {
-    fn slot(&self, hub_id: &str) -> PeerSyncSlotHandle {
-        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(hub_id.to_string())
-                .or_insert_with(|| Arc::new((Mutex::new(PeerSyncSlot::default()), Condvar::new()))),
-        )
-    }
-
-    fn run<F>(&self, hub_id: &str, mut f: F) -> Result<Vec<FleetLinkView>, String>
-    where
-        F: FnMut() -> Result<Vec<FleetLinkView>, String>,
-    {
-        let pair = self.slot(hub_id);
-        let (lock, cvar) = &*pair;
-        {
-            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.running {
-                slot.followup = true;
-                let wait_after = slot.generation;
-                while slot.running || slot.generation == wait_after {
-                    slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
-                }
-                return slot
-                    .last_result
-                    .clone()
-                    .unwrap_or_else(|| Err("Sync finished without a result.".into()));
-            }
-            slot.running = true;
-            slot.followup = false;
-        }
-        let result = f();
-        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        slot.last_result = Some(result.clone());
-        if slot.followup {
-            slot.followup = false;
-            // Run at most one coalesced follow-up pass.
-            drop(slot);
-            let followup_result = f();
-            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            slot.last_result = Some(followup_result.clone());
-            slot.running = false;
-            slot.followup = false;
-            slot.generation = slot.generation.saturating_add(1);
-            cvar.notify_all();
-            return followup_result;
-        }
-        slot.running = false;
-        slot.generation = slot.generation.saturating_add(1);
-        cvar.notify_all();
-        result
-    }
-}
-
-static SYNC_COORDINATOR: LazyLock<PeerSyncCoordinator> =
-    LazyLock::new(PeerSyncCoordinator::default);
-
-/// State of a manual `/sync` run across paired peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ManualSyncState {
-    Started,
-    Syncing,
-    Completed,
-    Partial,
-    Offline,
-    NoPairedDevices,
-}
-
-/// Result of running `/sync` over the E2EE mesh across all paired devices.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManualSyncReport {
-    pub state: ManualSyncState,
-    pub synced: usize,
-    pub offline: usize,
-    pub failed: usize,
-    pub paused: usize,
-    pub message: String,
-}
-
-fn is_offline_error(why: &str) -> bool {
-    let lower = why.to_ascii_lowercase();
-    lower.starts_with("couldn't reach ")
-        || lower.contains("offline only is on")
-        || lower.contains("connection refused")
-        || lower.contains("timed out")
-        || lower.contains("network is unreachable")
-        || lower.contains("no route to host")
-        || lower.contains("unavailable")
-}
-
-fn format_manual_sync_message(
-    synced: usize,
-    offline: usize,
-    failed: usize,
-    paused: usize,
-) -> (ManualSyncState, String) {
-    if synced == 0 && offline == 0 && failed == 0 && paused == 0 {
-        return (
-            ManualSyncState::NoPairedDevices,
-            "No paired devices yet. Pair a computer on Devices first.".into(),
-        );
-    }
-    let mut parts = Vec::new();
-    if synced > 0 {
-        parts.push(format!("{synced} synced"));
-    }
-    if offline > 0 {
-        parts.push(format!("{offline} offline"));
-    }
-    if paused > 0 {
-        parts.push(format!("{paused} paused"));
-    }
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
-    if failed > 0 {
-        (
-            ManualSyncState::Partial,
-            format!("Encrypted sync finished with issues: {}.", parts.join(", ")),
-        )
-    } else if synced == 0 && offline > 0 {
-        let noun = if offline == 1 { "device" } else { "devices" };
-        let extra = if paused > 0 {
-            format!(", {paused} paused")
-        } else {
-            String::new()
-        };
-        (
-            ManualSyncState::Offline,
-            format!(
-                "Encrypted sync: {offline} {noun} offline{extra} (changes will sync when reachable)."
-            ),
-        )
-    } else if synced == 0 && paused > 0 {
-        let noun = if paused == 1 { "device" } else { "devices" };
-        (
-            ManualSyncState::Completed,
-            format!("Encrypted sync paused for {paused} paired {noun}."),
-        )
-    } else {
-        (
-            ManualSyncState::Completed,
-            format!("Encrypted sync complete: {}.", parts.join(", ")),
-        )
-    }
 }
 
 /// The bearer token for `rec`: the one its hub issued at join, or for a mesh
@@ -1548,6 +1697,8 @@ fn cf_header_list(is_cloudflare: bool, cf_access: Option<(&str, &str)>) -> Vec<(
 
 /// One mesh sync with the peer at `base_url`: pull its pages, then push this
 /// computer's, each page E2EE-sealed and its cursors saved as it lands.
+/// When `defer_large_blobs` is true (throttled background), attachments over
+/// the lazy auto-pull size wait until opened or Sync now.
 #[allow(clippy::too_many_arguments)]
 fn sync_peer_at_endpoint(
     config_dir: &Path,
@@ -1558,8 +1709,9 @@ fn sync_peer_at_endpoint(
     is_cloudflare: bool,
     cf_access: Option<(&str, &str)>,
     now_ms: u64,
+    defer_large_blobs: bool,
 ) -> Result<SyncOutcome, String> {
-    use nyx_core::mesh_sync::{MeshError, PeerCapabilities, PeerCursors, Replica, SyncCursor};
+    use nyx_core::mesh_sync::{MeshError, PeerCursors, Replica, SyncCursor};
     let Some(root_key) = load_sync_root_key(&record.hub_id) else {
         return Ok(SyncOutcome::Unavailable);
     };
@@ -1608,7 +1760,16 @@ fn sync_peer_at_endpoint(
         headers: &headers,
         min_epoch: meta.sync_epoch,
         epoch: meta.sync_epoch.max(1),
-        peer_caps: PeerCapabilities::from_list(&meta.peer_capabilities),
+        // Throttled background sync defers large auto blobs; Sync now pulls full size.
+        max_auto_blob: defer_large_blobs
+            .then_some(nyx_core::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES),
+        fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+            attachment_max_bytes: None,
+        }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1619,9 +1780,19 @@ fn sync_peer_at_endpoint(
             amr: meta.local_pushed_cursor,
             items: meta.local_pushed_items_cursor,
         },
+        pulled_amr_log_id: meta.remote_amr_log_id.clone(),
+        pulled_items_log_id: meta.remote_items_log_id.clone(),
+        pushed_amr_log_id: meta.local_pushed_amr_log_id.clone(),
+        pushed_items_log_id: meta.local_pushed_items_log_id.clone(),
+        legacy_peer: meta.legacy_peer,
+        snapshot_in_progress: meta.snapshot_in_progress,
         memory_docs_baseline_sent: meta.memory_docs_baseline_sent,
     };
     let replay_active = meta.replay_in_progress;
+    // Collection capability negotiation: when a peer has an entry in
+    // mesh-sync-peer-caps.json, unsupported kinds are stripped on push.
+    // Until the peer advertises, keep collections (older peers ignore the
+    // unknown AmrDelta field via serde default).
     let replica = Replica {
         config_dir,
         store: &store,
@@ -1632,7 +1803,12 @@ fn sync_peer_at_endpoint(
     let mut skills_touched = false;
     let mut chats_touched = false;
     let mut memory_docs_touched = false;
-    let result = nyx_core::mesh_sync::sync_with_peer(
+    {
+        let mut s = sends();
+        s.phases.insert(record.hub_id.clone(), "syncing".into());
+    }
+    emit_sync_status(config_dir, false);
+    let result = nyx_core::mesh_sync::sync_with_peer_opts(
         &replica,
         &mut link,
         &mut cursors,
@@ -1656,6 +1832,12 @@ fn sync_peer_at_endpoint(
                 m.remote_items_cursor = c.pulled.items;
                 m.local_pushed_cursor = c.pushed.amr;
                 m.local_pushed_items_cursor = c.pushed.items;
+                m.remote_amr_log_id = c.pulled_amr_log_id.clone();
+                m.remote_items_log_id = c.pulled_items_log_id.clone();
+                m.local_pushed_amr_log_id = c.pushed_amr_log_id.clone();
+                m.local_pushed_items_log_id = c.pushed_items_log_id.clone();
+                m.legacy_peer = c.legacy_peer;
+                m.snapshot_in_progress = c.snapshot_in_progress;
                 m.memory_docs_baseline_sent = c.memory_docs_baseline_sent;
                 m.quarantined_skills = quarantined.clone();
                 if m.local_device_id.is_empty() {
@@ -1663,8 +1845,18 @@ fn sync_peer_at_endpoint(
                 }
             });
         },
+        // Sync now and on-demand open pull deferred large attachments; background
+        // throttled passes leave them until requested.
+        /* include_lazy */
+        !defer_large_blobs,
     );
+    {
+        let mut s = sends();
+        s.phases.remove(&record.hub_id);
+    }
     if skills_touched {
+        // Cache drop after a peer's skills must not count as a local write.
+        let _remote = nyx_core::sync_signal::remote_apply();
         nyx_agent::invalidate_discover_cache();
     }
     if chats_touched {
@@ -1676,19 +1868,13 @@ fn sync_peer_at_endpoint(
     quarantined
         .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
     let epoch = link.epoch;
-    let peer_caps_list: Vec<String> = link
-        .peer_caps
-        .to_list()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let baseline_sent = cursors.memory_docs_baseline_sent;
     update_peer_sync_meta(config_dir, &record.hub_id, |m| {
         m.sync_epoch = m.sync_epoch.max(epoch);
-        m.peer_capabilities = peer_caps_list.clone();
-        m.memory_docs_baseline_sent = baseline_sent;
         m.quarantined_skills = quarantined.clone();
     });
+    let transport_label = nyx_core::sync_status::transport_display_label(
+        nyx_core::fleet_reconnect::classify_endpoint(base_url).unwrap_or(TransportPath::LanDirect),
+    );
     match result {
         Ok(run) => {
             let mut meta = load_sync_cursors(config_dir)
@@ -1696,13 +1882,23 @@ fn sync_peer_at_endpoint(
                 .cloned()
                 .unwrap_or_default();
             meta.last_sync_at = Some(now_ms);
-            meta.last_sync_error = None;
-            meta.sync_state = "synced".to_string();
-            meta.peer_capabilities = peer_caps_list;
-            meta.memory_docs_baseline_sent = baseline_sent;
+            meta.last_sync_error = if !store.memory_writes() {
+                Some(nyx_core::sync_clock::MEMORY_WRITES_OFF_STATUS.to_string())
+            } else if store.has_sealed_deferred() || run.applied.memory.skipped_locked > 0 {
+                Some(nyx_core::sync_clock::SEALED_LOCKED_STATUS.to_string())
+            } else {
+                None
+            };
+            if run.paused {
+                meta.sync_state = "paused".to_string();
+            } else if run.more_pending {
+                meta.sync_state = "syncing".to_string();
+                // Continue after a brief yield; do not report synced yet.
+                notify_wake();
+            } else {
+                meta.sync_state = "synced".to_string();
+            }
             if replay_active && !run.more_pending {
-                // Replay finished: mark generation complete. Keep the advanced
-                // items cursor (it already covers everything seen during replay).
                 meta.last_replayed_resume_generation = meta.replay_target_generation;
                 meta.replay_in_progress = false;
                 meta.replay_target_generation = 0;
@@ -1712,32 +1908,175 @@ fn sync_peer_at_endpoint(
                     m.replay_target_generation = 0;
                 });
             }
+            let pulled_count = run.applied.skills_applied
+                + run.applied.prefs_applied
+                + run.applied.chats_applied
+                + run.applied.attachments_applied
+                + run.applied.memory.added
+                + run.applied.memory.updated
+                + run.applied.memory.tombstoned;
+            let skipped_count = run.applied.skipped_by_category + run.applied.skipped_by_size;
+            let status = if run.paused {
+                "paused"
+            } else if run.applied.conflicts_created > 0 {
+                "conflict"
+            } else if skipped_count > 0 && pulled_count == 0 {
+                "skipped"
+            } else {
+                "ok"
+            };
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status,
+                    pulled_count,
+                    pushed_count: run.pages_pushed,
+                    conflict_count: run.applied.conflicts_created,
+                    skipped_count,
+                    summary: &format!(
+                        "Synced: {pulled_count} applied, {} pages pushed, {} conflicts, {skipped_count} skipped",
+                        run.pages_pushed, run.applied.conflicts_created
+                    ),
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
             Ok(SyncOutcome::Synced(Box::new(meta)))
         }
-        Err(MeshError::Unavailable(_)) => Ok(SyncOutcome::Unavailable),
-        Err(MeshError::Locked(why)) => Ok(SyncOutcome::Locked(why)),
-        Err(MeshError::Failed(why)) => Err(why),
+        Err(MeshError::Unavailable(_)) => {
+            emit_sync_status(config_dir, true);
+            Ok(SyncOutcome::Unavailable)
+        }
+        Err(MeshError::Locked(why)) => {
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "paused",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Ok(SyncOutcome::Locked(why))
+        }
+        Err(MeshError::ResetRequired(reset)) => {
+            let why = reset.reason.clone();
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "error",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Err(why)
+        }
+        Err(MeshError::Failed(why)) => {
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "error",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Err(why)
+        }
     }
 }
 
+/// True when any paired peer is currently Connected.
+pub fn any_peer_online() -> bool {
+    sends()
+        .states
+        .values()
+        .any(|st| st.status == LinkStatus::Connected)
+}
+
+/// Request bytes for a deferred chat attachment and wake sync when a peer is online.
+pub fn ensure_chat_attachment(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let status = nyx_core::mesh_chat::ensure_attachment_bytes(
+        config_dir,
+        session_id,
+        name,
+        any_peer_online(),
+    )?;
+    if matches!(
+        status,
+        nyx_core::mesh_chat::BlobFetchStatus::Pulling
+            | nyx_core::mesh_chat::BlobFetchStatus::UnavailableOffline
+    ) {
+        // Even offline, keep the request so Retry / Sync now can finish it.
+        notify_wake();
+    }
+    // When a peer is online, pull deferred blobs immediately across connected links.
+    if status == nyx_core::mesh_chat::BlobFetchStatus::Pulling {
+        let local_id = {
+            let cursors = load_sync_cursors(config_dir);
+            cursors
+                .values()
+                .find(|m| !m.local_device_id.trim().is_empty())
+                .map(|m| m.local_device_id.clone())
+                .unwrap_or_default()
+        };
+        if !local_id.is_empty() {
+            let online: Vec<String> = sends()
+                .states
+                .iter()
+                .filter(|(_, st)| st.status == LinkStatus::Connected)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for hub_id in online {
+                let _ = sync_now(config_dir, &hub_id, &local_id);
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Deferred large attachments waiting in one chat (for inline Retry UI).
+pub fn list_chat_deferred_attachments(
+    config_dir: &Path,
+    session_id: &str,
+) -> Vec<nyx_core::mesh_chat::DeferredAttachment> {
+    nyx_core::mesh_chat::list_deferred_attachments(config_dir, session_id)
+}
+
 /// Trigger immediate encrypted mesh sync with paired peer `hub_id`: memory,
-/// `SOUL.md`/`USER.md`, verified skills, supported settings, chats and eligible
-/// attachments. Overlapping calls for the same `hub_id` coalesce.
+/// verified skills, supported settings, chats and eligible attachments.
 pub fn sync_now(
     config_dir: &Path,
     hub_id: &str,
     local_device_id: &str,
 ) -> Result<Vec<FleetLinkView>, String> {
-    SYNC_COORDINATOR.run(hub_id, || {
-        sync_now_inner(config_dir, hub_id, local_device_id)
-    })
-}
-
-fn sync_now_inner(
-    config_dir: &Path,
-    hub_id: &str,
-    local_device_id: &str,
-) -> Result<Vec<FleetLinkView>, String> {
+    if nyx_core::sync_settings::is_peer_paused(config_dir, hub_id) {
+        return Err("Sync is paused for this device. Resume it first to sync.".into());
+    }
     let op_lock = peer_op_lock(hub_id);
     let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = nyx_core::now_ms();
@@ -1756,7 +2095,8 @@ fn sync_now_inner(
         } else {
             Vec::new()
         };
-    let candidates = resolve_candidates(&rec, &[], &ts_peers);
+    let mdns_hits = nyx_core::browse_nearby(Duration::from_millis(800)).unwrap_or_default();
+    let candidates = resolve_candidates(&rec, &mdns_hits, &ts_peers);
     let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
     let mut outcome_ok: Option<(String, TransportPath, PeerSyncMeta)> = None;
     let mut locked_err: Option<String> = None;
@@ -1787,6 +2127,7 @@ fn sync_now_inner(
             is_cf,
             cf_ref,
             now,
+            /* defer_large_blobs */ false,
         ) {
             Ok(SyncOutcome::Synced(meta)) => {
                 outcome_ok = Some((cand.address, cand.transport, *meta));
@@ -1845,63 +2186,6 @@ fn sync_now_inner(
     Err(last_err)
 }
 
-/// Trigger encrypted E2EE mesh sync across every paired peer (used by `/sync`).
-/// Offline peers and paused peers are not errors; overlapping syncs coalesce.
-pub fn sync_all_peers(config_dir: &Path, local_device_id: &str) -> ManualSyncReport {
-    sync_all_peers_with(config_dir, |hub_id| {
-        sync_now(config_dir, hub_id, local_device_id)
-    })
-}
-
-fn sync_all_peers_with(
-    config_dir: &Path,
-    mut run_peer: impl FnMut(&str) -> Result<Vec<FleetLinkView>, String>,
-) -> ManualSyncReport {
-    let records = load_all_records(config_dir);
-    if records.is_empty() {
-        return ManualSyncReport {
-            state: ManualSyncState::NoPairedDevices,
-            synced: 0,
-            offline: 0,
-            failed: 0,
-            paused: 0,
-            message: "No paired devices yet. Pair a computer on Devices first.".into(),
-        };
-    }
-    let cursors = load_sync_cursors(config_dir);
-    let mut synced = 0usize;
-    let mut offline = 0usize;
-    let mut failed = 0usize;
-    let mut paused = 0usize;
-    for rec in records {
-        if cursors.get(&rec.hub_id).is_some_and(|m| m.paused) {
-            paused += 1;
-            continue;
-        }
-        match run_peer(&rec.hub_id) {
-            Ok(_) => synced += 1,
-            Err(why) if is_offline_error(&why) => offline += 1,
-            Err(why)
-                if why
-                    .to_ascii_lowercase()
-                    .contains("private memory is locked") =>
-            {
-                paused += 1;
-            }
-            Err(_) => failed += 1,
-        }
-    }
-    let (state, message) = format_manual_sync_message(synced, offline, failed, paused);
-    ManualSyncReport {
-        state,
-        synced,
-        offline,
-        failed,
-        paused,
-        message,
-    }
-}
-
 /// Starts the persistent Fleet reconnect, heartbeat, wake, and network-change
 /// worker. Uses a `Condvar` (no busy loops).
 pub fn start(config_dir: PathBuf, share: Arc<crate::hub_share::HubShare>) {
@@ -1914,7 +2198,14 @@ pub fn start_with_stop(
     share: Arc<crate::hub_share::HubShare>,
     stop: Arc<AtomicBool>,
 ) {
+    nyx_core::sync_signal::set_local_write_observer(request_sync_wake);
+    nyx_core::sync_signal::set_remote_apply_observer(on_remote_applied);
     std::thread::spawn(move || {
+        // Off-UI startup safety pass: check sync SQLite DBs once before first
+        // export, and drain any chat merges deferred across an interrupted turn.
+        let _ =
+            nyx_core::sqlite_wal::run_startup_sync_db_checks(&config_dir, None, nyx_core::now_ms());
+        let _ = nyx_core::mesh_chat::drain_pending_merges_on_startup(&config_dir);
         let mut last_net = network_fingerprint(&live_ifaces_passive());
         let mut last_wall_ms = nyx_core::now_ms();
         let mut planned_sleep_ms = 0u64;
@@ -2136,6 +2427,8 @@ pub fn mesh_links_pass(config_dir: &Path, share: &crate::hub_share::HubShare, no
             cert_fingerprint: fp.clone(),
             addresses: addrs,
             tailscale_dns_name: dns,
+            // Authenticated tunnel URL when this computer is sharing one.
+            cloudflare_url: share.view().tunnel_url.clone(),
         };
         if nyx_hub::mesh_link::advertise(&ag, &base, &join_token, &headers, &advert).is_ok() {
             update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
@@ -2506,6 +2799,559 @@ fn store_cert_fp(fp: Option<&str>) -> Result<(), String> {
             })
         }
     }
+}
+
+/// Persist per-peer pause/resume locally without unpairing or rotating keys.
+/// Resuming immediately wakes the background worker for catch-up sync.
+pub fn set_peer_paused(
+    config_dir: &Path,
+    hub_id: &str,
+    paused: bool,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    nyx_core::sync_settings::set_peer_paused(config_dir, hub_id, paused)?;
+    update_peer_sync_meta(config_dir, hub_id, |m| {
+        if paused {
+            m.sync_state = "paused".to_string();
+        } else if m.sync_state == "paused" {
+            m.sync_state = "idle".to_string();
+        }
+    });
+    if !paused {
+        notify_wake();
+    }
+    emit_sync_status(config_dir, true);
+    Ok(sync_status_snapshot(config_dir))
+}
+
+/// Build a typed global sync-status snapshot with real transport, pending counts,
+/// and unresolved conflict counts for the UI chrome chip and Devices page.
+pub fn sync_status_snapshot(config_dir: &Path) -> nyx_core::sync_status::SyncStatusSnapshot {
+    let links = fleet_links(config_dir);
+    let sends = sends();
+    let mut active_syncing_count = 0usize;
+    let mut pending_outbound_total = 0usize;
+    let mut pending_inbound_total = 0usize;
+    let mut pending_blobs_total = 0usize;
+    let peers: Vec<nyx_core::sync_status::PeerSyncStatusView> = links
+        .into_iter()
+        .map(|l| {
+            let path = nyx_core::fleet_reconnect::classify_endpoint(&l.address)
+                .unwrap_or(TransportPath::LanDirect);
+            let active_transport = nyx_core::sync_status::transport_display_label(path).to_string();
+            let pending_inbound = sends.pending_inbound.get(&l.hub_id).copied().unwrap_or(0);
+            let current_phase = if l.paused {
+                "paused".to_string()
+            } else if let Some(ph) = l.current_phase.clone() {
+                active_syncing_count = active_syncing_count.saturating_add(1);
+                ph
+            } else if l.status != "connected" {
+                "offline".to_string()
+            } else if l.sync_state == "error" {
+                "error".to_string()
+            } else if l.pending_outbound > 0 || l.pending_blobs > 0 {
+                "catching_up".to_string()
+            } else {
+                "synced".to_string()
+            };
+            pending_outbound_total = pending_outbound_total.saturating_add(l.pending_outbound);
+            pending_inbound_total = pending_inbound_total.saturating_add(pending_inbound);
+            pending_blobs_total = pending_blobs_total.saturating_add(l.pending_blobs);
+            nyx_core::sync_status::PeerSyncStatusView {
+                peer_id: l.hub_id,
+                display_name: l.hub_name,
+                os: l.os,
+                active_transport,
+                address: l.address,
+                status: l.status,
+                paused: l.paused,
+                last_seen_at: l.last_seen_at,
+                last_successful_sync_at: l.last_sync_at,
+                pending_outbound: l.pending_outbound,
+                pending_inbound,
+                pending_blobs: l.pending_blobs,
+                current_phase,
+                last_error: l.last_sync_error.or(l.last_error),
+                using_host_gpu: l.using_host_gpu,
+                mesh_link: l.mesh_link,
+                quarantined_skills: l.quarantined_skills,
+            }
+        })
+        .collect();
+    drop(sends);
+    let unresolved_conflicts_count =
+        nyx_core::sync_conflicts::list_unresolved_conflicts(config_dir).len();
+    let global_state =
+        nyx_core::sync_status::derive_global_state(&peers, unresolved_conflicts_count);
+    let local_state = nyx_core::load_hub_state(&config_dir.join("hub-state.json"));
+    let (local_device_id, local_device_name) = match local_state {
+        Some(st) => (st.device_id, st.device_name),
+        None => (String::new(), "This computer".to_string()),
+    };
+    nyx_core::sync_status::SyncStatusSnapshot {
+        global_state,
+        active_syncing_count,
+        pending_outbound_total,
+        pending_inbound_total,
+        pending_blobs_total,
+        unresolved_conflicts_count,
+        local_device_id,
+        local_device_name,
+        local_os: nyx_core::sync_status::local_os_label().to_string(),
+        peers,
+        updated_at_ms: nyx_core::now_ms(),
+    }
+}
+
+/// Trigger an immediate sync pass across every non-paused paired peer.
+/// Errors on one peer are recorded inline and never stop other peers from syncing.
+pub fn sync_all_now(
+    config_dir: &Path,
+    local_device_id: &str,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let records = load_all_records(config_dir);
+    for rec in records {
+        if nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id) {
+            continue;
+        }
+        let _ = sync_now(config_dir, &rec.hub_id, local_device_id);
+    }
+    emit_sync_status(config_dir, true);
+    Ok(sync_status_snapshot(config_dir))
+}
+
+/// UI-facing state of an active mutual-verification join handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedJoinView {
+    pub session_id: String,
+    pub address: String,
+    pub hub_id: String,
+    pub hub_name: String,
+    pub state: nyx_core::pair_verify::PairSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<nyx_core::pair_verify::VerificationSas>,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct PendingJoin {
+    address: String,
+    base_url: String,
+    transport: TransportPath,
+    hub_id: String,
+    hub_name: String,
+    hub_pk: Option<String>,
+    peer_os: Option<String>,
+    cert_fp: Option<String>,
+    cf_access: Option<(String, String)>,
+    root_key: nyx_core::fleet_sync_crypto::SyncRootKey,
+    sas: nyx_core::pair_verify::VerificationSas,
+    local_confirmed: bool,
+    remote_confirmed: bool,
+    expires_at: u64,
+}
+
+static PENDING_JOINS: LazyLock<Mutex<HashMap<String, PendingJoin>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Initiate a mutually verified pairing handshake (`requireVerify: true`).
+/// Zero user data is sent and no peer record or token is saved until both confirm.
+pub fn start_verified_join(
+    raw_address: &str,
+    code: &str,
+    cf_access: Option<(&str, &str)>,
+    expected_cert_fp: Option<&str>,
+    me: (&str, &str),
+) -> Result<VerifiedJoinView, String> {
+    let (address, transport) = if let Ok(addr) = lan_address(raw_address) {
+        (addr, TransportPath::LanDirect)
+    } else {
+        validate_peer_endpoint(raw_address)?
+    };
+    if !matches!(transport, TransportPath::LanMdns | TransportPath::LanDirect)
+        && nyx_core::offline::enabled()
+    {
+        return Err(
+            "Offline only is on — turn it off to join remote computers over Tailscale or Cloudflare."
+                .into(),
+        );
+    }
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("Type the code the other computer shows under Sharing.".into());
+    }
+    let my_pk = load_local_public_key();
+    let sync_eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate()
+        .map_err(|e| format!("Couldn't start encrypted sync key agreement: {e}"))?;
+    let my_sync_pk_hex = sync_eph.public_key_hex();
+    let my_sync_pk_bytes = nyx_core::fleet_sync_crypto::decode_public_key_hex(&my_sync_pk_hex)
+        .map_err(|e| format!("Invalid local sync public key: {e}"))?;
+    let base_url = candidate_base_url(&address);
+    require_tls_url(&base_url)?;
+    let (pair_agent, observed_tls_fp) = if transport == TransportPath::Cloudflare {
+        (agent(), None)
+    } else if let Some(fp) = expected_cert_fp.and_then(http::normalize_cert_fingerprint) {
+        (http::agent_pinned_tls(join_opts(), &fp)?, None)
+    } else {
+        let (ag, slot) = http::agent_capturing_tls(join_opts())?;
+        (ag, Some(slot))
+    };
+    let req = apply_cf_headers(
+        pair_agent.post(&format!("{base_url}/v1/pair")).any_status(),
+        transport == TransportPath::Cloudflare,
+        cf_access,
+    );
+    let resp = req
+        .send_json(json!({
+            "code": code,
+            "deviceId": me.0,
+            "deviceName": me.1,
+            "publicKey": my_pk,
+            "syncPublicKey": my_sync_pk_hex,
+            "requireVerify": true,
+            "os": nyx_core::sync_status::local_os_label(),
+        }))
+        .map_err(|_| nyx_core::join_unreachable(&address, nyx_core::host_network_privacy()))?;
+    let status = resp.status();
+    let (ct, raw) = read_body_text(resp);
+    if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
+        return Err(msg);
+    }
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    if status != 200 {
+        return Err(refusal(status, &body));
+    }
+    if body.get("status").and_then(Value::as_str) != Some("verifying") {
+        return Err("The other computer does not support verified pairing yet.".into());
+    }
+    let session_id = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing verification session ID.")?
+        .to_string();
+    let hub = body.get("hub").cloned().unwrap_or(Value::Null);
+    let hub_id = hub
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let hub_name = hub
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Other computer")
+        .to_string();
+    let hub_pk = hub
+        .get("publicKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let server_sync_pk_hex = body
+        .get("syncPublicKey")
+        .and_then(Value::as_str)
+        .ok_or("Missing server sync public key.")?;
+    let server_sync_pk_bytes =
+        nyx_core::fleet_sync_crypto::decode_public_key_hex(server_sync_pk_hex)
+            .map_err(|_| "Invalid server sync public key.".to_string())?;
+    let response_cert_fp = body
+        .get("certFingerprint")
+        .or_else(|| hub.get("certFingerprint"))
+        .and_then(Value::as_str)
+        .and_then(http::normalize_cert_fingerprint);
+    let pinned_cert_fp = if let Some(slot) = observed_tls_fp {
+        let obs = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .and_then(|s| http::normalize_cert_fingerprint(&s));
+        match (obs, response_cert_fp) {
+            (Some(obs_fp), Some(resp_fp))
+                if nyx_core::pair::ct_eq(obs_fp.as_bytes(), resp_fp.as_bytes()) =>
+            {
+                Some(obs_fp)
+            }
+            _ => {
+                return Err(
+                    "The other computer's TLS certificate didn't match its pairing reply.".into(),
+                );
+            }
+        }
+    } else {
+        expected_cert_fp
+            .and_then(http::normalize_cert_fingerprint)
+            .or(response_cert_fp)
+    };
+    let root_key = sync_eph
+        .agree(&server_sync_pk_bytes, code, me.0, &hub_id, true)
+        .map_err(|e| format!("Key agreement failed: {e}"))?;
+    let sas = nyx_core::pair_verify::derive_verification_sas(
+        &root_key,
+        &nyx_core::pair_verify::PairTranscript {
+            pair_code: code,
+            initiator_id: me.0,
+            responder_id: &hub_id,
+            initiator_pub: my_sync_pk_bytes,
+            responder_pub: server_sync_pk_bytes,
+            initiator_identity_pub: my_pk.as_deref(),
+            responder_identity_pub: hub_pk.as_deref(),
+            cert_fingerprint: pinned_cert_fp.as_deref(),
+        },
+    )
+    .map_err(|e| format!("Verification code failed: {e}"))?;
+    if let Some(server_sas) = body.get("verification")
+        && serde_json::to_value(&sas).ok().as_ref() != Some(server_sas)
+    {
+        return Err("Verification code mismatch detected during handshake.".into());
+    }
+    let expires_at = body
+        .get("expiresAt")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| nyx_core::now_ms().saturating_add(nyx_core::pair::PAIR_TTL_MS));
+    let pending = PendingJoin {
+        address: address.clone(),
+        base_url,
+        transport,
+        hub_id: hub_id.clone(),
+        hub_name: hub_name.clone(),
+        hub_pk,
+        peer_os: None,
+        cert_fp: pinned_cert_fp,
+        cf_access: cf_access.map(|(a, b)| (a.to_string(), b.to_string())),
+        root_key,
+        sas: sas.clone(),
+        local_confirmed: false,
+        remote_confirmed: false,
+        expires_at,
+    };
+    PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.clone(), pending);
+    Ok(VerifiedJoinView {
+        session_id,
+        address,
+        hub_id,
+        hub_name,
+        state: nyx_core::pair_verify::PairSessionState::Verifying,
+        verification: Some(sas),
+        local_confirmed: false,
+        remote_confirmed: false,
+        expires_at,
+        error: None,
+    })
+}
+
+fn drive_verified_join(
+    config_dir: &Path,
+    session_id: &str,
+    action: &str,
+) -> Result<VerifiedJoinView, String> {
+    let (base_url, transport, cert_fp, cf_access, address, hub_id, hub_name, sas, expires_at) = {
+        let mut map = PENDING_JOINS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = map.get_mut(session_id) else {
+            return Err("Pairing verification session is missing or expired.".into());
+        };
+        if action == "confirm" {
+            p.local_confirmed = true;
+        }
+        (
+            p.base_url.clone(),
+            p.transport,
+            p.cert_fp.clone(),
+            p.cf_access.clone(),
+            p.address.clone(),
+            p.hub_id.clone(),
+            p.hub_name.clone(),
+            p.sas.clone(),
+            p.expires_at,
+        )
+    };
+    let ag = if transport == TransportPath::Cloudflare {
+        agent()
+    } else if let Some(fp) = cert_fp.as_deref() {
+        http::agent_pinned_tls(join_opts(), fp)?
+    } else {
+        agent()
+    };
+    let cf_ref = cf_access.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let req = apply_cf_headers(
+        ag.post(&format!("{base_url}/v1/pair/verify")).any_status(),
+        transport == TransportPath::Cloudflare,
+        cf_ref,
+    );
+    let resp = req
+        .send_json(json!({ "sessionId": session_id, "action": action }))
+        .map_err(|_| nyx_core::join_unreachable(&address, nyx_core::host_network_privacy()))?;
+    let status = resp.status();
+    let (_ct, raw) = read_body_text(resp);
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let reply_state = body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("verifying");
+
+    if matches!(
+        reply_state,
+        "mismatch" | "cancel" | "cancelled" | "expired" | "too_many_attempts"
+    ) {
+        PENDING_JOINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let state = match reply_state {
+            "mismatch" => nyx_core::pair_verify::PairSessionState::Mismatch,
+            "expired" => nyx_core::pair_verify::PairSessionState::Expired,
+            "too_many_attempts" => nyx_core::pair_verify::PairSessionState::TooManyAttempts,
+            _ => nyx_core::pair_verify::PairSessionState::Cancelled,
+        };
+        return Ok(VerifiedJoinView {
+            session_id: session_id.to_string(),
+            address,
+            hub_id,
+            hub_name,
+            state,
+            verification: Some(sas),
+            local_confirmed: false,
+            remote_confirmed: false,
+            expires_at,
+            error: body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    if status != 200 {
+        return Err(refusal(status, &body));
+    }
+    if reply_state == "paired" {
+        let token = body
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or("The other computer didn't send a pairing token.")?
+            .to_string();
+        let sync_epoch = body.get("syncEpoch").and_then(Value::as_u64).unwrap_or(1);
+        let pending = PENDING_JOINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+            .ok_or("Pairing verification session disappeared.")?;
+        let now = nyx_core::now_ms();
+        store_token_for(&pending.hub_id, Some(&token))?;
+        store_token(Some(&token))?;
+        store_cert_fp_for(&pending.hub_id, pending.cert_fp.as_deref())?;
+        store_cert_fp(pending.cert_fp.as_deref())?;
+        store_sync_root_key_for(&pending.hub_id, Some(&pending.root_key))?;
+        if pending.transport == TransportPath::Cloudflare
+            && let Some((a, b)) = pending.cf_access.as_ref()
+        {
+            let _ = store_cf_access_for(&pending.hub_id, Some((a.as_str(), b.as_str())));
+        }
+        let key_fp = pending.hub_pk.as_deref().map(key_fingerprint);
+        let mut record = PeerIdentityRecord {
+            hub_id: pending.hub_id.clone(),
+            hub_name: pending.hub_name.clone(),
+            public_key: pending.hub_pk,
+            key_fingerprint: key_fp,
+            last_address: pending.address.clone(),
+            lan_addresses: Vec::new(),
+            tailscale_addresses: Vec::new(),
+            tailscale_dns_name: None,
+            cloudflare_url: None,
+            joined_at: now,
+            mesh_link: false,
+            os: pending.peer_os,
+        };
+        match pending.transport {
+            TransportPath::LanMdns | TransportPath::LanDirect => {
+                record.lan_addresses.push(pending.address.clone());
+            }
+            TransportPath::Tailscale => {
+                record.tailscale_addresses.push(pending.address.clone());
+            }
+            TransportPath::Cloudflare => {
+                record.cloudflare_url = Some(pending.address.clone());
+            }
+        }
+        upsert_peer(config_dir, record)?;
+        let _ = save_joined_compat(
+            config_dir,
+            &Joined {
+                address: pending.address.clone(),
+                hub_id: pending.hub_id.clone(),
+                hub_name: pending.hub_name.clone(),
+                joined_at: now,
+            },
+        );
+        update_peer_sync_meta(config_dir, &pending.hub_id, |m| {
+            m.sync_epoch = m.sync_epoch.max(sync_epoch);
+        });
+        notify_wake();
+        emit_sync_status(config_dir, true);
+        return Ok(VerifiedJoinView {
+            session_id: session_id.to_string(),
+            address: pending.address,
+            hub_id: pending.hub_id,
+            hub_name: pending.hub_name,
+            state: nyx_core::pair_verify::PairSessionState::Paired,
+            verification: Some(pending.sas),
+            local_confirmed: true,
+            remote_confirmed: true,
+            expires_at: pending.expires_at,
+            error: None,
+        });
+    }
+    let remote_confirmed = body
+        .get("localConfirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let local_confirmed = body
+        .get("remoteConfirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(action == "confirm");
+    if let Some(p) = PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(session_id)
+    {
+        p.remote_confirmed = remote_confirmed;
+        p.local_confirmed |= local_confirmed;
+    }
+    Ok(VerifiedJoinView {
+        session_id: session_id.to_string(),
+        address,
+        hub_id,
+        hub_name,
+        state: nyx_core::pair_verify::PairSessionState::Verifying,
+        verification: Some(sas),
+        local_confirmed,
+        remote_confirmed,
+        expires_at,
+        error: None,
+    })
+}
+
+pub fn confirm_verified_join(
+    config_dir: &Path,
+    session_id: &str,
+    action: &str,
+) -> Result<VerifiedJoinView, String> {
+    let clean = match action.trim().to_ascii_lowercase().as_str() {
+        "confirm" => "confirm",
+        "mismatch" => "mismatch",
+        "cancel" => "cancel",
+        _ => return Err("Invalid pairing verification action.".into()),
+    };
+    drive_verified_join(config_dir, session_id, clean)
+}
+
+pub fn poll_verified_join(config_dir: &Path, session_id: &str) -> Result<VerifiedJoinView, String> {
+    drive_verified_join(config_dir, session_id, "status")
 }
 
 #[cfg(test)]
@@ -3409,10 +4255,18 @@ mod tests {
         update_peer_sync_meta(&dir, "hub-1", |m| {
             m.sync_epoch = 7;
         });
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{SYNC_CURSORS_FILE}.corrupt.")))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
         assert_eq!(
-            std::fs::read_to_string(sync_cursors_path(&dir)).unwrap(),
+            std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
             "{broken"
         );
+        assert_eq!(load_sync_cursors(&dir)["hub-1"].sync_epoch, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3474,6 +4328,7 @@ mod tests {
                 cloudflare_url: None,
                 joined_at: 1,
                 mesh_link: true,
+                os: None,
             },
         )
         .unwrap();
@@ -3580,6 +4435,7 @@ mod tests {
                 cloudflare_url: None,
                 joined_at: 1,
                 mesh_link: true,
+                os: None,
             },
         )
         .unwrap();
@@ -3595,7 +4451,55 @@ mod tests {
     }
 
     #[test]
-    fn sync_command_runs_e2ee_mesh_across_online_peers() {
+    fn sync_corrupt_cursor_file_rebuilds_and_persists() {
+        let dir = temp("sync-corrupt-cursors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = sync_cursors_path(&dir);
+        let bad_bytes = b"{not valid json!!!";
+        std::fs::write(&path, bad_bytes).unwrap();
+
+        // Loading a corrupt cursor file quarantines it, records recovery, and writes a fresh file.
+        let loaded = load_or_recover_sync_cursors(&dir).expect("should recover corrupt cursors");
+        assert!(loaded.is_empty());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{}");
+
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{SYNC_CURSORS_FILE}.corrupt.")))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(std::fs::read(dir.join(&quarantined[0])).unwrap(), bad_bytes);
+
+        let status = nyx_core::sync_recovery::load_recovery_status(&dir);
+        assert_eq!(
+            status.phase,
+            nyx_core::sync_recovery::RecoveryPhase::Resyncing
+        );
+        assert_eq!(status.records.len(), 1);
+        assert_eq!(status.records[0].quarantined_name, quarantined[0]);
+
+        // Subsequent updates persist cleanly with the new logId fields.
+        update_peer_sync_meta(&dir, "peer-a", |m| {
+            m.remote_cursor = 7;
+            m.remote_items_cursor = 11;
+            m.remote_amr_log_id = Some("amr-uuid-1".into());
+            m.remote_items_log_id = Some("items-uuid-1".into());
+            m.snapshot_in_progress = true;
+        });
+        let persisted = load_sync_cursors(&dir);
+        let entry = persisted.get("peer-a").expect("entry persisted");
+        assert_eq!(entry.remote_cursor, 7);
+        assert_eq!(entry.remote_items_cursor, 11);
+        assert_eq!(entry.remote_amr_log_id.as_deref(), Some("amr-uuid-1"));
+        assert_eq!(entry.remote_items_log_id.as_deref(), Some("items-uuid-1"));
+        assert!(entry.snapshot_in_progress);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sync_all_now_pulls_memory_docs_over_e2ee_mesh() {
         let base = temp("sync-cmd-e2ee");
         let hub_cfg = base.join("hub");
         let peer_cfg = base.join("peer");
@@ -3647,12 +4551,8 @@ mod tests {
         )
         .unwrap();
 
-        let report = sync_all_peers(&peer_cfg, "d-peer-cmd");
-        assert_eq!(report.state, ManualSyncState::Completed);
-        assert_eq!(report.synced, 1);
-        assert_eq!(report.offline, 0);
-        assert_eq!(report.failed, 0);
-        assert_eq!(report.message, "Encrypted sync complete: 1 synced.");
+        let snap = sync_all_now(&peer_cfg, "d-peer-cmd").unwrap();
+        assert_eq!(snap.peers.len(), 1);
         assert_eq!(
             std::fs::read_to_string(peer_cfg.join("memory/SOUL.md")).unwrap(),
             "Hub soul via /sync."
@@ -3667,15 +4567,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_command_offline_and_no_peers() {
+    fn sync_all_now_skips_paused_and_survives_empty_fleet() {
         let dir = temp("sync-cmd-offline");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let none = sync_all_peers(&dir, "d-me");
-        assert_eq!(none.state, ManualSyncState::NoPairedDevices);
-        assert_eq!(none.synced, 0);
-        assert_eq!(none.failed, 0);
-        assert!(none.message.contains("Devices"));
+        let none = sync_all_now(&dir, "d-me").unwrap();
+        assert!(none.peers.is_empty());
 
         upsert_peer(
             &dir,
@@ -3689,6 +4586,7 @@ mod tests {
                 tailscale_addresses: vec![],
                 tailscale_dns_name: None,
                 cloudflare_url: None,
+                os: None,
                 joined_at: 1,
                 mesh_link: false,
             },
@@ -3706,99 +4604,23 @@ mod tests {
                 tailscale_addresses: vec![],
                 tailscale_dns_name: None,
                 cloudflare_url: None,
+                os: None,
                 joined_at: 1,
                 mesh_link: false,
             },
         )
         .unwrap();
-        update_peer_sync_meta(&dir, "d-paused", |m| {
-            m.paused = true;
-        });
+        nyx_core::sync_settings::set_peer_paused(&dir, "d-paused", true).unwrap();
 
-        let report = sync_all_peers_with(&dir, |id| {
-            if id == "d-offline" {
-                Err("Couldn't reach Away.".into())
-            } else {
-                panic!("paused peer must be skipped");
-            }
-        });
-        assert_eq!(report.state, ManualSyncState::Offline);
-        assert_eq!(report.synced, 0);
-        assert_eq!(report.offline, 1);
-        assert_eq!(report.paused, 1);
-        assert_eq!(report.failed, 0);
-        assert!(report.message.contains("offline"));
+        let snap = sync_all_now(&dir, "d-me").unwrap();
+        assert_eq!(snap.peers.len(), 2);
+        let paused = snap
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "d-paused")
+            .expect("paused peer");
+        assert!(paused.paused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn sync_command_coalesces_with_running_sync() {
-        use std::sync::atomic::AtomicUsize;
-        let coord = Arc::new(PeerSyncCoordinator::default());
-        let runs = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_active = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new((Mutex::new(false), Condvar::new()));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let mut handles = Vec::new();
-        for i in 0..3 {
-            let coord = Arc::clone(&coord);
-            let runs = Arc::clone(&runs);
-            let active = Arc::clone(&active);
-            let max_active = Arc::clone(&max_active);
-            let started = Arc::clone(&started);
-            let release = Arc::clone(&release);
-            handles.push(std::thread::spawn(move || {
-                if i > 0 {
-                    let (lk, cv) = &*started;
-                    let mut g = lk.lock().unwrap();
-                    while !*g {
-                        g = cv.wait(g).unwrap();
-                    }
-                }
-                coord.run("peer-coalesce", || {
-                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_active.fetch_max(n, Ordering::SeqCst);
-                    let run_idx = runs.fetch_add(1, Ordering::SeqCst);
-                    if run_idx == 0 {
-                        let (lk, cv) = &*started;
-                        *lk.lock().unwrap() = true;
-                        cv.notify_all();
-                        let (rlk, rcv) = &*release;
-                        let mut rg = rlk.lock().unwrap();
-                        while !*rg {
-                            rg = rcv.wait(rg).unwrap();
-                        }
-                    }
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    Ok(Vec::new())
-                })
-            }));
-        }
-
-        // Wait until first run starts, give followers a moment to coalesce, then release.
-        {
-            let (lk, cv) = &*started;
-            let mut g = lk.lock().unwrap();
-            while !*g {
-                g = cv.wait(g).unwrap();
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        {
-            let (rlk, rcv) = &*release;
-            *rlk.lock().unwrap() = true;
-            rcv.notify_all();
-        }
-        for h in handles {
-            assert!(h.join().unwrap().is_ok());
-        }
-        assert_eq!(max_active.load(Ordering::SeqCst), 1);
-        assert!(
-            runs.load(Ordering::SeqCst) <= 2,
-            "runs={}",
-            runs.load(Ordering::SeqCst)
-        );
-    }
 }

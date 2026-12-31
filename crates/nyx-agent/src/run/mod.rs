@@ -7,11 +7,13 @@ mod compact;
 mod events;
 mod finalize;
 mod job_tools;
+mod overlap;
 mod prepare;
 mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod visible_stream;
 mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
@@ -326,6 +328,12 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// Replace the visible reply for `step_id` with `text` (often `""` after a
+    /// pre-tool leak). Does not drop prior attempts across tools.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. What was shown of it stays. `resuming`: the
     /// next free model goes on from there.
     Interrupted {
@@ -622,6 +630,15 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    /// Partial reply already shown on a prior attempt of this step. The next
+    /// stream reconciles against it instead of appending a second copy.
+    resume_prefix: Option<String>,
+    /// Last clean answer this turn put on screen (including pre-tool narration
+    /// that history may omit after leak scrub). Later steps RepeatPrior against
+    /// this when history has no assistant row yet.
+    overlap_prior: Option<String>,
+    /// When true, collapse must keep deliberate repeats the user asked for.
+    keep_repeat: bool,
     zero_tool_guard: ZeroToolGuard,
     /// This turn was classified as a tool-backed action ask.
     zero_tool_action: bool,
@@ -630,14 +647,14 @@ struct TurnState {
     /// Mid-turn project folder bind from [`crate::tools::project_folder`].
     /// Preview, prompt, checkpoints, tools, and verification use this when set.
     workspace_live: Option<std::path::PathBuf>,
+    /// One quiet reply-recovery status line already went out this turn.
+    visible_reply_recovery: bool,
 }
 
 impl TurnState {
     /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
     pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
-        self.workspace_live
-            .as_deref()
-            .unwrap_or(fallback)
+        self.workspace_live.as_deref().unwrap_or(fallback)
     }
 
     fn new(
@@ -659,10 +676,8 @@ impl TurnState {
         let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
         let topic_switch = crate::checkpoint::topic_switch(input.conversation_id);
         // A topic switch must not revive the previous task's checklist.
-        let drive = (input.depth == 0
-            && !input.conversation_id.is_empty()
-            && !topic_switch)
-            .then(|| {
+        let drive =
+            (input.depth == 0 && !input.conversation_id.is_empty() && !topic_switch).then(|| {
                 let todos = crate::session_tools::todos_for(input.conversation_id);
                 if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
                     crate::drive::Drive::resumed(&todos)
@@ -765,7 +780,11 @@ impl TurnState {
             lsp_diagnostics_seen: std::collections::HashMap::new(),
             verify_escalated: false,
             verify_exhausted_noted: false,
-            read_ledger: crate::grounding::ReadLedger::default(),
+            read_ledger: {
+                let mut ledger = crate::grounding::ReadLedger::default();
+                ledger.note_mentioned_paths(user_text);
+                ledger
+            },
             heavy_skill_active: !chat_only_turn
                 && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some(),
             brief,
@@ -787,10 +806,14 @@ impl TurnState {
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            resume_prefix: None,
+            overlap_prior: None,
+            keep_repeat: nyx_core::user_asked_to_repeat(user_text),
             zero_tool_guard: ZeroToolGuard::default(),
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
             workspace_live: None,
+            visible_reply_recovery: false,
         }
     }
 }
@@ -1306,11 +1329,19 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
-            events::drop_failed_draft(history, on_event, &last_assistant);
+            events::drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;
         }
+        visible_stream::scrub_pretool_assistant(
+            input.conversation_id,
+            state.turns,
+            &state.last_tools,
+            nyx_core::user_requested_writing(user_text),
+            &mut last_assistant,
+            history,
+        );
         let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
             match tool_exec::execute_tool_batch(
                 input,

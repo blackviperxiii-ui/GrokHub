@@ -15,9 +15,9 @@ describe("printNoticeEntry", () => {
     for (const alert of ["failed", "vision", "filament"] as const) {
       expect(printNoticeEntry({ ...base, alert })).toEqual({
         kind: "error",
-        text: "voron print failed. 42% · benchy.gcode",
+        text: "42% · benchy.gcode",
         action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
-        extras: { priority: "critical" },
+        extras: { priority: "critical", category: "printLab", title: "voron print failed" },
       });
     }
   });
@@ -28,9 +28,15 @@ describe("printNoticeEntry", () => {
       kind: "success",
       text: "voron finished a print",
       action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
-      extras: { priority: "high" },
+      extras: { priority: "high", category: "printLab" },
     });
     expect(printNoticeEntry({ ...high, alert: "paused" }).kind).toBe("info");
+    expect(printNoticeEntry({ ...high, alert: "bedCooled", title: "voron: bed cooled to 30 °C" })).toEqual({
+      kind: "success",
+      text: "voron: bed cooled to 30 °C",
+      action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
+      extras: { priority: "high" },
+    });
   });
 
   it("an unnamed printer still opens Print Lab", () => {

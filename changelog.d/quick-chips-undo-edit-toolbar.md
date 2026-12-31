@@ -1,0 +1,3 @@
+- Quick chips: × now means "not now". It hides a chip for four hours, with Undo and "Don't suggest again" on a small note that never moves the composer. A chip hidden with × in an earlier version stays hidden.
+- Quick chips: a reply's own suggestions go in the box so you can edit them first (Settings → Behavior → Send reply suggestions on click turns that off), and Shift+click or Alt+click puts any chip's text in the box without sending.
+- Composer chips are one Tab stop: arrows, Home and End move between them, Delete hides one, Alt+1 to Alt+3 tap only chips you can see, and focus returns to the box.
