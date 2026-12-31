@@ -473,15 +473,18 @@ pub fn list(config: &Path, host: &Host) -> Vec<EngineView> {
                 .as_ref()
                 .filter(|f| headless_switch(e.id, &f.path).is_some())
                 .and_then(|f| build::creality_version(&f.path));
-            let version = checked
-                .and_then(|c| c.health.version.clone())
-                .or(inside)
-                .or_else(|| tag.and_then(install::parse_version))
-                .or_else(|| {
-                    found
-                        .as_ref()
-                        .and_then(|f| detect::version_in_path(&f.path))
-                });
+            // Files beat a stale start-check (8.0 used to cache "7.3" from a
+            // truncated Creality_Print V7.3. fragment). Take the higher.
+            let version = build::higher_version(
+                checked.and_then(|c| c.health.version.clone()),
+                inside,
+            )
+            .or_else(|| tag.and_then(install::parse_version))
+            .or_else(|| {
+                found
+                    .as_ref()
+                    .and_then(|f| detect::version_in_path(&f.path))
+            });
             let custom_path = set.custom.get(&e.id).cloned();
             EngineView {
                 id: e.id,

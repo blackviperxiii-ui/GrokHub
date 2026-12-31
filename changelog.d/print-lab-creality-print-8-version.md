@@ -1,0 +1,1 @@
+- Print Lab: Settings shows the real Creality Print 8.0 build (not a stale "7.3") from the installed exe/DLL.

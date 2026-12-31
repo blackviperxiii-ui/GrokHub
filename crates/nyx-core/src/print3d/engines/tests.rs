@@ -752,10 +752,47 @@ fn creality_print_8_is_recognised_from_build_stamp_and_appimage_name() {
     assert_eq!(why(&lone), None);
     assert_eq!(build::creality_version(&lone).as_deref(), Some("8.0.0.7738"));
 
+    // A truncated "7.3" early in a large file must not stop the scan before
+    // the real build stamp a few megabytes later.
+    let late = t.file("mine/late/CrealityPrint");
+    let mut gap = vec![0u8; 4 * 1024 * 1024 - 8];
+    gap.extend_from_slice(b"\0Creality_Print V7.3.\0");
+    gap.extend_from_slice(b"\0No CLI command was specified\0");
+    gap.resize(gap.len() + 4 * 1024 * 1024, 0);
+    gap.extend_from_slice(b"\08.0.0.7738\0");
+    fs::write(&late, gap).unwrap();
+    assert_eq!(why(&late), None);
+    assert_eq!(build::creality_version(&late).as_deref(), Some("8.0.0.7738"));
+
     let image = t.0.join("CrealityPrint-V8.0.0.7738-x86_64-Release.AppImage");
     fs::write(&image, b"\x7fELF\0\0\0\0AI\x02").unwrap();
     assert_eq!(why(&image), None);
     assert_eq!(build::creality_version(&image).as_deref(), Some("8.0.0.7738"));
+}
+
+#[test]
+fn a_creality_print_8_folder_shows_the_real_build_not_7_3() {
+    let t = Tmp::new("creality-8-folder");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let exe = t.file("apps/Creality/Creality Print 8.0/CrealityPrint.exe");
+    let library = exe.with_file_name("CrealityPrint_Slicer.dll");
+
+    // Windows layout: folder says 8.0, the DLL still has the stale V7.3.
+    // fragment, and the launcher holds the real build stamp.
+    fs::write(
+        &library,
+        b"\0Creality_Print V7.3.\0\0No CLI command was specified\0",
+    )
+    .unwrap();
+    fs::write(&exe, b"\0MZ\0\08.0.0.7738\0").unwrap();
+
+    let why = unavailable(&config, &host, CrealityPrint);
+    assert_eq!(why, None);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!(v.path.as_deref(), Some(exe.as_path()));
+    assert_eq!(v.version.as_deref(), Some("8.0.0.7738"));
+    assert_eq!(v.refusal, None);
+    assert_eq!(build::creality_version(&exe).as_deref(), Some("8.0.0.7738"));
 }
 
 #[test]
