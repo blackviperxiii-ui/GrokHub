@@ -2955,8 +2955,9 @@ async fn quick_chips(
     .await
 }
 
-/// A tap (`picked`) or a hide on a chip of the row `surface` last showed.
-/// Teaches the ranker and the habits; the page acts on the tap itself.
+/// A tap (`picked`) or a hide on a chip of the row `surface` last showed. A
+/// tap teaches the ranker and the habits, and the page acts on it itself; a
+/// hide is "not now" ([`chips::settle_hidden_chip`] undoes it or makes it final).
 #[tauri::command]
 async fn chip_outcome(
     app: AppHandle,
@@ -4684,6 +4685,14 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "clock")?,
             true,
         ))?),
+        "settle_hidden_chip" => out(block_on(chips::settle_hidden_chip_from(
+            app.clone(),
+            arg(args, "surface")?,
+            arg(args, "id")?,
+            arg(args, "answer")?,
+            arg(args, "clock")?,
+            true,
+        ))?),
         "get_behavior" => out(commands::privacy::get_behavior(state)),
         "get_privacy" => out(block_on(commands::privacy::get_privacy(state))?),
         "get_background" => out(block_on(commands::privacy::get_background(state))?),
@@ -5878,6 +5887,7 @@ pub fn run() {
             onboard_identity,
             quick_chips,
             chip_outcome,
+            chips::settle_hidden_chip,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,

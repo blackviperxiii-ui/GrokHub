@@ -8,6 +8,7 @@ import stylesCss from "./styles.css?raw";
 const api = vi.hoisted(() => ({
   quickChips: vi.fn<(surface: string, id?: string, draft?: string) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
+  settleHiddenChip: vi.fn<(surface: string, id: string, answer: string) => Promise<boolean>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -31,6 +32,7 @@ import {
   useChipRow,
   type StripChip,
 } from "./Chips";
+import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 
 const chip = (id: string, label: string, over: Partial<QuickChip> = {}): QuickChip => ({
   id,
@@ -62,11 +64,15 @@ describe("chipSlotOf", () => {
 });
 
 describe("chipTip", () => {
-  it("says why the chip is here, else what it sends, and its key", () => {
-    expect(chipTip(chip("a", "Plan", { hint: "You often start here" }), 0)).toBe(
-      "Why this? You often start here  (Alt+1)",
-    );
-    expect(chipTip(chip("b", "Plan my day"), 1)).toBe("Plan my day  (Alt+2)");
+  it("says why the chip is here, else what it sends, and the row adds the first three keys", () => {
+    expect(chipTip(chip("a", "Plan", { hint: "You often start here" }))).toBe("Why this? You often start here");
+    expect(chipTip(chip("b", "Plan my day"))).toBe("Plan my day");
+    const chips = engineStripChips(["One", "Two", "Three", "Four"].map((label) => chip(label, label)));
+    const { rerender } = render(<QuickChips chips={chips} onTap={vi.fn()} />);
+    const tips = () => screen.getAllByRole("button").map((b) => b.title);
+    expect(tips()).toEqual(["One  (Alt+1)", "Two  (Alt+2)", "Three  (Alt+3)", "Four"]);
+    rerender(<QuickChips chips={chips} keys={false} onTap={vi.fn()} />);
+    expect(tips()).toEqual(["One", "Two", "Three", "Four"]);
   });
 });
 
@@ -86,7 +92,7 @@ describe("QuickChips", () => {
     expect(screen.getByRole("button", { name: "One" })).toHaveClass("quick-chip", "primary");
     expect(screen.getByRole("button", { name: "Four" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Two" }));
-    expect(onTap).toHaveBeenCalledWith(chips[1]);
+    expect(onTap).toHaveBeenCalledWith(chips[1], { insert: false, byKey: false });
     await userEvent.click(screen.getByRole("button", { name: "Hide Three" }));
     expect(onHide).toHaveBeenCalledWith(chips[2]);
     rerender(<QuickChips chips={[]} reserve onTap={onTap} onHide={onHide} />);
@@ -95,8 +101,6 @@ describe("QuickChips", () => {
   });
 
   it("routes × on anticipate chips through onHide like any other chip", async () => {
-    // Shell chip_outcome treats anticipate:* × as rating-neutral; the strip
-    // still uses the same onHide path.
     const onHide = vi.fn();
     const chips = engineStripChips([
       chip("anticipate:loop:pack", "Pack for the trip"),
@@ -281,7 +285,7 @@ describe("QuickChips", () => {
     expect(onTap).not.toHaveBeenCalled();
     rerender(<QuickChips chips={chips} onTap={onTap} onHide={vi.fn()} />);
     fireEvent.keyDown(window, { code: "Digit2", altKey: true });
-    expect(onTap).toHaveBeenCalledWith(chips[1]);
+    expect(onTap).toHaveBeenCalledWith(chips[1], { insert: false, byKey: true });
   });
 
   it("Alt+N leaves a window over the page alone, such as a game's note", () => {
@@ -320,6 +324,20 @@ describe("QuickChips", () => {
     expect(first).toHaveFocus();
   });
 
+  it("a page's strip wraps, so it is never cut to a peek of the next chip", () => {
+    const widths = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(200);
+    const ends = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(150);
+    try {
+      const chips = engineStripChips([chip("a", "One"), chip("b", "Two"), chip("c", "Three")]);
+      const { container } = render(<QuickChips chips={chips} onTap={vi.fn()} />);
+      expect(container.querySelector<HTMLElement>(".quick-chips-items")!.style.maxWidth).toBe("");
+      expect(stylesCss).toMatch(/\.quick-chips-items\s*\{[^}]*flex-wrap:\s*wrap/s);
+    } finally {
+      widths.mockRestore();
+      ends.mockRestore();
+    }
+  });
+
   it("keeps Alt slots at the first three chips", () => {
     expect(CHIP_ROW_MAX).toBe(3);
   });
@@ -328,6 +346,8 @@ describe("QuickChips", () => {
 function Harness({ draft = "", busy = false }: { draft?: string; busy?: boolean }) {
   const row = useChipRow({ surface: "composer", conversationId: "shell-1", draft, busy });
   return (
+    <>
+    <HiddenChipNote row={row} place="composer" />
     <QuickChips
       chips={engineStripChips(row.chips)}
       onHold={row.hold}
@@ -340,6 +360,7 @@ function Harness({ draft = "", busy = false }: { draft?: string; busy?: boolean 
         if (chip) row.hide(chip);
       }}
     />
+    </>
   );
 }
 
@@ -347,6 +368,126 @@ describe("useChipRow", () => {
   beforeEach(() => {
     api.quickChips.mockReset().mockResolvedValue([chip("a", "One"), chip("b", "Two")]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
+  });
+
+  const labels = () =>
+    screen
+      .queryAllByRole("button")
+      .filter((b) => b.classList.contains("quick-chip"))
+      .map((b) => b.textContent);
+  const note = () => screen.queryByRole("group", { name: "Hidden suggestion" });
+
+  it("Undo puts a hidden chip back in its place, even when the next row left it out", async () => {
+    const [one, two, three] = [chip("a", "One"), chip("b", "Two"), chip("c", "Three")];
+    api.quickChips.mockResolvedValue([one, two]);
+    render(<Harness />);
+    expect(await screen.findByRole("button", { name: "One" })).toBeVisible();
+    expect(note()).toBeNull();
+    api.quickChips.mockResolvedValue([two, three]);
+    await userEvent.click(screen.getByRole("button", { name: "Hide One" }));
+    // Hold keeps the optimistic gap until the pointer leaves (beta).
+    expect(labels()).toEqual(["Two"]);
+    await userEvent.unhover(screen.getByRole("button", { name: "Two" }));
+    await userEvent.hover(document.body);
+    await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+    expect(screen.getByRole("status")).toHaveTextContent("Chip hidden");
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(labels()).toEqual(["One", "Two"]);
+    expect(note()).toBeNull();
+    expect(api.settleHiddenChip.mock.calls).toEqual([["composer", "a", "undo"]]);
+    // It is a chip like any other: a tap teaches, and it can be hidden again.
+    await userEvent.click(screen.getByRole("button", { name: "Hide One" }));
+    expect(labels()).not.toContain("One");
+    expect(note()).not.toBeNull();
+  });
+
+  it("an undone chip leaves with its context: a game session, or a draft typed and cleared", async () => {
+    const [one, two, three] = [chip("a", "One"), chip("b", "Two"), chip("c", "Three")];
+    const undoOne = async () => {
+      api.quickChips.mockResolvedValue([one, two]);
+      const view = render(<Harness />);
+      const hideOne = await screen.findByRole("button", { name: "Hide One" });
+      api.quickChips.mockResolvedValue([two, three]);
+      await userEvent.click(hideOne);
+      // Let the shell's next row land once the pointer leaves (beta hold).
+      await userEvent.unhover(screen.getByRole("button", { name: "Two" }));
+      await userEvent.hover(document.body);
+      await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+      await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+      expect(labels()).toEqual(["One", "Two"]);
+      return view;
+    };
+    const game = await undoOne();
+    act(() => session.heard.forEach((fn) => fn()));
+    await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+    game.unmount();
+
+    const typed = await undoOne();
+    typed.rerender(<Harness draft="hello" />);
+    typed.rerender(<Harness draft="" />);
+    await vi.waitFor(() => expect(labels()).toEqual(["Two", "Three"]));
+  });
+
+  it("Undo waits for the hide it takes back", async () => {
+    let hid = (_: boolean) => {};
+    api.chipOutcome.mockReturnValue(new Promise((r) => (hid = r)));
+    render(<Harness />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide One" }));
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(labels()).toEqual(["One", "Two"]);
+    expect(api.settleHiddenChip).not.toHaveBeenCalled();
+    await act(async () => hid(true));
+    expect(api.settleHiddenChip.mock.calls).toEqual([["composer", "a", "undo"]]);
+    expect(labels()).toEqual(["One", "Two"]);
+  });
+
+  it("an Undo the shell refuses shows the shell's row, not a chip that is still hidden", async () => {
+    render(<Harness />);
+    const hideOne = await screen.findByRole("button", { name: "Hide One" });
+    api.quickChips.mockResolvedValue([chip("b", "Two")]);
+    api.settleHiddenChip.mockResolvedValue(false);
+    await userEvent.click(hideOne);
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await vi.waitFor(() => expect(labels()).toEqual(["Two"]));
+  });
+
+  it("Don't suggest again mutes the chip, and only when asked", async () => {
+    render(<Harness />);
+    api.quickChips.mockResolvedValueOnce([chip("a", "One"), chip("b", "Two")]);
+    const hideOne = await screen.findByRole("button", { name: "Hide One" });
+    api.quickChips.mockResolvedValue([chip("b", "Two")]);
+    await userEvent.click(hideOne);
+    expect(api.settleHiddenChip).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Don't suggest again" }));
+    expect(api.settleHiddenChip.mock.calls).toEqual([["composer", "a", "mute"]]);
+    expect(note()).toBeNull();
+    expect(labels()).toEqual(["Two"]);
+  });
+
+  it("the note leaves after ten seconds, not while the pointer or the focus is on it", async () => {
+    render(<Harness />);
+    const hideOne = await screen.findByRole("button", { name: "Hide One" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(hideOne);
+      const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+      await pass(9_999);
+      expect(note()).not.toBeNull();
+      fireEvent.pointerEnter(note()!);
+      await pass(60_000);
+      expect(note()).not.toBeNull();
+      act(() => screen.getByRole("button", { name: "Undo" }).focus());
+      fireEvent.pointerLeave(note()!);
+      await pass(60_000);
+      expect(note()).not.toBeNull();
+      act(() => screen.getByRole("button", { name: "Undo" }).blur());
+      await pass(10_000);
+      expect(note()).toBeNull();
+      expect(api.settleHiddenChip).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("asks once typing settles, and a tap or a hide teaches and asks again", async () => {
@@ -391,7 +532,7 @@ describe("useChipRow", () => {
     screen
       .queryAllByRole("button")
       .map((b) => b.textContent)
-      .filter((t) => t !== "×");
+      .filter((t) => t !== "×" && t !== "Undo" && t !== "Don't suggest again");
 
   it("holds still under the pointer, then takes the new row once it leaves", async () => {
     render(<Harness />);

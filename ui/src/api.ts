@@ -459,8 +459,8 @@ export function quickChips(
   });
 }
 
-/** A tap (`picked`) or a hide on a chip of that row; it teaches the ranker.
- * The page acts on the tap itself. */
+/** A tap (`picked`) or a hide on a chip of that row. A tap teaches the ranker
+ * and the page acts on it itself; a hide is "not now", for a few hours. */
 export function chipOutcome(
   surface: ChipSurface,
   id: string,
@@ -472,6 +472,14 @@ export function chipOutcome(
     picked,
     clock: wallClock(),
   });
+}
+
+/** Put a chip just hidden back, or never suggest it again. */
+export type HiddenChipAnswer = "undo" | "mute";
+
+/** The answer for the chip `surface` just hid; false when it isn't that one. */
+export function settleHiddenChip(surface: ChipSurface, id: string, answer: HiddenChipAnswer): Promise<boolean> {
+  return invoke<boolean>("settle_hidden_chip", { surface, id, answer, clock: wallClock() });
 }
 
 /** One answer on a question card; the label is what gets sent. */
@@ -6060,6 +6068,8 @@ export interface Behavior {
   composerGlow: boolean;
   /** A few next steps to tap under the chat header, on Home and after replies. */
   suggestions: boolean;
+  /** A tap on a reply's own suggestion sends it; off, it goes in the box first. */
+  sendReplyChips: boolean;
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
   quietEnd: string;

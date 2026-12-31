@@ -6,7 +6,8 @@ export type SettingToast = (kind: NoticeKind, text: string, action?: NoticeActio
 
 /**
  * Shared Settings save helper: emits a named toast through the existing toast stack
- * on success and surfaces an inline error message on failure.
+ * on success and surfaces an inline error message on failure. A null label saves
+ * without a toast, for a control that already shows its new state.
  */
 export function useSettingSave<S extends string = string>(onToast?: SettingToast) {
   const [error, setError] = useState<string | null>(null);
@@ -30,12 +31,12 @@ export function useSettingSave<S extends string = string>(onToast?: SettingToast
   );
 
   const runSave = useCallback(
-    async <T,>(label: string, work: () => Promise<T>, scope?: S): Promise<T | undefined> => {
+    async <T,>(label: string | null, work: () => Promise<T>, scope?: S): Promise<T | undefined> => {
       try {
         const result = await work();
         setError(null);
         setErrorScope(undefined);
-        notifySaved(label);
+        if (label !== null) notifySaved(label);
         return result;
       } catch (err) {
         setError(errorText(err));

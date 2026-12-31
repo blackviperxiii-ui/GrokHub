@@ -1,8 +1,7 @@
 import type { StripChip } from "../../Chips";
+import { CHIP_ROW_MAX, type ChipTap } from "./chipKeys";
 
-/** Alt+1..3 still map to the first three chips; the strip may show more. */
-export const CHIP_ROW_MAX = 3;
-export const HIDE_TIP = "Hide this suggestion";
+export const HIDE_TIP = "Not now: hide this suggestion for a few hours";
 
 /** How the composer shows one chip. */
 export type ComposerChipView = {
@@ -11,9 +10,12 @@ export type ComposerChipView = {
   width?: number | null;
   /** The label is cut off, so the tip carries it in full. */
   cut?: boolean;
+  /** Tab stops here; the arrows reach the others. */
+  tabStop: boolean;
 };
 
-/** One chip and its ×, the same on every surface. `view` is the composer's. */
+/** One chip and its ×, the same on every surface. `view` is the composer's:
+ * there the arrows go chip to chip, so Delete does what × does. */
 export function ChipItem({
   chip,
   slot,
@@ -23,15 +25,17 @@ export function ChipItem({
   onHide,
 }: {
   chip: StripChip;
-  slot: number;
+  /** Its place in the row, or null where Alt+N does not reach it. */
+  slot: number | null;
   busy: boolean;
   view?: ComposerChipView;
-  onTap: (chip: StripChip) => void;
-  /** `byKey`: Enter or Space pressed the ×, not a pointer. */
+  onTap: (chip: StripChip, tap: ChipTap) => void;
+  /** `byKey`: a key hid it, not a pointer. */
   onHide?: (chip: StripChip, byKey: boolean) => void;
 }) {
-  const hideable = chip.hideable !== false && Boolean(onHide);
-  const tip = chip.title ?? (slot < CHIP_ROW_MAX ? `${chip.label}  (Alt+${slot + 1})` : chip.label);
+  const hide = chip.hideable === false ? undefined : onHide;
+  const why = chip.title ?? chip.label;
+  const tip = slot !== null && slot < CHIP_ROW_MAX ? `${why}  (Alt+${slot + 1})` : why;
   return (
     <span
       className="quick-chip-item"
@@ -44,17 +48,30 @@ export function ChipItem({
         className={chip.quiet ? "quick-chip quiet" : chip.primary ? "quick-chip primary" : "quick-chip"}
         title={view?.cut && !tip.includes(chip.label) ? `${chip.label}. ${tip}` : tip}
         disabled={busy}
-        onClick={() => onTap(chip)}
+        tabIndex={view && (view.tabStop ? 0 : -1)}
+        aria-keyshortcuts={view && hide ? "Delete" : undefined}
+        onClick={(event) => onTap(chip, { insert: event.shiftKey || event.altKey, byKey: event.detail === 0 })}
+        onKeyDown={
+          view && hide
+            ? (event) => {
+                if (event.key !== "Delete" && event.key !== "Backspace") return;
+                event.preventDefault();
+                hide(chip, true);
+              }
+            : undefined
+        }
       >
         {view ? <span className="quick-chip-label">{chip.label}</span> : chip.label}
       </button>
-      {hideable && (
+      {hide && (
         <button
           type="button"
           className="quick-chip-hide"
           aria-label={`Hide ${chip.label}`}
           title={HIDE_TIP}
-          onClick={(event) => onHide?.(chip, event.detail === 0)}
+          // While a reply keeps the chip off, its × is the stop.
+          tabIndex={view && (view.tabStop && busy ? 0 : -1)}
+          onClick={(event) => hide(chip, event.detail === 0)}
         >
           ×
         </button>

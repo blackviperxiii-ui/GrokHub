@@ -50,6 +50,7 @@ const api = vi.hoisted(() => ({
         autocomplete: false,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -88,6 +89,7 @@ const api = vi.hoisted(() => ({
   revealSaved: vi.fn(),
   quickChips: vi.fn<(surface: string, id?: string, draft?: string, mode?: SessionMode) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
+  settleHiddenChip: vi.fn<(surface: string, id: string, answer: string) => Promise<boolean>>(),
   codeSessionPlan: vi.fn<(id: string) => Promise<string | null>>(),
   decisionInbox: vi.fn(() => Promise.resolve([])),
   answerInbox: vi.fn(() => Promise.resolve("answered")),
@@ -189,6 +191,7 @@ vi.mock("./api", () => ({
   revealSaved: api.revealSaved,
   quickChips: api.quickChips,
   chipOutcome: api.chipOutcome,
+  settleHiddenChip: api.settleHiddenChip,
   decisionInbox: api.decisionInbox,
   answerInbox: api.answerInbox,
   replyPick: api.replyPick,
@@ -383,6 +386,22 @@ function localAi(state: string, on: boolean): LocalAiView {
   } as unknown as LocalAiView;
 }
 
+/** Settings → Behavior → Send reply suggestions on click. */
+function sendReplyChips(on: boolean) {
+  api.getBehavior.mockResolvedValue({
+    closeToTray: true,
+    behavior: {
+      autocomplete: false,
+      composerGlow: false,
+      suggestions: true,
+      sendReplyChips: on,
+      quietStart: "",
+      quietEnd: "",
+      lane: "coding",
+    },
+  });
+}
+
 describe("Chat", () => {
   beforeEach(() => {
     // Stream text batches per animation frame; run the frame sync so existing
@@ -430,6 +449,7 @@ describe("Chat", () => {
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getBehavior.mockReset().mockResolvedValue({
       closeToTray: true,
@@ -437,6 +457,7 @@ describe("Chat", () => {
         autocomplete: false,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -481,6 +502,7 @@ describe("Chat", () => {
         autocomplete: true,
         composerGlow: false,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -518,6 +540,7 @@ describe("Chat", () => {
         autocomplete: false,
         composerGlow: true,
         suggestions: true,
+        sendReplyChips: false,
         quietStart: "",
         quietEnd: "",
         lane: "coding",
@@ -2096,12 +2119,13 @@ describe("Chat", () => {
     expect(onOpenView).toHaveBeenCalledWith("objectives");
   });
 
-  it("a reply's follow-ups join the composer's chips, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the composer's chips, and with sending on a tap sends one in its reply's mode", async () => {
+    sendReplyChips(true);
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
     emit(id, { kind: "text", text: "TypeError in parse_row." });
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
     api.quickChips.mockResolvedValue([
       chip("reply-0", "Fix the cause", "Fix the root cause in parse_row.", { mode: "plan" }),
       chip("reply-1", "Add a test", "Add a test for parse_row."),
@@ -2111,7 +2135,7 @@ describe("Chat", () => {
     emit(id, { kind: "suggestions", items: [] });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(api.quickChips).toHaveBeenLastCalledWith("composer", id, "", undefined);
     const taps = () =>
       within(row)
@@ -2131,8 +2155,71 @@ describe("Chat", () => {
       expect(api.sendChat).toHaveBeenLastCalledWith(id, "Fix the root cause in parse_row.", "plan"),
     );
     expect(screen.getByText("Fix the root cause in parse_row.")).toHaveAttribute("data-role", "user");
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
     finish();
+  });
+
+  it("a reply's own suggestion goes in the box to edit first, and still plans", async () => {
+    api.quickChips.mockResolvedValue([
+      chip("reply-0", "Add a test", "Add a test for parse_row."),
+      chip("reply-1", "Fix the cause", "Fix the root cause.", { mode: "plan" }),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    await userEvent.click(await screen.findByRole("button", { name: "Add a test" }));
+    expect(box).toHaveValue("Add a test for parse_row.");
+    await waitFor(() => expect(box).toHaveFocus());
+    await waitFor(() => expect(box.selectionStart).toBe("Add a test for parse_row.".length));
+    expect(api.chipOutcome).toHaveBeenCalledWith("composer", "reply-0", true);
+    expect(api.sendChat).not.toHaveBeenCalled();
+    await userEvent.clear(box);
+    await userEvent.click(await screen.findByRole("button", { name: "Fix the cause" }));
+    expect(box).toHaveValue("/plan Fix the root cause.");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("a starter sends on a click, and Shift+click or Alt+click never does, whatever the setting", async () => {
+    sendReplyChips(true);
+    api.sendChat.mockResolvedValue("end_turn");
+    api.quickChips.mockResolvedValue([
+      chip("seed-1", "Find a duo", "Find a duo."),
+      chip("reply-0", "Add a test", "Add a test."),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    fireEvent.click(await screen.findByRole("button", { name: "Add a test" }), { shiftKey: true, detail: 1 });
+    expect(box).toHaveValue("Add a test.");
+    await userEvent.clear(box);
+    fireEvent.click(await screen.findByRole("button", { name: "Find a duo" }), { altKey: true, detail: 1 });
+    expect(box).toHaveValue("Find a duo.");
+    expect(api.sendChat).not.toHaveBeenCalled();
+    await userEvent.clear(box);
+    await userEvent.click(await screen.findByRole("button", { name: "Find a duo" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0][1]).toBe("Find a duo.");
+    expect(box).toHaveValue("");
+  });
+
+  it("× offers Undo above the box, one Shift+Tab away, and Undo goes back to typing", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    (await screen.findByRole("button", { name: "Explain it" })).focus();
+    api.quickChips.mockResolvedValue([]);
+    await userEvent.keyboard("{Delete}");
+    expect(box).toHaveFocus();
+    const note = screen.getByRole("group", { name: "Hidden suggestion" });
+    expect(note).toHaveTextContent("Chip hidden");
+    expect(note.closest("form.composer")).not.toBeNull();
+    await userEvent.tab({ shift: true });
+    expect(within(note).getByRole("button", { name: "Don't suggest again" })).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    expect(within(note).getByRole("button", { name: "Undo" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(box).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Explain it" })).toBeVisible();
+    await waitFor(() => expect(api.settleHiddenChip.mock.calls).toEqual([["composer", "pred-1", "undo"]]));
+    expect(api.sendChat).not.toHaveBeenCalled();
   });
 
   it("a chip adds to what is typed, Go opens its page, and × hides one", async () => {
@@ -2142,7 +2229,7 @@ describe("Chat", () => {
       { ...chip("nav-1", "Automations", "__nav:night"), action: "go", view: "automations" },
     ]);
     render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     await userEvent.type(screen.getByLabelText("Message"), "half typed");
     await userEvent.click(within(row).getByRole("button", { name: "Explain it" }));
     expect(screen.getByLabelText("Message")).toHaveValue("half typed Explain the error.");
@@ -2162,7 +2249,7 @@ describe("Chat", () => {
     ]);
     api.companionSetNote.mockResolvedValue("beat Megaera next");
     render(<Chat onOpenSettings={() => {}} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     await userEvent.click(within(row).getByRole("button", { name: "Note for Hades" }));
     const dialog = await screen.findByRole("dialog", { name: "Note for Hades" });
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "game:note:7", true);
@@ -2198,7 +2285,7 @@ describe("Chat", () => {
       { ...chip("nav-1", "Automations", "__nav:night"), action: "go", view: "automations" },
     ]);
     render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
-    await screen.findByRole("group", { name: "Suggestions" });
+    await screen.findByRole("toolbar", { name: "Suggestions" });
     fireEvent.keyDown(window, { key: "™", code: "Digit2", altKey: true });
     expect(onOpenView).toHaveBeenCalledWith("automations");
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "nav-1", true);
@@ -2207,7 +2294,7 @@ describe("Chat", () => {
   it("the chips sit in the composer between its side buttons, once, with no strip left on top", async () => {
     api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
     const { container } = render(<Chat onOpenSettings={() => {}} />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(container.querySelectorAll(".quick-chips")).toHaveLength(1);
     expect(container.querySelector(".chat > .quick-chips")).toBeNull();
     expect(row.closest("form.composer")).not.toBeNull();
@@ -2237,7 +2324,7 @@ describe("Chat", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Hide Explain it" }));
     expect(api.chipOutcome.mock.calls).toEqual([["composer", "pred-1", false]]);
     await userEvent.click(await screen.findByRole("button", { name: "Hide Add a test" }));
-    await waitFor(() => expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull());
     expect(api.sendChat).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Message")).toHaveValue("my draft");
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
@@ -2247,7 +2334,7 @@ describe("Chat", () => {
     api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await screen.findByRole("group", { name: "Suggestions" });
+    await screen.findByRole("toolbar", { name: "Suggestions" });
     await startTurn("the build failed");
     expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Explain it" })).toBeNull();
@@ -2270,7 +2357,7 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
     expect(screen.getByText("There are 12 files.")).toBeVisible();
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(screen.queryByRole("toolbar", { name: "Suggestions" })).toBeNull();
   });
 
   it("/scratch opens a scratch chat that says it reads and saves no memory", async () => {
@@ -2982,7 +3069,7 @@ describe("Chat", () => {
     api.sendChat.mockResolvedValue("end_turn");
     api.quickChips.mockResolvedValue([chip("start", "Start here", "Start here")]);
     render(<Chat onOpenSettings={() => {}} remote />);
-    const row = await screen.findByRole("group", { name: "Suggestions" });
+    const row = await screen.findByRole("toolbar", { name: "Suggestions" });
     expect(within(row).getByRole("button", { name: "Start here" })).toBeVisible();
     // The computer refuses chips for a chat this browser has not sent in.
     expect(api.quickChips.mock.calls.map(([surface, id]) => [surface, id])).toEqual([["composer", undefined]]);
@@ -4757,6 +4844,7 @@ describe("Chat steering", () => {
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.cancelChat.mockReset().mockResolvedValue();
     // The reply turns words away unless a test says it takes them, as one
@@ -5140,7 +5228,7 @@ describe("Chat steering", () => {
         : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
     );
     const labels = async () =>
-      within(await screen.findByRole("group", { name: "Suggestions" }))
+      within(await screen.findByRole("toolbar", { name: "Suggestions" }))
         .getAllByRole("button")
         .filter((b) => !b.getAttribute("aria-label")?.startsWith("Hide"))
         .map((b) => b.textContent);
@@ -5168,7 +5256,7 @@ describe("Chat steering", () => {
         : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
     );
     render(<Chat onOpenSettings={() => {}} />);
-    const group = await screen.findByRole("group", { name: "Suggestions" });
+    const group = await screen.findByRole("toolbar", { name: "Suggestions" });
     await waitFor(() => expect(within(group).getByRole("button", { name: "Run the tests" })).toBeInTheDocument());
     expect(api.quickChips.mock.calls.some(([surface]) => surface === "code")).toBe(true);
     projectGet.mockResolvedValue(null);
@@ -5294,6 +5382,7 @@ describe("Chat activity density", () => {
     api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.handler = null;
     localStorage.clear();
   });
