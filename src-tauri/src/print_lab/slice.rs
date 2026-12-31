@@ -318,7 +318,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
     };
     let registry = ProfileRegistry::load(&config)?;
     let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
-    session::calibrated_tune(
+    let recall = session::calibrated_tune(
         &mut preset,
         Tuning {
             purpose: request.purpose,
@@ -369,7 +369,10 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
-    let has_measured_pa = advance.iter().any(Option::is_some);
+    let has_measured_pa = recall.measured_pa
+        || selected
+            .iter()
+            .any(|f| f.pressure_advance.is_some());
     nyx_core::print3d::ai_review::validate_final_overrides(
         engine,
         &capabilities,
