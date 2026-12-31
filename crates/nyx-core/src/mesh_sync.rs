@@ -33,11 +33,12 @@ use serde::{Deserialize, Serialize};
 use crate::amr::{AmrError, AmrStore};
 use crate::hub_sync::{
     AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, CausalOrder, ChatSyncMessage,
-    ChatSyncRecord, CollectionSyncRecord, EditableItemRecord, SkillSyncRecord, SyncCaps,
-    SyncConflictCopy, SyncHlc, SyncPrefEntry, VersionVector,
+    ChatSyncRecord, CollectionSyncRecord, EditableItemRecord, ResetRequired, SkillSyncRecord,
+    SyncCaps, SyncConflictCopy, SyncHlc, SyncLogIds, SyncPrefEntry, VersionVector,
 };
-use crate::mesh_chat::{self, ParsedChat};
+use crate::mesh_chat::{self, ChatApplyOutcome, ParsedChat};
 use crate::mesh_collections;
+use crate::sync_recovery::{self, RecoveryPhase};
 
 /// Legacy item-log file (migrated to SQLite on first open).
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
@@ -75,15 +76,56 @@ pub struct SyncCursor {
     pub items: u64,
 }
 
-/// One device's view of one peer: how far it has pulled the peer's logs and
-/// how far the peer has received its own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// One device's view of one peer: how far it has pulled the peer's logs,
+/// how far the peer has received its own, and the last-seen `logId` generation
+/// UUIDs for each direction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerCursors {
     #[serde(default)]
     pub pulled: SyncCursor,
     #[serde(default)]
     pub pushed: SyncCursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_items_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_items_log_id: Option<String>,
+    /// True once a peer responded without `logId` fields (legacy build).
+    #[serde(default)]
+    pub legacy_peer: bool,
+    /// True while a staged snapshot sync from cursor 0 is still paging.
+    #[serde(default)]
+    pub snapshot_in_progress: bool,
+}
+
+/// Current local cursor and generation UUID for both sync logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLogState {
+    pub amr_cursor: u64,
+    pub amr_log_id: String,
+    pub items_cursor: u64,
+    pub items_log_id: String,
+}
+
+/// Read this device's current AMR + item log cursors and generation UUIDs.
+pub fn local_log_state(store: &AmrStore, config_dir: &Path) -> Result<LocalLogState, MeshError> {
+    let (amr_cursor, amr_log_id) = store.sync_cursor_and_log_id().map_err(amr_err)?;
+    let log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+    Ok(LocalLogState {
+        amr_cursor,
+        amr_log_id,
+        items_cursor: log.cursor,
+        items_log_id: log.log_id,
+    })
+}
+
+/// Mint a fresh item-log generation UUID (forces peers into a snapshot reset).
+pub fn rotate_item_log_id(config_dir: &Path) -> Result<String, String> {
+    crate::mesh_item_log::rotate_item_log_id(config_dir)
 }
 
 /// One page of a device's changes after a [`SyncCursor`].
@@ -235,6 +277,9 @@ struct ItemMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemLog {
+    /// Persistent random UUID identifying this log generation (Sync 01).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    log_id: String,
     cursor: u64,
     items: BTreeMap<String, ItemMeta>,
     /// Highest store-level `syncResumeGeneration` already applied as a one-time
@@ -271,6 +316,7 @@ fn skills_dir(config_dir: &Path) -> PathBuf {
 
 fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
     crate::mesh_item_log::read_item_log(config_dir).map(|log| ItemLog {
+        log_id: log.log_id,
         cursor: log.cursor,
         items: log
             .items
@@ -301,6 +347,7 @@ fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
 
 fn write_item_log(config_dir: &Path, log: &ItemLog) -> Result<(), String> {
     let converted = crate::mesh_item_log::ItemLog {
+        log_id: log.log_id.clone(),
         cursor: log.cursor,
         items: log
             .items
@@ -814,8 +861,27 @@ fn refresh_items(
         }
     }
     if settings.categories.chats && !policy.chats_paused() {
-        for (id, chat) in parsed_chats {
+        for (id, mut chat) in parsed_chats {
             if crate::chat_sync_policy::chat_sync_allowed(&policy, &id) {
+                // Digests and outbound pages must match the wire form so
+                // secrets/paths never leave and peers do not re-pull forever.
+                let aliases =
+                    mesh_chat::repair_provable_partial_duplicates(&mut chat, config_dir);
+                if !aliases.is_empty() {
+                    let _ = mesh_chat::record_sync_aliases(config_dir, &id, &aliases);
+                }
+                let path = mesh_chat::session_path(config_dir, &id);
+                let wire_header = mesh_chat::export_wire_header(&chat, config_dir);
+                let (wire_messages, _deferred) =
+                    mesh_chat::exportable_wire_messages(&chat, &path, config_dir);
+                let max_wire_ts = wire_messages.iter().map(|m| m.ts_ms).max().unwrap_or(0);
+                chat.header = wire_header;
+                chat.messages = wire_messages;
+                chat.updated_ms = chat
+                    .header
+                    .created
+                    .max(chat.header.title_updated_ms)
+                    .max(max_wire_ts);
                 live.chats.insert(ItemKind::Chat.key(&id), chat);
             } else {
                 let _ = mesh_chat::remove_pending_for_session(config_dir, &id);
@@ -1282,6 +1348,38 @@ pub fn export_page_for(
     )
 }
 
+/// Like [`export_page_for`], but validates the requester's expected `logId`s and
+/// cursors against this device's current logs. On mismatch or cursor ahead of
+/// this device, returns [`MeshError::ResetRequired`].
+///
+/// `for_peer` and `caps` must be the same values [`export_page_for`] would get:
+/// echo suppression, held-by marks, expired-snapshot peer state, and
+/// personal-locations gating all key off them.
+pub fn export_page_with_expected(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    expected: Option<&SyncLogIds>,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_with_expected(
+        store,
+        config_dir,
+        since,
+        expected,
+        device_id,
+        now_ms,
+        max_bytes,
+        false,
+        for_peer,
+        caps,
+    )
+}
+
 /// A page for an older peer that sends no `maxBytes` (it reads at most 64 KiB
 /// and has no items cursor): [`LEGACY_PAGE_BYTES`], with the newest skill and
 /// pref changes first, so recent edits still reach it.
@@ -1463,6 +1561,7 @@ fn export_page_in(
         store,
         config_dir,
         since,
+        None,
         device_id,
         now_ms,
         max_bytes,
@@ -1489,6 +1588,7 @@ fn export_page_snapshot(
         store,
         config_dir,
         since,
+        None,
         device_id,
         now_ms,
         max_bytes,
@@ -1499,10 +1599,38 @@ fn export_page_snapshot(
     )
 }
 
+fn export_page_in_with_expected(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    expected: Option<&SyncLogIds>,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        expected,
+        device_id,
+        now_ms,
+        max_bytes,
+        newest_first,
+        for_peer,
+        caps,
+        true,
+    )
+}
+
 fn export_page_in_gated(
     store: &AmrStore,
     config_dir: &Path,
     since: SyncCursor,
+    expected: Option<&SyncLogIds>,
     device_id: &str,
     now_ms: u64,
     max_bytes: usize,
@@ -1512,16 +1640,53 @@ fn export_page_in_gated(
     check_expired: bool,
 ) -> Result<SyncPage, MeshError> {
     let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
+    // Run startup SQLite integrity checks once per process before first export.
+    let _ = crate::sqlite_wal::run_startup_sync_db_checks(config_dir, Some(store), now_ms);
+    let local = local_log_state(store, config_dir)?;
+    if let Some(exp) = expected {
+        let amr_mismatch = exp
+            .amr
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != local.amr_log_id)
+            || (exp.amr.as_deref().is_none_or(str::is_empty) && since.amr > 0)
+            || since.amr > local.amr_cursor;
+        let items_mismatch = exp
+            .items
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != local.items_log_id)
+            || (exp.items.as_deref().is_none_or(str::is_empty) && since.items > 0)
+            || since.items > local.items_cursor;
+        if amr_mismatch || items_mismatch {
+            let reason = match (amr_mismatch, items_mismatch) {
+                (true, true) => "both AMR and item sync logs reset or diverged",
+                (true, false) => "AMR sync log reset or cursor ahead of sender",
+                (false, true) => "item sync log reset or cursor ahead of sender",
+                (false, false) => unreachable!(),
+            };
+            return Err(MeshError::ResetRequired(ResetRequired {
+                reason: reason.to_string(),
+                amr_log_id: Some(local.amr_log_id),
+                items_log_id: Some(local.items_log_id),
+                reset_amr: amr_mismatch,
+                reset_items: items_mismatch,
+            }));
+        }
+    }
     let settings = crate::sync_settings::load_sync_settings(config_dir);
     let _local_node_id = crate::sync_clock::local_vv_node_id(config_dir, device_id);
-    if for_peer.is_some_and(|p| settings.paused_peers.contains(p)) {
+    if for_peer.is_some_and(|p| settings.paused_peers.contains(p))
+        || sync_recovery::is_outbound_paused(config_dir)
+    {
         return Ok(SyncPage {
             delta: AmrDelta {
                 version: crate::hub_sync::AMR_DELTA_VERSION,
-                source_device_id: device_id.to_string(),
+                source_device_id: device_id.trim().to_string(),
                 since_cursor: since.amr,
                 next_cursor: since.amr,
+                amr_log_id: Some(local.amr_log_id.clone()),
+                items_log_id: Some(local.items_log_id.clone()),
                 caps: Some(crate::app_json::local_sync_caps(config_dir)),
+                snapshot: false,
                 ..AmrDelta::default()
             },
             next: since,
@@ -1598,6 +1763,11 @@ fn export_page_in_gated(
             Err(e) => return Err(amr_err(e)),
         }
     };
+    delta.amr_log_id = Some(local.amr_log_id.clone());
+    delta.items_log_id = Some(local.items_log_id.clone());
+    if since.amr == 0 && since.items == 0 {
+        delta.snapshot = true;
+    }
     delta.caps = Some(crate::app_json::local_sync_caps(config_dir));
     let mut next = SyncCursor {
         amr: delta.next_cursor,
@@ -2650,28 +2820,39 @@ pub fn apply_page_from(
                 }
                 continue;
             }
-            let local = mesh_chat::parse_local_session(
-                &mesh_chat::session_path(config_dir, &rec.id),
-                &rec.id,
-                config_dir,
-            );
-            let (merged, changed) = mesh_chat::merge_chat(local, rec);
-            if changed {
-                if !crate::chat_sync_policy::chat_sync_allowed(&policy, &merged.header.id) {
-                    continue;
+            match mesh_chat::apply_remote_chat_locked(config_dir, rec, false)
+                .map_err(MeshError::Failed)?
+            {
+                ChatApplyOutcome::Deferred => {
+                    // Durably queued; cursor may safely advance and drain runs on turn close / startup.
                 }
-                mesh_chat::write_merged_session(config_dir, &merged).map_err(MeshError::Failed)?;
-                log_dirty |= bump_item(
-                    &mut log,
-                    &ckey,
-                    mesh_chat::header_digest(&merged.header),
-                    None,
-                );
-                for msg in &merged.messages {
-                    let mkey = chat_msg_key(&merged.header.id, &msg.id);
-                    log_dirty |= bump_item(&mut log, &mkey, mesh_chat::message_digest(msg), None);
+                ChatApplyOutcome::NoOp(_) => {}
+                ChatApplyOutcome::Deleted(_) => {
+                    // Deletion handled in the deleted branch above.
                 }
-                report.chats_applied += 1;
+                ChatApplyOutcome::Applied(merged, _aliases) => {
+                    if !crate::chat_sync_policy::chat_sync_allowed(&policy, &merged.header.id) {
+                        continue;
+                    }
+                    let wire_header = mesh_chat::export_wire_header(&merged, config_dir);
+                    log_dirty |= bump_item(
+                        &mut log,
+                        &ckey,
+                        mesh_chat::header_digest(&wire_header),
+                        None,
+                    );
+                    for msg in &merged.messages {
+                        let wire_msg = mesh_chat::export_wire_message(msg, config_dir);
+                        let mkey = chat_msg_key(&merged.header.id, &wire_msg.id);
+                        log_dirty |= bump_item(
+                            &mut log,
+                            &mkey,
+                            mesh_chat::message_digest(&wire_msg),
+                            None,
+                        );
+                    }
+                    report.chats_applied += 1;
+                }
             }
         }
         for rec in &delta.attachments {
@@ -3063,6 +3244,9 @@ pub enum MeshError {
     /// The peer has no encrypted sync for this device (not set up, or an
     /// older pairing); nothing is wrong on this side.
     Unavailable(String),
+    /// Peer's `logId` changed or our cursor is ahead of the peer's current log;
+    /// requester must transition to a staged snapshot sync from cursor 0.
+    ResetRequired(ResetRequired),
     /// Anything else, in words for the Devices page.
     Failed(String),
 }
@@ -3071,6 +3255,7 @@ impl std::fmt::Display for MeshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Locked(why) | Self::Unavailable(why) | Self::Failed(why) => f.write_str(why),
+            Self::ResetRequired(r) => write!(f, "sync reset required: {}", r.reason),
         }
     }
 }
@@ -3081,6 +3266,8 @@ pub struct PulledPage {
     pub delta: AmrDelta,
     pub next: SyncCursor,
     pub more: bool,
+    pub amr_log_id: Option<String>,
+    pub items_log_id: Option<String>,
 }
 
 /// One blob the receiver still needs, with an optional resume offset/bitmap.
@@ -3116,7 +3303,13 @@ pub struct PushReceipt {
 /// The wire to one peer. HTTP+E2EE in the app; direct calls in tests.
 pub trait PeerLink {
     /// The peer's changes after `since`, about `max_bytes` of JSON at most.
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError>;
+    /// `expected` carries the requester's last-seen `logId`s for the peer's logs.
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError>;
     /// Deliver one page of this device's changes; `Ok` once the peer merged it.
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError>;
     /// Peer id this link talks to, used for echo suppression.
@@ -3166,6 +3359,8 @@ pub struct SyncRun {
     pub applied: ApplyReport,
     /// Pages were left for the next run (see [`MAX_PAGES_PER_RUN`]).
     pub more_pending: bool,
+    /// True when a `logId` mismatch or cursor-ahead reset triggered a snapshot pull.
+    pub snapshot_reset: bool,
     /// True when sync was skipped because this peer is locally paused.
     pub paused: bool,
 }
@@ -3216,12 +3411,97 @@ pub fn sync_with_peer_opts(
     }
     let chunk_bytes =
         page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
+    let mut did_reset_pull = false;
     loop {
         if run.pages_pulled == MAX_PAGES_PER_RUN {
             run.more_pending = true;
             break;
         }
-        let page = link.pull(cursors.pulled, page_bytes)?;
+        let expected = if cursors.legacy_peer {
+            SyncLogIds::default()
+        } else {
+            SyncLogIds {
+                amr: cursors.pulled_amr_log_id.clone(),
+                items: cursors.pulled_items_log_id.clone(),
+            }
+        };
+        let page = match link.pull(cursors.pulled, &expected, page_bytes) {
+            Ok(p) => p,
+            Err(MeshError::ResetRequired(reset)) => {
+                if did_reset_pull {
+                    return Err(MeshError::Failed(format!(
+                        "Peer sync log reset repeatedly: {}",
+                        reset.reason
+                    )));
+                }
+                did_reset_pull = true;
+                run.snapshot_reset = true;
+                if reset.reset_amr {
+                    cursors.pulled.amr = 0;
+                }
+                if reset.reset_items {
+                    cursors.pulled.items = 0;
+                }
+                if reset.amr_log_id.is_some() {
+                    cursors.pulled_amr_log_id = reset.amr_log_id;
+                }
+                if reset.items_log_id.is_some() {
+                    cursors.pulled_items_log_id = reset.items_log_id;
+                }
+                cursors.legacy_peer = false;
+                cursors.snapshot_in_progress = true;
+                save(cursors, &ApplyReport::default());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let peer_amr = page
+            .amr_log_id
+            .clone()
+            .or_else(|| page.delta.amr_log_id.clone());
+        let peer_items = page
+            .items_log_id
+            .clone()
+            .or_else(|| page.delta.items_log_id.clone());
+        if peer_amr.is_none() && peer_items.is_none() {
+            cursors.legacy_peer = true;
+        } else {
+            let amr_changed = (peer_amr.is_some()
+                && cursors.pulled_amr_log_id.is_some()
+                && cursors.pulled_amr_log_id != peer_amr)
+                || (peer_amr.is_some()
+                    && cursors.pulled_amr_log_id.is_none()
+                    && cursors.pulled.amr > 0);
+            let items_changed = (peer_items.is_some()
+                && cursors.pulled_items_log_id.is_some()
+                && cursors.pulled_items_log_id != peer_items)
+                || (peer_items.is_some()
+                    && cursors.pulled_items_log_id.is_none()
+                    && cursors.pulled.items > 0);
+            if (amr_changed || items_changed) && !did_reset_pull {
+                did_reset_pull = true;
+                run.snapshot_reset = true;
+                if amr_changed {
+                    cursors.pulled.amr = 0;
+                }
+                if items_changed {
+                    cursors.pulled.items = 0;
+                }
+                cursors.pulled_amr_log_id = peer_amr;
+                cursors.pulled_items_log_id = peer_items;
+                cursors.legacy_peer = false;
+                cursors.snapshot_in_progress = true;
+                save(cursors, &ApplyReport::default());
+                continue;
+            }
+            if peer_amr.is_some() {
+                cursors.pulled_amr_log_id = peer_amr;
+            }
+            if peer_items.is_some() {
+                cursors.pulled_items_log_id = peer_items;
+            }
+            cursors.legacy_peer = false;
+        }
         let mut report = {
             // Peer data must not wake a local-write sync loop.
             let _remote = crate::sync_signal::remote_apply();
@@ -3244,10 +3524,22 @@ pub fn sync_with_peer_opts(
         } else {
             cursors.pulled = page.next;
         }
+        if !page.more {
+            cursors.snapshot_in_progress = false;
+        }
         save(cursors, &report);
         merge_report(&mut run.applied, report);
         if !page.more {
             break;
+        }
+    }
+    if !run.more_pending {
+        let rec_status = sync_recovery::load_recovery_status(me.config_dir);
+        if matches!(
+            rec_status.phase,
+            RecoveryPhase::Recovering | RecoveryPhase::Resyncing
+        ) {
+            sync_recovery::mark_recovery_settled(me.config_dir);
         }
     }
     let mut blob_drop: Option<MeshError> = None;

@@ -437,6 +437,14 @@ pub(crate) async fn get_fleet_links(
 }
 
 #[tauri::command]
+pub(crate) async fn get_sync_recovery_status(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_recovery::SyncRecoveryStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_recovery::load_recovery_status(&dir)).await
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_fleet_peer(
     state: State<'_, ShellState>,
     share: State<'_, Arc<hub_share::HubShare>>,

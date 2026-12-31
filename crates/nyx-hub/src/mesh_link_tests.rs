@@ -374,7 +374,13 @@ fn sync_transport_pin_mismatch_and_dead_ends_keep_their_reason() {
     let j = join(&b, &a);
     let failure = |agent: &nyx_core::http::Agent, base: &str| {
         let mut link = link_to(agent, base, &j, &a, &b);
-        let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
+        let err = link
+            .pull(
+                SyncCursor::default(),
+                &nyx_core::hub_sync::SyncLogIds::default(),
+                PAGE_BYTES,
+            )
+            .unwrap_err();
         (link.fault, err)
     };
     // Pinned to another computer's certificate.
@@ -655,7 +661,13 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
             attachment_max_bytes: None,
         }),
     };
-    let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
+    let err = link
+        .pull(
+            SyncCursor::default(),
+            &nyx_core::hub_sync::SyncLogIds::default(),
+            PAGE_BYTES,
+        )
+        .unwrap_err();
     assert_eq!(
         err,
         MeshError::Failed("Peer sync epoch 1 cannot downgrade past 5.".into())
@@ -903,6 +915,165 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
     let run_del_c = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
     assert_eq!(run_del_c.applied.chats_deleted, 1);
     assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1").exists());
+}
+
+#[test]
+fn sync_three_devices_abc_data_safety_reset_and_legacy_peer() {
+    let now = nyx_core::now_ms();
+    let a = Device::start("d-s01-a");
+    let b = Device::start("d-s01-b");
+    let c = Device::start("d-s01-c");
+
+    let mut b_to_a = join(&b, &a);
+    let mut c_to_b = join(&c, &b);
+
+    // Configure Main and syncDisabled exclusions on A (PR #3609 policy must hold).
+    std::fs::write(
+        a.cfg.join(nyx_core::chat_sync_policy::STORE_FILE),
+        serde_json::to_string(&json!({
+            "mainId": "shell-main-a",
+            "tabs": {
+                "shell-paused-a": { "syncDisabled": true }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed normal chat, Main, scratch, and syncDisabled chats on A.
+    write_test_chat(
+        &a.cfg,
+        "shell-shared",
+        "Shared",
+        "hello from a",
+        "ok a",
+        now,
+    );
+    write_test_chat(&a.cfg, "shell-main-a", "Main", "main secret", "local", now);
+    write_test_chat(&a.cfg, "shell-scratch-1", "Scratch", "tmp", "local", now);
+    write_test_chat(&a.cfg, "shell-paused-a", "Paused", "opt out", "local", now);
+    a.remember("fact-s01-a", "alpha");
+
+    // 1. Initial sync A -> B -> C.
+    let r_ba = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(r_ba.applied.chats_applied, 1);
+    assert_eq!(r_ba.applied.memory.added, 1);
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-main-a").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-scratch-1").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-paused-a").exists());
+
+    let r_cb = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(r_cb.applied.chats_applied, 1);
+    assert!(nyx_core::mesh_chat::session_path(&c.cfg, "shell-shared").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-main-a").exists());
+
+    // 2. Duplicate delivery / idempotent re-sync produces zero duplicates.
+    let r_dup = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(r_dup.applied.chats_applied, 0);
+    assert_eq!(r_dup.applied.memory.added, 0);
+
+    // 3. Bidirectional concurrent edits + disconnect/reconnect catch-up.
+    let b_chat = nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared");
+    let mut b_raw = std::fs::read_to_string(&b_chat).unwrap();
+    b_raw.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "type": "message", "role": "user", "content": "edit from b",
+            "syncId": "b-msg-1", "syncTs": now + 100, "syncTurn": "bt1", "syncSeq": 0
+        }),
+        json!({
+            "type": "usage", "input": 1, "output": 1,
+            "syncId": "b-msg-1-usage", "syncTs": now + 101, "syncTurn": "bt1", "syncSeq": 1
+        })
+    ));
+    std::fs::write(&b_chat, b_raw).unwrap();
+
+    let a_chat = nyx_core::mesh_chat::session_path(&a.cfg, "shell-shared");
+    let mut a_raw = std::fs::read_to_string(&a_chat).unwrap();
+    a_raw.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "type": "message", "role": "user", "content": "edit from a",
+            "syncId": "a-msg-2", "syncTs": now + 120, "syncTurn": "at2", "syncSeq": 0
+        }),
+        json!({
+            "type": "usage", "input": 1, "output": 1,
+            "syncId": "a-msg-2-usage", "syncTs": now + 121, "syncTurn": "at2", "syncSeq": 1
+        })
+    ));
+    std::fs::write(&a_chat, a_raw).unwrap();
+
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    for dev in [&a, &b, &c] {
+        let txt =
+            std::fs::read_to_string(nyx_core::mesh_chat::session_path(&dev.cfg, "shell-shared"))
+                .unwrap();
+        assert!(txt.contains("edit from a"), "missing A edit on {}", dev.id);
+        assert!(txt.contains("edit from b"), "missing B edit on {}", dev.id);
+    }
+
+    // 4. Delete a chat so C holds a tombstone, then rotate A's item-log logId + AMR logId.
+    write_test_chat(&a.cfg, "shell-tomb", "Tomb", "bye", "ok", now + 200);
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    nyx_core::mesh_chat::remove_session_files(&a.cfg, "shell-tomb").unwrap();
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-tomb").exists());
+
+    nyx_core::mesh_sync::rotate_item_log_id(&a.cfg).unwrap();
+    a.store.rotate_sync_log_id().unwrap();
+    a.remember("fact-after-reset", "post-reset");
+    let reset_run = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert!(
+        reset_run.snapshot_reset,
+        "rotating A's logIds over HTTPS must return 409 resetRequired and trigger snapshot"
+    );
+    assert!(b.node_ids().contains(&"fact-after-reset".to_string()));
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared").exists());
+    // Sync B -> C and verify tombstone + new data converge cleanly.
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(c.node_ids().contains(&"fact-after-reset".to_string()));
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-tomb").exists());
+
+    // 5. Legacy format upgrade (pre-Sync-01 chat without syncId fields) stays valid and syncs.
+    write_test_chat(
+        &c.cfg,
+        "shell-ac70859c",
+        "Legacy",
+        "old format msg",
+        "ok old",
+        now + 400,
+    );
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-ac70859c").exists());
+    let legacy_parsed = nyx_core::mesh_chat::parse_local_session(
+        &nyx_core::mesh_chat::session_path(&b.cfg, "shell-ac70859c"),
+        "shell-ac70859c",
+        &b.cfg,
+    )
+    .unwrap();
+    assert!(legacy_parsed
+        .messages
+        .iter()
+        .any(|m| m.payload.to_string().contains("old format msg")));
+
+    // 6. Legacy peer without logId params (no syncProto=2, no amrLogId/itemsLogId) works without 409 loop.
+    let agent = a.agent();
+    let legacy_url = format!(
+        "{}/v1/sync/delta?since=0&itemsSince=0&maxBytes={PAGE_BYTES}",
+        a.base()
+    );
+    let resp = agent
+        .get(&legacy_url)
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .any_status()
+        .call()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 }
 
 #[test]

@@ -252,6 +252,19 @@ impl HttpPeerLink<'_> {
     }
 }
 
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl PeerLink for HttpPeerLink<'_> {
     fn peer_id(&self) -> &str {
         self.hub_id
@@ -264,7 +277,12 @@ impl PeerLink for HttpPeerLink<'_> {
             .clone()
     }
 
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &nyx_core::hub_sync::SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError> {
         let caps = self
             .store
             .root()
@@ -279,19 +297,39 @@ impl PeerLink for HttpPeerLink<'_> {
             .attachment_max_bytes
             .map(|b| format!("&attachmentMaxBytes={b}"))
             .unwrap_or_default();
-        let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}{attach_q}",
+        let mut url = format!(
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}{attach_q}&syncProto=2",
             self.base_url,
             since.amr,
             since.items,
             u8::from(caps.chat_state),
             u8::from(caps.personal_locations)
         );
+        if let Some(ref id) = expected.amr
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&amrLogId={}", url_encode_query(id)));
+        }
+        if let Some(ref id) = expected.items
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&itemsLogId={}", url_encode_query(id)));
+        }
         let resp = self
             .request(self.agent.get(&url))
             .call()
             .map_err(|e| self.unreachable(&e))?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 409 {
+            if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                && let Some(reset_val) = body.get("resetRequired")
+                && let Ok(reset) =
+                    serde_json::from_value::<nyx_core::hub_sync::ResetRequired>(reset_val.clone())
+            {
+                return Err(MeshError::ResetRequired(reset));
+            }
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
@@ -323,6 +361,18 @@ impl PeerLink for HttpPeerLink<'_> {
         if let Some(caps) = delta.caps.clone() {
             *self.peer_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
         }
+        let amr_log_id = body
+            .get("amrLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.amr_log_id.clone());
+        let items_log_id = body
+            .get("itemsLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.items_log_id.clone());
         // An older hub names no items cursor and sends every item each time.
         let next = SyncCursor {
             amr: body["nextCursor"].as_u64().unwrap_or(since.amr),
@@ -332,6 +382,8 @@ impl PeerLink for HttpPeerLink<'_> {
             delta,
             next,
             more: body["more"].as_bool().unwrap_or(false),
+            amr_log_id,
+            items_log_id,
         })
     }
 

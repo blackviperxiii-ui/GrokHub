@@ -4479,7 +4479,7 @@ export interface FleetLink {
   usingHostGpu?: boolean;
   lastSyncAt?: number | null;
   lastSyncError?: string | null;
-  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "error";
+  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "recovering" | "error";
   quarantinedSkills?: string[];
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
@@ -4489,6 +4489,23 @@ export interface FleetLink {
   pendingOutbound?: number;
   pendingBlobs?: number;
   currentPhase?: string | null;
+}
+
+export type SyncRecoveryPhase = "healthy" | "recovering" | "resyncing" | "pausedError";
+
+export interface RepairedStoreRecord {
+  storeName: string;
+  quarantinedName: string;
+  detectedAtMs: number;
+  phase: SyncRecoveryPhase;
+  detail?: string;
+}
+
+export interface SyncRecoveryStatus {
+  phase: SyncRecoveryPhase;
+  records: RepairedStoreRecord[];
+  rebuildFailures: number;
+  outboundPaused: boolean;
 }
 
 /** Categories a peer's applied sync touched (no content). */
@@ -4514,6 +4531,10 @@ export interface FleetServiceView {
 
 export function getFleetLinks(): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("get_fleet_links");
+}
+
+export function getSyncRecoveryStatus(): Promise<SyncRecoveryStatus> {
+  return invoke<SyncRecoveryStatus>("get_sync_recovery_status");
 }
 
 export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
