@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import * as plateQueueApi from "./plateQueueApi";
 import * as sendApi from "./sendApi";
 import { SendPanel, type SendHandle } from "./SendPanel";
 
@@ -27,6 +28,10 @@ vi.mock("./sendApi", async () => {
     sendDiscardCard: vi.fn(),
   };
 });
+
+vi.mock("./plateQueueApi", () => ({
+  queueAdd: vi.fn(),
+}));
 
 const INSPECT: sendApi.SendInspect = {
   file: "bird.gcode.3mf",
@@ -799,5 +804,55 @@ describe("SendPanel", () => {
     await user.click(findAfterSecond);
     expect(await screen.findByText("K2 Plus")).toBeVisible();
     expect(api.printLabDiscoverPrinters).toHaveBeenCalledTimes(3);
+  });
+
+  it("Add to queue preserves K2 CFS mappings even while the printer is busy", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({
+      printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }],
+    });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({
+      ...INSPECT,
+      printerBusy: "printing",
+    });
+    vi.mocked(plateQueueApi.queueAdd).mockResolvedValue({
+      printer: "K2 Plus",
+      phase: "queued",
+      statusLine: "1 plate queued — click Review and start when ready.",
+      nextItemId: "pq-1",
+      offline: false,
+      bedTempC: 60,
+      awaitingCooldown: false,
+      bedCooled: false,
+      cooledAtTempC: null,
+      approvingItemId: null,
+      items: [],
+    });
+
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={() => undefined}
+      />,
+    );
+
+    const addBtn = await screen.findByRole("button", { name: "Add to queue" });
+    await waitFor(() => expect(addBtn).toBeEnabled());
+    await user.click(addBtn);
+
+    await waitFor(() =>
+      expect(plateQueueApi.queueAdd).toHaveBeenCalledWith(
+        expect.objectContaining({
+          printer: "K2 Plus",
+          file: "bird.gcode.3mf",
+          skipSelfTest: false,
+          mappings: expect.arrayContaining([
+            expect.objectContaining({ tool: 0, boxId: 1, slotId: 0 }),
+          ]),
+        }),
+      ),
+    );
+    expect(await screen.findByText("Queued bird.gcode.3mf for K2 Plus.")).toBeVisible();
   });
 });

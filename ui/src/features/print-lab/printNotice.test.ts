@@ -31,6 +31,12 @@ describe("printNoticeEntry", () => {
       extras: { priority: "high", category: "printLab" },
     });
     expect(printNoticeEntry({ ...high, alert: "paused" }).kind).toBe("info");
+    expect(printNoticeEntry({ ...high, alert: "bedCooled", title: "voron: bed cooled to 30 °C" })).toEqual({
+      kind: "success",
+      text: "voron: bed cooled to 30 °C",
+      action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
+      extras: { priority: "high" },
+    });
   });
 
   it("an unnamed printer still opens Print Lab", () => {
