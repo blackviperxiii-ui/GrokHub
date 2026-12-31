@@ -107,8 +107,8 @@ jobs:
     # Stable OIDC subject for Azure Artifact Signing federated credentials:
     # repo:...:environment:azure-signing (no required reviewers / protection).
     environment: azure-signing
-    # macOS builds are close to an hour; give them more time so they don't block publishing.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 60 }}
+    # Windows and macOS builds can exceed an hour; give them more time so they don't block publishing.
+    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 120 || 60 }}
     permissions:
       contents: read
       # Windows Authenticode via Azure Artifact Signing (OIDC; no client secret).
