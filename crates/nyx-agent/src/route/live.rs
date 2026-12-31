@@ -1629,6 +1629,7 @@ fn decide_inspect_inner(
             && !user_bench.matches_model(em)
             && !cooling(config_dir, em, now_ms)
             && !code_local_only
+            && (!super::local::is_local(em) || super::local_ladder::fits_casual(em))
             && match &voice_reply {
                 None => true,
                 Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(em),
@@ -1662,7 +1663,11 @@ fn decide_inspect_inner(
         session_model(key).and_then(|(model, turns)| {
             let drop_ma = super::is_multi_agent(&model);
             let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
-            if drop_ma || drop_heavy {
+            let drop_reasoner = light_chat
+                && !clear_change
+                && super::local::is_local(&model)
+                && !super::local_ladder::fits_casual(&model);
+            if drop_ma || drop_heavy || drop_reasoner {
                 if light_chat && !clear_change {
                     healthy_everyday.clone()
                 } else {
@@ -1673,7 +1678,10 @@ fn decide_inspect_inner(
                 Some(model)
             }
         })
-    } else if !clear_change && light_chat && !will_use_warm_local {
+    } else if !clear_change && light_chat {
+        // Casual session affinity: stick to the everyday local (or cloud)
+        // model even when something else is warm. Warm alone used to keep a
+        // Reasoning variant across small-talk turns and flap every reply.
         healthy_everyday.clone()
     } else {
         None
@@ -2458,9 +2466,13 @@ fn decide_inspect_inner(
             let chosen_base = route.base.as_deref().unwrap_or(&route.model);
             if !super::is_multi_agent(chosen_base) {
                 keep_session_model(key, turn, chosen_base);
+                // Casual sticky: remember the everyday model for this chat,
+                // local or cloud. Local Reasoning variants stay out so the
+                // next small-talk turn returns to the fast chat model.
                 if light_chat
-                    && !super::local::is_local_model(&reg, chosen_base)
                     && !super::is_heavy_tier(&reg, chosen_base)
+                    && (!super::local::is_local_model(&reg, chosen_base)
+                        || super::local_ladder::fits_casual(chosen_base))
                 {
                     keep_session_everyday(
                         key,

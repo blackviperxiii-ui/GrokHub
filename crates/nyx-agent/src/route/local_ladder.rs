@@ -85,6 +85,92 @@ pub fn can_chat(id: &str) -> bool {
     fits_surface(LocalSurface::Chat, id) || fits_surface(LocalSurface::Code, id)
 }
 
+/// True when `id` is a Reasoning / thinking local variant (or catalog-tagged
+/// to avoid quick chat). Casual turns must not land here: they add "Thought
+/// for Ns" latency and flap VRAM off the fast everyday model.
+pub fn is_reasoning_local(id: &str) -> bool {
+    let bare = bare_id(id.trim());
+    if bare.is_empty() {
+        return false;
+    }
+    if let Some(m) = local_setup::model_by_id(bare) {
+        // Coding specialists may carry a reasoning badge for agentic work;
+        // they are not the "Reasoning" chat variants that flap casual turns.
+        if local_setup::use_case(m.id) == UseCase::Coding {
+            return false;
+        }
+        if local_setup::use_case(m.id) == UseCase::Reasoning {
+            return true;
+        }
+        if m.badges.contains(&"reasoning") {
+            return true;
+        }
+        if m.avoid_for.contains(&"chat_quick") && m.best_for.contains(&"reasoning") {
+            return true;
+        }
+        return false;
+    }
+    let low = bare.to_ascii_lowercase();
+    low.contains("reasoning") || low.contains("reasoner") || low.contains("thinking")
+}
+
+/// True when `id` is a good casual/small-talk local: chat-capable and not a
+/// reasoning variant. Falls back to any chat-capable model when nothing else
+/// is installed (same as [`can_chat`]'s coding fallback).
+pub fn fits_casual(id: &str) -> bool {
+    if !can_chat(id) {
+        return false;
+    }
+    !is_reasoning_local(id)
+}
+
+/// Catalog tok/s prior for ranking casual models (GPU when known, else CPU).
+fn casual_speed_prior(id: &str) -> u32 {
+    let bare = bare_id(id.trim());
+    local_setup::model_by_id(bare)
+        .map(|m| {
+            let gpu = m.tok_s.gpu;
+            if gpu > 0 {
+                gpu
+            } else if m.tok_s.unified > 0 {
+                m.tok_s.unified
+            } else {
+                m.tok_s.cpu
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// The fastest capable casual chat model in `candidates` (hardware-agnostic:
+/// catalog speed prior, then lighter footprint). Prefers [`fits_casual`]; if
+/// none remain, falls back to any [`can_chat`] candidate so a machine with
+/// only a reasoner or coder still answers.
+pub fn pick_fastest_casual<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    let casual: Vec<&'a str> = candidates
+        .iter()
+        .copied()
+        .filter(|id| fits_casual(id))
+        .collect();
+    let pool: &[&'a str] = if casual.is_empty() {
+        // Last resort: any chat-capable model, still preferring non-reasoners
+        // via the sort below when mixed.
+        candidates
+    } else {
+        &casual
+    };
+    pool.iter()
+        .copied()
+        .filter(|id| can_chat(id))
+        .max_by(|a, b| {
+            let reason_rank = |id: &str| !is_reasoning_local(id);
+            reason_rank(a)
+                .cmp(&reason_rank(b))
+                .then(casual_speed_prior(a).cmp(&casual_speed_prior(b)))
+                .then_with(|| rank_mb(b).cmp(&rank_mb(a)))
+                .then_with(|| b.cmp(a))
+        })
+}
+
 /// Classify a local model id into the surface's [`LocalTier::Light`] or
 /// [`LocalTier::Standard`] rung.
 pub fn model_tier(id: &str) -> LocalTier {
@@ -280,6 +366,32 @@ pub fn pick_for_tier_with_build<'a>(
     if eligible.is_empty() {
         return None;
     }
+    // Casual Light chat: never pick a Reasoning variant when a general chat
+    // model is installed. Prefer the fastest capable everyday model.
+    if surface == LocalSurface::Chat && tier == LocalTier::Light {
+        let casual: Vec<&'a str> = eligible
+            .iter()
+            .copied()
+            .filter(|id| fits_casual(id))
+            .collect();
+        let light_casual: Vec<&'a str> = casual
+            .iter()
+            .copied()
+            .filter(|id| model_tier(id) == LocalTier::Light)
+            .collect();
+        let pool: &[&'a str] = if !light_casual.is_empty() {
+            &light_casual
+        } else if !casual.is_empty() {
+            &casual
+        } else {
+            &eligible
+        };
+        return pick_fastest_casual(pool).or_else(|| {
+            pool.iter()
+                .copied()
+                .min_by(|a, b| rank_mb(a).cmp(&rank_mb(b)).then_with(|| a.cmp(b)))
+        });
+    }
     let in_tier: Vec<&'a str> = eligible
         .iter()
         .copied()
@@ -321,6 +433,7 @@ mod tests {
     const CHAT_STANDARD: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
     const CODE_LIGHT: &str = "devstral-small2-24b-q4_k_m";
     const CODE_STANDARD: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
+    const REASON_8B: &str = "mistral-ministral3-8b-reasoning-q4_k_m";
     const CLOUD_MODEL: &str = "grok-4.7";
 
     struct FakeRt;
@@ -967,5 +1080,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn reasoning_locals_are_not_casual_and_light_pick_prefers_fast_chat() {
+        assert!(is_reasoning_local(REASON_8B));
+        assert!(!fits_casual(REASON_8B));
+        assert!(fits_casual(CHAT_LIGHT));
+        assert!(!is_reasoning_local(CHAT_LIGHT));
+
+        let pool = [CHAT_LIGHT, REASON_8B, CHAT_STANDARD];
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &pool),
+            Some(CHAT_LIGHT),
+            "Light casual must not pick the reasoning variant"
+        );
+        assert_eq!(
+            pick_fastest_casual(&pool),
+            Some(CHAT_LIGHT),
+            "fastest casual is the everyday chat model, not the reasoner"
+        );
+        // Only a reasoner installed: still answers rather than pausing.
+        assert_eq!(pick_fastest_casual(&[REASON_8B]), Some(REASON_8B));
     }
 }
