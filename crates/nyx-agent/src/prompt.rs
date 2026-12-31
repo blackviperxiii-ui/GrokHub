@@ -1371,14 +1371,16 @@ mod tests {
         assert!(rules.contains("When the next step is obvious, reversible and inside what the user asked, do it in this turn"));
         assert!(rules.contains("call ask_user_question with 2 to 4 concrete options and mark exactly one `recommended`"));
         assert!(rules.contains("Deleting and system steps are backed up first"));
-        // The chat paints this block as the recap card, so the heading must match.
+        // The chat paints this block as the recap card, so the heading must match
+        // without instructing a "Finished: Done:" double prefix.
         assert!(
             rules.contains(&format!(
-                "End multi-step work with {}: Done:, Partly done: or Not done: per task",
+                "End multi-step work: {} heading, then Done:, Partly done: or Not done:",
                 nyx_core::recap::RECAP_HEAD
             )),
             "{rules}"
         );
+        assert!(!rules.contains("Finished: Done:"), "{rules}");
         assert!(
             text.contains("Don't be sycophantic"),
             "the charter keeps the honesty line"

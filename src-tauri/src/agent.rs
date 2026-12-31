@@ -578,7 +578,11 @@ fn recap_event(
             .iter()
             .map(|(_, row)| WireStep {
                 title: row.title.clone(),
-                failed: nyx_core::turn_timeline::tool_status_failed(&row.status),
+                failed: nyx_core::turn_timeline::tool_row_failed(
+                    &row.title,
+                    &row.status,
+                    &row.detail,
+                ),
             })
             .collect(),
     })
@@ -2073,6 +2077,20 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     detail,
                     ..
                 } => {
+                    if (title == "project_folder" || title.starts_with("project_folder "))
+                        && status == "completed"
+                    {
+                        if let Some(path) =
+                            crate::projects::chat::folder(&config_dir, &conversation_id)
+                        {
+                            crate::code_agent::bind_project(&config_dir, &conversation_id);
+                            nyx_agent::code_panel::bind_session(
+                                &conversation_id,
+                                &config_dir,
+                                Some(&path),
+                            );
+                        }
+                    }
                     let row = nyx_core::turn_timeline::ToolRow {
                         status: status.clone(),
                         title: title.clone(),
@@ -2149,7 +2167,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                             failed: s == "error" || error.is_some(),
                             truncated: nyx_core::stream_was_truncated(Some(s)),
                             tool_failed: tool_rows.last().is_some_and(|(_, row)| {
-                                nyx_core::turn_timeline::tool_status_failed(&row.status)
+                                nyx_core::turn_timeline::tool_row_failed(
+                                    &row.title,
+                                    &row.status,
+                                    &row.detail,
+                                )
                             }),
                         };
                         let ups = follow_ups(

@@ -176,6 +176,7 @@ pub(super) fn execute_tool_batch(
                 match run_readonly_tool_batch(
                     &calls[call_i..call_i + run_len],
                     input,
+                    user_text,
                     &mut state.gate,
                     &mut always,
                     &mut state.repeats,
@@ -371,6 +372,7 @@ pub(super) fn execute_tool_batch(
                 );
                 if call.name == tools::project_folder::NAME {
                     if let Some(path) = tools::project_folder::take_bound() {
+                        state.read_ledger.note_root(&path);
                         crate::mcp::set_workspace(&path);
                         state.workspace_live = Some(path);
                     }
@@ -387,16 +389,17 @@ pub(super) fn execute_tool_batch(
         }
         let cancelled = input.cancel.is_cancelled();
         let halted = stop_for_halt(input);
+        let eff_ws = state.workspace(input.workspace).to_path_buf();
         let mut did_for_nonstop = crate::stall::Did::Nothing;
         let mut stall_blocked = None;
         let rung_before_call = state.stall_tracker.rung();
         if !refused {
             let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
             did_for_nonstop = did;
-            note_repeat(&mut state.repeats, input.workspace, call, &output, did);
+            note_repeat(&mut state.repeats, eff_ws.as_path(), call, &output, did);
             state
                 .repeats
-                .note_tool_outcome(input.workspace, call, &output, did);
+                .note_tool_outcome(eff_ws.as_path(), call, &output, did);
             crate::compact::set_run_context(
                 input.conversation_id,
                 state.repeats.latest_steer(),
@@ -425,6 +428,9 @@ pub(super) fn execute_tool_batch(
             state.zero_tool_guard = super::ZeroToolGuard::ToolStarted;
         }
         if !refused && call.name == "run_terminal_command" {
+            state
+                .read_ledger
+                .note_shell_command(&call.arguments, eff_ws.as_path());
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
                 .and_then(|v| tools::shell::command_with_dir(&v))
@@ -448,7 +454,8 @@ pub(super) fn execute_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
-                state.edit_verify.note_edit_in(input.workspace, &path);
+                state.edit_verify.note_edit_in(eff_ws.as_path(), &path);
+                state.read_ledger.note_write(&path, eff_ws.as_path());
                 if let Some(parent) = std::path::Path::new(&path)
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -456,7 +463,7 @@ pub(super) fn execute_tool_batch(
                     let abs = if parent.is_absolute() {
                         parent.to_path_buf()
                     } else {
-                        input.workspace.join(parent)
+                        eff_ws.join(parent)
                     };
                     tools::shell::note_earlier_dir(input.conversation_id, &abs);
                 }
@@ -480,7 +487,7 @@ pub(super) fn execute_tool_batch(
             );
         }
         note_grounding_result(
-            input.workspace,
+            eff_ws.as_path(),
             &call.name,
             &call.arguments,
             refused,
@@ -527,6 +534,12 @@ pub(super) fn execute_tool_batch(
             state.image_produced_in_turn = true;
             state.shell_image_cmds.insert(key.clone());
         }
+        let verifier_question = (!refused
+            && !output.failed
+            && tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+            && !tools::board_cards::user_overrides_verifier_guard(user_text))
+        .then(|| tools::board_cards::verifier_only_card_notice(&output.text))
+        .flatten();
         let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
         let worker_fail_stop = !refused
             && output.failed
@@ -535,6 +548,23 @@ pub(super) fn execute_tool_batch(
             push_refusal(history, input.conversation_id, call, output);
         } else {
             push_output(history, input.conversation_id, call, output);
+        }
+        if let Some(question) = verifier_question {
+            if !cancelled && !halted {
+                call_i += 1;
+                abandon_calls(
+                    &calls,
+                    call_i,
+                    "Stopped: card is marked verifier-only / not for Nyx.",
+                    history,
+                    input.conversation_id,
+                    on_event,
+                );
+                stop_with_note(history, on_event, question);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::AskedQuestion, StopReason::EndTurn),
+                );
+            }
         }
         if worker_fail_stop && !cancelled && !halted {
             call_i += 1;
@@ -666,6 +696,13 @@ fn check_pre_gate_policy(
         refuse_call(IMAGE_NOT_ASKED, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
+    if crate::mcp::is_notion_upload_tool(&call.name, &call.arguments)
+        && (!crate::mcp::user_asked_for_notion_upload(user_text)
+            || crate::mcp::is_unsolicited_placeholder_upload(&call.arguments, user_text))
+    {
+        refuse_call(crate::mcp::NOTION_UPLOAD_NOT_ASKED, history, on_event);
+        return Some(PreGateOutcome::RefusedAndContinue);
+    }
     if input.depth == 0
         && nyx_core::small_talk::is_greeting(user_text)
         && crate::harness::creates_automation(&call.name, &call.arguments)
@@ -710,6 +747,13 @@ fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
         return None;
     }
     let session = input.conversation_id;
+    let live_ws = tools::project_folder::live_workspace(session);
+    let eff_ws = workspace_for(input, &live_ws);
+    if call.name == tools::project_folder::NAME
+        && (crate::code_guard::is_chat_only(session) || tools::workspace_missing(eff_ws))
+    {
+        return None;
+    }
     if turn_tool_set(session, input.model).is_some_and(|set| !set.allows(&call.name)) {
         return Some(tools::tool_set_refusal(&call.name));
     }
@@ -968,7 +1012,7 @@ fn refuse_without_workspace(name: &str, workspace: &Path, decision: Decision) ->
                 || (raw.len() >= 2 && raw.as_bytes()[1] == b':');
             let shown = nyx_core::canonical_session_cwd(&raw, windows);
             Decision::Refuse(format!(
-                "{}: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again.",
+                "{}: folder `{shown}` does not exist on disk. Pick a folder or call project_folder to create or attach one, then try again.",
                 gate::NO_WORKSPACE_START
             ))
         }
@@ -1422,13 +1466,15 @@ fn finish_tool_output(
         }
         output.text.push_str(pre_context);
     }
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     // Just-in-time nested AGENTS.md / CLAUDE.md: append to tool output only.
     if !output.failed && tools::is_path_tool(&call.name) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
         for raw in tools::tool_paths(&call.name, &args) {
-            if let Ok(path) = tools::reach(input.workspace, &raw) {
-                let note = nested.notes_for(input.workspace, &path);
+            if let Ok(path) = tools::reach(workspace, &raw) {
+                let note = nested.notes_for(workspace, &path);
                 if !note.is_empty() {
                     if !output.text.is_empty() && !output.text.ends_with('\n') {
                         output.text.push('\n');
@@ -1440,7 +1486,7 @@ fn finish_tool_output(
     }
     let extra = crate::hooks::after_tool(
         input.conversation_id,
-        input.workspace,
+        workspace,
         &call.name,
         &call.arguments,
         id,
@@ -1471,7 +1517,7 @@ fn finish_tool_output(
         let config_dir = crate::perm::config_dir();
         match crate::compact::maybe_compact_tool_output(
             &config_dir,
-            input.workspace,
+            workspace,
             input.conversation_id,
             input.client,
             input.cancel,
@@ -1523,6 +1569,10 @@ fn note_grounding_result(
             }
         }
     }
+    if name == "glob" {
+        read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
+        return;
+    }
     if crate::grounding::is_read_lookup_tool(name) {
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
         if !refused
@@ -1545,6 +1595,7 @@ fn note_grounding_result(
 fn run_readonly_tool_batch(
     calls: &[FunctionCall],
     input: &LoopIn<'_>,
+    user_text: &str,
     gate: &mut Gate,
     always: &mut bool,
     repeats: &mut Repeats,
@@ -1565,18 +1616,25 @@ fn run_readonly_tool_batch(
     if !input.steer.is_empty() {
         return ReadonlyBatchOutcome::Fallback;
     }
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     let mut prepared = Vec::with_capacity(calls.len());
     let mut seen_canon = HashSet::new();
     for call in calls {
+        if crate::mcp::is_notion_upload_tool(&call.name, &call.arguments)
+            || tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+        {
+            return ReadonlyBatchOutcome::Fallback;
+        }
         let key = repeat_key(call);
         let queued = prepared
             .iter()
             .filter(|(c, _, _): &&(&FunctionCall, String, _)| repeat_key(c) == key)
             .count() as u32;
-        let dup_canon = Repeats::canonical_read_key_for(input.workspace, call)
+        let dup_canon = Repeats::canonical_read_key_for(workspace, call)
             .is_some_and(|ck| !seen_canon.insert(ck));
         if repeats.count(&key) + queued >= REPEAT_LIMIT
-            || repeats.would_suppress_read(input.conversation_id, input.workspace, call)
+            || repeats.would_suppress_read(input.conversation_id, workspace, call)
             || dup_canon
             || scope_refusal(input, call).is_some()
         {
@@ -1593,15 +1651,15 @@ fn run_readonly_tool_batch(
             &gate_args,
             *always,
             desk,
-            input.workspace,
+            workspace,
             input.perms,
         );
-        let base = refuse_without_workspace(&call.name, input.workspace, base);
+        let base = refuse_without_workspace(&call.name, workspace, base);
         let base = crate::code_guard::apply(
             input.conversation_id,
             &call.name,
             &call.arguments,
-            input.workspace,
+            workspace,
             input.perms,
             base,
         );
@@ -1612,7 +1670,7 @@ fn run_readonly_tool_batch(
             gate,
             name: &call.name,
             arguments: &call.arguments,
-            workspace: input.workspace,
+            workspace,
             policy: input.perms,
             latched_always: *always,
             desk,
@@ -1634,7 +1692,7 @@ fn run_readonly_tool_batch(
         }
         let constrained = crate::hooks::constrain_tool(crate::hooks::ToolHook {
             session: input.conversation_id,
-            workspace: input.workspace,
+            workspace,
             decision: reviewed.decision,
             name: &call.name,
             arguments: &call.arguments,
@@ -1658,7 +1716,6 @@ fn run_readonly_tool_batch(
         return ReadonlyBatchOutcome::Stop(StopReason::Halted);
     }
     let session = input.conversation_id;
-    let workspace = input.workspace;
     let tasks = input.tasks.clone();
     let owner = input.agent_id;
     let cancel = input.cancel.clone();
@@ -1708,7 +1765,7 @@ fn run_readonly_tool_batch(
             output.image_data_url.clone(),
         );
         note_grounding_result(
-            input.workspace,
+            workspace,
             &call.name,
             &call.arguments,
             false,
@@ -1728,6 +1785,7 @@ fn run_readonly_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+                read_ledger.note_write(&path, workspace);
                 if let Some(parent) = std::path::Path::new(&path)
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -1735,7 +1793,7 @@ fn run_readonly_tool_batch(
                     let abs = if parent.is_absolute() {
                         parent.to_path_buf()
                     } else {
-                        input.workspace.join(parent)
+                        workspace.join(parent)
                     };
                     tools::shell::note_earlier_dir(input.conversation_id, &abs);
                 }
@@ -1747,9 +1805,14 @@ fn run_readonly_tool_batch(
         if !output.failed && call.name == "report_findings" {
             fresh.note_findings();
         }
+        let verifier_question = (!output.failed
+            && tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+            && !tools::board_cards::user_overrides_verifier_guard(user_text))
+        .then(|| tools::board_cards::verifier_only_card_notice(&output.text))
+        .flatten();
         let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
-        note_repeat(repeats, input.workspace, call, &output, did);
-        repeats.note_tool_outcome(input.workspace, call, &output, did);
+        note_repeat(repeats, workspace, call, &output, did);
+        repeats.note_tool_outcome(workspace, call, &output, did);
         crate::compact::set_run_context(
             input.conversation_id,
             repeats.latest_steer(),
@@ -1758,6 +1821,18 @@ fn run_readonly_tool_batch(
         stall.note(did, &output);
         stall_tracker.note_batched_call(&call.name, &call.arguments, did, &output, &mut recovery);
         push_output(history, input.conversation_id, call, output);
+        if let Some(question) = verifier_question {
+            abandon_calls(
+                calls,
+                slot + 1,
+                "Stopped: card is marked verifier-only / not for Nyx.",
+                history,
+                input.conversation_id,
+                on_event,
+            );
+            stop_with_note(history, on_event, question);
+            return ReadonlyBatchOutcome::Stop(StopReason::EndTurn);
+        }
     }
 
     let blocked =
@@ -1807,8 +1882,13 @@ fn dispatch_tool_call(
     // A job's tool set (or the lean coding set on a local coding turn) holds
     // for the tools the loop runs itself too: a helper, a message to an
     // agent, plan mode and the todo list.
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let eff_ws = workspace_for(input, &live_ws);
+    let allow_pf = call.name == tools::project_folder::NAME
+        && (crate::code_guard::is_chat_only(input.conversation_id)
+            || tools::workspace_missing(eff_ws));
     let job_set = turn_tool_set(input.conversation_id, input.model);
-    if job_set.as_ref().is_some_and(|set| !set.allows(&call.name)) {
+    if !allow_pf && job_set.as_ref().is_some_and(|set| !set.allows(&call.name)) {
         return (
             ToolOutput::err(tools::tool_set_refusal(&call.name)),
             Usage::default(),
@@ -1822,18 +1902,15 @@ fn dispatch_tool_call(
             now_ms: nyx_core::now_ms(),
         };
         return (
-            tools::preference::run(&here, input.workspace, &call.arguments),
+            tools::preference::run(&here, eff_ws, &call.arguments),
             Usage::default(),
         );
     }
     if call.name == tools::project_folder::NAME {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-        let (output, _) = tools::project_folder::run(
-            input.conversation_id,
-            &args,
-            gate.readonly_session,
-        );
+        let (output, _) =
+            tools::project_folder::run(input.conversation_id, &args, gate.readonly_session);
         return (output, Usage::default());
     }
     if let Some(done) = crate::session_tools::try_run(crate::session_tools::SessionCall {
@@ -1852,7 +1929,7 @@ fn dispatch_tool_call(
         arguments: &call.arguments,
         gate,
         session: &session,
-        workspace: input.workspace,
+        workspace: eff_ws,
         cancel: &cancel,
         halt,
         tasks: input.tasks.clone(),
@@ -1881,9 +1958,7 @@ fn dispatch_tool_call(
         });
     };
     let live_ws = tools::project_folder::live_workspace(input.conversation_id);
-    let workspace = live_ws
-        .as_deref()
-        .unwrap_or(input.workspace);
+    let workspace = live_ws.as_deref().unwrap_or(input.workspace);
     let ctx = ToolCtx {
         workspace,
         desktop: input.desktop,

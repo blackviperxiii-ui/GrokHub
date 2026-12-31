@@ -8410,16 +8410,10 @@ fn blocked_drops_false_completion_draft_after_tools_ran() {
         turn("", vec![call("t1", "todo_write", todos)]),
         turn(
             "",
-            vec![call(
-                "r1",
-                "read_file",
-                r#"{"target_file":"README.md"}"#,
-            )],
+            vec![call("r1", "read_file", r#"{"target_file":"README.md"}"#)],
         ),
     ];
-    turns.extend(
-        (0..=crate::drive::STALL_LIMIT).map(|_| turn(fake_done, Vec::new())),
-    );
+    turns.extend((0..=crate::drive::STALL_LIMIT).map(|_| turn(fake_done, Vec::new())));
     let script = Script {
         turns: Mutex::new(turns),
         seen: Mutex::new(Vec::new()),
@@ -8431,7 +8425,9 @@ fn blocked_drops_false_completion_draft_after_tools_ran() {
     let said = "Not done: \"the asked change is made\", \"result checked\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     // Dropped the false-completion draft; the visible/saved reply is only the blocked note.
     assert!(
-        events.iter().any(|ev| matches!(ev, LoopEvent::DraftDropped)),
+        events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::DraftDropped)),
         "expected DraftDropped before the blocked note: {events:?}"
     );
     assert!(
@@ -11916,9 +11912,7 @@ fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
     // finalize/run_check use TurnState.workspace(input.workspace): mid-turn
     // bind wins over the empty LoopIn path.
     let workspace_live = Some(live.clone());
-    let effective = workspace_live
-        .as_deref()
-        .unwrap_or(empty.as_path());
+    let effective = workspace_live.as_deref().unwrap_or(empty.as_path());
     assert_eq!(effective, live.as_path());
     let paths = vec!["crates/alpha/src/lib.rs".to_string()];
     assert!(
@@ -11944,10 +11938,7 @@ fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen_ref = seen.clone();
     let _runner = crate::edit_verify::TestRunnerGuard::set(move |ws, cmd| {
-        seen_ref
-            .lock()
-            .unwrap()
-            .push(ws.display().to_string());
+        seen_ref.lock().unwrap().push(ws.display().to_string());
         ToolOutput::ok(format!("{} ok", cmd.kind))
     });
     let cmd = crate::edit_verify::detect_lint(effective, &paths).expect("lint");
@@ -11964,7 +11955,6 @@ fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
     let _ = std::fs::remove_dir_all(&empty);
     let _ = std::fs::remove_dir_all(&bound);
 }
-
 
 #[test]
 fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
@@ -14037,7 +14027,14 @@ fn reported_monologue_before_report_findings_never_streams() {
         cancel_on_text: false,
         steer: None,
     };
-    let (out, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let (out, _, events) = run(
+        &script,
+        &dir,
+        8,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(
         banned_visible_text(&events).is_empty(),
@@ -14079,7 +14076,14 @@ fn split_multistep_monologue_stays_in_activity() {
         cancel_on_text: false,
         steer: None,
     };
-    let (_, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let (_, _, events) = run(
+        &script,
+        &dir,
+        8,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
     assert!(
         banned_visible_text(&events).is_empty(),
         "{:?}",
@@ -14108,7 +14112,14 @@ fn terminal_untagged_monologue_gets_one_quiet_recovery() {
     let dir = workspace("visible-reply-recover");
     let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
     let script = said(&[TUNEUP_MONOLOGUE]);
-    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let (_, _, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
     let recovery = events
         .iter()
         .filter_map(|ev| match ev {
@@ -14191,7 +14202,9 @@ fn leaked_recovery_does_not_overwrite_previous_turn_assistant() {
     );
     let recovery = events
         .iter()
-        .filter(|ev| matches!(ev, LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS)))
+        .filter(
+            |ev| matches!(ev, LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS)),
+        )
         .count();
     assert_eq!(recovery, 1, "{events:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -14250,7 +14263,14 @@ fn local_preopened_thinking_and_harmony_never_stream_as_answer() {
         "<think>Plan the tune-up. Draft: Count: ~60 words.</think>Disk checks look fine.",
         "<|channel|>analysis<|message|>Let me call report_findings.<|end|><|channel|>final<|message|>Memory is healthy.",
     ]);
-    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let (_, _, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
     assert!(
         banned_visible_text(&events).is_empty(),
         "{:?}",
@@ -14283,7 +14303,14 @@ fn local_written_tool_calls_still_execute_once() {
         cancel_on_text: false,
         steer: None,
     };
-    let (_, history, events) = run(&script, &dir, 6, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let (_, history, events) = run(
+        &script,
+        &dir,
+        6,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
     assert!(
         banned_visible_text(&events).is_empty(),
         "{:?}",
@@ -14351,13 +14378,8 @@ fn tool_only_step_preserves_previous_turn_assistant_reply() {
     let second = Script {
         turns: Mutex::new(vec![
             ScriptTurn {
-                text: "I'll draft the reply. Count: ~60 words. Let me call report_findings."
-                    .into(),
-                calls: vec![call(
-                    "r1",
-                    "read_file",
-                    r#"{"target_file":"note.txt"}"#,
-                )],
+                text: "I'll draft the reply. Count: ~60 words. Let me call report_findings.".into(),
+                calls: vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
                 usage: Usage::default(),
                 truncated: false,
             },
@@ -14412,15 +14434,27 @@ fn offered_tools_without_calls_keep_final_reply_in_history() {
     // Script still offers tools via the normal gate (tools are on), but this
     // turn only replies — no function call. The clean answer must stay saved.
     let script = said(&["Disk checks look fine. I'd take a restore point first."]);
-    let (_, history, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
-    assert_eq!(visible_reply(&events), "Disk checks look fine. I'd take a restore point first.");
+    let (_, history, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert_eq!(
+        visible_reply(&events),
+        "Disk checks look fine. I'd take a restore point first."
+    );
     let stored = input_text(&history);
     assert!(
         stored.contains("Disk checks look fine"),
         "final reply dropped from history when tools were only offered: {stored}"
     );
     assert!(
-        !history.iter().any(|item| matches!(item, InputItem::FunctionCall { .. })),
+        !history
+            .iter()
+            .any(|item| matches!(item, InputItem::FunctionCall { .. })),
         "{history:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -17087,11 +17121,7 @@ fn zero_tool_action_promise_nudge_then_tool_succeeds() {
         turn("I will look up the Notion card now.", Vec::new()),
         turn(
             "",
-            vec![call(
-                "c1",
-                "read_file",
-                r#"{"target_file":"note.txt"}"#,
-            )],
+            vec![call("c1", "read_file", r#"{"target_file":"note.txt"}"#)],
         ),
         turn("Card read.", Vec::new()),
     ]);
@@ -17119,7 +17149,10 @@ fn zero_tool_action_promise_nudge_then_tool_succeeds() {
         .into_iter()
         .filter(|t| t.starts_with("You said you'd"))
         .collect();
-    assert!(announced.is_empty(), "announced_not_done must defer: {announced:?}");
+    assert!(
+        announced.is_empty(),
+        "announced_not_done must defer: {announced:?}"
+    );
     crate::perm::clear_conversation(&conv);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -17211,11 +17244,7 @@ fn zero_tool_action_escalates_local_model_then_tools() {
         turn("Looking up the card now.", Vec::new()),
         turn(
             "",
-            vec![call(
-                "c1",
-                "read_file",
-                r#"{"target_file":"card.md"}"#,
-            )],
+            vec![call("c1", "read_file", r#"{"target_file":"card.md"}"#)],
         ),
         turn("Done.", Vec::new()),
     ]);
@@ -17263,15 +17292,7 @@ fn zero_tool_guard_skips_readonly_ask_session() {
     let script = said(&["I'll open the Notion card now."]);
     let mut gate = chat(gate::PermMode::Always, true, false);
     gate.readonly_session = true;
-    let (out, history, _) = zero_tool_drive(
-        &script,
-        &dir,
-        &conv,
-        ACTION_ASK,
-        gate,
-        4,
-        "grok-4.7",
-    );
+    let (out, history, _) = zero_tool_drive(&script, &dir, &conv, ACTION_ASK, gate, 4, "grok-4.7");
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(
         !note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
@@ -17399,6 +17420,29 @@ mod plan_sync_steer_repeat_integration_tests {
         max_turns: u32,
         prompt: &str,
     ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        run_custom_with_permits(
+            client,
+            dir,
+            conv,
+            steer,
+            max_turns,
+            prompt,
+            Gate::phase_readonly(),
+            &gate::ClosedPermits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_custom_with_permits(
+        client: &dyn ModelClient,
+        dir: &std::path::Path,
+        conv: &str,
+        steer: &SteerQueue,
+        max_turns: u32,
+        prompt: &str,
+        gate: Gate,
+        permits: &dyn gate::PermitWait,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
         let cancel = CancelToken::new();
         let halt = NeverHalt;
         let input = LoopIn {
@@ -17413,9 +17457,9 @@ mod plan_sync_steer_repeat_integration_tests {
             cancel: &cancel,
             steer,
             halt: &halt,
-            gate: Gate::phase_readonly(),
+            gate,
             desktop: None,
-            permits: &gate::ClosedPermits,
+            permits,
             perms: None,
             context_length: 0,
             tasks: None,
@@ -17723,6 +17767,198 @@ mod plan_sync_steer_repeat_integration_tests {
         let msg = r.honest_loop_stop_message("c-handoff");
         assert!(msg.contains("repeating the same already-fetched read"));
         assert!(msg.contains("still open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writing_spec_in_non_attached_dir_does_not_flag_unverified_while_missing_does() {
+        let attached = workspace("multi-ground-attached");
+        let external = workspace("multi-ground-external");
+        let _cfg = crate::perm::ConfigGuard::set(attached.join("cfg"));
+        let spec = external.join("SPEC.md");
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "w1",
+                        "write",
+                        &serde_json::json!({
+                            "path": spec.to_string_lossy(),
+                            "content": "# Spec\n\nInitial spec.\n"
+                        })
+                        .to_string(),
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Created `SPEC.md`. Did not create `MISSING.md`."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let steer = SteerQueue::default();
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (_out, _history, events) = run_custom_with_permits(
+            &script,
+            &attached,
+            "multi-ground-conv",
+            &steer,
+            6,
+            "Create SPEC.md in the external folder",
+            Gate {
+                readonly_session: false,
+                ..Gate::phase_readonly()
+            },
+            &permits,
+        );
+        assert!(
+            spec.is_file(),
+            "SPEC.md should have been written to external dir; history={_history:?}"
+        );
+        let flagged: Vec<String> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                LoopEvent::Unverified { paths, .. } => Some(paths.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(flagged, vec!["MISSING.md".to_string()]);
+        let _ = std::fs::remove_dir_all(&attached);
+        let _ = std::fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn unsolicited_notion_placeholder_upload_is_blocked_before_dispatch() {
+        let dir = workspace("notion-upload-guard");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        let _mcp = crate::mcp::install_test_tools(&[(
+            "notion",
+            "notion-create-file-upload",
+            "Create a Notion file upload",
+            false,
+        )]);
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "u1",
+                        "notion__notion-create-file-upload",
+                        r#"{"filename":"placeholder.txt"}"#,
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("I did not upload anything to Notion."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let steer = SteerQueue::default();
+        let (_out, history, events) = run_custom(
+            &script,
+            &dir,
+            "notion-upload-conv",
+            &steer,
+            6,
+            "Read my Notion card and summarize it",
+        );
+        let tool_output = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .expect("upload tool output");
+        assert!(
+            tool_output.contains(crate::mcp::NOTION_UPLOAD_NOT_ASKED),
+            "{tool_output}"
+        );
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Tool { name, status, .. }
+                if name == "notion__notion-create-file-upload" && status == "failed"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_only_card_stops_turn_and_abandons_following_write_call() {
+        let dir = workspace("verifier-stop");
+        let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+        let _board = crate::tools::board_cards::BoardForTests::set(Some(
+            nyx_core::board_watch::ProjectBoard::notion(
+                "sample-project",
+                "00000000-0000-4000-8000-000000000077",
+                "Nyx",
+            ),
+        ));
+        let _notion = crate::tools::board_cards::NotionForTests::set(Arc::new(CountingNotion {
+            answer: serde_json::json!({
+                "results": [{
+                    "id": "5563a07c-31a2-8118-a88f-ce02b488d1a9",
+                    "Status": "Ready",
+                    "Assigned": "Nyx",
+                    "Name": "Verifier fixture: Do not give this card to Nyx",
+                    "url": "https://example.com/cards/verifier-only"
+                }]
+            }),
+            calls: Arc::new(AtomicUsize::new(0)),
+            steer_on_call: None,
+        }));
+        let fixture = dir.join("fixture.txt");
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![
+                        call("bc-ver", "board_cards", "{}"),
+                        call(
+                            "w-after",
+                            "write",
+                            &serde_json::json!({
+                                "path": fixture.to_string_lossy(),
+                                "content": "should not exist"
+                            })
+                            .to_string(),
+                        ),
+                    ],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("should never run"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let steer = SteerQueue::default();
+        let permits = Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        };
+        let (out, _history, events) = run_custom_with_permits(
+            &script,
+            &dir,
+            "verifier-stop-conv",
+            &steer,
+            6,
+            "Check my board card",
+            Gate {
+                readonly_session: false,
+                ..Gate::phase_readonly()
+            },
+            &permits,
+        );
+        assert_eq!(out.cause, EndCause::AskedQuestion);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert!(
+            !fixture.exists(),
+            "write after verifier-only card must not run"
+        );
+        let reply = visible_reply(&events);
+        assert!(reply.contains("verifier-only"), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

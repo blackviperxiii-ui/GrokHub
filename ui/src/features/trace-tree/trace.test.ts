@@ -20,6 +20,7 @@ import {
   traceLabel,
   tracePreview,
   withThoughts,
+  type ToolItem,
   type TraceItem,
 } from "./trace";
 
@@ -372,5 +373,46 @@ describe("grouped commentary helpers", () => {
     const nodes = traceNodes(entries);
     expect(nodeChannel(nodes[0])).toBe("commentary");
     expect(failedToolCount(nodes)).toBe(2);
+  });
+
+  it("excludes expected baseline test-runner exits from failedToolCount while keeping real failures", async () => {
+    const { failedToolCount, isExpectedTestExit, traceNodes } = await import("./trace");
+    const makeTool = (id: string, over: Partial<ToolItem> = {}): ToolItem => ({
+      kind: "tool",
+      id,
+      title: id,
+      status: "failed",
+      detail: "",
+      ...over,
+    });
+    const baselineCargo = makeTool("b1", {
+      title: "run_terminal_command",
+      args: JSON.stringify({ command: "cargo test" }),
+      detail: "exit 101\ntest result: FAILED. 3 passed; 1 failed; 0 ignored",
+    });
+    const baselineCustom = makeTool("b2", {
+      title: "shell",
+      detail: "exit 1\n=== FAILURES ===\nAssertionError: 1 != 2\n1 failed, 2 passed",
+    });
+    const missingBin = makeTool("f1", {
+      title: "run_terminal_command",
+      args: JSON.stringify({ command: "pytest" }),
+      detail: "exit 127\nbash: pytest: command not found",
+    });
+    const bareExit = makeTool("f2", {
+      title: "bash",
+      detail: "exit 1",
+    });
+    const grepErr = makeTool("f3", {
+      title: "grep",
+      detail: "test result: FAILED",
+    });
+    expect(isExpectedTestExit(baselineCargo)).toBe(true);
+    expect(isExpectedTestExit(baselineCustom)).toBe(true);
+    expect(isExpectedTestExit(missingBin)).toBe(false);
+    expect(isExpectedTestExit(bareExit)).toBe(false);
+    expect(isExpectedTestExit(grepErr)).toBe(false);
+    expect(failedToolCount(traceNodes([baselineCargo, baselineCustom]))).toBe(0);
+    expect(failedToolCount(traceNodes([baselineCargo, missingBin, bareExit, grepErr]))).toBe(3);
   });
 });

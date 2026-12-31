@@ -103,6 +103,50 @@ pub fn schema() -> Value {
     })
 }
 
+pub fn wants_project_folder(
+    user_text: &str,
+    brief: Option<&crate::brain::Brief>,
+    unbound: bool,
+) -> bool {
+    let low = user_text.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "create a folder",
+        "create folder",
+        "new folder",
+        "make a folder",
+        "new repo",
+        "create a repo",
+        "create repo",
+        "init a repo",
+        "working folder",
+        "project folder",
+        "attach folder",
+        "attach a folder",
+        "bind folder",
+        "create a project",
+        "new project",
+        "create project",
+    ];
+    if PHRASES.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    if unbound {
+        if crate::tools::board_cards::names_board_card(user_text) {
+            return true;
+        }
+        if let Some(b) = brief {
+            if matches!(
+                b.intent,
+                crate::brain::Intent::Task | crate::brain::Intent::Repair
+            ) && matches!(b.domain.as_str(), "code" | "files")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// What a successful bind hands back to the loop so it can switch cwd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
@@ -123,12 +167,7 @@ fn session_project_file(config_dir: &Path, conversation_id: &str) -> Option<Path
 
 fn session_ask_file(config_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
     let id = safe_session_id(conversation_id)?;
-    Some(
-        config_dir
-            .join("sessions")
-            .join(id)
-            .join(PROJECT_ASK_FILE),
-    )
+    Some(config_dir.join("sessions").join(id).join(PROJECT_ASK_FILE))
 }
 
 fn safe_session_id(id: &str) -> Option<&str> {
@@ -191,10 +230,7 @@ fn save_ask(config_dir: &Path, conversation_id: &str, suggested: &Path) -> Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    nyx_core::work_file::write_private_atomic(
-        &path,
-        suggested.to_string_lossy().as_bytes(),
-    )
+    nyx_core::work_file::write_private_atomic(&path, suggested.to_string_lossy().as_bytes())
 }
 
 fn load_ask(config_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
@@ -337,19 +373,13 @@ fn refuse_app_dir(path: &Path) -> bool {
     path.starts_with(&app)
 }
 
-fn create_and_register(
-    config_dir: &Path,
-    name: &str,
-) -> Result<PathBuf, String> {
-    let _lock = projects_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+fn create_and_register(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let _lock = projects_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut nodes = load_nodes(config_dir);
     let root = default_root();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let id = nyx_core::uid("proj");
-    let i = nyx_core::create_project(&mut nodes, &id, name, None, &root)
-        .map_err(str::to_string)?;
+    let i = nyx_core::create_project(&mut nodes, &id, name, None, &root).map_err(str::to_string)?;
     let path = PathBuf::from(&nodes[i].path);
     if refuse_app_dir(&path) {
         return Err("Refusing to create a project inside the app folder.".into());
@@ -371,9 +401,7 @@ fn create_and_register(
 }
 
 fn upsert_path(config_dir: &Path, path: &Path) -> Result<(), String> {
-    let _lock = projects_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _lock = projects_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut nodes = load_nodes(config_dir);
     let s = path.to_string_lossy();
     nyx_core::upsert_bound(&mut nodes, &s);
@@ -382,11 +410,7 @@ fn upsert_path(config_dir: &Path, path: &Path) -> Result<(), String> {
 
 /// Run the tool. On success with a bind, returns `(output, Some(Bound))` so
 /// the loop can switch the live workspace without dropping the worker.
-pub fn run(
-    conversation_id: &str,
-    args: &Value,
-    readonly: bool,
-) -> (ToolOutput, Option<Bound>) {
+pub fn run(conversation_id: &str, args: &Value, readonly: bool) -> (ToolOutput, Option<Bound>) {
     if readonly {
         return (
             ToolOutput::err("This session is read-only; it can't attach a project folder."),
@@ -400,27 +424,6 @@ pub fn run(
         );
     }
     let config_dir = crate::perm::config_dir();
-    // (a) already pinned and present
-    if let Some(path) = pinned_folder(&config_dir, conversation_id) {
-        return (
-            ToolOutput::ok(format!("Already working in {}.", path.display())),
-            Some(Bound {
-                path,
-                created: false,
-            }),
-        );
-    }
-    // Missing/unplugged: never silently replace
-    if let Some(missing) = missing_pinned(&config_dir, conversation_id) {
-        return (
-            ToolOutput::ok(format!(
-                "The attached folder {} isn't on this computer any more. Pick another path or detach it.",
-                missing.display()
-            )),
-            None,
-        );
-    }
-
     let named_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -431,11 +434,40 @@ pub fn run(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let force_create = args
-        .get("create")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let force_create = args.get("create").and_then(Value::as_bool).unwrap_or(false);
     let use_existing = args.get("use_existing").and_then(Value::as_bool);
+
+    // (a) already pinned and present — keep it unless the caller explicitly
+    // asked to create a new folder or switch to a different path.
+    if let Some(path) = pinned_folder(&config_dir, conversation_id) {
+        let same_path = named_path.is_none_or(|raw| {
+            let expanded = expand_user_path(raw);
+            let a = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            let b = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            a == b
+        });
+        if !force_create && same_path {
+            return (
+                ToolOutput::ok(format!("Already working in {}.", path.display())),
+                Some(Bound {
+                    path,
+                    created: false,
+                }),
+            );
+        }
+    }
+    // Missing/unplugged: never silently replace unless explicitly creating/rebinding a path.
+    if named_path.is_none() && !force_create {
+        if let Some(missing) = missing_pinned(&config_dir, conversation_id) {
+            return (
+                ToolOutput::ok(format!(
+                    "The attached folder {} isn't on this computer any more. Pick another path or detach it.",
+                    missing.display()
+                )),
+                None,
+            );
+        }
+    }
 
     // Answer to a persisted ambiguous ask
     if let Some(use_existing) = use_existing {
@@ -454,11 +486,7 @@ pub fn run(
                 );
             }
             let label = name
-                .or_else(|| {
-                    suggested
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                })
+                .or_else(|| suggested.file_name().and_then(|n| n.to_str()))
                 .unwrap_or("new-project");
             return match create_and_register(&config_dir, label) {
                 Ok(path) => finish_bind(&config_dir, conversation_id, &path, true),
@@ -479,25 +507,22 @@ pub fn run(
         if path.is_dir() {
             return finish_bind(&config_dir, conversation_id, &path, false);
         }
-        if force_create || name.is_some() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    let _ = upsert_path(&config_dir, &path);
-                    return finish_bind(&config_dir, conversation_id, &path, true);
-                }
-                Err(e) => return (ToolOutput::err(e.to_string()), None),
-            }
+        if use_existing == Some(true) {
+            return (
+                ToolOutput::err(format!(
+                    "Existing folder {} isn't on disk any more.",
+                    path.display()
+                )),
+                None,
+            );
         }
-        return (
-            ToolOutput::err(format!(
-                "Folder {} isn't on this computer. Pass create:true to make it.",
-                path.display()
-            )),
-            None,
-        );
+        match std::fs::create_dir_all(&path) {
+            Ok(()) => {
+                let _ = upsert_path(&config_dir, &path);
+                return finish_bind(&config_dir, conversation_id, &path, true);
+            }
+            Err(e) => return (ToolOutput::err(e.to_string()), None),
+        }
     }
 
     let Some(label) = name else {
@@ -531,10 +556,7 @@ pub fn run(
             if let Err(e) = save_ask(&config_dir, conversation_id, &suggested) {
                 return (ToolOutput::err(e), None);
             }
-            (
-                ToolOutput::ok(ambiguous_message(&suggested)),
-                None,
-            )
+            (ToolOutput::ok(ambiguous_message(&suggested)), None)
         }
     }
 }
@@ -679,5 +701,66 @@ mod tests {
         assert!(out.text.starts_with("Create a new folder at "));
         assert!(load_ask(&cfg, "chat-ambig").is_some());
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn creates_named_path_without_create_flag_and_rebinds_to_new_path() {
+        let cfg = temp_config("auto-create-rebind");
+        let _guard = crate::perm::ConfigGuard::set(cfg.clone());
+        let first = cfg.join("nested").join("first-app");
+        let (out1, bound1) = run(
+            "chat-rebind",
+            &json!({"path": first.to_string_lossy()}),
+            false,
+        );
+        assert!(!out1.failed, "{}", out1.text);
+        assert!(first.is_dir());
+        assert!(bound1.expect("bound1").created);
+        assert_eq!(
+            pinned_folder(&cfg, "chat-rebind").as_deref(),
+            Some(first.as_path())
+        );
+
+        let second = cfg.join("nested").join("second-app");
+        let (out2, bound2) = run(
+            "chat-rebind",
+            &json!({"path": second.to_string_lossy()}),
+            false,
+        );
+        assert!(!out2.failed, "{}", out2.text);
+        assert!(second.is_dir());
+        assert_eq!(bound2.expect("bound2").path, second);
+        assert_eq!(
+            pinned_folder(&cfg, "chat-rebind").as_deref(),
+            Some(second.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn wants_project_folder_matches_folder_asks_and_unbound_coding_tasks() {
+        let code_brief = crate::brain::Brief {
+            intent: crate::brain::Intent::Task,
+            domain: "code".into(),
+            confidence: 90,
+            ..Default::default()
+        };
+        assert!(wants_project_folder(
+            "create a folder for this app",
+            None,
+            false
+        ));
+        assert!(wants_project_folder("start a new repo", None, false));
+        assert!(wants_project_folder(
+            "build a tiny CLI",
+            Some(&code_brief),
+            true
+        ));
+        assert!(!wants_project_folder(
+            "build a tiny CLI",
+            Some(&code_brief),
+            false
+        ));
+        assert!(!wants_project_folder("what time is it?", None, true));
     }
 }
