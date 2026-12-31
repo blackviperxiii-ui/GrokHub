@@ -634,12 +634,24 @@ pub fn plan(n: Now<'_>) -> Plan {
         && stand_in != Some(StandIn::StartLight)
         && n.start.is_some_and(|s| s.tier > Tier::Light);
     let leaving_held = leaves_held(&n, running, &target);
+    // Casual Light: leave a warm Reasoning model for the everyday chat model
+    // immediately — the swap cooldown must not keep flapping latency.
+    let leaving_reasoner = stand_in == Some(StandIn::StartLight)
+        && n.start.is_some_and(|s| {
+            s.tier == Tier::Light
+                && matches!(
+                    s.class,
+                    super::light_start::TaskClass::Casual | super::light_start::TaskClass::QuickQa
+                )
+        })
+        && catalog_for(running).is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
     let immediate_swap = asked
         || adult_boundary
         || n.explicit_pick
         || running_forbidden
         || leaving_light
         || leaving_held
+        || leaving_reasoner
         || forced_mismatch;
     let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
         replies_in_flight(&n)
@@ -701,6 +713,11 @@ fn stays_big(
         // (such as coding when `home` itself is the coding pick).
         if prev == TaskKind::Adult || matches!(n.task, Some(k) if k != TaskKind::Chat && k != prev)
         {
+            return false;
+        }
+        // Reasoning specialists never linger into casual chat — load cost
+        // is worth paying once so small talk stays on the fast chat model.
+        if prev == TaskKind::Reason && matches!(n.task, Some(TaskKind::Chat) | None) {
             return false;
         }
         // A model picked for the last task stays for everyday chat in
@@ -1015,32 +1032,149 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     (home_path, None)
 }
 
+/// True when a catalog row is fine for casual / Light-start chat: not a
+/// Reasoning variant (those add thinking latency and flap VRAM).
+fn casual_ok(m: &LocalModel) -> bool {
+    coding_ok(m) && !super::local_ladder::is_reasoning_local(m.id)
+}
+
+/// Record a casual-lane model switch in the Learning event log (ids and
+/// reason only; never the user's words) so future flapping is diagnosable.
+fn note_casual_switch(from_id: &str, to_id: &str, reason: &str) {
+    if from_id == to_id || !nyx_core::learn::events::started() {
+        return;
+    }
+    let now_ms = super::local_sidecar::unix_ms();
+    let rec_gen = nyx_core::learn::hub::recording_generation().unwrap_or(0);
+    let ctx_hash = nyx_core::learn::hub::context().context_hash();
+    let did = format!("casual_sticky:{from_id}:{to_id}:{now_ms}");
+    let features = format!(
+        r#"{{"from":{from},"to":{to},"reason":{reason},"lane":"casual"}}"#,
+        from = serde_json::to_string(from_id).unwrap_or_else(|_| "\"\"".into()),
+        to = serde_json::to_string(to_id).unwrap_or_else(|_| "\"\"".into()),
+        reason = serde_json::to_string(reason).unwrap_or_else(|_| "\"\"".into()),
+    );
+    let rec = nyx_core::learn::events::DecisionRecord::new(
+        did,
+        now_ms,
+        "casual_sticky",
+        1,
+        to_id.to_string(),
+        vec![from_id.to_string(), to_id.to_string()],
+        None,
+        false,
+        ctx_hash,
+        nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+        features,
+        Vec::new(),
+        nyx_core::learn::events::EligibilityFlags {
+            guard: false,
+            holdout: false,
+            privacy_stage: 0,
+        },
+        rec_gen,
+        true,
+        None,
+    );
+    nyx_core::learn::events::record_decision(rec);
+}
+
+/// Fastest casual-capable model on disk at or below `home` (by catalog
+/// speed, then lighter). Used by Light-start so casual chat sticks to the
+/// everyday model instead of a warm reasoner.
+fn fastest_casual_below(
+    home: &LocalModel,
+    on_disk: &[(&'static LocalModel, PathBuf)],
+    refused: &[PathBuf],
+) -> Option<PathBuf> {
+    let ids: Vec<&str> = on_disk
+        .iter()
+        .filter(|(m, p)| {
+            (m.run_mb <= home.run_mb || m.id == home.id)
+                && casual_ok(m)
+                && !refused.contains(p)
+        })
+        .map(|(m, _)| m.id)
+        .collect();
+    let pick = super::local_ladder::pick_fastest_casual(&ids)?;
+    on_disk
+        .iter()
+        .find(|(m, _)| m.id == pick)
+        .map(|(_, p)| p.clone())
+}
+
 /// The model a Light-tier turn runs on: a model already warm and lighter
 /// than the pick, else the pick itself while it is still inside its grace
 /// window (a swap down and back up would cost two loads), else the lightest
 /// model on disk. `None` for any other tier, so the pick and the
 /// Performance step-up decide as before.
+///
+/// Casual / quick-QA Light turns never keep a warm Reasoning model through
+/// grace: they step to the fastest capable everyday chat model instead.
 fn start_light(
     n: &Now<'_>,
     home: &LocalModel,
     smallest: &dyn Fn() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let start = n.start.filter(|s| s.tier == Tier::Light)?;
+    let casual_turn = matches!(
+        start.class,
+        super::light_start::TaskClass::Casual | super::light_start::TaskClass::QuickQa
+    );
+    let casual_pick = || {
+        if casual_turn {
+            fastest_casual_below(home, n.on_disk, n.refused).or_else(smallest)
+        } else {
+            smallest()
+        }
+    };
     if let Some((running, _)) = n.loaded {
-        let lighter_warm = catalog_for(running).is_some_and(|m| {
+        let running_m = catalog_for(running);
+        let running_reasoner = running_m.is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
+        // Casual chat: leave a warm reasoner immediately for the everyday model.
+        if casual_turn && running_reasoner {
+            let next = casual_pick();
+            if let (Some(to), Some(from)) = (next.as_ref(), running_m) {
+                let to_id = catalog_for(to).map(|m| m.id).unwrap_or("?");
+                note_casual_switch(from.id, to_id, "leave_reasoner");
+            }
+            return next;
+        }
+        let lighter_warm = running_m.is_some_and(|m| {
             m.run_mb < home.run_mb
                 && coding_ok(m)
+                && (!casual_turn || casual_ok(m))
                 && !n.refused.contains(&running.to_path_buf())
                 && tool_standing(n, m) >= tool_standing(n, home)
         });
         if lighter_warm {
             return Some(running.to_path_buf());
         }
+        // Casual stickiness: keep the warm model only when it already is the
+        // fastest casual target (near-tie / session affinity). A heavy home
+        // that merely isn't a reasoner still steps down after grace.
+        if casual_turn {
+            if let Some(target) = casual_pick() {
+                if running == target.as_path() {
+                    return Some(running.to_path_buf());
+                }
+            }
+        }
         if n.secs_since_use < start.grace_secs {
+            // Grace keeps a warm bigger pick — but not a reasoner on casual.
+            if casual_turn && (home_is_reasoner(home) || running_reasoner) {
+                return casual_pick();
+            }
             return None;
         }
+    } else if casual_turn && home_is_reasoner(home) {
+        return casual_pick();
     }
-    smallest()
+    casual_pick()
+}
+
+fn home_is_reasoner(home: &LocalModel) -> bool {
+    super::local_ladder::is_reasoning_local(home.id)
 }
 
 /// The model a chat's tier runs on, when it isn't the walk's to decide:

@@ -800,7 +800,16 @@ fn a_model_picked_for_a_task_stays_for_chat_and_a_game_still_wins() {
         scale: with_room(free_room()),
         ..now(&home, &disk)
     };
-    assert_eq!(plan(on_reasoner), Plan::Keep, "no reload back and forth");
+    // Reasoning specialists never linger into everyday chat — leave for the
+    // pick immediately so small talk doesn't pay "Thought for Ns".
+    assert_eq!(
+        plan(on_reasoner),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "leave the reasoner for chat; do not flap VRAM the other way later"
+    );
     let off = Now {
         dynamic: false,
         ..on_reasoner
@@ -3074,5 +3083,122 @@ fn offline_the_lineup_coder_on_disk_takes_code_turns() {
             ..turn(TaskKind::Code)
         }),
         loads(MID, None)
+    );
+}
+
+/// Six casual Main-chat turns: with Gemma 4 E2B and Ministral 3 8B
+/// Reasoning both on disk, every turn stays on the fast chat model.
+#[test]
+fn casual_turns_stay_sticky_on_fast_chat_not_the_reasoner() {
+    use super::super::light_start::{classify, Turn};
+
+    const TURNS: &[&str] = &[
+        "ah honestly just trying to power through some pr's…",
+        "https://x.com/elonmusk/status/2138440381725319215",
+        "i hope not i'd like to get my hands on Grok 5.0 tonight",
+        "looks like we finally got the print going right…",
+        "apparently i just needed to grease the machine lol",
+        "for sure so hows your day going so far",
+    ];
+
+    let disk = on_disk_of(&[SMALL, MINISTRAL_8B]);
+    let home_reasoner = file(MINISTRAL_8B);
+    let gemma = file(SMALL);
+
+    // Each turn classifies as Casual/QuickQa Light, and even with the
+    // reasoner warm (or as home) the plan stays on Gemma.
+    let mut loaded: Option<(&Path, Option<StandIn>)> = Some((&home_reasoner, None));
+    for (i, text) in TURNS.iter().enumerate() {
+        let c = classify(&Turn {
+            class: "chat:default",
+            text,
+            ctx_tokens: (text.len() as u64).div_ceil(4),
+            coding: false,
+            picture: false,
+            prior_user: &[],
+        });
+        assert!(
+            matches!(c.class, TaskClass::Casual | TaskClass::QuickQa),
+            "turn {i} ({text:?}) must stay casual/quick, got {:?}",
+            c.class
+        );
+        let start = Some(start_at(c.class, Tier::Light, Pressure::Normal));
+        let n = Now {
+            home: &home_reasoner,
+            loaded,
+            start,
+            secs_since_use: 0, // inside grace: still must leave the reasoner
+            task: Some(TaskKind::Chat),
+            ..now(&home_reasoner, &disk)
+        };
+        let p = plan(n);
+        let on_gemma = matches!(
+            &p,
+            Plan::Load {
+                model,
+                stand_in: Some(StandIn::StartLight)
+            } if model == &gemma
+        ) || (matches!(&p, Plan::Keep) && loaded == Some((&gemma, Some(StandIn::StartLight))));
+        assert!(
+            on_gemma,
+            "turn {i} ({text:?}): expected sticky Gemma, got {p:?}"
+        );
+        loaded = Some((&gemma, Some(StandIn::StartLight)));
+    }
+
+    // Warm Gemma stays (hysteresis) for another casual turn.
+    assert_eq!(
+        plan(Now {
+            home: &home_reasoner,
+            loaded: Some((&gemma, Some(StandIn::StartLight))),
+            start: Some(light(120)),
+            secs_since_use: 5,
+            task: Some(TaskKind::Chat),
+            ..now(&home_reasoner, &disk)
+        }),
+        Plan::Keep,
+        "warm everyday model sticks for casual"
+    );
+
+    // A genuine coding turn still escalates to a stronger/coding-capable model.
+    let code = Now {
+        home: &home_reasoner,
+        loaded: Some((&gemma, Some(StandIn::StartLight))),
+        task: Some(TaskKind::Code),
+        start: None,
+        scale: with_room(huge_room()),
+        ..now(&home_reasoner, &disk)
+    };
+    let code_plan = plan(code);
+    assert!(
+        !matches!(
+            &code_plan,
+            Plan::Load {
+                model,
+                stand_in: Some(StandIn::StartLight)
+            } if model == &gemma
+        ),
+        "coding must leave the casual sticky path: {code_plan:?}"
+    );
+}
+
+#[test]
+fn near_tie_scores_do_not_flip_away_from_warm_casual() {
+    // Two everyday chat models: warm MID stays when already loaded for Light
+    // casual (hysteresis), even though SMALL is lighter.
+    let disk = on_disk_of(&[SMALL, MID]);
+    let home = file(MID);
+    let warm = file(MID);
+    assert_eq!(
+        plan(Now {
+            home: &home,
+            loaded: Some((&warm, Some(StandIn::StartLight))),
+            start: Some(light(120)),
+            secs_since_use: 1,
+            task: Some(TaskKind::Chat),
+            ..now(&home, &disk)
+        }),
+        Plan::Keep,
+        "warm casual model is sticky; near-ties must not flap"
     );
 }
