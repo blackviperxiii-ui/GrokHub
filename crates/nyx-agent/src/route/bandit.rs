@@ -1202,9 +1202,18 @@ pub fn steer(
         || turn.arms.len() < 2
         || s.guard == Some(ATTENTION_GUARD)
     {
+        // Sticky / casual / mid-conversation: never explore and never let
+        // sequence or playbook learners rewrite the live model.
         put(s.key, wait);
         return route;
     }
+    // Sequence shadow features (#3648) stay off the live path until the
+    // ramp flag is promoted. Exploration here is only the bandit's own
+    // rate-limited start-of-conversation sample.
+    debug_assert!(
+        !super::sequence::may_rewrite_live_route(),
+        "sequence live ramp is on: re-check sticky no_sample before shipping"
+    );
     let mut rng = Rng::new(turn_hash(&format!("{}\u{1f}{}", s.key, s.turn)));
     let c = choose_with(&turn, &ctx, &bias, &mut rng);
     let arm = &turn.arms[c.arm];
@@ -1286,8 +1295,8 @@ pub fn steer(
             recording_gen: generation,
             payload_json: format!(r#"{{"turn":{}}}"#, s.turn),
         });
-        // Sequence-aware shadow candidate: never changes the live route while
-        // SEQUENCE_RAMP_LIVE is false. Uses a precomputed in-memory snapshot.
+        // Sequence-aware shadow candidate only. Never assign `route` from
+        // this block — live stickiness / no_sample already decided above.
         let snap = super::sequence::snapshot(s.key, &s.ctx, now_ms);
         let eligible: Vec<usize> = (0..turn.arms.len())
             .filter(|&i| {

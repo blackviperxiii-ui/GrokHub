@@ -18,7 +18,18 @@ use nyx_core::learn::sequence::{
 };
 
 /// Internal flag: live ramp stays off; shadow-only until promotion.
+///
+/// While this is `false`, sequence features must never rewrite the live
+/// routed model (bandit explore, sticky pins, or Planner/Executor). Shadow
+/// logging and OPE scoring may still run.
 pub const SEQUENCE_RAMP_LIVE: bool = false;
+
+/// True only when sequence features are allowed to influence the live route.
+/// Callers that pick or swap models must treat `false` as a hard no.
+pub fn may_rewrite_live_route() -> bool {
+    SEQUENCE_RAMP_LIVE
+}
+
 /// Shadow learner name written to the `shadow` / decisions tables.
 pub const LEARNER: &str = "route_sequence";
 /// Bounded pending shadow queue; overflow drops new work.
@@ -297,18 +308,24 @@ pub fn shadow_arm(
         return None;
     }
     let w = blend_weight(settled, calibration_ok, snap.values[nyx_core::learn::sequence::feat::VALID] > 0.5);
-    // Even in shadow (w=0 for live), still score the candidate with full
-    // sequence signal for logging; live routing never sees this.
+    // Shadow scoring only: live routing never reads this result into `serve`
+    // or sticky pins. `w` stays 0 while [`SEQUENCE_RAMP_LIVE`] is false.
+    debug_assert!(
+        !may_rewrite_live_route() || w > 0.0 || !calibration_ok,
+        "live sequence ramp must not silently stay at zero when enabled"
+    );
     let boost = linear_score(snap, theta);
     let mut best = (eligible[0], f64::NEG_INFINITY);
     for &i in eligible {
-        let score = means[i] + boost;
+        // Means alone are enough for a stable shadow pick when w==0; the
+        // boost is logged via model_p, never applied to the live route.
+        let score = means[i] + if may_rewrite_live_route() { w * boost } else { boost };
         if score > best.1 {
             best = (i, score);
         }
     }
     let p = (1.0 / (1.0 + (-best.1).exp())).clamp(0.01, 0.99);
-    let _ = w; // reserved for live blend
+    let _ = w;
     Some((best.0, p))
 }
 
@@ -460,6 +477,28 @@ mod tests {
         assert_eq!(blend_weight(40, true, false), 0.0);
         // Defined ramp still computable for promotion tests.
         assert!((sequence_ramp_weight(30) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sequence_must_not_rewrite_live_route_until_ramp_promoted() {
+        // Gate is a named API so promotion flips one function, not every call site.
+        assert!(!may_rewrite_live_route());
+        const {
+            assert!(!SEQUENCE_RAMP_LIVE);
+        }
+        // Fail-streak pressure still only feeds shadow scoring.
+        note_settled("seq-live-guard", "chat:default", false, true, true, true, 1, 1_000);
+        note_settled("seq-live-guard", "chat:default", false, true, true, true, 1, 2_000);
+        note_settled("seq-live-guard", "chat:default", false, true, true, true, 1, 3_000);
+        let snap = snapshot("seq-live-guard", "chat:default", 4_000);
+        let means = [0.9_f64, 0.2];
+        let pick = shadow_arm(&[0, 1], &means, &snap, &default_theta(), 10, true);
+        assert!(pick.is_some(), "shadow may still score");
+        assert_eq!(
+            blend_weight(40, true, true),
+            0.0,
+            "live blend weight must stay off"
+        );
     }
 
     #[test]
