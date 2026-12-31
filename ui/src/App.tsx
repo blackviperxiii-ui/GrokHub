@@ -456,7 +456,7 @@ export function App() {
     }, []),
   );
   useLowFilamentNotice(
-    inShell() && caps.printLab && !caps.remote,
+    inShell() && Boolean(caps.printLab) && !caps.remote,
     useCallback(() => {
       const yes: NoticeAction = { kind: "lowFilamentYes", label: "Yes" };
       const no: NoticeAction = { kind: "lowFilamentNo", label: "No" };

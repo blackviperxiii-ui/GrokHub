@@ -1247,7 +1247,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
         Route::CodeTask => {
             // Loopback-only: outside orchestrators attach over authenticated
             // loopback when Web Access is on; LAN peers use the desktop app.
-            if !req.remote_addr().ip().is_loopback() {
+            if !req.remote_addr().is_some_and(|addr| addr.ip().is_loopback()) {
                 return send_json(
                     req,
                     403,

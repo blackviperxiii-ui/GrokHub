@@ -238,14 +238,12 @@ impl Comments {
                         }
                     }
                 }
-                "filament_colour" | "filament_color" => {
-                    if found.colors.is_empty() {
-                        for (i, word) in value.split(';').enumerate() {
-                            let word = word.trim().trim_matches('"');
-                            if !word.is_empty() {
-                                if let Ok(tool) = u8::try_from(i) {
-                                    found.colors.insert(tool, word.to_string());
-                                }
+                "filament_colour" | "filament_color" if found.colors.is_empty() => {
+                    for (i, word) in value.split(';').enumerate() {
+                        let word = word.trim().trim_matches('"');
+                        if !word.is_empty() {
+                            if let Ok(tool) = u8::try_from(i) {
+                                found.colors.insert(tool, word.to_string());
                             }
                         }
                     }

@@ -10,32 +10,22 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use nyx_core::print3d::{low_filament_from_ledger, LowFilamentNotice, LowFilamentSource};
+use nyx_core::print3d::{low_filament_from_ledger, LowFilamentNotice};
 use nyx_core::print_ledger::{self, Ledger, SlotAt};
 
-use super::notice::PrintNotice;
 use super::require_print_lab;
 use super::send::{SendPrepareRequest, SlotMappingInput};
 use crate::ShellState;
 
 pub const PREFS_FILE: &str = "print-lab-low-filament.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LowFilamentPrefs {
     /// Heads-up before print start when a mapped spool looks short.
     pub enabled: bool,
     /// Yes/No opt-in was answered (Settings toggle or the notice).
     pub answered: bool,
-}
-
-impl Default for LowFilamentPrefs {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            answered: false,
-        }
-    }
 }
 
 fn prefs_path(config_dir: &Path) -> std::path::PathBuf {
@@ -114,18 +104,6 @@ pub fn heads_up(
     low_filament_from_ledger(&needs, &remaining, 1.1)
 }
 
-pub fn notice_for(printer: &str, notice: &LowFilamentNotice) -> PrintNotice {
-    PrintNotice::low_filament(printer, &notice.line)
-}
-
-/// Documented source for the PR / Settings note.
-pub fn source_label(source: LowFilamentSource) -> &'static str {
-    match source {
-        LowFilamentSource::Slice => "slice",
-        LowFilamentSource::Ledger => "ledger",
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn print_lab_low_filament_prefs(
     state: State<'_, ShellState>,
@@ -167,6 +145,7 @@ mod tests {
     use std::path::PathBuf;
 
     use nyx_core::creality::{JobFacts, ToolNeed};
+    use nyx_core::print3d::LowFilamentSource;
     use nyx_core::print_ledger::SpoolEdit;
 
     use crate::print_lab::send::SlotRefDto;
@@ -206,7 +185,7 @@ mod tests {
         print_ledger::save_spool(
             &dir.0,
             SpoolEdit {
-                id: Some("red".into()),
+                id: None,
                 name: Some("Red PLA".into()),
                 vendor: None,
                 material: Some("PLA".into()),
@@ -251,7 +230,6 @@ mod tests {
         assert_eq!(notice.source, LowFilamentSource::Ledger);
         assert!(notice.line.contains("filament 1"));
         assert!(notice.line.contains("10 g"));
-        assert_eq!(source_label(notice.source), "ledger");
     }
 
     #[test]

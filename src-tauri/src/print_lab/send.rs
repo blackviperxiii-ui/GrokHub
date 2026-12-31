@@ -169,23 +169,24 @@ pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile,
     Err("Choose a .3mf, .gcode.3mf, or .gcode file.".into())
 }
 
-fn merge_tool_needs(into: &mut Vec<ToolNeed>, extra: &[ToolNeed]) {
-    for s in extra {
-        if let Some(tool) = into.iter_mut().find(|t| t.tool == s.tool) {
-            if tool.material.is_none() {
-                tool.material = s.material.clone();
-            }
-            if tool.color.is_none() {
-                tool.color = s.color.clone();
-            }
-            if tool.grams.is_none() {
-                tool.grams = s.grams;
-            }
-        } else {
-            into.push(s.clone());
+/// Fill missing material / color / grams on tools already in the job. Does not
+/// invent new tools — `JobFacts::from_gcode` already picks the used T numbers,
+/// and inventing unused comment slots breaks CFS auto-mapping.
+fn enrich_tool_needs(into: &mut [ToolNeed], extra: &[ToolNeed]) {
+    for tool in into.iter_mut() {
+        let Some(s) = extra.iter().find(|e| e.tool == tool.tool) else {
+            continue;
+        };
+        if tool.material.is_none() {
+            tool.material = s.material.clone();
+        }
+        if tool.color.is_none() {
+            tool.color = s.color.clone();
+        }
+        if tool.grams.is_none() {
+            tool.grams = s.grams;
         }
     }
-    into.sort_by_key(|t| t.tool);
 }
 
 fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
@@ -198,8 +199,7 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
         .as_ref()
         .map(PaintedSummary::to_tool_needs)
         .filter(|tools| !tools.is_empty());
-    // Creality Print 8.0 idx / estimate comments name every CFS slot even when
-    // a truncated body only shows T0. Prefer the wider per-slot list.
+    // Creality Print 8.0 idx lines fill grams/type/color on tools the body uses.
     let from_estimate = loaded.gcode_bytes.as_deref().map(|bytes| {
         nyx_core::print3d::estimate_from_gcode(1, bytes)
             .filaments
@@ -209,21 +209,21 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
 
     match (from_gcode, from_summary) {
         (Some(mut facts), Some(extra)) => {
-            merge_tool_needs(&mut facts.tools, &extra);
+            enrich_tool_needs(&mut facts.tools, &extra);
             if let Some(est) = from_estimate.as_ref() {
-                merge_tool_needs(&mut facts.tools, est);
+                enrich_tool_needs(&mut facts.tools, est);
             }
             Some(facts)
         }
         (Some(mut facts), None) => {
             if let Some(est) = from_estimate.as_ref() {
-                merge_tool_needs(&mut facts.tools, est);
+                enrich_tool_needs(&mut facts.tools, est);
             }
             Some(facts)
         }
         (None, Some(mut tools)) => {
             if let Some(est) = from_estimate.as_ref() {
-                merge_tool_needs(&mut tools, est);
+                enrich_tool_needs(&mut tools, est);
             }
             Some(JobFacts {
                 tools,
@@ -231,6 +231,8 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
                 manual_pa: false,
             })
         }
+        // Footer-only / estimate-only files (no T changes, no paint summary):
+        // use the comment slot list so CFS multicolor still gets every tool.
         (None, None) => from_estimate.filter(|t| !t.is_empty()).map(|tools| JobFacts {
             tools,
             bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
