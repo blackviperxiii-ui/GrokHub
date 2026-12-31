@@ -80,9 +80,13 @@ Intel in one DMG); there are no separate arm64/x86_64 8.0 DMGs. No fallback to
 ## Detection / Windows
 
 Windows installs still place `CrealityPrint.exe` next to
-`CrealityPrint_Slicer.dll`. Print Lab keeps refusing anything older than
-7.3.0, accepts installed 7.3.x, and offers managed 8.0.0. Starts stay
-`--cli`-first with no console window (`CREATE_NO_WINDOW`).
+`CrealityPrint_Slicer.dll`. Print Lab reads **both** files: 8.0 can leave a
+stale `Creality_Print V7.3.` fragment in one and the bare build stamp
+`8.0.0.7738` in the other. A truncated `7.3` does not stop the scan early,
+and Settings shows the highest decisive version (not the offered pin alone).
+Print Lab keeps refusing anything older than 7.3.0, accepts installed 7.3.x
+and 8.x, and offers managed 8.0.0. Starts stay `--cli`-first with no console
+window (`CREATE_NO_WINDOW`).
 
 ## Live check on Linux AppImage 7738
 
