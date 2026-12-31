@@ -1185,11 +1185,18 @@ fn supersede_matching_body(store: &AmrStore, new_id: &str, old_body: &str) -> Re
     if let Some(target) = live.iter().find(|node| {
         node.id != new_id
             && !node_is_edited_or_pinned(node)
+            && !node_is_explicit_lock(node)
             && node.body.trim().eq_ignore_ascii_case(old_body)
     }) {
         store.link_once(new_id, &target.id, EdgeRel::Supersedes)?;
     }
     Ok(())
+}
+
+fn node_is_explicit_lock(node: &nyx_core::amr::Node) -> bool {
+    node.tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "explicit" | "added"))
 }
 
 fn supersede_matching_old_value(
@@ -1202,10 +1209,9 @@ fn supersede_matching_old_value(
         return Ok(());
     }
     let (live, _) = store.recallable();
-    for node in live
-        .iter()
-        .filter(|n| n.id != new_id && !node_is_edited_or_pinned(n))
-    {
+    for node in live.iter().filter(|n| {
+        n.id != new_id && !node_is_edited_or_pinned(n) && !node_is_explicit_lock(n)
+    }) {
         let body_low = node.body.trim().to_ascii_lowercase();
         let has_word = body_low
             .split(|c: char| !c.is_alphanumeric())

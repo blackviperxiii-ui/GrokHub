@@ -683,7 +683,7 @@ fn slice_after_word_phrase<'a>(hay: &'a str, needle: &str) -> Option<&'a str> {
             .next()
             .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
-            return Some(&hay[end..hay.len().min(end + 48)]);
+            return Some(trunc_at_char_boundary(&hay[end..], 48));
         }
         from = start + 1;
         if from >= hay.len() {
@@ -691,6 +691,22 @@ fn slice_after_word_phrase<'a>(hay: &'a str, needle: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// First `max_bytes` of `s`, cut on a UTF-8 character boundary (never mid-codepoint).
+fn trunc_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
 }
 
 fn has_id_token(after: &str, min_digits: usize, max_digits: usize) -> bool {
@@ -873,5 +889,16 @@ mod tests {
                 "unexpected financial/gov ID match for: {safe}"
             );
         }
+    }
+
+    #[test]
+    fn labeled_id_scan_truncates_on_utf8_char_boundary() {
+        // Non-ASCII after a label used to panic when the 48-byte cutoff landed
+        // inside a multi-byte character (é is two bytes).
+        let text = format!("ssn {}é", "a".repeat(46));
+        assert!(!has_financial_or_gov_id(&text));
+        let text = format!("national id {}é", "b".repeat(40));
+        assert!(!has_financial_or_gov_id(&text));
+        assert!(has_financial_or_gov_id("ssn 123-45-6789"));
     }
 }
