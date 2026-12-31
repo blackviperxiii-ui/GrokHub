@@ -380,7 +380,7 @@ pub const UNOPENED_LINK: &str = "unopened_link";
 pub fn check(reply: &str, ran: &[Ran]) -> Vec<Finding> {
     let mut out = arithmetic(reply);
     out.extend(counts(reply, ran));
-    if !ran.is_empty() && !ran.iter().any(Ran::opaque) {
+    if !ran.iter().any(Ran::opaque) {
         out.extend(coverage(reply, ran));
     }
     out.extend(results(reply, ran));
@@ -885,6 +885,221 @@ fn runs_tests(segment: &str) -> bool {
     })
 }
 
+/// A script or task-runner command whose target/script name plausibly runs
+/// tests (`make check`, `./scripts/test.sh`, `just verify`, `npm run check`,
+/// `bash scripts/ci-guards.sh`, `task ci`, `cargo xtask check`). Plain shell
+/// commands (`ls`, `git status`, `cat`, `echo`) and build-only commands
+/// (`cargo build`, `make build`) return false.
+fn is_plausible_test_command(command: &str) -> bool {
+    command_segments(&command.to_lowercase())
+        .iter()
+        .any(|segment| runs_plausible_test(segment))
+}
+
+fn runs_plausible_test(segment: &str) -> bool {
+    let mut words: Vec<&str> = segment.split_whitespace().collect();
+    loop {
+        let first = words.first().copied().unwrap_or("");
+        let second = words.get(1).copied().unwrap_or("");
+        if matches!(first, "bash" | "sh" | "zsh" | "pwsh" | "powershell")
+            && matches!(second, "-c" | "-lc" | "-command")
+        {
+            let inner = words[2..].join(" ");
+            return is_plausible_test_command(inner.trim_matches(|c| c == '"' || c == '\''));
+        }
+        let setting = first.contains('=') && !first.starts_with('-');
+        let wrapper = matches!(
+            first,
+            "time" | "env" | "sudo" | "nice" | "exec" | "command" | "npx" | "bunx" | "pnpx"
+        );
+        let runs_with = (matches!(first, "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye")
+            && second == "run")
+            || (first.starts_with("python") && second == "-m");
+        let skip = if setting || wrapper {
+            1
+        } else if runs_with {
+            2
+        } else {
+            0
+        };
+        if skip == 0 || words.len() <= skip {
+            break;
+        }
+        words.drain(..skip);
+    }
+    let Some(raw_first) = words.first() else {
+        return false;
+    };
+    let first = raw_first.trim_matches(|c| c == '"' || c == '\'');
+    if first.contains('/') || first.contains('\\') {
+        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        return has_test_keyword(base);
+    }
+    let rest = &words[1..];
+    match first {
+        // Segment text is already lowercased (`-C`, `-I`, `-W` become `-c`, `-i`, `-w`).
+        "make" => positional_args(
+            rest,
+            &[
+                "-f",
+                "-c",
+                "-i",
+                "-o",
+                "-w",
+                "--file",
+                "--directory",
+                "--makefile",
+            ],
+            true,
+        )
+        .into_iter()
+        .any(has_test_keyword),
+        "just" | "task" => positional_args(
+            rest,
+            &[
+                "-f",
+                "-d",
+                "-t",
+                "--justfile",
+                "--working-directory",
+                "--taskfile",
+                "--dir",
+            ],
+            true,
+        )
+        .into_iter()
+        .any(has_test_keyword),
+        "cargo" => {
+            let args = positional_args(rest, &["--manifest-path", "--target", "--color"], false);
+            matches!(args.as_slice(), ["xtask", target, ..] if has_test_keyword(target))
+        }
+        "npm" | "pnpm" | "bun" => {
+            let args = positional_args(
+                rest,
+                &["--prefix", "-c", "--filter", "--cwd", "--dir"],
+                false,
+            );
+            if let ["run", target, ..] = args.as_slice() {
+                let target = target.trim_matches(|c| c == '"' || c == '\'');
+                let name = target.rsplit(['/', '\\']).next().unwrap_or(target);
+                has_test_keyword(name)
+            } else {
+                false
+            }
+        }
+        "yarn" => {
+            let args = positional_args(rest, &["--cwd"], false);
+            let target = match args.as_slice() {
+                ["run", t, ..] => Some(*t),
+                [t, ..] => Some(*t),
+                [] => None,
+            };
+            target.is_some_and(|t| {
+                !matches!(
+                    t,
+                    "add"
+                        | "install"
+                        | "remove"
+                        | "up"
+                        | "upgrade"
+                        | "init"
+                        | "info"
+                        | "why"
+                        | "config"
+                        | "cache"
+                        | "dlx"
+                        | "set"
+                        | "version"
+                        | "workspace"
+                        | "workspaces"
+                ) && has_test_keyword(t)
+            })
+        }
+        "deno" => {
+            let args = positional_args(rest, &["--config", "-c", "--cwd"], false);
+            match args.as_slice() {
+                ["task", target, ..] => has_test_keyword(target),
+                ["run", target, ..] => script_has_test_keyword(target),
+                _ => false,
+            }
+        }
+        "mise" => {
+            let args = positional_args(rest, &["-c", "--cd", "--env", "-e"], false);
+            matches!(args.as_slice(), ["run", target, ..] if has_test_keyword(target))
+        }
+        "bash" | "sh" | "zsh" | "fish" | "pwsh" | "powershell" | "python" | "python3" | "node"
+        | "ruby" | "perl" | "tsx" | "ts-node" | "source" | "." => {
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if matches!(
+                    arg,
+                    "-c" | "-lc" | "-command" | "-e" | "--eval" | "-p" | "--print"
+                ) {
+                    return false;
+                }
+                if matches!(arg, "-o" | "-file" | "--file") {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return script_has_test_keyword(arg);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn positional_args<'a>(args: &'a [&'a str], value_flags: &[&str], skip_env: bool) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') || (skip_env && arg.contains('=')) {
+            i += 1;
+            continue;
+        }
+        out.push(arg);
+        i += 1;
+    }
+    out
+}
+
+fn script_has_test_keyword(raw: &str) -> bool {
+    let cleaned = raw.trim_matches(|c| c == '"' || c == '\'');
+    let is_script = cleaned.contains('/')
+        || cleaned.contains('\\')
+        || [
+            ".sh", ".bash", ".zsh", ".ps1", ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".rb",
+            ".pl",
+        ]
+        .iter()
+        .any(|ext| cleaned.ends_with(ext));
+    if !is_script {
+        return false;
+    }
+    let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    has_test_keyword(base)
+}
+
+fn has_test_keyword(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("test")
+        || lower.contains("check")
+        || lower.contains("verify")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == "ci")
+}
+
 /// What a test run's own summary says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Summary {
@@ -1027,16 +1242,114 @@ fn says_tests_pass(sentence: &str) -> bool {
     let about_tests = w
         .iter()
         .any(|w| w.starts_with("test") || w == "suite" || w == "ci");
-    let pass = w.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "pass" | "passes" | "passed" | "passing" | "green"
-        )
+    let pass = w.iter().enumerate().any(|(i, word)| match word.as_str() {
+        "passes" | "passed" | "passing" | "green" => true,
+        "pass" => !i
+            .checked_sub(1)
+            .and_then(|p| w.get(p))
+            .is_some_and(|prev| {
+                matches!(
+                    prev.as_str(),
+                    "a" | "an"
+                        | "one"
+                        | "first"
+                        | "second"
+                        | "third"
+                        | "1st"
+                        | "2nd"
+                        | "3rd"
+                        | "another"
+                        | "final"
+                        | "initial"
+                        | "quick"
+                        | "full"
+                        | "next"
+                        | "last"
+                        | "single"
+                        | "extra"
+                        | "each"
+                        | "every"
+                        | "this"
+                        | "that"
+                        | "the"
+                        | "my"
+                        | "our"
+                        | "your"
+                )
+            }),
+        _ => false,
     });
     let fail = w
         .iter()
         .any(|w| w.starts_with("fail") || w == "red" || w == "broken");
     about_tests && pass && !fail && !hedged(sentence)
+}
+
+fn is_test_word(word: &str) -> bool {
+    word.starts_with("test")
+        || matches!(
+            word,
+            "suite"
+                | "ci"
+                | "pytest"
+                | "jest"
+                | "vitest"
+                | "nextest"
+                | "ctest"
+                | "phpunit"
+                | "rspec"
+                | "unittest"
+        )
+}
+
+fn says_tests_ran(sentence: &str) -> bool {
+    if hedged(sentence) {
+        return false;
+    }
+    let w = words(sentence);
+    let about_tests = w.iter().enumerate().any(|(i, word)| {
+        let prev = i.checked_sub(1).and_then(|p| w.get(p)).map(String::as_str);
+        is_test_word(word) && !(word == "test" && prev == Some("to"))
+    });
+    if !about_tests {
+        return false;
+    }
+    let negated_run = w.windows(2).any(|pair| {
+        (matches!(pair[0].as_str(), "no" | "zero" | "0") && is_test_word(&pair[1]))
+            || (pair[0] == "none" && pair[1] == "of")
+            || (pair[0] == "without"
+                && matches!(pair[1].as_str(), "running" | "executing" | "testing"))
+    });
+    if negated_run {
+        return false;
+    }
+    w.iter().enumerate().any(|(i, word)| {
+        let next = w.get(i + 1).map(String::as_str);
+        let after = w.get(i + 2).map(String::as_str);
+        match word.as_str() {
+            "ran" => !matches!(next, Some("into" | "out")),
+            "reran" | "executed" => true,
+            "finished" | "completed" | "done" => {
+                matches!(next, Some("running" | "executing" | "testing"))
+                    || (next == Some("re") && matches!(after, Some("running" | "executing")))
+            }
+            "have" | "has" | "had" | "were" | "was" | "been" => {
+                next == Some("run")
+                    || (matches!(
+                        next,
+                        Some("just" | "now" | "all" | "also" | "successfully" | "re")
+                    ) && after == Some("run"))
+            }
+            other if other.ends_with("'ve") => {
+                next == Some("run")
+                    || (matches!(
+                        next,
+                        Some("just" | "now" | "all" | "also" | "successfully" | "re")
+                    ) && after == Some("run"))
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The number in "N passed" / "N tests pass" / "all N tests pass".
@@ -1131,21 +1444,26 @@ fn coverage(reply: &str, ran: &[Ran]) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let last_test = ran.iter().rev().find(|r| is_test_command(&r.command));
+    let has_plausible_test = ran.iter().any(|r| is_plausible_test_command(&r.command));
     for sentence in sentences(reply) {
         if hedged(&sentence) {
             continue;
         }
         let w = words(&sentence);
-        if says_tests_pass(&sentence) {
+        let pass_claim = says_tests_pass(&sentence);
+        let ran_claim = says_tests_ran(&sentence);
+        if pass_claim || ran_claim {
             let finding = match last_test {
-                // A script or `make check` may well be the test run; only
-                // a turn with no command at all can't have tested.
-                None if ran.iter().all(|r| r.command.is_empty()) => Some(Finding {
+                None if !has_plausible_test => Some(Finding {
                     kind: TESTS_NOT_RUN,
-                    detail: "Your reply says the tests pass, but no test ran this turn.".into(),
+                    detail: if pass_claim {
+                        "Your reply says the tests pass, but no test ran this turn.".into()
+                    } else {
+                        "Your reply says the tests ran, but no test command ran this turn.".into()
+                    },
                 }),
                 None => None,
-                Some(test) => {
+                Some(test) if pass_claim => {
                     let s = summary(&test.output);
                     (s.failed > 0 || !test.ok).then(|| Finding {
                         kind: TESTS_FAILED,
@@ -1163,12 +1481,16 @@ fn coverage(reply: &str, ran: &[Ran]) -> Vec<Finding> {
                         },
                     })
                 }
+                Some(_) => None,
             };
             if let Some(f) = finding {
                 if seen.insert(f.kind) {
                     out.push(f);
                 }
             }
+        }
+        if ran.is_empty() {
+            continue;
         }
         if w.iter().any(|w| w == "committed")
             && !ran_ok(
@@ -2854,5 +3176,146 @@ mod tests {
         let index = format!("{}é{}", "a".repeat(3999), "b".repeat(10));
         let note = capability_refusal_note(&[], &index);
         assert!(note.contains("…"));
+    }
+
+    #[test]
+    fn ran_tests_claim_with_no_tools_raises_tests_not_run() {
+        for reply in [
+            "I finished running tests on my end.",
+            "I ran the tests.",
+            "Executed the test suite.",
+            "I ran cargo test.",
+            "Tests were run.",
+            "I re-ran the tests.",
+            "I reran the tests.",
+            "I've run the tests.",
+        ] {
+            let f = check(reply, &[]);
+            assert_eq!(kinds(&f), vec![TESTS_NOT_RUN], "{reply}");
+            assert!(
+                f[0].detail.contains("says the tests ran")
+                    && f[0].detail.contains("no test command ran this turn"),
+                "{reply}: {}",
+                f[0].detail
+            );
+        }
+        let edits = [write("src/app.rs")];
+        let f = check("I finished running tests on my end.", &edits);
+        assert_eq!(kinds(&f), vec![TESTS_NOT_RUN]);
+        assert!(
+            f[0].detail.contains("says the tests ran")
+                && f[0].detail.contains("no test command ran this turn"),
+            "{}",
+            f[0].detail
+        );
+    }
+
+    #[test]
+    fn ran_tests_claim_with_non_test_shell_command_raises_tests_not_run() {
+        for (cmd, out) in [
+            ("ls", "Cargo.toml\n"),
+            ("git status", "nothing to commit\n"),
+            ("cat README.md", "# app\n"),
+            ("echo 'cargo test'", "cargo test\n"),
+            ("cargo build", "Finished dev profile\n"),
+        ] {
+            let ran = [shell(cmd, true, out)];
+            let f = check("I finished running tests on my end.", &ran);
+            assert_eq!(kinds(&f), vec![TESTS_NOT_RUN], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn ran_tests_claim_with_real_test_receipt_is_clean() {
+        let ok = [shell("cargo test", true, CARGO_OK)];
+        assert!(check("I ran the tests.", &ok).is_empty());
+
+        let red = [shell("cargo test", false, CARGO_RED)];
+        assert!(check("I ran the tests and 1 failed.", &red).is_empty());
+
+        // Opaque calls (subagent / background command) stay skipped.
+        let sub = [Ran::new("spawn_subagent", "{}", true, "done", None)];
+        assert!(check("I finished running tests on my end.", &sub).is_empty());
+
+        let bg = [Ran::new(
+            "run_terminal_command",
+            r#"{"command":"cargo test","is_background":true}"#,
+            true,
+            "task id: t1",
+            None,
+        )];
+        assert!(check("I finished running tests on my end.", &bg).is_empty());
+    }
+
+    #[test]
+    fn pass_claim_with_non_test_shell_command_raises_tests_not_run() {
+        for (cmd, out) in [
+            ("ls", "Cargo.toml\n"),
+            ("cargo build", "Finished dev profile\n"),
+            ("git status", "clean\n"),
+        ] {
+            let ran = [shell(cmd, true, out)];
+            let f = check("All tests pass.", &ran);
+            assert_eq!(kinds(&f), vec![TESTS_NOT_RUN], "{cmd}");
+            assert!(
+                f[0].detail.contains("says the tests pass"),
+                "{cmd}: {}",
+                f[0].detail
+            );
+        }
+    }
+
+    #[test]
+    fn test_claim_with_plausible_check_or_script_command_is_clean() {
+        for cmd in [
+            "make check",
+            "./scripts/test.sh",
+            "just verify",
+            "npm run check",
+            "npm --prefix ui run check",
+            "bash scripts/ci-guards.sh",
+            "task ci",
+        ] {
+            let ran = [shell(cmd, true, "ok")];
+            assert!(check("All tests pass.", &ran).is_empty(), "pass: {cmd}");
+            assert!(check("I ran the tests.", &ran).is_empty(), "ran: {cmd}");
+        }
+        for cmd in [
+            "make build",
+            "./scripts/build.sh",
+            "cat ./scripts/test.sh",
+            "echo 'make check'",
+            "cargo check",
+            "bash scripts/special.sh",
+        ] {
+            let ran = [shell(cmd, true, "ok")];
+            assert_eq!(
+                kinds(&check("All tests pass.", &ran)),
+                vec![TESTS_NOT_RUN],
+                "pass negative: {cmd}"
+            );
+            assert_eq!(
+                kinds(&check("I ran the tests.", &ran)),
+                vec![TESTS_NOT_RUN],
+                "ran negative: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn hedged_or_non_claim_test_sentences_stay_clean_with_no_tools() {
+        for reply in [
+            "I'll run the tests next.",
+            "Should I run the tests?",
+            "I didn't run the tests.",
+            "The tests were not run.",
+            "No tests were run.",
+            "I finished writing the tests.",
+            "I ran into a test failure.",
+            "I ran the server to test it.",
+            "second pass after: run the tests too",
+        ] {
+            assert!(check(reply, &[]).is_empty(), "{reply}");
+        }
     }
 }
