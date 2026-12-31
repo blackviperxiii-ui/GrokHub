@@ -39,6 +39,20 @@ describe("route why tooltip", () => {
     expect(routeWhy(code)).toBe(text);
   });
 
+  it.each([
+    ["sticky:switch:task_class", "Switched because this ask needs a different kind of model."],
+    ["sticky:switch:failure", "Switched because the previous model failed or timed out."],
+    ["sticky:switch:context", "Switched because this chat outgrew the previous model."],
+    ["sticky:switch:hardware", "Switched because this computer is busy, gaming, or low on memory."],
+    ["sticky:switch:user_pick", "Switched because you picked a model or retried on Frontier."],
+    ["sticky:switch:unavailable", "Switched because the previous model is unavailable."],
+    ["sticky:switch:leave_reasoner", "Switched back to the everyday chat model."],
+    ["sticky:switch:task_start", "Picked a model for this conversation or task."],
+  ])("shows sticky switch reason %s on the model line", (code, text) => {
+    expect(routeWhy(code)).toBe(text);
+    expect(ROUTE_WHY[code]).toBe(text);
+  });
+
   it("falls back for an unknown code", () => {
     expect(routeWhy("not:a:real:code")).toBe(ROUTE_WHY_FALLBACK);
     expect(routeWhy(undefined, "already warm on this computer")).toBe(
@@ -57,6 +71,9 @@ describe("route why tooltip", () => {
     expect(pillLabel("free", "GLM 5.3")).toBe("Free · GLM 5.3");
     expect(pillLabel("cloud", "Grok 4.7")).toBe("Cloud · Grok 4.7");
     expect(pillLabel(undefined, "Grok 4.7")).toBe("Grok 4.7");
+    expect(pillLabel("local", "Planned: Free Cloud · Executed: Local")).toBe(
+      "Planned: Free Cloud · Executed: Local",
+    );
   });
 
   it("uses honest trigger-specific copy for stage4 escalations and prefers dynamic detail", () => {

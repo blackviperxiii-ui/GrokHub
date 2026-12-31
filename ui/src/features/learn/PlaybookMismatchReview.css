@@ -1,0 +1,113 @@
+.pb-mismatch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  max-width: min(100%, 72rem);
+}
+
+.pb-mismatch-title {
+  margin: 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pb-mismatch-note {
+  margin: 0;
+  max-width: 68ch;
+}
+
+.pb-mismatch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  width: 100%;
+  min-width: 0;
+}
+
+.pb-mismatch-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-8) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.pb-mismatch-row:last-child {
+  border-bottom: none;
+}
+
+.pb-mismatch-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-12);
+}
+
+.pb-mismatch-name,
+.pb-mismatch-intent,
+.pb-mismatch-metric {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  color: var(--text);
+  font-size: var(--font-small, 0.875rem);
+  line-height: 1.35;
+}
+
+.pb-mismatch-name {
+  font-weight: 600;
+}
+
+.pb-mismatch-metric {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-mismatch-head {
+  display: none;
+}
+
+@media (min-width: 1800px) {
+  .pb-mismatch-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 0.8fr) repeat(3, minmax(0, 0.55fr)) minmax(0, 0.7fr);
+    gap: var(--space-8) var(--space-12);
+    padding-bottom: var(--space-4);
+    border-bottom: 1px solid var(--border);
+    color: var(--muted, var(--text-muted, #8b98a5));
+    font-size: var(--font-small, 0.875rem);
+    font-weight: 600;
+  }
+
+  .pb-mismatch-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 0.8fr) repeat(3, minmax(0, 0.55fr)) minmax(0, 0.7fr);
+    gap: var(--space-8) var(--space-12);
+    align-items: start;
+  }
+
+  .pb-mismatch-metrics {
+    display: contents;
+  }
+}
+
+@media (min-width: 2560px) {
+  .pb-mismatch {
+    max-width: min(100%, 56rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pb-mismatch * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

@@ -66,6 +66,11 @@ export function visionModels(): Promise<string[]> {
   return call("print_lab_vision_models");
 }
 
+/** Short loopback probe of the local detector port. Rejects when nothing answers. */
+export function probeVisionDetector(port: number): Promise<void> {
+  return call("print_lab_vision_probe", { port });
+}
+
 export interface VisionVerdict {
   verdict: "failure" | "clear" | "uncertain";
   reason: string;

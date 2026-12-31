@@ -33,16 +33,71 @@ static LAST_WARM: AtomicU64 = AtomicU64::new(0);
 static NEW: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The saved starts, read once.
 static STARTS: Mutex<Option<Vec<u64>>> = Mutex::new(None);
+/// Persisted last-request file schema.
+const LAST_REQ_SCHEMA: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct LastRequestFile {
+    #[serde(default)]
+    schema: u32,
+    /// Unix seconds of the last local request (survives restart).
+    #[serde(default)]
+    last_request_secs: u64,
+}
 
 /// A request at `now` after one at `last` (0: none yet) starts a chat.
 pub fn is_start(last: u64, now: u64) -> bool {
     last == 0 || now.saturating_sub(last) >= QUIET_SECS
 }
 
+fn last_request_path() -> Option<PathBuf> {
+    super::local_autoconfig::tune_dir().map(|d| d.join("chat_last_request.json"))
+}
+
+fn load_last_request() -> u64 {
+    let Some(path) = last_request_path() else {
+        return 0;
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<LastRequestFile>(&t).ok())
+        .map(|f| f.last_request_secs)
+        .unwrap_or(0)
+}
+
+fn save_last_request(now: u64) {
+    let Some(path) = last_request_path() else {
+        return;
+    };
+    let body = LastRequestFile {
+        schema: LAST_REQ_SCHEMA,
+        last_request_secs: now,
+    };
+    if let Ok(text) = serde_json::to_string(&body) {
+        let _ = nyx_core::pulse_writer::write_atomic(&path, &text);
+    }
+}
+
+/// Restore the last-request clock from disk (call on app start).
+pub fn restore_last_request() {
+    let last = load_last_request();
+    if last > 0 {
+        LAST_REQUEST.store(last, Ordering::SeqCst);
+    }
+}
+
 /// A local request began at `now` (unix seconds).
 pub fn note_request(now: u64) {
-    if is_start(LAST_REQUEST.swap(now, Ordering::SeqCst), now) {
+    // Seed from disk once if this process has never seen a request.
+    if LAST_REQUEST.load(Ordering::SeqCst) == 0 {
+        restore_last_request();
+    }
+    let prev = LAST_REQUEST.swap(now, Ordering::SeqCst);
+    save_last_request(now);
+    if is_start(prev, now) {
         NEW.lock().unwrap_or_else(|e| e.into_inner()).push(now);
+        // Persist starts independently of the prewarm/habit tick gate.
+        flush_starts(now);
     }
 }
 
@@ -87,22 +142,58 @@ fn load(path: &Path) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Flush pending chat-start observations to disk (async-safe, off routing).
+pub fn flush_starts(now: u64) {
+    let Some(path) = file() else {
+        return;
+    };
+    let fresh = std::mem::take(&mut *NEW.lock().unwrap_or_else(|e| e.into_inner()));
+    if fresh.is_empty() {
+        return;
+    }
+    let mut guard = STARTS.lock().unwrap_or_else(|e| e.into_inner());
+    let starts = guard.get_or_insert_with(|| load(&path));
+    starts.extend(fresh);
+    prune(starts, now);
+    if let Ok(text) = serde_json::to_string(starts) {
+        let _ = nyx_core::pulse_writer::write_atomic(&path, &text);
+    }
+}
+
+/// Flush on exit: starts and last-request clock, even when prewarm is off.
+pub fn flush_on_exit(now: u64) {
+    flush_starts(now);
+    let last = LAST_REQUEST.load(Ordering::SeqCst);
+    if last > 0 {
+        save_last_request(last);
+    }
+}
+
+/// Clear habit starts and last-request persistence (Forget hook).
+pub fn forget_all(_config_dir: &std::path::Path) -> Result<(), String> {
+    NEW.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *STARTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_REQUEST.store(0, Ordering::SeqCst);
+    LAST_WARM.store(0, Ordering::SeqCst);
+    for path in [file(), last_request_path()].into_iter().flatten() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// Save new starts, then say whether to warm now: a usual start is near and
 /// no habit warm ran for it yet. The caller skips this while a game runs.
 pub fn tick(now: u64) -> bool {
+    flush_starts(now);
     let Some(path) = file() else {
         return false;
     };
-    let fresh = std::mem::take(&mut *NEW.lock().unwrap_or_else(|e| e.into_inner()));
     let mut guard = STARTS.lock().unwrap_or_else(|e| e.into_inner());
     let starts = guard.get_or_insert_with(|| load(&path));
-    if !fresh.is_empty() {
-        starts.extend(fresh);
-        prune(starts, now);
-        if let Ok(text) = serde_json::to_string(starts) {
-            let _ = nyx_core::pulse_writer::write_atomic(&path, &text);
-        }
-    }
     if !chat_soon(starts, now) || now.saturating_sub(LAST_WARM.load(Ordering::SeqCst)) < AGAIN_SECS
     {
         return false;

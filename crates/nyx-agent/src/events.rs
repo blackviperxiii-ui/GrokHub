@@ -455,6 +455,44 @@ impl NativeEngine {
             });
         }
         crate::checkpoint::set_turn_playbook(&self.conversation_id, playbook_block);
+        if !playbook_id.is_empty() && nyx_core::learn::events::started() {
+            let intent = playbook_brief.intent.as_str();
+            let domain = playbook_brief.domain.as_str();
+            let os = crate::brain::playbook::host_os();
+            let mood = playbook_brief.mood.as_str();
+            let fit_matched = picked
+                .map(|p| p.fit(intent, domain, os, mood).is_some())
+                .unwrap_or(false);
+            let pb_domain = picked
+                .map(|p| p.applies_when.domain.first().cloned().unwrap_or_default())
+                .unwrap_or_default();
+            let suspected = !fit_matched
+                || nyx_core::learn::playbook_log::scheduling_vs_game_tuning_mismatch(
+                    intent,
+                    domain,
+                    &pb_domain,
+                );
+            let pb_hash = nyx_core::learn::playbook_log::hash_playbook_id(&playbook_id);
+            let run_hash = nyx_core::learn::playbook_log::hash_run_id(&self.conversation_id);
+            nyx_core::learn::playbook_log::log_injected(
+                &nyx_core::learn::playbook_log::PlaybookInjected {
+                    playbook_id_hash: pb_hash.clone(),
+                    playbook_name: playbook.clone(),
+                    intent: intent.to_string(),
+                    domain: domain.to_string(),
+                    origin: "system".into(),
+                    fit_matched,
+                    run_id_hash: run_hash,
+                    suspected_mismatch: suspected,
+                },
+                nyx_core::now_ms(),
+            );
+            nyx_core::learn::playbook_log::remember_session(
+                &self.conversation_id,
+                &pb_hash,
+                &playbook,
+            );
+        }
         let line = crate::brain::BriefLine {
             at: nyx_core::now_ms(),
             session: self.conversation_id.clone(),

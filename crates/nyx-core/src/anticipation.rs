@@ -1039,16 +1039,28 @@ pub fn chips_excluding(
         if out.len() >= CHIPS_MAX {
             break;
         }
-        let text = loop_.display_text();
-        let dk = text_quality::dedup_key(text);
-        if excluded_dedup_keys.contains(&dk) || !seen_topics.insert(dk) {
+        // Bare key and `loop:{key}` both suppress (dismissed + growth_rejected).
+        if is_loop_dismissed(store, &loop_.key) {
             continue;
         }
+        let text = loop_.display_text();
+        let dk = text_quality::dedup_key(text);
+        if excluded_dedup_keys.contains(&dk) {
+            continue;
+        }
+        let sources = loop_chip_sources(loop_);
         let label = chip_label(text);
+        let value = text.to_string();
+        if !quick_chip_ok(&label, &value, &sources) {
+            continue;
+        }
+        if !seen_topics.insert(dk) {
+            continue;
+        }
         out.push(QuickChip {
             id: format!("{CHIP_PREFIX}loop:{}", loop_.key),
             label,
-            value: format!("About: {text}"),
+            value,
             kind: ChipKind::Chat,
             score: 0.85,
             hint: "Open loop from recent chats".into(),
@@ -1075,16 +1087,25 @@ pub fn chips_excluding(
             sanitize_key(&pair.trigger),
             sanitize_key(&pair.next_step)
         );
-        if store.dismissed.iter().any(|d| d == &key) {
+        if is_workflow_chip_dismissed(store, &key, &pair.trigger, &pair.next_step) {
             continue;
         }
         if out.iter().any(|c| c.id.ends_with(&key)) {
             continue;
         }
+        let label = chip_label(&pair.next_step);
+        let value = pair.next_step.clone();
+        let dk = text_quality::dedup_key(&value);
+        if excluded_dedup_keys.contains(&dk) || !seen_topics.insert(dk) {
+            continue;
+        }
+        if !quick_chip_ok(&label, &value, &[]) {
+            continue;
+        }
         out.push(QuickChip {
             id: format!("{CHIP_PREFIX}workflow:{key}"),
-            label: chip_label(&pair.next_step),
-            value: pair.next_step.clone(),
+            label,
+            value,
             kind: ChipKind::Chat,
             score: 0.7 + (pair.confidence * 0.2),
             hint: format!("Usually next after {}", pair.trigger),
@@ -1094,29 +1115,94 @@ pub fn chips_excluding(
     // Habit cadence hint for the current part of day (topic from strongest visible open loop).
     if out.len() < CHIPS_MAX {
         if let Some(loop_) = loops.iter().copied().find(|l| {
+            if is_loop_dismissed(store, &l.key) {
+                return false;
+            }
             let dk = text_quality::dedup_key(l.display_text());
-            !excluded_dedup_keys.contains(&dk)
+            !excluded_dedup_keys.contains(&dk) && !seen_topics.contains(&dk)
         }) {
             let text = loop_.display_text();
             let part = Part::of_hour(hour);
             let topic = sanitize_key(&loop_.key);
             let habit_key = format!("{topic}/{}", part.as_str());
             let id = format!("{CHIP_PREFIX}habit:{habit_key}");
-            if !out.iter().any(|c| c.id == id) && !store.dismissed.iter().any(|d| d == &habit_key) {
-                out.push(QuickChip {
-                    id,
-                    label: chip_label(&format!("Continue {text}")),
-                    value: format!("Continue with: {text}"),
-                    kind: ChipKind::Chat,
-                    score: 0.55,
-                    hint: format!("You often pick this up {}", part.when()),
-                    primary: false,
-                });
+            if !out.iter().any(|c| c.id == id)
+                && !store.dismissed.iter().any(|d| d == &habit_key)
+                && !store.growth_rejected.iter().any(|d| d == &habit_key)
+            {
+                let sources = loop_chip_sources(loop_);
+                let label = chip_label(text);
+                let value = text.to_string();
+                if quick_chip_ok(&label, &value, &sources) {
+                    let dk = text_quality::dedup_key(&value);
+                    seen_topics.insert(dk);
+                    out.push(QuickChip {
+                        id,
+                        label,
+                        value,
+                        kind: ChipKind::Chat,
+                        score: 0.55,
+                        hint: format!("You often pick this up {}", part.when()),
+                        primary: false,
+                    });
+                }
             }
         }
     }
     out.truncate(CHIPS_MAX);
     out
+}
+
+fn loop_chip_sources(loop_: &OpenLoop) -> Vec<&str> {
+    let mut sources = Vec::new();
+    let action = loop_.display_text();
+    let summary = loop_.summary.trim();
+    // Ingest stores next_action into summary; only treat a distinct legacy
+    // summary as an echo/sensitivity source.
+    if !summary.is_empty() && text_quality::dedup_key(summary) != text_quality::dedup_key(action) {
+        sources.push(summary);
+    }
+    if let Some(why) = loop_.why_now.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push(why);
+    }
+    if let Some(art) = loop_
+        .target_artifact
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sources.push(art);
+    }
+    sources
+}
+
+fn quick_chip_ok(label: &str, value: &str, sources: &[&str]) -> bool {
+    matches!(
+        text_quality::evaluate_with(text_quality::Surface::QuickChip, label, sources, false),
+        QualityVerdict::Accept { .. }
+    ) && matches!(
+        text_quality::evaluate_with(text_quality::Surface::QuickChip, value, sources, false),
+        QualityVerdict::Accept { .. }
+    )
+}
+
+fn is_workflow_chip_dismissed(
+    store: &OpenLoopsStore,
+    key: &str,
+    trigger: &str,
+    next_step: &str,
+) -> bool {
+    if store.dismissed.iter().any(|d| d == key)
+        || store.growth_rejected.iter().any(|d| d == key)
+    {
+        return true;
+    }
+    if trigger.is_empty() && next_step.is_empty() {
+        return false;
+    }
+    let growth = workflow_growth_key(trigger, next_step);
+    store.dismissed.iter().any(|d| d == &growth)
+        || store.growth_rejected.iter().any(|d| d == &growth)
 }
 
 fn chip_label(text: &str) -> String {
@@ -2100,4 +2186,71 @@ mod tests {
             "Should we review PR #3555 camera reconnect fixes before Friday?"
         );
     }
+
+    #[test]
+    fn chips_use_actionable_values_and_drop_echo_or_sensitive() {
+        let t0 = 5_000_000u64;
+        let mut store = OpenLoopsStore::default();
+        ingest(
+            &mut store,
+            &[LoopDraft {
+                key: "k2-cal".into(),
+                summary: "my K2 Plus first layer keeps failing".into(),
+                next_action: Some("Run K2 Plus first layer calibration".into()),
+                status: "open".into(),
+                ..Default::default()
+            }],
+            &[],
+            t0,
+        );
+        let shown = chips(&store, open_gate(), 10, t0 + 1);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].value, "Run K2 Plus first layer calibration");
+        assert!(!shown[0].value.starts_with("About:"));
+        assert!(!shown[0].label.contains('…') || shown[0].label.chars().count() <= 28);
+
+        // Sensitive legacy summary must never become a chip even if forced into store.
+        store.loops.push(OpenLoop {
+            key: "therapy".into(),
+            summary: "Follow up on feeling overwhelmed after therapy".into(),
+            next_action: Some("Follow up on feeling overwhelmed after therapy".into()),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + UNCONFIRMED_EXPIRE_MS,
+            ..Default::default()
+        });
+        let shown = chips(&store, open_gate(), 10, t0 + 2);
+        assert!(
+            shown.iter().all(|c| !c.value.to_ascii_lowercase().contains("therapy")),
+            "{shown:?}"
+        );
+
+        // Home / excluded topic stays off chips.
+        let mut excluded = HashSet::new();
+        excluded.insert(text_quality::dedup_key("Run K2 Plus first layer calibration"));
+        assert!(chips_excluding(&store, open_gate(), 10, t0 + 3, &excluded)
+            .iter()
+            .all(|c| c.id != format!("{CHIP_PREFIX}loop:k2-cal")));
+    }
+
+    #[test]
+    fn chips_drop_stemmed_paraphrase_without_new_action() {
+        let t0 = 6_000_000u64;
+        let mut store = OpenLoopsStore::default();
+        // Imperative rewording whose only new word is "user" — still an echo.
+        store.loops.push(OpenLoop {
+            key: "echo".into(),
+            summary: "my K2 Plus first layer keeps failing".into(),
+            next_action: Some("Fix K2 Plus first layer keeps failing for user".into()),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + UNCONFIRMED_EXPIRE_MS,
+            ..Default::default()
+        });
+        assert!(
+            chips(&store, open_gate(), 10, t0 + 1).is_empty(),
+            "paraphrase-only loop must not become a chip"
+        );
+    }
+
 }

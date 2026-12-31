@@ -1,0 +1,1 @@
+- Learning: sequence & implicit-feedback shadow features for the routing bandit, playbook inject/outcome logging with local mismatch review, offline SNIPS/ESS OPE, kNN/habit/bandit persistence fixes, and a documented Phase-3 GRU gate (shadow-only; no neural runtime).

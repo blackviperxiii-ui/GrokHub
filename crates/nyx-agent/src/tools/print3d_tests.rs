@@ -829,8 +829,10 @@ fn taps_are_made_only_here() {
     let send = std::fs::read_to_string(send_path)
         .unwrap()
         .replace("\r\n", "\n");
+    // Plate queue reuses this helper, so the signature is `pub(super)`.
     let (before, approval) = send
-        .split_once("\nfn approve_print_with_pace(")
+        .split_once("\npub(super) fn approve_print_with_pace(")
+        .or_else(|| send.split_once("\nfn approve_print_with_pace("))
         .expect("approve_print_with_pace");
     let (approval, after) = approval
         .split_once("\n}\n")

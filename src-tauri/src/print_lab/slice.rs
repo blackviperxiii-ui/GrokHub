@@ -453,11 +453,8 @@ fn slice(
     let report = |percent: Option<u8>, message: String| {
         set(SliceState::Running { percent, message });
     };
+    let (engine, program) = ensure_slice_engine(config, engine, &report, stop)?;
     let name = engines::engine(engine).name;
-    let program = slicer_engines::ensure_installed(config, engine, stop, &mut |step| {
-        let (percent, message) = install_step(step, name);
-        report(percent, message);
-    })?;
     report(None, format!("Starting {name}"));
     let models = if request.layout.is_empty() {
         vec![(request.model.as_str(), None)]
@@ -535,6 +532,51 @@ fn slice(
     ))
 }
 
+/// The program `engine` slices with. Creality Print is installed in the
+/// background when it is the choice and missing; only a real install failure
+/// falls back to OrcaSlicer, with a one-line plain notice.
+fn ensure_slice_engine(
+    config: &Path,
+    engine: EngineId,
+    report: &dyn Fn(Option<u8>, String),
+    stop: &dyn Fn() -> bool,
+) -> Result<(EngineId, PathBuf), nyx_agent::PrintLabSliceProblem> {
+    let install = |id: EngineId| {
+        let name = engines::engine(id).name;
+        let label = if id == EngineId::CrealityPrint {
+            format!(
+                "Creality Print {}",
+                engines::engine(id)
+                    .version()
+                    .split('.')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            )
+        } else {
+            name.to_string()
+        };
+        slicer_engines::ensure_installed(config, id, stop, &mut |step| {
+            let (percent, message) = install_step(step, &label);
+            report(percent, message);
+        })
+    };
+    match install(engine) {
+        Ok(program) => Ok((engine, program)),
+        Err(why) if engine == EngineId::CrealityPrint => {
+            report(
+                None,
+                "Couldn't install Creality Print, slicing with OrcaSlicer for now".into(),
+            );
+            match install(EngineId::OrcaSlicer) {
+                Ok(program) => Ok((EngineId::OrcaSlicer, program)),
+                Err(_) => Err(why.into()),
+            }
+        }
+        Err(why) => Err(why.into()),
+    }
+}
+
 fn install_step(step: &Step, name: &str) -> (Option<u8>, String) {
     match step {
         Step::Resolving => (None, format!("Looking up {name}")),
@@ -542,10 +584,10 @@ fn install_step(step: &Step, name: &str) -> (Option<u8>, String) {
             let percent = total
                 .filter(|total| *total > 0)
                 .map(|total| (done.min(&total) * 100 / total) as u8);
-            (percent, format!("Downloading {name}"))
+            (percent, format!("{name} is installing…"))
         }
         Step::Verifying | Step::Unpacking | Step::Checking | Step::Removing => {
-            (None, format!("Installing {name}"))
+            (None, format!("{name} is installing…"))
         }
     }
 }

@@ -428,6 +428,8 @@ pub struct Local {
     pub start: bool,
     /// A game, heat, the battery or another app has this computer.
     pub busy: bool,
+    /// Detected hardware tier when profiled; `None` before profiling.
+    pub tier: Option<nyx_core::hardware_tier::HardwareTier>,
 }
 
 impl Local {
@@ -447,7 +449,14 @@ impl Local {
                 || (said.is_none() && ready),
             start: said == Some(Stage::ColdLoad) || (said.is_none() && ready && !warm),
             busy: busy || said == Some(Stage::Contended),
+            tier: None,
         }
+    }
+
+    /// Attach the machine's profiled hardware tier to this local summary.
+    pub fn with_tier(mut self, tier: Option<nyx_core::hardware_tier::HardwareTier>) -> Self {
+        self.tier = tier;
+        self
     }
 }
 
@@ -690,6 +699,42 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
         Pin::LeftLocal if free(false) => go(Lane::FreeCloud, Some(Reason::EscalateLocalToFree)),
         Pin::PreferCloud if free(false) => go(Lane::FreeCloud, None),
         Pin::LeftLocal | Pin::PreferCloud => beyond(),
+        Pin::Auto
+            if task.hard
+                && task.classes.contains(&TaskClass::Coding)
+                && here
+                && matches!(
+                    local.tier,
+                    Some(
+                        nyx_core::hardware_tier::HardwareTier::Tier2
+                            | nyx_core::hardware_tier::HardwareTier::Tier3
+                    )
+                ) =>
+        {
+            go(Lane::Local, Some(Reason::LocalWarm))
+        }
+        Pin::Auto
+            if task.hard
+                && task.classes.contains(&TaskClass::Coding)
+                && matches!(
+                    local.tier,
+                    Some(
+                        nyx_core::hardware_tier::HardwareTier::Tier0
+                            | nyx_core::hardware_tier::HardwareTier::Tier1
+                    )
+                ) =>
+        {
+            if i.free.is_some_and(|f| {
+                i.free_on
+                    && task.score <= f.bar
+                    && task.calls <= MOST_FREE_CALLS
+                    && f.quota.allows(task, false, i.paid)
+            }) {
+                go(Lane::FreeCloud, Some(Reason::FreeLocalLimit))
+            } else {
+                beyond()
+            }
+        }
         Pin::Auto if task.hard => beyond(),
         // Installed, fits, not busy: local whether warm or cold.
         Pin::Auto if here => go(Lane::Local, Some(Reason::LocalWarm)),

@@ -250,7 +250,7 @@ pub fn reply_chips(said: &str, reply: &str, block: &str, failed: bool) -> Vec<Qu
     if nyx_core::amr::is_task_question(reply) {
         return Vec::new();
     }
-    let chips = nyx_core::parse_chip_trailer(block);
+    let chips = nyx_core::parse_chip_trailer_for_turn(block, said, reply);
     if !chips.is_empty() {
         return chips;
     }
@@ -527,6 +527,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>, extra: &[QuickChip]) -> Vec<QuickChi
         now_ms: ask.now_ms,
         max: nyx_core::CHIP_HARD_MAX,
         other_threads: &[],
+        excluded_dedup_keys: None,
         first_run: ask.first_run,
         last_slash: &last_slash,
         last_surface: &last_surface,

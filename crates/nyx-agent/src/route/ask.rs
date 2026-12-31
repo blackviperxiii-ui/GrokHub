@@ -209,17 +209,10 @@ impl AskRead {
 }
 
 impl AskKind {
-    /// Research, debugging, multi-file code, plans and designs. The live
-    /// router still keeps a fitting local model first; hard work leaves.
+    /// Only web research strictly requires network access. Debugging,
+    /// multi-file code, plans, and designs flow through hardware-tier scoring.
     pub fn online_only(self) -> bool {
-        matches!(
-            self,
-            AskKind::Research
-                | AskKind::Debug
-                | AskKind::CodeMulti
-                | AskKind::Plan
-                | AskKind::Design
-        )
+        matches!(self, AskKind::Research)
     }
 }
 
@@ -240,7 +233,11 @@ pub fn route_rule(
         (true, _, true) => Some(RULE_LIGHT_CHAT_LOCAL),
         (true, _, false) => Some(RULE_LIGHT_CHAT_ONLINE),
         (false, Some(AskKind::Research), false) => Some(RULE_RESEARCH_ONLINE),
-        (false, Some(k), false) if k.online_only() => Some(RULE_CODE_ONLINE),
+        (
+            false,
+            Some(AskKind::Debug | AskKind::CodeMulti | AskKind::Plan | AskKind::Design),
+            false,
+        ) => Some(RULE_CODE_ONLINE),
         _ => None,
     }
 }
@@ -1412,6 +1409,22 @@ pub fn is_deep_research(text: &str) -> bool {
     features(text).deep_research
 }
 
+/// Drop http(s) URLs so path slashes and status IDs never look like math.
+fn without_urls(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|w| {
+            let bare = w.trim_matches(|c: char| "`'\"(),:;<>[]".contains(c));
+            let lw = bare.to_ascii_lowercase();
+            if lw.starts_with("http://") || lw.starts_with("https://") {
+                " "
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn features(text: &str) -> Features {
     let raw = text.trim();
     let t = raw.to_lowercase();
@@ -1459,13 +1472,15 @@ fn features(text: &str) -> Features {
     f.plan = hits(&t, &tokens, PLAN);
     f.design = hits(&t, &tokens, DESIGN);
     f.math = hits(&t, &tokens, MATH);
-    f.math_symbols = raw
+    // URL path `/` and numeric IDs must not count as equations.
+    let math_src = without_urls(raw);
+    f.math_symbols = math_src
         .chars()
         .filter(|c| "=+*/^√∑∫π≤≥≠±×÷".contains(*c))
         .count() as u32
-        + raw.matches("\\frac").count() as u32
-        + raw.matches("\\sum").count() as u32;
-    f.digits = raw.chars().filter(char::is_ascii_digit).count() as u32;
+        + math_src.matches("\\frac").count() as u32
+        + math_src.matches("\\sum").count() as u32;
+    f.digits = math_src.chars().filter(char::is_ascii_digit).count() as u32;
     f.creative = hits(&t, &tokens, CREATIVE);
     f.explain = hits(&t, &tokens, EXPLAIN);
     if f.chars <= 80
@@ -2266,6 +2281,46 @@ mod tests {
     }
 
     #[test]
+    fn casual_main_chat_turns_with_pr_print_and_url_stay_light_chat() {
+        let none = AskContext::default();
+        let turns = [
+            "ah honestly just trying to power through some pr's…",
+            "https://x.com/elonmusk/status/2138440381725319215",
+            "check this out https://x.com/elonmusk/status/2138440381725319215",
+            "i hope not i'd like to get my hands on Grok 5.0 tonight",
+            "looks like we finally got the print going right…",
+            "apparently i just needed to grease the machine lol",
+        ];
+        for text in turns {
+            let r = read(text, &none);
+            assert!(
+                r.light_chat(),
+                "{text:?} must stay light chat, got kind={:?} rules={:?}",
+                r.kind,
+                r.rules
+            );
+            assert!(
+                !matches!(
+                    r.kind,
+                    AskKind::CodeSmall
+                        | AskKind::CodeMulti
+                        | AskKind::Debug
+                        | AskKind::Plan
+                        | AskKind::Design
+                        | AskKind::Math
+                ),
+                "{text:?} must not escalate to {:?}",
+                r.kind
+            );
+        }
+        // A real equation still lands on Math.
+        assert_eq!(
+            read("solve 3x + 7 = 22 for x", &none).kind,
+            AskKind::Math
+        );
+    }
+
+    #[test]
     fn file_tasks_route_to_coding_and_casual_turns_after_them_stay_chat() {
         let none = AskContext::default();
         for ask in [
@@ -2571,5 +2626,37 @@ mod tests {
             AskKind::Chat,
             "without priors a bare go-ahead stays casual chat"
         );
+    }
+
+    #[test]
+    fn only_research_is_online_only_while_coding_keeps_code_online_rule() {
+        assert!(AskKind::Research.online_only());
+        for kind in [
+            AskKind::Debug,
+            AskKind::CodeMulti,
+            AskKind::Plan,
+            AskKind::Design,
+            AskKind::CodeSmall,
+            AskKind::Chat,
+        ] {
+            assert!(!kind.online_only(), "{kind:?} must not be online_only");
+        }
+        assert_eq!(
+            route_rule(false, Some(AskKind::Research), false),
+            Some(RULE_RESEARCH_ONLINE)
+        );
+        for kind in [
+            AskKind::Debug,
+            AskKind::CodeMulti,
+            AskKind::Plan,
+            AskKind::Design,
+        ] {
+            assert_eq!(
+                route_rule(false, Some(kind), false),
+                Some(RULE_CODE_ONLINE),
+                "{kind:?} should keep RULE_CODE_ONLINE when routed online"
+            );
+            assert_eq!(route_rule(false, Some(kind), true), None);
+        }
     }
 }

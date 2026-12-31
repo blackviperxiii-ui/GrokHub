@@ -1,0 +1,1 @@
+- Print Lab: Creality Print 8.0 is the managed default slicer engine (CLI/headless only); OrcaSlicer stays selectable, with a plain fallback notice if Creality Print cannot be installed.

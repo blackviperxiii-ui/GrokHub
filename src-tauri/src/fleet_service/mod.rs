@@ -50,6 +50,9 @@ pub struct FleetServiceView {
     pub service_installed: bool,
     /// True when closing the window keeps links alive in the tray (default true).
     pub close_to_tray: bool,
+    /// Startup legacy plaintext snapshot cleanup error, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_cleanup_error: Option<String>,
 }
 
 pub fn systemd_unit(exe: &Path) -> String {
@@ -377,6 +380,7 @@ pub fn run_fleet_service() -> ! {
     let _ = nyx_core::paths::migrate_startup_dirs();
     let config_dir = nyx_agent::perm::config_dir();
     nyx_agent::harness::use_os_keyring();
+    let _ = crate::hub_send::retire_legacy_sync_grants(&config_dir);
     let pid = std::process::id();
 
     let mut running: Option<(
@@ -514,15 +518,18 @@ pub(crate) async fn unpair_share_peer(
 #[tauri::command]
 pub(crate) async fn get_fleet_service(
     state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
 ) -> Result<FleetServiceView, String> {
     let close_to_tray = state
         .settings
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .close_to_tray;
+    let snapshot_cleanup_error = share.snapshot_cleanup_error();
     off_main(move || FleetServiceView {
         service_installed: installed().unwrap_or(false),
         close_to_tray,
+        snapshot_cleanup_error,
     })
     .await
 }
@@ -570,6 +577,7 @@ pub(crate) async fn set_sync_personal_locations(
 #[tauri::command]
 pub(crate) async fn set_fleet_service(
     state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
     on: bool,
 ) -> Result<FleetServiceView, String> {
     let close_to_tray = state
@@ -577,6 +585,7 @@ pub(crate) async fn set_fleet_service(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .close_to_tray;
+    let snapshot_cleanup_error = share.snapshot_cleanup_error();
     off_main(move || {
         if on {
             install()?;
@@ -586,6 +595,29 @@ pub(crate) async fn set_fleet_service(
         Ok(FleetServiceView {
             service_installed: installed().unwrap_or(false),
             close_to_tray,
+            snapshot_cleanup_error,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn retry_snapshot_cleanup(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<FleetServiceView, String> {
+    let close_to_tray = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close_to_tray;
+    let share = Arc::clone(&share);
+    off_main(move || {
+        share.retry_snapshot_cleanup()?;
+        Ok(FleetServiceView {
+            service_installed: installed().unwrap_or(false),
+            close_to_tray,
+            snapshot_cleanup_error: share.snapshot_cleanup_error(),
         })
     })
     .await?

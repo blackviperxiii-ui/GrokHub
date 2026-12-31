@@ -22,6 +22,7 @@ pub mod capabilities;
 pub mod check;
 pub mod cleanup;
 pub mod coaching;
+pub mod coding_tokens;
 mod cold_start;
 pub mod connectivity;
 pub mod contention;
@@ -94,6 +95,7 @@ mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
+pub mod sticky;
 pub mod local_task;
 pub mod local_tie;
 pub mod local_triage;
@@ -105,6 +107,7 @@ pub mod log;
 pub mod match_ask;
 pub mod online_availability;
 pub mod orchestration;
+pub mod planner_executor;
 pub mod policy;
 pub mod prefs;
 mod private_text;
@@ -115,9 +118,11 @@ pub mod refresh;
 pub mod refusal_retry;
 pub mod route_mode;
 pub mod score;
+pub mod sequence;
 pub mod session_metrics;
 pub mod signals;
 pub mod sizing;
+pub mod gru_gate;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
@@ -160,6 +165,12 @@ pub fn register_learn_forget_hooks() {
     nyx_core::learn::hub::register_forget_hook("route_bandit", bandit::forget_all);
     nyx_core::learn::hub::register_forget_hook("route_knn", knn::forget_all);
     nyx_core::learn::hub::register_forget_hook("route_feedback", feedback::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_sequence", sequence::forget_all);
+    nyx_core::learn::hub::register_forget_hook("local_habit", local_habit::forget_all);
+    nyx_core::learn::hub::register_forget_hook("playbook_log", |_| {
+        nyx_core::learn::playbook_log::forget_sessions();
+        Ok(())
+    });
 }
 pub use log::{Chosen, RouteRecord};
 
@@ -2442,6 +2453,12 @@ impl Router {
                     || (coding_elig && local::admits_coding(&code_local_gate, id, device_tokens)))
                 && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
+        let engine_build = local_ladder::current_engine_build();
+        let held_for_tools = |id: &str| {
+            (input.needs_tools || surface == local_ladder::LocalSurface::Code)
+                && local_ladder::coding_tool_standing(id, engine_build)
+                    == nyx_core::local_facts::ToolStanding::Held
+        };
         let heavy_local_candidates: Vec<&str> = if input.code_local_only && input.heavy_skill {
             let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
             reg.models
@@ -2452,6 +2469,7 @@ impl Router {
                         && !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
                         && local::is_code_local_candidate(id)
+                        && !held_for_tools(id)
                         && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                 })
                 .collect()
@@ -2494,7 +2512,8 @@ impl Router {
                 || input.class.trim() == "debug");
         let coding_local_candidates: Vec<&str> =
             if surface == local_ladder::LocalSurface::Code && has_named_local_models {
-                reg.models
+                let mut primary: Vec<&str> = reg
+                    .models
                     .keys()
                     .map(String::as_str)
                     .filter(|id| {
@@ -2502,9 +2521,43 @@ impl Router {
                             && !input.user_bench.matches_model(id)
                             && local::is_local_model(reg, id)
                             && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
+                            && !held_for_tools(id)
                             && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                     })
-                    .collect()
+                    .collect();
+                if primary.is_empty() && code_class_elig {
+                    // Prefer any other fitting non-Held local model before going online.
+                    let alt: Vec<&str> = reg
+                        .models
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|id| {
+                            !input.user_bench.matches_model(id)
+                                && local::is_local_model(reg, id)
+                                && !local::TIERS.contains(id)
+                                && local_ladder::can_chat(id)
+                                && !held_for_tools(id)
+                                && policy::fits(
+                                    reg,
+                                    profiles,
+                                    id,
+                                    code_local_fit,
+                                    &input.spend,
+                                    now_ms,
+                                )
+                        })
+                        .collect();
+                    let clear: Vec<&str> = alt
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            local_ladder::coding_tool_standing(id, engine_build)
+                                == nyx_core::local_facts::ToolStanding::Clear
+                        })
+                        .collect();
+                    primary = if clear.is_empty() { alt } else { clear };
+                }
+                primary
             } else {
                 Vec::new()
             };
@@ -2587,19 +2640,36 @@ impl Router {
             && warm_size
         {
             if input.chat_online_first && has_named_local_models {
-                // Light chat on the chat surface uses the model already
-                // loaded, whatever its kind, never a swap: a load would cost
-                // the turn its speed and step past Dynamic OFF or a model the
-                // user named. With none loaded it starts an installed one.
+                // Light chat keeps whatever warm chat-capable model is already
+                // loaded (no reload), except Reasoning variants — those add
+                // "Thought for Ns" and flap VRAM off the everyday model. With
+                // none suitable loaded, only start a Light local when the
+                // stage already said the turn fits on-device (`stage_fits`);
+                // otherwise chat-online-first leaves the pick to cloud.
                 loaded_local
-                    .filter(|m| !starts_cold && ids.contains(m) && local_ladder::can_chat(m))
+                    .filter(|m| {
+                        !starts_cold
+                            && ids.contains(m)
+                            && local_ladder::can_chat(m)
+                            && (!input.light_chat || local_ladder::fits_casual(m))
+                    })
                     .or_else(|| {
-                        local_ladder::pick_for_tier(
-                            local_ladder::LocalSurface::Chat,
-                            local_ladder::LocalTier::Light,
-                            &chat_local_candidates,
-                        )
-                        .filter(|_| stage_fits)
+                        let light = if input.light_chat {
+                            local_ladder::pick_fastest_casual(&chat_local_candidates).or_else(|| {
+                                local_ladder::pick_for_tier(
+                                    local_ladder::LocalSurface::Chat,
+                                    local_ladder::LocalTier::Light,
+                                    &chat_local_candidates,
+                                )
+                            })
+                        } else {
+                            local_ladder::pick_for_tier(
+                                local_ladder::LocalSurface::Chat,
+                                local_ladder::LocalTier::Light,
+                                &chat_local_candidates,
+                            )
+                        };
+                        light.filter(|_| stage_fits)
                     })
             } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()

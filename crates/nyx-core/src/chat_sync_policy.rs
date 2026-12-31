@@ -155,10 +155,7 @@ pub fn chat_sync_allowed(policy: &ChatSyncPolicy, id: &str) -> bool {
     if policy.main_id.as_deref() == Some(id) {
         return false;
     }
-    !policy
-        .tabs
-        .get(id)
-        .is_some_and(|m| m.sync_disabled)
+    !policy.tabs.get(id).is_some_and(|m| m.sync_disabled)
 }
 
 /// Load the policy under the shared gate. Call once per scan/page, not once
@@ -201,36 +198,6 @@ fn load_policy_unlocked(config_dir: &Path) -> ChatSyncPolicy {
             },
         },
     }
-}
-
-/// Filter a hub snapshot's threads by chat id. Keeps memory, skills, board.
-pub fn filter_hub_snapshot_threads(
-    policy: &ChatSyncPolicy,
-    threads: Vec<serde_json::Value>,
-) -> Vec<serde_json::Value> {
-    threads
-        .into_iter()
-        .filter(|t| {
-            t.get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| chat_sync_allowed(policy, id))
-        })
-        .collect()
-}
-
-/// Strip excluded thread ids from an already-held hub snapshot value.
-pub fn prune_hub_snapshot_value(
-    policy: &ChatSyncPolicy,
-    snap: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let mut owned = snap.clone();
-    let threads = owned.get_mut("threads")?.as_array_mut()?;
-    threads.retain(|t| {
-        t.get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| chat_sync_allowed(policy, id))
-    });
-    Some(owned)
 }
 
 #[cfg(test)]

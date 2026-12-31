@@ -69,7 +69,7 @@ fn all_five_engines_are_listed_with_their_licence_and_source() {
     let row = |name, repo: &str, v: &str| (name, "AGPL-3.0", format!("{gh}{repo}"), v.to_string());
     let want = [
         row("OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4"),
-        row("Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3"),
+        row("Creality Print", "CrealityOfficial/CrealityPrint", "8.0.0"),
         row("PrusaSlicer", "prusa3d/PrusaSlicer", "2.9.8"),
         row("Bambu Studio", "bambulab/BambuStudio", "02.09.02.65"),
         row("CuraEngine", "Ultimaker/CuraEngine", "5.14.1"),
@@ -81,8 +81,8 @@ fn all_five_engines_are_listed_with_their_licence_and_source() {
 }
 
 #[test]
-fn orcaslicer_is_the_default_until_another_engine_is_chosen() {
-    assert_eq!(EngineId::default(), OrcaSlicer);
+fn creality_print_is_the_default_until_another_engine_is_chosen() {
+    assert_eq!(EngineId::default(), CrealityPrint);
     let t = Tmp::new("default");
     let (config, host) = (t.config(), t.host(Os::Linux));
     let defaults = |config: &Path| -> Vec<EngineId> {
@@ -92,19 +92,22 @@ fn orcaslicer_is_the_default_until_another_engine_is_chosen() {
             .map(|v| v.id)
             .collect()
     };
-    assert_eq!(defaults(&config), [OrcaSlicer]);
-    assert_eq!(ENGINES[0].id, OrcaSlicer);
+    assert_eq!(defaults(&config), [CrealityPrint]);
+    assert_eq!(ENGINES[CrealityPrint as usize].id, CrealityPrint);
 
     set_default(&config, PrusaSlicer).unwrap();
     assert_eq!(defaults(&config), [PrusaSlicer]);
     assert_eq!(default_engine(&config), PrusaSlicer);
 
-    fs::write(config.join("slicer-engines.json"), "not json").unwrap();
+    set_default(&config, OrcaSlicer).unwrap();
     assert_eq!(default_engine(&config), OrcaSlicer);
+
+    fs::write(config.join("slicer-engines.json"), "not json").unwrap();
+    assert_eq!(default_engine(&config), CrealityPrint);
 }
 
 #[test]
-fn a_creality_print_default_saved_unasked_becomes_orcaslicer() {
+fn an_unasked_orca_or_creality_default_becomes_creality_print() {
     let t = Tmp::new("legacy-default");
     let (config, host) = (t.config(), t.host(Os::Linux));
     fs::create_dir_all(&config).unwrap();
@@ -114,16 +117,63 @@ fn a_creality_print_default_saved_unasked_becomes_orcaslicer() {
         r#"{"default":"creality-print","custom":{},"checked":{}}"#,
     )
     .unwrap();
-    assert_eq!(default_engine(&config), OrcaSlicer);
+    assert_eq!(default_engine(&config), CrealityPrint);
+
+    fs::write(&file, r#"{"default":"orca-slicer"}"#).unwrap();
+    assert_eq!(default_engine(&config), CrealityPrint);
 
     fs::write(&file, r#"{"default":"bambu-studio"}"#).unwrap();
     assert_eq!(default_engine(&config), BambuStudio);
     set_custom_path(&config, &host, OrcaSlicer, "").unwrap();
     assert_eq!(default_engine(&config), BambuStudio);
 
+    set_default(&config, OrcaSlicer).unwrap();
+    set_custom_path(&config, &host, CrealityPrint, "").unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+
     set_default(&config, CrealityPrint).unwrap();
     set_custom_path(&config, &host, OrcaSlicer, "").unwrap();
     assert_eq!(default_engine(&config), CrealityPrint);
+}
+
+#[test]
+fn a_silent_orca_chosen_migrates_to_creality_print_once() {
+    let t = Tmp::new("silent-orca");
+    let config = t.config();
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("slicer-engines.json");
+    // Old builds wrote OrcaSlicer into `chosen` when nobody asked.
+    fs::write(
+        &file,
+        r#"{"chosen":"orca-slicer","custom":{},"checked":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(default_engine(&config), CrealityPrint);
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        !saved.contains("orca-slicer"),
+        "upgrade clears the silent Orca chosen: {saved}"
+    );
+    assert!(!saved.contains("defaultAsked"));
+    assert_eq!(default_engine(&config), CrealityPrint);
+}
+
+#[test]
+fn an_orca_default_set_after_creality_default_sticks() {
+    let t = Tmp::new("asked-orca");
+    let config = t.config();
+    assert_eq!(default_engine(&config), CrealityPrint);
+
+    set_default(&config, OrcaSlicer).unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+
+    let saved = fs::read_to_string(config.join("slicer-engines.json")).unwrap();
+    assert!(
+        saved.contains("\"defaultAsked\": true") || saved.contains("\"defaultAsked\":true"),
+        "explicit pick is marked so upgrades keep it: {saved}"
+    );
+    assert!(saved.contains("orca-slicer"));
+    assert_eq!(default_engine(&config), OrcaSlicer);
 }
 
 #[test]
@@ -366,11 +416,13 @@ fn picks_the_makers_file_for_each_computer() {
         e.repo,
         e.tag,
         &[
-            "CrealityPrint-7.3.3-macx-arm64-Release.dmg",
-            "CrealityPrint-7.3.3-macx-x86_64-Release.dmg",
-            "CrealityPrint-V7.3.3-x86_64-Release.AppImage",
-            "CrealityPrint_7.3.3_Release.exe",
-            "CrealityPrint_7.3.3_pdb.zip",
+            "CrealityPrint-8.0.0.7721-macx-universal-Release.dmg",
+            "CrealityPrint-8.0.0.7738-macx-universal-Release.dmg",
+            "CrealityPrint-V8.0.0.7721-x86_64-Release.AppImage",
+            "CrealityPrint-V8.0.0.7738-x86_64-Release.AppImage",
+            "CrealityPrint_8.0.0.7721_Release.exe",
+            "CrealityPrint_8.0.0.7738_Release.exe",
+            "CrealityPrint_8.0.0_pdb.zip",
             "Source.zip",
         ],
     );
@@ -378,27 +430,27 @@ fn picks_the_makers_file_for_each_computer() {
     let ok = |s: &str| Ok(s.to_string());
     assert_eq!(
         name(target(Os::Linux, false)),
-        ok("CrealityPrint-V7.3.3-x86_64-Release.AppImage")
+        ok("CrealityPrint-V8.0.0.7738-x86_64-Release.AppImage")
     );
     assert_eq!(
         name(target(Os::Macos, true)),
-        ok("CrealityPrint-7.3.3-macx-arm64-Release.dmg")
+        ok("CrealityPrint-8.0.0.7738-macx-universal-Release.dmg")
     );
     assert_eq!(
         name(target(Os::Macos, false)),
-        ok("CrealityPrint-7.3.3-macx-x86_64-Release.dmg")
+        ok("CrealityPrint-8.0.0.7738-macx-universal-Release.dmg")
     );
     assert_eq!(
         name(target(Os::Windows, false)),
-        ok("CrealityPrint_7.3.3_Release.exe")
+        ok("CrealityPrint_8.0.0.7738_Release.exe")
     );
     assert_eq!(
         name(target(Os::Windows, true)),
-        ok("CrealityPrint_7.3.3_Release.exe")
+        ok("CrealityPrint_8.0.0.7738_Release.exe")
     );
     assert_eq!(
         name(target(Os::Linux, true)),
-        Err("Creality Print 7.3.3 has no download for this computer.".to_string())
+        Err("Creality Print 8.0.0 has no download for this computer.".to_string())
     );
 }
 
@@ -481,7 +533,7 @@ impl Fetch for Served<'_> {
 fn healthy(_: EngineId, _: &Path) -> Health {
     Health {
         ok: true,
-        version: Some("7.3.3".into()),
+        version: Some("8.0.0".into()),
         detail: None,
     }
 }
@@ -568,7 +620,7 @@ impl<'a> Try<'a> {
         );
         assert_eq!(
             asked.into_inner().unwrap(),
-            ["https://api.github.com/repos/CrealityOfficial/CrealityPrint/releases/tags/v7.3.3"]
+            ["https://api.github.com/repos/CrealityOfficial/CrealityPrint/releases/tags/v8.0.0"]
         );
         (end, steps.into_inner().unwrap())
     }
@@ -578,7 +630,7 @@ impl<'a> Try<'a> {
 fn install_unpacks_checks_and_remove_takes_it_away_again() {
     let t = Tmp::new("install");
     let (config, host) = (t.config(), t.host(Os::Windows));
-    let (end, steps) = Try::new("CrealityPrint_7.3.3.zip", windows_zip(b"new")).run(&config, &host);
+    let (end, steps) = Try::new("CrealityPrint_8.0.0.zip", windows_zip(b"new")).run(&config, &host);
     assert_eq!(end, End::Done);
     assert_eq!(
         steps,
@@ -594,7 +646,7 @@ fn install_unpacks_checks_and_remove_takes_it_away_again() {
     let v = view(&config, &host, CrealityPrint);
     assert_eq!(v.health, Some(healthy(CrealityPrint, Path::new(""))));
     assert_eq!((v.origin, v.update), (Some(Origin::Managed), false));
-    assert_eq!(v.version.as_deref(), Some("7.3.3"));
+    assert_eq!(v.version.as_deref(), Some("8.0.0"));
     // "new" and "{}".
     assert_eq!(v.size, Some(5));
     assert_eq!(fs::read(v.path.unwrap()).unwrap(), b"new");
@@ -617,7 +669,7 @@ fn install_unpacks_checks_and_remove_takes_it_away_again() {
 fn a_failed_update_keeps_the_copy_that_worked() {
     let t = Tmp::new("rollback");
     let (config, host) = (t.config(), t.host(Os::Windows));
-    let zip = "CrealityPrint_7.3.3.zip";
+    let zip = "CrealityPrint_8.0.0.zip";
     assert_eq!(
         Try::new(zip, windows_zip(b"old")).run(&config, &host).0,
         End::Done
@@ -625,7 +677,7 @@ fn a_failed_update_keeps_the_copy_that_worked() {
     let mark = config.join("bin/slicers/crealityprint/current.json");
     let older = fs::read_to_string(&mark)
         .unwrap()
-        .replace("\"v7.3.3\"", "\"v7.0.1\"");
+        .replace("\"v8.0.0\"", "\"v7.0.1\"");
     fs::write(&mark, older).unwrap();
     assert!(view(&config, &host, CrealityPrint).update);
 
@@ -676,7 +728,7 @@ fn a_download_without_the_program_is_not_installed() {
     z.start_file("readme.txt", zip::write::SimpleFileOptions::default())
         .unwrap();
     let body = z.finish().unwrap().into_inner();
-    let (end, _) = Try::new("CrealityPrint_7.3.3.zip", body).run(&config, &host);
+    let (end, _) = Try::new("CrealityPrint_8.0.0.zip", body).run(&config, &host);
     assert_eq!(
         end,
         End::Failed("Creality Print isn't in the maker's download.".into())
@@ -691,7 +743,7 @@ fn a_download_without_the_program_is_not_installed() {
 fn an_appimage_is_started_for_real_before_it_counts() {
     let t = Tmp::new("appimage");
     let (config, host) = (t.config(), t.host(Os::Linux));
-    let file = "CrealityPrint-V7.3.3-x86_64.AppImage";
+    let file = "CrealityPrint-V8.0.0-x86_64.AppImage";
     let bad = b"#!/bin/sh\necho 'cannot open libwebkit2gtk' >&2\nexit 127\n".to_vec();
     let (end, _) = Try {
         check: &install::check,
@@ -705,7 +757,7 @@ fn an_appimage_is_started_for_real_before_it_counts() {
     assert_eq!(view(&config, &host, CrealityPrint).origin, None);
 
     // Without `--cli` its help needs a screen.
-    let good = b"#!/bin/sh\n[ \"$*\" = '--cli --help' ] || exit 9\necho 'CrealityPrint-7.3.3.1234:'\necho 'Usage: crealityprint [ OPTIONS ]'\n".to_vec();
+    let good = b"#!/bin/sh\n[ \"$*\" = '--cli --help' ] || exit 9\necho 'CrealityPrint-8.0.0.1234:'\necho 'Usage: crealityprint [ OPTIONS ]'\n".to_vec();
     let size = good.len() as u64;
     let (end, _) = Try {
         check: &install::check,
@@ -716,13 +768,94 @@ fn an_appimage_is_started_for_real_before_it_counts() {
     let v = view(&config, &host, CrealityPrint);
     let health = Health {
         ok: true,
-        version: Some("7.3.3.1234".into()),
+        version: Some("8.0.0.1234".into()),
         detail: None,
     };
     assert_eq!((v.health, v.size), (Some(health), Some(size)));
 }
 
-const OLD_CREALITY: &str = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+const OLD_CREALITY: &str = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings.";
+
+#[test]
+fn creality_print_8_is_recognised_from_build_stamp_and_appimage_name() {
+    let t = Tmp::new("creality-8");
+    let why = |path: &Path| build::refusal(CrealityPrint, path);
+
+    // 8.0 binaries keep a stale "Creality_Print V7.3." fragment and a bare stamp.
+    let lone = t.file("mine/CrealityPrint");
+    let mut body = Vec::new();
+    body.extend_from_slice(b"\0Creality_Print V7.3.\0");
+    body.extend_from_slice(b"\0No CLI command was specified\0");
+    body.extend_from_slice(b"\0");
+    body.extend_from_slice(b"8.0.0.7738\0");
+    fs::write(&lone, body).unwrap();
+    assert_eq!(why(&lone), None);
+    assert_eq!(build::creality_version(&lone).as_deref(), Some("8.0.0.7738"));
+
+    // A truncated "7.3" early in a large file must not stop the scan before
+    // the real build stamp a few megabytes later.
+    let late = t.file("mine/late/CrealityPrint");
+    let mut gap = vec![0u8; 4 * 1024 * 1024 - 8];
+    gap.extend_from_slice(b"\0Creality_Print V7.3.\0");
+    gap.extend_from_slice(b"\0No CLI command was specified\0");
+    gap.resize(gap.len() + 4 * 1024 * 1024, 0);
+    gap.extend_from_slice(b"\08.0.0.7738\0");
+    fs::write(&late, gap).unwrap();
+    assert_eq!(why(&late), None);
+    assert_eq!(build::creality_version(&late).as_deref(), Some("8.0.0.7738"));
+
+    let image = t.0.join("CrealityPrint-V8.0.0.7738-x86_64-Release.AppImage");
+    fs::write(&image, b"\x7fELF\0\0\0\0AI\x02").unwrap();
+    assert_eq!(why(&image), None);
+    assert_eq!(build::creality_version(&image).as_deref(), Some("8.0.0.7738"));
+}
+
+#[test]
+fn a_creality_print_8_folder_shows_the_real_build_not_7_3() {
+    let t = Tmp::new("creality-8-folder");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let exe = t.file("apps/Creality/Creality Print 8.0/CrealityPrint.exe");
+    let library = exe.with_file_name("CrealityPrint_Slicer.dll");
+
+    // Windows layout: folder says 8.0, the DLL still has the stale V7.3.
+    // fragment, and the launcher holds the real build stamp.
+    fs::write(
+        &library,
+        b"\0Creality_Print V7.3.\0\0No CLI command was specified\0",
+    )
+    .unwrap();
+    fs::write(&exe, b"\0MZ\0\08.0.0.7738\0").unwrap();
+
+    let why = unavailable(&config, &host, CrealityPrint);
+    assert_eq!(why, None);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!(v.path.as_deref(), Some(exe.as_path()));
+    assert_eq!(v.version.as_deref(), Some("8.0.0.7738"));
+    assert_eq!(v.refusal, None);
+    assert_eq!(build::creality_version(&exe).as_deref(), Some("8.0.0.7738"));
+}
+
+#[test]
+fn finds_creality_print_8_under_program_files_creality() {
+    let t = Tmp::new("creality-8-program-files");
+    let host = Host {
+        os: Os::Windows,
+        arm: false,
+        home: Some(t.0.join("home")),
+        path: vec![],
+        roots: vec![t.0.join("Program Files")],
+        flatpak: vec![],
+        tools: None,
+    };
+    let exe = t.file("Program Files/Creality/Creality Print 8.0/CrealityPrint.exe");
+    fs::write(&exe, b"\0Creality_Print V8.0.0.7738\0\0No CLI command was specified\0").unwrap();
+    assert_eq!(detect(engine(CrealityPrint), &host), Some(exe.clone()));
+    assert_eq!(build::refusal(CrealityPrint, &exe), None);
+    assert_eq!(
+        build::creality_version(&exe).as_deref(),
+        Some("8.0.0.7738")
+    );
+}
 
 #[test]
 fn creality_print_is_judged_by_its_files() {
@@ -756,7 +889,7 @@ fn creality_print_is_judged_by_its_files() {
     set_custom_path(&config, &host, CrealityPrint, lone.to_str().unwrap()).unwrap();
     assert_eq!(
         why().as_deref(),
-        Some("This copy of Creality Print couldn't be confirmed as 7.3.0 or newer, so Print Lab won't start it. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.")
+        Some("This copy of Creality Print couldn't be confirmed as 7.3.0 or newer, so Print Lab won't start it. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings.")
     );
 
     // A version across two pieces of the file is read whole.
@@ -1139,7 +1272,7 @@ fn installing_replaces_a_custom_path_that_did_not_work() {
     let (config, host) = (t.config(), t.host(Os::Windows));
     let mine = t.file("mine/CrealityPrint.exe");
     set_custom_path(&config, &host, CrealityPrint, mine.to_str().unwrap()).unwrap();
-    let (end, _) = Try::new("CrealityPrint_7.3.3.zip", windows_zip(b"new")).run(&config, &host);
+    let (end, _) = Try::new("CrealityPrint_8.0.0.zip", windows_zip(b"new")).run(&config, &host);
     assert_eq!(end, End::Done);
     let v = view(&config, &host, CrealityPrint);
     assert_eq!((v.origin, v.custom_path), (Some(Origin::Managed), None));
@@ -1155,7 +1288,7 @@ fn a_path_chosen_while_an_install_runs_is_kept() {
         set_custom_path(&config, &host, CrealityPrint, mine.to_str().unwrap()).unwrap();
         healthy(CrealityPrint, &mine)
     };
-    let mut again = Try::new("CrealityPrint_7.3.3.zip", windows_zip(b"new"));
+    let mut again = Try::new("CrealityPrint_8.0.0.zip", windows_zip(b"new"));
     again.check = &choose;
     assert_eq!(again.run(&config, &host).0, End::Done);
     let v = view(&config, &host, CrealityPrint);
@@ -1203,7 +1336,7 @@ fn a_windows_setup_program_installs_updates_and_uninstalls_in_its_own_folder() {
     let home = t.0.join("apps/Creality/Creality Print 7.0");
     let program = home.join("CrealityPrint.exe");
     let run = || {
-        Try::new("CrealityPrint_7.3.3.exe", b"setup".to_vec())
+        Try::new("CrealityPrint_8.0.0.exe", b"setup".to_vec())
             .run(&config, &host)
             .0
     };
@@ -1240,7 +1373,7 @@ fn a_declined_setup_is_an_error_and_a_copy_from_before_stays_the_users() {
     let (config, host) = (t.config(), t.host(Os::Windows));
     let program = t.file("apps/Creality/Creality Print 7.0/CrealityPrint.exe");
     let run = || {
-        Try::new("CrealityPrint_7.3.3.exe", b"setup".to_vec())
+        Try::new("CrealityPrint_8.0.0.exe", b"setup".to_vec())
             .run(&config, &host)
             .0
     };

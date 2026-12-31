@@ -103,6 +103,25 @@
   font-size: var(--font-caption);
 }
 
+.print-lab-vision-setup,
+.print-lab-vision-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.print-lab-vision-setup code {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.print-lab-vision .print-lab-fault details,
+.print-lab-vision-alert details {
+  margin-top: 4px;
+}
+
 .print-lab-vision-alert,
 .print-lab-vision-banner {
   padding: 10px;
