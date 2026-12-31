@@ -24,7 +24,7 @@ export interface SessionSelection {
   supports: boolean;
   brim: boolean;
   waste: WasteReduction;
-  filaments: { name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null; color: string | null }[];
+  filaments: { spoolId?: string; name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null; color: string | null }[];
   /** Whether the person picked the slots. */
   keepSlots: boolean;
 }
@@ -53,6 +53,13 @@ export interface SafetyFinding {
   fix?: { label: string; settings: Record<string, SettingValue | null>; sideSpool?: number[] };
 }
 
+export interface Orientation {
+  /** Direction in the measured pose to put on the bed. */
+  normal: [number, number, number];
+  turnOnBed?: boolean;
+  reductionPct: number;
+}
+
 /** What the app measured on the plate. */
 export interface ModelAnalysis {
   sizeMm: [number, number, number];
@@ -60,7 +67,7 @@ export interface ModelAnalysis {
   fitsBedRotated?: boolean | null;
   bodies: number;
   floatingBodies?: number;
-  overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
+  overhangs: { steepestDeg: number; unsupportedAreaMm2: number; orientation?: Orientation };
   bridges?: { count: number; longestMm: number };
   stance: { heightToBase: number };
   thin: { thinnestWallMm: number | null; thinnestPinMm?: number | null };
@@ -110,6 +117,10 @@ export interface TuneReport {
 }
 
 export interface SlicerSession {
+  pins?: string[];
+  invalidPins?: Record<string, string>;
+  saveError?: string | null;
+  recall?: { notes: string[]; skipped: string[]; measuredPa: boolean };
   /** Goes up with every change. */
   revision: number;
   machine: string;
@@ -135,8 +146,8 @@ export function sessionSync(selection: SessionSelection): Promise<SessionReply> 
 }
 
 /** `null` lets go of a setting. */
-export function sessionEdit(edits: Record<string, SettingValue | null>): Promise<SessionReply> {
-  return call<SessionReply>("print_lab_session_edit", { edits });
+export function sessionEdit(edits: Record<string, SettingValue | null>, pin?: string): Promise<SessionReply> {
+  return call<SessionReply>("print_lab_session_edit", { edits, pin });
 }
 
 /** Measure the plate and put the AI's settings in. What the person set stays. */

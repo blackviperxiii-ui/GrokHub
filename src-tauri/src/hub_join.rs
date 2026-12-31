@@ -1656,6 +1656,10 @@ fn sync_peer_at_endpoint(
         },
     };
     let replay_active = meta.replay_in_progress;
+    // Collection capability negotiation: when a peer has an entry in
+    // mesh-sync-peer-caps.json, unsupported kinds are stripped on push.
+    // Until the peer advertises, keep collections (older peers ignore the
+    // unknown AmrDelta field via serde default).
     let replica = Replica {
         config_dir,
         store: &store,

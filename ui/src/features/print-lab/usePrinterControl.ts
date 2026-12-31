@@ -13,8 +13,13 @@ import {
 type ControlPhase =
   | { kind: "idle" }
   | { kind: "working" }
+  | { kind: "inline" }
   | { kind: "confirm"; card: PrinterControlCard }
   | { kind: "sending"; card: PrinterControlCard };
+
+export type DirectControlOutcome =
+  | { ok: true; confirmed: boolean }
+  | { ok: false; error: string };
 
 function discard(id: string) {
   void discardPrinterControl(id).catch(() => undefined);
@@ -103,6 +108,45 @@ export function usePrinterControl(printer: string, disabled: boolean, onChanged:
     });
   }
 
+  /**
+   * Sends a harmless tier-1 inline control without updating the global notice
+   * or alert banner, returning the outcome for inline readback state display.
+   */
+  async function runDirect(
+    control: PrinterControl,
+    read: () => TelemetryView | Promise<TelemetryView>,
+  ): Promise<DirectControlOutcome> {
+    if (busy.current || disabled) {
+      return { ok: false, error: "Another control is still running." };
+    }
+    closeCard();
+    busy.current = true;
+    setPhase({ kind: "inline" });
+    let next: ControlPhase = { kind: "idle" };
+    let sent = false;
+    try {
+      const card = await preparePrinterControl(printer, await read(), control);
+      if (card.tier === 1) {
+        sent = true;
+        const result = await approvePrinterControl(card.id);
+        return { ok: true, confirmed: result.confirmed };
+      }
+      if (!shown.current) {
+        discard(card.id);
+        return { ok: false, error: "This control requires confirmation while the panel is visible." };
+      }
+      openCard.current = card.id;
+      next = { kind: "confirm", card };
+      return { ok: false, error: "Confirmation required." };
+    } catch (err) {
+      return { ok: false, error: errorText(err) };
+    } finally {
+      busy.current = false;
+      setPhase(next);
+      if (sent) onChanged();
+    }
+  }
+
   function confirm() {
     if (phase.kind !== "confirm" || busy.current || disabled) return;
     const { card } = phase;
@@ -119,8 +163,9 @@ export function usePrinterControl(printer: string, disabled: boolean, onChanged:
     error,
     notice,
     /** Something is on its way to the printer. An open card doesn't count. */
-    working: phase.kind === "working" || phase.kind === "sending",
+    working: phase.kind === "working" || phase.kind === "sending" || phase.kind === "inline",
     run,
+    runDirect,
     confirm,
     decline: closeCard,
     report,

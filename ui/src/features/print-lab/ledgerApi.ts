@@ -44,7 +44,26 @@ export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "spaghetti", label: "Spaghetti" },
 ];
 
+/** Each edit replaces only one printer/nozzle pair. Empty values clear it. */
+export interface Measurement {
+  material: string;
+  printer: string;
+  nozzle: number;
+  pressureAdvance?: number | null;
+  flowRatio?: number | null;
+  maxVolumetricSpeed?: number | null;
+  shrinkagePct?: number | null;
+  shrinkageZPct?: number | null;
+}
+
+export interface Calibration extends Measurement {
+  measuredAtMs: number;
+  paSource?: "userMeasured" | "calibrationTest" | "unknown" | null;
+  sizeUnit?: "measuredPercent" | "unknown" | null;
+}
+
 export interface Spool {
+  calibrations?: Calibration[];
   id: string;
   name: string;
   vendor: string;
@@ -80,7 +99,10 @@ export interface FilamentLedger {
 }
 
 /** A field left out keeps its saved value. No `id` adds a spool. */
-export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag" | "went">> & { capacity?: number };
+export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag" | "went" | "calibrations">> & {
+  capacity?: number;
+  measurements?: Measurement[];
+};
 export type ResinEdit = Partial<Omit<Resin, "capacity">> & { capacity?: number };
 
 export type JobEnd = "running" | "finished" | "stopped" | "failed" | "unfinished";
@@ -147,8 +169,8 @@ export function printLabFilament(): Promise<FilamentLedger> {
   return call<FilamentLedger>("print_lab_filament");
 }
 
-export function saveSpool(spool: SpoolEdit): Promise<void> {
-  return call<void>("print_lab_save_spool", { spool });
+export function saveSpool({ measurements, ...spool }: SpoolEdit): Promise<void> {
+  return call<void>("print_lab_save_spool", { spool, measurements });
 }
 
 export function removeSpool(id: string): Promise<void> {

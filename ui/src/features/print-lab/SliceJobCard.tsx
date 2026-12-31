@@ -80,8 +80,8 @@ export function SliceJobCard({ job, stopping, onStop }: {
       </div>
       <p>
         {job.calibration
-          ? "Calibration: on. The printer levels and calibrates before this print."
-          : "Calibration: off, for TPU, a measured pressure advance, or because you turned it off."}
+          ? "Calibration: on. The start checks will confirm whether this printer supports it."
+          : "Calibration: off, for soft filament, a measured pressure advance, or because you turned it off."}
       </p>
       <p className="slice-note slice-path">G-code file: {job.path}</p>
     </section>

@@ -9,6 +9,7 @@ import type {
   HubJoin,
   RemoteFleetView,
   Share,
+  SyncCategoryRow,
 } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -41,6 +42,10 @@ const api = vi.hoisted(() => ({
   approveCompanion: vi.fn<(id: string, allowed: string[]) => Promise<Companions>>(),
   setCompanionAllowed: vi.fn<(id: string, allowed: string[]) => Promise<Companions>>(),
   removeCompanion: vi.fn<(id: string) => Promise<Companions>>(),
+  getSyncCategories: vi.fn<() => Promise<SyncCategoryRow[]>>(),
+  setSyncCategory: vi.fn<(id: SyncCategoryRow["id"], enabled: boolean) => Promise<SyncCategoryRow[]>>(),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -114,6 +119,27 @@ const JOINED: HubJoin = {
   lastSentAt: NOW - 2 * MINUTE,
   lastError: null,
 };
+
+const SYNC_CATEGORIES: SyncCategoryRow[] = [
+  { id: "workboard", enabled: true, optIn: false, label: "Workboard & Open Loops", note: "" },
+  { id: "chatOrg", enabled: true, optIn: false, label: "Chat pins & folders", note: "" },
+  { id: "notices", enabled: true, optIn: false, label: "Notification read state", note: "" },
+  { id: "printLab", enabled: true, optIn: false, label: "Print Lab filament & calibration", note: "" },
+  {
+    id: "learning",
+    enabled: false,
+    optIn: true,
+    label: "Adaptive Learning",
+    note: "Shares portable preferences and habits across paired computers. Sensitive, health, and location details stay on this computer.",
+  },
+  {
+    id: "routines",
+    enabled: false,
+    optIn: true,
+    label: "Routines & automations",
+    note: "Shares portable definitions. Each routine runs only on its owner device.",
+  },
+];
 
 const COMPANIONS_OFF_VIEW: Companions = { on: false, port: 18767, code: "", address: "", companions: [] };
 const COMPANIONS_ON: Companions = { on: true, port: 18767, code: "ABC-123", address: "192.168.1.20", companions: [] };
@@ -216,6 +242,13 @@ describe("Devices", () => {
     api.getRemoteFleetStatus.mockResolvedValue(null);
     api.setAwayFromHome.mockReset();
     api.setCloudflareTunnel.mockReset();
+    api.getSyncCategories.mockReset();
+    api.setSyncCategory.mockReset();
+    api.getSyncCategories.mockResolvedValue(SYNC_CATEGORIES);
+    api.getSyncPersonalLocations.mockReset();
+    api.setSyncPersonalLocations.mockReset();
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
   });
 
   it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {
@@ -223,10 +256,12 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
 
     const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
+    const syncSection = screen.getByRole("region", { name: "What syncs" });
     const joinSection = screen.getByRole("region", { name: "Join another computer" });
     const moreDetails = screen.getByLabelText("More");
 
-    expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(shareSection.compareDocumentPosition(syncSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(syncSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // Pairing guidance must describe the data sync, not just Fleet telemetry.
     expect(joinSection).toHaveTextContent("sync both ways");
@@ -240,6 +275,23 @@ describe("Devices", () => {
     expect(moreDetails).toHaveAttribute("open");
     expect(screen.getByRole("generic", { name: "Companions" })).toBeVisible();
     expect(screen.getByLabelText("Task for this PC")).toBeVisible();
+  });
+
+  it("loads sync categories off by default for learning and routines, and toggles without confirm", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.setSyncCategory.mockImplementation(async (id, enabled) =>
+      SYNC_CATEGORIES.map((cat) => (cat.id === id ? { ...cat, enabled } : cat)),
+    );
+    const user = userEvent.setup();
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const syncCard = await screen.findByRole("generic", { name: "Sync categories" });
+    const learning = within(syncCard).getByRole("switch", { name: "Adaptive Learning" });
+    const routines = within(syncCard).getByRole("switch", { name: "Routines & automations" });
+    expect(learning).toHaveAttribute("aria-checked", "false");
+    expect(routines).toHaveAttribute("aria-checked", "false");
+    await user.click(learning);
+    expect(api.setSyncCategory).toHaveBeenCalledWith("learning", true);
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
   });
 
   it("starts companions and shows the code and the command to type on the companion", async () => {
