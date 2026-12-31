@@ -19,8 +19,12 @@ mod memory;
 pub use memory::{set_pin, Calibration, PaSource, Pin, SizeUnit};
 mod ratings;
 pub use ratings::{
-    rate, record_vision_outcome, Outcome, PastPrints, Rated, RatedFilament, Rating, RatingSource,
-    VisionIngest, Wanted,
+    change_direction, link_ai_review_to_job, rate, record_ai_review_decisions,
+    record_vision_outcome, remove_review_pins, remove_setting_pin, save_setting_pin,
+    AiReviewDecision, ConfidenceLevel, Outcome, PastPrints, Rated, RatedFilament, Rating,
+    RatingSource, SettingPin, SettingPreferenceSummary, VisionIngest, Wanted,
+    MAX_AI_REVIEWS_PER_PAIR, PREFERENCE_HALF_LIFE_DECISIONS, RESOLVED_GREAT_STREAK,
+    SUPPRESS_SKIP_THRESHOLD,
 };
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
@@ -159,6 +163,13 @@ pub struct Ledger {
     pub jobs: Vec<Job>,
     /// Ratings of jobs that are no longer listed.
     pub rated: Vec<Rated>,
+    /// Per-printer + filament AI pre-slice review decisions (accept / skip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_reviews: Vec<AiReviewDecision>,
+    /// Per-printer + model AI-review setting pins preserved across tunes and re-slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_pins: Vec<SettingPin>,
+    /// Per-model + printer calibration-memory pins (spool / process memory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<Pin>,
 }

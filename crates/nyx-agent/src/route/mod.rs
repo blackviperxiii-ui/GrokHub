@@ -103,6 +103,7 @@ pub mod local_warm;
 pub mod local_worker;
 pub mod log;
 pub mod match_ask;
+pub mod online_availability;
 pub mod orchestration;
 pub mod policy;
 pub mod prefs;

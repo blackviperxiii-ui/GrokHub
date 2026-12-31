@@ -741,13 +741,70 @@ impl ResolvedProfiles {
             .collect()
     }
 
+    /// The active machine profile name.
+    pub fn machine_name(&self) -> &str {
+        first(&self.machine, "name").unwrap_or_default()
+    }
+
+    /// The active process profile name.
+    pub fn process_name(&self) -> &str {
+        first(&self.process, "name").unwrap_or_default()
+    }
+
+    /// The preset name of each filament in the job.
+    pub fn filament_names(&self) -> Vec<String> {
+        self.filaments
+            .iter()
+            .map(|f| first(f, "name").unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// Minimum finite positive XY maximum speed (mm/s) reported by the machine profile.
+    pub fn machine_max_speed_xy(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for keys in [
+            ["machine_max_speed_x", "machine_max_feedrate_x"],
+            ["machine_max_speed_y", "machine_max_feedrate_y"],
+        ] {
+            let val = keys
+                .iter()
+                .find_map(|k| first_number(&self.machine, k))
+                .filter(|v| *v > 0.0);
+            if let Some(v) = val {
+                best = Some(best.map_or(v, |b| b.min(v)));
+            }
+        }
+        best
+    }
+
+    /// Minimum finite positive XY/extruding maximum acceleration (mm/s²) reported by the machine profile.
+    pub fn machine_max_accel_xy(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for key in [
+            "machine_max_acceleration_x",
+            "machine_max_acceleration_y",
+            "machine_max_acceleration_extruding",
+        ] {
+            if let Some(v) = first_number(&self.machine, key).filter(|v| *v > 0.0) {
+                best = Some(best.map_or(v, |b| b.min(v)));
+            }
+        }
+        best
+    }
+
+    /// Maximum part-cooling fan percent allowed by a filament preset.
+    pub fn filament_max_fan(&self, filament: usize) -> Option<f64> {
+        first_number(self.filaments.get(filament)?, "fan_max_speed")
+            .filter(|v| (0.0..=100.0).contains(v))
+    }
+
     /// How far the printer pulls filament back when its preset doesn't say.
     pub(crate) fn printer_retraction(&self) -> Option<f64> {
         first_number(&self.machine, "retraction_length")
     }
 
     /// The nozzle temperatures one filament's preset allows.
-    pub(crate) fn nozzle_range(&self, filament: usize) -> Option<(f64, f64)> {
+    pub fn nozzle_range(&self, filament: usize) -> Option<(f64, f64)> {
         let filament = self.filaments.get(filament)?;
         let low = first_number(filament, "nozzle_temperature_range_low")?;
         let high = first_number(filament, "nozzle_temperature_range_high")?;
