@@ -196,6 +196,11 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
                   {spool.material} {spool.color} · {spool.printer || "On the shelf"}
                   {spool.slot && ` · ${slotText(spool.slot)}`}
                 </p>
+                {!!spool.calibrations?.length && (
+                  <p className="ledger-muted">
+                    Measurements · {spool.calibrations.map((c) => `${c.printer} (${c.nozzle} mm)`).join(", ")}
+                  </p>
+                )}
                 {spool.went && spool.went.length > 0 && (
                   <p className="ledger-muted">
                     Recent prints: {spool.went.map(({ outcome, times }) => (

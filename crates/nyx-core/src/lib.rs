@@ -182,6 +182,7 @@ pub mod mcp_oauth;
 pub mod md;
 pub mod mesh_blob_index;
 pub mod mesh_chat;
+pub mod mesh_collections;
 pub mod mesh_item_log;
 pub mod mesh_scan_cache;
 pub mod mesh_sync;
@@ -454,7 +455,8 @@ pub use chat_signals::{
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
-    chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
+    chat_find_step, cluster_gap, collapse_exact_repeat, collapse_exact_repeat_with,
+    effective_thought_fold, ends_for_collapse,
     is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
     prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
     session_thoughts_start_collapsed, split_thought, stretch_saved_skill, strip_known_prompt_echo,
@@ -462,8 +464,9 @@ pub use chat_view::{
     thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
     thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
     visible_turn_count_from, BubbleDelete, ChatKind, ChatView, MessageOrigin, PromptEcho,
-    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES,
-    CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
+    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, user_asked_to_repeat,
+    CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES, CHAT_TAIL_SLACK, REPEAT_MIN_CHARS, REPEAT_MIN_WORDS,
+    SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
 };
 pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,

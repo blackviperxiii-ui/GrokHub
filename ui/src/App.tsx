@@ -32,6 +32,7 @@ import {
   listChats,
   onAutomationRan,
   onChatEvent,
+  setTrayUnread,
   setViewedChat,
   onCompanionEvent,
   onHalt,
@@ -81,16 +82,22 @@ import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
   clearNotices,
-  markRead,
-  NO_NOTICES,
+  loadNotices,
+  markAllRead,
+  markNoticeRead,
+  markNoticeUnread,
+  markSeen,
   pushNotice,
+  pushUpdateNotice,
   removeNotice,
   pushToastOnly,
+  saveNotices,
   spendAction,
+  unreadCount,
   type Notice,
   type NoticeAction,
-  type NoticeExtras,
   type NoticeKind,
+  type NoticeOptions,
   type Notices,
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
@@ -174,6 +181,13 @@ const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
+
+type NoticeMore = Omit<NoticeOptions, "action" | "decline" | "from" | "durationMs">;
+/** Background work that ended. Finished work earns a toast as well as the
+ * bell; work that died is critical, so its toast waits to be dismissed. */
+function ended(ok: boolean): NoticeMore {
+  return ok ? { delivery: "toast+bell" } : { priority: "critical" };
+}
 
 /** A page that stays mounted once it has opened. Hidden, it keeps its state
  * (a half-typed form stays) and its effects stop; they run again when it
@@ -303,7 +317,9 @@ export function App() {
   const [memoryFocus, setMemoryFocus] = useState<{ n: number }>();
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
-  const [notices, setNotices] = useState<Notices>(NO_NOTICES);
+  const [notices, setNotices] = useState<Notices>(loadNotices);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "denied",
   );
@@ -374,18 +390,46 @@ export function App() {
   useOverscroll();
   const homeUndoRef = useRef<Map<string, () => void>>(new Map());
   const homeUndoSeqRef = useRef(0);
+  /** An Undo toast that left the screen can no longer be pressed. */
+  const forgetHomeUndo = useCallback((gone: Notice) => {
+    if (gone.action?.kind === "undoHomeTriage") homeUndoRef.current.delete(gone.action.id);
+  }, []);
+  /** Something worth keeping: it goes in the bell, with a toast when it matters. */
   const notify = useCallback(
-    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number, extras?: NoticeExtras) => {
-      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs, undefined, extras));
+    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, more?: NoticeMore) => {
+      setNotices((now) => pushNotice(now, kind, text, Date.now(), { action, from, ...more }));
     },
     [],
   );
+  /** The echo of the user's own click: a toast, never in the bell. */
+  const toast = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
+    setNotices((now) => pushToastOnly(now, kind, text, Date.now(), { action, from, durationMs }));
+  }, []);
+  // A paired browser keeps nothing in its storage: the bell there lasts the visit.
+  useEffect(() => {
+    if (!caps.remote) saveNotices(notices);
+  }, [notices, caps.remote]);
+  // The tray's tooltip shows the same number as the bell.
+  const unread = unreadCount(notices);
+  const hasTray = inShell() && caps.tray && !caps.remote;
+  useEffect(() => {
+    if (hasTray) void setTrayUnread(unread).catch(() => {});
+  }, [unread, hasTray]);
   usePlanNotice(
     inShell() && !caps.remote,
     useCallback((nudge: PlanNudge) => {
       const details: NoticeAction = { kind: "planDetails", label: nudge.primary };
       const mute: NoticeAction = { kind: "planMute", label: nudge.secondary };
-      setNotices((now) => pushNotice(now, "info", nudge.title, Date.now(), details, "Your plan", undefined, mute));
+      setNotices((now) =>
+        pushNotice(now, "info", nudge.title, Date.now(), {
+          action: details,
+          decline: mute,
+          from: "Your plan",
+          category: "system",
+          dedupKey: "plan-nudge",
+          once: true,
+        }),
+      );
     }, []),
   );
   useFreeCloudNotice(
@@ -393,7 +437,16 @@ export function App() {
     useCallback(() => {
       const yes: NoticeAction = { kind: "freeCloudYes", label: "Yes" };
       const no: NoticeAction = { kind: "freeCloudNo", label: "No" };
-      setNotices((now) => pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), yes, "AI models", undefined, no));
+      setNotices((now) =>
+        pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), {
+          action: yes,
+          decline: no,
+          from: "AI models",
+          category: "system",
+          dedupKey: "free-cloud",
+          once: true,
+        }),
+      );
     }, []),
   );
   /** Something happened in a chat: the entry names the chat and opens it. */
@@ -403,7 +456,10 @@ export function App() {
       const id = conversationId.split("~side-")[0];
       const post = (title?: string) => {
         const name = title?.trim();
-        notify(kind, words(name ? `"${name}"` : "your chat"), { kind: "chat", label, id }, chatFrom(name));
+        notify(kind, words(name ? `"${name}"` : "your chat"), { kind: "chat", label, id }, chatFrom(name), {
+          ...ended(kind !== "error"),
+          category: "chat",
+        });
       };
       listChats().then(
         (rows) => post(rows.find((row) => row.id === id)?.title),
@@ -415,8 +471,10 @@ export function App() {
   /** An automation run ended: its result, with a one-tap follow-up. */
   const notifyRun = useCallback(
     (run: RunNotice) =>
-      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations", undefined, {
+      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations", {
+        ...ended(run.ok),
         secondary: runNoticeSecondary(run),
+        category: "automations",
       }),
     [notify],
   );
@@ -434,7 +492,11 @@ export function App() {
         return;
       }
       swept.current = sweep.at;
-      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard");
+      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard", {
+        dedupKey: `sweep:${sweep.at}`,
+        once: true,
+        category: "workboard",
+      });
     },
     [notify],
   );
@@ -593,17 +655,8 @@ export function App() {
       else stops.push(unlisten);
     };
     const updateReady = onUpdateAvailable((update) => {
-      if (update.available)
-        notify(
-          "info",
-          `Version ${update.available} is ready to install.`,
-          {
-            kind: "settings",
-            label: "Open About",
-            section: "about",
-          },
-          "Settings › About",
-        );
+      const version = update.available;
+      if (version) setNotices((now) => pushUpdateNotice(now, version, Date.now()));
     }).then(keep);
     let downloading = false;
     const engineReady = onLocalEngineEvent((event) => {
@@ -614,6 +667,7 @@ export function App() {
           `Local AI: ${event.error}`,
           { kind: "settings", label: "Open Local AI", section: "localAi" },
           "Settings › Local AI",
+          { ...ended(false), category: "system" },
         );
       } else if (event.state === "downloading") {
         downloading = true;
@@ -624,6 +678,7 @@ export function App() {
           event.message ?? "Local AI is ready.",
           { kind: "settings", label: "Open Local AI", section: "localAi" },
           "Settings › Local AI",
+          { ...ended(true), category: "system" },
         );
       }
     }).then(keep);
@@ -658,7 +713,10 @@ export function App() {
         setPrefill((now) => ({ text: event.text, n: (now?.n ?? 0) + 1, send: true }));
       } else {
         setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
-        notify("info", `${event.name} woke this app.`, { kind: "chat", label: "Open chat" }, "Devices");
+        notify("info", `${event.name} woke this app.`, { kind: "chat", label: "Open chat" }, "Devices", {
+          priority: "low",
+          category: "system",
+        });
       }
       setView("chat");
     }).then((unlisten) => {
@@ -676,7 +734,7 @@ export function App() {
     let stop: (() => void) | undefined;
     let dropped = false;
     void onAutoResumeStopped(({ text }) =>
-      notify("info", text, { kind: "workboard", label: "Open Workboard" }, "Workboard"),
+      notify("info", text, { kind: "workboard", label: "Open Workboard" }, "Workboard", { category: "workboard" }),
     ).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
@@ -692,7 +750,7 @@ export function App() {
       onCreativePicture(({ conversationId: id }) => {
         if (remoteRef.current || viewedChatRef.current === id) return;
         const action: NoticeAction = { kind: "chat", label: "Open picture", id };
-        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments");
+        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments", { category: "chat" });
       }),
     [notify],
   );
@@ -700,7 +758,9 @@ export function App() {
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    void onGameCompanionNotice((line) => notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse")).then(
+    void onGameCompanionNotice((line) =>
+      notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse", { priority: "low", category: "system" }),
+    ).then(
       (unlisten) => {
         if (dropped) unlisten();
         else stop = unlisten;
@@ -720,7 +780,7 @@ export function App() {
     let dropped = false;
     void onPrintLabNotice((alert) => {
       const entry = printNoticeEntry(alert);
-      notify(entry.kind, entry.text, entry.action, "Print Lab", undefined, entry.extras);
+      notify(entry.kind, entry.text, entry.action, "Print Lab", entry.extras);
     }).then(
       (unlisten) => {
         if (dropped) unlisten();
@@ -775,7 +835,10 @@ export function App() {
       stop?.();
     };
   }, [notifyRun]);
+  // Alerts the host sends its web app. The desktop hears the same events
+  // first-hand, so here they would only repeat what the bell already holds.
   useEffect(() => {
+    if (!caps.remote) return;
     let dropped = false;
     let stop: (() => void) | undefined;
     void onRemoteAlert((alert: RemoteAlert) => {
@@ -791,9 +854,12 @@ export function App() {
         alert.body,
         action,
         alert.title,
+        {
+          ...(alert.kind === "needs_you" ? { priority: "high" } : ended(alert.kind !== "run_error")),
+          category: "chat",
+        },
       );
       if (
-        caps.remote &&
         typeof Notification !== "undefined" &&
         Notification.permission === "granted"
       ) {
@@ -1018,6 +1084,11 @@ export function App() {
     // A lost answer is harmless: the shell already waits 30 days to ask again.
     answerPlanNudge(primary).catch(() => {});
   }
+  /** × on a bell entry. Waving away the plan question is its Not now, as in Clear all. */
+  function dismissNotice(picked: Notice) {
+    if (picked.decline?.kind === "planMute") answerPlan(picked, false);
+    else setNotices((now) => removeNotice(now, picked.id));
+  }
   function clearBell() {
     const asked = notices.items.find((n) => n.decline?.kind === "planMute");
     if (asked) answerPlan(asked, false);
@@ -1039,7 +1110,8 @@ export function App() {
     followTarget.current = openTarget;
   });
   function noticeAction(picked: Notice, action: NoticeAction) {
-    setNotices((now) => spendAction(now, picked.id));
+    // Used from the bell or from its toast, an entry is read.
+    setNotices((now) => markNoticeRead(spendAction(now, picked.id), picked.id));
     if (action.kind === "draft") ask(action.text);
     else if (
       action.kind === "chat" ||
@@ -1058,7 +1130,7 @@ export function App() {
     else if (action.kind === "freeCloudYes" || action.kind === "freeCloudNo") {
       setNotices((now) => removeNotice(now, picked.id));
       setFreeCloud(action.kind === "freeCloudYes").then(announceProviders, (err) =>
-        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models"),
+        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models", { category: "system" }),
       );
     }
     else if (action.kind === "undoHomeTriage") {
@@ -1072,15 +1144,15 @@ export function App() {
       undoForgetMemoryRow(action.id).then(
         (restored) => {
           setMemoryRestored((now) => ({ notes: restored, n: (now?.n ?? 0) + 1 }));
-          notify("success", "Restored to Personal.", undefined, "Personal");
+          toast("success", "Restored to Personal.", undefined, "Personal");
         },
-        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
+        (err) => toast("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
       );
     }
     else
       workboardSweepUndo().then(
-        () => notify("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
-        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
+        () => toast("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
+        (err) => toast("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
       );
   }
   /** One page's node, mounted only once it has opened and this platform has
@@ -1180,7 +1252,7 @@ export function App() {
               onAskNow={askNow}
               onResumeRun={sendResumed}
               onSettings={(section, failure) => {
-                if (failure) notify("error", failure, undefined, "Home");
+                if (failure) notify("error", failure, undefined, "Home", { category: "system" });
                 run({ kind: "settings", section });
               }}
               onOpenChannels={() => {
@@ -1191,13 +1263,10 @@ export function App() {
               onUndoToast={(message, onUndo, durationMs) => {
                 const id = `home:${++homeUndoSeqRef.current}`;
                 homeUndoRef.current.set(id, onUndo);
-                const undo: NoticeAction = { kind: "undoHomeTriage", label: "Undo", id };
-                setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
+                toast("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Home", durationMs);
               }}
-              onErrorToast={(message) => notify("error", message, undefined, "Home")}
-              onClickFailed={(message) =>
-                setNotices((now) => pushToastOnly(now, "error", message, Date.now(), undefined, "Home"))
-              }
+              onErrorToast={(message) => notify("error", message, undefined, "Home", { category: "system" })}
+              onClickFailed={(message) => toast("error", message, undefined, "Home")}
             />
           </Page>
         ) : null;
@@ -1291,12 +1360,7 @@ export function App() {
               soulFocus={memoryFocus}
               onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
-                notify(
-                  "info",
-                  `Forgot "${text}"`,
-                  { kind: "undoForget", label: "Undo", id },
-                  "Personal",
-                )
+                toast("info", `Forgot "${text}"`, { kind: "undoForget", label: "Undo", id }, "Personal")
               }
               restored={memoryRestored}
             />
@@ -1369,7 +1433,7 @@ export function App() {
               onClose={() => setView(before)}
               backTo={VIEW_LABELS[before]}
               onProfile={setProfile}
-              onToast={notify}
+              onToast={toast}
               onOpenStore={() => setView("skills")}
               onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
               onOpenPersonal={() => setView("memory")}
@@ -1413,6 +1477,8 @@ export function App() {
     sheet ||
     Boolean(skillInstall) ||
     Boolean(caps.autoSetup && auto.reply?.firstRun);
+  // Nothing floats over an open dialog, the bell's menu or the Activity list.
+  const floatsHidden = modalOpen || noticeOpen || activityOpen;
 
   return (
     <div className={barAway ? "app bar-away" : "app"}>
@@ -1441,6 +1507,7 @@ export function App() {
               setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
               setView("workboard");
             }}
+            onOpenChange={setActivityOpen}
           />
           {canHalt && (
             <MicPrivacyIndicator
@@ -1455,6 +1522,7 @@ export function App() {
                   event.text,
                   event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
                   event.kind === "audio" ? "Audio check" : "Screen recording",
+                  { ...(event.ok ? ended(true) : {}), category: "system" },
                 )
               }
               onLive={setRecLive}
@@ -1474,7 +1542,12 @@ export function App() {
           )}
           <NoticeBell
             notices={notices}
-            onOpen={() => setNotices(markRead)}
+            onSeen={(ids) => setNotices((now) => markSeen(now, ids))}
+            onOpenChange={setNoticeOpen}
+            onRead={(id) => setNotices((now) => markNoticeRead(now, id))}
+            onUnread={(id) => setNotices((now) => markNoticeUnread(now, id))}
+            onMarkAllRead={() => setNotices(markAllRead)}
+            onDismiss={dismissNotice}
             onClear={clearBell}
             onAction={noticeAction}
           />
@@ -1607,7 +1680,7 @@ export function App() {
           onDone={(note) => {
             setSkillInstall(null);
             setView("skills");
-            setNotices((now) => pushNotice(now, "success", note, Date.now()));
+            toast("success", note);
           }}
           onCancel={() => setSkillInstall(null)}
         />
@@ -1615,11 +1688,17 @@ export function App() {
       <CloseDirtyPrompt />
       {!caps.remote && (
         <>
-          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
-          <CreativeMomentsPrompt suppressed={modalOpen} />
+          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={floatsHidden} />
+          <CreativeMomentsPrompt suppressed={floatsHidden} />
         </>
       )}
-      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
+      <ToastStack
+        notices={notices}
+        onAction={noticeAction}
+        onDismiss={forgetHomeUndo}
+        suppressed={modalOpen || activityOpen}
+        bellOpen={noticeOpen}
+      />
     </div>
   );
 }

@@ -97,6 +97,18 @@ pub(crate) fn run_in(
     words: Option<&str>,
     route: &dyn Fn() -> Result<Route, String>,
 ) -> RunResult {
+    // Owner gate: synced routines execute only on ownerDeviceId.
+    if !nyx_core::mesh_collections::local_device_may_run_routine(config_dir, &start.name) {
+        return RunResult {
+            text: String::new(),
+            error: format!(
+                "The routine {} runs on another device. Use Run on this device to take ownership.",
+                start.name
+            ),
+            stop: "error".into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        };
+    }
     // One run of a routine at a time: a Run now and a trigger can meet.
     let Ok(_running) = crate::automations::Running::claim(&format!("{ID_PREFIX}{}", start.name))
     else {

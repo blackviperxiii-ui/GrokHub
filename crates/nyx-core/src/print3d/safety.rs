@@ -157,18 +157,12 @@ fn tokens(material: &str) -> Vec<String> {
 }
 
 fn is_soft_token(tok: &str) -> bool {
-    if tok == "TPU"
-        || tok.starts_with("TPU")
-        || tok == "TPE"
-        || tok.starts_with("TPE")
-        || tok == "FLEX"
-        || tok.ends_with("FLEX")
-        || tok == "NINJAFLEX"
-    {
-        return true;
-    }
-    tok.strip_suffix('A')
-        .and_then(|n| n.parse::<u8>().ok())
+    matches!(
+        tok,
+        "TPU" | "TPE" | "FLEX" | "PEBA" | "NINJAFLEX" | "85A" | "95A"
+    ) || tok
+        .strip_suffix('A')
+        .and_then(|value| value.parse::<u8>().ok())
         .is_some_and(|n| (70..=98).contains(&n))
 }
 
@@ -610,7 +604,7 @@ impl Job<'_> {
                 rule: Rule::TpuCalibration,
                 severity: Severity::Block,
                 settings: vec![SettingKey::Calibration],
-                message: "Calibration is on for a TPU print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
+                message: "Calibration is on for a soft filament print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
                 fix: fix("Turn calibration off", &[(SettingKey::Calibration, Some(false.into()))]),
             });
         }
@@ -619,7 +613,9 @@ impl Job<'_> {
     fn check_shape(&self, a: &ModelAnalysis, presets: &[String], found: &mut Vec<Finding>) {
         if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
             let [w, d, h] = a.size_mm;
-            let rotated = a.fits_bed_rotated.unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
+            let rotated = a
+                .fits_bed_rotated
+                .unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
             if rotated {
                 found.push(Finding {
                     rule: Rule::TooBig,

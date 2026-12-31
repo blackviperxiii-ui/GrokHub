@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useDismiss } from "./ui";
+import { useDismiss, useReportOpen } from "./ui";
 import { DOCK_MAX, dockItems, dockSummary, stepsLine, type ActivityItem } from "./activity";
 import { usePoll } from "./features/poll/usePoll";
 
@@ -20,6 +20,7 @@ export function ActivityDock({
   onOpenAutomations,
   cardFor,
   onOpenCard,
+  onOpenChange,
   now: fixedNow,
 }: {
   items: ActivityItem[];
@@ -28,6 +29,8 @@ export function ActivityDock({
   /** The work card a chat works, if any (keyed by conversation id). */
   cardFor?: (conversationId: string) => string | undefined;
   onOpenCard?: (cardId: string) => void;
+  /** Whether the list is open, so the app can keep toasts and banners off it. */
+  onOpenChange?: (open: boolean) => void;
   /** Tests pin the clock; the app ticks it so finished items age out. */
   now?: number;
 }) {
@@ -38,6 +41,7 @@ export function ActivityDock({
   const shown = dockItems(items, now);
   if (open && shown.length === 0) setOpen(false);
   const dock = useDismiss<HTMLElement>(open && shown.length > 0, () => setOpen(false));
+  useReportOpen(open && shown.length > 0, onOpenChange);
   if (shown.length === 0) return null;
   const waiting = shown.some((i) => i.status === "waiting");
   const listed = shown.slice(0, DOCK_MAX);

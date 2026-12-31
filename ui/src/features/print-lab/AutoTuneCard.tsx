@@ -79,7 +79,7 @@ export interface GeometryHint {
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onRepair, repairing = false, repairError = null, orientation, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onRepair, repairing = false, repairError = null, onOrient, onUndoOrientation, orientation, children }: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -103,7 +103,10 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   repairing?: boolean;
   /** Why the repair copy failed, shown outside the polite live summary. */
   repairError?: string | null;
-  /** The changes and warnings, one by one. */
+  /** Apply the measured overhang orientation when the reduction is large enough. */
+  onOrient?: () => void;
+  onUndoOrientation?: () => void;
+  /** Portal host for the interactive OrientationSuggestion on the plate. */
   orientation?: ReactNode;
   children?: ReactNode;
 }) {
@@ -113,6 +116,8 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   const waiting = !syncing ? null
     : measuring ? "Auto-Tune is ready once your model is measured. Everything else works meanwhile."
     : "Syncing the plate and presets…";
+  const suggestion = analysis && !analysis.joints.printInPlace && !analysis.joints.articulated
+    && analysis.overhangs.unsupportedAreaMm2 > 100 ? analysis.overhangs.orientation : undefined;
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   const skipped = tuned?.adjusted ?? [];
   const geometryNotes = analysis ? geometryHints(analysis, nozzleMm) : [];
@@ -155,8 +160,18 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
         {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
       </div>
-      {orientation && analysis && !analysis.joints.printInPlace && analysis.overhangs.unsupportedAreaMm2 >= 1 && (
-        <p className="slice-note">Check whether another face needs less support.</p>
+      {onUndoOrientation ? (
+        <button type="button" className="orient-action" disabled={running || tuning} onClick={onUndoOrientation}>
+          Undo orientation
+        </button>
+      ) : onOrient && suggestion && suggestion.reductionPct >= 40 && !waiting && (
+        <div className="orient-suggestion">
+          <button type="button" className="orient-action" disabled={running || tuning}
+            aria-describedby={`${id}-orient`} onClick={onOrient}>
+            Orient for fewer supports
+          </button>
+          <span className="slice-note" id={`${id}-orient`}>{Math.round(suggestion.reductionPct)}% less unsupported area</span>
+        </div>
       )}
       {orientation}
       {children}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react
 import {
   allowRoutine,
   applyRoutineFix,
+  claimRoutineOwnership,
   dismissRoutineFix,
   listRoutines,
   revokeRoutine,
@@ -58,6 +59,14 @@ export function runsLine(row: RoutineRow, now: number): string {
   const calls = row.modelCalls === 1 ? "1 model call" : `${row.modelCalls} model calls`;
   const last = row.lastOk ? "finished" : "stopped";
   return `${runs}, ${calls}. Last ${ago(row.lastAtMs, now)}, ${last}.`;
+}
+
+export function runsOnLine(row: RoutineRow): string | null {
+  if (row.ownershipPending) {
+    return `Waiting for ${row.ownerDeviceName || "the owner"} to hand off`;
+  }
+  if (row.runsHere !== false) return null;
+  return `Runs on ${row.ownerDeviceName || "another device"}`;
 }
 
 /** Automations → Routines: each saved routine with what starts it, whether
@@ -256,14 +265,18 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
         {(rows ?? []).map((row) => {
           const broken = row.problems.length > 0;
           const consent = consentLine(row);
+          const runsHere = row.runsHere !== false;
+          const runsOn = runsOnLine(row);
           const isAsking = asking?.name === row.name ? asking.act : null;
           const rowNote = rowNotes[row.name];
+          const controlsDisabled = busy !== null || !runsHere;
           // A Run now's full report, else the newest run's last line.
           const shown = results[row.name] ?? row.lastLine;
           return (
             <li key={row.name} className="card automation routine" aria-label={row.name}>
               <div className="card-title">{row.name}</div>
               {row.about && <div className="card-status">{row.about}</div>}
+              {runsOn && <div className="card-status">{runsOn}</div>}
               {broken ? (
                 <div className="card-health" role="alert">
                   Can't run: {row.problems.join(" ")}
@@ -278,7 +291,7 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                   {shown && <pre className="card-detail">{shown}</pre>}
                   <Toggle
                     checked={row.on}
-                    disabled={busy !== null}
+                    disabled={controlsDisabled}
                     onChange={(next) => void act(row.name, () => setRoutineOn(row.name, next))}
                   >
                     {`Run ${row.name} on its triggers`}
@@ -361,9 +374,34 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                       </button>
                     </>
                   )}
-                  {!broken && (
-                    <button type="button" className="wb-card-primary" disabled={busy !== null} onClick={() => void run(row.name)}>
+                  {!broken && runsHere && (
+                    <button
+                      type="button"
+                      className="wb-card-primary"
+                      disabled={controlsDisabled}
+                      onClick={() => void run(row.name)}
+                    >
                       {busy === row.name ? "Running…" : "Run now"}
+                    </button>
+                  )}
+                  {!broken && !runsHere && row.ownershipPending && (
+                    <button type="button" className="wb-card-primary" disabled>
+                      Waiting for owner…
+                    </button>
+                  )}
+                  {!broken && !runsHere && !row.ownershipPending && (
+                    <button
+                      type="button"
+                      className="wb-card-primary"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void act(row.name, async () => {
+                          await claimRoutineOwnership(row.name);
+                          return listRoutines();
+                        })
+                      }
+                    >
+                      Run on this device
                     </button>
                   )}
                   {(row.consent === "not_allowed" || row.consent === "edited") && (

@@ -99,6 +99,8 @@ pub enum ValueShape {
 pub enum ValueTransform {
     /// Default representation for the setting kind.
     Standard,
+    ShrinkageAmount,
+    InverseMeasuredSize,
     /// Round to whole seconds/integers (e.g. Bambu/Prusa min layer time).
     WholeInt,
     /// Append `%` suffix (e.g. Orca/Bambu/Creality infill density).
@@ -983,6 +985,37 @@ pub fn resolve(
     key: SettingKey,
     value: Option<&SettingValue>,
 ) -> EngineKeySupport {
+    if key.measured_size() {
+        if let Some(measured) = value.and_then(SettingValue::number) {
+            if let Err(reason) = shrinkage(target.engine, measured) {
+                return EngineKeySupport::Unsupported { reason };
+            }
+        }
+        let keys: &'static [&'static str] = match (target.engine, key) {
+            (EngineId::BambuStudio, SettingKey::FilamentShrinkageZ) => {
+                return unsupported(target, key, "Bambu Studio lacks Z shrinkage compensation.")
+            }
+            (EngineId::PrusaSlicer, SettingKey::FilamentShrink) => {
+                &["filament_shrinkage_compensation_xy"]
+            }
+            (EngineId::PrusaSlicer, _) => &["filament_shrinkage_compensation_z"],
+            (EngineId::CuraEngine, SettingKey::FilamentShrink) => {
+                &["material_shrinkage_percentage_xy"]
+            }
+            (EngineId::CuraEngine, _) => &["material_shrinkage_percentage_z"],
+            (_, SettingKey::FilamentShrink) => &["filament_shrink"],
+            _ => &["filament_shrinkage_compensation_z"],
+        };
+        let (shape, transform) = match target.engine {
+            EngineId::CuraEngine => (
+                ValueShape::NativeNumber,
+                ValueTransform::InverseMeasuredSize,
+            ),
+            EngineId::PrusaSlicer => (ValueShape::ScalarString, ValueTransform::ShrinkageAmount),
+            _ => (ValueShape::ListString, ValueTransform::PercentSuffix),
+        };
+        return binding(KeyScope::Filament, keys, shape, transform, &[]);
+    }
     // Prusa and Cura only support no_brim / outer_only here.
     if key == SettingKey::BrimType
         && matches!(target.engine, EngineId::PrusaSlicer | EngineId::CuraEngine)
@@ -1090,6 +1123,29 @@ fn key_slice(name: &'static str) -> &'static [&'static str] {
         "prime_volume" => &["prime_volume"],
         _ => &[],
     }
+}
+
+pub(crate) fn shrinkage(id: EngineId, measured: f64) -> Result<f64, String> {
+    if !(50.0..=150.0).contains(&measured) {
+        return Err(format!("Measured size {measured}% is outside 50–150%."));
+    }
+    match id {
+        EngineId::PrusaSlicer => {
+            let compensation = 100.0 - measured;
+            if !(-10.0..=10.0).contains(&compensation) {
+                return Err(format!("Measured size {measured}% needs compensation outside PrusaSlicer's −10% to 10% range."));
+            }
+            Ok(compensation)
+        }
+        // Cura uses a scale factor in percent, with 100 meaning no scaling.
+        EngineId::CuraEngine => Ok(10000.0 / measured),
+        _ => Ok(measured),
+    }
+}
+
+pub(crate) fn unsupported_json(id: EngineId, name: &str) -> bool {
+    FORBIDDEN_BAMBU_FAMILY_KEYS.contains(&name)
+        || (id == EngineId::BambuStudio && BAMBU_UNSUPPORTED_KEYS.contains(&name))
 }
 
 #[cfg(test)]

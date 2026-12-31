@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model_analysis::BRIDGE_MM;
 use super::profiles::{brim_by_default, SettingKey, SettingValue};
-use super::safety::{
-    abrasive_by_name, family_name, is_soft, needs_hardened_nozzle, Job,
-};
+use super::safety::{abrasive_by_name, family_name, is_soft, needs_hardened_nozzle, Job};
 
 /// What the person wants most from the print.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +133,11 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
     let nozzle = job.profiles.nozzle();
     let materials = job.profiles.materials();
     let soft = materials.iter().any(|m| is_soft(m));
+    let close_fit = job.analysis.is_some_and(|a| {
+        a.joints.print_in_place
+            || a.joints.articulated
+            || a.joints.tightest_gap_mm.is_some_and(|gap| gap < 0.4)
+    });
     match goal {
         Goal::Balanced => {
             p.set(
@@ -154,11 +157,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
                 80.0,
                 "A slower outer wall rings less at corners.",
             );
-            p.set(
-                K::WallOrder,
-                "innerOuterInner",
-                "The outer wall rests on an inner one and still lands before the last, which keeps it smooth and true to size.",
-            );
+            if !close_fit {
+                p.set(
+                    K::WallOrder,
+                    "innerOuterInner",
+                    "The outer wall rests on an inner one and still lands before the last, which keeps it smooth and true to size.",
+                );
+            }
             p.set(
                 K::Seam,
                 "aligned",
@@ -245,21 +250,32 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             );
         }
     }
+    if soft
+        || materials
+            .iter()
+            .any(|m| m.to_ascii_uppercase().contains("PETG"))
+    {
+        p.set(
+            K::ReduceCrossingWall,
+            true,
+            "Keeping travel moves inside walls reduces visible strings.",
+        );
+    }
     if soft {
         p.at_most(
             K::OuterWallSpeed,
             30.0,
-            "TPU stretches in the extruder when it is pushed fast.",
+            "Soft filament stretches in the extruder when pushed fast.",
         );
         p.at_most(
             K::InnerWallSpeed,
             40.0,
-            "TPU stretches in the extruder when it is pushed fast.",
+            "Soft filament stretches in the extruder when pushed fast.",
         );
         p.set(
             K::Calibration,
             false,
-            "Calibration lines smear in TPU, so the numbers they give are wrong.",
+            "Soft filament can smear the calibration lines and distort the measurement.",
         );
     }
     if materials.len() > 1 {
@@ -301,6 +317,30 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
     let Some(a) = job.analysis else {
         return;
     };
+    if close_fit {
+        p.set(
+            K::SupportOnBuildPlateOnly,
+            true,
+            "Starting supports on the plate keeps them out of moving joints.",
+        );
+        if !a.joints.print_in_place
+            && p.now(K::WallOrder)
+                .is_some_and(|order| order.choice() == Some("innerOuter"))
+        {
+            p.set(
+                K::PreciseOuterWall,
+                true,
+                "With inner walls first, a precise outer wall helps preserve joint clearance.",
+            );
+        }
+    }
+    if goal == Goal::Quality && !soft && !close_fit && a.sloped_top_area_mm2 > 0.0 {
+        p.set(
+            K::ScarfSeam,
+            "external",
+            "A tapered seam makes the join less visible on curved surfaces.",
+        );
+    }
     if a.overhangs.area_mm2 > 0.0 {
         p.set(
             K::OverhangSlowdown,
@@ -348,10 +388,19 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             "Layers get thinner only where the model slopes, so curves look smooth without slowing the rest.",
         );
     }
-    let narrow = a
-        .thin
-        .thinnest_wall_mm
-        .is_some_and(|w| w < nozzle * 3.0 - 1e-9);
+    let narrow = a.thin.thinnest_wall_mm.is_some_and(|w| w < nozzle * 3.0);
+    if narrow || a.thin.thinnest_pin_mm.is_some() {
+        p.set(
+            K::WallGenerator,
+            "arachne",
+            "Variable line widths help the nozzle follow thin walls and pins.",
+        );
+        p.at_least(
+            K::MinLayerTime,
+            10.0,
+            "Give small layers time to cool before the next pass.",
+        );
+    }
     if let Some(wall) = a.thin.thinnest_wall_mm.filter(|_| narrow) {
         p.at_most(
             K::OuterWallSpeed,
@@ -359,7 +408,11 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             &format!("The thinnest wall is {wall} mm, and it wobbles when printed fast."),
         );
     }
-    if let Some(pin) = a.thin.thinnest_pin_mm.filter(|pin| *pin < nozzle * 4.0 - 1e-9) {
+    if let Some(pin) = a
+        .thin
+        .thinnest_pin_mm
+        .filter(|pin| *pin < nozzle * 4.0 - 1e-9)
+    {
         p.at_most(
             K::OuterWallSpeed,
             40.0,
@@ -402,16 +455,21 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
         p.at_least(
             K::BridgeFan,
             fan.min(100.0),
-            &format!("Bridge cooling uses the overhang fan so the {span} mm span sets before it sags."),
+            &format!(
+                "Bridge cooling uses the overhang fan so the {span} mm span sets before it sags."
+            ),
         );
-        if materials.iter().any(|m| {
-            matches!(family_name(m), Some("PLA" | "PETG")) || abrasive_by_name(m)
-        }) {
+        if materials
+            .iter()
+            .any(|m| matches!(family_name(m), Some("PLA" | "PETG")) || abrasive_by_name(m))
+        {
             // Internal bridge fan is Orca 2.3+ only; check_setting / engine_keys skip when unsupported.
             p.set(
                 K::InternalBridgeFan,
                 fan.min(100.0),
-                format!("Internal bridges on a {span} mm span get the same cooling as the outer ones."),
+                format!(
+                    "Internal bridges on a {span} mm span get the same cooling as the outer ones."
+                ),
             );
         }
     }
@@ -463,13 +521,6 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
                     "This model has {islands} parts that need to move, so I left the brim off. A brim would fill the {gap_words} gaps and glue them together."
                 ),
             );
-            if !soft && job.capabilities.has_calibration_toggle {
-                p.set(
-                    K::Calibration,
-                    true,
-                    "Calibration stays on so the first layer keeps the size those gaps need.",
-                );
-            }
         }
     } else if let Some(gap) = a.joints.tightest_gap_mm {
         p.at_least(
@@ -569,7 +620,9 @@ fn material_rules(p: &mut Picker<'_>, soft: bool) {
             p.at_most(
                 K::PartFan,
                 cap,
-                &format!("{material} keeps part cooling at most {cap}% (profile and material band)."),
+                &format!(
+                    "{material} keeps part cooling at most {cap}% (profile and material band)."
+                ),
             );
             if p.job.capabilities.has_aux_fan {
                 if let Some(aux) = p.picked_number(K::AuxFan).or_else(|| p.number(K::AuxFan)) {
@@ -634,13 +687,7 @@ fn material_rules(p: &mut Picker<'_>, soft: bool) {
     }
 }
 
-fn print_in_place_rules(
-    p: &mut Picker<'_>,
-    goal: Goal,
-    nozzle: f64,
-    steepest_deg: f64,
-    gap: f64,
-) {
+fn print_in_place_rules(p: &mut Picker<'_>, goal: Goal, nozzle: f64, steepest_deg: f64, gap: f64) {
     use SettingKey as K;
     let pip_cap = of_nozzle(nozzle, 0.5).min(layer_height_cap(p, nozzle));
     p.at_most(
@@ -652,7 +699,10 @@ fn print_in_place_rules(
     );
     // Speed may have raised layer height; the print-in-place cap wins.
     let _ = goal;
-    let walls = p.picked_number(K::Walls).or_else(|| p.number(K::Walls)).unwrap_or(2.0);
+    let walls = p
+        .picked_number(K::Walls)
+        .or_else(|| p.number(K::Walls))
+        .unwrap_or(2.0);
     let large_overhang = steepest_deg > 50.0;
     if walls >= 3.0 - 1e-9 && !large_overhang {
         p.set(

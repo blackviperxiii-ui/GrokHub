@@ -877,3 +877,35 @@ fn a_glob_is_git_only_when_it_can_match_a_git_name() {
         assert_eq!(read_shell_as(command, false).hidden, Some(why), "{command}");
     }
 }
+
+#[test]
+fn powershell_readonly_listings_and_git_version_never_may_push() {
+    for cmd in [
+        "Get-ChildItem",
+        "Get-ChildItem -Force | Select-Object Name",
+        "Get-ChildItem 2>$null",
+        "dir",
+        "git --version",
+        "git status",
+        "git log -n 5",
+        "git branch --show-current",
+        r#"powershell -NoProfile -Command "Get-ChildItem; git --version""#,
+        r#"cmd /c "dir""#,
+    ] {
+        assert!(
+            !command_may_push_as(cmd, true),
+            "read-only command falsely flagged as push: {cmd}"
+        );
+    }
+    for cmd in [
+        "git push origin main",
+        r#"powershell -NoProfile -Command "git push origin main""#,
+        "powershell -Command git push",
+        "echo 'git push' > script.ps1; powershell script.ps1",
+    ] {
+        assert!(
+            command_may_push_as(cmd, true),
+            "push or opaque script command was not flagged: {cmd}"
+        );
+    }
+}

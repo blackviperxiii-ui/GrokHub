@@ -160,6 +160,9 @@ pub fn remember(workspace: &Path, text: &str) -> Result<String, String> {
     if stored.trim().is_empty() || !nyx_core::is_plain_text(&stored) {
         return Err("Secrets never in markdown".into());
     }
+    if nyx_core::text_quality::contains_tier_a_secret(stored.trim()) {
+        return Err("Tier A secrets cannot be saved to memory.".into());
+    }
     if nyx_core::learn_notes::is_noisy_chat_chatter(stored.trim())
         || nyx_core::learn_notes::is_imperative_task_prompt(stored.trim())
     {
@@ -897,10 +900,16 @@ fn guess_core_line(text: &str) -> Result<String, String> {
     use nyx_core::amr::{Noted, Remembered, StagedCore};
     let store = amr_store();
     let source = "turn:memory";
+    let mut tags = Vec::new();
+    if nyx_core::text_quality::classify_sensitivity(text)
+        == nyx_core::text_quality::Sensitivity::PersonalSensitive
+    {
+        tags.push(nyx_core::amr::PRIVATE_SENSITIVE_TAG.into());
+    }
     let write = nyx_core::amr::LineWrite {
         text,
         source,
-        tags: Vec::new(),
+        tags,
         confidence: 1.0,
         revive: true,
     };
