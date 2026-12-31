@@ -307,6 +307,7 @@ impl<'a> Direct<'a> {
             caps: crate::hub_sync::SyncCaps {
                 chat_state: true,
                 personal_locations: false,
+                ..Default::default()
             },
             now,
             pulled: Vec::new(),
@@ -1881,12 +1882,15 @@ fn load_item_log(dir: &std::path::Path) -> ItemLog {
                         held_by: m.held_by,
                         gone_hlc: m.gone_hlc,
                         edit_hlc: m.edit_hlc,
+                        vv: m.vv,
+                        resolution_for: m.resolution_for,
                     },
                 )
             })
             .collect(),
         applied_sync_resume_generation: stored.applied_sync_resume_generation,
         applied_chat_resume_generations: stored.applied_chat_resume_generations,
+        applied_category_resume_generations: stored.applied_category_resume_generations,
     }
 }
 
@@ -1908,12 +1912,15 @@ fn save_item_log(dir: &std::path::Path, log: &ItemLog) {
                         held_by: m.held_by.clone(),
                         gone_hlc: m.gone_hlc.clone(),
                         edit_hlc: m.edit_hlc.clone(),
+                        vv: m.vv.clone(),
+                        resolution_for: m.resolution_for.clone(),
                     },
                 )
             })
             .collect(),
         applied_sync_resume_generation: log.applied_sync_resume_generation,
         applied_chat_resume_generations: log.applied_chat_resume_generations.clone(),
+        applied_category_resume_generations: log.applied_category_resume_generations.clone(),
     };
     crate::mesh_item_log::write_item_log(dir, &converted).unwrap();
 }
@@ -2466,6 +2473,7 @@ fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
         &crate::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2481,8 +2489,7 @@ fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
         "receiver must drop GC'd remote skill on cursor_expired"
     );
     assert!(
-        b.skill_text("keep")
-            .is_some_and(|t| t.contains("Keep me.")),
+        b.skill_text("keep").is_some_and(|t| t.contains("Keep me.")),
         "live snapshot skills stay"
     );
 }
@@ -2493,10 +2500,7 @@ fn sync_expired_cursor_multipage_preserves_live_items_across_pages() {
     let (a, b) = (Device::new("a"), Device::new("b"));
     let filler = "y".repeat(400);
     for i in 0..12 {
-        a.write_skill(
-            &format!("pack-{i:02}"),
-            &format!("{filler} skill-{i}\n"),
-        );
+        a.write_skill(&format!("pack-{i:02}"), &format!("{filler} skill-{i}\n"));
     }
     a.write_skill("doomed", "gone soon\n");
     let mut cur = Cursors::default();
@@ -2656,10 +2660,7 @@ fn sync_expired_cursor_keeps_flag_past_gc_watermark() {
     let (a, b) = (Device::new("a"), Device::new("b"));
     let filler = "z".repeat(400);
     for i in 0..12 {
-        a.write_skill(
-            &format!("live-{i:02}"),
-            &format!("{filler} body-{i}\n"),
-        );
+        a.write_skill(&format!("live-{i:02}"), &format!("{filler} body-{i}\n"));
     }
     a.write_skill("early-gone", "tombstone seed\n");
     let mut cur = Cursors::default();
@@ -2709,10 +2710,7 @@ fn sync_expired_cursor_interrupted_resume_archives_no_live_skills() {
     let (a, b) = (Device::new("a"), Device::new("b"));
     let filler = "w".repeat(400);
     for i in 0..12 {
-        a.write_skill(
-            &format!("keep-{i:02}"),
-            &format!("{filler} keep-{i}\n"),
-        );
+        a.write_skill(&format!("keep-{i:02}"), &format!("{filler} keep-{i}\n"));
     }
     a.write_skill("doomed", "remove me\n");
     let mut cur = Cursors::default();
@@ -2920,4 +2918,493 @@ fn sync_amr_edge_delete_and_concurrent_readd() {
     cur.sync(&a, &b, now + 2);
     assert_eq!(a.store.edges().unwrap().len(), 1);
     assert_eq!(b.store.edges().unwrap().len(), 1);
+}
+
+#[test]
+fn sync_pause_peer_blocks_inbound_and_outbound() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "From A");
+    b.write_skill("beta", "From B");
+
+    // Pause B on A: A must neither export to B nor apply from B.
+    crate::sync_settings::set_peer_paused(&a.dir, &b.id, true).unwrap();
+    let out = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    assert!(out.delta.is_empty(), "paused peer must receive empty page");
+
+    let from_b = export_page_for(
+        &b.store,
+        &b.dir,
+        SyncCursor::default(),
+        &b.id,
+        now,
+        PAGE_BYTES,
+        None,
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    assert!(!from_b.delta.skills.is_empty());
+    let rep = apply_page_from(&a.store, &a.dir, &from_b.delta, now, &b.id).unwrap();
+    assert!(rep.paused);
+    assert!(a.skill_text("beta").is_none());
+
+    // Resume B on A: both directions immediately flow without unpairing.
+    crate::sync_settings::set_peer_paused(&a.dir, &b.id, false).unwrap();
+    let mut cur = Cursors::default();
+    cur.sync(&a, &b, now + 1);
+    assert!(a.skill_text("beta").is_some());
+    assert!(b.skill_text("alpha").is_some());
+}
+
+#[test]
+fn sync_category_toggle_enforced_both_directions() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Alpha text");
+    a.write_chat(
+        "shell-cat",
+        "Category Chat",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("hi", "there", now)],
+    );
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").is_some());
+
+    // Disable Skills on A: no tombstones emitted, existing copy on B remains.
+    crate::sync_settings::set_category_enabled(
+        &a.dir,
+        crate::sync_settings::SyncCategory::Skills,
+        false,
+    )
+    .unwrap();
+    a.write_skill("gamma", "Gamma blocked");
+    let page = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 10,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    assert!(page.delta.skills.is_empty());
+
+    // Inbound direction: B sends a new skill, A skips applying it.
+    b.write_skill("from-b", "Inbound blocked");
+    let b_page = export_page_for(
+        &b.store,
+        &b.dir,
+        SyncCursor::default(),
+        &b.id,
+        now + 20,
+        PAGE_BYTES,
+        Some(&a.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    let rep = apply_page_from(&a.store, &a.dir, &b_page.delta, now + 20, &b.id).unwrap();
+    assert!(rep.skipped_by_category >= 1);
+    assert!(a.skill_text("from-b").is_none());
+    assert!(b.skill_text("alpha").is_some(), "peer copy must remain");
+
+    // Re-enabling catches up cleanly.
+    crate::sync_settings::set_category_enabled(
+        &a.dir,
+        crate::sync_settings::SyncCategory::Skills,
+        true,
+    )
+    .unwrap();
+    let rep2 = apply_page_from(&a.store, &a.dir, &b_page.delta, now + 30, &b.id).unwrap();
+    assert!(rep2.skills_applied >= 1);
+    assert!(a.skill_text("from-b").is_some());
+}
+
+#[test]
+fn sync_attachment_limit_enforced_on_export_and_import() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let big_len = 2 * 1024 * 1024usize;
+    let big = vec![b'x'; big_len];
+    let sha = mesh_chat::sha256_bytes(&big);
+
+    // Lower A's max attachment size to 1 MB.
+    crate::sync_settings::set_attachment_max_mb(&a.dir, 1).unwrap();
+    assert_eq!(
+        crate::sync_settings::effective_attachment_max_bytes(&a.dir),
+        1024 * 1024
+    );
+
+    // Write a 2 MB attachment on A -> must NOT export.
+    let a_attach = mesh_chat::attach_file_path(&a.dir, "shell-size", "big.bin");
+    fs::create_dir_all(a_attach.parent().unwrap()).unwrap();
+    fs::write(&a_attach, &big).unwrap();
+    let exported = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::app_json::local_sync_caps(&b.dir),
+    )
+    .unwrap();
+    assert!(exported.delta.attachments.is_empty());
+
+    // Import direction: incoming 2 MB attachment record on A (1 MB cap) is skipped.
+    let incoming = AmrDelta {
+        version: crate::hub_sync::AMR_DELTA_VERSION,
+        source_device_id: b.id.clone(),
+        attachments: vec![crate::hub_sync::AttachmentSyncRecord {
+            session_id: "shell-size".into(),
+            name: "big.bin".into(),
+            sha256: sha,
+            size: big_len as u64,
+            updated_ms: now,
+            deleted: false,
+            deleted_at_ms: 0,
+        }],
+        ..AmrDelta::default()
+    };
+    let rep = apply_page_from(&a.store, &a.dir, &incoming, now, &b.id).unwrap();
+    assert_eq!(rep.skipped_by_size, 1);
+    assert!(mesh_chat::pending_blob_hashes(&a.dir).is_empty());
+
+    // Raise limit to 4 MB -> export & import both allow it.
+    crate::sync_settings::set_attachment_max_mb(&a.dir, 4).unwrap();
+    let exported_ok = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 10,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::app_json::local_sync_caps(&b.dir),
+    )
+    .unwrap();
+    assert_eq!(exported_ok.delta.attachments.len(), 1);
+}
+
+#[test]
+fn sync_vector_sequential_edits_no_conflict() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let _ = crate::sync_clock::local_vv_node_id(&a.dir, "dev-a");
+    let _ = crate::sync_clock::local_vv_node_id(&b.dir, "dev-b");
+    a.write_skill("notes", "version 1");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("notes").unwrap().contains("version 1"));
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&a.dir).is_empty());
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&b.dir).is_empty());
+
+    // Sequential edit on B after receiving A's version -> no conflict.
+    b.write_skill("notes", "version 2");
+    cur.sync(&a, &b, now + 1_000);
+    assert!(a.skill_text("notes").unwrap().contains("version 2"));
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&a.dir).is_empty());
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&b.dir).is_empty());
+}
+
+#[test]
+fn sync_vector_concurrent_edits_create_shared_conflict() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let _ = crate::sync_clock::local_vv_node_id(&a.dir, "dev-a");
+    let _ = crate::sync_clock::local_vv_node_id(&b.dir, "dev-b");
+    a.write_skill("shared", "base body");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    // Concurrent differing edits while disconnected.
+    a.write_skill("shared", "edit from A");
+    b.write_skill("shared", "edit from B");
+    let ba = cur
+        .0
+        .get(&(b.id.clone(), a.id.clone()))
+        .copied()
+        .unwrap_or_default();
+    let page_a = export_page_for(
+        &a.store,
+        &a.dir,
+        ba.pulled,
+        &a.id,
+        now + 100,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    let page_b = export_page_for(
+        &b.store,
+        &b.dir,
+        ba.pushed,
+        &b.id,
+        now + 200,
+        PAGE_BYTES,
+        Some(&a.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    let rep_a = apply_page_from(&a.store, &a.dir, &page_b.delta, now + 300, &b.id).unwrap();
+    let rep_b = apply_page_from(&b.store, &b.dir, &page_a.delta, now + 300, &a.id).unwrap();
+    assert!(rep_a.conflicts_created >= 1 || rep_b.conflicts_created >= 1);
+
+    let ca = crate::sync_conflicts::list_unresolved_conflicts(&a.dir);
+    let cb = crate::sync_conflicts::list_unresolved_conflicts(&b.dir);
+    assert_eq!(ca.len(), 1);
+    assert_eq!(cb.len(), 1);
+    assert_eq!(
+        ca[0].conflict_id, cb[0].conflict_id,
+        "both devices must compute the same stable conflict id"
+    );
+
+    // Identical concurrent contents must NOT create a conflict.
+    let (c, d) = (Device::new("c"), Device::new("d"));
+    let _ = crate::sync_clock::local_vv_node_id(&c.dir, "dev-c");
+    let _ = crate::sync_clock::local_vv_node_id(&d.dir, "dev-d");
+    c.write_skill("same", "identical");
+    let mut cur2 = Cursors::default();
+    cur2.sync(&d, &c, now);
+    c.write_skill("same", "converged body");
+    d.write_skill("same", "converged body");
+    let pc = export_page_for(
+        &c.store,
+        &c.dir,
+        SyncCursor::default(),
+        &c.id,
+        now + 50,
+        PAGE_BYTES,
+        Some(&d.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    let rep_d = apply_page_from(&d.store, &d.dir, &pc.delta, now + 60, &c.id).unwrap();
+    assert_eq!(rep_d.conflicts_created, 0);
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&d.dir).is_empty());
+}
+
+#[test]
+fn sync_conflict_keep_this_other_both() {
+    let now = crate::now_ms();
+    let dev = Device::new("r");
+    let blob_sha = "c".repeat(64);
+    let blob_dir = mesh_chat::blobs_dir(&dev.dir);
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::write(blob_dir.join(&blob_sha), b"keep-me").unwrap();
+    fs::write(blob_dir.join("d".repeat(64)), b"drop-me").unwrap();
+
+    // 1. KeepThis + blob GC ref preservation while unresolved.
+    dev.write_skill("doc1", "mine");
+    let c1 = crate::hub_sync::SyncConflictCopy {
+        conflict_id: "cid-keep-this".into(),
+        kind: "skill".into(),
+        item_id: "doc1".into(),
+        title: "doc1".into(),
+        other_body: format!("---\nname: doc1\ndescription: x\n---\n\ntheirs {blob_sha}"),
+        other_hash: crate::sync_conflicts::body_hash("theirs"),
+        other_device: "peer-b".into(),
+        other_updated_ms: now,
+        other_hlc: None,
+        other_vv: Some(crate::hub_sync::VersionVector::new()),
+        blob_refs: vec![blob_sha.clone()],
+        resolved: false,
+        resolved_hlc: None,
+        resolved_vv: None,
+    };
+    crate::sync_conflicts::record_conflict_copy(&dev.dir, c1).unwrap();
+    let removed = mesh_chat::gc_unreferenced_blobs(&dev.dir);
+    assert_eq!(removed, 1, "unreferenced blob removed");
+    assert!(blob_dir.join(&blob_sha).is_file(), "conflict blob ref kept");
+
+    crate::sync_conflicts::resolve_conflict(
+        &dev.dir,
+        &dev.store,
+        "cid-keep-this",
+        crate::sync_conflicts::ConflictChoice::KeepThis,
+        "dev-r",
+        now + 10,
+    )
+    .unwrap();
+    assert!(dev.skill_text("doc1").unwrap().contains("mine"));
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&dev.dir).is_empty());
+    assert!(!crate::sync_conflicts::list_version_history(&dev.dir, "skill", "doc1").is_empty());
+
+    // 2. KeepOther.
+    dev.write_skill("doc2", "old mine");
+    let c2 = crate::hub_sync::SyncConflictCopy {
+        conflict_id: "cid-keep-other".into(),
+        kind: "skill".into(),
+        item_id: "doc2".into(),
+        title: "doc2".into(),
+        other_body: "---\nname: doc2\ndescription: x\n---\n\nnew theirs\n".into(),
+        other_hash: crate::sync_conflicts::body_hash("new theirs"),
+        other_device: "peer-b".into(),
+        other_updated_ms: now,
+        other_hlc: None,
+        other_vv: None,
+        blob_refs: Vec::new(),
+        resolved: false,
+        resolved_hlc: None,
+        resolved_vv: None,
+    };
+    crate::sync_conflicts::record_conflict_copy(&dev.dir, c2).unwrap();
+    crate::sync_conflicts::resolve_conflict(
+        &dev.dir,
+        &dev.store,
+        "cid-keep-other",
+        crate::sync_conflicts::ConflictChoice::KeepOther,
+        "dev-r",
+        now + 20,
+    )
+    .unwrap();
+    assert!(dev.skill_text("doc2").unwrap().contains("new theirs"));
+
+    // 3. KeepBoth on a routine creates a disabled copy (`off: true`).
+    let rdir = crate::routine::routines_dir(&dev.dir).join("daily");
+    fs::create_dir_all(&rdir).unwrap();
+    let routine_a = serde_json::json!({
+        "version": 1,
+        "name": "daily",
+        "about": "version A",
+        "triggers": ["chat"],
+        "steps": []
+    });
+    let routine_b = serde_json::json!({
+        "version": 1,
+        "name": "daily",
+        "about": "version B",
+        "triggers": ["chat"],
+        "steps": []
+    });
+    fs::write(
+        rdir.join(crate::routine::FILE),
+        serde_json::to_string_pretty(&routine_a).unwrap(),
+    )
+    .unwrap();
+    let c3 = crate::hub_sync::SyncConflictCopy {
+        conflict_id: "cid-routine-both".into(),
+        kind: "routine".into(),
+        item_id: "daily".into(),
+        title: "daily".into(),
+        other_body: serde_json::to_string_pretty(&routine_b).unwrap(),
+        other_hash: crate::sync_conflicts::body_hash("b"),
+        other_device: "peer-b".into(),
+        other_updated_ms: now,
+        other_hlc: None,
+        other_vv: None,
+        blob_refs: Vec::new(),
+        resolved: false,
+        resolved_hlc: None,
+        resolved_vv: None,
+    };
+    crate::sync_conflicts::record_conflict_copy(&dev.dir, c3).unwrap();
+    crate::sync_conflicts::resolve_conflict(
+        &dev.dir,
+        &dev.store,
+        "cid-routine-both",
+        crate::sync_conflicts::ConflictChoice::KeepBoth,
+        "dev-r",
+        now + 30,
+    )
+    .unwrap();
+    let copy_path = crate::routine::routines_dir(&dev.dir)
+        .join("daily-copy")
+        .join(crate::routine::FILE);
+    assert!(copy_path.is_file());
+    let state_raw =
+        fs::read_to_string(crate::routine::routines_dir(&dev.dir).join("state.json")).unwrap();
+    let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state_json["routines"]["daily-copy"]["off"], true);
+}
+
+#[test]
+fn sync_conflict_concurrent_resolutions_converge() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let _ = crate::sync_clock::local_vv_node_id(&a.dir, "dev-a");
+    let _ = crate::sync_clock::local_vv_node_id(&b.dir, "dev-b");
+    a.write_skill("merge-me", "base");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+
+    a.write_skill("merge-me", "variant A");
+    b.write_skill("merge-me", "variant B");
+    let ba = cur
+        .0
+        .get(&(b.id.clone(), a.id.clone()))
+        .copied()
+        .unwrap_or_default();
+    let pa = export_page_for(
+        &a.store,
+        &a.dir,
+        ba.pulled,
+        &a.id,
+        now + 10,
+        PAGE_BYTES,
+        Some(&b.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    let pb = export_page_for(
+        &b.store,
+        &b.dir,
+        ba.pushed,
+        &b.id,
+        now + 20,
+        PAGE_BYTES,
+        Some(&a.id),
+        &crate::hub_sync::SyncCaps::default(),
+    )
+    .unwrap();
+    apply_page_from(&a.store, &a.dir, &pb.delta, now + 30, &b.id).unwrap();
+    apply_page_from(&b.store, &b.dir, &pa.delta, now + 30, &a.id).unwrap();
+
+    let cid = crate::sync_conflicts::list_unresolved_conflicts(&a.dir)[0]
+        .conflict_id
+        .clone();
+    // Resolve concurrently on A (KeepThis) and B (KeepOther) while disconnected.
+    crate::sync_conflicts::resolve_conflict(
+        &a.dir,
+        &a.store,
+        &cid,
+        crate::sync_conflicts::ConflictChoice::KeepThis,
+        "dev-a",
+        now + 100,
+    )
+    .unwrap();
+    crate::sync_conflicts::resolve_conflict(
+        &b.dir,
+        &b.store,
+        &cid,
+        crate::sync_conflicts::ConflictChoice::KeepOther,
+        "dev-b",
+        now + 200,
+    )
+    .unwrap();
+
+    // Sync both ways: both devices converge to the exact same resolved state with 0 open conflicts.
+    let mut cur2 = Cursors::default();
+    cur2.sync(&a, &b, now + 300);
+    cur2.sync(&b, &a, now + 400);
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&a.dir).is_empty());
+    assert!(crate::sync_conflicts::list_unresolved_conflicts(&b.dir).is_empty());
+    assert_eq!(a.skill_text("merge-me"), b.skill_text("merge-me"));
 }

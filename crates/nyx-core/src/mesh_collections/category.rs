@@ -101,12 +101,25 @@ fn write_categories(config_dir: &Path, file: &CategoriesFile) -> Result<(), Stri
 }
 
 /// Whether a category is enabled on this device.
+///
+/// Explicit mesh-categories file entries win (written by Sync 05 set_category
+/// and by Devices → What syncs via the Sync 06 bridge). Otherwise fall back to
+/// unified `sync_settings` defaults so learning/routines stay opt-in.
 pub fn category_enabled(config_dir: &Path, category: SyncCategory) -> bool {
     let file = read_categories(config_dir);
-    file.categories
-        .get(category.as_str())
-        .copied()
-        .unwrap_or_else(|| category.default_enabled())
+    if let Some(on) = file.categories.get(category.as_str()).copied() {
+        return on;
+    }
+    let settings = crate::sync_settings::load_sync_settings(config_dir);
+    match category {
+        SyncCategory::Workboard => settings.categories.workboard,
+        SyncCategory::Notices => settings.categories.notifications,
+        SyncCategory::PrintLab => settings.categories.print_lab,
+        SyncCategory::Learning => settings.categories.learning,
+        SyncCategory::Routines => settings.categories.routines,
+        // Chat pins/folders follow the chats toggle when unset in the mesh file.
+        SyncCategory::ChatOrg => settings.categories.chats,
+    }
 }
 
 /// Resume generation for a category (bumped on re-enable for backfill).

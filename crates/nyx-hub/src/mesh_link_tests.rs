@@ -200,6 +200,7 @@ fn sync_as(
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     };
     let replica = Replica {
@@ -255,6 +256,7 @@ fn link_to<'a>(
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     }
 }
@@ -616,6 +618,7 @@ fn a_computer_joined_by_code_keeps_its_record_over_an_advert() {
         cloudflare_url: None,
         joined_at: 7,
         mesh_link: false,
+        os: None,
     };
     upsert_peer(&a.cfg, explicit.clone()).unwrap();
     assert!(!advertise(&a.agent(), &a.base(), &j.token, &[], &advert_for(&b)).unwrap());
@@ -649,6 +652,7 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     };
     let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
@@ -825,6 +829,7 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     };
     assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
@@ -898,4 +903,158 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
     let run_del_c = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
     assert_eq!(run_del_c.applied.chats_deleted, 1);
     assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1").exists());
+}
+
+#[test]
+fn sync_pairing_sends_no_data_before_verification() {
+    let (a, p1, p2) = (
+        Device::start("verify-a"),
+        Device::start("verify-p1"),
+        Device::start("verify-p2"),
+    );
+    // Already-paired peer P1 establishes sync before P2 begins pairing.
+    let mut p1_to_a = join(&p1, &a);
+    write_test_chat(
+        &a.cfg,
+        "shell-verify-1",
+        "Private chat",
+        "Must stay hidden until both confirm",
+        "Agreed.",
+        1_795_100_000_000,
+    );
+    let r1 = sync(&p1, &a, &mut p1_to_a, PAGE_BYTES);
+    assert_eq!(r1.applied.chats_applied, 1);
+
+    // Rotate pairing code on A and initiate verified pairing for P2.
+    let code = a.state.lock().unwrap().rotate_pair().code;
+    let client = nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &a.fp).unwrap();
+    let p2_eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+    let p2_pub_hex = p2_eph.public_key_hex();
+    let p2_pub_bytes = nyx_core::fleet_sync_crypto::decode_public_key_hex(&p2_pub_hex).unwrap();
+
+    let pair_reply: Value = client
+        .post(&format!("{}/v1/pair", a.base()))
+        .send_json(json!({
+            "code": code,
+            "deviceId": p2.id,
+            "deviceName": "VerifyP2",
+            "syncPublicKey": p2_pub_hex,
+            "requireVerify": true,
+            "os": "Linux",
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(pair_reply["ok"], true);
+    assert_eq!(pair_reply["status"], "verifying");
+    assert!(
+        pair_reply.get("token").is_none(),
+        "must not issue bearer token before mutual verification"
+    );
+    let session_id = pair_reply["sessionId"].as_str().unwrap().to_string();
+    let server_pub_hex = pair_reply["syncPublicKey"].as_str().unwrap().to_string();
+    let server_pub_bytes =
+        nyx_core::fleet_sync_crypto::decode_public_key_hex(&server_pub_hex).unwrap();
+    let emojis = pair_reply["verification"]["emojis"].as_array().unwrap();
+    assert_eq!(emojis.len(), 7);
+    assert!(!pair_reply["verification"]["numericCode"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+
+    // Derive SAS on P2 side and confirm it matches A's verification string verbatim.
+    let p2_root = p2_eph
+        .agree(&server_pub_bytes, &code, &p2.id, &a.id, true)
+        .unwrap();
+    let p2_sas = nyx_core::pair_verify::derive_verification_sas(
+        &p2_root,
+        &nyx_core::pair_verify::PairTranscript {
+            pair_code: &code,
+            initiator_id: &p2.id,
+            responder_id: &a.id,
+            initiator_pub: p2_pub_bytes,
+            responder_pub: server_pub_bytes,
+            initiator_identity_pub: None,
+            responder_identity_pub: None,
+            cert_fingerprint: Some(&a.fp),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&p2_sas).unwrap(),
+        pair_reply["verification"]
+    );
+
+    // P2 must be blocked from delta and blob routes before mutual confirmation.
+    let bogus_auth = format!("Bearer {session_id}");
+    let get_delta_status = client
+        .get(&format!("{}/v1/sync/delta?since=0&itemsSince=0", a.base()))
+        .header("Authorization", &bogus_auth)
+        .any_status()
+        .call()
+        .unwrap()
+        .status();
+    assert!(matches!(get_delta_status, 401 | 403));
+    let get_blob_status = client
+        .get(&format!(
+            "{}/v1/sync/blob?sha256={}&offset=0&maxBytes=1024",
+            a.base(),
+            "0".repeat(64)
+        ))
+        .header("Authorization", &bogus_auth)
+        .any_status()
+        .call()
+        .unwrap()
+        .status();
+    assert!(matches!(get_blob_status, 401 | 403));
+
+    // Already-paired peer P1 continues syncing uninterrupted while P2 is verifying.
+    write_test_chat(
+        &a.cfg,
+        "shell-verify-2",
+        "Existing peer update",
+        "Still works during verification",
+        "Yes.",
+        1_795_100_005_000,
+    );
+    let r1_again = sync(&p1, &a, &mut p1_to_a, PAGE_BYTES);
+    assert_eq!(r1_again.applied.chats_applied, 1);
+
+    // Remote confirm alone must NOT issue a token.
+    let remote_only: Value = client
+        .post(&format!("{}/v1/pair/verify", a.base()))
+        .send_json(json!({ "sessionId": session_id, "action": "confirm" }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(remote_only["status"], "verifying");
+    assert_eq!(remote_only["remoteConfirmed"], true);
+    assert_eq!(remote_only["localConfirmed"], false);
+    assert!(remote_only.get("token").is_none());
+
+    // Local confirm on A + status poll on P2 finalizes pairing and yields token.
+    assert!(a
+        .state
+        .lock()
+        .unwrap()
+        .confirm_pending_pair_local(&session_id));
+    let finalized: Value = client
+        .post(&format!("{}/v1/pair/verify", a.base()))
+        .send_json(json!({ "sessionId": session_id, "action": "status" }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(finalized["status"], "paired");
+    let token = finalized["token"].as_str().unwrap().to_string();
+    let epoch = finalized["syncEpoch"].as_u64().unwrap_or(1);
+
+    // P2 now syncs A's chats immediately.
+    let mut p2_to_a = Joined {
+        token,
+        root: p2_root,
+        epoch,
+        cursors: PeerCursors::default(),
+    };
+    let r2 = sync(&p2, &a, &mut p2_to_a, PAGE_BYTES);
+    assert_eq!(r2.applied.chats_applied, 2);
 }

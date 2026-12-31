@@ -5605,6 +5605,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 hub_join::bind_app(app.handle().clone());
+                hub_join::register_app_handle(app.handle().clone());
                 hub_join::start(
                     app.state::<ShellState>().config_dir.clone(),
                     Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
@@ -6336,7 +6337,7 @@ pub fn run() {
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
             commands::sync_categories::get_sync_categories,
-            commands::sync_categories::set_sync_category,
+            commands::sync_categories::set_mesh_collection_category,
             #[cfg(desktop)]
             commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
@@ -6411,6 +6412,44 @@ pub fn run() {
             commands::fleet::allow_hub_send_every_time,
             #[cfg(desktop)]
             commands::fleet::ask_hub_send_each_time,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_status,
+            #[cfg(desktop)]
+            commands::fleet::sync_all_fleet_peers,
+            #[cfg(desktop)]
+            commands::fleet::set_fleet_peer_paused,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_settings,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_category,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_attachment_max_mb,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_auto_download_attachments,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::clear_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_conflicts,
+            #[cfg(desktop)]
+            commands::fleet::resolve_sync_conflict,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_item_history,
+            #[cfg(desktop)]
+            commands::fleet::get_share_qr,
+            #[cfg(desktop)]
+            commands::fleet::parse_pair_qr,
+            #[cfg(desktop)]
+            commands::fleet::start_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::confirm_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::poll_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::get_share_pending_pair,
+            #[cfg(desktop)]
+            commands::fleet::confirm_share_pair,
             commands::updates::get_update_status,
             commands::updates::set_update_channel,
             commands::updates::check_shell_update,
