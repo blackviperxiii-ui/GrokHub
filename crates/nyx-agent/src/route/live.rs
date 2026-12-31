@@ -2010,6 +2010,11 @@ fn decide_inspect_inner(
     let context_overflow = loaded_ctx_tokens
         .is_some_and(|w| call.ctx_tokens.saturating_mul(100) >= w.saturating_mul(85));
     let hardware_contention = gaming_guard || contended || (auto_on && super::local::low_battery());
+    let active_local_resident = loaded_local_model_owned.as_deref().filter(|_| {
+        sticky
+            .as_deref()
+            .is_none_or(|s| super::local::is_local_model(&reg, s))
+    });
     let residency = if key.is_empty() {
         None
     } else {
@@ -2017,7 +2022,7 @@ fn decide_inspect_inner(
             super::sticky::ResidencyInput {
                 conversation_id: key,
                 now_ms,
-                resident_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
+                resident_model: active_local_resident.or(sticky.as_deref()),
                 proposed_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
                 lane: residency_lane,
                 structural: ask_structural
@@ -2058,7 +2063,7 @@ fn decide_inspect_inner(
     let residency_model = residency
         .as_ref()
         .filter(|d| {
-            d.keep_loaded
+            (d.keep_loaded || d.is_drop_back())
                 && !d.target_model.is_empty()
                 // Catalog ids (gemma-…, qwen-…) and `local:` tiers both count.
                 && super::local::is_local_model(&reg, &d.target_model)

@@ -80,8 +80,12 @@ impl SwitchReason {
             Self::Unavailable => "Switched because the previous model is unavailable.",
             Self::LeaveReasoner => "Switched back to the everyday chat model.",
             Self::TaskStart => "Picked a model for this conversation or task.",
-            Self::Vision => "Switched because this ask has a picture the previous model can't read.",
-            Self::Complex => "Switched because this ask needs a stronger model for multi-step work.",
+            Self::Vision => {
+                "Switched because this ask has a picture the previous model can't read."
+            }
+            Self::Complex => {
+                "Switched because this ask needs a stronger model for multi-step work."
+            }
         }
     }
 }
@@ -357,6 +361,22 @@ pub struct ResidencyState {
     pub calm_after_specialist: u32,
 }
 
+/// Evidence code emitted on the calm turn that drops back from a complex step-up.
+pub const EVIDENCE_COMPLEX_DROP_BACK: &str = "complex_drop_back";
+
+/// Distinct action the sidecar planner takes for a residency decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResidencyPlannerAction {
+    /// Hold the currently resident model.
+    Hold,
+    /// No residency hold (e.g. structural task-class shift).
+    Allow,
+    /// Break the lock for a hard or specialist trigger.
+    Override(SwapTrigger),
+    /// Return to the recorded base model after a complex step-up settles.
+    DropBack(String),
+}
+
 /// One-turn decision from [`evaluate_residency`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidencyDecision {
@@ -368,15 +388,34 @@ pub struct ResidencyDecision {
 }
 
 impl ResidencyDecision {
+    /// True when this decision returns from a complex step-up to the recorded base model.
+    pub fn is_drop_back(&self) -> bool {
+        self.evidence == EVIDENCE_COMPLEX_DROP_BACK && !self.target_model.is_empty()
+    }
+
+    /// Classified planner action so drop-back is never confused with a complex step-up.
+    pub fn planner_action(&self) -> ResidencyPlannerAction {
+        if self.is_drop_back() {
+            ResidencyPlannerAction::DropBack(self.target_model.clone())
+        } else if let Some(trigger) = self.swap_trigger.filter(|t| t.overrides_lock()) {
+            ResidencyPlannerAction::Override(trigger)
+        } else if self.keep_loaded {
+            ResidencyPlannerAction::Hold
+        } else {
+            ResidencyPlannerAction::Allow
+        }
+    }
+
     /// True when the sidecar planner must consult residency this turn.
     ///
-    /// Keep-loaded decisions hold the lock. Hard overrides
+    /// Keep-loaded decisions hold the lock. Drop-back and hard overrides
     /// ([`SwapTrigger::overrides_lock`]) also keep the lock flag so
-    /// [`super::local_swap::plan`] can see [`residency_lock_override`] and
-    /// break Keep for the right reason — without letting light_start /
-    /// best_for step-ups sneak in first.
+    /// [`super::local_swap::plan`] sees the exact planner action — without
+    /// letting light_start / best_for step-ups sneak in first.
     pub fn locks_sidecar(&self) -> bool {
-        self.keep_loaded || self.swap_trigger.is_some_and(|t| t.overrides_lock())
+        self.keep_loaded
+            || self.is_drop_back()
+            || self.swap_trigger.is_some_and(|t| t.overrides_lock())
     }
 }
 
@@ -633,14 +672,7 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
             swap_trigger: Some(SwapTrigger::VisionRequired),
             evidence: "vision_required",
         };
-        commit_swap_specialist(
-            input,
-            prior.as_ref(),
-            &target,
-            input.lane,
-            &decision,
-            false,
-        );
+        commit_swap_specialist(input, prior.as_ref(), &target, input.lane, &decision, false);
         return decision;
     }
     if input.complex_task {
@@ -701,18 +733,25 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
     if let Some(base) = prev.base_model.as_ref() {
         if input.lane == ResidencyLane::Casual && !input.structural {
             let calm = prev.calm_after_specialist.saturating_add(1);
-            if calm >= COMPLEX_DROP_BACK_TURNS && base != &prev.model_id {
+            if calm >= COMPLEX_DROP_BACK_TURNS {
                 let target = base.clone();
                 let decision = ResidencyDecision {
                     target_model: target.clone(),
                     keep_loaded: false,
                     swap_trigger: Some(SwapTrigger::ComplexTask),
-                    evidence: "complex_drop_back",
+                    evidence: EVIDENCE_COMPLEX_DROP_BACK,
                 };
                 commit_swap_drop_back(input, &prev, &target, &decision);
                 return decision;
             }
             let mut next = prev.clone();
+            if let Some(m) = input
+                .resident_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                next.model_id = m.to_string();
+            }
             next.turn_index = next.turn_index.saturating_add(1);
             next.turns_on_model = next.turns_on_model.saturating_add(1);
             next.calm_after_specialist = calm;
@@ -895,15 +934,19 @@ fn commit_swap_specialist(
     }
     let same = prior.is_some_and(|p| p.model_id == target);
     let base_model = if remember_base {
-        prior.and_then(|p| {
-            p.base_model.clone().or_else(|| {
-                if p.model_id.is_empty() || p.model_id == target {
-                    None
-                } else {
-                    Some(p.model_id.clone())
-                }
+        prior
+            .and_then(|p| {
+                p.base_model
+                    .clone()
+                    .or_else(|| (!p.model_id.is_empty()).then(|| p.model_id.clone()))
             })
-        })
+            .or_else(|| {
+                input
+                    .resident_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
     } else {
         prior.and_then(|p| p.base_model.clone())
     };
@@ -963,9 +1006,6 @@ pub fn quiet_hours_restore_base(conversation_id: &str, now_ms: u64) -> Option<St
     let Some(base) = prev.base_model.clone() else {
         return Some(prev.model_id);
     };
-    if base == prev.model_id {
-        return Some(prev.model_id);
-    }
     let state = ResidencyState {
         model_id: base.clone(),
         lane: ResidencyLane::Casual,
@@ -1003,23 +1043,48 @@ thread_local! {
     static LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOCK_OVERRIDE: std::cell::Cell<Option<SwapTrigger>> =
         const { std::cell::Cell::new(None) };
+    static DROP_BACK_TARGET: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static LOCK_TARGET: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Arms the per-thread residency lock for the local serve path until dropped.
 pub struct ResidencyLockGuard {
     prev_lock: bool,
     prev_override: Option<SwapTrigger>,
+    prev_drop_back: Option<String>,
+    prev_target: Option<String>,
 }
 
 impl ResidencyLockGuard {
     /// Hold the sidecar on the resident model for this request thread.
     pub fn arm(decision: &ResidencyDecision) -> Self {
-        let prev_lock = LOCK.with(|c| c.replace(decision.locks_sidecar()));
-        let prev_override =
-            LOCK_OVERRIDE.with(|c| c.replace(decision.swap_trigger.filter(|t| t.overrides_lock())));
+        let (lock, ov, drop_back, target) = if decision.is_drop_back() {
+            (
+                true,
+                None,
+                Some(decision.target_model.clone()),
+                Some(decision.target_model.clone()),
+            )
+        } else {
+            (
+                decision.locks_sidecar(),
+                decision.swap_trigger.filter(|t| t.overrides_lock()),
+                None,
+                (decision.keep_loaded && !decision.target_model.is_empty())
+                    .then(|| decision.target_model.clone()),
+            )
+        };
+        let prev_lock = LOCK.with(|c| c.replace(lock));
+        let prev_override = LOCK_OVERRIDE.with(|c| c.replace(ov));
+        let prev_drop_back = DROP_BACK_TARGET.with(|c| c.replace(drop_back));
+        let prev_target = LOCK_TARGET.with(|c| c.replace(target));
         Self {
             prev_lock,
             prev_override,
+            prev_drop_back,
+            prev_target,
         }
     }
 
@@ -1027,9 +1092,13 @@ impl ResidencyLockGuard {
     pub fn clear() -> Self {
         let prev_lock = LOCK.with(|c| c.replace(false));
         let prev_override = LOCK_OVERRIDE.with(|c| c.replace(None));
+        let prev_drop_back = DROP_BACK_TARGET.with(|c| c.replace(None));
+        let prev_target = LOCK_TARGET.with(|c| c.replace(None));
         Self {
             prev_lock,
             prev_override,
+            prev_drop_back,
+            prev_target,
         }
     }
 }
@@ -1038,6 +1107,8 @@ impl Drop for ResidencyLockGuard {
     fn drop(&mut self) {
         LOCK.with(|c| c.set(self.prev_lock));
         LOCK_OVERRIDE.with(|c| c.set(self.prev_override));
+        DROP_BACK_TARGET.with(|c| c.replace(self.prev_drop_back.take()));
+        LOCK_TARGET.with(|c| c.replace(self.prev_target.take()));
     }
 }
 
@@ -1049,6 +1120,29 @@ pub fn residency_locked() -> bool {
 /// Override that may break the lock this turn, when set.
 pub fn residency_lock_override() -> Option<SwapTrigger> {
     LOCK_OVERRIDE.with(std::cell::Cell::get)
+}
+
+/// Base model id to reload when this turn drops back from a complex step-up.
+pub fn residency_drop_back_target() -> Option<String> {
+    DROP_BACK_TARGET.with(|c| c.borrow().clone())
+}
+
+/// Resident model id held (or to reload after Quiet Hours unload) for this turn.
+pub fn residency_target() -> Option<String> {
+    LOCK_TARGET.with(|c| c.borrow().clone())
+}
+
+/// Planner action currently armed on this thread.
+pub fn residency_planner_action() -> ResidencyPlannerAction {
+    if let Some(base) = residency_drop_back_target() {
+        ResidencyPlannerAction::DropBack(base)
+    } else if let Some(trigger) = residency_lock_override() {
+        ResidencyPlannerAction::Override(trigger)
+    } else if residency_locked() {
+        ResidencyPlannerAction::Hold
+    } else {
+        ResidencyPlannerAction::Allow
+    }
 }
 
 #[cfg(test)]
