@@ -18,7 +18,10 @@ use crate::work_file::{lock_board, write_private_atomic};
 mod memory;
 pub use memory::{set_pin, Calibration, PaSource, Pin, SizeUnit};
 mod ratings;
-pub use ratings::{rate, Outcome, PastPrints, Rated, Rating, Wanted};
+pub use ratings::{
+    rate, record_vision_outcome, Outcome, PastPrints, Rated, RatedFilament, Rating, RatingSource,
+    VisionIngest, Wanted,
+};
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 /// Jobs kept per printer. Each read of a printer asks for fewer than this.

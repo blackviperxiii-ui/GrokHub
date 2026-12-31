@@ -654,9 +654,7 @@ struct TurnState {
 impl TurnState {
     /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
     pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
-        self.workspace_live
-            .as_deref()
-            .unwrap_or(fallback)
+        self.workspace_live.as_deref().unwrap_or(fallback)
     }
 
     fn new(
@@ -782,7 +780,11 @@ impl TurnState {
             lsp_diagnostics_seen: std::collections::HashMap::new(),
             verify_escalated: false,
             verify_exhausted_noted: false,
-            read_ledger: crate::grounding::ReadLedger::default(),
+            read_ledger: {
+                let mut ledger = crate::grounding::ReadLedger::default();
+                ledger.note_mentioned_paths(user_text);
+                ledger
+            },
             heavy_skill_active: !chat_only_turn
                 && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some(),
             brief,

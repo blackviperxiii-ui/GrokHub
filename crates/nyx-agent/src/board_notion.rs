@@ -28,7 +28,11 @@ pub struct LiveNotion;
 
 impl NotionCall for LiveNotion {
     fn call(&self, tool: &str, args: &Value) -> Result<Value, String> {
-        crate::mcp::notion_board_call(tool, args)
+        if tool == "notion-search" {
+            crate::mcp::notion_picker_call(tool, args)
+        } else {
+            crate::mcp::notion_board_call(tool, args)
+        }
     }
 }
 
