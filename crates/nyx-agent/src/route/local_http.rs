@@ -216,6 +216,15 @@ impl HttpLocalRuntime {
         nyx_core::http::agent(opts)
     }
 
+    fn new_watchdog(&self, prompt_tokens: u64) -> CallWatchdog {
+        #[cfg(test)]
+        if let Some(ov) = test_watchdog_override() {
+            return CallWatchdog::new(prompt_tokens, ov.speed, ov.policy);
+        }
+        let speed = cached_speed(self.model_label()).unwrap_or_default();
+        CallWatchdog::new(prompt_tokens, speed, WatchdogPolicy::production())
+    }
+
     fn post_chat(
         &self,
         messages: &[ChatMessage],
@@ -223,6 +232,18 @@ impl HttpLocalRuntime {
         effort: Option<&str>,
         slot: Option<u32>,
         lean: Option<&Lean>,
+    ) -> Result<nyx_core::http::Response, String> {
+        self.post_chat_watched(messages, stream, effort, slot, lean, None)
+    }
+
+    fn post_chat_watched(
+        &self,
+        messages: &[ChatMessage],
+        stream: bool,
+        effort: Option<&str>,
+        slot: Option<u32>,
+        lean: Option<&Lean>,
+        watched: Option<(&nyx_core::http::StopSwitch, &CallWatchdog)>,
     ) -> Result<nyx_core::http::Response, String> {
         if !self.loopback_ok() {
             return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
@@ -243,12 +264,7 @@ impl HttpLocalRuntime {
         self.refuse_drafted(&body)?;
         // Ollama only: size options.num_ctx so the server does not keep a 4k
         // default and drop the prompt. Llama-server bases are unchanged.
-        let prompt_tokens = messages
-            .iter()
-            .map(|m| {
-                crate::tokens::estimate_tokens(&m.role) + crate::tokens::estimate_tokens(&m.content)
-            })
-            .sum();
+        let prompt_tokens = messages_prompt_tokens(messages);
         let reply = super::local_fit::reply_reserve(super::local::ctx_cap());
         let _ = super::local::apply_ollama_request_num_ctx(
             &self.base_url,
@@ -260,11 +276,17 @@ impl HttpLocalRuntime {
             super::local_metrics::ask_live(&mut body);
             super::local_metrics::sent();
         }
-        let sent = Self::agent()
-            .post(&format!("{}/v1/chat/completions", self.base_url))
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Content-Type", "application/json")
-            .send_json(body);
+        let send = || {
+            Self::agent()
+                .post(&format!("{}/v1/chat/completions", self.base_url))
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .header("Content-Type", "application/json")
+                .send_json(body)
+        };
+        let sent = match watched {
+            Some((stop, _)) => nyx_core::http::with_stop(stop, send),
+            None => send(),
+        };
         match sent {
             Ok(resp) if resp.status() >= 500 => {
                 crate::circuit_breaker::global().record_failure(&cb_key);
@@ -279,6 +301,11 @@ impl HttpLocalRuntime {
                 Ok(resp)
             }
             Err(err) => {
+                if let Some((_, wd)) = watched
+                    && wd.tripped()
+                {
+                    return Err(watchdog_trip_err());
+                }
                 crate::circuit_breaker::global().record_failure(&cb_key);
                 if let nyx_core::http::Error::Status { code, body, .. } = &err {
                     self.note_chat_load_error(*code, body);
@@ -706,6 +733,7 @@ impl HttpLocalRuntime {
         body: &Value,
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
+        watchdog: &CallWatchdog,
     ) -> Result<Result<nyx_core::http::Response, StatusBody>, String> {
         self.refuse_drafted(body)?;
         let raw = match local_prompt_state() {
@@ -739,7 +767,12 @@ impl HttpLocalRuntime {
             }
             Ok(resp) => return Ok(Ok(resp)),
             Err(nyx_core::http::Error::Status { code, body, .. }) => Err(StatusBody { code, body }),
-            Err(other) => return Err(request_failed_http(other)),
+            Err(other) => {
+                if watchdog.tripped() {
+                    return Err(watchdog_trip_err());
+                }
+                return Err(request_failed_http(other));
+            }
         };
         if let Err(status) = &result {
             self.note_chat_load_error(status.code, &status.body);
@@ -855,7 +888,17 @@ impl LocalRuntime for HttpLocalRuntime {
         );
         let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| false);
         let _meter = self.meter();
-        let resp = self.post_chat(messages, true, effort, chat.id(), None)?;
+        let prompt_tokens = messages_prompt_tokens(messages);
+        let watchdog = self.new_watchdog(prompt_tokens);
+        let call_stop = watchdog.stop_switch(None);
+        let resp = self.post_chat_watched(
+            messages,
+            true,
+            effort,
+            chat.id(),
+            None,
+            Some((&call_stop, &watchdog)),
+        )?;
         if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
@@ -864,7 +907,16 @@ impl LocalRuntime for HttpLocalRuntime {
         }
         let ctype = resp.content_type().to_string();
         if ctype.contains("text/event-stream") || ctype.contains("stream") {
-            return read_sse(resp, on_delta, &self.token);
+            let body = nyx_core::http::with_stop(&call_stop, || resp.into_reader());
+            let out = read_sse_reader(
+                BufReader::new(body),
+                on_delta,
+                &self.token,
+                &|| false,
+                Some(&watchdog),
+            );
+            watchdog.save_speed(self.model_label());
+            return out;
         }
         // Non-streaming servers (and the fake): one JSON body.
         let v: Value = resp
@@ -1118,7 +1170,9 @@ impl HttpLocalRuntime {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         let _meter = self.meter();
-        let mut sent = self.send_tools(body, stop, cancel)?;
+        let mut watchdog = self.new_watchdog(body_tokens(body));
+        let mut call_stop = watchdog.stop_switch(Some(cancel));
+        let mut sent = self.send_tools(body, &call_stop, cancel, &watchdog)?;
         if let Err(status) = &sent
             && matches!(status.code, 400 | 422 | 500)
             && crate::prompt::local::is_template_error(&status.body)
@@ -1133,7 +1187,9 @@ impl HttpLocalRuntime {
         {
             state.prepared.raw = true;
             store_local_prompt(state);
-            sent = self.send_tools(body, stop, cancel)?;
+            watchdog = self.new_watchdog(body_tokens(body));
+            call_stop = watchdog.stop_switch(Some(cancel));
+            sent = self.send_tools(body, &call_stop, cancel, &watchdog)?;
         }
         let resp = match sent {
             Ok(resp) => resp,
@@ -1163,7 +1219,9 @@ impl HttpLocalRuntime {
                 if !trimmed {
                     return Err(self.context_overflow_error());
                 }
-                match self.send_tools(body, stop, cancel)? {
+                watchdog = self.new_watchdog(body_tokens(body));
+                call_stop = watchdog.stop_switch(Some(cancel));
+                match self.send_tools(body, &call_stop, cancel, &watchdog)? {
                     Ok(resp) => resp,
                     Err(status2) => {
                         if let Some(why) = super::local_sidecar::cut_reason() {
@@ -1177,7 +1235,17 @@ impl HttpLocalRuntime {
                 }
             }
         };
-        read_tool_reply(resp, cancel, stop, &self.token, on_event)
+        let out = read_tool_reply(
+            resp,
+            cancel,
+            stop,
+            &call_stop,
+            &watchdog,
+            &self.token,
+            on_event,
+        );
+        watchdog.save_speed(self.model_label());
+        out
     }
 }
 
@@ -1249,6 +1317,8 @@ fn read_tool_reply(
     resp: nyx_core::http::Response,
     cancel: &CancelToken,
     stop: &nyx_core::http::StopSwitch,
+    call_stop: &nyx_core::http::StopSwitch,
+    watchdog: &CallWatchdog,
     token: &str,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, String> {
@@ -1267,10 +1337,10 @@ fn read_tool_reply(
     let state = local_prompt_state();
     let raw = state.as_ref().is_some_and(|s| s.prepared.raw);
     let text = if resp.content_type().contains("event-stream") {
-        let body = nyx_core::http::with_stop(stop, || resp.into_reader());
+        let body = nyx_core::http::with_stop(call_stop, || resp.into_reader());
         let cancelled = &|| cancel.is_cancelled();
         let (reply, _) = match &state {
-            Some(state) => assemble_sse_deltas(
+            Some(state) => assemble_sse_deltas_watched(
                 lp::GuardedStream::new(
                     body,
                     state.prepared.thinking_limit,
@@ -1278,16 +1348,21 @@ fn read_tool_reply(
                     raw,
                 ),
                 cancelled,
+                Some(watchdog),
                 on_event,
             )?,
-            None => assemble_sse_deltas(BufReader::new(body), cancelled, on_event)?,
+            None => assemble_sse_deltas_watched(
+                BufReader::new(body),
+                cancelled,
+                Some(watchdog),
+                on_event,
+            )?,
         };
         note_chat_timings(&reply, Some(token));
         reply.to_string()
     } else {
         // A server (or the test fake) that answers in one body.
-        let text = resp
-            .into_string()
+        let text = nyx_core::http::with_stop(stop, || resp.into_string())
             .map_err(|e| format!("local model read: {e}"))?;
         match &state {
             Some(state) => match serde_json::from_str::<Value>(&text) {
@@ -1655,6 +1730,450 @@ struct CallParts {
     arguments: String,
 }
 
+/// Marker error returned when a local streaming model call makes no progress
+/// within its first-progress deadline or no-progress watchdog window.
+pub(crate) const LOCAL_NO_PROGRESS_ERR: &str = "local model made no progress";
+
+/// True when `err` is a local streaming call watchdog trip.
+pub(crate) fn is_local_no_progress(err: &crate::client::ClientError) -> bool {
+    matches!(err, crate::client::ClientError::Protocol(msg) if msg == LOCAL_NO_PROGRESS_ERR)
+}
+
+fn watchdog_trip_err() -> String {
+    match super::local_sidecar::cut_reason() {
+        Some(why) => why.to_string(),
+        None => LOCAL_NO_PROGRESS_ERR.into(),
+    }
+}
+
+fn messages_prompt_tokens(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .map(|m| {
+            crate::tokens::estimate_tokens(&m.role) + crate::tokens::estimate_tokens(&m.content)
+        })
+        .sum()
+}
+
+/// Measured speeds and recent progress spacing used to scale watchdog timers
+/// to the user's hardware without fixed per-machine tuning.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct WatchdogSpeed {
+    pub(crate) decode_tps: Option<f64>,
+    pub(crate) prefill_tps: Option<f64>,
+    pub(crate) ttft_ms: Option<u64>,
+    pub(crate) recent_gap: Option<std::time::Duration>,
+}
+
+const NO_PROGRESS_FLOOR: std::time::Duration = std::time::Duration::from_secs(120);
+const NO_PROGRESS_DEFAULT: std::time::Duration = std::time::Duration::from_secs(180);
+const NO_PROGRESS_CEILING: std::time::Duration = std::time::Duration::from_secs(480);
+const NO_PROGRESS_SCALE_TOKENS: f64 = 600.0;
+const NO_PROGRESS_GAP_MULT: u32 = 6;
+
+const FIRST_PROGRESS_FLOOR: std::time::Duration = std::time::Duration::from_secs(150);
+const FIRST_PROGRESS_DEFAULT: std::time::Duration = std::time::Duration::from_secs(180);
+const FIRST_PROGRESS_CEILING: std::time::Duration = std::time::Duration::from_secs(540);
+const FIRST_PROGRESS_PREFILL_MULT: f64 = 3.0;
+const FIRST_PROGRESS_FALLBACK_PREFILL_TPS: f64 = 100.0;
+const FIRST_PROGRESS_TTFT_MULT: u64 = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct WatchdogPolicy {
+    no_progress_floor: std::time::Duration,
+    no_progress_default: std::time::Duration,
+    no_progress_ceiling: std::time::Duration,
+    no_progress_scale_tokens: f64,
+    first_progress_floor: std::time::Duration,
+    first_progress_default: std::time::Duration,
+    first_progress_ceiling: std::time::Duration,
+    first_progress_prefill_mult: f64,
+    first_progress_fallback_prefill_tps: f64,
+    time_scale: f64,
+}
+
+impl WatchdogPolicy {
+    const fn production() -> Self {
+        Self {
+            no_progress_floor: NO_PROGRESS_FLOOR,
+            no_progress_default: NO_PROGRESS_DEFAULT,
+            no_progress_ceiling: NO_PROGRESS_CEILING,
+            no_progress_scale_tokens: NO_PROGRESS_SCALE_TOKENS,
+            first_progress_floor: FIRST_PROGRESS_FLOOR,
+            first_progress_default: FIRST_PROGRESS_DEFAULT,
+            first_progress_ceiling: FIRST_PROGRESS_CEILING,
+            first_progress_prefill_mult: FIRST_PROGRESS_PREFILL_MULT,
+            first_progress_fallback_prefill_tps: FIRST_PROGRESS_FALLBACK_PREFILL_TPS,
+            time_scale: 1.0,
+        }
+    }
+
+    #[cfg(test)]
+    fn scaled(scale: f64) -> Self {
+        let s = scale.max(1e-6);
+        Self {
+            no_progress_floor: NO_PROGRESS_FLOOR.mul_f64(s),
+            no_progress_default: NO_PROGRESS_DEFAULT.mul_f64(s),
+            no_progress_ceiling: NO_PROGRESS_CEILING.mul_f64(s),
+            no_progress_scale_tokens: NO_PROGRESS_SCALE_TOKENS * s,
+            first_progress_floor: FIRST_PROGRESS_FLOOR.mul_f64(s),
+            first_progress_default: FIRST_PROGRESS_DEFAULT.mul_f64(s),
+            first_progress_ceiling: FIRST_PROGRESS_CEILING.mul_f64(s),
+            first_progress_prefill_mult: FIRST_PROGRESS_PREFILL_MULT,
+            first_progress_fallback_prefill_tps: FIRST_PROGRESS_FALLBACK_PREFILL_TPS,
+            time_scale: s,
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed(first_progress: std::time::Duration, no_progress: std::time::Duration) -> Self {
+        Self {
+            no_progress_floor: no_progress,
+            no_progress_default: no_progress,
+            no_progress_ceiling: no_progress,
+            no_progress_scale_tokens: 0.0,
+            first_progress_floor: first_progress,
+            first_progress_default: first_progress,
+            first_progress_ceiling: first_progress,
+            first_progress_prefill_mult: 0.0,
+            first_progress_fallback_prefill_tps: FIRST_PROGRESS_FALLBACK_PREFILL_TPS,
+            time_scale: 0.0,
+        }
+    }
+}
+
+fn positive_finite(v: Option<f64>) -> Option<f64> {
+    v.filter(|n| n.is_finite() && *n > 0.0)
+}
+
+#[cfg(test)]
+fn no_progress_window(speed: WatchdogSpeed) -> std::time::Duration {
+    no_progress_window_with(speed, WatchdogPolicy::production())
+}
+
+fn no_progress_window_with(speed: WatchdogSpeed, policy: WatchdogPolicy) -> std::time::Duration {
+    let floor = policy.no_progress_floor;
+    let ceiling = policy.no_progress_ceiling.max(floor);
+    let floor_secs = floor.as_secs_f64();
+    let ceiling_secs = ceiling.as_secs_f64();
+    let base_secs = match positive_finite(speed.decode_tps) {
+        Some(tps) => {
+            let scaled = policy.no_progress_scale_tokens / tps;
+            if scaled.is_finite() && scaled > 0.0 {
+                (floor_secs + scaled).min(ceiling_secs)
+            } else {
+                ceiling_secs
+            }
+        }
+        None => policy.no_progress_default.as_secs_f64(),
+    };
+    let mut window = std::time::Duration::from_secs_f64(base_secs.clamp(floor_secs, ceiling_secs));
+    if let Some(gap) = speed.recent_gap
+        && !gap.is_zero()
+    {
+        window = window.max(gap.saturating_mul(NO_PROGRESS_GAP_MULT));
+    }
+    window.clamp(floor, ceiling)
+}
+
+#[cfg(test)]
+fn first_progress_deadline(prompt_tokens: u64, speed: WatchdogSpeed) -> std::time::Duration {
+    first_progress_deadline_with(prompt_tokens, speed, WatchdogPolicy::production())
+}
+
+fn first_progress_deadline_with(
+    prompt_tokens: u64,
+    speed: WatchdogSpeed,
+    policy: WatchdogPolicy,
+) -> std::time::Duration {
+    let floor = policy.first_progress_floor;
+    let ceiling = policy.first_progress_ceiling.max(floor);
+    let floor_secs = floor.as_secs_f64();
+    let ceiling_secs = ceiling.as_secs_f64();
+    let mut prefill_secs = match positive_finite(speed.prefill_tps) {
+        Some(tps) => {
+            floor_secs
+                + (prompt_tokens as f64 / tps)
+                    * policy.first_progress_prefill_mult
+                    * policy.time_scale
+        }
+        None => {
+            policy.first_progress_default.as_secs_f64()
+                + (prompt_tokens as f64 / policy.first_progress_fallback_prefill_tps)
+                    * policy.time_scale
+        }
+    };
+    if let Some(dtps) = positive_finite(speed.decode_tps) {
+        let first_tok = (10.0 / dtps).min(60.0) * policy.time_scale;
+        if first_tok.is_finite() && first_tok > 0.0 {
+            prefill_secs += first_tok;
+        }
+    }
+    let mut deadline = std::time::Duration::from_secs_f64(if prefill_secs.is_finite() {
+        prefill_secs.clamp(floor_secs, ceiling_secs)
+    } else {
+        ceiling_secs
+    });
+    if let Some(ms) = speed.ttft_ms.filter(|&m| m > 0) {
+        let ttft_budget =
+            std::time::Duration::from_millis(ms.saturating_mul(FIRST_PROGRESS_TTFT_MULT));
+        deadline = deadline.max(ttft_budget);
+    }
+    deadline.clamp(floor, ceiling)
+}
+
+type SpeedCache = std::sync::Mutex<std::collections::HashMap<String, WatchdogSpeed>>;
+
+fn speed_cache() -> &'static SpeedCache {
+    static CACHE: std::sync::OnceLock<SpeedCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_speed(model: &str) -> Option<WatchdogSpeed> {
+    if let Some(speed) = speed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(model)
+        .copied()
+    {
+        return Some(speed);
+    }
+    let history = super::local_history::load(&crate::perm::app_config_dir());
+    let run = history
+        .models
+        .iter()
+        .find(|m| m.model == model)
+        .and_then(|m| m.runs.last())?;
+    Some(WatchdogSpeed {
+        decode_tps: positive_finite(Some(run.decode_tps)),
+        prefill_tps: positive_finite(run.prefill_tps),
+        ttft_ms: run.ttft_ms,
+        recent_gap: None,
+    })
+}
+
+fn record_speed(model: &str, observed: WatchdogSpeed) {
+    if observed.decode_tps.is_none()
+        && observed.prefill_tps.is_none()
+        && observed.ttft_ms.is_none()
+        && observed.recent_gap.is_none()
+    {
+        return;
+    }
+    let mut cache = speed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.entry(model.to_string()).or_default();
+    if observed.decode_tps.is_some() {
+        entry.decode_tps = observed.decode_tps;
+    }
+    if observed.prefill_tps.is_some() {
+        entry.prefill_tps = observed.prefill_tps;
+    }
+    if observed.ttft_ms.is_some() {
+        entry.ttft_ms = observed.ttft_ms;
+    }
+    if observed.recent_gap.is_some() {
+        entry.recent_gap = observed.recent_gap;
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TestWatchdogOverride {
+    policy: WatchdogPolicy,
+    speed: WatchdogSpeed,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WATCHDOG_OVERRIDE: std::cell::RefCell<Option<TestWatchdogOverride>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_watchdog_override() -> Option<TestWatchdogOverride> {
+    TEST_WATCHDOG_OVERRIDE.with(|cell| *cell.borrow())
+}
+
+#[cfg(test)]
+pub(crate) struct WatchdogTestGuard(Option<TestWatchdogOverride>);
+
+#[cfg(test)]
+impl WatchdogTestGuard {
+    pub(crate) fn fixed(
+        first_progress: std::time::Duration,
+        no_progress: std::time::Duration,
+    ) -> Self {
+        let ov = TestWatchdogOverride {
+            policy: WatchdogPolicy::fixed(first_progress, no_progress),
+            speed: WatchdogSpeed::default(),
+        };
+        Self(TEST_WATCHDOG_OVERRIDE.with(|cell| cell.replace(Some(ov))))
+    }
+
+    pub(crate) fn scaled(scale: f64, speed: Option<WatchdogSpeed>) -> Self {
+        let ov = TestWatchdogOverride {
+            policy: WatchdogPolicy::scaled(scale),
+            speed: speed.unwrap_or_default(),
+        };
+        Self(TEST_WATCHDOG_OVERRIDE.with(|cell| cell.replace(Some(ov))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for WatchdogTestGuard {
+    fn drop(&mut self) {
+        TEST_WATCHDOG_OVERRIDE.with(|cell| cell.replace(self.0.take()));
+    }
+}
+
+struct WatchdogState {
+    started: std::time::Instant,
+    last_progress: std::time::Instant,
+    saw_progress: bool,
+    last_prompt_processed: Option<u64>,
+    prompt_tokens: u64,
+    speed: WatchdogSpeed,
+    policy: WatchdogPolicy,
+    tripped: bool,
+}
+
+impl WatchdogState {
+    fn check_at(&mut self, now: std::time::Instant) -> bool {
+        if self.tripped {
+            return true;
+        }
+        let expired = if self.saw_progress {
+            now.saturating_duration_since(self.last_progress)
+                >= no_progress_window_with(self.speed, self.policy)
+        } else {
+            now.saturating_duration_since(self.started)
+                >= first_progress_deadline_with(self.prompt_tokens, self.speed, self.policy)
+        };
+        if expired {
+            self.tripped = true;
+        }
+        self.tripped
+    }
+}
+
+struct CallWatchdog {
+    state: Arc<std::sync::Mutex<WatchdogState>>,
+}
+
+impl CallWatchdog {
+    fn new(prompt_tokens: u64, speed: WatchdogSpeed, policy: WatchdogPolicy) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            state: Arc::new(std::sync::Mutex::new(WatchdogState {
+                started: now,
+                last_progress: now,
+                saw_progress: false,
+                last_prompt_processed: None,
+                prompt_tokens,
+                speed,
+                policy,
+                tripped: false,
+            })),
+        }
+    }
+
+    fn stop_switch(&self, user_cancel: Option<&CancelToken>) -> nyx_core::http::StopSwitch {
+        let state = Arc::clone(&self.state);
+        let cancel = user_cancel.cloned();
+        nyx_core::http::StopSwitch::new(move || {
+            if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return true;
+            }
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.check_at(std::time::Instant::now())
+        })
+    }
+
+    fn note_chunk(&self, v: &Value, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let progress = &v["prompt_progress"];
+        let mut prompt_advanced = false;
+        let processed = progress["processed"].as_u64().or_else(|| {
+            progress["processed"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as u64)
+        });
+        if let Some(done) = processed
+            && done > 0
+            && s.last_prompt_processed.is_none_or(|prev| done > prev)
+        {
+            s.last_prompt_processed = Some(done);
+            prompt_advanced = true;
+        }
+        if let (Some(done), Some(ms)) =
+            (progress["processed"].as_f64(), progress["time_ms"].as_f64())
+        {
+            let cached = progress["cache"].as_f64().unwrap_or(0.0);
+            let secs = ms / 1000.0;
+            if done > cached && secs > 0.0 {
+                s.speed.prefill_tps = positive_finite(Some((done - cached) / secs));
+            }
+        }
+        let timings = &v["timings"];
+        if let Some(r) = positive_finite(timings["prompt_per_second"].as_f64()) {
+            s.speed.prefill_tps = Some(r);
+        }
+        if let Some(r) = positive_finite(timings["predicted_per_second"].as_f64()) {
+            s.speed.decode_tps = Some(r);
+        }
+        let delta = &v["choices"][0]["delta"];
+        let content_delta = delta["content"].as_str().is_some_and(|t| !t.is_empty());
+        let reasoning_delta = !super::providers::openai_reasoning(delta).text.is_empty();
+        let tool_call_delta = delta["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                c["function"]["name"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty())
+                    || c["function"]["arguments"]
+                        .as_str()
+                        .is_some_and(|t| !t.is_empty())
+            });
+        let token_delta = content_delta || reasoning_delta || tool_call_delta;
+        if token_delta || prompt_advanced {
+            if s.saw_progress {
+                let gap = now.saturating_duration_since(s.last_progress);
+                s.speed.recent_gap = Some(match s.speed.recent_gap {
+                    Some(prev) => prev.mul_f64(0.7) + gap.mul_f64(0.3),
+                    None => gap,
+                });
+            } else if token_delta {
+                s.speed.ttft_ms = Some(now.saturating_duration_since(s.started).as_millis() as u64);
+            }
+            s.saw_progress = true;
+            s.last_progress = now;
+            return true;
+        }
+        false
+    }
+
+    fn check(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.check_at(std::time::Instant::now())
+    }
+
+    fn tripped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tripped
+    }
+
+    fn save_speed(&self, model: &str) {
+        #[cfg(test)]
+        if test_watchdog_override().is_some() {
+            return;
+        }
+        let speed = self.state.lock().unwrap_or_else(|e| e.into_inner()).speed;
+        record_speed(model, speed);
+    }
+}
+
 /// Put a streamed `/v1/chat/completions` reply back into the one-body shape
 /// [`parse_openai_reply`] reads: content, reasoning and tool calls joined
 /// from their deltas (a call's arguments arrive in pieces, keyed by
@@ -1666,6 +2185,15 @@ struct CallParts {
 fn assemble_sse_deltas(
     reader: impl BufRead,
     cancelled: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(StreamEvent),
+) -> Result<(Value, bool), String> {
+    assemble_sse_deltas_watched(reader, cancelled, None, on_event)
+}
+
+fn assemble_sse_deltas_watched(
+    reader: impl BufRead,
+    cancelled: &dyn Fn() -> bool,
+    watchdog: Option<&CallWatchdog>,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<(Value, bool), String> {
     let mut content = String::new();
@@ -1681,24 +2209,56 @@ fn assemble_sse_deltas(
         if cancelled() {
             return Err("cancelled".into());
         }
-        let line = line.map_err(request_failed_io)?;
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                if let Some(why) = super::local_sidecar::cut_reason() {
+                    return Err(why.to_string());
+                }
+                if watchdog.is_some_and(CallWatchdog::tripped) {
+                    return Err(watchdog_trip_err());
+                }
+                return Err(request_failed_io(err));
+            }
+        };
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         };
         if data.is_empty() {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         }
         if data == "[DONE]" {
             saw_done = true;
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         };
         if let Some(e) = v.get("error") {
             return Err(format!("local model error: {e}"));
         }
         super::local_metrics::observe(&v);
+        if let Some(wd) = watchdog {
+            wd.note_chunk(&v, std::time::Instant::now());
+            if wd.check() {
+                return Err(watchdog_trip_err());
+            }
+        }
         if !v["usage"].is_null() {
             usage = v["usage"].clone();
         }
@@ -1753,6 +2313,9 @@ fn assemble_sse_deltas(
     }
     if cancelled() {
         return Err("cancelled".into());
+    }
+    if watchdog.is_some_and(CallWatchdog::tripped) {
+        return Err(watchdog_trip_err());
     }
     let cut = content_guard.stopped() || reason_guard.stopped();
     super::local_repeat::with_note(&mut content, cut);
@@ -1854,32 +2417,65 @@ fn parse_json_object(text: &str) -> Option<Value> {
     serde_json::from_str(&t[start..=end]).ok()
 }
 
-fn read_sse(
-    resp: nyx_core::http::Response,
+fn read_sse_reader(
+    reader: impl BufRead,
     on_delta: &mut dyn FnMut(&str),
     token: &str,
+    cancelled: &dyn Fn() -> bool,
+    watchdog: Option<&CallWatchdog>,
 ) -> Result<String, String> {
-    let reader = BufReader::new(resp.into_reader());
     let mut full = String::new();
     let mut guard = super::local_repeat::LoopGuard::default();
     // llama-server puts the reply's timings on its last chunk.
     let mut timings = None;
     for line in reader.lines() {
-        let line = line.map_err(|e| format!("local model stream: {e}"))?;
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let line = match line {
+            Ok(line) => line,
+            Err(e) => {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                if let Some(why) = super::local_sidecar::cut_reason() {
+                    return Err(why.to_string());
+                }
+                if watchdog.is_some_and(CallWatchdog::tripped) {
+                    return Err(watchdog_trip_err());
+                }
+                return Err(format!("local model stream: {e}"));
+            }
+        };
         let Some(data) = line.strip_prefix("data:") else {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         };
         let data = data.trim();
         if data.is_empty() || data == "[DONE]" {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
+            if watchdog.is_some_and(CallWatchdog::check) {
+                return Err(watchdog_trip_err());
+            }
             continue;
         };
         if let Some(e) = v.get("error") {
             return Err(format!("local model error: {e}"));
         }
         super::local_metrics::observe(&v);
+        if let Some(wd) = watchdog {
+            wd.note_chunk(&v, std::time::Instant::now());
+            if wd.check() {
+                return Err(watchdog_trip_err());
+            }
+        }
         if v.get("timings").is_some() && super::local_metrics::final_timings(&v) {
             timings = Some(v.clone());
         }
@@ -1899,6 +2495,12 @@ fn read_sse(
                 break;
             }
         }
+    }
+    if cancelled() {
+        return Err("cancelled".into());
+    }
+    if watchdog.is_some_and(CallWatchdog::tripped) {
+        return Err(watchdog_trip_err());
     }
     if guard.stopped() {
         on_delta(super::local_repeat::REPEAT_NOTE);
@@ -4133,5 +4735,433 @@ mod tests {
                 {"role": "user", "content": "<turn-context>\nCurrent time: 10:00\n</turn-context>"}
             ])
         );
+    }
+
+    fn watchdog_req(text: &str) -> ResponsesRequest {
+        ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: vec![InputItem::Message {
+                role: "user".into(),
+                content: vec![crate::client::ContentPart::InputText(text.into())],
+            }],
+            conversation_id: "watchdog-test".into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        }
+    }
+
+    fn sse_response_headers() -> &'static str {
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    }
+
+    fn read_until_chat_request(
+        listener: &std::net::TcpListener,
+    ) -> std::io::Result<std::net::TcpStream> {
+        loop {
+            let (mut stream, _) = listener.accept()?;
+            let request = crate::route::local_sidecar::fake_server::read_http_request(&mut stream)
+                .unwrap_or_default();
+            if request.contains("chat/completions") {
+                return Ok(stream);
+            }
+            write_status(&mut stream, 404, "{}");
+        }
+    }
+
+    /// AC-1: keep-alives and empty deltas after an initial reasoning token do
+    /// not count as progress; both tool-call and plain chat streams trip and
+    /// close the socket promptly.
+    #[test]
+    fn watchdog_trips_on_keepalive_and_empty_delta_trickle_in_tool_stream() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let _wd = WatchdogTestGuard::fixed(Duration::from_millis(200), Duration::from_millis(250));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener).unwrap();
+            let _ = stream.write_all(sse_response_headers().as_bytes());
+            let _ = stream.write_all(
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+            );
+            let _ = stream.flush();
+            let start = Instant::now();
+            let mut disconnected = false;
+            let mut i = 0usize;
+            while start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(40));
+                let frame = if i.is_multiple_of(2) {
+                    ": keep-alive\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{}}]}\n\n"
+                };
+                i += 1;
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            (disconnected, start.elapsed())
+        });
+
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let started = Instant::now();
+        let err = rt
+            .chat_tools_stream(&watchdog_req("hi"), &CancelToken::new(), &mut |_| {})
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        let (disconnected, server_elapsed) = server.join().unwrap();
+
+        assert_eq!(err, LOCAL_NO_PROGRESS_ERR);
+        assert!(elapsed < Duration::from_millis(1500), "elapsed={elapsed:?}");
+        assert!(
+            disconnected,
+            "server should observe disconnect before its 3s cap (ran {server_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn watchdog_trips_on_keepalive_trickle_in_chat_stream() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let _wd = WatchdogTestGuard::fixed(Duration::from_millis(200), Duration::from_millis(250));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener).unwrap();
+            let _ = stream.write_all(sse_response_headers().as_bytes());
+            let _ =
+                stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n");
+            let _ = stream.flush();
+            let start = Instant::now();
+            let mut disconnected = false;
+            while start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(40));
+                if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            (disconnected, start.elapsed())
+        });
+
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let started = Instant::now();
+        let err = rt.chat_stream_at(&msgs, None, &mut |_| {}).unwrap_err();
+        let elapsed = started.elapsed();
+        let (disconnected, server_elapsed) = server.join().unwrap();
+
+        assert_eq!(err, LOCAL_NO_PROGRESS_ERR);
+        assert!(elapsed < Duration::from_millis(1500), "elapsed={elapsed:?}");
+        assert!(
+            disconnected,
+            "server should observe disconnect before its 3s cap (ran {server_elapsed:?})"
+        );
+    }
+
+    /// AC-2: a completely silent server (before or after response headers)
+    /// trips the first-progress deadline, scaled by measured prefill speed.
+    #[test]
+    fn watchdog_first_progress_deadline_trips_on_silent_stream_and_scales_with_speed() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        fn run_silent(speed: WatchdogSpeed, send_headers: bool) -> (String, Duration, bool) {
+            let _wd = WatchdogTestGuard::scaled(0.001, Some(speed));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut stream = read_until_chat_request(&listener).unwrap();
+                if send_headers {
+                    let _ = stream.write_all(sse_response_headers().as_bytes());
+                    let _ = stream.flush();
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let start = Instant::now();
+                let mut buf = [0u8; 256];
+                while start.elapsed() < Duration::from_secs(3) {
+                    match stream.read(&mut buf) {
+                        Ok(0) => return true,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => return true,
+                    }
+                }
+                false
+            });
+            let rt = HttpLocalRuntime::new(&base, "t");
+            let prompt = "word ".repeat(1000);
+            let started = Instant::now();
+            let err = rt
+                .chat_tools_stream(&watchdog_req(&prompt), &CancelToken::new(), &mut |_| {})
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            let disconnected = server.join().unwrap();
+            (err, elapsed, disconnected)
+        }
+
+        let fast = WatchdogSpeed {
+            prefill_tps: Some(2000.0),
+            decode_tps: Some(50.0),
+            ttft_ms: None,
+            recent_gap: None,
+        };
+        let slow = WatchdogSpeed {
+            prefill_tps: Some(5.0),
+            decode_tps: Some(2.0),
+            ttft_ms: None,
+            recent_gap: None,
+        };
+
+        let (err_fast, elapsed_fast, disc_fast) = run_silent(fast, false);
+        assert_eq!(err_fast, LOCAL_NO_PROGRESS_ERR);
+        assert!(disc_fast, "pre-headers silent server saw disconnect");
+
+        let (err_slow, elapsed_slow, disc_slow) = run_silent(slow, true);
+        assert_eq!(err_slow, LOCAL_NO_PROGRESS_ERR);
+        assert!(disc_slow, "post-headers silent server saw disconnect");
+        assert!(
+            elapsed_slow > elapsed_fast + Duration::from_millis(120),
+            "expected slow ({elapsed_slow:?}) > fast ({elapsed_fast:?}) + 120ms"
+        );
+    }
+
+    /// AC-3: a slow stream whose tokens keep arriving inside the window is
+    /// never cut even when total duration exceeds multiple windows.
+    #[test]
+    fn watchdog_never_cuts_slow_progressing_stream() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let _wd = WatchdogTestGuard::fixed(Duration::from_millis(250), Duration::from_millis(250));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener).unwrap();
+            stream.write_all(sse_response_headers().as_bytes()).unwrap();
+            stream.flush().unwrap();
+            for i in 0..7 {
+                std::thread::sleep(Duration::from_millis(80));
+                let chunk = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"r{i} \"}}}}]}}\n\n"
+                );
+                stream.write_all(chunk.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            stream
+                .write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let out = rt
+            .chat_tools_stream(&watchdog_req("slow ok"), &CancelToken::new(), &mut |_| {})
+            .expect("slow progressing stream must complete");
+        server.join().unwrap();
+        assert_eq!(out.text, "complete");
+        assert!(out.reasoning.contains("r6"));
+
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base2 = format!("http://{}", listener2.local_addr().unwrap());
+        let server2 = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener2).unwrap();
+            stream.write_all(sse_response_headers().as_bytes()).unwrap();
+            stream.flush().unwrap();
+            for i in 0..7 {
+                std::thread::sleep(Duration::from_millis(80));
+                let chunk =
+                    format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"c{i}\"}}}}]}}\n\n");
+                stream.write_all(chunk.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            stream.write_all(b"data: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let rt2 = HttpLocalRuntime::new(&base2, "t");
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content: "slow chat".into(),
+        }];
+        let text = rt2
+            .chat_stream_at(&msgs, None, &mut |_| {})
+            .expect("slow chat stream must complete");
+        server2.join().unwrap();
+        assert_eq!(text, "c0c1c2c3c4c5c6");
+    }
+
+    /// AC-4: advancing `prompt_progress` keeps a prefilling call alive past the
+    /// deadline/window, while a stuck `prompt_progress` count trips the watchdog.
+    #[test]
+    fn watchdog_allows_advancing_prompt_progress_and_trips_when_stalled() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let _wd = WatchdogTestGuard::fixed(Duration::from_millis(220), Duration::from_millis(220));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener).unwrap();
+            stream.write_all(sse_response_headers().as_bytes()).unwrap();
+            stream.flush().unwrap();
+            for step in 1..=6 {
+                std::thread::sleep(Duration::from_millis(70));
+                let chunk = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{}}}}],\"prompt_progress\":{{\"processed\":{},\"cache\":0,\"time_ms\":{}}}}}\n\n",
+                    step * 512,
+                    step * 70
+                );
+                stream.write_all(chunk.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            stream
+                .write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let out = rt
+            .chat_tools_stream(&watchdog_req("prefill"), &CancelToken::new(), &mut |_| {})
+            .expect("advancing prompt_progress must not trip watchdog");
+        server.join().unwrap();
+        assert_eq!(out.text, "done");
+
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base2 = format!("http://{}", listener2.local_addr().unwrap());
+        let server2 = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener2).unwrap();
+            let _ = stream.write_all(sse_response_headers().as_bytes());
+            let _ = stream.flush();
+            let start = Instant::now();
+            let mut disconnected = false;
+            while start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(50));
+                let chunk = "data: {\"choices\":[{\"delta\":{}}],\"prompt_progress\":{\"processed\":512,\"cache\":0,\"time_ms\":100}}\n\n";
+                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            disconnected
+        });
+
+        let rt2 = HttpLocalRuntime::new(&base2, "t");
+        let started = Instant::now();
+        let err = rt2
+            .chat_tools_stream(&watchdog_req("stuck"), &CancelToken::new(), &mut |_| {})
+            .unwrap_err();
+        let disconnected = server2.join().unwrap();
+        assert_eq!(err, LOCAL_NO_PROGRESS_ERR);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert!(disconnected, "stalled prompt_progress should disconnect");
+    }
+
+    /// AC-5: pure speed-scaling window and deadline unit tests.
+    #[test]
+    fn watchdog_window_scales_with_measured_speeds_and_respects_bounds() {
+        use std::time::Duration;
+
+        let speed = |decode_tps, prefill_tps, ttft_ms, recent_gap| WatchdogSpeed {
+            decode_tps,
+            prefill_tps,
+            ttft_ms,
+            recent_gap,
+        };
+
+        let unknown = no_progress_window(WatchdogSpeed::default());
+        assert!(unknown >= NO_PROGRESS_FLOOR);
+        assert!(unknown <= NO_PROGRESS_CEILING);
+
+        let fast = no_progress_window(speed(Some(50.0), None, None, None));
+        let medium = no_progress_window(speed(Some(10.0), None, None, None));
+        let slow = no_progress_window(speed(Some(2.0), None, None, None));
+        let tiny = no_progress_window(speed(Some(0.1), None, None, None));
+        assert!(fast >= NO_PROGRESS_FLOOR);
+        assert!(medium > fast);
+        assert!(slow > medium);
+        assert_eq!(tiny, NO_PROGRESS_CEILING);
+
+        let invalid = no_progress_window(speed(Some(f64::NAN), None, None, None));
+        assert_eq!(invalid, unknown);
+        let zero = no_progress_window(speed(Some(0.0), None, None, None));
+        assert_eq!(zero, unknown);
+        let negative = no_progress_window(speed(Some(-5.0), None, None, None));
+        assert_eq!(negative, unknown);
+
+        let wide_gap =
+            no_progress_window(speed(Some(50.0), None, None, Some(Duration::from_secs(40))));
+        assert!(wide_gap > fast);
+        assert!(wide_gap <= NO_PROGRESS_CEILING);
+
+        let short_prompt = first_progress_deadline(100, speed(None, Some(100.0), None, None));
+        let long_prompt = first_progress_deadline(8_000, speed(None, Some(100.0), None, None));
+        let slow_prefill = first_progress_deadline(8_000, speed(None, Some(20.0), None, None));
+        let high_ttft = first_progress_deadline(100, speed(None, Some(500.0), Some(60_000), None));
+        assert!(short_prompt >= FIRST_PROGRESS_FLOOR);
+        assert!(long_prompt > short_prompt);
+        assert!(slow_prefill > long_prompt);
+        assert!(high_ttft >= Duration::from_secs(240));
+        assert!(slow_prefill <= FIRST_PROGRESS_CEILING);
+    }
+
+    /// AC-8: user Stop cancels immediately even with a long watchdog window.
+    #[test]
+    fn user_stop_ends_hung_local_call_promptly_before_watchdog() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let _wd = WatchdogTestGuard::fixed(Duration::from_secs(30), Duration::from_secs(30));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stream = read_until_chat_request(&listener).unwrap();
+            let _ = stream.write_all(sse_response_headers().as_bytes());
+            let _ = stream.flush();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(40));
+                if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
+                    return true;
+                }
+            }
+            false
+        });
+
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let err = rt
+            .chat_tools_stream(&watchdog_req("stop me"), &cancel, &mut |_| {})
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        let disconnected = server.join().unwrap();
+
+        assert_eq!(err, "cancelled");
+        assert!(elapsed < Duration::from_millis(1500), "elapsed={elapsed:?}");
+        assert!(disconnected, "user Stop should close the socket promptly");
     }
 }
