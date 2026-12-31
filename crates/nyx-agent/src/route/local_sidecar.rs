@@ -3602,6 +3602,49 @@ fn promote_later(swap: Plan) -> PromotedPlan {
     }
 }
 
+/// True when a deferred step-up is only a casual/general class or length
+/// change while a StartLight model is answering: do not arm or run it.
+fn defer_casual_light_step_up(
+    running: Option<&Sidecar>,
+    stand_in: Option<super::local_swap::StandIn>,
+) -> bool {
+    let Some(side) = running else {
+        return false;
+    };
+    if side.stand_in != Some(super::local_swap::StandIn::StartLight) {
+        return false;
+    }
+    let Some(start) = super::light_start::current() else {
+        return false;
+    };
+    if !matches!(
+        start.class,
+        super::light_start::TaskClass::Casual
+            | super::light_start::TaskClass::QuickQa
+            | super::light_start::TaskClass::General
+    ) {
+        return false;
+    }
+    // Warranted stand-ins still arm/run (structural coding, 18+, hardware,
+    // an explicit chat tier, vision). A plain home step-up or a Code
+    // BestFor without structural evidence does not.
+    match stand_in {
+        Some(super::local_swap::StandIn::BestFor(TaskKind::Adult)) => false,
+        Some(super::local_swap::StandIn::BestFor(TaskKind::Code)) => !start.structural_coding,
+        Some(super::local_swap::StandIn::Asked(..))
+        | Some(super::local_swap::StandIn::Vision)
+        | Some(super::local_swap::StandIn::LowBattery)
+        | Some(super::local_swap::StandIn::Gaming)
+        | Some(super::local_swap::StandIn::Tight)
+        | Some(super::local_swap::StandIn::OutOfMemory)
+        | Some(super::local_swap::StandIn::Lighter)
+        | Some(super::local_swap::StandIn::Performance) => false,
+        Some(super::local_swap::StandIn::BestFor(_))
+        | Some(super::local_swap::StandIn::StartLight)
+        | None => true,
+    }
+}
+
 fn load_for(
     config_dir: &Path,
     want: Want,
@@ -3723,12 +3766,18 @@ fn load_for(
         };
         // A step up waits for a quiet chat, so a reply never sits through a
         // reload; a request after a quiet spell is a new task and takes it now.
+        // A casual/general class or length-only step-up is not armed while a
+        // StartLight model is resident — that swap was the logged bug.
         let swap = match promote_later(swap) {
             PromotedPlan::Ready(plan) => plan,
             PromotedPlan::DeferredLater(model, stand_in) => {
-                *PENDING_STEP_UP.lock().expect("pending step up") =
-                    Some((model, stand_in, want_need(want), want_kind(want)));
-                Plan::Keep
+                if defer_casual_light_step_up(slot.as_ref(), stand_in) {
+                    Plan::Keep
+                } else {
+                    *PENDING_STEP_UP.lock().expect("pending step up") =
+                        Some((model, stand_in, want_need(want), want_kind(want)));
+                    Plan::Keep
+                }
             }
         };
         // Tool calls never run on a server that drafts: the same model starts
@@ -5143,6 +5192,12 @@ pub fn tick_scale(config_dir: &Path) {
     let Some((model, stand_in, need, kind)) = pending.filter(|_| quiet) else {
         return;
     };
+    // Drop a casual/general-only step-up that was armed before this guard
+    // existed, or while a StartLight model is still resident.
+    if defer_casual_light_step_up(Some(side), stand_in) {
+        PENDING_STEP_UP.lock().expect("pending step up").take();
+        return;
+    }
     if side.model == model || keep_loaded() || WARMING.swap(true, Ordering::SeqCst) {
         PENDING_STEP_UP.lock().expect("pending step up").take();
         return;

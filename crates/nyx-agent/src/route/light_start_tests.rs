@@ -140,13 +140,15 @@ fn a_session_a_picture_and_a_long_context_change_the_class() {
 }
 
 #[test]
-fn a_long_message_without_cues_is_general_and_ambiguous() {
+fn a_long_message_without_cues_stays_casual_or_quick_qa() {
+    // Length alone must not promote conversational turns to General (that
+    // cliff used to swap the resident light model mid-chat).
     let text = "I have been going back and forth about whether to move to a new city next year, \
                 because the job there is better but my friends are here";
     assert_eq!(
         classify(&turn("chat:default", text)),
         Classified {
-            class: TaskClass::General,
+            class: TaskClass::Casual,
             ambiguous: true
         }
     );
@@ -154,9 +156,22 @@ fn a_long_message_without_cues_is_general_and_ambiguous() {
     assert_eq!(
         classify(&turn("chat:default", mid)),
         Classified {
-            class: TaskClass::General,
+            class: TaskClass::Casual,
             ambiguous: false
         }
+    );
+    let long_statement = "a".repeat(300);
+    assert_eq!(
+        classify(&turn("chat:default", &long_statement)).class,
+        TaskClass::Casual,
+        "a 300-char statement with no cue stays Casual"
+    );
+    let long_question = format!("{}?", "what about this idea ".repeat(10));
+    assert!(long_question.chars().count() >= 200);
+    assert_eq!(
+        classify(&turn("chat:default", &long_question)).class,
+        TaskClass::QuickQa,
+        "a 200-char question with no cue stays QuickQa"
     );
 }
 
@@ -271,7 +286,7 @@ fn the_class_by_pressure_matrix_holds_literal_tiers() {
         (TaskClass::Casual, [Light, Light, Light, Light]),
         (TaskClass::QuickQa, [Light, Light, Light, Light]),
         (TaskClass::Summarize, [Standard, Standard, Light, Light]),
-        (TaskClass::General, [Standard, Standard, Light, Light]),
+        (TaskClass::General, [Light, Light, Light, Light]),
         (TaskClass::Coding, [Heavy, Standard, Standard, Light]),
         (TaskClass::Agentic, [Heavy, Standard, Standard, Light]),
         (TaskClass::HardReasoning, [Heavy, Standard, Standard, Light]),
@@ -489,12 +504,10 @@ const LONG_ASK: &str = "Explain, step by step and with a worked example, how a B
     its keys sorted when a node splits, and what happens to the parent.";
 
 #[test]
-fn a_weak_answer_is_empty_cut_off_refused_given_up_tiny_or_a_loop() {
+fn a_weak_answer_is_empty_cut_off_refused_tiny_or_a_loop() {
     let weak: &[(&str, &str)] = &[
         ("hello there", ""),
         ("hello there", "   \n"),
-        ("what is a cat?", "I don't know."),
-        ("what is a cat?", "I'm not sure what you mean by that."),
         (LONG_ASK, "Yes."),
         (
             "tell me a story",
@@ -517,6 +530,20 @@ fn a_weak_answer_is_empty_cut_off_refused_given_up_tiny_or_a_loop() {
         ),
         "a refusal"
     );
+}
+
+#[test]
+fn a_hedge_reply_is_not_a_weak_answer() {
+    // AC-7: polite hedges must not step the next casual turn up.
+    assert!(!weak_answer(
+        "what is a cat?",
+        &reply("I'm not sure about that, want me to check?")
+    ));
+    assert!(!weak_answer("what is a cat?", &reply("I don't know.")));
+    assert!(!weak_answer(
+        "what is a cat?",
+        &reply("I'm not sure what you mean by that.")
+    ));
 }
 
 #[test]
@@ -595,6 +622,7 @@ fn a_light_task_miss_steps_up_at_once_instead_of_waiting_for_stall() {
         triaged: false,
         grace_secs: 0,
         turn: 7,
+        structural_coding: true,
     };
     let refused = early_step_up(
         light_coding,
@@ -733,10 +761,27 @@ fn the_swap_back_wait_is_the_grace_window_shortened_by_live_pressure() {
 }
 
 #[test]
-fn quiet_hours_unload_an_idle_model_of_any_size_after_the_base_grace_window() {
-    assert!(quiet_unload_due(true, false, 0, 120));
+fn quiet_hours_unload_only_after_the_active_chat_window() {
+    // AC-9: 120 s and 300 s idle during Quiet Hours stay loaded while the
+    // conversation is inside the active-chat window (IDLE_UNLOAD_SECS).
+    use super::super::local_perf::IDLE_UNLOAD_SECS;
+    assert!(
+        !quiet_unload_due(true, false, 0, 120),
+        "120 s is inside the active-chat window"
+    );
+    assert!(
+        !quiet_unload_due(true, false, 0, 300),
+        "300 s is inside the active-chat window"
+    );
+    assert!(
+        !quiet_unload_due(true, false, 0, IDLE_UNLOAD_SECS - 1),
+        "just inside the window"
+    );
+    assert!(
+        quiet_unload_due(true, false, 0, IDLE_UNLOAD_SECS),
+        "past the active-chat window"
+    );
     assert!(quiet_unload_due(true, false, 0, 3_600));
-    assert!(!quiet_unload_due(true, false, 0, 119), "inside the window");
     assert!(!quiet_unload_due(false, false, 0, 3_600), "quiet hours off");
     assert!(!quiet_unload_due(true, true, 0, 3_600), "kept loaded");
     assert!(
@@ -823,5 +868,29 @@ fn action_classify_runs_before_casual_small_talk_rules() {
         classify(&turn("chat:default", "ok")).class,
         TaskClass::Casual,
         "casual ok without pending action stays casual"
+    );
+}
+
+#[test]
+fn structural_coding_evidence_needs_fence_path_or_stack() {
+    assert!(structural_coding_evidence(
+        "see ```rs\nfn x(){}\n```",
+        false
+    ));
+    assert!(structural_coding_evidence(
+        "look at src/main.rs please",
+        false
+    ));
+    assert!(structural_coding_evidence(
+        "here is the stack trace from yesterday",
+        false
+    ));
+    assert!(structural_coding_evidence("hello", true), "coding session");
+    assert!(
+        !structural_coding_evidence(
+            "looking back on it why is the setup feeling so off to me today",
+            false
+        ),
+        "everyday Debug phrasing is not structural"
     );
 }

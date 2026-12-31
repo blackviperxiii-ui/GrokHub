@@ -629,10 +629,21 @@ pub fn plan(n: Now<'_>) -> Plan {
     let adult_boundary = leaving_adult || entering_adult;
     // A turn that needs more than Light — including an early step-up after a
     // light model refused or called no tool on a task-class turn — leaves the
-    // light stand-in at once, without the swap cooldown.
+    // light stand-in at once, without the swap cooldown. A Casual ↔ QuickQa
+    // ↔ General flip alone never counts: those classes stay on the resident
+    // light model unless a warranted trigger (structural coding, agentic /
+    // hard reasoning, hardware, forced pick) already chose another stand-in.
     let leaving_light = why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
-        && n.start.is_some_and(|s| s.tier > Tier::Light);
+        && n.start.is_some_and(|s| {
+            s.tier > Tier::Light
+                && !matches!(
+                    s.class,
+                    super::light_start::TaskClass::Casual
+                        | super::light_start::TaskClass::QuickQa
+                        | super::light_start::TaskClass::General
+                )
+        });
     let leaving_held = leaves_held(&n, running, &target);
     // Casual Light: leave a warm Reasoning model for the everyday chat model
     // immediately — the swap cooldown must not keep flapping latency.
@@ -1041,11 +1052,7 @@ fn casual_ok(m: &LocalModel) -> bool {
 }
 
 fn note_casual_switch(from_id: &str, to_id: &str, _reason: &str) {
-    super::sticky::note_switch(
-        from_id,
-        to_id,
-        super::sticky::SwitchReason::LeaveReasoner,
-    );
+    super::sticky::note_switch(from_id, to_id, super::sticky::SwitchReason::LeaveReasoner);
 }
 
 /// Fastest casual-capable model on disk at or below `home` (by catalog
@@ -1059,9 +1066,7 @@ fn fastest_casual_below(
     let ids: Vec<&str> = on_disk
         .iter()
         .filter(|(m, p)| {
-            (m.run_mb <= home.run_mb || m.id == home.id)
-                && casual_ok(m)
-                && !refused.contains(p)
+            (m.run_mb <= home.run_mb || m.id == home.id) && casual_ok(m) && !refused.contains(p)
         })
         .map(|(m, _)| m.id)
         .collect();
@@ -1099,7 +1104,8 @@ fn start_light(
     };
     if let Some((running, _)) = n.loaded {
         let running_m = catalog_for(running);
-        let running_reasoner = running_m.is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
+        let running_reasoner =
+            running_m.is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
         // Casual chat: leave a warm reasoner immediately for the everyday model.
         if casual_turn && running_reasoner {
             let next = casual_pick();
@@ -1418,6 +1424,25 @@ fn may_run(
     }
 }
 
+/// True when a casual / quick_qa / general light_start class may still take
+/// a coding-strength BestFor: only with structural coding evidence. A
+/// TaskKind::Code that came only from ask::read Debug phrasing does not.
+fn code_best_for_ok(n: &Now<'_>) -> bool {
+    match n.start {
+        Some(s)
+            if matches!(
+                s.class,
+                super::light_start::TaskClass::Casual
+                    | super::light_start::TaskClass::QuickQa
+                    | super::light_start::TaskClass::General
+            ) =>
+        {
+            s.structural_coding
+        }
+        _ => true,
+    }
+}
+
 /// The model on disk best at `kind`, when it beats the pick by
 /// [`BEST_MARGIN`]. Everyday chat stays on the pick. What runs stays when
 /// it is within the margin of the best, so a run of similar asks doesn't
@@ -1426,6 +1451,10 @@ fn may_run(
 /// A code task moves without the margin off a pick whose tool calls have an
 /// engine bug: off a held one to any model, off one that is only not the
 /// default to a model that codes at least as well.
+///
+/// On a Casual / QuickQa / General turn without structural coding evidence,
+/// [`TaskKind::Code`] never returns [`StandIn::BestFor`]: ask::read Debug
+/// phrasing alone must not unload a resident light model.
 fn best_for(
     n: &Now<'_>,
     home: &LocalModel,
@@ -1433,6 +1462,9 @@ fn best_for(
     resident: u64,
 ) -> Option<(PathBuf, Option<StandIn>)> {
     if kind == TaskKind::Chat {
+        return None;
+    }
+    if kind == TaskKind::Code && !code_best_for_ok(n) {
         return None;
     }
     let room = n.scale.room.as_ref();

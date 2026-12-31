@@ -2390,6 +2390,10 @@ impl Router {
             .loaded_local_model
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let loaded_ctx = local_sidecar::loaded()
+            .and_then(|l| l.launch)
+            .map(|a| u64::from(a.ctx))
+            .filter(|&c| c > 0);
         let ladder_tier = local_ladder::tier_for_turn(
             input.text,
             input.class,
@@ -2400,6 +2404,7 @@ impl Router {
             input.size.map(|s| s.size),
             input.heavy_skill,
             input.prior_user,
+            loaded_ctx,
         );
         // No sign-in or key, and the pick is not a provider you added with its
         // own key and grant: no cloud route can answer this step.

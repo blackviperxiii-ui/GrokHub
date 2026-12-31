@@ -1,0 +1,1 @@
+- Local router: stop casual-chat model swaps from Debug phrasing, length cliffs, hedge "weak" answers, fixed context thresholds, and quiet-hours early unload.

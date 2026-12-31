@@ -184,8 +184,9 @@ pub fn pressure(load: &Load) -> Pressure {
     Pressure::Normal
 }
 
-/// The tier each class gets at each pressure level. Casual talk and a quick
-/// question are Light everywhere; summaries and ordinary messages are
+/// The tier each class gets at each pressure level. Casual talk, a quick
+/// question, and ordinary general chat are Light everywhere so a resident
+/// light model is not swapped just because the class flipped. Summaries are
 /// Standard until the machine is Busy; work that needs a capable model keeps
 /// the pick through Busy, steps up only while the machine is Idle, and drops
 /// to Light only when Starved.
@@ -193,10 +194,10 @@ pub fn tier_for(class: TaskClass, pressure: Pressure) -> Tier {
     use Pressure::{Busy, Idle, Normal, Starved};
     use TaskClass::{Agentic, Casual, Coding, General, HardReasoning, QuickQa, Summarize};
     match (class, pressure) {
-        (Casual | QuickQa, _) => Tier::Light,
+        (Casual | QuickQa | General, _) => Tier::Light,
         (_, Starved) => Tier::Light,
-        (Summarize | General, Busy) => Tier::Light,
-        (Summarize | General, Idle | Normal) => Tier::Standard,
+        (Summarize, Busy) => Tier::Light,
+        (Summarize, Idle | Normal) => Tier::Standard,
         (Coding | Agentic | HardReasoning, Idle) => Tier::Heavy,
         (Coding | Agentic | HardReasoning, Normal | Busy) => Tier::Standard,
     }
@@ -228,10 +229,6 @@ pub struct Classified {
 
 /// Most words in a message the rules still call small talk.
 const CASUAL_MAX_WORDS: usize = 8;
-/// Longest message (chars) the rules still call one quick question.
-const QUICK_QA_MAX_CHARS: usize = 140;
-/// A statement this short with no cue is small talk.
-const SMALL_STATEMENT_MAX_CHARS: usize = 60;
 /// A message this long the rules can't place is worth a cheap look.
 const AMBIGUOUS_MIN_CHARS: usize = 100;
 
@@ -257,6 +254,28 @@ const CODE_CUES: &[&str] = &[
     "cargo ",
     "npm ",
     "pip install",
+];
+
+/// Structural coding evidence only: a fence, a stack/compiler failure, or a
+/// code file path. Everyday phrases that [`super::ask`] scores as Debug do
+/// not count — those alone must not trigger a coding-strength model swap.
+const STRUCTURAL_CODE_CUES: &[&str] = &[
+    "```",
+    "stack trace",
+    "traceback",
+    "compile error",
+    "failed to compile",
+    "doesn't compile",
+    "segfault",
+    "exception in",
+    "uncaught",
+    "error:",
+];
+
+/// Extensions that mark a code file path in the turn text.
+const CODE_PATH_EXTS: &[&str] = &[
+    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".c", ".cc", ".cpp", ".h",
+    ".hpp", ".cs", ".rb", ".php", ".swift", ".m", ".mm", ".scala", ".toml", ".cmake",
 ];
 const SUMMARY_CUES: &[&str] = &[
     "summarize",
@@ -341,6 +360,37 @@ fn contains_any(lower: &str, cues: &[&str]) -> bool {
     cues.iter().any(|c| lower.contains(c))
 }
 
+/// True when the turn carries structural coding evidence: a coding session,
+/// a fenced code block, a stack/compiler failure cue, or a code file path.
+/// A [`TaskKind::Code`] that came only from everyday Debug phrasing is not
+/// structural.
+pub fn structural_coding_evidence(text: &str, coding_session: bool) -> bool {
+    if coding_session {
+        return true;
+    }
+    if text.contains("```") {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    if contains_any(&lower, STRUCTURAL_CODE_CUES) {
+        return true;
+    }
+    has_code_file_path(text)
+}
+
+/// A path-like token that ends in a known code extension (e.g. `src/main.rs`).
+fn has_code_file_path(text: &str) -> bool {
+    text.split_whitespace().any(|tok| {
+        let bare = tok.trim_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '.' | '/' | '\\' | '_' | '-')
+        });
+        let lower = bare.to_lowercase();
+        CODE_PATH_EXTS
+            .iter()
+            .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+    })
+}
+
 fn is_small_talk(lower: &str) -> bool {
     let bare: String = lower
         .chars()
@@ -406,14 +456,17 @@ pub fn classify(t: &Turn<'_>) -> Classified {
     }
     let asks =
         lower.trim_end().ends_with('?') || QUESTION_WORDS.iter().any(|q| lower.starts_with(q));
-    if asks && chars <= QUICK_QA_MAX_CHARS {
-        return sure(TaskClass::QuickQa);
-    }
-    if !asks && chars <= SMALL_STATEMENT_MAX_CHARS {
-        return sure(TaskClass::Casual);
+    // Length alone never promotes a conversational turn to General: a long
+    // statement or question with no structural code / reason / summary /
+    // agentic cue stays Casual or QuickQa so its tier stays Light.
+    if asks {
+        return Classified {
+            class: TaskClass::QuickQa,
+            ambiguous: chars >= AMBIGUOUS_MIN_CHARS,
+        };
     }
     Classified {
-        class: TaskClass::General,
+        class: TaskClass::Casual,
         ambiguous: chars >= AMBIGUOUS_MIN_CHARS,
     }
 }
@@ -526,13 +579,13 @@ pub fn grace_secs(last: MessageKind, recent_turns: usize, pressure: Pressure) ->
     }
 }
 
-/// Quiet hours (Behavior's window) are on and the model has sat idle for the
-/// base grace window: unload it entirely, whatever its size. Nothing loads it
-/// again until the next request, which starts light as usual. A kept-loaded
-/// model, a request in flight, or an idle spell shorter than the window leaves
-/// it be.
+/// Quiet hours (Behavior's window) are on and the conversation has sat idle
+/// past the active-chat window ([`super::local_perf::IDLE_UNLOAD_SECS`]):
+/// unload the model entirely, whatever its size. Nothing loads it again until
+/// the next request, which starts light as usual. A kept-loaded model, a
+/// request in flight, or idle time inside the active-chat window leaves it be.
 pub fn quiet_unload_due(quiet: bool, kept_loaded: bool, in_flight: usize, idle_secs: u64) -> bool {
-    quiet && !kept_loaded && in_flight == 0 && idle_secs >= GRACE_BASE_SECS
+    quiet && !kept_loaded && in_flight == 0 && idle_secs >= super::local_perf::IDLE_UNLOAD_SECS
 }
 
 /// How long a model above Light may sit idle after a turn's last reply before
@@ -564,6 +617,11 @@ pub struct Start {
     pub grace_secs: u64,
     /// This turn's number in the process, for the log.
     pub turn: u64,
+    /// Structural coding evidence on this turn (fence, code path, stack /
+    /// compile failure, or an active coding session). When false, a
+    /// [`TaskKind::Code`] that came only from everyday Debug phrasing must
+    /// not pick [`super::local_swap::StandIn::BestFor`] coding.
+    pub structural_coding: bool,
 }
 
 /// The tier for a classified turn at `pressure`, one step up on a retry or
@@ -592,6 +650,7 @@ pub fn start_for(
         triaged: false,
         grace_secs,
         turn,
+        structural_coding: c.class == TaskClass::Coding,
     }
 }
 
@@ -622,24 +681,10 @@ pub struct Reply<'a> {
     pub out_of_budget: bool,
 }
 
-const UNSURE_OPENERS: &[&str] = &[
-    "i don't know",
-    "i do not know",
-    "i'm not sure",
-    "i am not sure",
-    "i'm unable",
-    "i am unable",
-    "i couldn't",
-    "i could not",
-    "i can't help",
-    "i cannot help",
-    "sorry, i don't",
-    "sorry, i can't",
-];
-
-/// A reply that cut off with nothing, said nothing, refused, opened by giving
-/// up, repeated itself, or was a few characters for a long ask. A turn that
-/// called a tool is a step, not an answer. Rules only: no model reads it.
+/// A reply that cut off with nothing, said nothing, refused, promised a tool
+/// it never called, was a few characters for a long ask, or repeated itself.
+/// A polite hedge ("I'm not sure…") is a real answer, not a failure. A turn
+/// that called a tool is a step, not an answer. Rules only: no model reads it.
 pub fn weak_answer(user_text: &str, r: &Reply<'_>) -> bool {
     if r.has_calls {
         return false;
@@ -652,10 +697,6 @@ pub fn weak_answer(user_text: &str, r: &Reply<'_>) -> bool {
         return true;
     }
     let len = t.chars().count();
-    let lower = t.to_lowercase();
-    if len <= 160 && UNSURE_OPENERS.iter().any(|o| lower.starts_with(o)) {
-        return true;
-    }
     if len < 12 && user_text.trim().chars().count() >= 120 {
         return true;
     }
