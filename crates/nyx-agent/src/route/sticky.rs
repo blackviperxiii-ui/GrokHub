@@ -287,12 +287,12 @@ mod tests {
     #[test]
     fn learning_sequence_shadow_cannot_explore_mid_conversation() {
         // #3648 sequence/shadow stays off live routing; sticky no_sample covers
-        // mid-conversation and coding regardless of fail-streak features.
+        // mid-conversation and casual regardless of fail-streak features.
         assert!(!crate::route::sequence::may_rewrite_live_route());
         assert!(mid_conversation(1));
         assert!(is_coding_kind(AskKind::CodeSmall));
         assert!(is_casual_kind(AskKind::Chat));
-        // Mid-conversation + coding/casual ⇒ bandit must not sample.
-        assert!(mid_conversation(2) || is_coding_kind(AskKind::Debug));
+        // Mid-conversation ⇒ bandit must not sample (coding stickiness too).
+        assert!(mid_conversation(2));
     }
 }

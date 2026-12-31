@@ -9,7 +9,7 @@
 - `mesh_chat.rs` / `mesh_blob_index.rs` / `mesh_scan_cache.rs` / `mesh_item_log.rs` / `mesh_sync_pass.rs`: chat merge, lazy blobs, chunk bitmaps, WAL item log, one backup+FTS per pass.
 - `chat_state.rs` / `chat_sync_policy.rs`: archive/trash; Main and `syncDisabled` stay local.
 - `nyx-hub/mesh_link.rs` + `server.rs` + `fleet_reconnect` + `hub_join`: E2EE pages/blobs, `missingBlobs`, `/v1/pair/verify`, caps + `capabilities` (`memory_docs`), **`/v1/snapshot` returns 410 Gone**, `purge_legacy_hub_snapshots`, LAN→Tailscale→Relay, `sync://applied`.
-- `hub_send::retire_legacy_sync_grants` + `/sync` over E2EE mesh (no ConsentLedger card).
+- `hub_send::retire_legacy_sync_grants` + `/sync` over E2EE mesh (no ConsentLedger card); `nyx-hub/src/sync_cli.rs` is the CLI twin.
 ## Quick commands
 - `cargo nextest run -p nyx-core -E 'test(sync_) | test(mesh_) | test(sync_recovery) | test(memory_doc)' --locked`
 - `cargo test -p nyx-hub --lib mesh_link -- --test-threads=1`
@@ -30,7 +30,6 @@
 ## Non-obvious
 - `ItemKind::MemoryDoc` and `EditableDoc` share the `doc:` prefix; parse treats `SOUL.md`/`USER.md` as MemoryDoc, other `doc:kind/id` as EditableDoc.
 - Version-vector cursors plus per-peer `logId`s; mismatches trigger staged snapshot from cursor 0 that preserves tombstones.
-- Open loops store `source_chat` so excluded/Main/`syncDisabled` chats never export those loops.
-- Corrupt stores quarantine to `<name>.corrupt.<timestamp>` (`0o600`).
+- Open loops store `source_chat` so excluded/Main/`syncDisabled` chats never export those loops. Corrupt stores quarantine to `<name>.corrupt.<timestamp>` (`0o600`).
 ## See also
 - [nyx-hub](nyx-hub.md), [hub-mode](hub-mode.md), [nyx-core](nyx-core.md)

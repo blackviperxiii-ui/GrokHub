@@ -558,7 +558,7 @@ fn profiles_default_to_k2_plus_and_reject_incompatible_presets() {
         out["selected"]["build_volume_mm"],
         json!([350.0, 350.0, 350.0])
     );
-    assert_eq!(out["slicer"], "OrcaSlicer");
+    assert_eq!(out["slicer"], "Creality Print");
     assert!(!out.to_string().contains("machine_start_gcode"));
 
     let filtered = lab.ok(PROFILES, json!({"filter": "PETG"}));
@@ -840,7 +840,7 @@ fn slicing_without_a_slicer_saves_nothing() {
     let why = slicer_program(lab.dir.path(), &host, &|| false).unwrap_err();
     assert_eq!(
         why,
-        "OrcaSlicer isn't installed. Install it under Slicer engines in Settings, then slice again."
+        "Creality Print isn't installed. Install it under Slicer engines in Settings, then slice again."
     );
     fs::write(lab.lib("view.glb"), "glb").unwrap();
     let why = lab.fails(SLICE, json!({"model": "view.glb"}));

@@ -1488,14 +1488,16 @@ mod tests {
     fn a_chat_lists_loads_and_resumes_with_its_first_turn() {
         let (config, workspace) = (temp_dir("resume-cfg"), temp_dir("resume-ws"));
         let id = "shell-history-resume";
+        // Greeting-only first asks become "Chat" (#3645); use a topic ask so the
+        // derived title stays meaningful while resume still replays turn one.
         let first = Model::new("Hello back.", false);
-        turn(id, &config, &workspace, Arc::clone(&first), "hello there");
+        turn(id, &config, &workspace, Arc::clone(&first), "fix the dock crash");
 
         let rows = list(&config);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(
             (rows[0].id.as_str(), rows[0].title.as_str()),
-            (id, "hello there")
+            (id, "fix the dock crash")
         );
         assert!(rows[0].updated >= rows[0].created, "{rows:?}");
 
@@ -1504,9 +1506,9 @@ mod tests {
             shown,
             Transcript {
                 id: id.into(),
-                title: "hello there".into(),
+                title: "fix the dock crash".into(),
                 lines: vec![
-                    msg("m-0", Role::User, "hello there"),
+                    msg("m-0", Role::User, "fix the dock crash"),
                     msg("m-1", Role::Assistant, "Hello back.")
                 ],
                 earlier: 0,
@@ -1521,15 +1523,15 @@ mod tests {
             &config,
             &workspace,
             Arc::clone(&second),
-            "are you there?",
+            "try the other monitor",
         );
         let sent = second.messages(0);
         let texts: Vec<&str> = sent.iter().map(|(_, text)| text.as_str()).collect();
         let at = |needle: &str| texts.iter().position(|text| text.ends_with(needle));
         let (hello, back, again) = (
-            at("hello there").expect("first question resent"),
+            at("fix the dock crash").expect("first question resent"),
             at("Hello back.").expect("first reply resent"),
-            at("are you there?").expect("new question"),
+            at("try the other monitor").expect("new question"),
         );
         assert!(hello < back && back < again, "{sent:?}");
         assert_eq!(sent[back].0, "assistant");
@@ -1538,9 +1540,9 @@ mod tests {
         assert_eq!(
             shown.lines,
             vec![
-                msg("m-0", Role::User, "hello there"),
+                msg("m-0", Role::User, "fix the dock crash"),
                 msg("m-1", Role::Assistant, "Hello back."),
-                msg("m-2", Role::User, "are you there?"),
+                msg("m-2", Role::User, "try the other monitor"),
                 msg("m-3", Role::Assistant, "Still here."),
             ]
         );
@@ -1551,7 +1553,7 @@ mod tests {
             (
                 2,
                 vec![
-                    msg("m-2", Role::User, "are you there?"),
+                    msg("m-2", Role::User, "try the other monitor"),
                     msg("m-3", Role::Assistant, "Still here.")
                 ]
             )

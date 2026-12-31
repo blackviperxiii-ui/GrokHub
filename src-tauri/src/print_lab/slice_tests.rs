@@ -109,7 +109,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let lab = Lab::new("catalog");
     let found = catalog(&lab.0).unwrap();
     assert_eq!(found.default_machine, "Creality K2 Plus 0.4 nozzle");
-    assert_eq!(found.slicer, "OrcaSlicer");
+    assert_eq!(found.slicer, "Creality Print");
     assert_eq!(found.printers.len(), 57);
     let machines: usize = found.printers.iter().map(|p| p.machines.len()).sum();
     assert_eq!(machines, 120);
@@ -139,9 +139,9 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
         let error = begin(&lab, asked).unwrap_err();
         assert!(error.contains(why), "{error}");
     };
-    // This computer may have its own OrcaSlicer.
-    if !installed(&lab.0, EngineId::OrcaSlicer) {
-        refuse(&|_| {}, "Download OrcaSlicer to slice this model.");
+    // This computer may have its own Creality Print (the default engine).
+    if !installed(&lab.0, EngineId::CrealityPrint) {
+        refuse(&|_| {}, "Download Creality Print to slice this model.");
     }
     refuse(
         &|r| r["model"] = json!("gone.stl"),
@@ -403,12 +403,12 @@ fn orcaslicer_cannot_be_removed_while_it_slices() {
 #[test]
 fn an_install_shows_its_download_percent() {
     let step = |done, total| install_step(&Step::Downloading { done, total }, "Creality Print");
-    let text = "Downloading Creality Print".to_string();
+    let text = "Creality Print is installing…".to_string();
     assert_eq!(step(50, Some(200)), (Some(25), text.clone()));
     assert_eq!(step(50, None), (None, text));
     assert_eq!(
         install_step(&Step::Unpacking, "Creality Print"),
-        (None, "Installing Creality Print".into())
+        (None, "Creality Print is installing…".into())
     );
 
 }
