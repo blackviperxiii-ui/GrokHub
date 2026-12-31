@@ -109,6 +109,7 @@ export default defineConfig(({ command, mode }) => {
         /Settings\.css/,
         /Workboard\.css/,
         /Fleet\.css/,
+        /Sync\.css/,
         /Team\.css/,
         /Automations\.css/,
         /run-phase\.css/,

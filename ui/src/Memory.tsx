@@ -38,6 +38,8 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import "./features/memory/Memory.css";
 import { setDirtySource } from "./features/unsaved/editorDirty";
+import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
+import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { Locations } from "./features/personal-locations/Locations";
@@ -276,6 +278,7 @@ export function Memory({
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts();
   const [files, setFiles] = useState<Record<Scope, File>>({
     workspace: { base: "", draft: "" },
     global: { base: "", draft: "" },
@@ -974,6 +977,10 @@ export function Memory({
           <div className="memory-card-badges">
             <span className="memory-badge memory-badge-category">{categoryName(line.category)}</span>
             <span className="memory-badge">{line.group}</span>
+            <SyncConflictBadge
+              conflict={findConflictForItem(syncConflicts, "amr_node", line.id)}
+              onResolve={resolveSyncConflict}
+            />
           </div>
           <span className={stateClass}>{stateLabel}</span>
         </div>
@@ -1522,6 +1529,10 @@ export function Memory({
         )}
         {memFiles ? (
           <div className="memory-file">
+            <SyncConflictBadge
+              conflict={findConflictForItem(syncConflicts, "memory_doc", tab)}
+              onResolve={resolveSyncConflict}
+            />
             <label>
               {tab}
               <textarea

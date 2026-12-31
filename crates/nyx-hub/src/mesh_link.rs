@@ -149,9 +149,14 @@ impl PeerLink for HttpPeerLink<'_> {
             .unwrap_or(nyx_core::hub_sync::SyncCaps {
                 chat_state: true,
                 personal_locations: false,
+                attachment_max_bytes: None,
             });
+        let attach_q = caps
+            .attachment_max_bytes
+            .map(|b| format!("&attachmentMaxBytes={b}"))
+            .unwrap_or_default();
         let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}",
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}{attach_q}",
             self.base_url,
             since.amr,
             since.items,
@@ -420,6 +425,7 @@ pub fn accept_advert(
         .as_ref()
         .map(|r| r.last_address.clone())
         .filter(|a| lan.contains(a) || tailnet.contains(a));
+    let existing_os = existing.as_ref().and_then(|r| r.os.clone());
     let record = PeerIdentityRecord {
         hub_id: peer.id.clone(),
         hub_name: peer.name.clone(),
@@ -432,6 +438,7 @@ pub fn accept_advert(
         cloudflare_url: None,
         joined_at: existing.map_or(now, |r| r.joined_at),
         mesh_link: true,
+        os: existing_os,
     };
     upsert_peer(config_dir, record).map_err(|why| (500, why))?;
     Ok(true)

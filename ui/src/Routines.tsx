@@ -16,6 +16,8 @@ import { ConfirmRow } from "./ui";
 import { ago } from "./ago";
 import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
+import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
+import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import "./features/workboard/Workboard.css";
 
 export const ROUTINES_NOTE =
@@ -74,6 +76,7 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
   const [asking, setAsking] = useState<Asking | null>(null);
   const [results, setResults] = useState<Record<string, string>>({});
   const [now, setNow] = useState(() => Date.now());
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(active);
   const busyRef = useRef(false);
   const seqRef = useRef(0);
 
@@ -262,7 +265,13 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
           const shown = results[row.name] ?? row.lastLine;
           return (
             <li key={row.name} className="card automation routine" aria-label={row.name}>
-              <div className="card-title">{row.name}</div>
+              <div className="fleet-card-head">
+                <div className="card-title">{row.name}</div>
+                <SyncConflictBadge
+                  conflict={findConflictForItem(syncConflicts, "routine", row.name)}
+                  onResolve={resolveSyncConflict}
+                />
+              </div>
               {row.about && <div className="card-status">{row.about}</div>}
               {broken ? (
                 <div className="card-health" role="alert">

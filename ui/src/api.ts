@@ -4370,6 +4370,11 @@ export interface FleetLink {
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
   meshLink?: boolean;
+  os?: string | null;
+  paused?: boolean;
+  pendingOutbound?: number;
+  pendingBlobs?: number;
+  currentPhase?: string | null;
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */

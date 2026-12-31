@@ -89,11 +89,43 @@ pub struct JoinView {
     pub host_gpu: Option<HostGpuBadge>,
 }
 
+pub const SYNC_STATUS_EVENT: &str = "sync://status-changed";
+
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static LAST_EMIT_MS: Mutex<u64> = Mutex::new(0);
+
+/// Register the Tauri app handle so coalesced sync status events reach the UI chrome.
+pub fn register_app_handle(app: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(app);
+}
+
+/// Emit a coalesced `sync://status-changed` event (150ms throttle; immediate on terminal transitions).
+pub fn emit_sync_status(config_dir: &Path, immediate: bool) {
+    use tauri::Emitter;
+    let Some(app) = APP_HANDLE.get() else {
+        return;
+    };
+    let now = nyx_core::now_ms();
+    if !immediate {
+        let mut last = LAST_EMIT_MS.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(*last) < 150 {
+            return;
+        }
+        *last = now;
+    } else {
+        *LAST_EMIT_MS.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    }
+    let snapshot = sync_status_snapshot(config_dir);
+    let _ = app.emit(SYNC_STATUS_EVENT, snapshot);
+}
+
 #[derive(Default)]
 struct Sends {
     last_sent_at: Option<u64>,
     last_error: Option<String>,
     states: HashMap<String, PeerReconnectState>,
+    phases: HashMap<String, String>,
+    pending_inbound: HashMap<String, usize>,
 }
 
 static SENDS: OnceLock<Mutex<Sends>> = OnceLock::new();
@@ -119,6 +151,16 @@ pub struct FleetLinkView {
     /// This row is the other computer's hub opened back to this one after it
     /// joined here (a mesh link), not a join made on this computer.
     pub mesh_link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub pending_outbound: usize,
+    #[serde(default)]
+    pub pending_blobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_phase: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -446,6 +488,7 @@ fn load_all_records(config_dir: &Path) -> Vec<PeerIdentityRecord> {
                 cloudflare_url: None,
                 joined_at: joined.joined_at,
                 mesh_link: false,
+                os: None,
             };
             let _ = upsert_peer(config_dir, rec.clone());
             records.push(rec);
@@ -650,6 +693,7 @@ pub fn join_with_access(
         cloudflare_url: None,
         joined_at: now,
         mesh_link: false,
+        os: None,
     };
     match transport {
         TransportPath::LanMdns | TransportPath::LanDirect => {
@@ -857,10 +901,29 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
             };
             let using_host_gpu = status == "connected"
                 && active_gpu.as_ref().is_some_and(|b| b.hub_id == rec.hub_id);
-            let sync_state = sync
-                .map(|m| m.sync_state.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "idle".to_string());
+            let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
+            let sync_state = if paused {
+                "paused".to_string()
+            } else {
+                sync.map(|m| m.sync_state.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "idle".to_string())
+            };
+            let store = nyx_core::amr::AmrStore::at(config_dir.join("amr"));
+            let pushed = sync
+                .map(|m| nyx_core::mesh_sync::SyncCursor {
+                    amr: m.local_pushed_cursor,
+                    items: m.local_pushed_items_cursor,
+                })
+                .unwrap_or_default();
+            let pending_outbound = nyx_core::sync_status::count_pending_outbound(
+                config_dir,
+                &store,
+                &rec.hub_id,
+                pushed,
+            );
+            let pending_blobs = nyx_core::sync_status::count_pending_blobs(config_dir);
+            let current_phase = sends.phases.get(&rec.hub_id).cloned();
             FleetLinkView {
                 mesh_link: rec.mesh_link,
                 hub_id: rec.hub_id,
@@ -877,6 +940,11 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
                 quarantined_skills: sync
                     .map(|m| m.quarantined_skills.clone())
                     .unwrap_or_default(),
+                os: rec.os,
+                paused,
+                pending_outbound,
+                pending_blobs,
+                current_phase,
             }
         })
         .collect()
@@ -1214,7 +1282,8 @@ pub fn reconnect_pass_with(
                     if !rec.mesh_link {
                         sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     }
-                    if sync_due {
+                    let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
+                    if sync_due && !paused {
                         match sync_peer_at_endpoint(
                             config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
                         ) {
@@ -1237,6 +1306,7 @@ pub fn reconnect_pass_with(
                                 });
                             }
                         }
+                        emit_sync_status(config_dir, false);
                     }
                     succeeded = Some((cand.address, cand.transport));
                     break;
@@ -1431,6 +1501,7 @@ fn sync_peer_at_endpoint(
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     };
     let mut cursors = PeerCursors {
@@ -1453,6 +1524,11 @@ fn sync_peer_at_endpoint(
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
     let mut chats_touched = false;
+    {
+        let mut s = sends();
+        s.phases.insert(record.hub_id.clone(), "syncing".into());
+    }
+    emit_sync_status(config_dir, false);
     let result = nyx_core::mesh_sync::sync_with_peer(
         &replica,
         &mut link,
@@ -1481,6 +1557,10 @@ fn sync_peer_at_endpoint(
             });
         },
     );
+    {
+        let mut s = sends();
+        s.phases.remove(&record.hub_id);
+    }
     if skills_touched {
         nyx_agent::invalidate_discover_cache();
     }
@@ -1494,6 +1574,9 @@ fn sync_peer_at_endpoint(
         m.sync_epoch = m.sync_epoch.max(epoch);
         m.quarantined_skills = quarantined.clone();
     });
+    let transport_label = nyx_core::sync_status::transport_display_label(
+        nyx_core::fleet_reconnect::classify_endpoint(base_url).unwrap_or(TransportPath::LanDirect),
+    );
     match result {
         Ok(run) => {
             let mut meta = load_sync_cursors(config_dir)
@@ -1508,10 +1591,12 @@ fn sync_peer_at_endpoint(
             } else {
                 None
             };
-            meta.sync_state = "synced".to_string();
+            meta.sync_state = if run.paused {
+                "paused".to_string()
+            } else {
+                "synced".to_string()
+            };
             if replay_active && !run.more_pending {
-                // Replay finished: mark generation complete. Keep the advanced
-                // items cursor (it already covers everything seen during replay).
                 meta.last_replayed_resume_generation = meta.replay_target_generation;
                 meta.replay_in_progress = false;
                 meta.replay_target_generation = 0;
@@ -1521,11 +1606,83 @@ fn sync_peer_at_endpoint(
                     m.replay_target_generation = 0;
                 });
             }
+            let pulled_count = run.applied.skills_applied
+                + run.applied.prefs_applied
+                + run.applied.chats_applied
+                + run.applied.attachments_applied
+                + run.applied.memory.added
+                + run.applied.memory.updated
+                + run.applied.memory.tombstoned;
+            let skipped_count = run.applied.skipped_by_category + run.applied.skipped_by_size;
+            let status = if run.paused {
+                "paused"
+            } else if run.applied.conflicts_created > 0 {
+                "conflict"
+            } else if skipped_count > 0 && pulled_count == 0 {
+                "skipped"
+            } else {
+                "ok"
+            };
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status,
+                    pulled_count,
+                    pushed_count: run.pages_pushed,
+                    conflict_count: run.applied.conflicts_created,
+                    skipped_count,
+                    summary: &format!(
+                        "Synced: {pulled_count} applied, {} pages pushed, {} conflicts, {skipped_count} skipped",
+                        run.pages_pushed, run.applied.conflicts_created
+                    ),
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
             Ok(SyncOutcome::Synced(meta))
         }
-        Err(MeshError::Unavailable(_)) => Ok(SyncOutcome::Unavailable),
-        Err(MeshError::Locked(why)) => Ok(SyncOutcome::Locked(why)),
-        Err(MeshError::Failed(why)) => Err(why),
+        Err(MeshError::Unavailable(_)) => {
+            emit_sync_status(config_dir, true);
+            Ok(SyncOutcome::Unavailable)
+        }
+        Err(MeshError::Locked(why)) => {
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "paused",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Ok(SyncOutcome::Locked(why))
+        }
+        Err(MeshError::Failed(why)) => {
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "error",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Err(why)
+        }
     }
 }
 
@@ -1536,6 +1693,9 @@ pub fn sync_now(
     hub_id: &str,
     local_device_id: &str,
 ) -> Result<Vec<FleetLinkView>, String> {
+    if nyx_core::sync_settings::is_peer_paused(config_dir, hub_id) {
+        return Err("Sync is paused for this device. Resume it first to sync.".into());
+    }
     let op_lock = peer_op_lock(hub_id);
     let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = nyx_core::now_ms();
@@ -2247,6 +2407,559 @@ fn store_cert_fp(fp: Option<&str>) -> Result<(), String> {
             })
         }
     }
+}
+
+/// Persist per-peer pause/resume locally without unpairing or rotating keys.
+/// Resuming immediately wakes the background worker for catch-up sync.
+pub fn set_peer_paused(
+    config_dir: &Path,
+    hub_id: &str,
+    paused: bool,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    nyx_core::sync_settings::set_peer_paused(config_dir, hub_id, paused)?;
+    update_peer_sync_meta(config_dir, hub_id, |m| {
+        if paused {
+            m.sync_state = "paused".to_string();
+        } else if m.sync_state == "paused" {
+            m.sync_state = "idle".to_string();
+        }
+    });
+    if !paused {
+        notify_wake();
+    }
+    emit_sync_status(config_dir, true);
+    Ok(sync_status_snapshot(config_dir))
+}
+
+/// Build a typed global sync-status snapshot with real transport, pending counts,
+/// and unresolved conflict counts for the UI chrome chip and Devices page.
+pub fn sync_status_snapshot(config_dir: &Path) -> nyx_core::sync_status::SyncStatusSnapshot {
+    let links = fleet_links(config_dir);
+    let sends = sends();
+    let mut active_syncing_count = 0usize;
+    let mut pending_outbound_total = 0usize;
+    let mut pending_inbound_total = 0usize;
+    let mut pending_blobs_total = 0usize;
+    let peers: Vec<nyx_core::sync_status::PeerSyncStatusView> = links
+        .into_iter()
+        .map(|l| {
+            let path = nyx_core::fleet_reconnect::classify_endpoint(&l.address)
+                .unwrap_or(TransportPath::LanDirect);
+            let active_transport = nyx_core::sync_status::transport_display_label(path).to_string();
+            let pending_inbound = sends.pending_inbound.get(&l.hub_id).copied().unwrap_or(0);
+            let current_phase = if l.paused {
+                "paused".to_string()
+            } else if let Some(ph) = l.current_phase.clone() {
+                active_syncing_count = active_syncing_count.saturating_add(1);
+                ph
+            } else if l.status != "connected" {
+                "offline".to_string()
+            } else if l.sync_state == "error" {
+                "error".to_string()
+            } else if l.pending_outbound > 0 || l.pending_blobs > 0 {
+                "catching_up".to_string()
+            } else {
+                "synced".to_string()
+            };
+            pending_outbound_total = pending_outbound_total.saturating_add(l.pending_outbound);
+            pending_inbound_total = pending_inbound_total.saturating_add(pending_inbound);
+            pending_blobs_total = pending_blobs_total.saturating_add(l.pending_blobs);
+            nyx_core::sync_status::PeerSyncStatusView {
+                peer_id: l.hub_id,
+                display_name: l.hub_name,
+                os: l.os,
+                active_transport,
+                address: l.address,
+                status: l.status,
+                paused: l.paused,
+                last_seen_at: l.last_seen_at,
+                last_successful_sync_at: l.last_sync_at,
+                pending_outbound: l.pending_outbound,
+                pending_inbound,
+                pending_blobs: l.pending_blobs,
+                current_phase,
+                last_error: l.last_sync_error.or(l.last_error),
+                using_host_gpu: l.using_host_gpu,
+                mesh_link: l.mesh_link,
+                quarantined_skills: l.quarantined_skills,
+            }
+        })
+        .collect();
+    drop(sends);
+    let unresolved_conflicts_count =
+        nyx_core::sync_conflicts::list_unresolved_conflicts(config_dir).len();
+    let global_state =
+        nyx_core::sync_status::derive_global_state(&peers, unresolved_conflicts_count);
+    let local_state = nyx_core::load_hub_state(&config_dir.join("hub-state.json"));
+    let (local_device_id, local_device_name) = match local_state {
+        Some(st) => (st.device_id, st.device_name),
+        None => (String::new(), "This computer".to_string()),
+    };
+    nyx_core::sync_status::SyncStatusSnapshot {
+        global_state,
+        active_syncing_count,
+        pending_outbound_total,
+        pending_inbound_total,
+        pending_blobs_total,
+        unresolved_conflicts_count,
+        local_device_id,
+        local_device_name,
+        local_os: nyx_core::sync_status::local_os_label().to_string(),
+        peers,
+        updated_at_ms: nyx_core::now_ms(),
+    }
+}
+
+/// Trigger an immediate sync pass across every non-paused paired peer.
+/// Errors on one peer are recorded inline and never stop other peers from syncing.
+pub fn sync_all_now(
+    config_dir: &Path,
+    local_device_id: &str,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let records = load_all_records(config_dir);
+    for rec in records {
+        if nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id) {
+            continue;
+        }
+        let _ = sync_now(config_dir, &rec.hub_id, local_device_id);
+    }
+    emit_sync_status(config_dir, true);
+    Ok(sync_status_snapshot(config_dir))
+}
+
+/// UI-facing state of an active mutual-verification join handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedJoinView {
+    pub session_id: String,
+    pub address: String,
+    pub hub_id: String,
+    pub hub_name: String,
+    pub state: nyx_core::pair_verify::PairSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<nyx_core::pair_verify::VerificationSas>,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct PendingJoin {
+    address: String,
+    base_url: String,
+    transport: TransportPath,
+    hub_id: String,
+    hub_name: String,
+    hub_pk: Option<String>,
+    peer_os: Option<String>,
+    cert_fp: Option<String>,
+    cf_access: Option<(String, String)>,
+    root_key: nyx_core::fleet_sync_crypto::SyncRootKey,
+    sas: nyx_core::pair_verify::VerificationSas,
+    local_confirmed: bool,
+    remote_confirmed: bool,
+    expires_at: u64,
+}
+
+static PENDING_JOINS: LazyLock<Mutex<HashMap<String, PendingJoin>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Initiate a mutually verified pairing handshake (`requireVerify: true`).
+/// Zero user data is sent and no peer record or token is saved until both confirm.
+pub fn start_verified_join(
+    raw_address: &str,
+    code: &str,
+    cf_access: Option<(&str, &str)>,
+    expected_cert_fp: Option<&str>,
+    me: (&str, &str),
+) -> Result<VerifiedJoinView, String> {
+    let (address, transport) = if let Ok(addr) = lan_address(raw_address) {
+        (addr, TransportPath::LanDirect)
+    } else {
+        validate_peer_endpoint(raw_address)?
+    };
+    if !matches!(transport, TransportPath::LanMdns | TransportPath::LanDirect)
+        && nyx_core::offline::enabled()
+    {
+        return Err(
+            "Offline only is on — turn it off to join remote computers over Tailscale or Cloudflare."
+                .into(),
+        );
+    }
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("Type the code the other computer shows under Sharing.".into());
+    }
+    let my_pk = load_local_public_key();
+    let sync_eph = nyx_core::fleet_sync_crypto::EphemeralX25519::generate()
+        .map_err(|e| format!("Couldn't start encrypted sync key agreement: {e}"))?;
+    let my_sync_pk_hex = sync_eph.public_key_hex();
+    let my_sync_pk_bytes = nyx_core::fleet_sync_crypto::decode_public_key_hex(&my_sync_pk_hex)
+        .map_err(|e| format!("Invalid local sync public key: {e}"))?;
+    let base_url = candidate_base_url(&address);
+    require_tls_url(&base_url)?;
+    let (pair_agent, observed_tls_fp) = if transport == TransportPath::Cloudflare {
+        (agent(), None)
+    } else if let Some(fp) = expected_cert_fp.and_then(http::normalize_cert_fingerprint) {
+        (http::agent_pinned_tls(join_opts(), &fp)?, None)
+    } else {
+        let (ag, slot) = http::agent_capturing_tls(join_opts())?;
+        (ag, Some(slot))
+    };
+    let req = apply_cf_headers(
+        pair_agent.post(&format!("{base_url}/v1/pair")).any_status(),
+        transport == TransportPath::Cloudflare,
+        cf_access,
+    );
+    let resp = req
+        .send_json(json!({
+            "code": code,
+            "deviceId": me.0,
+            "deviceName": me.1,
+            "publicKey": my_pk,
+            "syncPublicKey": my_sync_pk_hex,
+            "requireVerify": true,
+            "os": nyx_core::sync_status::local_os_label(),
+        }))
+        .map_err(|_| nyx_core::join_unreachable(&address, nyx_core::host_network_privacy()))?;
+    let status = resp.status();
+    let (ct, raw) = read_body_text(resp);
+    if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
+        return Err(msg);
+    }
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    if status != 200 {
+        return Err(refusal(status, &body));
+    }
+    if body.get("status").and_then(Value::as_str) != Some("verifying") {
+        return Err("The other computer does not support verified pairing yet.".into());
+    }
+    let session_id = body
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing verification session ID.")?
+        .to_string();
+    let hub = body.get("hub").cloned().unwrap_or(Value::Null);
+    let hub_id = hub
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let hub_name = hub
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Other computer")
+        .to_string();
+    let hub_pk = hub
+        .get("publicKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let server_sync_pk_hex = body
+        .get("syncPublicKey")
+        .and_then(Value::as_str)
+        .ok_or("Missing server sync public key.")?;
+    let server_sync_pk_bytes =
+        nyx_core::fleet_sync_crypto::decode_public_key_hex(server_sync_pk_hex)
+            .map_err(|_| "Invalid server sync public key.".to_string())?;
+    let response_cert_fp = body
+        .get("certFingerprint")
+        .or_else(|| hub.get("certFingerprint"))
+        .and_then(Value::as_str)
+        .and_then(http::normalize_cert_fingerprint);
+    let pinned_cert_fp = if let Some(slot) = observed_tls_fp {
+        let obs = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .and_then(|s| http::normalize_cert_fingerprint(&s));
+        match (obs, response_cert_fp) {
+            (Some(obs_fp), Some(resp_fp))
+                if nyx_core::pair::ct_eq(obs_fp.as_bytes(), resp_fp.as_bytes()) =>
+            {
+                Some(obs_fp)
+            }
+            _ => {
+                return Err(
+                    "The other computer's TLS certificate didn't match its pairing reply.".into(),
+                );
+            }
+        }
+    } else {
+        expected_cert_fp
+            .and_then(http::normalize_cert_fingerprint)
+            .or(response_cert_fp)
+    };
+    let root_key = sync_eph
+        .agree(&server_sync_pk_bytes, code, me.0, &hub_id, true)
+        .map_err(|e| format!("Key agreement failed: {e}"))?;
+    let sas = nyx_core::pair_verify::derive_verification_sas(
+        &root_key,
+        &nyx_core::pair_verify::PairTranscript {
+            pair_code: code,
+            initiator_id: me.0,
+            responder_id: &hub_id,
+            initiator_pub: my_sync_pk_bytes,
+            responder_pub: server_sync_pk_bytes,
+            initiator_identity_pub: my_pk.as_deref(),
+            responder_identity_pub: hub_pk.as_deref(),
+            cert_fingerprint: pinned_cert_fp.as_deref(),
+        },
+    )
+    .map_err(|e| format!("Verification code failed: {e}"))?;
+    if let Some(server_sas) = body.get("verification")
+        && serde_json::to_value(&sas).ok().as_ref() != Some(server_sas)
+    {
+        return Err("Verification code mismatch detected during handshake.".into());
+    }
+    let expires_at = body
+        .get("expiresAt")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| nyx_core::now_ms().saturating_add(nyx_core::pair::PAIR_TTL_MS));
+    let pending = PendingJoin {
+        address: address.clone(),
+        base_url,
+        transport,
+        hub_id: hub_id.clone(),
+        hub_name: hub_name.clone(),
+        hub_pk,
+        peer_os: None,
+        cert_fp: pinned_cert_fp,
+        cf_access: cf_access.map(|(a, b)| (a.to_string(), b.to_string())),
+        root_key,
+        sas: sas.clone(),
+        local_confirmed: false,
+        remote_confirmed: false,
+        expires_at,
+    };
+    PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.clone(), pending);
+    Ok(VerifiedJoinView {
+        session_id,
+        address,
+        hub_id,
+        hub_name,
+        state: nyx_core::pair_verify::PairSessionState::Verifying,
+        verification: Some(sas),
+        local_confirmed: false,
+        remote_confirmed: false,
+        expires_at,
+        error: None,
+    })
+}
+
+fn drive_verified_join(
+    config_dir: &Path,
+    session_id: &str,
+    action: &str,
+) -> Result<VerifiedJoinView, String> {
+    let (base_url, transport, cert_fp, cf_access, address, hub_id, hub_name, sas, expires_at) = {
+        let mut map = PENDING_JOINS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = map.get_mut(session_id) else {
+            return Err("Pairing verification session is missing or expired.".into());
+        };
+        if action == "confirm" {
+            p.local_confirmed = true;
+        }
+        (
+            p.base_url.clone(),
+            p.transport,
+            p.cert_fp.clone(),
+            p.cf_access.clone(),
+            p.address.clone(),
+            p.hub_id.clone(),
+            p.hub_name.clone(),
+            p.sas.clone(),
+            p.expires_at,
+        )
+    };
+    let ag = if transport == TransportPath::Cloudflare {
+        agent()
+    } else if let Some(fp) = cert_fp.as_deref() {
+        http::agent_pinned_tls(join_opts(), fp)?
+    } else {
+        agent()
+    };
+    let cf_ref = cf_access.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let req = apply_cf_headers(
+        ag.post(&format!("{base_url}/v1/pair/verify")).any_status(),
+        transport == TransportPath::Cloudflare,
+        cf_ref,
+    );
+    let resp = req
+        .send_json(json!({ "sessionId": session_id, "action": action }))
+        .map_err(|_| nyx_core::join_unreachable(&address, nyx_core::host_network_privacy()))?;
+    let status = resp.status();
+    let (_ct, raw) = read_body_text(resp);
+    let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let reply_state = body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("verifying");
+
+    if matches!(
+        reply_state,
+        "mismatch" | "cancel" | "cancelled" | "expired" | "too_many_attempts"
+    ) {
+        PENDING_JOINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let state = match reply_state {
+            "mismatch" => nyx_core::pair_verify::PairSessionState::Mismatch,
+            "expired" => nyx_core::pair_verify::PairSessionState::Expired,
+            "too_many_attempts" => nyx_core::pair_verify::PairSessionState::TooManyAttempts,
+            _ => nyx_core::pair_verify::PairSessionState::Cancelled,
+        };
+        return Ok(VerifiedJoinView {
+            session_id: session_id.to_string(),
+            address,
+            hub_id,
+            hub_name,
+            state,
+            verification: Some(sas),
+            local_confirmed: false,
+            remote_confirmed: false,
+            expires_at,
+            error: body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    if status != 200 {
+        return Err(refusal(status, &body));
+    }
+    if reply_state == "paired" {
+        let token = body
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or("The other computer didn't send a pairing token.")?
+            .to_string();
+        let sync_epoch = body.get("syncEpoch").and_then(Value::as_u64).unwrap_or(1);
+        let pending = PENDING_JOINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+            .ok_or("Pairing verification session disappeared.")?;
+        let now = nyx_core::now_ms();
+        store_token_for(&pending.hub_id, Some(&token))?;
+        store_token(Some(&token))?;
+        store_cert_fp_for(&pending.hub_id, pending.cert_fp.as_deref())?;
+        store_cert_fp(pending.cert_fp.as_deref())?;
+        store_sync_root_key_for(&pending.hub_id, Some(&pending.root_key))?;
+        if pending.transport == TransportPath::Cloudflare
+            && let Some((a, b)) = pending.cf_access.as_ref()
+        {
+            let _ = store_cf_access_for(&pending.hub_id, Some((a.as_str(), b.as_str())));
+        }
+        let key_fp = pending.hub_pk.as_deref().map(key_fingerprint);
+        let mut record = PeerIdentityRecord {
+            hub_id: pending.hub_id.clone(),
+            hub_name: pending.hub_name.clone(),
+            public_key: pending.hub_pk,
+            key_fingerprint: key_fp,
+            last_address: pending.address.clone(),
+            lan_addresses: Vec::new(),
+            tailscale_addresses: Vec::new(),
+            tailscale_dns_name: None,
+            cloudflare_url: None,
+            joined_at: now,
+            mesh_link: false,
+            os: pending.peer_os,
+        };
+        match pending.transport {
+            TransportPath::LanMdns | TransportPath::LanDirect => {
+                record.lan_addresses.push(pending.address.clone());
+            }
+            TransportPath::Tailscale => {
+                record.tailscale_addresses.push(pending.address.clone());
+            }
+            TransportPath::Cloudflare => {
+                record.cloudflare_url = Some(pending.address.clone());
+            }
+        }
+        upsert_peer(config_dir, record)?;
+        let _ = save_joined_compat(
+            config_dir,
+            &Joined {
+                address: pending.address.clone(),
+                hub_id: pending.hub_id.clone(),
+                hub_name: pending.hub_name.clone(),
+                joined_at: now,
+            },
+        );
+        update_peer_sync_meta(config_dir, &pending.hub_id, |m| {
+            m.sync_epoch = m.sync_epoch.max(sync_epoch);
+        });
+        notify_wake();
+        emit_sync_status(config_dir, true);
+        return Ok(VerifiedJoinView {
+            session_id: session_id.to_string(),
+            address: pending.address,
+            hub_id: pending.hub_id,
+            hub_name: pending.hub_name,
+            state: nyx_core::pair_verify::PairSessionState::Paired,
+            verification: Some(pending.sas),
+            local_confirmed: true,
+            remote_confirmed: true,
+            expires_at: pending.expires_at,
+            error: None,
+        });
+    }
+    let remote_confirmed = body
+        .get("localConfirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let local_confirmed = body
+        .get("remoteConfirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(action == "confirm");
+    if let Some(p) = PENDING_JOINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(session_id)
+    {
+        p.remote_confirmed = remote_confirmed;
+        p.local_confirmed |= local_confirmed;
+    }
+    Ok(VerifiedJoinView {
+        session_id: session_id.to_string(),
+        address,
+        hub_id,
+        hub_name,
+        state: nyx_core::pair_verify::PairSessionState::Verifying,
+        verification: Some(sas),
+        local_confirmed,
+        remote_confirmed,
+        expires_at,
+        error: None,
+    })
+}
+
+pub fn confirm_verified_join(
+    config_dir: &Path,
+    session_id: &str,
+    action: &str,
+) -> Result<VerifiedJoinView, String> {
+    let clean = match action.trim().to_ascii_lowercase().as_str() {
+        "confirm" => "confirm",
+        "mismatch" => "mismatch",
+        "cancel" => "cancel",
+        _ => return Err("Invalid pairing verification action.".into()),
+    };
+    drive_verified_join(config_dir, session_id, clean)
+}
+
+pub fn poll_verified_join(config_dir: &Path, session_id: &str) -> Result<VerifiedJoinView, String> {
+    drive_verified_join(config_dir, session_id, "status")
 }
 
 #[cfg(test)]
@@ -3215,6 +3928,7 @@ mod tests {
                 cloudflare_url: None,
                 joined_at: 1,
                 mesh_link: true,
+                os: None,
             },
         )
         .unwrap();
@@ -3321,6 +4035,7 @@ mod tests {
                 cloudflare_url: None,
                 joined_at: 1,
                 mesh_link: true,
+                os: None,
             },
         )
         .unwrap();

@@ -361,3 +361,264 @@ pub(crate) async fn get_device_glance(
     })
     .await
 }
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_status(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::sync_status_snapshot(&dir)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn sync_all_fleet_peers(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    let local_id = share.fleet().0;
+    off_main(move || hub_join::sync_all_now(&dir, &local_id)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_fleet_peer_paused(
+    state: State<'_, ShellState>,
+    hub_id: String,
+    paused: bool,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::set_peer_paused(&dir, &hub_id, paused)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_settings(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_settings::load_sync_settings(&dir)).await
+}
+
+fn parse_sync_category(raw: &str) -> Result<nyx_core::sync_settings::SyncCategory, String> {
+    use nyx_core::sync_settings::SyncCategory;
+    match raw.trim() {
+        "chats" => Ok(SyncCategory::Chats),
+        "attachments" => Ok(SyncCategory::Attachments),
+        "memory" => Ok(SyncCategory::Memory),
+        "skills" => Ok(SyncCategory::Skills),
+        "preferences" => Ok(SyncCategory::Preferences),
+        "workboard" => Ok(SyncCategory::Workboard),
+        "notifications" => Ok(SyncCategory::Notifications),
+        "printLab" | "print_lab" => Ok(SyncCategory::PrintLab),
+        "learning" => Ok(SyncCategory::Learning),
+        "routines" => Ok(SyncCategory::Routines),
+        "savedLocations" | "saved_locations" => Ok(SyncCategory::SavedLocations),
+        other => Err(format!("Unknown sync category: {other}")),
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_category(
+    state: State<'_, ShellState>,
+    category: String,
+    on: bool,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let cat = parse_sync_category(&category)?;
+        let next = nyx_core::sync_settings::set_category_enabled(&dir, cat, on)?;
+        if on {
+            hub_join::notify_wake();
+        }
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_attachment_max_mb(
+    state: State<'_, ShellState>,
+    mb: u32,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let next = nyx_core::sync_settings::set_attachment_max_mb(&dir, mb)?;
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_auto_download_attachments(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let next = nyx_core::sync_settings::set_auto_download_attachments(&dir, on)?;
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_activity(
+    state: State<'_, ShellState>,
+    filter: String,
+    peer_id: Option<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<nyx_core::sync_activity::ActivityPage, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let parsed = nyx_core::sync_activity::ActivityFilter::parse(&filter);
+        nyx_core::sync_activity::query_activity(&dir, parsed, peer_id.as_deref(), offset, limit)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn clear_sync_activity(state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_activity::clear_activity(&dir)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_conflicts(
+    state: State<'_, ShellState>,
+) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_conflicts::list_unresolved_conflicts(&dir)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn resolve_sync_conflict(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+    conflict_id: String,
+    choice: String,
+) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+    let dir = state.config_dir.clone();
+    let local_id = share.fleet().0;
+    off_main(move || {
+        let parsed = nyx_core::sync_conflicts::ConflictChoice::parse(&choice)
+            .ok_or_else(|| format!("Invalid conflict choice: {choice}"))?;
+        let store = nyx_core::amr::AmrStore::at(dir.join("amr"));
+        let _ = nyx_core::sync_conflicts::resolve_conflict(
+            &dir,
+            &store,
+            &conflict_id,
+            parsed,
+            &local_id,
+            nyx_core::now_ms(),
+        )?;
+        hub_join::notify_wake();
+        hub_join::emit_sync_status(&dir, true);
+        Ok(nyx_core::sync_conflicts::list_unresolved_conflicts(&dir))
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_item_history(
+    state: State<'_, ShellState>,
+    kind: String,
+    item_id: String,
+) -> Result<Vec<nyx_core::sync_conflicts::VersionHistoryEntry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_conflicts::list_version_history(&dir, &kind, &item_id)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_share_qr(
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<hub_share::ShareQrView, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.share_qr()).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn parse_pair_qr(
+    raw: String,
+) -> Result<nyx_core::pair_verify::PairQrPayload, String> {
+    off_main(move || nyx_core::pair_verify::parse_pair_qr_payload(&raw)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn start_verified_join(
+    share: State<'_, Arc<hub_share::HubShare>>,
+    address: String,
+    code: String,
+    cf_access_id: Option<String>,
+    cf_access_secret: Option<String>,
+    cert_fp: Option<String>,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let share = Arc::clone(&share);
+    off_main(move || {
+        let (id, name, _) = share.fleet();
+        let cf = cf_access_id
+            .as_deref()
+            .zip(cf_access_secret.as_deref())
+            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
+        hub_join::start_verified_join(&address, &code, cf, cert_fp.as_deref(), (&id, &name))
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn confirm_verified_join(
+    state: State<'_, ShellState>,
+    session_id: String,
+    action: String,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::confirm_verified_join(&dir, &session_id, &action)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn poll_verified_join(
+    state: State<'_, ShellState>,
+    session_id: String,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::poll_verified_join(&dir, &session_id)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_share_pending_pair(
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<Option<hub_share::PendingPairView>, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.pending_pair_view()).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn confirm_share_pair(
+    share: State<'_, Arc<hub_share::HubShare>>,
+    session_id: String,
+    accept: bool,
+) -> Result<Option<hub_share::PendingPairView>, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.confirm_pending_pair(&session_id, accept)).await?
+}

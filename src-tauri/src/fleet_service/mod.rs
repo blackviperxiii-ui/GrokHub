@@ -524,6 +524,12 @@ pub(crate) async fn set_sync_personal_locations(
                 serde_json::Value::Bool(on),
             )],
         )?;
+        let _ = nyx_core::sync_settings::set_category_enabled(
+            &dir,
+            nyx_core::sync_settings::SyncCategory::SavedLocations,
+            on,
+        );
+        hub_join::emit_sync_status(&dir, true);
         Ok(on)
     })
     .await?

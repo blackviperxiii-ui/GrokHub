@@ -37,6 +37,8 @@ import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
+import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
+import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import "./features/settings/Settings.css";
 
 export const SKILLS_HUB_NOTE =
@@ -250,6 +252,7 @@ export function Skills({
   const [page, setPage] = useState<SkillPage | null>(null);
   const rows = page?.rows ?? null;
   const { note, fail, clear, ok } = useNote();
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(!remote);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [making, setMaking] = useState(false);
@@ -779,6 +782,10 @@ export function Skills({
                       {row.category && (
                         <span className="skill-category-tag">{row.category}</span>
                       )}
+                      <SyncConflictBadge
+                        conflict={findConflictForItem(syncConflicts, "skill", row.name)}
+                        onResolve={resolveSyncConflict}
+                      />
                     </div>
                     {row.description && (
                       <div className="card-status">{row.description}</div>
