@@ -227,6 +227,7 @@ pub(super) fn prepare_turn_context(
         .then(|| crate::checkpoint::turn_style(input.conversation_id))
         .flatten();
     // Brain 3: so does the playbook the turn's Brief picked.
+    let no_playbook_todos = crate::plan_run::no_playbook_todos(input.conversation_id);
     let playbook = (input.depth == 0)
         .then(|| crate::checkpoint::turn_playbook(input.conversation_id))
         .flatten();
@@ -236,6 +237,13 @@ pub(super) fn prepare_turn_context(
     let playbook = if self_update {
         let note = "Updating this app does not use a Plan. Do not call todo_write; perform the update and verify the new version.";
         Some(match playbook {
+            Some(block) => format!("{block}\n{note}"),
+            None => note.to_string(),
+        })
+    } else if no_playbook_todos {
+        let note = crate::brain::NO_PLAYBOOK_TODOS_NOTE;
+        Some(match playbook {
+            Some(block) if block.contains(note) => block,
             Some(block) => format!("{block}\n{note}"),
             None => note.to_string(),
         })
@@ -249,11 +257,21 @@ pub(super) fn prepare_turn_context(
                 rows.clear();
                 true
             });
-            on_event(LoopEvent::Todos(Vec::new()));
+            let meta = nyx_core::wire::PlanMeta::new(
+                input.conversation_id,
+                "self-update",
+                nyx_core::wire::PlanOrigin::Nyx,
+                Some(nyx_core::wire::PlanTrigger::Background),
+            );
+            on_event(LoopEvent::Todos {
+                todos: Vec::new(),
+                plan: meta,
+            });
         }
     }
     if first_turn
         && !self_update
+        && !no_playbook_todos
         && input.depth == 0
         && !input.conversation_id.is_empty()
         && crate::session_tools::todos_for(input.conversation_id).is_empty()
@@ -271,13 +289,16 @@ pub(super) fn prepare_turn_context(
     // Care-first is the router's setting, read from the app's folder as the
     // router reads it, also in an agent's turn.
     let soft_caps = crate::brain::care_first_enabled(&crate::perm::app_config_dir());
-    let intention_block = (input.depth == 0)
+    // A topic switch answers the new ask; do not re-inject unfinished prior
+    // work, plan skills, or ledger resume pressure for the old task.
+    let topic_switch = input.depth == 0 && crate::checkpoint::topic_switch(input.conversation_id);
+    let intention_block = (input.depth == 0 && !topic_switch)
         .then(|| crate::close_check::prompt_block(input.conversation_id))
         .filter(|block| !block.is_empty());
     // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through (Code sessions only).
     let chat_only_turn = crate::code_guard::is_chat_only(input.conversation_id);
-    let plan_skill_block = (input.depth == 0 && !chat_only_turn)
-        .then(|| {
+    let plan_skill_block =
+        (input.depth == 0 && !chat_only_turn && !no_playbook_todos && !topic_switch).then(|| {
             let todos = crate::session_tools::todos_for(input.conversation_id);
             let plan_text: String = todos
                 .iter()
@@ -356,8 +377,8 @@ pub(super) fn prepare_turn_context(
     };
     // A run that stopped mid-turn resumes from its work ledger. This runs
     // before the turn marks itself open, so an open turn on disk is the
-    // last run's.
-    let resume = (input.depth == 0)
+    // last run's. A topic switch leaves that ledger alone.
+    let resume = (input.depth == 0 && !topic_switch)
         .then(|| crate::ledger::resume_note(input.conversation_id))
         .flatten();
     let volatile_intentions = match (volatile_intentions, resume) {
@@ -413,6 +434,12 @@ pub(super) fn prepare_turn_context(
     let ask_at = history.len().saturating_sub(1);
     let mut state =
         super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    if input.depth == 0 {
+        super::zero_tool_guard::seed_action_turn(&mut state, user_text, history);
+        if state.zero_tool_action {
+            state.tools_forced = true;
+        }
+    }
     if input.depth == 0 && !state.gate.readonly_session && !chat_only_turn {
         state
             .edit_verify
@@ -497,17 +524,31 @@ pub(super) fn build_step_request(
         serde_json::json!({"model": input.model}),
     );
     let chat_isolated = crate::code_guard::is_chat_only(input.conversation_id);
-    let board = if chat_isolated {
-        None
-    } else {
-        crate::tools::board_cards::configured_board(input.workspace)
-    };
-    if !chat_isolated
-        && state.turns == 1
+    // Unbound chats can still read a single saved Notion board; several
+    // boards without a workspace match ask which one. Mid-turn binds use
+    // the live workspace from project_folder.
+    let live_ws = crate::tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = live_ws
+        .as_deref()
+        .unwrap_or(input.workspace);
+    let board = crate::tools::board_cards::configured_board(workspace);
+    let board_ask = board
+        .is_none()
+        .then(|| crate::tools::board_cards::board_choice_prompt(workspace))
+        .flatten();
+    if state.turns == 1
         && board.is_none()
+        && board_ask.is_none()
         && crate::tools::board_cards::names_board_card(user_text)
     {
         history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
+    }
+    if state.turns == 1 {
+        if let Some(ask) = board_ask.as_ref() {
+            if crate::tools::board_cards::names_board_card(user_text) {
+                history.push(cabin_note(ask));
+            }
+        }
     }
     let board_connector = board.as_ref().and_then(|row| {
         let provider = row.provider.trim().to_ascii_lowercase();
@@ -678,12 +719,25 @@ pub(super) fn build_step_request(
     };
     #[cfg(test)]
     req.tools.extend(tools::written_stub_schemas());
-    if !chat_only
-        && state.turns == 1
-        && board.is_some()
+    // Card asks: offer board_cards even in unbound Chat (single saved board
+    // or a choice prompt). Project-folder binds stay available alongside.
+    if state.turns == 1
         && crate::tools::board_cards::names_board_card(user_text)
+        && (board.is_some() || board_ask.is_some())
     {
-        req.tools = vec![crate::tools::board_cards::schema()];
+        let mut card_tools = vec![crate::tools::board_cards::schema()];
+        if !req
+            .tools
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::project_folder::NAME))
+        {
+            // Keep project_folder discoverable on the same first step when
+            // the chat still has no folder attached.
+            if chat_isolated || input.workspace.as_os_str().is_empty() {
+                card_tools.push(crate::tools::project_folder::schema());
+            }
+        }
+        req.tools = card_tools;
     }
     // Each request should extend the last one; a rewrite logs its first changed segment.
     crate::prefix_guard::observe(&state.guard_key, &req);
@@ -705,4 +759,80 @@ pub(super) fn build_step_request(
         hybrid_text,
         _require_tool,
     })
+}
+
+/// Whether this turn re-injects prior unfinished intentions / plan skills /
+/// ledger resume. False on a topic switch (prior work stays saved).
+#[cfg(test)]
+pub(crate) fn injects_prior_work(conversation_id: &str) -> bool {
+    !crate::checkpoint::topic_switch(conversation_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::{Brief, BriefInput, Intent};
+    use crate::tools::coding::{self, ForceGuard};
+
+    #[test]
+    fn topic_switch_suppresses_prior_work_injection_and_coding_tools() {
+        let conv = format!("topic-switch-prep-{}", std::process::id());
+        let unfinished = vec![
+            "the asked change is made".into(),
+            "result checked".into(),
+            "wire nyx-coding-gate-test-repo".into(),
+        ];
+        assert!(crate::brain::is_topic_switch(
+            &BriefInput {
+                text: "Find a duo tonight",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        crate::checkpoint::set_topic_switch(&conv, true);
+        assert!(!injects_prior_work(&conv));
+
+        let duo = Brief {
+            intent: Intent::Question,
+            domain: "general".into(),
+            done: vec!["answered first".into(), "no task offered".into()],
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        };
+        crate::checkpoint::set_turn_brief(&conv, duo);
+        crate::code_guard::set(&conv, Some(std::sync::Arc::new(|_, _, _| None)));
+        let _lean = ForceGuard::set(None);
+        assert!(!coding::wants(
+            &conv,
+            "local:qwen2.5-coder:7b",
+            crate::checkpoint::turn_brief(&conv).as_ref()
+        ));
+
+        // Explicit continuation still resumes coding work.
+        crate::checkpoint::set_topic_switch(&conv, false);
+        assert!(injects_prior_work(&conv));
+        assert!(!crate::brain::is_topic_switch(
+            &BriefInput {
+                text: "continue working on the repo",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        let coding_brief = Brief {
+            intent: Intent::Task,
+            domain: "code".into(),
+            by: "rules".into(),
+            confidence: 100,
+            ..Default::default()
+        };
+        crate::checkpoint::set_turn_brief(&conv, coding_brief);
+        assert!(coding::wants(
+            &conv,
+            "local:qwen2.5-coder:7b",
+            crate::checkpoint::turn_brief(&conv).as_ref()
+        ));
+        crate::code_guard::set(&conv, None);
+        crate::checkpoint::set_topic_switch(&conv, false);
+    }
 }

@@ -1,6 +1,8 @@
 //! Connectors → GitHub: a personal access token in the OS keyring and two
-//! read-only calls, Who am I and List repos. Nothing is ever written to
-//! GitHub, and the token is never returned to the page or logged.
+//! read-only calls, Who am I and List repos. Those calls never write to
+//! GitHub. Connecting also starts local Git readiness (identity, HTTPS
+//! push credentials, Windows shell) in [`crate::github_readiness`]. The
+//! token is never returned to the page or logged.
 
 use std::io::Read;
 use std::path::Path;

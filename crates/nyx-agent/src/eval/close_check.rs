@@ -231,7 +231,8 @@ fn drive(pin: &Pin, script: &Script, depth: u32, user: &str) -> Result<Passed, &
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut findings = Vec::new();
     let out = run_loop(&input, &mut history, user, None, &mut |ev| {

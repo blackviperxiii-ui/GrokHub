@@ -340,7 +340,7 @@ fn explain_at_medium(confidence: f64) -> AskRead {
     }
 }
 
-fn cx() -> AskContext {
+fn cx() -> AskContext<'static> {
     AskContext::default()
 }
 

@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   downloadModels: vi.fn<(ids: string[]) => Promise<LibraryView>>(),
   cancelModelDownloads: vi.fn<() => Promise<void>>(),
   removeLibraryModel: vi.fn<(id: string) => Promise<LibraryView>>(),
+  setLocalCoding: vi.fn<(on: boolean) => Promise<LibraryView>>(),
   removeRetiredModel: vi.fn<(file: string) => Promise<LibraryView>>(),
   searchHfGguf: vi.fn(),
   listHfGgufFiles: vi.fn(),
@@ -291,6 +292,66 @@ describe("ModelLibrary", () => {
     );
     expect(within(panel).getByText("Everyday: Gemma 4 E4B").className).toContain("lineup-role-needed");
     expect(screen.queryByText(/\.\./)).toBeNull();
+  });
+
+  const coder = {
+    id: "coder",
+    name: "Qwen2.5-Coder 7B",
+    line: "Qwen2.5-Coder 7B · 4.7 GB · Fast · Coding",
+    useCase: "Coding",
+    about: "Writes code.",
+    bucket: "fast",
+    state: "download",
+  } as const;
+  const slot = { on: false, row: coder, size: "4.7 GB", note: null };
+
+  it("adds the coding slot with one click, and downloads and removes with one more", async () => {
+    api.getModelLibrary.mockResolvedValue(library({ coding: slot }));
+    api.setLocalCoding.mockResolvedValue(library({ coding: { ...slot, on: true } }));
+    api.downloadModels.mockResolvedValue(
+      library({ coding: { ...slot, on: true, row: { ...coder, state: "downloaded" } } }),
+    );
+    api.removeLibraryModel.mockResolvedValue(library({ coding: { ...slot, on: true } }));
+    render(<ModelLibrary />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Include a dedicated local coding model",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText("Coding: Qwen2.5-Coder 7B")).toBeNull();
+
+    await userEvent.click(toggle);
+    expect(api.setLocalCoding).toHaveBeenCalledWith(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const row = within(screen.getByRole("list", { name: "Lineup roles" }))
+      .getByText("Coding: Qwen2.5-Coder 7B")
+      .closest("li")!;
+    expect(within(row).getByText("4.7 GB")).toBeInTheDocument();
+    expect(within(row).getByText("Fast")).toBeInTheDocument();
+    expect(api.downloadModels).not.toHaveBeenCalled();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Download Qwen2.5-Coder 7B for the coding slot" }),
+    );
+    expect(api.downloadModels).toHaveBeenCalledWith(["coder"]);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Remove Qwen2.5-Coder 7B from the coding slot" }),
+    );
+    expect(api.removeLibraryModel).toHaveBeenCalledWith("coder");
+  });
+
+  it("says when no coding model runs well here, and why the switch failed", async () => {
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        coding: { on: true, row: null, size: null, note: "No coding model runs well on this PC." },
+      }),
+    );
+    api.setLocalCoding.mockRejectedValue(new Error("Could not save the setting."));
+    render(<ModelLibrary />);
+    expect(await screen.findByText("No coding model runs well on this PC.")).toBeInTheDocument();
+    const toggle = screen.getByRole("switch");
+    await userEvent.click(toggle);
+    expect(await screen.findByText("Could not save the setting.")).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-checked", "true");
   });
 
   it("downloads the lineup it described and shows progress until the queue ends", async () => {

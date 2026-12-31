@@ -3,6 +3,8 @@
 //! the AI's over it, and the person's over both. What the person set stays
 //! until they say otherwise, and undoing it uncovers what lies below.
 
+mod memory;
+pub use memory::{calibrated_tune, Recall};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -15,11 +17,11 @@ use super::learned;
 use super::model_analysis::{analyze_with, layer1_clearance_mm, AnalysisSource, ModelAnalysis};
 use super::plate::PlateMatrix;
 use super::profiles::{
-    Capabilities, Overrides, ProfileRegistry, Purpose, ResolvedProfiles, SettingGroup, SettingKey,
-    SettingValue, Tuning, WasteReduction, SETTINGS,
+    engine_keys, Capabilities, EngineTarget, Overrides, ProfileRegistry, Purpose, ResolvedProfiles,
+    SettingGroup, SettingKey, SettingValue, Tuning, WasteReduction, SETTINGS,
 };
 pub use super::recommend::Goal;
-use super::recommend::{recommend, Pick, Picks};
+use super::recommend::{recommend_with_notes, Pick, Picks};
 use super::safety::{self, FilamentFacts, Finding, Fix, Job, Rule, Severity, SIDE_SPOOL};
 use crate::print_ledger::{self, Ledger, PastPrints, SlotAt, Wanted};
 
@@ -40,6 +42,7 @@ pub struct SessionFilament {
     /// The filament preset.
     pub name: String,
     pub pressure_advance: Option<f64>,
+    pub spool_id: Option<String>,
     /// `A1`, `Extruder 1` or [`SIDE_SPOOL`].
     pub slot: Option<String>,
     /// The material the printer reports there.
@@ -54,6 +57,10 @@ pub struct SessionFilament {
 pub struct Selection {
     pub model: Option<String>,
     pub plate: Vec<PlacedModel>,
+    /// Which plate of a multi-plate 3MF Auto-Tune measures as the top-level summary (0-based).
+    /// `None` keeps the first plate so unrelated plates are not conflated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_plate: Option<usize>,
     pub machine: String,
     /// The saved printer that will print it, when one matches.
     pub printer: Option<String>,
@@ -97,6 +104,9 @@ pub struct SettingState {
     /// The AI's value, when the person's covers it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<Pick>,
+    /// Per-filament effective values when they differ across slots.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub per_filament: Vec<Option<SettingValue>>,
 }
 
 /// The whole session, as the page and Print Lab Chat read it.
@@ -114,6 +124,10 @@ pub struct SlicerSessionState {
     pub warnings: Vec<Finding>,
     pub capabilities: Capabilities,
     pub analysis: Option<ModelAnalysis>,
+    pub recall: Recall,
+    pub pins: Vec<SettingKey>,
+    pub invalid_pins: BTreeMap<SettingKey, String>,
+    pub save_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis_error: Option<String>,
 }
@@ -181,10 +195,11 @@ pub enum RevertTo {
     Preset,
 }
 
-/// The files and bed a measurement was made of.
+/// The files, bed, and selected multi-plate index a measurement was made of.
 type ModelKey = (
     Vec<(PathBuf, Option<SystemTime>, Option<PlateMatrix>)>,
     Option<[f64; 3]>,
+    Option<usize>,
 );
 
 /// What a measurement was made of, including the clearance that classifies gaps.
@@ -197,13 +212,19 @@ pub struct Session {
     selection: Selection,
     user: BTreeMap<SettingKey, SettingValue>,
     ai: Picks,
-    /// The slicer chosen in Settings.
-    engine: Option<EngineId>,
+    /// The slicer engine and version chosen in Settings (defaults to pinned OrcaSlicer).
+    engine_target: Option<EngineTarget>,
     measured: Option<(MeasureKey, Result<ModelAnalysis, String>)>,
     /// Whether the page has picked a printer yet.
     picked: bool,
     /// How prints with each filament turned out, as of the last tune.
     past: Vec<PastPrints>,
+    skipped: Vec<String>,
+    ledger: std::sync::Arc<Ledger>,
+    ledger_error: Option<String>,
+    pins: BTreeMap<SettingKey, SettingValue>,
+    invalid: BTreeMap<SettingKey, String>,
+    save_error: Option<String>,
 }
 
 /// The most filaments one job takes.
@@ -246,6 +267,10 @@ impl Session {
 
     /// The presets and their tuning, with nothing changed over them.
     fn base(&self, registry: &ProfileRegistry) -> Result<ResolvedProfiles, String> {
+        self.resolved(registry).map(|(base, _)| base)
+    }
+
+    fn resolved(&self, registry: &ProfileRegistry) -> Result<(ResolvedProfiles, Recall), String> {
         let s = &self.selection;
         let names: Vec<&str> = s.filaments.iter().map(|f| f.name.as_str()).collect();
         let process = (!s.process.is_empty()).then_some(s.process.as_str());
@@ -256,14 +281,27 @@ impl Session {
             brim: s.brim,
             waste: s.waste,
         };
-        let advance: Vec<Option<f64>> = s.filaments.iter().map(|f| f.pressure_advance).collect();
-        base.tune(tuning, &advance)?;
+        let recall = calibrated_tune(
+            &mut base,
+            tuning,
+            self.target().engine,
+            s.printer.as_deref(),
+            &s.filaments,
+            &self.ledger,
+        )?;
         safety::correct_presets(&mut base);
         base.override_settings(&s.preset_settings)?;
-        Ok(base)
+        Ok((base, recall))
     }
 
     /// The presets with every layer over them, as they would slice.
+    pub fn orientation_profiles(
+        &self,
+        registry: &ProfileRegistry,
+    ) -> Result<ResolvedProfiles, String> {
+        self.effective(&self.base(registry)?)
+    }
+
     fn effective(&self, base: &ResolvedProfiles) -> Result<ResolvedProfiles, String> {
         let mut chosen: BTreeMap<SettingKey, SettingValue> = self
             .ai
@@ -272,16 +310,29 @@ impl Session {
             .collect();
         chosen.extend(self.user.iter().map(|(k, v)| (*k, v.clone())));
         // The printer skips calibration for a file with a measured value.
-        let filaments = &self.selection.filaments;
-        if filaments.iter().any(|f| f.pressure_advance.is_some()) {
+        if (0..base.filaments.len()).any(|index| base.measured_pa(index)) {
             chosen.remove(&SettingKey::Calibration);
         }
         let mut profiles = base.clone();
-        apply(&mut profiles, &Overrides(chosen))?;
+        apply_for_target(&mut profiles, self.target(), &Overrides(chosen))?;
         if self.analysis().is_some_and(|a| a.joints.articulated) {
             profiles.keep_moving_gaps_open(self.user.contains_key(&SettingKey::BrimType));
         }
         Ok(profiles)
+    }
+
+    /// Active engine and version target (defaults to pinned OrcaSlicer).
+    pub fn target(&self) -> EngineTarget {
+        self.engine_target
+            .unwrap_or_else(|| EngineTarget::pinned(EngineId::OrcaSlicer))
+    }
+
+    /// Pin this session to a specific engine and version target.
+    pub fn set_engine_target(&mut self, target: EngineTarget) {
+        self.engine_target = Some(target);
+        self.ai.retain(|key, pick| {
+            engine_keys::engine_takes_target(target, *key, &pick.value).is_ok()
+        });
     }
 
     fn facts(&self) -> Vec<FilamentFacts> {
@@ -297,7 +348,13 @@ impl Session {
 
     /// Look up how prints with these filaments turned out, for the next tune.
     pub fn remember(&mut self, registry: &ProfileRegistry, ledger: &Ledger) {
+        self.ledger = std::sync::Arc::new(ledger.clone());
+        self.refresh_past(registry);
+    }
+
+    fn refresh_past(&mut self, registry: &ProfileRegistry) {
         let s = &self.selection;
+        let ledger = &self.ledger;
         let past = |f: &SessionFilament| {
             let slot = f.slot.as_deref().and_then(|s| safety::cfs_slot(s, true));
             let loaded = f.loaded.as_deref().filter(|m| !m.trim().is_empty());
@@ -324,7 +381,7 @@ impl Session {
         while self.selection.filaments.len() < wanted.min(MAX_FILAMENTS) {
             self.selection.filaments.push(SessionFilament {
                 name: last.name.clone(),
-                pressure_advance: last.pressure_advance,
+                pressure_advance: None,
                 ..SessionFilament::default()
             });
         }
@@ -346,8 +403,8 @@ impl Session {
     }
 
     /// Take over what is picked on the page. The AI's values were for the job
-    /// as it was, so a new model, printer or material drops them. The
-    /// person's stay, unless the new printer can't take one; those are named.
+    /// as it was, so a new model, rotation/scale, printer or material drops them.
+    /// The person's stay, unless the new printer can't take one; those are named.
     pub fn select(
         &mut self,
         registry: &ProfileRegistry,
@@ -361,28 +418,62 @@ impl Session {
                 next.filaments.extend(more);
             }
         }
+        // Compare materials and model geometry, not full filament records, so
+        // CFS slot/color/loaded sync does not wipe ColorChanges and other AI picks.
         let materials = |s: &Selection| -> Vec<Option<String>> {
             s.filaments
                 .iter()
                 .map(|f| registry.material(&f.name).map(Into::into))
                 .collect()
         };
-        let models = |s: &Selection| -> Vec<String> {
+        let models = |s: &Selection| -> Vec<(String, Option<PlateMatrix>)> {
             if s.plate.is_empty() {
-                s.model.iter().cloned().collect()
+                s.model.iter().map(|m| (m.clone(), None)).collect()
             } else {
-                s.plate.iter().map(|p| p.model.clone()).collect()
+                s.plate
+                    .iter()
+                    .map(|p| (p.model.clone(), Some(p.matrix)))
+                    .collect()
             }
         };
         let before = &self.selection;
-        let same_job = before.machine == next.machine
+        let same_geometry = before.machine == next.machine
             && models(before) == models(&next)
+            && before
+                .plate
+                .iter()
+                .map(|p| p.matrix)
+                .eq(next.plate.iter().map(|p| p.matrix))
+            && before.selected_plate == next.selected_plate;
+        let same_job = same_geometry
+            && before.printer == next.printer
             && materials(before) == materials(&next);
         let mut changed = self.clone();
         changed.selection = next;
         changed.picked = true;
+        if self.scope() != changed.scope() {
+            for key in self.pins.keys() {
+                changed.user.remove(key);
+            }
+            changed.pins = changed
+                .scope()
+                .map(|(model, printer)| changed.ledger.pins(&model, &printer))
+                .unwrap_or_default();
+            changed.save_error = None;
+        }
         if !same_job {
             changed.ai.clear();
+            changed.skipped.clear();
+            changed.past.clear();
+            if before.plate != changed.selection.plate
+                || before.model != changed.selection.model
+                || before.machine != changed.selection.machine
+            {
+                changed.measured = None;
+            }
+        }
+        if !same_geometry {
+            changed.measured = None;
         }
         let base = changed.base(registry)?;
         let mut dropped = Vec::new();
@@ -398,6 +489,10 @@ impl Session {
             .retain(|key, pick| base.check_setting(*key, &pick.value).is_ok());
         let has_cfs = registry.capabilities(&changed.selection.machine)?.has_cfs;
         changed.keep_soft_filaments_out(registry, has_cfs);
+        changed.invalid.clear();
+        if !changed.pins.is_empty() {
+            changed.restore(registry)?;
+        }
         *self = changed;
         Ok(dropped)
     }
@@ -421,15 +516,14 @@ impl Session {
 
     /// Settings the chosen slicer doesn't get from Print Lab.
     fn check_engine(&self, key: SettingKey, value: &SettingValue) -> Result<(), String> {
-        self.engine
-            .map_or(Ok(()), |engine| engine_takes(engine, key, value))
+        self.engine_target.map_or(Ok(()), |target| {
+            engine_keys::engine_takes_target(target, key, value)
+        })
     }
 
     /// Tune for this slicer from now on. What the AI set and it can't take goes.
     fn use_engine(&mut self, engine: EngineId) {
-        self.engine = Some(engine);
-        self.ai
-            .retain(|key, pick| engine_takes(engine, *key, &pick.value).is_ok());
+        self.set_engine_target(EngineTarget::pinned(engine));
     }
 
     /// The model picked in Print Lab while the Slicer tab is closed. The tab
@@ -495,6 +589,7 @@ impl Session {
         registry: &ProfileRegistry,
         request: TuneRequest,
     ) -> Result<TuneReply, String> {
+        let target = self.target();
         let before = self.effective(&self.base(registry)?)?;
         let mut next = self.clone();
         for setting in &request.settings {
@@ -515,8 +610,24 @@ impl Session {
             reply.learned = learned::notes(next.past.iter());
             // Where the colors go is the design, which no goal changes.
             let bands = next.ai.remove_entry(&SettingKey::ColorChanges);
-            next.ai = recommend(request.goal.unwrap_or_default(), &job);
+            let rec = recommend_with_notes(request.goal.unwrap_or_default(), &job);
+            next.ai = rec.picks;
+            for note in rec.learned_notes {
+                if !reply.learned.contains(&note) {
+                    reply.learned.push(note);
+                }
+            }
+            for note in rec.adjusted {
+                if !reply.adjusted.contains(&note) {
+                    reply.adjusted.push(note);
+                }
+            }
             next.ai.extend(bands);
+            next.skipped = next
+                .ai
+                .iter()
+                .filter_map(|(key, pick)| self.check_engine(*key, &pick.value).err())
+                .collect();
             next.ai
                 .retain(|key, pick| self.check_engine(*key, &pick.value).is_ok());
         }
@@ -526,7 +637,21 @@ impl Session {
                 return Err(format!("Say why {} should change.", key.label()));
             }
             base.check_setting(key, &value)?;
-            self.check_engine(key, &value)?;
+            if let Err(reason) = self.check_engine(key, &value) {
+                if !reply.adjusted.contains(&reason) {
+                    reply.adjusted.push(reason);
+                }
+                continue;
+            }
+            if key == SettingKey::Calibration
+                && !value.is_on()
+                && base.self_test() == crate::creality::SelfTest::On
+            {
+                reply
+                    .adjusted
+                    .push("Printer calibration stays on unless you turn it off.".into());
+                continue;
+            }
             next.ai.insert(
                 key,
                 Pick {
@@ -536,8 +661,11 @@ impl Session {
             );
         }
         for key in &request.change_pinned {
-            next.user.remove(key);
+            if !next.pins.contains_key(key) {
+                next.user.remove(key);
+            }
         }
+        let mut removed_by_cover: BTreeMap<SettingKey, String> = BTreeMap::new();
         // A fix can call for another, such as an interface for new supports.
         for _ in 0..4 {
             let found = next.check(registry, &base)?;
@@ -563,11 +691,24 @@ impl Session {
                 if refused && !reply.adjusted.contains(&finding.message) {
                     reply.adjusted.push(finding.message.clone());
                 }
-                cover(&mut ai, fix, &finding.message);
+                cover(&mut ai, fix, &finding.message, &mut removed_by_cover);
             }
             next.ai = ai;
-            next.ai
-                .retain(|key, pick| self.check_engine(*key, &pick.value).is_ok());
+            next.ai.retain(|key, pick| {
+                match engine_keys::engine_takes_target(target, *key, &pick.value) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        if !reply.adjusted.contains(&reason) {
+                            reply.adjusted.push(reason);
+                        }
+                        false
+                    }
+                }
+            });
+        }
+        let order = next.effective(&base)?.setting(SettingKey::WallOrder);
+        if order.as_ref().and_then(SettingValue::choice) != Some("innerOuter") {
+            next.ai.remove(&SettingKey::PreciseOuterWall);
         }
         let after = next.effective(&base)?;
         reply.warnings = next.check(registry, &base)?;
@@ -582,7 +723,10 @@ impl Session {
                 }),
                 Some(_) => {}
                 None => {
-                    let (from, to) = (before.setting(*key), after.setting(*key));
+                    let (from, to) = (
+                        before.setting_for(target, *key),
+                        after.setting_for(target, *key),
+                    );
                     if from != to {
                         reply.applied.push(Change {
                             key: *key,
@@ -592,6 +736,23 @@ impl Session {
                             why: pick.why.clone(),
                         });
                     }
+                }
+            }
+        }
+        for (key, why) in removed_by_cover {
+            if !next.ai.contains_key(&key) && !next.user.contains_key(&key) {
+                let (from, to) = (
+                    before.setting_for(target, key),
+                    after.setting_for(target, key),
+                );
+                if from != to {
+                    reply.applied.push(Change {
+                        key,
+                        label: key.label(),
+                        from,
+                        to,
+                        why,
+                    });
                 }
             }
         }
@@ -672,6 +833,7 @@ impl Session {
             .filter(|f| f.rule == rule)
             .filter_map(|f| Some((f.message, f.fix?)))
             .collect();
+        let mut ignored = BTreeMap::new();
         // Clicked twice, there is nothing left to put right.
         for (why, fix) in fixes {
             for (key, value) in &fix.settings {
@@ -680,7 +842,7 @@ impl Session {
                 }
             }
             self.user.retain(|key, _| !fix.settings.contains_key(key));
-            cover(&mut self.ai, &fix, &why);
+            cover(&mut self.ai, &fix, &why, &mut ignored);
             for n in fix.side_spool {
                 if let Some(filament) = self.selection.filaments.get_mut(n) {
                     filament.slot = Some(SIDE_SPOOL.into());
@@ -701,8 +863,16 @@ impl Session {
     }
 
     pub fn state(&self, registry: &ProfileRegistry) -> Result<SlicerSessionState, String> {
-        let base = self.base(registry)?;
+        let target = self.target();
+        let (base, mut recall) = self.resolved(registry)?;
+        recall.skipped.extend(self.skipped.clone());
+        if let Some(why) = &self.ledger_error {
+            recall
+                .skipped
+                .push(format!("{why} Saved measurements are unavailable."));
+        }
         let now = self.effective(&base)?;
+        let count = now.filament_count();
         let settings = SETTINGS
             .iter()
             .map(|spec| {
@@ -712,22 +882,40 @@ impl Session {
                     (None, Some(_)) => Source::Ai,
                     (None, None) => Source::Preset,
                 };
+                let per_filament = if count > 1 && spec.key == SettingKey::ScarfSeam {
+                    let vals: Vec<Option<SettingValue>> = (0..count)
+                        .map(|n| now.filament_setting_for(target, spec.key, n))
+                        .collect();
+                    let differs = vals.iter().skip(1).any(|v| v != &vals[0]);
+                    if differs {
+                        vals
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
                 SettingState {
                     key: spec.key,
                     label: spec.label,
                     group: spec.group,
-                    value: user.cloned().or_else(|| now.setting(spec.key)),
+                    value: user.cloned().or_else(|| now.setting_for(target, spec.key)),
                     source,
                     why: ai.filter(|_| source == Source::Ai).map(|p| p.why.clone()),
                     preset: (source != Source::Preset)
-                        .then(|| base.setting(spec.key))
+                        .then(|| base.setting_for(target, spec.key))
                         .flatten(),
                     recommended: user.and(ai).cloned(),
+                    per_filament,
                 }
             })
             .collect();
         Ok(SlicerSessionState {
             revision: self.revision,
+            pins: self.pins.keys().copied().collect(),
+            invalid_pins: self.invalid.clone(),
+            save_error: self.save_error.clone(),
+            recall,
             active_tab: self.active_tab.clone(),
             selection: self.selection.clone(),
             settings,
@@ -785,27 +973,18 @@ impl Session {
             .map(|s| (s.path.clone(), saved(&s.path), s.transform))
             .collect();
         let bed = registry.build_volume(&s.machine).map(|v| v.size);
-        Ok((sources, (files, bed)))
+        Ok((sources, (files, bed, s.selected_plate)))
     }
 
     #[cfg(test)]
     pub(crate) fn see_shape(&mut self, analysis: ModelAnalysis) {
-        self.measured = Some((((Vec::new(), None), 0), Ok(analysis)));
+        self.measured = Some((((Vec::new(), None, None), 0), Ok(analysis)));
     }
 }
 
-/// Whether a slicer gets a setting from Print Lab at all. PrusaSlicer and
-/// CuraEngine take the common ones only.
+/// Whether a slicer gets a setting from Print Lab at all, routed through `engine_keys`.
 pub fn engine_takes(id: EngineId, key: SettingKey, value: &SettingValue) -> Result<(), String> {
-    let simple = matches!(id, EngineId::PrusaSlicer | EngineId::CuraEngine);
-    if simple && !key.carried_by_every_engine(value) {
-        return Err(format!(
-            "{} doesn't take {} from Print Lab. Choose OrcaSlicer, Creality Print or Bambu Studio in Settings to use it.",
-            engines::engine(id).name,
-            key.label()
-        ));
-    }
-    Ok(())
+    engine_keys::engine_takes_target(EngineTarget::pinned(id), key, value)
 }
 
 /// The box and slot a label like `A1` stands for.
@@ -819,10 +998,28 @@ fn slot_at(label: &str) -> Option<SlotAt> {
     })
 }
 
-/// Apply chosen settings, holding soft filaments of a mixed job to their own
-/// flow: the number was meant for the others.
+/// Apply chosen settings for the pinned OrcaSlicer target, holding soft filaments
+/// of a mixed job to their own flow.
 pub fn apply(profiles: &mut ResolvedProfiles, chosen: &Overrides) -> Result<(), String> {
-    profiles.override_settings(chosen)?;
+    apply_for_target(profiles, EngineTarget::pinned(EngineId::OrcaSlicer), chosen)
+}
+
+/// Apply chosen settings for an engine's pinned version.
+pub fn apply_for_engine(
+    profiles: &mut ResolvedProfiles,
+    engine: EngineId,
+    chosen: &Overrides,
+) -> Result<(), String> {
+    apply_for_target(profiles, EngineTarget::pinned(engine), chosen)
+}
+
+/// Apply chosen settings for a specific engine and version target.
+pub fn apply_for_target(
+    profiles: &mut ResolvedProfiles,
+    target: EngineTarget,
+    chosen: &Overrides,
+) -> Result<(), String> {
+    profiles.override_settings_for(target, chosen)?;
     let materials = profiles.materials();
     if materials.iter().any(|m| !safety::is_soft(m)) {
         safety::cap_soft_flow(profiles);
@@ -830,20 +1027,59 @@ pub fn apply(profiles: &mut ResolvedProfiles, chosen: &Overrides) -> Result<(), 
     Ok(())
 }
 
-/// Put a fix into the AI's layer.
-fn cover(ai: &mut Picks, fix: &Fix, why: &str) {
+/// Put a fix into the AI's layer, recording any key removed from `ai` so `TuneReply.applied`
+/// reports it.
+fn cover(ai: &mut Picks, fix: &Fix, why: &str, removed: &mut BTreeMap<SettingKey, String>) {
     for (key, value) in &fix.settings {
         match value {
-            Some(value) => ai.insert(
-                *key,
-                Pick {
-                    value: value.clone(),
-                    why: why.into(),
-                },
-            ),
-            None => ai.remove(key),
+            Some(value) => {
+                ai.insert(
+                    *key,
+                    Pick {
+                        value: value.clone(),
+                        why: why.into(),
+                    },
+                );
+            }
+            None => {
+                if ai.remove(key).is_some() {
+                    removed.insert(*key, why.into());
+                }
+            }
         };
     }
+}
+
+/// Cached geometry analysis from the live session when the machine, model, and plate match.
+pub fn cached_analysis(
+    config_dir: &Path,
+    machine: &str,
+    model: &str,
+    plate: &[PlacedModel],
+) -> Option<ModelAnalysis> {
+    let models = |sel: &Selection| -> Vec<(String, Option<PlateMatrix>)> {
+        if sel.plate.is_empty() {
+            sel.model.iter().map(|m| (m.clone(), None)).collect()
+        } else {
+            sel.plate
+                .iter()
+                .map(|p| (p.model.clone(), Some(p.matrix)))
+                .collect()
+        }
+    };
+    let req_models: Vec<(String, Option<PlateMatrix>)> = if plate.is_empty() {
+        vec![(model.to_string(), None)]
+    } else {
+        plate
+            .iter()
+            .map(|p| (p.model.clone(), Some(p.matrix)))
+            .collect()
+    };
+    sessions()
+        .as_ref()
+        .and_then(|all| all.get(config_dir))
+        .filter(|s| s.selection.machine == machine && models(&s.selection) == req_models)
+        .and_then(|s| s.analysis().cloned())
 }
 
 type Observer = Box<dyn Fn(&SlicerSessionState) + Send + Sync>;
@@ -887,7 +1123,16 @@ pub fn with<T>(
         }
     };
     session.use_engine(engine);
+    let ledger = print_ledger::load(config_dir);
+    session.ledger_error = ledger.as_ref().err().cloned();
+    session.ledger = std::sync::Arc::new(ledger.unwrap_or_default());
+    if !session.pins.is_empty() {
+        session.restore(&registry)?;
+    }
     let done = change(&mut session, &registry)?;
+    if !session.pins.is_empty() {
+        session.restore(&registry)?;
+    }
     let mut state = session.state(&registry)?;
     let before = old.and_then(|old| old.state(&registry).ok());
     let changed = before.as_ref() != Some(&state);
@@ -911,11 +1156,10 @@ pub fn tune(
     config_dir: &Path,
     request: TuneRequest,
 ) -> Result<(TuneReply, SlicerSessionState), String> {
-    let ledger = print_ledger::load(config_dir);
     with(config_dir, |session, registry| {
-        session.remember(registry, ledger.as_ref().unwrap_or(&Ledger::default()));
+        session.refresh_past(registry);
         let mut reply = session.tune(registry, request)?;
-        if let Err(why) = &ledger {
+        if let Some(why) = &session.ledger_error {
             reply
                 .adjusted
                 .push(format!("{why} Past prints weren't considered."));
@@ -953,7 +1197,8 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let result = (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance));
+    let result =
+        (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance, key.0 .2));
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
         let same_files = session.to_measure(registry, find)?.1 == base_key;

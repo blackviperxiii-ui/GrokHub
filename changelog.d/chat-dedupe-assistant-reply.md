@@ -1,0 +1,1 @@
+- Chat: a repeated assistant reply folds to one copy, and Done replaces the live text with the canonical reply.

@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nyx_core::local_facts::ToolStanding;
 use nyx_core::local_setup::{self, LocalModel};
 use nyx_core::local_skills::{self, TaskKind};
 
@@ -166,9 +167,11 @@ pub fn non_coding_only() -> bool {
 }
 
 /// Whether a chat's load must stay off coding models: the router didn't pick
-/// one for this turn, and a general chat model is installed to run instead.
+/// one for this turn, none is pinned, and a general chat model is installed to
+/// run instead.
 pub(super) fn chat_avoids_coders(config_dir: &Path, requested: &str) -> bool {
     !super::local::is_coding_local_id(requested)
+        && !super::local_sidecar::home_forced(config_dir)
         && (super::local_sidecar::on_disk(config_dir)
             .iter()
             .any(|(m, _)| local_setup::use_case(m.id) != local_setup::UseCase::Coding)
@@ -494,6 +497,9 @@ pub struct Now<'a> {
     /// The hardware tier's model ([`super::hardware_profiler`]): automatic
     /// step-ups go no bigger than it.
     pub tier_model: Option<&'static LocalModel>,
+    /// The installed llama.cpp build, for the tool-call bugs it still has
+    /// ([`tool_standing`]). `None` when unknown: every open bug counts.
+    pub engine_build: Option<u32>,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -627,11 +633,13 @@ pub fn plan(n: Now<'_>) -> Plan {
     let leaving_light = why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
         && n.start.is_some_and(|s| s.tier > Tier::Light);
+    let leaving_held = leaves_held(&n, running, &target);
     let immediate_swap = asked
         || adult_boundary
         || n.explicit_pick
         || running_forbidden
         || leaving_light
+        || leaving_held
         || forced_mismatch;
     let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
         replies_in_flight(&n)
@@ -681,6 +689,10 @@ fn stays_big(
     target_why: Option<StandIn>,
 ) -> bool {
     if n.chat.is_some() || n.explicit_pick || target_why.is_some() || n.scale.gaming {
+        return false;
+    }
+    let standing = |p| catalog_for(p).map(|m| tool_standing(n, m));
+    if standing(running) < standing(n.home) {
         return false;
     }
     if let Some(StandIn::BestFor(prev)) = why {
@@ -902,6 +914,16 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         return gaming_below_unrefused(home, n.on_disk, n.refused)
             .map_or((home_path, None), |p| (p, Some(StandIn::Gaming)));
     }
+    // From here a code task only moves to models whose tool calls hold up;
+    // the step-down for a pick that doesn't fit may still use any of them.
+    let everything = n.on_disk;
+    let kept = code_candidates(n, home);
+    let narrowed = Now {
+        on_disk: kept.as_deref().unwrap_or(everything),
+        ..*n
+    };
+    let n = &narrowed;
+    let smallest = || smallest_below(home, n.on_disk, n.refused);
     // Stopping what runs frees its drafter too, when it loaded one.
     let resident = n
         .loaded
@@ -959,13 +981,12 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             if heavy_no_downgrade() {
                 return (home_path, Some(StandIn::Tight));
             }
-            let fitting = n
-                .on_disk
+            let fitting = everything
                 .iter()
                 .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(m, &room, resident, 0))
                 .filter(|(m, _)| !slow || !slow_split(m, &room, resident))
-                .max_by_key(|(m, _)| m.run_mb);
+                .max_by_key(|(m, _)| (tool_standing(n, m), m.run_mb));
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
             }
@@ -1007,7 +1028,10 @@ fn start_light(
     let start = n.start.filter(|s| s.tier == Tier::Light)?;
     if let Some((running, _)) = n.loaded {
         let lighter_warm = catalog_for(running).is_some_and(|m| {
-            m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(&running.to_path_buf())
+            m.run_mb < home.run_mb
+                && coding_ok(m)
+                && !n.refused.contains(&running.to_path_buf())
+                && tool_standing(n, m) >= tool_standing(n, home)
         });
         if lighter_warm {
             return Some(running.to_path_buf());
@@ -1236,6 +1260,33 @@ pub fn ask_outcome(n: &Now<'_>) -> Option<AskOutcome> {
     }
 }
 
+/// How far `m`'s tool calls can be trusted for this request on this engine
+/// (`nyx_core::local_facts`). Only code tasks lean on them, so any other
+/// task sees every model as clear.
+fn tool_standing(n: &Now<'_>, m: &LocalModel) -> ToolStanding {
+    if n.task != Some(TaskKind::Code) {
+        return ToolStanding::Clear;
+    }
+    local_setup::facts(m.id).map_or(ToolStanding::Clear, |f| f.tool_standing(n.engine_build))
+}
+
+/// The models a code task may move to from `home`: never one whose tool calls
+/// are held, nor one that stands below `home`.
+fn code_candidates(n: &Now<'_>, home: &LocalModel) -> Option<Vec<(&'static LocalModel, PathBuf)>> {
+    let floor = tool_standing(n, home).max(ToolStanding::NotDefault);
+    let ok = |m: &LocalModel| tool_standing(n, m) >= floor;
+    if n.on_disk.iter().all(|(m, _)| ok(m)) {
+        return None;
+    }
+    Some(n.on_disk.iter().filter(|(m, _)| ok(m)).cloned().collect())
+}
+
+/// What runs has held tool calls and a code task can leave it for `target`.
+fn leaves_held(n: &Now<'_>, running: &Path, target: &Path) -> bool {
+    let standing = |p| catalog_for(p).map(|m| tool_standing(n, m));
+    standing(running) == Some(ToolStanding::Held) && standing(target) > standing(running)
+}
+
 /// `m`'s score for `kind`, less what the router learned about its misses.
 fn task_score(n: &Now<'_>, m: &LocalModel, kind: TaskKind) -> u8 {
     local_skills::skill(m, kind).saturating_sub(n.marks.penalty(m.id, kind))
@@ -1268,6 +1319,10 @@ fn may_run(
 /// [`BEST_MARGIN`]. Everyday chat stays on the pick. What runs stays when
 /// it is within the margin of the best, so a run of similar asks doesn't
 /// reload.
+///
+/// A code task moves without the margin off a pick whose tool calls have an
+/// engine bug: off a held one to any model, off one that is only not the
+/// default to a model that codes at least as well.
 fn best_for(
     n: &Now<'_>,
     home: &LocalModel,
@@ -1279,14 +1334,27 @@ fn best_for(
     }
     let room = n.scale.room.as_ref();
     let home_score = task_score(n, home, kind);
+    let home_standing = tool_standing(n, home);
+    let steps_up = |m: &LocalModel| {
+        tool_standing(n, m) > home_standing
+            && (home_standing == ToolStanding::Held || task_score(n, m, kind) >= home_score)
+    };
     let (best, best_path) = n
         .on_disk
         .iter()
         .filter(|(m, p)| m.id != home.id && coding_ok(m) && !n.refused.contains(p))
         .filter(|(m, _)| may_run(n, home, m, room, resident))
         .max_by(|(a, _), (b, _)| {
-            task_score(n, a, kind)
-                .cmp(&task_score(n, b, kind))
+            steps_up(a)
+                .cmp(&steps_up(b))
+                .then_with(|| {
+                    if steps_up(a) {
+                        tool_standing(n, a).cmp(&tool_standing(n, b))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(task_score(n, a, kind).cmp(&task_score(n, b, kind)))
                 // On a tie, the lighter one: it loads and runs faster.
                 .then(b.run_mb.cmp(&a.run_mb))
         })?;
@@ -1295,13 +1363,15 @@ fn best_for(
         .loaded
         .is_some_and(|(running, _)| running != best_path.as_path());
     let wait = if swap { load_points(n, best) } else { 0 };
-    if best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
+    if !steps_up(best) && best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
         return None;
     }
     if let Some((running, why)) = n.loaded {
         if matches!(why, None | Some(StandIn::BestFor(_))) {
             if let Some(r) = catalog_for(running) {
-                if task_score(n, r, kind).saturating_add(BEST_MARGIN) > best_score {
+                if tool_standing(n, r) >= tool_standing(n, best)
+                    && task_score(n, r, kind).saturating_add(BEST_MARGIN) > best_score
+                {
                     let why = (r.id != home.id).then_some(StandIn::BestFor(kind));
                     return Some((running.to_path_buf(), why));
                 }

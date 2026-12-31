@@ -34,6 +34,8 @@ pub mod chat_review;
 pub mod chat_tabs;
 pub mod chat_trials;
 pub mod chat_zoom;
+#[cfg(desktop)]
+pub(crate) mod chime;
 pub mod chips;
 pub mod claude_chat;
 mod clipboard;
@@ -152,6 +154,8 @@ mod priority_tier;
 mod profile;
 mod prompt_tidy;
 mod route_mode;
+#[cfg(desktop)]
+mod situational;
 pub use nyx_agent::xai_keychain as oauth;
 pub mod cfs_tray;
 pub mod chatgpt_sign_in;
@@ -159,6 +163,7 @@ mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
 pub mod github;
+pub mod github_readiness;
 pub mod home_assistant;
 pub mod home_matter;
 pub mod hook_command;
@@ -260,7 +265,7 @@ use std::time::Duration;
 use nyx_agent::{AuthKind, ServiceTier, XaiClient};
 use nyx_core::review_pass::SuggestedTile;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use settings::ShellSettings;
 #[cfg(desktop)]
@@ -334,6 +339,10 @@ pub struct SettingsView {
     pub summon_hotkey: bool,
     /// Settings → General → notifications while the window is in the background.
     pub notifications: bool,
+    /// Settings → General → a failing print alerts in quiet hours and mid-game.
+    pub print_critical_alerts: bool,
+    /// Settings → General → Print Lab alerts play a chime.
+    pub alert_chime: bool,
     /// Settings → Appearance → Objectives beside chat: Chat draws the
     /// objective and recent chats on its left and a PC snapshot on its right.
     pub chat_objectives: bool,
@@ -358,11 +367,47 @@ pub struct SettingsView {
     pub prefix_cache_warning: Option<String>,
 }
 
+/// Identity for one chat event. Older pages ignore unknown fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ChatEvent<'a> {
+pub(crate) struct ChatEvent<'a> {
     conversation_id: &'a str,
     event: &'a agent::UiEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<EventMeta>,
+}
+
+impl<'a> ChatEvent<'a> {
+    pub(crate) fn new(conversation_id: &'a str, event: &'a agent::UiEvent) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: None,
+        }
+    }
+
+    fn with_meta(conversation_id: &'a str, event: &'a agent::UiEvent, meta: EventMeta) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: Some(meta),
+        }
+    }
 }
 
 fn view(settings: &ShellSettings) -> SettingsView {
@@ -396,6 +441,8 @@ fn view(settings: &ShellSettings) -> SettingsView {
         version: shell_update::version(),
         summon_hotkey: settings.summon_hotkey,
         notifications: settings.notifications,
+        print_critical_alerts: settings.print_critical_alerts,
+        alert_chime: settings.alert_chime,
         chat_objectives: settings.chat_objectives,
         dock_panels: settings.dock_panels,
         dock_layout: settings.dock_layout.clone(),
@@ -1330,6 +1377,8 @@ fn maybe_handle_bench_turn_to_disk(
     Ok(Some(outcome.message))
 }
 
+/// `plan_origin` / `plan_trigger` come from the UI (`user` or `nyx`). Missing
+/// origin → user for composer sends (attachment-only / voice still count as user).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn send_chat(
@@ -1343,11 +1392,19 @@ async fn send_chat(
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     print_lab_view: Option<print_lab::context::ContextRequest>,
+    plan_origin: Option<String>,
+    plan_trigger: Option<String>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
     #[cfg(desktop)]
-    night::note_send(&state.config_dir, nyx_core::now_ms());
+    let now = nyx_core::now_ms();
+    night::note_send(&state.config_dir, now);
+    // A user send ends Halt's hold; clear the learning latch once night says so.
+    #[cfg(desktop)]
+    if !night::halted(&state.config_dir, now) {
+        situational::note_halt_cleared();
+    }
     // How long the composer's chip row stood before this message; off the
     // send's path.
     let timing = app.clone();
@@ -1400,6 +1457,7 @@ async fn send_chat(
     if let Some(ref reply) = reply_to {
         text = format!("{}{text}", nyx_core::chat_meta::format_reply_context(reply));
     }
+    let plan = plan_ctx_from_wire(plan_origin.as_deref(), plan_trigger.as_deref());
     let turn = Turn {
         text,
         typed,
@@ -1407,8 +1465,38 @@ async fn send_chat(
         attachments: attachments.unwrap_or_default(),
         clock,
         print_lab_view,
+        plan,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
+}
+
+fn plan_ctx_from_wire(origin: Option<&str>, trigger: Option<&str>) -> nyx_agent::PlanRunCtx {
+    use nyx_core::wire::PlanTrigger;
+    let trigger = match trigger.unwrap_or("") {
+        "voice" => Some(PlanTrigger::Voice),
+        "remote_user" => Some(PlanTrigger::RemoteUser),
+        "background" => Some(PlanTrigger::Background),
+        "proactive" => Some(PlanTrigger::Proactive),
+        "routine" => Some(PlanTrigger::Routine),
+        "follow_up" => Some(PlanTrigger::FollowUp),
+        "helper" => Some(PlanTrigger::Helper),
+        "workflow" => Some(PlanTrigger::Workflow),
+        "migration" => Some(PlanTrigger::Migration),
+        "composer" | "" => Some(PlanTrigger::Composer),
+        _ => Some(PlanTrigger::Composer),
+    };
+    match origin.unwrap_or("user") {
+        "nyx" => {
+            let mut ctx = nyx_agent::PlanRunCtx::nyx(trigger.unwrap_or(PlanTrigger::Background));
+            ctx.trigger = trigger;
+            ctx
+        }
+        _ => {
+            let mut ctx = nyx_agent::PlanRunCtx::user(trigger.unwrap_or(PlanTrigger::Composer));
+            ctx.trigger = trigger;
+            ctx
+        }
+    }
 }
 
 #[tauri::command]
@@ -1443,6 +1531,8 @@ pub(crate) struct Turn {
     pub(crate) clock: Option<automations::Clock>,
     /// The model and printer the Print Lab page showed when this was sent.
     pub(crate) print_lab_view: Option<print_lab::context::ContextRequest>,
+    /// Who started this run for Chat/Workboard plan ownership.
+    pub(crate) plan: nyx_agent::PlanRunCtx,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
@@ -1499,6 +1589,7 @@ pub(crate) async fn chat_turn(
         attachments,
         clock,
         print_lab_view,
+        plan,
     } = turn;
     turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
     let print_lab_view = print_lab_view
@@ -1524,27 +1615,24 @@ pub(crate) async fn chat_turn(
         if let Some(reply) =
             maybe_handle_bench_turn_to_disk(&state.config_dir, &conversation_id, &text, &bench_cwd)?
         {
-            let text_ev = agent::UiEvent::Text { text: reply };
+            let text_ev = agent::UiEvent::Text {
+                text: reply.clone(),
+            };
             inbox::note(&conversation_id, &text_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &text_ev,
-                },
+                ChatEvent::new(&conversation_id, &text_ev),
             );
             let stop = "end_turn".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: Some(vec![reply]),
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1592,23 +1680,18 @@ pub(crate) async fn chat_turn(
             inbox::note(&conversation_id, &confirm_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &confirm_ev,
-                },
+                ChatEvent::new(&conversation_id, &confirm_ev),
             );
             let stop = "needs_confirm".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: None,
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1700,30 +1783,53 @@ pub(crate) async fn chat_turn(
             })
         });
         let board_dir = config_dir.clone();
+        let run_id = format!("{id}-{started}");
+        let seq = std::sync::atomic::AtomicU64::new(0);
         let stop = session.prompt_with_print_lab(
             &text,
             typed,
             files,
             route,
             print_lab_view,
+            plan,
             Box::new(move |event| {
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
                 os_extras::on_chat_event(&app, &id, &event);
-                if let agent::UiEvent::Todos { todos } = &event {
+                if let agent::UiEvent::Todos { todos, plan } = &event {
                     let rows: Vec<(String, String, Option<String>)> = todos
                         .iter()
                         .map(|t| (t.content.clone(), t.status.clone(), t.how.clone()))
                         .collect();
-                    let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                    if plan.origin.hide_from_chat() {
+                        let _ = workboard::upsert_run_plan(&board_dir, plan, &rows);
+                    } else {
+                        let _ = workboard::sync_session_todos(&board_dir, &id, &rows);
+                        if let Some(card_id) = plan.board_card_id.as_deref() {
+                            let _ = workboard::sync_plan_card(&board_dir, card_id, &rows);
+                        }
+                    }
                 }
-                let _ = app.emit(
-                    CHAT_EVENT,
-                    ChatEvent {
-                        conversation_id: &id,
-                        event: &event,
-                    },
+                // Nyx-origin plan updates stay on Workboards; Chat drops them.
+                let forward = !matches!(
+                    &event,
+                    agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
                 );
+                if forward {
+                    let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = app.emit(
+                        CHAT_EVENT,
+                        ChatEvent::with_meta(
+                            &id,
+                            &event,
+                            EventMeta {
+                                run_id: Some(run_id.clone()),
+                                seq: Some(n),
+                                ..EventMeta::default()
+                            },
+                        ),
+                    );
+                }
             }),
         );
         halt_watch.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2131,7 +2237,12 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .values()
         .any(|s| s.busy());
-    chatting || !inbox::decisions(&state.config_dir).is_empty()
+    let waiting = !inbox::decisions(&state.config_dir).is_empty();
+    let busy = chatting || waiting;
+    // Shell-side busy (decision waiting) without a chat turn still holds
+    // automatic learning actions.
+    situational::note_shell_busy(waiting);
+    busy
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
@@ -2142,6 +2253,8 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
+    // Publish Halt before any decision can read a stale pre-Halt context.
+    situational::note_halt();
     let (busy, open) = halt_work(&state.config_dir, &state.chats);
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
@@ -2420,6 +2533,8 @@ pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
     drop_worker(state, conversation_id);
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
+    // Leaving Chat retires finished user plans so reopen never restores them.
+    let _ = nyx_agent::retire_finished_for_chat(conversation_id);
     if current(state).last_chat == conversation_id {
         set_last_chat(state, "");
     }
@@ -2725,7 +2840,28 @@ fn chip_row(
     let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
         let budget = crate::proactive::load_budget(dir);
         let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
-        nyx_core::anticipation::chips(
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(wb) = workboard::load(dir) {
+            for col in wb.columns {
+                if col.lane != workboard::Lane::Done {
+                    for card in col.cards {
+                        excluded.insert(nyx_core::text_quality::dedup_key(&card.title));
+                    }
+                }
+            }
+        }
+        for dec in inbox::decisions(dir) {
+            excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
+        }
+        // Surface priority: explicit chat ask > Home > chips > proactive.
+        if surface == chips::HOME {
+            for loop_ in &store.loops {
+                if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
+                    excluded.insert(nyx_core::text_quality::dedup_key(loop_.display_text()));
+                }
+            }
+        }
+        nyx_core::anticipation::chips_excluding(
             &store,
             nyx_core::anticipation::Gate {
                 quiet,
@@ -2734,6 +2870,7 @@ fn chip_row(
             },
             local.hour,
             local.now_ms,
+            &excluded,
         )
     } else {
         Vec::new()
@@ -2748,6 +2885,13 @@ fn chip_row(
         chips::HOME => game_extra.into_iter().chain(anticipate_extra).collect(),
         chips::CODE => Vec::new(),
         _ => game_extra,
+    };
+    // Only the desktop composer's row has habit chips, and each runs a skill
+    // that is still installed and on.
+    let skills = if surface == chips::COMPOSER && !remote {
+        nyx_agent::harness::weekly_review::cabin_skills(&dir.join("skills"))
+    } else {
+        Vec::new()
     };
     chips::row(
         dir,
@@ -2773,6 +2917,7 @@ fn chip_row(
             quiet_hours: quiet,
             now_ms: local.now_ms,
             extra: &extra,
+            skills: &skills,
             lane: settings.behavior.lane,
             remote,
         },
@@ -3037,11 +3182,20 @@ async fn edit_automation(
 /// The window's wall clock, so the scheduler fires jobs at local times. Only
 /// this window reports it: a paired browser may be in another time zone.
 #[tauri::command]
-fn set_scheduler_clock(clock: automations::Clock) {
+fn set_scheduler_clock(clock: automations::Clock, state: State<'_, ShellState>) {
     #[cfg(desktop)]
-    scheduler::note_ui_clock(clock, nyx_core::now_ms());
+    {
+        let now = nyx_core::now_ms();
+        scheduler::note_ui_clock(clock, now);
+        // Learning, Pulse ask-offers and the scheduler share one offset. The
+        // newest window report wins over a stale Pulse-persisted value.
+        if let Some(offset) = scheduler::utc_offset() {
+            situational::note_clock(offset);
+            let _ = pulse_feed::note_offset_min(&state.config_dir, offset);
+        }
+    }
     #[cfg(not(desktop))]
-    let _ = clock;
+    let _ = (clock, state);
 }
 
 #[tauri::command]
@@ -3069,13 +3223,14 @@ async fn run_automation(
 ) -> Result<automations::RunResult, String> {
     let result = run_automation_now(state, id.clone(), automations::RunOrigin::Window).await;
     #[cfg(desktop)]
-    if result.is_ok() {
+    {
         let name = automations::load(&app.state::<ShellState>().config_dir)
             .ok()
             .and_then(|list| list.into_iter().find(|a| a.id == id))
             .map(|a| a.name)
             .unwrap_or_default();
-        os_extras::automation_finished(&app, &name);
+        let ok = result.as_ref().is_ok_and(|run| !run.failed());
+        os_extras::automation_finished(&app, &name, ok);
     }
     #[cfg(mobile)]
     let _ = app;
@@ -3626,11 +3781,25 @@ async fn get_github(state: State<'_, ShellState>) -> Result<github::View, String
 /// Save the GitHub token to the keyring; empty removes it.
 #[tauri::command]
 async fn save_github_token(
+    app: AppHandle,
     state: State<'_, ShellState>,
     token: String,
 ) -> Result<github::View, String> {
     let dir = state.config_dir.clone();
-    off_main(move || github::save_token(&dir, &token)).await?
+    let trimmed = token.trim().to_string();
+    let view = off_main({
+        let dir = dir.clone();
+        let token = trimmed.clone();
+        move || github::save_token(&dir, &token)
+    })
+    .await??;
+    if trimmed.is_empty() {
+        github_readiness::discard();
+        let _ = app.emit(github_readiness::CHANGED_EVENT, github_readiness::get(&dir));
+    } else if view.token_set {
+        github_readiness::start_auto(app, dir);
+    }
+    Ok(view)
 }
 
 /// Who am I or List repos: one read-only call to api.github.com.
@@ -3920,6 +4089,7 @@ fn web_send(
         attachments: arg::<Option<Vec<String>>>(args, "attachments")?.unwrap_or_default(),
         clock: arg::<Option<automations::Clock>>(args, "clock")?,
         print_lab_view: arg::<Option<print_lab::context::ContextRequest>>(args, "printLabView")?,
+        plan: nyx_agent::PlanRunCtx::user(nyx_core::wire::PlanTrigger::RemoteUser),
     };
     // The same refusal as `agent::Session::prompt`, before a worker starts.
     if turn.text.trim().is_empty() && turn.attachments.is_empty() {
@@ -4660,6 +4830,9 @@ fn start_scheduler(app: &tauri::App) {
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
             let failed = fired.result.failed();
+            if fired.worth_a_notification() {
+                os_extras::automation_finished(&handle, &fired.name, !failed);
+            }
             let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
@@ -4765,6 +4938,9 @@ fn start_channel_inbox(app: AppHandle) {
                 &mut |hook, body| {
                     let fired = routine_runs::webhook(dir, hook, body, &|| scheduled_route(dir))?;
                     let _ = app.emit(scheduler::RAN_EVENT, &fired);
+                    if fired.worth_a_notification() {
+                        os_extras::automation_finished(&app, &fired.name, !fired.result.failed());
+                    }
                     Some(if fired.result.failed() {
                         Err(fired.result.error)
                     } else {
@@ -4863,7 +5039,6 @@ async fn set_automations_service(on: bool) -> Result<bool, String> {
 
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
-    os_extras::clear_unread(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -5216,6 +5391,11 @@ pub fn run() {
             }
             startup_timing::init_log(&config_dir);
             startup_timing::mark("setup_begin");
+            // Retire legacy Chat plans before the first queue/Chat load.
+            {
+                let sessions = config_dir.join("sessions");
+                let _ = nyx_agent::migrate_plan_sessions(&sessions);
+            }
             // A self-update that keeps ending early is put back to the old
             // version, which then runs instead of this one.
             #[cfg(desktop)]
@@ -5330,6 +5510,9 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            #[cfg(desktop)]
+            situational::start(config_dir.clone());
+            debug_assert!(situational::started());
             dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
@@ -5413,10 +5596,13 @@ pub fn run() {
                 });
             }
             #[cfg(desktop)]
-            hub_join::start(
-                app.state::<ShellState>().config_dir.clone(),
-                Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
-            );
+            {
+                hub_join::bind_app(app.handle().clone());
+                hub_join::start(
+                    app.state::<ShellState>().config_dir.clone(),
+                    Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
+                );
+            }
             let web = Arc::new(remote::WebAccess::default());
             app.manage(Arc::clone(&web));
             #[cfg(desktop)]
@@ -5491,7 +5677,13 @@ pub fn run() {
             );
             // Downloads tidy, model drop, backup reminders and printer alerts.
             #[cfg(desktop)]
-            pc_files_run::start(app.state::<ShellState>().config_dir.clone());
+            {
+                let alerts = app.handle().clone();
+                pc_files_run::start(
+                    app.state::<ShellState>().config_dir.clone(),
+                    move |notice| os_extras::print_notice(&alerts, notice),
+                );
+            }
             // The Workboard's local tidy, while the cabin is closed. No model.
             #[cfg(desktop)]
             workboard::start_sweeper(app.state::<ShellState>().config_dir.clone());
@@ -5596,9 +5788,6 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let WindowEvent::Focused(focused) = event {
-                if *focused {
-                    os_extras::clear_unread(window.app_handle());
-                }
                 if window.label() == "main" {
                     let state = window.state::<ShellState>();
                     let on = pc_helpers::read(&state.config_dir).focus_help;
@@ -5779,6 +5968,7 @@ pub fn run() {
             commands::chat_history::list_deleted_chats,
             commands::chat_history::chat_tab_switch,
             commands::chat_history::chat_tab_pin,
+            commands::chat_history::chat_tab_set_sync,
             commands::chat_history::chat_tab_rename,
             commands::chat_history::chat_tab_archive,
             commands::chat_history::chat_tab_unarchive,
@@ -5913,6 +6103,8 @@ pub fn run() {
             get_github,
             save_github_token,
             run_github,
+            commands::github_readiness::get_github_readiness,
+            commands::github_readiness::ensure_github_readiness,
             get_hooks,
             set_hooks_trust,
             scopes::get_scopes,
@@ -6113,6 +6305,7 @@ pub fn run() {
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
+            commands::models::set_local_coding,
             commands::models::set_local_use,
             commands::route_mode::get_route_mode,
             commands::route_mode::set_route_mode,
@@ -6135,6 +6328,10 @@ pub fn run() {
             commands::fleet::get_devices,
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
+            commands::sync_categories::get_sync_categories,
+            commands::sync_categories::set_sync_category,
+            #[cfg(desktop)]
+            commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
             commands::fleet::get_share,
             #[cfg(desktop)]
@@ -6179,12 +6376,18 @@ pub fn run() {
             fleet_service::unpair_fleet_peer,
             #[cfg(desktop)]
             fleet_service::sync_fleet_peer,
+            fleet_service::ensure_chat_attachment,
+            fleet_service::list_chat_deferred_attachments,
             #[cfg(desktop)]
             fleet_service::unpair_share_peer,
             #[cfg(desktop)]
             fleet_service::get_fleet_service,
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
+            #[cfg(desktop)]
+            fleet_service::get_sync_personal_locations,
+            #[cfg(desktop)]
+            fleet_service::set_sync_personal_locations,
             #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]
@@ -6232,6 +6435,12 @@ pub fn run() {
             os_extras::set_summon_hotkey,
             #[cfg(desktop)]
             os_extras::set_notifications,
+            #[cfg(desktop)]
+            os_extras::set_print_critical_alerts,
+            #[cfg(desktop)]
+            os_extras::set_alert_chime,
+            #[cfg(desktop)]
+            os_extras::set_tray_unread,
             commands::personalities::nyx_look,
             commands::personalities::nyx_tiles,
             #[cfg(desktop)]
@@ -6266,6 +6475,7 @@ pub fn run() {
             commands::workboard::workboard_add,
             workboard::workboard_add_from_session,
             workboard::session_toggle_todo,
+            workboard::session_mark_plan_done,
             commands::workboard::workboard_act,
             commands::workboard::workboard_say,
             commands::workboard::workboard_work,
@@ -6368,6 +6578,9 @@ pub fn run() {
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
             home_center::dismiss_home_open_loop,
+            home_center::pin_home_open_loop,
+            home_center::snooze_home_open_loop,
+            home_center::accept_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
@@ -6472,6 +6685,7 @@ pub fn run() {
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,
+            print_lab::vision::print_lab_vision_notice,
             print_lab::vision::print_lab_vision_stop,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
@@ -6509,6 +6723,9 @@ pub fn run() {
             print_lab::trash::print_lab_purge_model,
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
+            print_lab::plate::print_lab_orientation_preview,
+            print_lab::plate::print_lab_orientation_apply,
+            print_lab::plate::print_lab_orientation_cancel,
             print_lab::plate::print_lab_plate_install_slicer,
             slicer_engines::slicer_engines_list,
             slicer_engines::slicer_engines_redetect,

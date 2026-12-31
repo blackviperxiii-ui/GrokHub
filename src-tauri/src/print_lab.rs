@@ -30,6 +30,8 @@ pub(crate) mod ledger;
 pub(crate) mod library;
 #[path = "print_lab/mesh_jobs.rs"]
 mod mesh_jobs;
+#[path = "print_lab/notice.rs"]
+pub(crate) mod notice;
 #[path = "print_lab/plate.rs"]
 pub(crate) mod plate;
 #[path = "print_lab/resin.rs"]
@@ -116,6 +118,25 @@ pub struct CfsBoxView {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FansView {
+    pub part: Option<u8>,
+    pub aux: Option<u8>,
+    pub case: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlCapabilitiesView {
+    pub fan_percent: bool,
+    pub part_fan: bool,
+    pub aux_fan: bool,
+    pub case_fan: bool,
+    pub speed: bool,
+    pub flow: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryView {
@@ -141,6 +162,14 @@ pub struct TelemetryView {
     pub exclude_object: Option<ExcludeObjectView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub light: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fans: Option<FansView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_pct: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_pct: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ControlCapabilitiesView>,
     pub box_status: Option<BoxStatusView>,
     pub boxes: Vec<CfsBoxView>,
     pub sampled_at_ms: Option<u64>,
@@ -179,7 +208,7 @@ fn is_k2_plus(model: Option<&str>, name: &str) -> bool {
 
 pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
     let fleet = Fleet::load(config_dir)?;
-    let printers = fleet
+    let printers: Vec<FleetCard> = fleet
         .known(config_dir)
         .into_iter()
         .map(|(name, target)| FleetCard {
@@ -189,6 +218,12 @@ pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
             name,
         })
         .collect();
+    #[cfg(desktop)]
+    if printers.is_empty() {
+        crate::situational::note_no_printers();
+    } else {
+        crate::situational::note_printers_configured(true);
+    }
     Ok(FleetView { printers })
 }
 
@@ -284,9 +319,27 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         thumbnail,
         exclude_object,
         light,
+        fans,
+        speed_pct,
+        flow_pct,
+        capabilities,
         box_status,
         ..
     } = snap.telemetry;
+    let fans_view =
+        (fans.part.is_some() || fans.aux.is_some() || fans.case.is_some()).then_some(FansView {
+            part: fans.part,
+            aux: fans.aux,
+            case: fans.case,
+        });
+    let capabilities_view = Some(ControlCapabilitiesView {
+        fan_percent: capabilities.fan_percent,
+        part_fan: capabilities.part_fan,
+        aux_fan: capabilities.aux_fan,
+        case_fan: capabilities.case_fan,
+        speed: capabilities.speed,
+        flow: capabilities.flow,
+    });
     TelemetryView {
         name: name.to_string(),
         reachable: true,
@@ -309,6 +362,10 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         message,
         exclude_object: exclude_object_view(exclude_object),
         light: light.filter(|_| snap.fingerprint.creality_ws),
+        fans: fans_view,
+        speed_pct,
+        flow_pct,
+        capabilities: capabilities_view,
         box_status: box_status_view(box_status),
         boxes: boxes_of(snap.cfs.as_ref()),
         sampled_at_ms: now_ms(),
@@ -338,6 +395,10 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         message: None,
         exclude_object: None,
         light: None,
+        fans: None,
+        speed_pct: None,
+        flow_pct: None,
+        capabilities: None,
         box_status: None,
         boxes: Vec::new(),
         sampled_at_ms: None,
@@ -370,6 +431,8 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
             if state.busy() || state.ready() {
                 ledger::saw(config_dir, &found, &target, state.busy());
             }
+            #[cfg(desktop)]
+            crate::situational::note_print(crate::situational::print_phase_from_job(state));
             Ok(telemetry_from_snapshot(&found, snap))
         }
         Err(error) => Ok(unreachable(&found, k2_plus, error)),
@@ -1070,6 +1133,10 @@ mod tests {
                 chamber: None,
                 limits: Limits::default(),
                 light: None,
+                fans: nyx_core::creality::Fans::default(),
+                speed_pct: None,
+                flow_pct: None,
+                capabilities: nyx_core::creality::ControlCapabilities::default(),
                 message: Some("printer fault: errcode 9042, key BX9042".into()),
                 thumbnail: None,
                 nozzle_material_status: None,

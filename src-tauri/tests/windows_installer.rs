@@ -119,6 +119,16 @@ fn uninstall_hooks_wipe_app_data_only_when_not_updating() {
         "preuninstall must stop and delete the automations and fleet tasks"
     );
     assert!(
+        text.contains(r#"DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${NYX_RUN_FLEET}""#)
+            && text
+                .contains(r#"DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${NYX_RUN_AUTOMATIONS}""#),
+        "postuninstall must clear fleet and automations HKCU Run entries"
+    );
+    assert!(
+        text.contains("!define NYX_RUN_FLEET") && text.contains("!define NYX_RUN_AUTOMATIONS"),
+        "hooks must name the fleet and automations Run value defines"
+    );
+    assert!(
         text.contains("taskkill /F /IM nyx-agent.exe")
             && text.contains("taskkill /F /IM nyx-hub.exe")
             && text.contains("taskkill /F /IM grokhub-shell.exe"),

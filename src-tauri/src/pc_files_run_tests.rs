@@ -1,4 +1,5 @@
 use super::*;
+use crate::print_lab::notice::{PrintAlert, Priority};
 use nyx_core::downloads_tidy::{FileInfo, Kind};
 use nyx_core::print_alerts::{PrintState, PrinterStatus};
 use nyx_core::scheduler_lease::{write_lease, LeaseOwner, SchedulerLease};
@@ -258,6 +259,7 @@ fn status(state: PrintState) -> PrinterStatus {
         filename: Some("benchy.gcode".into()),
         message: None,
         camera_path: None,
+        cancelled: false,
     }
 }
 
@@ -290,15 +292,21 @@ fn a_print_that_finishes_posts_one_card_and_the_camera_stays_off_unless_asked() 
     let fetch = |_: &SavedPrinter| Some(status(now.get()));
     assert_eq!(
         print_tick(&c, NOW, &fetch, &snap),
-        0,
+        Vec::new(),
         "printing is not an alert"
     );
     now.set(PrintState::Complete);
-    assert_eq!(print_tick(&c, NOW + 15_000, &fetch, &snap), 1);
+    let notices = print_tick(&c, NOW + 15_000, &fetch, &snap);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, "192.168.1.50:7125:finished");
+    assert_eq!(notices[0].alert, PrintAlert::Finished);
+    assert_eq!(notices[0].priority, Priority::High);
+    assert_eq!(notices[0].printer, "voron");
+    assert_eq!(notices[0].title, "voron finished a print");
     assert_eq!(snaps.get(), 0, "no camera frame without the camera switch");
     assert_eq!(
         print_tick(&c, NOW + 30_000, &fetch, &snap),
-        0,
+        Vec::new(),
         "one alert per finish"
     );
     let cards = crate::pulse::cards(&c).unwrap();
@@ -316,7 +324,12 @@ fn a_failed_print_with_the_camera_on_carries_the_snapshot() {
     let snap = |_: &SavedPrinter| Some("http://192.168.1.50:7125/cam.jpg".to_string());
     print_tick(&c, NOW, &fetch, &snap);
     now.set(PrintState::Error);
-    assert_eq!(print_tick(&c, NOW + 15_000, &fetch, &snap), 1);
+    let notices = print_tick(&c, NOW + 15_000, &fetch, &snap);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, "192.168.1.50:7125:failed");
+    assert_eq!(notices[0].alert, PrintAlert::Failed);
+    assert_eq!(notices[0].priority, Priority::Critical);
+    assert_eq!(notices[0].title, "voron print failed");
     let cards = crate::pulse::cards(&c).unwrap();
     assert_eq!(
         cards[0].pulse.image_urls,
@@ -325,15 +338,56 @@ fn a_failed_print_with_the_camera_on_carries_the_snapshot() {
 }
 
 #[test]
+fn a_failure_still_notifies_when_pulse_refuses_its_card() {
+    let c = printer_setup("print-refused");
+    let now = Cell::new(PrintState::Printing);
+    // Pulse refuses a card that says "this job"; the alert is still real.
+    let fetch = |_: &SavedPrinter| {
+        Some(PrinterStatus {
+            filename: Some("this job.gcode".into()),
+            ..status(now.get())
+        })
+    };
+    let snap = |_: &SavedPrinter| None;
+    print_tick(&c, NOW, &fetch, &snap);
+    now.set(PrintState::Error);
+    let notices = print_tick(&c, NOW + 15_000, &fetch, &snap);
+    assert_eq!(crate::pulse::cards(&c).unwrap(), Vec::new());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].alert, PrintAlert::Failed);
+    assert_eq!(notices[0].title, "voron print failed");
+}
+
+#[test]
+fn a_cancelled_print_keeps_its_card_and_sends_no_alert() {
+    let c = printer_setup("print-cancelled");
+    let now = Cell::new((PrintState::Printing, false));
+    let fetch = |_: &SavedPrinter| {
+        let (state, cancelled) = now.get();
+        Some(PrinterStatus {
+            cancelled,
+            ..status(state)
+        })
+    };
+    let snap = |_: &SavedPrinter| None;
+    print_tick(&c, NOW, &fetch, &snap);
+    now.set((PrintState::Error, true));
+    assert_eq!(print_tick(&c, NOW + 15_000, &fetch, &snap), Vec::new());
+    let cards = crate::pulse::cards(&c).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].title, "voron print failed");
+}
+
+#[test]
 fn nothing_is_polled_while_the_watch_is_off_or_the_printer_is_off() {
     let c = printer_setup("print-off");
     let fetch = |_: &SavedPrinter| -> Option<PrinterStatus> { panic!("polled") };
     let snap = |_: &SavedPrinter| None;
     crate::pc_files::set_printer_enabled(&c, "192.168.1.50:7125", false).unwrap();
-    assert_eq!(print_tick(&c, NOW, &fetch, &snap), 0);
+    assert_eq!(print_tick(&c, NOW, &fetch, &snap), Vec::new());
     crate::pc_files::set_printer_enabled(&c, "192.168.1.50:7125", true).unwrap();
     crate::pc_files::set_switch(&c, "printAlerts", false).unwrap();
-    assert_eq!(print_tick(&c, NOW, &fetch, &snap), 0);
+    assert_eq!(print_tick(&c, NOW, &fetch, &snap), Vec::new());
 }
 
 #[test]

@@ -54,9 +54,7 @@ impl SelfTest {
     /// smear, or the person opted out: they said no, or the file uses a
     /// pressure advance they measured.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
-        let soft = materials
-            .iter()
-            .any(|m| m.to_ascii_uppercase().contains("TPU"));
+        let soft = materials.iter().any(|m| crate::print3d::safety::is_soft(m));
         if soft || opt_out {
             Self::Off
         } else {
@@ -407,6 +405,7 @@ fn judge(
                 .collect();
             let manual_pa = job.as_ref().is_some_and(|j| j.manual_pa);
             let self_test = SelfTest::for_job(&materials, ask.skip_self_test || manual_pa);
+            let soft = SelfTest::for_job(&materials, false) == SelfTest::Off;
             let plan = match snap.fingerprint.bucket {
                 _ if !feed.is_empty() => Plan::Cfs {
                     path,
@@ -419,6 +418,21 @@ fn judge(
                 Bucket::Halot => Plan::Halot,
                 _ => Plan::Moonraker,
             };
+            let note = match &plan {
+                Plan::Cfs { .. } | Plan::Spool { .. } => Some(match self_test {
+                    SelfTest::On => "Printer calibration requested",
+                    SelfTest::Off if manual_pa => "Printer calibration off: measured pressure advance",
+                    SelfTest::Off if soft => "Printer calibration off: soft filament",
+                    SelfTest::Off => "Printer calibration off: disabled for this job",
+                }),
+                Plan::Moonraker if snap.fingerprint.model.as_deref().is_some_and(|model|
+                    model.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("K2") || word.eq_ignore_ascii_case("F008"))
+                ) => Some("Starting through Moonraker/Fluidd doesn't run this printer's pre-print calibration."),
+                _ => None,
+            };
+            if let Some(note) = note {
+                checks.add("Calibration", Verdict::Pass, note);
+            }
             Some(Receipt {
                 target: target.clone(),
                 fingerprint: snap.fingerprint,

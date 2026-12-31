@@ -263,8 +263,10 @@ pub enum OfferKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskCluster {
     pub key: String,
-    /// Short cleaned imperative task phrase (<= 8 words), never raw chat.
+    /// Short cleaned imperative task phrase (<= 8 words) for display copy.
     pub example: String,
+    /// Full cleaned imperative task (no 8-word clip) for executable seeds.
+    pub task: String,
     /// Counted distinct local days matching the band (1 per local day).
     pub count: usize,
     /// Total valid user-typed asks in the 14-day window on this topic.
@@ -304,6 +306,11 @@ pub struct TickInput<'a> {
     pub active_surface_topics: &'a [String],
     /// Topics dismissed on any surface (shared dedup ledger).
     pub dismissed_surface_topics: &'a [String],
+    /// Pre-normalized topic-word vectors from the shared surface-dedup ledger
+    /// (already stemmed once — never re-run through `topic_words`).
+    pub active_surface_topic_words: &'a [Vec<String>],
+    /// Pre-normalized dismissed topic-word vectors from the shared ledger.
+    pub dismissed_surface_topic_words: &'a [Vec<String>],
     pub today: &'a str,
     pub now_ms: u64,
 }
@@ -607,9 +614,33 @@ fn lower_first_preserve_acronyms(s: &str) -> String {
     }
 }
 
+/// Shorten a cleaned task to at most 8 words for display (never for seeds).
+fn shorten_task_phrase(full: &str) -> String {
+    let mut words: Vec<&str> = full.split_whitespace().collect();
+    if words.len() > 8 {
+        words.truncate(8);
+    }
+    while words.len() > 2 {
+        let Some(last) = words.last() else {
+            break;
+        };
+        if !DANGLING_PREPOSITIONS.contains(&last.to_ascii_lowercase().as_str()) {
+            break;
+        }
+        words.pop();
+    }
+    words.join(" ")
+}
+
 /// Clean an ask into a short imperative task phrase (2..=8 words), or `None`
 /// if the text is casual chatter, a template, sensitive, or not a clear task.
 pub fn clean_task_phrase(text: &str) -> Option<String> {
+    clean_task_phrase_full(text).map(|full| shorten_task_phrase(&full))
+}
+
+/// Clean an ask into a full imperative task phrase (no 8-word clip), or `None`
+/// if the text is casual chatter, a template, sensitive, or not a clear task.
+pub fn clean_task_phrase_full(text: &str) -> Option<String> {
     let first_line = text.trim().lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
         return None;
@@ -698,12 +729,13 @@ pub fn clean_task_phrase(text: &str) -> Option<String> {
         })
         .collect();
 
-    if words.len() > 8 {
-        words.truncate(8);
-    }
-    while words.len() > 2
-        && DANGLING_PREPOSITIONS.contains(&words.last().unwrap().to_ascii_lowercase().as_str())
-    {
+    while words.len() > 2 {
+        let Some(last) = words.last() else {
+            break;
+        };
+        if !DANGLING_PREPOSITIONS.contains(&last.to_ascii_lowercase().as_str()) {
+            break;
+        }
         words.pop();
     }
     if words.len() < 2 {
@@ -1062,11 +1094,12 @@ pub fn cluster_asks(entries: &[AskLogEntry], now_ms: u64) -> Vec<AskCluster> {
             continue;
         }
 
-        let Some(cleaned) = clean_task_phrase(&head_text)
-            .or_else(|| members.iter().find_map(|m| clean_task_phrase(&m.text)))
+        let Some(task) = clean_task_phrase_full(&head_text)
+            .or_else(|| members.iter().find_map(|m| clean_task_phrase_full(&m.text)))
         else {
             continue;
         };
+        let cleaned = shorten_task_phrase(&task);
 
         // Overall circular mean check: opposing times with no defined mean produce no offer.
         let day_rep_minutes: Vec<u32> = day_buckets
@@ -1123,8 +1156,14 @@ pub fn cluster_asks(entries: &[AskLogEntry], now_ms: u64) -> Vec<AskCluster> {
 
         let topic = topic_key(&head_text);
         let (kind, counted_entries, mean_min) = if tight {
-            let (m, _) = band_mean.expect("checked above");
-            (OfferKind::Automation, band_days, m)
+            match band_mean {
+                Some((m, _)) => (OfferKind::Automation, band_days, m),
+                None => {
+                    let all_reps: Vec<&AskLogEntry> =
+                        day_buckets.values().map(|ms| ms[0]).collect();
+                    (OfferKind::Skill, all_reps, overall_min)
+                }
+            }
         } else {
             let all_reps: Vec<&AskLogEntry> = day_buckets.values().map(|ms| ms[0]).collect();
             (OfferKind::Skill, all_reps, overall_min)
@@ -1144,6 +1183,7 @@ pub fn cluster_asks(entries: &[AskLogEntry], now_ms: u64) -> Vec<AskCluster> {
         let cluster = AskCluster {
             key: cluster_key(&topic, kind),
             example: cleaned,
+            task,
             count: counted_entries.len(),
             raw_ask_count: members.len(),
             distinct_days,
@@ -1196,11 +1236,22 @@ pub fn suggestion_title(cluster: &AskCluster) -> String {
     }
 }
 
-/// Editable preview Accept / Apply will use. Always uses the cleaned imperative
-/// task phrase and agrees on the circular mean clock label.
+/// Executable task text for seeds: full cleaned phrase, never the 8-word clip.
+fn offer_task(cluster: &AskCluster) -> String {
+    let raw = if cluster.task.trim().is_empty() {
+        cluster.example.as_str()
+    } else {
+        cluster.task.as_str()
+    };
+    clean_task_phrase_full(raw)
+        .or_else(|| clean_task_phrase(raw))
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+/// Editable preview Accept / Apply will use. Always uses the full cleaned
+/// imperative task (constraints kept) and agrees on the circular mean clock.
 pub fn offer_preview(cluster: &AskCluster) -> String {
-    let ask =
-        clean_task_phrase(&cluster.example).unwrap_or_else(|| cluster.example.trim().to_string());
+    let ask = offer_task(cluster);
     match cluster.kind {
         OfferKind::Automation => {
             let sched = if cluster.weekday_share_pct >= 70 {
@@ -1218,7 +1269,8 @@ pub fn offer_preview(cluster: &AskCluster) -> String {
 }
 
 fn skill_suggestion(cluster: &AskCluster) -> LearnedSuggestion {
-    let name = skill_dir_name(&topic_key(&cluster.example));
+    let task = offer_task(cluster);
+    let name = skill_dir_name(&topic_key(&task));
     let name = if name.is_empty() {
         "repeated-ask".into()
     } else {
@@ -1234,7 +1286,7 @@ fn skill_suggestion(cluster: &AskCluster) -> LearnedSuggestion {
         ),
         seed: None,
         name: Some(name),
-        trigger: Some(format!("when the user asks to {}", cluster.example)),
+        trigger: Some(format!("when the user asks to {task}")),
         instructions: Some(offer_preview(cluster)),
         provider: None,
         tool: None,
@@ -1295,6 +1347,19 @@ fn matches_any_topic(list: &[String], example: &str, cluster_key: &str) -> bool 
         dedup_key(trimmed) == ex_dedup
             || same_topic(trimmed, example)
             || same_topic_words(&topic_words(trimmed), &topic_words_key)
+    })
+}
+
+/// Match against topic-word vectors that are already stemmed once.
+fn matches_any_topic_words(lists: &[Vec<String>], example: &str, cluster_key: &str) -> bool {
+    if lists.is_empty() {
+        return false;
+    }
+    let ex_words = topic_words(example);
+    let topic_words_key = topic_words_from_key(dismiss_topic(cluster_key));
+    lists.iter().any(|words| {
+        !words.is_empty()
+            && (same_topic_words(words, &ex_words) || same_topic_words(words, &topic_words_key))
     })
 }
 
@@ -1384,7 +1449,7 @@ pub fn prune_invalid_offer_cards(
         let title_lower = c.title.to_ascii_lowercase();
         let body = c.body.as_deref().unwrap_or("");
         let prompt = c.prompt.as_deref().unwrap_or("");
-        if title_lower.starts_with("you ask this most ")
+        !(title_lower.starts_with("you ask this most ")
             || title_lower.contains("my goal there")
             || body.to_ascii_lowercase().contains("my goal there")
             || prompt.to_ascii_lowercase().contains("my goal there")
@@ -1392,11 +1457,7 @@ pub fn prune_invalid_offer_cards(
             || is_nyx_template_prompt(body)
             || is_nyx_template_prompt(prompt)
             || classify_sensitivity(&c.title) == Sensitivity::PersonalSensitive
-            || classify_sensitivity(prompt) == Sensitivity::PersonalSensitive
-        {
-            return false;
-        }
-        true
+            || classify_sensitivity(prompt) == Sensitivity::PersonalSensitive)
     });
     before - cards.len()
 }
@@ -1422,6 +1483,8 @@ pub fn tick(input: TickInput<'_>) -> TickOutput {
         live_sources,
         active_surface_topics,
         dismissed_surface_topics,
+        active_surface_topic_words,
+        dismissed_surface_topic_words,
         today,
         now_ms,
     } = input;
@@ -1471,10 +1534,20 @@ pub fn tick(input: TickInput<'_>) -> TickOutput {
         if already_automated(existing_autos, &cluster.example) {
             continue;
         }
-        if matches_any_topic(active_surface_topics, &cluster.example, &cluster.key) {
+        if matches_any_topic(active_surface_topics, &cluster.example, &cluster.key)
+            || matches_any_topic_words(active_surface_topic_words, &cluster.example, &cluster.key)
+            || matches_any_topic_words(active_surface_topic_words, &cluster.task, &cluster.key)
+        {
             continue;
         }
-        if matches_any_topic(dismissed_surface_topics, &cluster.example, &cluster.key) {
+        if matches_any_topic(dismissed_surface_topics, &cluster.example, &cluster.key)
+            || matches_any_topic_words(
+                dismissed_surface_topic_words,
+                &cluster.example,
+                &cluster.key,
+            )
+            || matches_any_topic_words(dismissed_surface_topic_words, &cluster.task, &cluster.key)
+        {
             continue;
         }
         let source = format!("{SOURCE_PREFIX}{}", cluster.key);
@@ -1545,6 +1618,8 @@ mod tests {
             live_sources: &[],
             active_surface_topics: &[],
             dismissed_surface_topics: &[],
+            active_surface_topic_words: &[],
+            dismissed_surface_topic_words: &[],
             today,
             now_ms,
         })
@@ -1801,6 +1876,7 @@ mod tests {
         let c = AskCluster {
             key: "note-patch".into(),
             example: "check patch notes".into(),
+            task: "check patch notes".into(),
             count: 3,
             raw_ask_count: 4,
             distinct_days: 3,
@@ -1900,6 +1976,8 @@ mod tests {
             live_sources: &[],
             active_surface_topics: &["Check patch notes".into()],
             dismissed_surface_topics: &[],
+            active_surface_topic_words: &[],
+            dismissed_surface_topic_words: &[],
             today: "2027-01-17",
             now_ms: last + HOUR_MS,
         });
@@ -2002,6 +2080,105 @@ mod tests {
         assert_eq!(may_log_ask("/help"), None);
         assert_eq!(may_log_ask("install the nvidia driver"), None);
         assert_eq!(may_log_ask("good morning"), None);
+    }
+
+    #[test]
+    fn offer_preview_keeps_constraints_past_eight_words() {
+        let full = "run maintenance report and email results to engineering after approval";
+        let short = clean_task_phrase(full).expect("short");
+        let task = clean_task_phrase_full(full).expect("full");
+        assert!(short.split_whitespace().count() <= 8, "{short}");
+        assert!(
+            !short.to_ascii_lowercase().contains("approval"),
+            "display clip should drop the tail: {short}"
+        );
+        assert!(
+            task.to_ascii_lowercase().contains("approval"),
+            "full task must keep the constraint: {task}"
+        );
+        let c = AskCluster {
+            key: "run-maintenance".into(),
+            example: short,
+            task: task.clone(),
+            count: 4,
+            raw_ask_count: 4,
+            distinct_days: 3,
+            observed_days: 3,
+            peak_hour: 9,
+            peak_minute: 0,
+            weekdays: vec![1, 2, 3],
+            weekday_share_pct: 100,
+            kind: OfferKind::Automation,
+        };
+        let preview = offer_preview(&c);
+        assert!(
+            preview.to_ascii_lowercase().contains("approval"),
+            "executable preview must keep the constraint: {preview}"
+        );
+        let skill = skill_suggestion(&c);
+        assert!(
+            skill
+                .trigger
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("approval"),
+            "skill trigger must keep the constraint"
+        );
+        assert!(
+            skill
+                .instructions
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("approval"),
+            "skill instructions must keep the constraint"
+        );
+    }
+
+    #[test]
+    fn dismissed_topic_words_match_without_restemming() {
+        // Dismissing "Earnings" stores stemmed `earning`. Joining and re-stemming
+        // would produce `earn` and miss "check earnings" — compare vectors directly.
+        let dismissed_words = vec![topic_words("Earnings")];
+        assert_eq!(dismissed_words[0], vec!["earning".to_string()]);
+        let mut ledger = AskOfferLedger::default();
+        let ask = "check earnings report";
+        for day in 0u64..4 {
+            let e = entry(ask, 11, day);
+            append_ask_with_origin(
+                &mut ledger,
+                &e.text,
+                AskOrigin::Typed,
+                e.hour,
+                0,
+                e.weekday,
+                None,
+                e.at_ms,
+            );
+        }
+        let now = ledger.entries[0].at_ms + 3 * DAY_MS + HOUR_MS;
+        let blocked = tick(TickInput {
+            settings: &AskOfferSettings::default(),
+            ledger: &mut ledger,
+            existing_autos: &[],
+            live_sources: &[],
+            active_surface_topics: &[],
+            dismissed_surface_topics: &[],
+            active_surface_topic_words: &[],
+            dismissed_surface_topic_words: &dismissed_words,
+            today: "2027-01-17",
+            now_ms: now,
+        });
+        assert!(
+            blocked.cards.is_empty(),
+            "pre-stemmed dismiss words must suppress the offer"
+        );
+
+        // The broken join-and-restem path would miss this match.
+        let joined = dismissed_words[0].join(" ");
+        assert_eq!(joined, "earning");
+        assert_ne!(topic_words(&joined), dismissed_words[0]);
     }
 
     #[test]

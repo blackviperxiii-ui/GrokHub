@@ -133,6 +133,8 @@ function PickedModel({
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [history, setHistory] = useState<History>(() => ({ past: [], present: ZERO, future: [] }));
   const editGroup = useRef<string | null>(null);
+  const [previewPose, setPreviewPose] = useState<ModelPose | null>(null);
+  const [picker, setPicker] = useState<import("./OrientationSuggestion").Picker | null>(null);
   const [picking, setPicking] = useState(false);
   const [copyPrinter, setCopyPrinter] = useState<string | null>(null);
   const pose = history.present;
@@ -242,7 +244,7 @@ function PickedModel({
       {load.kind === "ready" && (
         <div className="print-lab-scene">
           <PreviewBoundary hint="The size and fit check still work.">
-            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
+            <load.scene.ViewportScene object={load.object} highlight={picker?.highlight} pose={previewPose ?? pose} volume={volume} onFace={picker?.select ?? (picking && !plateBusy ? face : undefined)} />
           </PreviewBoundary>
         </div>
       )}
@@ -283,7 +285,7 @@ function PickedModel({
             {model && (
               <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
             )}
-            <PlateTools
+            <PlateTools onPreview={setPreviewPose} onPick={setPicker}
               model={model}
               format={load.format}
               object={load.object}

@@ -12,18 +12,106 @@ pub const AMR_DELTA_CHUNK_ID: &str = "amr-delta";
 /// Prefix of the chunk identifier bound in [`SyncChunkAad`] for attachment blob chunks.
 pub const ATTACH_BLOB_CHUNK_PREFIX: &str = "attach-blob:";
 
+/// Wire form of the mesh hybrid logical clock. Optional on records so older
+/// peers keep using `updated_ms` / `deleted_at_ms`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHlc {
+    pub physical_ms: u64,
+    #[serde(default)]
+    pub logical: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+}
+
+impl SyncHlc {
+    pub fn from_ms(physical_ms: u64) -> Self {
+        Self {
+            physical_ms,
+            logical: 0,
+            node_id: String::new(),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.physical_ms == 0 && self.logical == 0
+    }
+}
+
+/// Receiver capabilities advertised on a pull so the sender can withhold
+/// opt-in data and skip kinds the peer cannot apply.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCaps {
+    #[serde(default)]
+    pub chat_state: bool,
+    #[serde(default)]
+    pub personal_locations: bool,
+}
+
+/// One helper file listed in a skill bundle. `data_b64` carries the bytes
+/// when the file is small enough to ride in the page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillHelperFile {
+    pub rel_path: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data_b64: String,
+}
+
+/// Chat archive / trash / restore state. Main ids and `syncDisabled` stay local.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStateRecord {
+    pub id: String,
+    /// `active`, `archived`, or `trashed`.
+    pub state: String,
+    #[serde(default)]
+    pub archived_at_ms: u64,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
+}
+
+/// Tombstone for an allowlisted preference that was removed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GonePref {
+    pub key: String,
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
+}
+
+/// Observed-remove tombstone for one AMR edge add-tag.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrEdgeTombstone {
+    pub from: String,
+    pub to: String,
+    pub rel: String,
+    pub tag: String,
+    #[serde(default)]
+    pub removed_at_ms: u64,
+}
+
 /// Tombstone metadata for an explicitly forgotten AMR node.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AmrSyncTombstone {
     pub forgotten_at_ms: u64,
     pub raw: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
 }
 
 /// One serialized AMR node record inside an E2EE sync delta.
 /// Sealed records are decrypted in memory before E2EE transport and re-sealed
 /// under the receiving device's local `at_rest` key on merge.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AmrSyncNode {
     pub id: String,
@@ -35,21 +123,27 @@ pub struct AmrSyncNode {
     #[serde(default)]
     pub tombstone: Option<AmrSyncTombstone>,
     pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
 }
 
 /// One AMR graph edge inside an E2EE sync delta.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AmrSyncEdge {
     pub from: String,
     pub to: String,
     pub rel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub removed: bool,
 }
 
 /// One user skill (`skills/<name>/SKILL.md`) carried inside an E2EE sync delta.
 /// The receiving device MUST validate via `nyx_core::skill::verify_and_record_skill`
 /// before activation and quarantine any failing skill.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillSyncRecord {
     pub name: String,
@@ -58,15 +152,24 @@ pub struct SkillSyncRecord {
     pub enabled: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hlc: Option<SyncHlc>,
+    /// `None` means a legacy peer omitted the manifest; do not delete helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helpers: Option<Vec<SkillHelperFile>>,
 }
 
 /// One allowlisted `app.json` preference entry carried inside an E2EE sync delta.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPrefEntry {
     pub key: String,
     pub value: Value,
     pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
 }
 
 /// Synced metadata header for a native chat session. Machine-local `cwd` is
@@ -77,6 +180,7 @@ pub struct ChatSyncHeader {
     pub id: String,
     pub title: String,
     pub created: u64,
+    /// Legacy field. Export writes empty; import ignores the value.
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -143,6 +247,33 @@ pub struct BlobChunk {
     pub data_b64: String,
 }
 
+/// One allowlisted collection item or tombstone inside an E2EE sync delta.
+///
+/// Payloads are explicit allowlists per kind — never a raw local store dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionSyncRecord {
+    /// Kind token without trailing colon (`work`, `loop`, `chatpin`, …).
+    pub kind: String,
+    /// Stable item id without the kind prefix.
+    pub id: String,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<SyncHlc>,
+    #[serde(default)]
+    pub origin_device: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+    /// Allowlisted payload; absent on tombstones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +294,19 @@ pub struct AmrDelta {
     pub chats: Vec<ChatSyncRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentSyncRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_states: Vec<ChatStateRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_prefs: Vec<GonePref>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_tombstones: Vec<AmrEdgeTombstone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<SyncCaps>,
+    /// Workboard, open loops, pins, notices, Print Lab, learning, routines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<CollectionSyncRecord>,
+    #[serde(default)]
+    pub cursor_expired: bool,
 }
 
 impl AmrDelta {
@@ -173,6 +317,10 @@ impl AmrDelta {
             && self.prefs.is_empty()
             && self.chats.is_empty()
             && self.attachments.is_empty()
+            && self.chat_states.is_empty()
+            && self.gone_prefs.is_empty()
+            && self.edge_tombstones.is_empty()
+            && self.collections.is_empty()
     }
 }
 
@@ -393,18 +541,23 @@ mod tests {
                 tombstone: Some(AmrSyncTombstone {
                     forgotten_at_ms: 2000,
                     raw: "forgotten: 2026-10-07T00:00:00Z\n".into(),
+                    hlc: None,
                 }),
                 rev: 5,
+                hlc: None,
             }],
             edges: vec![AmrSyncEdge {
                 from: "fact-new".into(),
                 to: "fact-tea".into(),
                 rel: "supersedes".into(),
+                tag: None,
+                removed: false,
             }],
             skills: vec![],
             prefs: vec![],
             chats: vec![],
             attachments: vec![],
+            ..AmrDelta::default()
         };
         assert!(!delta.is_empty());
         let raw = serde_json::to_string(&delta).unwrap();

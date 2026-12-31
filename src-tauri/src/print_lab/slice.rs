@@ -136,6 +136,7 @@ pub struct SliceStart {
     process: String,
     /// In the model's filament order.
     filaments: Vec<FilamentChoice>,
+    printer: Option<String>,
     purpose: Purpose,
     supports: bool,
     brim: bool,
@@ -295,25 +296,41 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         return Err(format!("Download {name} to slice this model."));
     }
     let names: Vec<&str> = request.filaments.iter().map(|f| f.name.as_str()).collect();
-    let advance: Vec<Option<f64>> = request
+    let selected: Vec<_> = request
         .filaments
         .iter()
-        .map(|f| f.pressure_advance)
+        .enumerate()
+        .map(|(n, f)| session::SessionFilament {
+            name: f.name.clone(),
+            spool_id: f.spool_id.clone(),
+            pressure_advance: f.pressure_advance,
+            loaded: request.loaded.get(n).cloned(),
+            ..Default::default()
+        })
         .collect();
+    let ledger = if selected.iter().any(|f| f.spool_id.is_some()) {
+        nyx_core::print_ledger::load(&config)?
+    } else {
+        Default::default()
+    };
     let registry = ProfileRegistry::load(&config)?;
     let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
-    preset.tune(
+    session::calibrated_tune(
+        &mut preset,
         Tuning {
             purpose: request.purpose,
             supports: request.supports,
             brim: request.brim,
             waste: request.waste,
         },
-        &advance,
+        engine,
+        request.printer.as_deref(),
+        &selected,
+        &ledger,
     )?;
     safety::correct_presets(&mut preset);
     let mut profiles = preset.clone();
-    session::apply(&mut profiles, &request.overrides)?;
+    session::apply_for_engine(&mut profiles, engine, &request.overrides)?;
     for (key, value) in &request.overrides.0 {
         session::engine_takes(engine, *key, value)?;
     }
@@ -329,12 +346,22 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             ..FilamentFacts::default()
         })
         .collect();
+    let placed: Vec<session::PlacedModel> = request
+        .layout
+        .iter()
+        .map(|p| session::PlacedModel {
+            model: p.model.clone(),
+            matrix: p.matrix,
+            filament: p.filament,
+        })
+        .collect();
+    let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
         capabilities: &registry.capabilities(&request.machine)?,
-        analysis: None,
+        analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
 
@@ -443,10 +470,10 @@ fn slice(
         .iter()
         .filter_map(|f| f.need.material.as_deref())
         .collect();
-    let measured = done.filaments.iter().any(|f| {
-        let picked = request.filaments.get(usize::from(f.need.tool));
-        picked.is_some_and(|c| c.pressure_advance.is_some())
-    });
+    let measured = done
+        .filaments
+        .iter()
+        .any(|f| profiles.measured_pa(usize::from(f.need.tool)));
     // The printer skips it for a file with a measured value, whatever was chosen.
     let chosen = request.overrides.0.get(&SettingKey::Calibration);
     let opt_out = request.skip_calibration || measured || chosen.is_some_and(|v| !v.is_on());

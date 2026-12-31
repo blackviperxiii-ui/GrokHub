@@ -35,6 +35,8 @@ pub enum Reject {
     Question,
     /// Empty or blank content.
     Empty,
+    /// Holds a Tier A secret, credential, card, national ID, or bank detail.
+    TierASecret,
 }
 
 impl Reject {
@@ -51,6 +53,7 @@ impl Reject {
             Self::ImperativeCommand => "a one-off command or task instruction",
             Self::Question => "an ephemeral question",
             Self::Empty => "blank content",
+            Self::TierASecret => "a secret, credential, card, national ID, or bank detail",
         }
     }
 }

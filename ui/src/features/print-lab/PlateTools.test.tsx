@@ -261,21 +261,18 @@ describe("plate tools", () => {
     expect(await screen.findByText("Saved bracket-copy.3mf. The original model is unchanged.")).toBeVisible();
   });
 
-  it("sends orientation, arrangement and unit conversion requests and reports failures", async () => {
+  it("sends arrangement and unit conversion requests and reports failures", async () => {
     const user = await open();
     vi.mocked(plate.plateSave).mockRejectedValue(new Error("OrcaSlicer could not prepare the model."));
-    await user.click(screen.getByRole("button", { name: "Auto-Orient" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("OrcaSlicer could not prepare the model.");
 
     await user.click(screen.getByText("Arrange with other models"));
     await user.click(screen.getByRole("checkbox", { name: "other.stl" }));
     await user.click(screen.getByRole("button", { name: "Arrange" }));
-    await waitFor(() => expect(plate.plateSave).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(plate.plateSave).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByRole("button", { name: "Convert units" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Convert units" }));
-    await waitFor(() => expect(plate.plateSave).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(plate.plateSave).toHaveBeenCalledTimes(2));
     expect(vi.mocked(plate.plateSave).mock.calls.map(([r]) => [r.operation, r.additional])).toEqual([
-      ["orient", []],
       ["arrange", ["other.stl"]],
       ["convert-unit", []],
     ]);
@@ -298,9 +295,9 @@ describe("plate tools", () => {
     vi.mocked(plate.plateInstallSlicer).mockResolvedValue();
     vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bracket.obj", format: "obj" }]);
     const user = await open();
-    expect(screen.getByRole("button", { name: "Auto-Orient" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Auto-Orient" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Save as copy" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Download OrcaSlicer" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Auto-Orient" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Arrange" })).toBeEnabled());
   });
 });

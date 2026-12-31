@@ -218,7 +218,7 @@ fn dismiss_and_not_interested_on_ask_offer_cards_persist_and_suppress() {
 
     let card = live_cards(&dir)
         .into_iter()
-        .find(|k| ao::is_ask_offer_card(k))
+        .find(ao::is_ask_offer_card)
         .expect("askoffer card");
     let key = ao::cluster_key_from_source(&card.source_id)
         .expect("key")

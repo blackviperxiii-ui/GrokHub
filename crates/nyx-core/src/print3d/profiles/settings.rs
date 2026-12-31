@@ -53,6 +53,9 @@ pub enum SettingKey {
     FirstLayerHeight,
     Walls,
     WallOrder,
+    WallGenerator,
+    PreciseOuterWall,
+    SmallAreaFlow,
     Infill,
     InfillPattern,
     TopLayers,
@@ -63,28 +66,39 @@ pub enum SettingKey {
     SupportGap,
     SupportInterfaceLayers,
     SupportInterfaceSpacing,
+    SupportOnBuildPlateOnly,
     BrimType,
     BrimWidth,
     Seam,
     ScarfSeam,
     Ironing,
     FuzzySkin,
+    ReduceCrossingWall,
     OverhangSlowdown,
     OuterWallSpeed,
     InnerWallSpeed,
+    BridgeSpeed,
+    BridgeFlow,
     Retraction,
     Wipe,
     ZHop,
     MaxFlow,
+    MinPrintSpeed,
     Calibration,
     NozzleTemp,
     BedTemp,
     ChamberTemp,
     PartFan,
     AuxFan,
+    MinLayerTime,
+    BridgeFan,
+    InternalBridgeFan,
     ElephantFoot,
     XyHole,
     XyContour,
+    FilamentFlowRatio,
+    FilamentShrink,
+    FilamentShrinkageZ,
     FlushMultiplier,
     FlushIntoInfill,
     FlushIntoSupport,
@@ -182,9 +196,6 @@ pub struct SettingSpec {
     pub label: &'static str,
     pub kind: SettingKind,
     pub(super) target: Target,
-    /// Whether Print Lab translates it for PrusaSlicer and CuraEngine. The
-    /// Bambu family gets every setting.
-    pub(super) every_engine: bool,
 }
 
 impl SettingSpec {
@@ -222,6 +233,10 @@ const WALL_ORDERS: &[Choice] = &[
         "Inner, outer, inner",
         "inner-outer-inner wall",
     ),
+];
+const WALL_GENERATORS: &[Choice] = &[
+    ("classic", "Classic", "classic"),
+    ("arachne", "Arachne", "arachne"),
 ];
 const PATTERNS: &[Choice] = &[
     ("gyroid", "Gyroid", "gyroid"),
@@ -271,7 +286,6 @@ const fn spec(
     label: &'static str,
     kind: SettingKind,
     target: Target,
-    every_engine: bool,
 ) -> SettingSpec {
     SettingSpec {
         key,
@@ -279,7 +293,6 @@ const fn spec(
         label,
         kind,
         target,
-        every_engine,
     }
 }
 
@@ -292,54 +305,73 @@ pub const SETTINGS: &[SettingSpec] = {
     use Target::*;
     &[
         // The nozzle sets the real top of both heights.
-        spec(K::LayerHeight, Quality, "Layer height", number(0.04, 2.0, "mm"), Process("layer_height"), true),
-        spec(K::AdaptiveLayers, Quality, "Variable layer height", Toggle, Job, false),
-        spec(K::FirstLayerHeight, Quality, "First layer height", number(0.08, 2.0, "mm"), Process("initial_layer_print_height"), true),
-        spec(K::Walls, Strength, "Walls", whole(1.0, 20.0, ""), Process("wall_loops"), true),
-        spec(K::WallOrder, Strength, "Wall order", Choice(WALL_ORDERS), Process("wall_sequence"), false),
-        spec(K::Infill, Strength, "Infill", number(0.0, 100.0, "%"), Process("sparse_infill_density"), true),
-        spec(K::InfillPattern, Strength, "Infill pattern", Choice(PATTERNS), Process("sparse_infill_pattern"), true),
-        spec(K::TopLayers, Strength, "Top layers", whole(0.0, 30.0, ""), Process("top_shell_layers"), true),
-        spec(K::BottomLayers, Strength, "Bottom layers", whole(0.0, 30.0, ""), Process("bottom_shell_layers"), true),
-        spec(K::Supports, Supports, "Supports", Toggle, Process("enable_support"), true),
-        spec(K::SupportStyle, Supports, "Support style", Choice(SUPPORT_STYLES), Process("support_type"), true),
-        spec(K::SupportAngle, Supports, "Support angle", whole(0.0, 90.0, "°"), Process("support_threshold_angle"), true),
-        spec(K::SupportGap, Supports, "Support gap", number(0.0, 2.0, "mm"), Process("support_top_z_distance"), true),
-        spec(K::SupportInterfaceLayers, Supports, "Support interface layers", whole(0.0, 10.0, ""), Process("support_interface_top_layers"), true),
-        spec(K::SupportInterfaceSpacing, Supports, "Support interface spacing", number(0.0, 5.0, "mm"), Process("support_interface_spacing"), true),
-        spec(K::BrimType, Supports, "Brim", Choice(BRIMS), Process("brim_type"), true),
-        spec(K::BrimWidth, Supports, "Brim width", number(0.0, 50.0, "mm"), Process("brim_width"), true),
-        spec(K::Seam, Surface, "Seam", Choice(SEAMS), Process("seam_position"), true),
-        spec(K::ScarfSeam, Surface, "Scarf seam", Choice(SCARVES), Process("seam_slope_type"), false),
-        spec(K::Ironing, Surface, "Ironing", Choice(IRONING), Process("ironing_type"), false),
-        spec(K::FuzzySkin, Surface, "Fuzzy skin", Choice(FUZZY), Process("fuzzy_skin"), false),
-        spec(K::OverhangSlowdown, Speed, "Slow down for overhangs", Toggle, Process("enable_overhang_speed"), false),
-        spec(K::OuterWallSpeed, Speed, "Outer wall speed", number(5.0, 600.0, "mm/s"), Process("outer_wall_speed"), true),
-        spec(K::InnerWallSpeed, Speed, "Inner wall speed", number(5.0, 1000.0, "mm/s"), Process("inner_wall_speed"), true),
-        spec(K::Retraction, Speed, "Retraction", number(0.0, 10.0, "mm"), Filament("filament_retraction_length"), true),
-        spec(K::Wipe, Speed, "Wipe while retracting", Toggle, Filament("filament_wipe"), false),
-        spec(K::ZHop, Speed, "Z hop", number(0.0, 5.0, "mm"), Filament("filament_z_hop"), true),
-        spec(K::MaxFlow, Speed, "Maximum flow", number(0.5, 100.0, "mm³/s"), Filament("filament_max_volumetric_speed"), true),
-        spec(K::Calibration, Speed, "Calibrate before printing", Toggle, Job, true),
-        spec(K::NozzleTemp, Temperature, "Nozzle temperature", whole(150.0, 350.0, "°C"), Filament("nozzle_temperature"), true),
-        spec(K::BedTemp, Temperature, "Bed temperature", whole(0.0, 130.0, "°C"), Filament("hot_plate_temp"), true),
-        spec(K::ChamberTemp, Temperature, "Chamber temperature", whole(0.0, 80.0, "°C"), Filament("chamber_temperature"), false),
-        spec(K::PartFan, Temperature, "Part cooling fan", whole(0.0, 100.0, "%"), Filament("fan_max_speed"), true),
-        spec(K::AuxFan, Temperature, "Auxiliary fan", whole(0.0, 100.0, "%"), Filament("additional_cooling_fan_speed"), false),
-        spec(K::ElephantFoot, Fit, "Elephant foot compensation", number(0.0, 1.0, "mm"), Process("elefant_foot_compensation"), true),
-        spec(K::XyHole, Fit, "Hole compensation", number(-1.0, 1.0, "mm"), Process("xy_hole_compensation"), false),
-        spec(K::XyContour, Fit, "Contour compensation", number(-1.0, 1.0, "mm"), Process("xy_contour_compensation"), false),
-        spec(K::FlushMultiplier, Multicolor, "Flush multiplier", number(0.1, 3.0, "×"), Process("flush_multiplier"), false),
-        spec(K::FlushIntoInfill, Multicolor, "Flush into infill", Toggle, Process("flush_into_infill"), false),
-        spec(K::FlushIntoSupport, Multicolor, "Flush into supports", Toggle, Process("flush_into_support"), false),
-        spec(K::PrimeVolume, Multicolor, "Prime volume", number(0.0, 200.0, "mm³"), Process("prime_volume"), false),
-        spec(K::ColorChanges, Multicolor, "Color changes by height", Bands, Job, false),
+        spec(K::LayerHeight, Quality, "Layer height", number(0.04, 2.0, "mm"), Process("layer_height")),
+        spec(K::AdaptiveLayers, Quality, "Variable layer height", Toggle, Job),
+        spec(K::FirstLayerHeight, Quality, "First layer height", number(0.08, 2.0, "mm"), Process("initial_layer_print_height")),
+        spec(K::Walls, Strength, "Walls", whole(1.0, 20.0, ""), Process("wall_loops")),
+        spec(K::WallOrder, Strength, "Wall order", Choice(WALL_ORDERS), Process("wall_sequence")),
+        spec(K::WallGenerator, Quality, "Wall generator", Choice(WALL_GENERATORS), Process("wall_generator")),
+        spec(K::PreciseOuterWall, Quality, "Precise outer wall", Toggle, Process("precise_outer_wall")),
+        spec(K::SmallAreaFlow, Quality, "Small-infill flow compensation", Toggle, Process("small_area_infill_flow_compensation")),
+        spec(K::Infill, Strength, "Infill", number(0.0, 100.0, "%"), Process("sparse_infill_density")),
+        spec(K::InfillPattern, Strength, "Infill pattern", Choice(PATTERNS), Process("sparse_infill_pattern")),
+        spec(K::TopLayers, Strength, "Top layers", whole(0.0, 30.0, ""), Process("top_shell_layers")),
+        spec(K::BottomLayers, Strength, "Bottom layers", whole(0.0, 30.0, ""), Process("bottom_shell_layers")),
+        spec(K::Supports, Supports, "Supports", Toggle, Process("enable_support")),
+        spec(K::SupportStyle, Supports, "Support style", Choice(SUPPORT_STYLES), Process("support_type")),
+        spec(K::SupportAngle, Supports, "Support angle", whole(0.0, 90.0, "°"), Process("support_threshold_angle")),
+        spec(K::SupportGap, Supports, "Support gap", number(0.0, 2.0, "mm"), Process("support_top_z_distance")),
+        spec(K::SupportInterfaceLayers, Supports, "Support interface layers", whole(0.0, 10.0, ""), Process("support_interface_top_layers")),
+        spec(K::SupportInterfaceSpacing, Supports, "Support interface spacing", number(0.0, 5.0, "mm"), Process("support_interface_spacing")),
+        spec(K::SupportOnBuildPlateOnly, Supports, "Supports on build plate only", Toggle, Process("support_on_build_plate_only")),
+        spec(K::BrimType, Supports, "Brim", Choice(BRIMS), Process("brim_type")),
+        spec(K::BrimWidth, Supports, "Brim width", number(0.0, 50.0, "mm"), Process("brim_width")),
+        spec(K::Seam, Surface, "Seam", Choice(SEAMS), Process("seam_position")),
+        spec(K::ScarfSeam, Surface, "Scarf seam", Choice(SCARVES), Process("seam_slope_type")),
+        spec(K::Ironing, Surface, "Ironing", Choice(IRONING), Process("ironing_type")),
+        spec(K::FuzzySkin, Surface, "Fuzzy skin", Choice(FUZZY), Process("fuzzy_skin")),
+        spec(K::ReduceCrossingWall, Surface, "Avoid crossing walls", Toggle, Process("reduce_crossing_wall")),
+        spec(K::OverhangSlowdown, Speed, "Slow down for overhangs", Toggle, Process("enable_overhang_speed")),
+        spec(K::OuterWallSpeed, Speed, "Outer wall speed", number(5.0, 600.0, "mm/s"), Process("outer_wall_speed")),
+        spec(K::InnerWallSpeed, Speed, "Inner wall speed", number(5.0, 1000.0, "mm/s"), Process("inner_wall_speed")),
+        // Engine mins differ (Orca/Creality ≥1, Bambu/Prusa ≥0); keep the shared floor at 0.
+        spec(K::BridgeSpeed, Speed, "Bridge speed", number(0.0, 300.0, "mm/s"), Process("bridge_speed")),
+        spec(K::BridgeFlow, Speed, "Bridge flow", number(0.0, 2.0, "×"), Process("bridge_flow")),
+        spec(K::Retraction, Speed, "Retraction", number(0.0, 10.0, "mm"), Filament("filament_retraction_length")),
+        spec(K::Wipe, Speed, "Wipe while retracting", Toggle, Filament("filament_wipe")),
+        spec(K::ZHop, Speed, "Z hop", number(0.0, 5.0, "mm"), Filament("filament_z_hop")),
+        spec(K::MaxFlow, Speed, "Maximum flow", number(0.5, 100.0, "mm³/s"), Filament("filament_max_volumetric_speed")),
+        spec(K::MinPrintSpeed, Speed, "Minimum print speed", number(1.0, 100.0, "mm/s"), Filament("slow_down_min_speed")),
+        spec(K::Calibration, Speed, "Calibrate before printing", Toggle, Job),
+        spec(K::NozzleTemp, Temperature, "Nozzle temperature", whole(150.0, 350.0, "°C"), Filament("nozzle_temperature")),
+        spec(K::BedTemp, Temperature, "Bed temperature", whole(0.0, 130.0, "°C"), Filament("hot_plate_temp")),
+        spec(K::ChamberTemp, Temperature, "Chamber temperature", whole(0.0, 80.0, "°C"), Filament("chamber_temperature")),
+        spec(K::PartFan, Temperature, "Part cooling fan", whole(0.0, 100.0, "%"), Filament("fan_max_speed")),
+        spec(K::AuxFan, Temperature, "Auxiliary fan", whole(0.0, 100.0, "%"), Filament("additional_cooling_fan_speed")),
+        spec(K::MinLayerTime, Temperature, "Minimum layer time", number(0.0, 120.0, "s"), Filament("slow_down_layer_time")),
+        spec(K::BridgeFan, Temperature, "Bridge cooling fan", whole(0.0, 100.0, "%"), Filament("overhang_fan_speed")),
+        spec(K::InternalBridgeFan, Temperature, "Internal bridge fan", whole(0.0, 100.0, "%"), Filament("internal_bridge_fan_speed")),
+        spec(K::ElephantFoot, Fit, "Elephant foot compensation", number(0.0, 1.0, "mm"), Process("elefant_foot_compensation")),
+        spec(K::XyHole, Fit, "Hole compensation", number(-1.0, 1.0, "mm"), Process("xy_hole_compensation")),
+        spec(K::XyContour, Fit, "Contour compensation", number(-1.0, 1.0, "mm"), Process("xy_contour_compensation")),
+        spec(K::FilamentFlowRatio, Fit, "Filament flow ratio", number(0.5, 1.5, "×"), Filament("filament_flow_ratio")),
+        spec(K::FilamentShrink, Fit, "Measured XY size", number(50.0, 150.0, "%"), Filament("filament_shrink")),
+        spec(K::FilamentShrinkageZ, Fit, "Measured Z size", number(50.0, 150.0, "%"), Filament("filament_shrinkage_compensation_z")),
+        spec(K::FlushMultiplier, Multicolor, "Flush multiplier", number(0.1, 3.0, "×"), Process("flush_multiplier")),
+        spec(K::FlushIntoInfill, Multicolor, "Flush into infill", Toggle, Process("flush_into_infill")),
+        spec(K::FlushIntoSupport, Multicolor, "Flush into supports", Toggle, Process("flush_into_support")),
+        spec(K::PrimeVolume, Multicolor, "Prime volume", number(0.0, 200.0, "mm³"), Process("prime_volume")),
+        spec(K::ColorChanges, Multicolor, "Color changes by height", Bands, Job),
     ]
 };
 
 const MAX_COLOR_CHANGES: usize = 64;
 
 impl SettingKey {
+    pub(crate) fn measured_size(self) -> bool {
+        matches!(self, Self::FilamentShrink | Self::FilamentShrinkageZ)
+    }
+
     pub fn spec(self) -> &'static SettingSpec {
         &SETTINGS[self as usize]
     }
@@ -348,13 +380,12 @@ impl SettingKey {
         self.spec().label
     }
 
-    /// Whether PrusaSlicer and CuraEngine get this value too.
+    /// Whether PrusaSlicer and CuraEngine get this value too (routed through `engine_keys`).
     pub fn carried_by_every_engine(self, value: &SettingValue) -> bool {
-        let own_brim = self == Self::BrimType && matches!(value.choice(), Some("ears" | "auto"));
-        let leaves_out = matches!(value, SettingValue::Toggle(false))
-            || matches!(value, SettingValue::Bands(bands) if bands.is_empty())
-            || value.choice() == Some("none");
-        (self.spec().every_engine && !own_brim) || leaves_out
+        use super::engine_keys::{engine_takes_target, EngineTarget};
+        use crate::print3d::engines::EngineId;
+        engine_takes_target(EngineTarget::pinned(EngineId::PrusaSlicer), self, value).is_ok()
+            && engine_takes_target(EngineTarget::pinned(EngineId::CuraEngine), self, value).is_ok()
     }
 
     /// The name JSON uses, such as `layerHeight`.

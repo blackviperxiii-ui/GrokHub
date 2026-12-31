@@ -174,7 +174,7 @@ impl Stream {
                     "text_delta" => {
                         self.text_streamed = true;
                         non_empty(str_at(delta, "text"))
-                            .map(AcpEvent::Text)
+                            .map(|t| AcpEvent::Text(nyx_core::visible_reply_text(&t)))
                             .into_iter()
                             .collect()
                     }
@@ -204,7 +204,10 @@ impl Stream {
         for block in blocks(&msg["message"]) {
             match str_at(block, "type") {
                 "text" if main && error.is_none() && !self.text_streamed => {
-                    out.extend(non_empty(str_at(block, "text")).map(AcpEvent::Text));
+                    out.extend(
+                        non_empty(str_at(block, "text"))
+                            .map(|t| AcpEvent::Text(nyx_core::visible_reply_text(&t))),
+                    );
                 }
                 "thinking" if main && !self.thought_streamed => {
                     let model = msg["message"]["model"].as_str();
@@ -288,6 +291,7 @@ impl Stream {
             let cut = str_at(msg, "stop_reason") == "max_tokens";
             out.push(AcpEvent::Done {
                 stop_reason: if cut { "max_tokens" } else { "end_turn" }.into(),
+                reply: None,
             });
             Outcome::Done
         };
@@ -531,7 +535,8 @@ mod tests {
                 AcpEvent::Text("Two files.".into()),
                 AcpEvent::Usage(done_usage()),
                 AcpEvent::Done {
-                    stop_reason: "end_turn".into()
+                    stop_reason: "end_turn".into(),
+                    reply: None,
                 },
             ]
         );
@@ -628,7 +633,8 @@ mod tests {
                     ..GrokUsage::default()
                 }),
                 AcpEvent::Done {
-                    stop_reason: "end_turn".into()
+                    stop_reason: "end_turn".into(),
+                    reply: None,
                 },
             ]
         );
@@ -678,7 +684,8 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&AcpEvent::Done {
-                stop_reason: "max_tokens".into()
+                stop_reason: "max_tokens".into(),
+                reply: None,
             })
         );
         assert_eq!(s.finish(), Ok(()));

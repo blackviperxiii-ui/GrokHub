@@ -298,6 +298,13 @@ pub struct OpenLoopItem {
     #[serde(default)]
     pub key: String,
     #[serde(default)]
+    pub next_action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why_now: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_artifact: String,
+    /// Internal derived compatibility summary mirroring `next_action`.
+    #[serde(default)]
     pub summary: String,
     #[serde(default)]
     pub status: String,
@@ -731,12 +738,86 @@ pub fn reflect_session(
         Some(nyx_core::BACKGROUND_EFFORT),
         class,
         class,
-        input,
+        input.clone(),
     )
-    .in_session(&info.id);
+    .in_session(&info.id)
+    .with_text_format(DIALOGUE_REFLECT_FORMAT);
     let routed = call_model(client, &call, cancel).map_err(|e| e.to_string())?;
+    let mut total_tokens = routed.tokens;
     let raw_output = parse_output(&routed.out.text)?;
-    let mut output = sanitize_output(raw_output);
+    let source_user_turns: Vec<&str> = exchanges
+        .iter()
+        .filter(|ex| ex.safe && !ex.user.trim().is_empty())
+        .map(|ex| ex.user.as_str())
+        .collect();
+    let had_open_loop_drafts = raw_output.open_loops.iter().any(|l| {
+        nyx_core::anticipation::LoopStatus::parse(&l.status)
+            == nyx_core::anticipation::LoopStatus::Open
+    });
+    let (mut output, rejected_reasons) = sanitize_output_with_exchanges(raw_output, &exchanges);
+
+    // At most one bounded re-prompt when every proposed open loop failed the quality gate.
+    if had_open_loop_drafts
+        && !output.open_loops.iter().any(|l| {
+            nyx_core::anticipation::LoopStatus::parse(&l.status)
+                == nyx_core::anticipation::LoopStatus::Open
+        })
+        && !rejected_reasons.is_empty()
+        && !cancel.is_cancelled()
+    {
+        let feedback = nyx_core::text_quality::rejection_feedback(&rejected_reasons);
+        let mut retry_input = input;
+        retry_input.push(InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(routed.out.text)],
+        });
+        retry_input.push(InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(format!(
+                "Your previous open_loops failed the quality check ({feedback}). \
+                 Rewrite the JSON with ONLY concrete, actionable, non-echo, non-sensitive \
+                 open_loops (next_action, why_now, target_artifact, key, status), or return \
+                 open_loops: [] when no concrete next step exists."
+            ))],
+        });
+        let retry_call = ModelCall::xai(
+            model,
+            Some(nyx_core::BACKGROUND_EFFORT),
+            class,
+            class,
+            retry_input,
+        )
+        .in_session(&info.id)
+        .with_text_format(DIALOGUE_REFLECT_FORMAT);
+        if let Ok(retry_routed) = call_model(client, &retry_call, cancel) {
+            total_tokens.input = total_tokens.input.saturating_add(retry_routed.tokens.input);
+            total_tokens.cached = total_tokens
+                .cached
+                .saturating_add(retry_routed.tokens.cached);
+            total_tokens.out = total_tokens.out.saturating_add(retry_routed.tokens.out);
+            total_tokens.reasoning = total_tokens
+                .reasoning
+                .saturating_add(retry_routed.tokens.reasoning);
+            total_tokens.cost_ticks = total_tokens
+                .cost_ticks
+                .saturating_add(retry_routed.tokens.cost_ticks);
+            if let Ok(retry_raw) = parse_output(&retry_routed.out.text) {
+                let (retry_loops, _) =
+                    sanitize_open_loops(retry_raw.open_loops, &source_user_turns);
+                let mut seen_keys: BTreeSet<String> =
+                    output.open_loops.iter().map(|l| l.key.clone()).collect();
+                for item in retry_loops {
+                    if nyx_core::anticipation::LoopStatus::parse(&item.status)
+                        == nyx_core::anticipation::LoopStatus::Open
+                        && seen_keys.insert(item.key.clone())
+                    {
+                        output.open_loops.push(item);
+                    }
+                }
+            }
+        }
+    }
+
     match temporal_generation.and_then(|before| {
         crate::temporal_memory::wipe_generation(config_dir).map(|after| (before, after))
     }) {
@@ -787,13 +868,20 @@ pub fn reflect_session(
     Ok(DialogueReflectOutcome::Completed(Box::new(
         DialogueReflectReport {
             output,
-            tokens: routed.tokens,
+            tokens: total_tokens,
             sync,
             personal,
             soul,
         },
     )))
 }
+
+/// Strict JSON Schema for dialogue reflection, passed through the local
+/// `json_schema` path after `local_harness::grammar::sanitize`.
+pub const DIALOGUE_REFLECT_FORMAT: crate::client::TextFormat = crate::client::TextFormat {
+    name: "dialogue_reflect",
+    schema: r#"{"type":"object","properties":{"desired_output_met":{"type":["boolean","null"]},"what_worked":{"type":"array","items":{"type":"string"}},"what_could_be_different":{"type":"array","items":{"type":"string"}},"personal_updates":{"type":"array","items":{"type":"object","properties":{"group":{"type":"string"},"slot_key":{"type":"string"},"summary":{"type":"string"},"confidence":{"type":"number"}},"required":["group","slot_key","summary","confidence"],"additionalProperties":false}},"memory_cards":{"type":"array","items":{"type":"object","properties":{"summary":{"type":"string"},"category":{"type":"string"},"why_saved":{"type":"string"},"replaces":{"type":["string","null"]}},"required":["summary","category","why_saved","replaces"],"additionalProperties":false}},"playbook_candidates":{"type":"array","items":{"type":"object","properties":{"rule":{"type":"string"},"topic":{"type":"string"},"source_kind":{"type":"string","enum":["explicit_correction","observed_pattern"]},"contradicts":{"type":["string","null"]},"rationale":{"type":"string"}},"required":["rule","topic","source_kind","contradicts","rationale"],"additionalProperties":false}},"soul_drift_signals":{"type":"array","items":{"type":"object","properties":{"dimension":{"type":"string"},"direction":{"type":"string"},"evidence":{"type":"string"}},"required":["dimension","direction","evidence"],"additionalProperties":false}},"open_loops":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"next_action":{"type":"string"},"why_now":{"type":"string"},"target_artifact":{"type":"string"},"status":{"type":"string","enum":["open","closed"]}},"required":["key","next_action","why_now","target_artifact","status"],"additionalProperties":false}},"workflow_patterns":{"type":"array","items":{"type":"object","properties":{"trigger":{"type":"string"},"next_step":{"type":"string"},"confidence":{"type":"number"}},"required":["trigger","next_step","confidence"],"additionalProperties":false}},"temporal_memories":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"aspect_type":{"type":"string","enum":["fact","preference","event","goal"]},"topic":{"type":"string"},"source_turns":{"type":"array","items":{"type":"integer"}},"valid_from":{"type":["string","null"]},"valid_to":{"type":["string","null"]}},"required":["content","aspect_type","topic","source_turns","valid_from","valid_to"],"additionalProperties":false}}},"required":["desired_output_met","what_worked","what_could_be_different","personal_updates","memory_cards","playbook_candidates","soul_drift_signals","open_loops","workflow_patterns","temporal_memories"],"additionalProperties":false}"#,
+};
 
 const SYSTEM_PROMPT: &str = "\
 You review one redacted user/assistant conversation after it settles and return ONLY one JSON \
@@ -802,11 +890,29 @@ what_could_be_different (string[]), personal_updates ([{\"group\",\"slot_key\",\
 memory_cards ([{\"summary\",\"category\",\"why_saved\",\"replaces\"}]), \
 playbook_candidates ([{\"rule\",\"topic\",\"source_kind\":\"explicit_correction\"|\"observed_pattern\",\
 \"contradicts\",\"rationale\"}]), soul_drift_signals ([{\"dimension\",\"direction\",\"evidence\"}]), \
-open_loops ([{\"key\",\"summary\",\"status\"}]), \
+open_loops ([{\"key\",\"next_action\",\"why_now\",\"target_artifact\",\"status\"}]), \
 workflow_patterns ([{\"trigger\",\"next_step\",\"confidence\"}]), \
 temporal_memories ([{\"content\",\"aspect_type\":\"fact\"|\"preference\"|\"event\"|\"goal\",\"topic\",\"source_turns\":[1],\"valid_from\",\"valid_to\"}]). \
-temporal_memories holds only information the user stated; source_turns lists the user turn numbers. \
-Use the same topic for statements that replace one another, such as user:job. \
+Every entry in memory_cards, personal_updates, and temporal_memories must be a durable, reusable fact, \
+standing preference, or lasting constraint — never ephemeral status updates (such as \"waiting on usage reset\" \
+or \"feeling overwhelmed today\"), raw quotes, or verbatim chat echoes. Rewriting a transient line into \
+third-person phrasing does not make it durable. \
+An open_loop qualifies ONLY as: (a) a concrete next step the user can take (imperative or second-person, <= 72 chars), \
+(b) a decision or answer the user still owes, or (c) a time-bound follow-up. \
+A passive \"waiting on X\" qualifies ONLY when it includes a concrete unblock condition or due time/deadline. \
+Close a waiting loop (status: \"closed\", same key) when a later turn says the condition happened. \
+Put the imperative action or owed decision in next_action, the trigger/unblock condition/deadline in why_now, \
+and the file, printer, PR, setting, or link in target_artifact (empty string when none). \
+Forbid echoing, restating, or summarizing what the user said. Forbid third-person narration \
+(such as \"Check if user...\" or \"user feels...\"). Return [] for open_loops when no concrete next action exists. \
+Privacy Tier A: NEVER store secrets, tokens, API keys, passwords, private keys, emails, phone numbers, SSNs, \
+national IDs, bank details, card numbers, or street addresses in any field or metadata. \
+Privacy Tier B: DO NOT auto-save sensitive personal topics (racial/ethnic origin, political opinions, religious \
+or philosophical beliefs, trade-union membership, genetic or biometric data, health/medical, sex life or sexual \
+orientation, gender identity, emotional venting, HR, legal, financial, or relationship matters) in any automatic \
+memory field, open_loops, Home, Pulse, or toasts. \
+temporal_memories holds only durable facts, preferences, goals, or concrete scheduled events the user stated; \
+source_turns lists the user turn numbers. Use the same topic for statements that replace one another, such as user:job. \
 Mark temporary events as event and give valid_from and valid_to as RFC 3339 or null. \
 Rules must be concise style, formatting, or collaboration preferences only — never weaken safety, \
 approvals, honesty, privacy, or consent. Omit secrets and raw quotes. Return empty arrays when none apply.";
@@ -817,65 +923,393 @@ fn parse_output(raw: &str) -> Result<DialogueReflectOutput, String> {
         .map_err(|e| format!("dialogue_reflect reply was not valid JSON: {e}"))
 }
 
+fn clean_non_sensitive_meta(raw: &str) -> Option<String> {
+    use nyx_core::text_quality::{classify_sensitivity, contains_tier_a, Sensitivity};
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || contains_tier_a(trimmed)
+        || classify_sensitivity(trimmed) == Sensitivity::PersonalSensitive
+    {
+        return None;
+    }
+    let clean = sanitize_meta_field(trimmed)?;
+    if contains_tier_a(&clean) || classify_sensitivity(&clean) == Sensitivity::PersonalSensitive {
+        return None;
+    }
+    Some(clean)
+}
+
 fn sanitize_string_list(items: Vec<String>) -> Vec<String> {
     items
         .into_iter()
-        .filter_map(|s| sanitize_meta_field(&s))
+        .filter_map(|s| clean_non_sensitive_meta(&s))
         .take(LIST_FIELD_CAP)
         .collect()
 }
 
+fn matching_source_turns<'a>(text: &str, turns: &'a [(u32, &'a str)]) -> Vec<&'a str> {
+    let tokens = content_token_set(text);
+    turns
+        .iter()
+        .filter_map(|(_, user)| {
+            if nyx_core::text_quality::is_echo(text, user) {
+                return Some(*user);
+            }
+            if tokens.len() >= 2 && content_token_set(user).intersection(&tokens).count() >= 2 {
+                return Some(*user);
+            }
+            None
+        })
+        .collect()
+}
+
+fn sanitize_open_loops(
+    items: Vec<OpenLoopItem>,
+    sources: &[&str],
+) -> (Vec<OpenLoopItem>, Vec<nyx_core::text_quality::RejectReason>) {
+    use nyx_core::anticipation::LoopStatus;
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, evaluate_open_loop, QualityVerdict, RejectReason,
+        Sensitivity,
+    };
+
+    let mut kept = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen_dedup = BTreeSet::new();
+
+    let push_reason = |list: &mut Vec<RejectReason>, r: RejectReason| {
+        if !list.contains(&r) {
+            list.push(r);
+        }
+    };
+
+    for l in items {
+        if kept.len() >= LIST_FIELD_CAP {
+            break;
+        }
+        let status = LoopStatus::parse(&l.status);
+        if status == LoopStatus::Closed {
+            let raw_key = l.key.trim();
+            if raw_key.is_empty() || contains_tier_a(raw_key) {
+                continue;
+            }
+            kept.push(OpenLoopItem {
+                key: slug(raw_key),
+                next_action: String::new(),
+                why_now: String::new(),
+                target_artifact: String::new(),
+                summary: String::new(),
+                status: "closed".into(),
+            });
+            continue;
+        }
+
+        if !l.key.trim().is_empty() && contains_tier_a(l.key.trim()) {
+            push_reason(&mut rejected, RejectReason::SecretOrNonPlainText);
+            continue;
+        }
+
+        // Tier A fields are stripped before storage; Tier B in any field drops the ambient loop.
+        let why_raw = l.why_now.trim();
+        let why_now = if why_raw.is_empty() || contains_tier_a(why_raw) {
+            String::new()
+        } else if classify_sensitivity(why_raw) == Sensitivity::PersonalSensitive {
+            push_reason(&mut rejected, RejectReason::SensitiveOnAmbientSurface);
+            continue;
+        } else {
+            sanitize_meta_field(why_raw).unwrap_or_default()
+        };
+
+        let art_raw = l.target_artifact.trim();
+        let target_artifact = if art_raw.is_empty() || contains_tier_a(art_raw) {
+            String::new()
+        } else if classify_sensitivity(art_raw) == Sensitivity::PersonalSensitive {
+            push_reason(&mut rejected, RejectReason::SensitiveOnAmbientSurface);
+            continue;
+        } else {
+            sanitize_meta_field(art_raw).unwrap_or_default()
+        };
+
+        let raw_action = if !l.next_action.trim().is_empty() {
+            l.next_action.trim()
+        } else {
+            l.summary.trim()
+        };
+        if raw_action.is_empty() {
+            push_reason(&mut rejected, RejectReason::Empty);
+            continue;
+        }
+        if contains_tier_a(raw_action) {
+            push_reason(&mut rejected, RejectReason::SecretOrNonPlainText);
+            continue;
+        }
+        let Some(next_action) = sanitize_meta_field(raw_action) else {
+            push_reason(&mut rejected, RejectReason::SecretOrNonPlainText);
+            continue;
+        };
+
+        let why_opt = (!why_now.is_empty()).then_some(why_now.as_str());
+        let art_opt = (!target_artifact.is_empty()).then_some(target_artifact.as_str());
+        match evaluate_open_loop(&next_action, why_opt, art_opt, sources) {
+            QualityVerdict::Accept { dedup_key, .. } => {
+                if !seen_dedup.insert(dedup_key) {
+                    continue;
+                }
+                let key = if l.key.trim().is_empty() {
+                    slug(&next_action)
+                } else {
+                    slug(&l.key)
+                };
+                kept.push(OpenLoopItem {
+                    key,
+                    next_action: next_action.clone(),
+                    why_now,
+                    target_artifact,
+                    summary: next_action,
+                    status: "open".into(),
+                });
+            }
+            QualityVerdict::Reject(reasons) => {
+                for r in reasons {
+                    push_reason(&mut rejected, r);
+                }
+            }
+        }
+    }
+
+    (kept, rejected)
+}
+
+#[cfg(test)]
 fn sanitize_output(out: DialogueReflectOutput) -> DialogueReflectOutput {
-    DialogueReflectOutput {
+    sanitize_output_with_sources(out, &[]).0
+}
+
+fn sanitize_output_with_exchanges(
+    out: DialogueReflectOutput,
+    exchanges: &[Exchange],
+) -> (
+    DialogueReflectOutput,
+    Vec<nyx_core::text_quality::RejectReason>,
+) {
+    let turns: Vec<(u32, &str)> = exchanges
+        .iter()
+        .filter(|ex| ex.safe && !ex.user.trim().is_empty())
+        .map(|ex| (ex.turn, ex.user.as_str()))
+        .collect();
+    let all_turns: Vec<(u32, &str)> = exchanges
+        .iter()
+        .filter(|ex| !ex.user.trim().is_empty())
+        .map(|ex| (ex.turn, ex.user.as_str()))
+        .collect();
+    sanitize_output_inner(out, &turns, &all_turns)
+}
+
+#[cfg(test)]
+fn sanitize_output_with_sources(
+    out: DialogueReflectOutput,
+    sources: &[&str],
+) -> (
+    DialogueReflectOutput,
+    Vec<nyx_core::text_quality::RejectReason>,
+) {
+    let turns: Vec<(u32, &str)> = sources
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| ((idx + 1) as u32, *s))
+        .collect();
+    sanitize_output_inner(out, &turns, &turns)
+}
+
+fn sanitize_output_inner(
+    out: DialogueReflectOutput,
+    turns: &[(u32, &str)],
+    all_turns: &[(u32, &str)],
+) -> (
+    DialogueReflectOutput,
+    Vec<nyx_core::text_quality::RejectReason>,
+) {
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, contains_tier_a_secret, evaluate_with,
+        QualityVerdict, Sensitivity, Surface,
+    };
+
+    let source_refs: Vec<&str> = turns.iter().map(|(_, s)| *s).collect();
+    let (open_loops, open_loop_reasons) = sanitize_open_loops(out.open_loops, &source_refs);
+
+    let mut seen_personal = BTreeSet::new();
+    let personal_updates = out
+        .personal_updates
+        .into_iter()
+        .filter_map(|u| {
+            let group = if u.group.trim().is_empty() {
+                "About".into()
+            } else {
+                clean_non_sensitive_meta(&u.group)?
+            };
+            let slot_raw = u.slot_key.trim();
+            if contains_tier_a(slot_raw)
+                || classify_sensitivity(slot_raw) == Sensitivity::PersonalSensitive
+            {
+                return None;
+            }
+            let slot_key = slug(slot_raw);
+            let summary = clean_non_sensitive_meta(&u.summary)?;
+            let matched = matching_source_turns(&summary, all_turns);
+            if matched.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &summary, &matched, false)
+            else {
+                return None;
+            };
+            if !seen_personal.insert((slot_key.clone(), dedup_key)) {
+                return None;
+            }
+            Some(PersonalUpdate {
+                group,
+                slot_key,
+                summary,
+                confidence: u.confidence.clamp(0.0, 1.0),
+            })
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
+    let mut seen_cards = BTreeSet::new();
+    let memory_cards = out
+        .memory_cards
+        .into_iter()
+        .filter_map(|c| {
+            let summary = clean_non_sensitive_meta(&c.summary)?;
+            let category = if c.category.trim().is_empty() {
+                "about".into()
+            } else {
+                clean_non_sensitive_meta(&c.category)?
+            };
+            let why_saved = if c.why_saved.trim().is_empty() {
+                String::new()
+            } else {
+                clean_non_sensitive_meta(&c.why_saved)?
+            };
+            let replaces = match c.replaces {
+                Some(r) if !r.trim().is_empty() => Some(clean_non_sensitive_meta(&r)?),
+                _ => None,
+            };
+            let matched = matching_source_turns(&summary, all_turns);
+            if matched.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &summary, &matched, false)
+            else {
+                return None;
+            };
+            if !seen_cards.insert(dedup_key) {
+                return None;
+            }
+            Some(MemoryCardDraft {
+                summary,
+                category,
+                why_saved,
+                replaces,
+            })
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
+    let mut seen_temporal = BTreeSet::new();
+    let temporal_memories = out
+        .temporal_memories
+        .into_iter()
+        .filter_map(|mut m| {
+            if contains_tier_a(&m.content)
+                || classify_sensitivity(&m.content) == Sensitivity::PersonalSensitive
+                || (!m.topic.trim().is_empty()
+                    && (contains_tier_a(&m.topic)
+                        || classify_sensitivity(&m.topic) == Sensitivity::PersonalSensitive))
+            {
+                return None;
+            }
+            m.content = nyx_core::temporal_memory::check_text(&m.content).ok()?;
+            if !m.topic.is_empty() {
+                m.topic = nyx_core::temporal_memory::check_text(&m.topic).ok()?;
+            }
+            let cited: Vec<&str> = if m.source_turns.is_empty() {
+                matching_source_turns(&m.content, all_turns)
+            } else {
+                all_turns
+                    .iter()
+                    .filter(|(turn, _)| m.source_turns.contains(turn))
+                    .map(|(_, s)| *s)
+                    .collect()
+            };
+            if cited.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &m.content, &cited, false)
+            else {
+                return None;
+            };
+            if !seen_temporal.insert((m.aspect_type.clone(), dedup_key)) {
+                return None;
+            }
+            Some(m)
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
+    let sanitized = DialogueReflectOutput {
         desired_output_met: out.desired_output_met,
         what_worked: sanitize_string_list(out.what_worked),
         what_could_be_different: sanitize_string_list(out.what_could_be_different),
-        personal_updates: out
-            .personal_updates
-            .into_iter()
-            .filter_map(|u| {
-                Some(PersonalUpdate {
-                    group: sanitize_meta_field(&u.group).unwrap_or_else(|| "About".into()),
-                    slot_key: slug(&u.slot_key),
-                    summary: sanitize_meta_field(&u.summary)?,
-                    confidence: u.confidence.clamp(0.0, 1.0),
-                })
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
-        memory_cards: out
-            .memory_cards
-            .into_iter()
-            .filter_map(|c| {
-                Some(MemoryCardDraft {
-                    summary: sanitize_meta_field(&c.summary)?,
-                    category: sanitize_meta_field(&c.category).unwrap_or_else(|| "about".into()),
-                    why_saved: sanitize_meta_field(&c.why_saved).unwrap_or_default(),
-                    replaces: c.replaces.and_then(|r| sanitize_meta_field(&r)),
-                })
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
+        personal_updates,
+        memory_cards,
         playbook_candidates: out
             .playbook_candidates
             .into_iter()
             .filter_map(|c| {
                 let raw_rule = c.rule.trim();
-                if raw_rule.is_empty() || redact_secrets(raw_rule) != raw_rule {
+                if raw_rule.is_empty()
+                    || redact_secrets(raw_rule) != raw_rule
+                    || contains_tier_a(raw_rule)
+                    || classify_sensitivity(raw_rule) == Sensitivity::PersonalSensitive
+                    || unsafe_to_learn(raw_rule).is_some()
+                {
                     return None;
                 }
-                if unsafe_to_learn(raw_rule).is_some() {
+                if !c.topic.trim().is_empty()
+                    && (contains_tier_a(&c.topic)
+                        || classify_sensitivity(&c.topic) == Sensitivity::PersonalSensitive)
+                {
                     return None;
                 }
+                let contradicts = match c.contradicts {
+                    Some(x) if !x.trim().is_empty() => clean_non_sensitive_meta(&x),
+                    _ => None,
+                };
+                let rationale = if c.rationale.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean_non_sensitive_meta(&c.rationale)?
+                };
                 Some(PlaybookCandidateDraft {
                     rule: collapse_clip(raw_rule, SNIPPET_MAX_CHARS),
                     topic: slug(&c.topic),
                     source_kind: c.source_kind,
-                    contradicts: c
-                        .contradicts
-                        .and_then(|x| sanitize_meta_field(&x))
-                        .filter(|x| !x.is_empty()),
-                    rationale: sanitize_meta_field(&c.rationale).unwrap_or_default(),
+                    contradicts,
+                    rationale,
                 })
             })
             .take(LIST_FIELD_CAP)
@@ -884,57 +1318,35 @@ fn sanitize_output(out: DialogueReflectOutput) -> DialogueReflectOutput {
             .soul_drift_signals
             .into_iter()
             .filter_map(|s| {
-                Some(SoulDriftSignal {
-                    dimension: sanitize_meta_field(&s.dimension)?,
-                    direction: sanitize_meta_field(&s.direction)?,
-                    evidence: sanitize_meta_field(&s.evidence).unwrap_or_default(),
-                })
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
-        open_loops: out
-            .open_loops
-            .into_iter()
-            .filter_map(|l| {
-                let summary = sanitize_meta_field(&l.summary)?;
-                let key = if l.key.trim().is_empty() {
-                    slug(&summary)
+                let evidence = if s.evidence.trim().is_empty() {
+                    String::new()
                 } else {
-                    slug(&l.key)
+                    clean_non_sensitive_meta(&s.evidence)?
                 };
-                Some(OpenLoopItem {
-                    key,
-                    summary,
-                    status: sanitize_meta_field(&l.status).unwrap_or_else(|| "open".into()),
+                Some(SoulDriftSignal {
+                    dimension: clean_non_sensitive_meta(&s.dimension)?,
+                    direction: clean_non_sensitive_meta(&s.direction)?,
+                    evidence,
                 })
             })
             .take(LIST_FIELD_CAP)
             .collect(),
-        temporal_memories: out
-            .temporal_memories
-            .into_iter()
-            .filter_map(|mut m| {
-                m.content = nyx_core::temporal_memory::check_text(&m.content).ok()?;
-                if !m.topic.is_empty() {
-                    m.topic = nyx_core::temporal_memory::check_text(&m.topic).ok()?;
-                }
-                Some(m)
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
+        open_loops,
+        temporal_memories,
         workflow_patterns: out
             .workflow_patterns
             .into_iter()
             .filter_map(|w| {
                 Some(WorkflowPattern {
-                    trigger: sanitize_meta_field(&w.trigger)?,
-                    next_step: sanitize_meta_field(&w.next_step)?,
+                    trigger: clean_non_sensitive_meta(&w.trigger)?,
+                    next_step: clean_non_sensitive_meta(&w.next_step)?,
                     confidence: w.confidence.clamp(0.0, 1.0),
                 })
             })
             .take(LIST_FIELD_CAP)
             .collect(),
-    }
+    };
+    (sanitized, open_loop_reasons)
 }
 
 /// Load `{config}/learn/playbook_candidates.json`; missing or corrupt reads as empty.

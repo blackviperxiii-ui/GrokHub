@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Print Lab's Slicer at laptop, 1080p, 1440p and ultrawide sizes. Checks the
+// Print Lab's Slicer at small and common laptop, 1080p, 1440p and ultrawide sizes. Checks the
 // layout of each state and saves a picture of it. Exits 1 on a layout problem.
 //
 //   SHOTS_OUT=/tmp/studio node e2e/print-lab-studio-shot.mjs
@@ -19,10 +19,19 @@ const PORT = Number(process.env.SHOTS_PORT || 5197);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const SCALE = Number(process.env.SHOTS_SCALE || 1);
 // SHOTS_WIDTH picks one size.
-const SIZES = [[1280, 720], [1920, 1080], [2560, 1440], [3440, 1440]]
+const SIZES = [[1280, 720], [1366, 768], [1440, 900], [1920, 1080], [2560, 1440], [3440, 1440]]
   .filter(([width]) => !process.env.SHOTS_WIDTH || width === Number(process.env.SHOTS_WIDTH));
 /** The control under a visible label. */
 const field = (page, name) => page.locator(".studio label", { has: page.locator("span", { hasText: new RegExp(`^\\s*${name}\\s*$`) }) });
+
+// What a slicer says when it gives up: one line that matters, then many that don't.
+const LONG_ERROR = [
+  "The slicer stopped: 2 objects are outside the print volume, and the wipe tower collides with a skirt.",
+  "  object cube.stl: bounding box 310.0 x 220.0 x 80.0 mm exceeds bed 250 x 250 x 250 mm",
+  "  object bracket-left-with-a-very-long-file-name-that-keeps-going-and-going.stl: Z height 261.4 mm exceeds 250 mm",
+  ...Array.from({ length: 24 }, (_, i) => `  [slicer] layer ${i + 1}: thin wall below nozzle width at perimeter ${i * 7 + 3}, skipped /home/user/.config/slicer/process/0.20mm.json`),
+  "exit status 1",
+].join("\n");
 
 // A finished slice, a send check that passes, and a printer without a CFS.
 const HOOK = `(() => {
@@ -35,6 +44,14 @@ const HOOK = `(() => {
   window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
     args = args || {};
     const mode = window.__STUDIO__ || {};
+    if (cmd === "print_lab_orientation_preview") {
+      // The preview fixture is a right tetrahedron. Show its largest face down.
+      const current = { rotation: [[1,0,0],[0,1,0],[0,0,1]], height: 40, contact: 800, overhang: 0 };
+      const best = { rotation: [[-.707107,0,.707107],[-.408248,.816497,-.408248],[-.57735,-.57735,-.57735]],
+        height: 23.094, contact: 1385.64, overhang: 0 };
+      return { stamp: "fixture", result: { kind: "suggestions", current, options: [best] } };
+    }
+    if (cmd === "print_lab_orientation_cancel") return;
     if (cmd === "print_lab_fleet" && mode.fleet === "waits") return new Promise(() => {});
     if (cmd === "print_lab_fleet" && mode.fleet === "fails" && !window.__FLEET_BACK__) throw "The saved printer list can't be read.";
     if (cmd === "print_lab_fleet" && mode.fleet === "empty") return { printers: window.__ADDED_FLEET__ || [] };
@@ -63,14 +80,17 @@ const HOOK = `(() => {
       };
     }
     if (cmd === "print_lab_send_approve_print") window.__APPROVED__ = true;
-    if (cmd === "print_lab_slice_start" && (mode.prepare || mode.prepareFail)) {
-      window.__SLICED__ = true;
-      return { id: 9, model: args.request.model, state: "running", percent: 42, message: "Slicing" };
+    if (cmd === "print_lab_slice_start" && (mode.prepare || mode.prepareFail || mode.sliceFails)) {
+      window.__SLICED__ = (window.__SLICED__ || 8) + 1;
+      return { id: window.__SLICED__, model: args.request.model, state: "running", percent: 42, message: "Slicing" };
     }
     if (cmd === "print_lab_slice_status" && window.__SLICED__) {
+      if (mode.sliceFails && !window.__SLICER_BACK__) {
+        return { id: window.__SLICED__, model: "cube.stl", state: "failed", error: mode.sliceFails, ...(mode.raw ? { details: mode.sliceFails } : {}) };
+      }
       if (mode.prepareFail) {
         return {
-          id: 9,
+          id: window.__SLICED__,
           model: "Knife 2.3mf",
           state: "failed",
           error: "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
@@ -83,7 +103,7 @@ const HOOK = `(() => {
         };
       }
       return {
-        id: 9, model: "cube.stl", state: "done", slicer: "OrcaSlicer", saved: "cube.gcode", path: "/home/user/cube.gcode",
+        id: window.__SLICED__, model: "cube.stl", state: "done", slicer: "OrcaSlicer", saved: "cube.gcode", path: "/home/user/cube.gcode",
         predictionS: 3600, layers: [100], totalGrams: 31, cost: null, filaments: [], calibration: true,
         ...(mode.repaired ? {
           repairNote: "Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm",
@@ -108,6 +128,8 @@ const HOOK = `(() => {
       } };
     }
     if (cmd === "print_lab_session_tune") {
+      window.__TUNES__ = (window.__TUNES__ || 0) + 1;
+      if (mode.tuneFails) throw mode.tuneFails;
       const reply = await orig(cmd, args);
       return {
         state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") },
@@ -115,6 +137,7 @@ const HOOK = `(() => {
       };
     }
     if (cmd === "print_lab_session_sync" || cmd === "print_lab_session_edit") {
+      if (cmd === "print_lab_session_sync" && mode.measures) await new Promise((done) => setTimeout(done, mode.measures));
       const reply = await orig(cmd, args);
       return mode.blocked ? reply : { ...reply, state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") } };
     }
@@ -207,6 +230,18 @@ async function focused(want) {
 }
 
 const STATES = [
+  { name: "orientation", mode: {}, async go(page) {
+    await page.getByRole("button", { name: "Auto-Orient", exact: true }).click();
+    await page.getByText("Better orientation found").waitFor();
+    await page.locator(".orientation").evaluate((el) => {
+      const inspector = el.closest(".studio-scroll");
+      el.scrollIntoView({ block: inspector && el.clientHeight > inspector.clientHeight ? "end" : "center" });
+    });
+    for (const name of ["Apply", "Keep current"]) {
+      const action = page.locator(".orientation").getByRole("button", { name, exact: true });
+      await action.click({ trial: true });
+    }
+  } },
   { name: "tune", mode: {} },
   { name: "blocked-advanced", mode: { blocked: true }, async go(page) {
     await page.locator(".advanced > summary").click();
@@ -313,6 +348,58 @@ const STATES = [
     const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
     if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
   } },
+  { name: "measuring", mode: { measures: 4000 }, async go(page) {
+    const card = page.getByRole("region", { name: "AI Auto-Tune" });
+    await card.getByText("Measuring mesh…").waitFor({ timeout: 3000 });
+    // The rest of the form works meanwhile.
+    await page.getByRole("button", { name: "Quality", exact: true }).click();
+    if (await page.getByRole("button", { name: "Quality", exact: true }).getAttribute("aria-pressed") !== "true") throw new Error("the form waits for the measuring");
+  } },
+  { name: "stopped-short", mode: { tuneFails: "This model has no shape to measure." }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const strip = page.getByRole("region", { name: "Prepare to print" });
+    await strip.getByRole("button", { name: "Retry" }).waitFor();
+    if (await strip.locator("details").count()) throw new Error("a short reason is folded away");
+  } },
+  { name: "stopped-long", mode: { sliceFails: LONG_ERROR }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const strip = page.getByRole("region", { name: "Prepare to print" });
+    await strip.getByRole("button", { name: "Retry" }).waitFor();
+    await strip.locator("summary").click();
+    const text = strip.locator("pre");
+    const shown = await text.evaluate((el, whole) => ({
+      whole: el.textContent === whole, sideways: el.scrollWidth > el.clientWidth + 1,
+      inFoot: el.getBoundingClientRect().top >= document.querySelector(".studio-foot").getBoundingClientRect().top - 1, top: el.getBoundingClientRect().top,
+    }), LONG_ERROR);
+    if (!shown.whole || shown.sideways || !shown.inFoot || shown.top < 0) throw new Error(`the full error doesn't show whole: ${JSON.stringify(shown)}`);
+    // The wheel reaches its last line.
+    await text.hover();
+    await page.mouse.wheel(0, 20_000);
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".studio-flow pre");
+      return el.scrollHeight - el.clientHeight - el.scrollTop < 2;
+    }, null, { timeout: 3000 });
+  } },
+  { name: "stopped-long-raw", mode: { sliceFails: LONG_ERROR, raw: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const strip = page.getByRole("region", { name: "Prepare to print" });
+    await strip.getByRole("button", { name: "Retry" }).waitFor();
+    // A long reason and the slicer's raw output unfold as one text, in one box.
+    await strip.locator("summary", { hasText: "Full error" }).click();
+    const shown = await strip.locator("pre").evaluateAll((all, whole) => ({ boxes: all.length, whole: all[0]?.textContent === whole + "\n\n" + whole }), LONG_ERROR);
+    if (shown.boxes !== 1 || !shown.whole) throw new Error(`the reason and the raw output are not one whole text: ${JSON.stringify(shown)}`);
+  } },
+  { name: "stopped-retried", mode: { sliceFails: LONG_ERROR, sliced: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const strip = page.getByRole("region", { name: "Prepare to print" });
+    await strip.getByRole("button", { name: "Retry" }).waitFor();
+    await page.evaluate(() => { window.__SLICER_BACK__ = true; });
+    await strip.getByRole("button", { name: "Retry" }).click();
+    // One click runs it all again, with nothing to confirm on the way.
+    await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
+    const { tunes, approved } = await page.evaluate(() => ({ tunes: window.__TUNES__, approved: window.__APPROVED__ === true }));
+    if (tunes !== 2 || approved) throw new Error(`tuned ${tunes} times, approved: ${approved}`);
+  } },
   { name: "prepared-repaired", mode: { prepare: true, sliced: true, repaired: true }, async go(page) {
     await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
     await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
@@ -364,7 +451,7 @@ async function run(browser, [width, height], state) {
     await state.go?.(page);
     await page.waitForTimeout(400);
     const layout = await page.locator(".print-lab").getAttribute("data-studio");
-    problems.push(...await page.evaluate(audit, width >= 2560 ? "wide" : width >= 1900 ? "rail" : "stacked"));
+    problems.push(...await page.evaluate(audit, width >= 2560 ? "wide" : width >= 1366 ? "rail" : "stacked"));
     await page.screenshot({ path: join(OUT, `${state.name}-${width}x${height}.png`) });
     return { at: `${state.name} ${width}x${height} (${layout})`, problems };
   } catch (err) {
@@ -389,8 +476,8 @@ try {
   // Vite reloads every open page the first time it meets a dependency, which
   // puts the app back on Home. One pass that opens the preview meets them all.
   await run(browser, SIZES[0], STATES.find((state) => state.name === "send-ready"));
-  const jobs = SIZES.flatMap((size) => STATES.map((state) => [size, state]));
-  await Promise.all(Array.from({ length: 4 }, async () => {
+  const jobs = SIZES.flatMap((size) => STATES.filter((state) => !process.env.SHOTS_STATE || state.name === process.env.SHOTS_STATE).map((state) => [size, state]));
+  await Promise.all(Array.from({ length: process.env.SHOTS_STATE ? 1 : 4 }, async () => {
     for (let job = jobs.shift(); job; job = jobs.shift()) {
       const { at, problems } = await run(browser, ...job);
       console.log(`${problems.length ? "FAIL" : "ok  "} ${at}`);

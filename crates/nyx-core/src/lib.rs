@@ -47,6 +47,7 @@ pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
 pub mod chat_signals;
+pub mod chat_state;
 pub mod chat_view;
 pub mod chatgpt_siwc;
 pub mod chip_health;
@@ -147,6 +148,7 @@ pub use nyx_proto::inhabit;
 pub mod area_taste;
 pub mod ask_offers;
 pub mod board_watch;
+pub mod chat_sync_policy;
 /// The conversation core under every personality.
 pub mod conversation;
 pub mod day_brief;
@@ -162,6 +164,7 @@ pub mod learning;
 pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
+pub mod local_facts;
 pub mod local_fit;
 pub mod local_governor;
 pub mod local_hw_fit;
@@ -177,8 +180,13 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod mesh_blob_index;
 pub mod mesh_chat;
+pub mod mesh_collections;
+pub mod mesh_item_log;
+pub mod mesh_scan_cache;
 pub mod mesh_sync;
+pub mod mesh_sync_pass;
 pub mod mission;
 pub mod model_download;
 pub mod model_drop;
@@ -287,6 +295,9 @@ pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
 pub mod surface_dedup;
+pub mod sync_clock;
+pub mod sync_gc;
+pub mod sync_signal;
 pub mod systems_brief;
 pub mod talk;
 pub mod task;
@@ -303,6 +314,7 @@ pub mod update_feed;
 pub mod usage;
 pub mod user_files;
 pub mod verify;
+pub mod visible_reply;
 pub mod voice;
 pub mod voice_engine;
 pub mod voice_flow;
@@ -450,7 +462,8 @@ pub use chat_signals::{
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
-    chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
+    chat_find_step, cluster_gap, collapse_exact_repeat, collapse_exact_repeat_with,
+    effective_thought_fold, ends_for_collapse,
     is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
     prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
     session_thoughts_start_collapsed, split_thought, stretch_saved_skill, strip_known_prompt_echo,
@@ -458,8 +471,9 @@ pub use chat_view::{
     thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
     thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
     visible_turn_count_from, BubbleDelete, ChatKind, ChatView, MessageOrigin, PromptEcho,
-    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES,
-    CHAT_TAIL_SLACK, SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
+    ThinkTagFold, ThinkTagOut, ThoughtFold, ThoughtFoldAct, user_asked_to_repeat,
+    CHAT_BLOCK_GAP, CHAT_TAIL_FRAMES, CHAT_TAIL_SLACK, REPEAT_MIN_CHARS, REPEAT_MIN_WORDS,
+    SKILL_SAVED_MARK, SKILL_SAVED_NOTE, THOUGHT_CLUSTER_GAP, THOUGHT_ROW_LABEL,
 };
 pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
@@ -555,10 +569,10 @@ pub use hands::{
     PYATSPI_MISSING,
 };
 pub use harness_view::{
-    hide_from_transcript, is_blocked_harness_instruction, is_discarded_attempt_text,
-    is_harness_steering_text, plain_tool_words, scrub_assistant_tool_ids,
-    scrub_blocked_harness_instruction, scrub_visible_assistant_text, strip_harness_steering,
-    DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
+    hide_from_transcript, is_blocked_harness_instruction, is_compaction_artifact_text,
+    is_discarded_attempt_text, is_harness_steering_text, plain_tool_words,
+    scrub_assistant_tool_ids, scrub_blocked_harness_instruction, scrub_visible_assistant_text,
+    scrub_visible_assistant_text_for, strip_harness_steering, DISCARDED_ATTEMPT, FRIENDLY_BLOCKED,
 };
 pub use heartbeat::{
     heartbeat_acts, heartbeat_due, next_heartbeat_wait_ms, HeartbeatAct, HEARTBEAT_MS,
@@ -690,7 +704,7 @@ pub use pair::{
 };
 pub use paths::{
     cabin_session_cwd, cabin_work_root, canonical_session_cwd, chat_appears_in_history,
-    history_list_refresh_due, session_home, user_home,
+    default_new_project_root, history_list_refresh_due, projects_root, session_home, user_home,
 };
 pub use pc_health::{
     game_running, is_pc_health_card, observe, summary_card, BoundGuess, GameSession, ObserveOut,
@@ -717,7 +731,8 @@ pub use project::{
     project_menu_label, project_name_from_path, project_slug, project_work_path,
     refund_host_reserved, rename_node, resolve_acp_cwd, resolve_bind_path, restore_bound_path,
     seed_from_bound, settle_project_path, should_seed_sidebar, stage_project, toggle_folder,
-    upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct, ProjectNode,
+    unique_project_path, upsert_bound, visible_tree, DropOutcome, ProjectKind, ProjectMenuAct,
+    ProjectNode,
 };
 pub use recipe::{
     act_window_search_bin, bin_on_path, computer_cmd_line, computer_drive, computer_drive_for,
@@ -766,11 +781,6 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
-pub use text_quality::{
-    classify_sensitivity, dedup_key, evaluate, evaluate_with, has_actionable_value, is_echo,
-    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
-    Surface,
-};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
@@ -847,6 +857,11 @@ pub use stream::{
     sse_done, sse_live_delta, stream_was_truncated, take_ui_text, StreamTokenKind, StreamUsage,
 };
 pub use task::{HubTask, Receipt};
+pub use text_quality::{
+    classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
+    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
+    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+};
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,
     clean_tab_title, default_thread_title, delete_thread, display_tab_title, empty_chat_draft,
@@ -862,9 +877,14 @@ pub use trajectory::{
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
     encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
-    strip_turn_labels, thought_text, tool_detail_is_status, tool_display_title, tool_group_label,
-    tool_status_failed, tool_status_running, turn_needs_timeline, turn_says, views_up_to_last_user,
-    LiveBlock, LiveKind, ToolRow, TurnPart,
+    strip_turn_labels, strip_turn_labels_keep_blank, thought_text, tool_detail_is_status,
+    tool_display_title, tool_group_label, tool_status_failed, tool_status_running,
+    turn_needs_timeline, turn_says, views_up_to_last_user, LiveBlock, LiveKind, ToolRow, TurnPart,
+};
+pub use visible_reply::{
+    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
+    user_requested_writing, visible_reply_text, visible_reply_text_for, VisibleParts,
+    VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
 };
 pub use update_feed::{
     archive_digest, archived_digests, audio_check_card, automate_offer_card, automation_done_card,

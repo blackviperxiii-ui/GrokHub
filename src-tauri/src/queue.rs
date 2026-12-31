@@ -386,6 +386,9 @@ pub struct Job {
 #[serde(rename_all = "camelCase")]
 pub struct Queue {
     pub todos: Vec<Todo>,
+    /// Chat projection metadata for the active user plan, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<nyx_core::wire::PlanMeta>,
     pub tasks: Vec<Task>,
     /// The chat's helper work in worktrees. It is read from disk, so it is
     /// here after a relaunch, when there are no tasks.
@@ -526,7 +529,13 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
     let now_ms = nyx_core::now_ms();
     let needs_you = crate::helper_asks::needs_you(conversation_id);
     let working = crate::helper_asks::in_turn(conversation_id);
-    let todos = nyx_agent::todos_for(conversation_id)
+    // Chat projection: only an active/waiting user plan; never Nyx/legacy/finished.
+    let chat_plan = nyx_agent::chat_projection(conversation_id);
+    let plan_meta = chat_plan.as_ref().map(|p| p.meta.clone());
+    let todo_rows = chat_plan
+        .map(|p| p.todos)
+        .unwrap_or_default();
+    let todos = todo_rows
         .into_iter()
         .map(|todo| {
             // A task that has not started is not an ended helper's.
@@ -582,6 +591,7 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
         .collect();
     Queue {
         todos,
+        plan: plan_meta,
         tasks,
         work,
         work_error,

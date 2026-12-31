@@ -1,0 +1,1 @@
+- Learning: live SituationalContext from the desktop shell drives quiet/busy/gaming/Halt decision holds, and the daily action budget resets at local midnight.

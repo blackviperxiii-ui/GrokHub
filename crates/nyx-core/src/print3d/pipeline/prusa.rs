@@ -9,6 +9,7 @@ use super::gcode::{render, Names, Part};
 use super::job::{bounds, plain_3mf, shapes};
 use super::settings::{plain, Settings};
 use super::{invalid, simple_job, Output, Plan, SliceEngine, SliceError, SliceJob, SliceProgress};
+use crate::print3d::engines::EngineId;
 
 pub(super) struct PrusaSlicer;
 
@@ -178,12 +179,7 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
         _ => "aligned",
     };
     set("seam_position", seam.into());
-    set(
-        "perimeter_generator",
-        s.text("wall_generator")
-            .filter(|w| w == "arachne")
-            .unwrap_or("classic".into()),
-    );
+    s.translated(EngineId::PrusaSlicer, &mut set);
     set("thin_walls", flag(s.on("detect_thin_wall")));
     set("spiral_vase", flag(s.on("spiral_mode")));
     set(
@@ -282,7 +278,6 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
             s.speed("top_surface_speed", solid),
         ),
         ("gap_fill_speed", s.speed("gap_infill_speed", solid)),
-        ("bridge_speed", s.speed("bridge_speed", 50.0)),
         ("support_material_speed", s.speed("support_speed", sparse)),
         (
             "support_material_interface_speed",
@@ -325,10 +320,14 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
         "support_material_style",
         if tree { "organic" } else { "grid" }.into(),
     );
-    set(
-        "support_material_buildplate_only",
-        flag(s.on("support_on_build_plate_only")),
-    );
+    if let Some(scarf) = s.text("seam_slope_type") {
+        let placement = match scarf.as_str() {
+            "external" => "contours",
+            "all" => "everywhere",
+            _ => "nowhere",
+        };
+        set("scarf_seam_placement", placement.into());
+    }
     set(
         "support_material_contact_distance",
         number("support_top_z_distance", 0.2),
@@ -358,7 +357,6 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
     set("filament_diameter", number("filament_diameter", 1.75));
     set("filament_density", number("filament_density", 1.24));
     set("filament_cost", number("filament_cost", 0.0));
-    set("extrusion_multiplier", number("filament_flow_ratio", 1.0));
     set(
         "filament_max_volumetric_speed",
         number("filament_max_volumetric_speed", 0.0),
@@ -381,7 +379,6 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
     );
     set("max_fan_speed", plain(fan));
     set("min_fan_speed", number("fan_min_speed", 35.0));
-    set("bridge_fan_speed", number("overhang_fan_speed", fan));
     set(
         "disable_fan_first_layers",
         number("close_fan_the_first_x_layers", 1.0),
@@ -390,10 +387,6 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
     set(
         "fan_below_layer_time",
         plain(s.number("fan_cooling_layer_time").unwrap_or(60.0).round()),
-    );
-    set(
-        "slowdown_below_layer_time",
-        plain(s.number("slow_down_layer_time").unwrap_or(5.0).round()),
     );
     set("min_print_speed", number("slow_down_min_speed", 10.0));
 
@@ -404,6 +397,8 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
         escaped(&s.heated(&gcode("machine_start_gcode")?)),
     );
     set("end_gcode", escaped(&gcode("machine_end_gcode")?));
+    // PrusaSlicer discards `pressure_advance` as an obsolete INI key. Inject
+    // the flavor-specific firmware command into filament start G-code instead.
     let mut start = gcode("filament_start_gcode")?;
     if let Some(advance) = s.pressure_advance() {
         start = format!("{}\n{advance}", start.trim_end());

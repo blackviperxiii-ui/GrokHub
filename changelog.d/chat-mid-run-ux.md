@@ -1,0 +1,1 @@
+- Chat: Deduplicate active Plan and Objectives cards for the same run, group mid-run commentary and tools into one collapsible activity block per turn (without a Steered badge), and hide quick suggestion chips until the run settles.

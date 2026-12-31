@@ -203,7 +203,7 @@ pub fn tier_for(class: TaskClass, pressure: Pressure) -> Tier {
 }
 
 /// What the classifier reads from a turn.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Turn<'a> {
     /// The route class (`chat:quick`, `code:multi-file`, ...).
     pub class: &'a str,
@@ -214,6 +214,8 @@ pub struct Turn<'a> {
     pub coding: bool,
     /// The message carries a picture.
     pub picture: bool,
+    /// Earlier user messages, oldest first (for action go-aheads).
+    pub prior_user: &'a [&'a str],
 }
 
 /// [`classify`]'s answer.
@@ -359,6 +361,13 @@ pub fn classify(t: &Turn<'_>) -> Classified {
         class,
         ambiguous: false,
     };
+    let priors = t.prior_user;
+    if let Some(intent) = super::action_intent::classify(t.text, priors) {
+        return sure(match intent.kind {
+            super::action_intent::ActionKind::Agentic => TaskClass::Agentic,
+            super::action_intent::ActionKind::Coding => TaskClass::Coding,
+        });
+    }
     if t.coding
         || class.starts_with("code:")
         || class == "debug"
@@ -634,6 +643,9 @@ const UNSURE_OPENERS: &[&str] = &[
 pub fn weak_answer(user_text: &str, r: &Reply<'_>) -> bool {
     if r.has_calls {
         return false;
+    }
+    if super::action_intent::is_zero_tool_promise(r.text) {
+        return true;
     }
     let t = r.text.trim();
     if r.out_of_budget || t.is_empty() || nyx_core::local_refusal::is_refusal(t) {

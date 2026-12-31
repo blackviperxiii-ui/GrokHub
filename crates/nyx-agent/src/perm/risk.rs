@@ -77,6 +77,8 @@ const SAFE_GIT: &[&str] = &[
     "name-rev",
     "count-objects",
     "shortlog",
+    "version",
+    "help",
 ];
 
 const GIT_UNSAFE_OPTIONS: &[&str] = &[
@@ -363,6 +365,9 @@ fn git_readonly(words: &[String]) -> bool {
     }
     if git_has_exec_risk(words) || git_unsafe_query_option(words) || glob_may_add_option(words) {
         return false;
+    }
+    if words.len() == 2 && matches!(words[1].as_str(), "--version" | "-v" | "--help" | "-h") {
+        return true;
     }
     let Some(idx) = git_verb_index(words) else {
         return false;

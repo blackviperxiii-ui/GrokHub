@@ -967,6 +967,9 @@ pub struct ReplyAccum {
     mark: usize,
     /// A tool was seen; the next text starts a new attempt.
     after_tool: bool,
+    /// Byte offsets where a tool split the reply into a new segment.
+    /// `segments()` returns the slices between 0, these cuts, and `reply.len()`.
+    cuts: Vec<usize>,
 }
 
 impl ReplyAccum {
@@ -981,6 +984,9 @@ impl ReplyAccum {
     pub fn push_text(&mut self, text: &str) {
         if self.after_tool {
             self.mark = self.reply.len();
+            if self.mark > 0 && self.cuts.last().copied() != Some(self.mark) {
+                self.cuts.push(self.mark);
+            }
             self.after_tool = false;
         }
         self.reply.push_str(text);
@@ -992,6 +998,7 @@ impl ReplyAccum {
 
     pub fn drop_draft(&mut self) {
         self.reply.truncate(self.mark);
+        self.cuts.retain(|&cut| cut <= self.mark);
         self.after_tool = false;
     }
 
@@ -1000,24 +1007,238 @@ impl ReplyAccum {
         self.reply = text.into();
         self.mark = self.reply.len();
         self.after_tool = false;
+        // A wholesale replace is one segment (caller may re-cut via saw_tool).
+        self.cuts.clear();
+    }
+
+    /// Assistant bubbles around tools: one segment per stretch of text that
+    /// was not interrupted by a tool card. Empty segments are dropped.
+    pub fn segments(&self) -> Vec<String> {
+        if self.reply.is_empty() {
+            return Vec::new();
+        }
+        let mut bounds = self.cuts.clone();
+        bounds.retain(|&cut| cut > 0 && cut < self.reply.len());
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut out = Vec::with_capacity(bounds.len() + 1);
+        let mut start = 0usize;
+        for cut in bounds {
+            if cut > start {
+                let part = self.reply[start..cut].to_string();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+            }
+            start = cut;
+        }
+        if start < self.reply.len() {
+            let part = self.reply[start..].to_string();
+            if !part.is_empty() {
+                out.push(part);
+            }
+        }
+        if out.is_empty() && !self.reply.is_empty() {
+            out.push(self.reply.clone());
+        }
+        out
+    }
+
+    /// Correct the current attempt's visible text without advancing [`Self::mark`].
+    /// Used for stream `TextReplace` so [`Self::drop_draft`] can still discard it.
+    /// Replaces only the slice after `mark` (kept words from earlier steps stay).
+    pub fn correct(&mut self, text: impl Into<String>) {
+        self.reply.truncate(self.mark);
+        self.reply.push_str(&text.into());
+        self.after_tool = false;
     }
 }
 
-/// A reply that is the same sentence twice (`Hey there.Hey there.`) keeps one.
-pub fn collapse_exact_repeat(text: &str) -> String {
+/// Minimum size for a whitespace-separated half-repeat to fold. Short
+/// choruses (`No.\n\nNo.`, `haha`) stay intact.
+pub const REPEAT_MIN_CHARS: usize = 40;
+/// Minimum word count for a whitespace-separated half-repeat to fold.
+pub const REPEAT_MIN_WORDS: usize = 6;
+
+/// Separators that may sit between two identical copies of one reply.
+const REPEAT_SEPARATORS: &[&str] = &["\n\n", "\r\n", "\n", " ", "\t"];
+
+/// True when the user explicitly asked the model to repeat text. Pass the
+/// result into [`collapse_exact_repeat_with`] so a requested double stays.
+pub fn user_asked_to_repeat(user_text: &str) -> bool {
+    let lower = user_text.to_ascii_lowercase();
+    let needles = [
+        "say it twice",
+        "say that twice",
+        "say this twice",
+        "repeat this",
+        "repeat that",
+        "repeat it",
+        "write it two times",
+        "write it twice",
+        "say it two times",
+        "say that two times",
+        "two times",
+        "verbatim",
+        "word for word",
+        "copy this",
+        "quote this",
+        "lyrics",
+    ];
+    needles.iter().any(|n| lower.contains(n))
+}
+
+/// True when `text` looks like fenced/indented code, a table, or a block quote.
+/// Those shapes keep every line, including intentional repeats.
+fn looks_like_structured_markdown(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return true;
+    }
+    let mut codeish = 0usize;
+    let mut tableish = 0usize;
+    let mut quoteish = 0usize;
+    let mut lines = 0usize;
+    for line in text.lines() {
+        lines += 1;
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") || line.starts_with("    ") || line.starts_with('\t')
+        {
+            codeish += 1;
+        }
+        if t.starts_with('|') {
+            tableish += 1;
+        }
+        if t.starts_with('>') {
+            quoteish += 1;
+        }
+    }
+    if lines == 0 {
+        return false;
+    }
+    codeish * 2 >= lines || tableish * 2 >= lines || quoteish * 2 >= lines
+}
+
+fn word_count(text: &str) -> usize {
+    text.split_whitespace().filter(|w| !w.is_empty()).count()
+}
+
+fn is_substantial_unit(unit: &str) -> bool {
+    let trimmed = unit.trim();
+    trimmed.chars().count() >= REPEAT_MIN_CHARS && word_count(trimmed) >= REPEAT_MIN_WORDS
+}
+
+fn unit_ends_sentence(unit: &str) -> bool {
+    unit.trim_end().ends_with(['.', '!', '?'])
+}
+
+/// Fold an exact half-repeat with no separator when the unit ends a sentence.
+fn collapse_glued_half(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() < 2 || !chars.len().is_multiple_of(2) {
-        return text.to_string();
+        return None;
     }
     let mid = chars.len() / 2;
     if chars[..mid] != chars[mid..] {
-        return text.to_string();
+        return None;
     }
     let unit: String = chars[..mid].iter().collect();
-    if unit.trim_end().ends_with(['.', '!', '?']) {
+    if unit_ends_sentence(&unit) || is_substantial_unit(&unit) {
+        return Some(unit);
+    }
+    None
+}
+
+/// Fold two identical copies separated by whitespace when the unit is substantial.
+fn collapse_separated_half(text: &str) -> Option<String> {
+    for sep in REPEAT_SEPARATORS {
+        // Prefer the midpoint split so `A\n\nA` wins over a short prefix match.
+        let chars: Vec<char> = text.chars().collect();
+        let sep_chars: Vec<char> = sep.chars().collect();
+        if chars.len() <= sep_chars.len() {
+            continue;
+        }
+        // Try every cut that leaves equal halves around `sep`.
+        let total = chars.len();
+        let sep_len = sep_chars.len();
+        let body = total.saturating_sub(sep_len);
+        if body >= 2 && body.is_multiple_of(2) {
+            let half = body / 2;
+            if chars[half..half + sep_len] == sep_chars[..]
+                && chars[..half] == chars[half + sep_len..]
+            {
+                let unit: String = chars[..half].iter().collect();
+                if is_substantial_unit(&unit) {
+                    return Some(unit);
+                }
+            }
+        }
+        // Also accept unit+sep+unit when the separator sits anywhere once the
+        // two sides match exactly (covers odd-length Unicode edge cases).
+        if let Some(at) = text.find(sep) {
+            let (left, rest) = text.split_at(at);
+            let right = &rest[sep.len()..];
+            if !left.is_empty() && left == right && is_substantial_unit(left) {
+                return Some(left.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Fold the last two whole `\n\n` segments when they are identical and substantial.
+fn collapse_last_two_segments(text: &str) -> Option<String> {
+    let parts: Vec<&str> = text.split("\n\n").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let a = parts[parts.len() - 2];
+    let b = parts[parts.len() - 1];
+    if a.is_empty() || a != b || !is_substantial_unit(a) {
+        return None;
+    }
+    let mut kept = parts[..parts.len() - 1].join("\n\n");
+    if kept.ends_with("\n\n") {
+        kept.truncate(kept.len() - 2);
+    }
+    Some(kept)
+}
+
+/// A reply that is the same sentence twice (`Hey there.Hey there.`) keeps one.
+/// Also folds substantial copies separated by spaces, tabs, or newlines.
+pub fn collapse_exact_repeat(text: &str) -> String {
+    collapse_exact_repeat_with(text, false)
+}
+
+/// Like [`collapse_exact_repeat`], but keeps the text when `keep_repeat` is set
+/// (the user asked for a deliberate repetition).
+pub fn collapse_exact_repeat_with(text: &str, keep_repeat: bool) -> String {
+    if keep_repeat || text.chars().count() < 2 {
+        return text.to_string();
+    }
+    if looks_like_structured_markdown(text) {
+        return text.to_string();
+    }
+    if let Some(unit) = collapse_glued_half(text) {
         return unit;
     }
+    if let Some(unit) = collapse_separated_half(text) {
+        return unit;
+    }
+    if let Some(kept) = collapse_last_two_segments(text) {
+        return kept;
+    }
     text.to_string()
+}
+
+/// True when a streamed chunk is worth running the full collapse (sentence end
+/// or a whitespace boundary that might close a separated half-repeat).
+pub fn ends_for_collapse(text: &str) -> bool {
+    let t = text.trim_end();
+    if t.is_empty() {
+        return false;
+    }
+    unit_ends_sentence(t) || text.ends_with([' ', '\t', '\n', '\r'])
 }
 
 /// Drop “an image is attached” narration. Cabin eyes / a drop already sent the frame.
@@ -1183,11 +1404,15 @@ struct ThoughtTag {
 }
 
 const HARMONY_ANALYSIS: &str = "<|channel|>analysis<|message|>";
+const HARMONY_ANALYSIS_TO: &str = "<|channel|>analysis to=assistant<|message|>";
+const HARMONY_COMMENTARY: &str = "<|channel|>commentary<|message|>";
+const HARMONY_COMMENTARY_TO: &str = "<|channel|>commentary to=assistant<|message|>";
 const HARMONY_FINAL: &str = "<|channel|>final<|message|>";
 /// Harmony's own frame tokens, dropped once a reply is known to be Harmony.
 const HARMONY_FRAME: &[&str] = &[
     HARMONY_FINAL,
-    "<|channel|>commentary<|message|>",
+    HARMONY_COMMENTARY,
+    HARMONY_COMMENTARY_TO,
     "<|start|>assistant",
     "<|end|>",
     "<|return|>",
@@ -1214,9 +1439,21 @@ const THOUGHT_TAGS: &[ThoughtTag] = &[
         nests: true,
     },
     ThoughtTag {
+        open: "<thinking>",
+        close: &["</thinking>"],
+        leading: false,
+        nests: true,
+    },
+    ThoughtTag {
         open: "<thought>",
         close: &["</thought>"],
         leading: true,
+        nests: true,
+    },
+    ThoughtTag {
+        open: "<analysis>",
+        close: &["</analysis>"],
+        leading: false,
         nests: true,
     },
     // Mistral, Ministral, Devstral.
@@ -1239,9 +1476,27 @@ const THOUGHT_TAGS: &[ThoughtTag] = &[
         leading: false,
         nests: false,
     },
-    // gpt-oss.
+    // gpt-oss / Harmony analysis (and commentary as activity, not answer).
     ThoughtTag {
         open: HARMONY_ANALYSIS,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_ANALYSIS_TO,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_COMMENTARY,
+        close: &["<|end|>", HARMONY_FINAL],
+        leading: false,
+        nests: false,
+    },
+    ThoughtTag {
+        open: HARMONY_COMMENTARY_TO,
         close: &["<|end|>", HARMONY_FINAL],
         leading: false,
         nests: false,
@@ -1444,7 +1699,10 @@ impl ThinkTagFold {
                     self.say(&mut out, &text);
                     self.hold.drain(..tag.open.len());
                     match tag.open {
-                        HARMONY_ANALYSIS => self.frame = HARMONY_FRAME,
+                        HARMONY_ANALYSIS
+                        | HARMONY_ANALYSIS_TO
+                        | HARMONY_COMMENTARY
+                        | HARMONY_COMMENTARY_TO => self.frame = HARMONY_FRAME,
                         MUSE_SELF => self.frame = MUSE_FRAME,
                         _ => {}
                     }
@@ -1739,6 +1997,78 @@ mod tests {
         assert_eq!(collapse_exact_repeat("Hey there.Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("Hey there."), "Hey there.");
         assert_eq!(collapse_exact_repeat("haha"), "haha");
+    }
+
+    #[test]
+    fn collapse_exact_repeat_handles_whitespace_separators() {
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        assert!(unit.chars().count() >= REPEAT_MIN_CHARS);
+        assert!(word_count(unit) >= REPEAT_MIN_WORDS);
+        for sep in ["\n\n", "\n", "\r\n", " ", "\t"] {
+            let doubled = format!("{unit}{sep}{unit}");
+            assert_eq!(
+                collapse_exact_repeat(&doubled),
+                unit,
+                "separator {sep:?} should fold"
+            );
+        }
+        assert_eq!(collapse_exact_repeat(&format!("{unit}{unit}")), unit);
+        // Short repeats stay.
+        assert_eq!(collapse_exact_repeat("No.\n\nNo."), "No.\n\nNo.");
+        assert_eq!(collapse_exact_repeat("haha\n\nhaha"), "haha\n\nhaha");
+        // Embedded repeat inside a larger different reply stays.
+        let mixed = format!("Intro.\n\n{unit}\n\n{unit}\n\nOutro that differs.");
+        assert_eq!(collapse_exact_repeat(&mixed), mixed);
+        // Last two whole segments that match fold; earlier text stays.
+        let trailing = format!("Intro note.\n\n{unit}\n\n{unit}");
+        assert_eq!(
+            collapse_exact_repeat(&trailing),
+            format!("Intro note.\n\n{unit}")
+        );
+    }
+
+    #[test]
+    fn collapse_exact_repeat_preserves_short_code_and_requested_repeats() {
+        let code = "```\nline\nline\n```";
+        assert_eq!(collapse_exact_repeat(code), code);
+        let table = "| a | b |\n| - | - |\n| 1 | 2 |\n| 1 | 2 |";
+        assert_eq!(collapse_exact_repeat(table), table);
+        let quote = "> one line here that is long enough maybe\n> one line here that is long enough maybe";
+        assert_eq!(collapse_exact_repeat(quote), quote);
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let doubled = format!("{unit}\n\n{unit}");
+        assert_eq!(collapse_exact_repeat_with(&doubled, true), doubled);
+        assert!(user_asked_to_repeat("please say it twice"));
+        assert!(user_asked_to_repeat("Repeat this paragraph"));
+        assert!(!user_asked_to_repeat("what color would you pick"));
+    }
+
+    #[test]
+    fn reply_accum_segments_split_around_tools() {
+        let mut fold = ReplyAccum::new();
+        fold.push_text("Let me read the file.");
+        fold.saw_tool();
+        fold.push_text("The file is valid.");
+        assert_eq!(
+            fold.segments(),
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.".to_string()
+            ]
+        );
+        fold.drop_draft();
+        assert_eq!(fold.segments(), vec!["Let me read the file.".to_string()]);
+    }
+
+    #[test]
+    fn reply_accum_correct_keeps_draft_mark_for_drop() {
+        let mut fold = ReplyAccum::new();
+        fold.push_text("Kept.");
+        fold.saw_tool();
+        fold.push_text("Draft.");
+        fold.correct("Draft fixed.");
+        fold.drop_draft();
+        assert_eq!(fold.text(), "Kept.");
     }
 
     #[test]

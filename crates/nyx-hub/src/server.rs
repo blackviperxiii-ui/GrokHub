@@ -53,6 +53,11 @@ struct SyncDeltaPushRequest {
     since: Option<u64>,
     #[serde(default, rename = "itemsSince")]
     items_since: Option<u64>,
+    /// When the sealed delta is a `cursor_expired` snapshot page, `true` means
+    /// more snapshot pages follow. Omitted (legacy) + `cursor_expired` means
+    /// the page is the complete snapshot.
+    #[serde(default)]
+    more: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -745,6 +750,17 @@ fn handle(
     if method == Method::Get && path == "/v1/snapshot" {
         let snapshot = st.snapshot.clone();
         drop(st);
+        let filtered: Option<std::sync::Arc<Value>> = snapshot.as_ref().map(|snap| {
+            if let Some(dir) = config_dir {
+                let policy = nyx_core::chat_sync_policy::load_policy(dir);
+                std::sync::Arc::new(
+                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, snap)
+                        .unwrap_or_else(|| (**snap).clone()),
+                )
+            } else {
+                std::sync::Arc::clone(snap)
+            }
+        });
         #[derive(Serialize)]
         struct Body<'a> {
             ok: bool,
@@ -755,7 +771,7 @@ fn handle(
             200,
             Body {
                 ok: true,
-                snapshot: snapshot.as_deref(),
+                snapshot: filtered.as_deref(),
             },
         );
     }
@@ -765,10 +781,27 @@ fn handle(
             Ok(body) => body,
             Err(e) => return reject_body(req, e),
         };
-        let snap = body.get("snapshot").cloned().unwrap_or(body);
+        let mut snap = body.get("snapshot").cloned().unwrap_or(body);
+        if let Some(dir) = config_dir {
+            let policy = nyx_core::chat_sync_policy::load_policy(dir);
+            if let Some(pruned) =
+                nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, &snap)
+            {
+                snap = pruned;
+            }
+        }
         // A /sync from this computer landing meanwhile is merged, not lost.
         match nyx_core::swap_hub_snapshot(state, |local| {
-            nyx_core::merge_put_snapshot(local, snap.clone())
+            let local = local.and_then(|v| {
+                if let Some(dir) = config_dir {
+                    let policy = nyx_core::chat_sync_policy::load_policy(dir);
+                    nyx_core::chat_sync_policy::prune_hub_snapshot_value(&policy, v)
+                        .or_else(|| Some(v.clone()))
+                } else {
+                    Some(v.clone())
+                }
+            });
+            nyx_core::merge_put_snapshot(local.as_ref(), snap.clone())
         }) {
             Ok(()) => {
                 lock(state).last_incoming_at = nyx_core::now_ms();
@@ -953,7 +986,7 @@ fn handle(
         let hub_id = st.device_id.clone();
         let sync_epoch = st.sync_epoch.max(1);
         drop(st);
-        let (since, page_bytes) = match parse_sync_query(&url) {
+        let (since, page_bytes, caps) = match parse_sync_query(&url) {
             Ok(query) => query,
             Err(msg) => return reject_body(req, msg),
         };
@@ -979,7 +1012,8 @@ fn handle(
             Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let page = match export_sync_page(&store, since, &hub_id, page_bytes) {
+        let page = match export_sync_page(&store, since, &hub_id, page_bytes, Some(&peer.id), &caps)
+        {
             Ok(page) => page,
             Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
         };
@@ -1078,18 +1112,40 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
-        let report = match nyx_core::mesh_sync::apply_page(&store, &cfg, &incoming, now_ms) {
-            Ok(report) => report,
-            Err(nyx_core::mesh_sync::MeshError::Locked(why)) => {
-                return send_json(req, 423, json!({ "ok": false, "error": why }));
-            }
-            Err(
+        let mut report =
+            match nyx_core::mesh_sync::apply_page_from(&store, &cfg, &incoming, now_ms, &peer.id) {
+                Ok(report) => report,
+                Err(nyx_core::mesh_sync::MeshError::Locked(why)) => {
+                    return send_json(req, 423, json!({ "ok": false, "error": why }));
+                }
+                Err(
+                    nyx_core::mesh_sync::MeshError::Failed(why)
+                    | nyx_core::mesh_sync::MeshError::Unavailable(why),
+                ) => {
+                    return send_json(req, 400, json!({ "ok": false, "error": why }));
+                }
+            };
+        // Expired snapshots: accumulate across pages; reconcile only when the
+        // client says this page finishes the snapshot (`more: false` / omitted).
+        let snapshot_more = push.more.unwrap_or(false);
+        if let Err(err) = nyx_core::mesh_sync::finish_expired_snapshot_page(
+            &cfg,
+            &peer.id,
+            &incoming,
+            snapshot_more,
+            now_ms,
+            &mut report,
+        ) {
+            match err {
+                nyx_core::mesh_sync::MeshError::Locked(why) => {
+                    return send_json(req, 423, json!({ "ok": false, "error": why }));
+                }
                 nyx_core::mesh_sync::MeshError::Failed(why)
-                | nyx_core::mesh_sync::MeshError::Unavailable(why),
-            ) => {
-                return send_json(req, 400, json!({ "ok": false, "error": why }));
+                | nyx_core::mesh_sync::MeshError::Unavailable(why) => {
+                    return send_json(req, 400, json!({ "ok": false, "error": why }));
+                }
             }
-        };
+        }
         let mut merged = report.memory;
         merged.skills_synced = report.skills_applied;
         merged.skills_quarantined = report.quarantined_skills.len();
@@ -1102,12 +1158,29 @@ fn handle(
             nyx_agent::notify_history_changed();
         }
         let cursor = store.sync_cursor();
+        let missing_blobs: Vec<Value> = report
+            .missing_blobs
+            .iter()
+            .map(|sha| {
+                let (offset, bitmap) =
+                    if let Some(manifest) = nyx_core::mesh_blob_index::load_manifest(&cfg, sha) {
+                        nyx_core::mesh_blob_index::resume_offset(&cfg, sha, manifest.total_size)
+                    } else {
+                        (nyx_core::mesh_chat::partial_blob_len(&cfg, sha), None)
+                    };
+                let mut obj = json!({ "sha256": sha, "offset": offset });
+                if let Some(b) = bitmap {
+                    obj["bitmap"] = json!(b);
+                }
+                obj
+            })
+            .collect();
         let mut resp = json!({
             "ok": true,
             "syncEpoch": sync_epoch,
             "cursor": cursor,
             "merged": merged,
-            "missingBlobs": report.missing_blobs,
+            "missingBlobs": missing_blobs,
         });
         if let Some(since) = push.since {
             let since = nyx_core::mesh_sync::SyncCursor {
@@ -1117,7 +1190,15 @@ fn handle(
             let bytes = push
                 .items_since
                 .map(|_| nyx_core::mesh_sync::LEGACY_PAGE_BYTES);
-            let page = match export_sync_page(&store, since, &hub_id, bytes) {
+            let caps = incoming
+                .caps
+                .clone()
+                .unwrap_or(nyx_core::hub_sync::SyncCaps {
+                    chat_state: true,
+                    personal_locations: false,
+                });
+            let page = match export_sync_page(&store, since, &hub_id, bytes, Some(&peer.id), &caps)
+            {
                 Ok(page) => page,
                 Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
             };
@@ -1361,12 +1442,23 @@ pub(crate) fn url_path(url: &str) -> String {
 /// reply and keeps no items cursor (see `export_legacy_page`).
 fn parse_sync_query(
     url: &str,
-) -> Result<(nyx_core::mesh_sync::SyncCursor, Option<usize>), &'static str> {
+) -> Result<
+    (
+        nyx_core::mesh_sync::SyncCursor,
+        Option<usize>,
+        nyx_core::hub_sync::SyncCaps,
+    ),
+    &'static str,
+> {
     let mut since = nyx_core::mesh_sync::SyncCursor::default();
     let mut page_bytes = None;
+    let mut caps = nyx_core::hub_sync::SyncCaps {
+        chat_state: true,
+        personal_locations: false,
+    };
     let raw = url.split('#').next().unwrap_or(url);
     let Some((_, query)) = raw.split_once('?') else {
-        return Ok((since, page_bytes));
+        return Ok((since, page_bytes, caps));
     };
     let number = |v: &str| -> Result<u64, &'static str> {
         let trimmed = v.trim();
@@ -1390,10 +1482,12 @@ fn parse_sync_query(
                     nyx_core::mesh_sync::MAX_PAGE_BYTES,
                 ));
             }
+            "chatState" => caps.chat_state = v.trim() != "0",
+            "personalLocations" => caps.personal_locations = v.trim() == "1",
             _ => {}
         }
     }
-    Ok((since, page_bytes))
+    Ok((since, page_bytes, caps))
 }
 
 /// `sha256`, `offset` and `maxBytes` from a `/v1/sync/blob` query.
@@ -1444,13 +1538,17 @@ fn export_sync_page(
     since: nyx_core::mesh_sync::SyncCursor,
     hub_id: &str,
     page_bytes: Option<usize>,
+    for_peer: Option<&str>,
+    caps: &nyx_core::hub_sync::SyncCaps,
 ) -> Result<nyx_core::mesh_sync::SyncPage, (u16, String)> {
     let Some(cfg) = store.root().parent() else {
         return Err((500, "AMR store has no config dir.".into()));
     };
     let now = nyx_core::now_ms();
     match page_bytes {
-        Some(bytes) => nyx_core::mesh_sync::export_page(store, cfg, since, hub_id, now, bytes),
+        Some(bytes) => nyx_core::mesh_sync::export_page_for(
+            store, cfg, since, hub_id, now, bytes, for_peer, caps,
+        ),
         None => nyx_core::mesh_sync::export_legacy_page(store, cfg, since.amr, hub_id, now),
     }
     .map_err(|e| match e {
@@ -3619,11 +3717,13 @@ mod tests {
             updated_ms: 1_791_500_010_000,
             enabled: true,
             archived: false,
+            ..Default::default()
         });
         push_delta.prefs.push(nyx_core::hub_sync::SyncPrefEntry {
             key: "AccessMode".into(),
             value: json!("unrestricted"),
             updated_ms: 1_791_500_010_000,
+            hlc: None,
         });
         let push_env = peer_store
             .seal_delta(&push_delta, &peer_root, 1, &hub_id, "d-peer", &hub_id)

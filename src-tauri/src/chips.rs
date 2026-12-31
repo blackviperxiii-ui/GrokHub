@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use nyx_core::{ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx};
+use nyx_core::learn::{decide, habit, hub};
+use nyx_core::{
+    ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx, SkillMd,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Lane;
@@ -306,6 +309,8 @@ pub struct RowAsk<'a> {
     pub now_ms: u64,
     /// Feature chips (focus help) prepended into the pool.
     pub extra: &'a [QuickChip],
+    /// The skills that are installed and on: a habit chip runs one of these.
+    pub skills: &'a [SkillMd],
     /// A paired browser asked, not the desktop window.
     pub remote: bool,
     /// Settings → Behavior: the composer's near ties lean this way.
@@ -318,6 +323,14 @@ pub struct RowAsk<'a> {
 pub struct Rows {
     ranked: Vec<nyx_core::chip_rank::RankedChip>,
     shown: HashMap<String, Vec<QuickChip>>,
+    habits: Option<RowHabits>,
+}
+
+/// The habit chips the composer's row was given on one boundary. A repaint of
+/// that row takes them from here: only a new row weighs habits again.
+struct RowHabits {
+    boundary: u64,
+    chips: Vec<QuickChip>,
 }
 
 /// The desktop and a paired browser each keep their own last row per
@@ -342,34 +355,29 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     let mut held = rows.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = std::mem::take(&mut held.ranked);
-    let mut pool = pool(&mem, &ask);
-    if ask.surface == CODE {
-        nyx_core::swap_in_code_starters(&mut pool, ask.chat.is_empty());
-    }
-    // Only the open chat's row leans; Home and the palette stay as ranked.
-    if ask.surface == COMPOSER {
-        lean(&mut pool, ask.lane);
-    }
     let seed = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (ask.surface, ask.chat.len(), ask.hour, ask.follow_ups.len()).hash(&mut h);
         h.finish()
     };
+    let ctx = RankCtx {
+        surface: ask.surface,
+        client: client(ask.remote),
+        hour: ask.hour,
+        now_ms: ask.now_ms,
+        seed,
+        max: nyx_core::CHIP_ROW_MAX,
+    };
+    let mut pool = ready_pool(&mem, &ask, ask.extra);
+    let habits = habits_for(&mut held.habits, &mem, &ask, &pool, ctx);
+    if !habits.is_empty() {
+        // Built again with them, so they pass every filter the others did.
+        pool = ready_pool(&mem, &ask, &[ask.extra, &habits].concat());
+    }
     // The pool holds only chips this page can do (`can_show`), so the row,
     // the log and the tap all see the same ones.
-    let shown = nyx_core::rank_quick_chips(
-        &mut mem,
-        pool,
-        RankCtx {
-            surface: ask.surface,
-            client: client(ask.remote),
-            hour: ask.hour,
-            now_ms: ask.now_ms,
-            seed,
-            max: nyx_core::CHIP_ROW_MAX,
-        },
-    );
+    let shown = nyx_core::rank_quick_chips(&mut mem, pool, ctx);
     nyx_core::log_chips_shown(
         &mut mem,
         ask.surface,
@@ -386,7 +394,101 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     out
 }
 
-fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
+/// Under every chip that shows whatever is typed (85 and up), so a habit
+/// leaves the row while the draft is about something else.
+const HABIT_SCORE: f32 = 84.0;
+
+/// The learned habit chips that belong in this row: the main composer on the
+/// desktop only, and nothing during quiet hours, a game, a running turn or
+/// Halt. A held-back or gated row asks for none, so it never spends the
+/// day's try.
+fn habits_for(
+    kept: &mut Option<RowHabits>,
+    mem: &ChipMemory,
+    ask: &RowAsk<'_>,
+    pool: &[QuickChip],
+    ctx: RankCtx<'_>,
+) -> Vec<QuickChip> {
+    if ask.surface != COMPOSER || ask.remote || ask.skills.is_empty() {
+        return Vec::new();
+    }
+    let now = hub::context().situation();
+    if ask.quiet_hours || now.quiet || now.busy || now.halted {
+        return Vec::new();
+    }
+    // The first-run guide keeps its row.
+    if pool.iter().any(|c| c.id.starts_with("guide-")) {
+        return Vec::new();
+    }
+    let boundary = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (ctx.seed, ask.chat.last()).hash(&mut h);
+        for skill in ask.skills {
+            (&skill.name, &skill.slash).hash(&mut h);
+        }
+        hub::dial(decide::Area::Chips).as_str().hash(&mut h);
+        h.finish()
+    };
+    if let Some(row) = kept.as_ref().filter(|row| row.boundary == boundary) {
+        let mut chips = row.chips.clone();
+        chips.retain(|c| hub::habit_stands(&c.id));
+        return chips;
+    }
+    if !nyx_core::chip_rank::row_shows(mem, pool, ctx) {
+        return Vec::new();
+    }
+    let skills = offerable(mem, ask, pool);
+    let chips = hub::habit_chips(&skills, now, HABIT_SCORE, ask.now_ms);
+    *kept = Some(RowHabits {
+        boundary,
+        chips: chips.clone(),
+    });
+    chips
+}
+
+/// The skills whose habit chip could stay on this row. The rest are left out
+/// before the habits are weighed: hidden for good, just asked for, or already
+/// there as a feature's offer or a chip the person pinned.
+fn offerable(mem: &ChipMemory, ask: &RowAsk<'_>, pool: &[QuickChip]) -> Vec<SkillMd> {
+    let said = ask
+        .chat
+        .iter()
+        .rev()
+        .find(|(role, _)| role == "user")
+        .map_or("", |(_, text)| text.as_str());
+    let mut taken = nyx_core::chip_rank::pinned_chips(pool, ask.now_ms);
+    taken.extend(ask.extra);
+    ask.skills
+        .iter()
+        .filter(|skill| {
+            let chip = habit::skill_chip(skill);
+            !nyx_core::chip_dismissed_for_good(mem, &chip)
+                && !nyx_core::echoes_source(&chip.label, said)
+                && !nyx_core::echoes_source(&chip.value, said)
+                && !taken.iter().any(|t| {
+                    t.value.eq_ignore_ascii_case(&chip.value)
+                        || t.label.eq_ignore_ascii_case(&chip.label)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The surface's candidates with `extra` in front, ready to rank.
+fn ready_pool(mem: &ChipMemory, ask: &RowAsk<'_>, extra: &[QuickChip]) -> Vec<QuickChip> {
+    let mut chips = pool(mem, ask, extra);
+    if ask.surface == CODE {
+        nyx_core::swap_in_code_starters(&mut chips, ask.chat.is_empty());
+    }
+    // Only the open chat's row leans; Home and the palette stay as ranked.
+    if ask.surface == COMPOSER {
+        lean(&mut chips, ask.lane);
+    }
+    chips
+}
+
+fn pool(mem: &ChipMemory, ask: &RowAsk<'_>, extra: &[QuickChip]) -> Vec<QuickChip> {
     let last_slash = mem.last_slash.clone().unwrap_or_default();
     let last_surface = mem.last_surface.clone().unwrap_or_default();
     nyx_core::build_quick_chips(ChipInput {
@@ -419,7 +521,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
             connector_tools_unreachable: nyx_agent::mcp::connected_service_names().is_empty(),
             ..ChipSignals::default()
         },
-        extra: ask.extra,
+        extra,
         can_show: shows(ask.remote, &crate::capabilities::current()),
     })
 }
@@ -551,6 +653,9 @@ pub fn outcome(
     }
     // The row was acted on: the next showing is a new one.
     held.shown.remove(&key);
+    if key == shown_key(COMPOSER, false) {
+        held.habits = None;
+    }
     // Saved under the lock: a tap and a row never write over each other.
     let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
@@ -605,6 +710,7 @@ mod tests {
                 key: "pack".into(),
                 summary: "Pack for the trip".into(),
                 status: "open".into(),
+                ..Default::default()
             }],
             &[],
             1_000,
@@ -712,6 +818,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 1_000,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -784,6 +891,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -845,6 +953,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 2_000,
                     extra: &[],
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -914,6 +1023,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 2_000,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote,
                 },
@@ -1001,6 +1111,7 @@ mod tests {
                 quiet_hours: false,
                 now_ms: 2_000,
                 extra: &extra,
+                skills: &[],
                 lane: Lane::default(),
                 remote: false,
             },
@@ -1215,6 +1326,7 @@ mod tests {
             quiet_hours: false,
             now_ms: 1_000,
             extra: &[],
+            skills: &[],
             lane: Lane::Coding,
             remote: false,
         };
@@ -1452,6 +1564,7 @@ mod tests {
                     follow_ups: &follow,
                     last: LastTurn::default(),
                     skill_count: 0,
+                    skills: &[],
                     last_project: "",
                     mode: "chat",
                     ai_ready: true,
@@ -1512,6 +1625,7 @@ mod tests {
                 quiet_hours: false,
                 now_ms: 1_000,
                 extra,
+                skills: &[],
                 lane: Lane::default(),
                 remote,
             },

@@ -71,6 +71,8 @@ pub struct NativeEngine {
     /// The last finished turn's cache share, to spot a drop ([`crate::cache_watch`]).
     /// `None` before the first turn and right after a compaction.
     last_turn_cache_pct: Option<u8>,
+    /// Who started this root run for Chat/Workboard plan ownership.
+    plan_ctx: crate::plan_run::PlanRunCtx,
 }
 
 /// What the cabin says about the episode a prompt belongs to (Spike-3b).
@@ -135,7 +137,13 @@ impl NativeEngine {
             pause: Arc::default(),
             brief_model: false,
             last_turn_cache_pct: None,
+            plan_ctx: crate::plan_run::PlanRunCtx::default(),
         }
+    }
+
+    /// Who started this root run (user composer vs Nyx background / follow-up).
+    pub fn set_plan_ctx(&mut self, ctx: crate::plan_run::PlanRunCtx) {
+        self.plan_ctx = ctx;
     }
 
     /// Let an ask that neither the rules nor the local scorer can sort get its
@@ -331,6 +339,30 @@ impl NativeEngine {
         crate::route::goal::set_goal(&self.conversation_id, goal);
         // Brain 2: the run's checkpoints read the done list and care.
         crate::checkpoint::set_turn_brief(&self.conversation_id, brief.clone());
+        // Topic switch: stand down prior unfinished intentions/todos for this
+        // turn only (they stay saved for an explicit continuation later).
+        let unfinished = {
+            let mut texts = Vec::new();
+            if !self.conversation_id.is_empty() {
+                for item in nyx_core::load_intentions(&dir, &self.conversation_id).items {
+                    if matches!(
+                        item.status,
+                        nyx_core::IntentionStatus::Open | nyx_core::IntentionStatus::Waiting
+                    ) {
+                        texts.push(item.text);
+                    }
+                }
+                for todo in crate::session_tools::todos_for(&self.conversation_id) {
+                    if matches!(todo.status.as_str(), "pending" | "in_progress") {
+                        texts.push(todo.content);
+                    }
+                }
+            }
+            texts
+        };
+        let switched = !background
+            && crate::brain::is_topic_switch(&input, &unfinished);
+        crate::checkpoint::set_topic_switch(&self.conversation_id, switched);
         // The chat's voice for this turn (dynamic chat, quips, heat): a note
         // for the turn's volatile block, never the cached prefix.
         crate::voice_session::step(
@@ -357,27 +389,72 @@ impl NativeEngine {
                 .filter(|_| !unsure)
                 .map(crate::brain::PolicyPick::style),
         );
+        // Scheduling / casual / Nyx follow-ups: no execution playbook checklist.
+        let no_playbook_todos = crate::brain::decide_no_playbook_todos(text, &brief);
+        crate::plan_run::set_no_playbook_todos(&self.conversation_id, no_playbook_todos);
+        let mut brief = brief;
+        if no_playbook_todos {
+            brief.done.clear();
+        }
         // Brain 3: the Brief's intent, domain, mood and this computer's OS pick the playbook.
+        // Ignore pasted goal text after "My goal there:" when choosing.
+        let playbook_ask = crate::brain::ask_without_goal_appendix(text);
+        let playbook_brief = if playbook_ask == text.trim() {
+            brief.clone()
+        } else {
+            crate::brain::classify(
+                &crate::brain::BriefInput {
+                    text: playbook_ask,
+                    files: pictures,
+                    tools: &[],
+                    recent: &recent,
+                    background,
+                    anchor: anchor.as_deref(),
+                },
+                None,
+            )
+        };
         let (books, _) = crate::brain::playbook::load(&dir);
-        let picked = if unsure {
-            None
+        let picked = if unsure || no_playbook_todos {
+            // Conversational hangout is fine without a checklist; skip execution books.
+            if no_playbook_todos && !unsure {
+                crate::brain::playbook::pick(
+                    &books,
+                    playbook_brief.intent.as_str(),
+                    &playbook_brief.domain,
+                    crate::brain::playbook::host_os(),
+                    &playbook_brief.mood,
+                )
+                .filter(|p| p.id == "chat-hangout")
+            } else {
+                None
+            }
         } else {
             crate::brain::playbook::pick(
                 &books,
-                brief.intent.as_str(),
-                &brief.domain,
+                playbook_brief.intent.as_str(),
+                &playbook_brief.domain,
                 crate::brain::playbook::host_os(),
-                &brief.mood,
+                &playbook_brief.mood,
             )
         };
         // The run's system prompt carries the picked playbook's steps (or drops an earlier turn's).
-        crate::checkpoint::set_turn_playbook(
-            &self.conversation_id,
-            picked.map(|p| p.for_os(crate::brain::playbook::host_os()).prompt_block()),
-        );
-        let playbook = picked.map(|p| p.name.clone()).unwrap_or_default();
-        // Brain 6: the id goes on the line too, so the turn's run metrics can name it.
-        let playbook_id = picked.map(|p| p.id.clone()).unwrap_or_default();
+        let (playbook, playbook_id, mut playbook_block) = match picked {
+            Some(p) => (
+                p.name.clone(),
+                p.id.clone(),
+                Some(p.for_os(crate::brain::playbook::host_os()).prompt_block()),
+            ),
+            None => (String::new(), String::new(), None),
+        };
+        if no_playbook_todos {
+            let note = crate::brain::NO_PLAYBOOK_TODOS_NOTE;
+            playbook_block = Some(match playbook_block {
+                Some(block) => format!("{block}\n{note}"),
+                None => note.to_string(),
+            });
+        }
+        crate::checkpoint::set_turn_playbook(&self.conversation_id, playbook_block);
         let line = crate::brain::BriefLine {
             at: nyx_core::now_ms(),
             session: self.conversation_id.clone(),
@@ -475,6 +552,7 @@ impl NativeEngine {
         if !self.reopen_tasks && (hub.is_halted() || self.cancel.is_cancelled()) {
             emit(AcpEvent::Done {
                 stop_reason: "halted".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -508,6 +586,7 @@ impl NativeEngine {
             emit(AcpEvent::Text(nyx_core::adult_guard::HELD_NOTICE.into()));
             emit(AcpEvent::Done {
                 stop_reason: "end_turn".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -579,6 +658,7 @@ impl NativeEngine {
             shared_client: Some(Arc::clone(&self.client)),
             shared_permits: Some(Arc::clone(&self.permits)),
             shared_desktop: None,
+            plan: self.plan_ctx.clone(),
         };
         let session = self.conversation_id.clone();
         let cwd = self.workspace.display().to_string();
@@ -597,6 +677,9 @@ impl NativeEngine {
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
+        crate::plan_run::begin_run(&session, self.plan_ctx.clone());
+        let continuation = crate::brain::is_go_on(typed);
+        let _ = crate::session_tools::prepare_user_turn(&session, continuation);
         let out = run_loop_pictures(
             &input,
             &mut self.history,
@@ -692,14 +775,17 @@ impl NativeEngine {
                 "max_tokens".to_string()
             }
             StopReason::MaxTurns => "max_turns".to_string(),
-            StopReason::Error(message) => {
-                emit(AcpEvent::Err(message));
+            StopReason::Error(ref message) => {
+                emit(AcpEvent::Err(message.clone()));
                 "error".into()
             }
-            StopReason::VerificationExhausted { command, attempts } => format!(
+            StopReason::VerificationExhausted {
+                ref command,
+                attempts,
+            } => format!(
                 "{}{}",
                 nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX,
-                nyx_core::work_resume::verify_exhausted_blocker(&command, attempts)
+                nyx_core::work_resume::verify_exhausted_blocker(command, attempts)
             ),
         };
         let used = crate::compact::estimate_input_tokens(&self.history);
@@ -717,7 +803,12 @@ impl NativeEngine {
             dropped,
             why.map(|b| b.reason),
         ));
-        emit(AcpEvent::Done { stop_reason: stop });
+        crate::run::finalize_plan_event(&session, &out.stop, &mut |ev| {
+            if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
+                emit(acp);
+            }
+        });
+        emit(AcpEvent::Done { stop_reason: stop, reply: None });
         Ok(())
     }
 }
@@ -858,7 +949,7 @@ impl NativeEngine {
             0,
             self.context_length,
         ));
-        emit(AcpEvent::Done { stop_reason: stop });
+        emit(AcpEvent::Done { stop_reason: stop, reply: None });
         Ok(())
     }
 
@@ -1019,6 +1110,7 @@ impl NativeEngine {
         ));
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         true
     }
@@ -1085,6 +1177,7 @@ impl NativeEngine {
                 emit(AcpEvent::Usage(usage));
                 emit(AcpEvent::Done {
                     stop_reason: "end_turn".into(),
+                    reply: None,
                 });
             }
             Err(crate::compact::CompactError::Cancelled) => {
@@ -1096,6 +1189,7 @@ impl NativeEngine {
                 });
                 emit(AcpEvent::Done {
                     stop_reason: "cancelled".into(),
+                    reply: None,
                 });
             }
             Err(crate::compact::CompactError::Failed(message)) => {
@@ -1107,6 +1201,7 @@ impl NativeEngine {
                 });
                 emit(AcpEvent::Done {
                     stop_reason: "end_turn".into(),
+                    reply: None,
                 });
             }
         }
@@ -1127,6 +1222,7 @@ impl NativeEngine {
         crate::memory::queue_memory_status(status);
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         Ok(())
     }
@@ -1138,6 +1234,7 @@ impl NativeEngine {
             crate::memory::queue_memory_status(crate::scratch::NO_WRITES.to_string());
             emit(AcpEvent::Done {
                 stop_reason: "end_turn".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -1173,6 +1270,7 @@ impl NativeEngine {
         crate::memory::queue_memory_status(status);
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         Ok(())
     }
@@ -1182,6 +1280,7 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
         LoopEvent::DraftDropped => AcpEvent::DraftDropped,
+        LoopEvent::TextReplace { step_id, text } => AcpEvent::TextReplace { step_id, text },
         LoopEvent::Interrupted { resuming } => AcpEvent::Interrupted { resuming },
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
@@ -1204,8 +1303,8 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
         LoopEvent::Meter { .. } | LoopEvent::Compact { .. } => return None,
         LoopEvent::Task { id, title, done } => AcpEvent::Task { id, title, done },
         LoopEvent::Plan(text) => AcpEvent::Plan(text),
-        LoopEvent::Todos(items) => AcpEvent::Todos(
-            items
+        LoopEvent::Todos { todos: items, plan } => AcpEvent::Todos {
+            todos: items
                 .into_iter()
                 .map(|t| TodoWire {
                     id: t.id,
@@ -1225,7 +1324,8 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                     }),
                 })
                 .collect(),
-        ),
+            plan,
+        },
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
         LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput {
             id,
@@ -1594,7 +1694,8 @@ mod tests {
         assert_eq!(
             last,
             Some(AcpEvent::Done {
-                stop_reason: "max_tokens".into()
+                stop_reason: "max_tokens".into(),
+                reply: None,
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1663,7 +1764,7 @@ mod tests {
         )));
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason } if stop_reason == "end_turn")));
+            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason, .. } if stop_reason == "end_turn")));
         assert!(!events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Permission(_))));
@@ -2315,7 +2416,7 @@ mod tests {
             .any(|ev| matches!(ev, AcpEvent::Text(text) if text.contains("hidden summary"))));
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason } if stop_reason == "end_turn")));
+            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason, .. } if stop_reason == "end_turn")));
         let loaded = crate::session::load_session("native-manual").unwrap();
         let input = loaded.input();
         assert!(input

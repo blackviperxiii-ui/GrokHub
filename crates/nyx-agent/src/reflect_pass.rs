@@ -13,12 +13,17 @@
 use std::time::Duration;
 
 use nyx_core::amr::{
-    category_for, detect_correction, is_clean_fact_body, note_context, skip_remember_line,
+    category_for, detect_correction, is_clean_fact_body, node_contains_tier_a_secret,
+    node_is_edited_or_pinned, node_is_private_sensitive, note_context, skip_remember_line,
     unsafe_to_learn, AmrError, AmrStore, Category, ContextCard, EdgeRel, Node, Noted,
 };
 use nyx_core::learn_notes::{is_imperative_task_prompt, is_noisy_chat_chatter, note_from_message};
 use nyx_core::learning::{classify_non_durable, is_greeting_chitchat};
 use nyx_core::reflect::fact_candidates_from;
+use nyx_core::text_quality::{
+    classify_sensitivity, contains_tier_a, contains_tier_a_secret, evaluate_with,
+    is_transient_memory, QualityVerdict, Sensitivity, Surface,
+};
 use nyx_core::{is_plain_text, redact_secrets};
 
 use crate::client::{CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest};
@@ -392,7 +397,11 @@ fn ask_model(
         return None;
     }
     let mut lines = String::new();
-    for node in known.iter().take(KNOWN_LINES) {
+    for node in known
+        .iter()
+        .filter(|node| !node_contains_tier_a_secret(node) && !node_is_private_sensitive(node))
+        .take(KNOWN_LINES)
+    {
         lines.push_str(&format!("- {}\n", node.body.trim()));
     }
     let req = ResponsesRequest {
@@ -430,7 +439,14 @@ synthesize durable contextual cards that sit OUTSIDE SOUL.md (assistant persona/
 MEMORY.md (curated project notes), and USER.md (static profile). Capture lasting user \
 preferences, workflow habits, routines, tools, people, goals, and how-to-help lessons \
 evident across turns and outcomes. Skip casual chitchat, greetings, QA/smoke prompts, \
-one-off imperative commands, and ephemeral questions. Reply with one JSON object and no \
+one-off imperative commands, ephemeral questions, and transient status updates (such as \
+\"waiting on usage reset\" or \"feeling overwhelmed today\"). Rewriting a transient line into \
+third-person phrasing does not make it durable. NEVER store Tier A secrets or PII (passwords, \
+API keys, tokens, private keys, card numbers, SSNs, national IDs, bank details, emails, phone \
+numbers, street addresses) in any field or metadata. DO NOT auto-save Tier B sensitive personal \
+topics (racial/ethnic origin, political opinions, religious or philosophical beliefs, trade-union \
+membership, genetic or biometric data, health/medical, sex life/orientation, gender identity, \
+emotional venting, HR, legal, financial, or relationship matters). Reply with one JSON object and no \
 other text: {\"facts\":[{\"chat\":1,\"turn\":2,\"summary\":\"...\",\"why_saved\":\"...\",\
 \"learned\":\"...\",\"continue_learning\":\"...\",\"category\":\"...\",\"replaces\":\"...\"}]}. \
 chat and turn cite the conversation and turn where the signal appeared. summary is a concise \
@@ -462,10 +478,44 @@ fn apply_model_fact(
         pass.skipped += 1;
         return Ok(());
     };
+    if contains_tier_a_secret(&exchange.user)
+        || classify_sensitivity(&exchange.user) == Sensitivity::PersonalSensitive
+        || contains_tier_a_secret(&exchange.assistant)
+        || classify_sensitivity(&exchange.assistant) == Sensitivity::PersonalSensitive
+    {
+        pass.skipped += 1;
+        return Ok(());
+    }
+    if [
+        &fact.summary,
+        &fact.why_saved,
+        &fact.learned,
+        &fact.continue_learning,
+        &fact.category,
+    ]
+    .iter()
+    .any(|field| {
+        contains_tier_a(field) || classify_sensitivity(field) == Sensitivity::PersonalSensitive
+    }) {
+        pass.skipped += 1;
+        return Ok(());
+    }
     let Some(summary) = clean_synthesized_summary(&fact.summary) else {
         pass.skipped += 1;
         return Ok(());
     };
+    if !matches!(
+        evaluate_with(
+            Surface::MemoryCard,
+            &summary,
+            &[exchange.user.as_str()],
+            false
+        ),
+        QualityVerdict::Accept { .. }
+    ) {
+        pass.skipped += 1;
+        return Ok(());
+    }
     if !provenance_ok(&summary, exchange, chat) {
         pass.skipped += 1;
         return Ok(());
@@ -550,6 +600,9 @@ fn deterministic_card_for_exchange(
     let raw = ex.user.trim();
     if raw.is_empty()
         || unsafe_to_learn(raw).is_some()
+        || contains_tier_a(raw)
+        || classify_sensitivity(raw) == Sensitivity::PersonalSensitive
+        || is_transient_memory(raw)
         || skip_remember_line(raw)
         || is_imperative_task_prompt(raw)
         || is_noisy_chat_chatter(raw)
@@ -569,11 +622,29 @@ fn deterministic_card_for_exchange(
         return None;
     }
     let summary = clean_synthesized_summary(&synthesize_first_person(raw))?;
+    if !matches!(
+        evaluate_with(Surface::MemoryCard, &summary, &[raw], false),
+        QualityVerdict::Accept { .. }
+    ) {
+        return None;
+    }
     let category = normalize_category("", &summary);
     let outcome_note = if ex.outcomes.is_empty() {
         String::new()
     } else {
-        format!(" Observed outcomes: {}.", ex.outcomes.join("; "))
+        let safe_outcomes: Vec<&str> = ex
+            .outcomes
+            .iter()
+            .map(String::as_str)
+            .filter(|o| {
+                !contains_tier_a(o) && classify_sensitivity(o) != Sensitivity::PersonalSensitive
+            })
+            .collect();
+        if safe_outcomes.is_empty() {
+            String::new()
+        } else {
+            format!(" Observed outcomes: {}.", safe_outcomes.join("; "))
+        }
     };
     let card = ContextCard {
         summary: summary.clone(),
@@ -600,6 +671,17 @@ fn build_correction_card(
     old_value: Option<&str>,
 ) -> Option<ContextCard> {
     let raw = ex.user.trim();
+    if contains_tier_a(raw)
+        || classify_sensitivity(raw) == Sensitivity::PersonalSensitive
+        || is_transient_memory(raw)
+        || contains_tier_a(fixed)
+        || classify_sensitivity(fixed) == Sensitivity::PersonalSensitive
+        || old_value.is_some_and(|old| {
+            contains_tier_a(old) || classify_sensitivity(old) == Sensitivity::PersonalSensitive
+        })
+    {
+        return None;
+    }
     let candidate = if let Some(old) = old_value {
         let lower_raw = raw.to_ascii_lowercase();
         if lower_raw.contains("switched from ")
@@ -617,6 +699,12 @@ fn build_correction_card(
         synthesize_first_person(fixed)
     };
     let summary = clean_synthesized_summary(&candidate)?;
+    if !matches!(
+        evaluate_with(Surface::MemoryCard, &summary, &[raw], false),
+        QualityVerdict::Accept { .. }
+    ) {
+        return None;
+    }
     let category = normalize_category("", &summary);
     let learned = match old_value {
         Some(old) => format!("User updated preference/setup from {old}: {summary}."),
@@ -640,6 +728,9 @@ fn build_correction_card(
 fn exchange_needs_model(ex: &Exchange) -> bool {
     let raw = ex.user.trim();
     if raw.is_empty()
+        || contains_tier_a_secret(raw)
+        || classify_sensitivity(raw) == Sensitivity::PersonalSensitive
+        || is_transient_memory(raw)
         || is_greeting_chitchat(raw)
         || is_qa_or_shell_command(raw)
         || is_soul_or_memory_directive(raw)
@@ -687,6 +778,9 @@ pub(crate) fn is_qa_or_shell_command(text: &str) -> bool {
 }
 
 fn has_high_signal_durable_cue(text: &str) -> bool {
+    if is_transient_memory(text) {
+        return false;
+    }
     let lower = text.trim().to_ascii_lowercase();
     const CUES: &[&str] = &[
         "i prefer ",
@@ -694,28 +788,24 @@ fn has_high_signal_durable_cue(text: &str) -> bool {
         "i usually ",
         "i always ",
         "i never ",
+        "always use ",
+        "never use ",
+        "always ",
+        "never ",
         "i play ",
         "i work ",
         "i live ",
-        "i have ",
         "i own ",
         "i run ",
         "i code ",
         "i write ",
         "i build ",
         "i collect ",
-        "i like ",
-        "i love ",
-        "i hate ",
         "i enjoy ",
-        "i need to ",
-        "i have to ",
-        "i'm ",
-        "im ",
-        "i am ",
         "my name is ",
         "call me ",
         "my favorite ",
+        "my favourite ",
         "my primary ",
         "my browser ",
         "my editor ",
@@ -731,7 +821,7 @@ fn has_high_signal_durable_cue(text: &str) -> bool {
     ];
     CUES.iter().any(|c| lower.starts_with(c))
         || note_from_message(text).is_some()
-        || category_for(text).is_some()
+        || (!is_transient_memory(text) && category_for(text).is_some())
 }
 
 /// Convert a clean first-person user fact into a concise third-person summary
@@ -748,27 +838,19 @@ fn synthesize_first_person(raw: &str) -> String {
         ("i play ", "Plays "),
         ("i work ", "Works "),
         ("i live ", "Lives "),
-        ("i have ", "Has "),
         ("i own ", "Owns "),
         ("i run ", "Runs "),
         ("i code ", "Codes "),
         ("i write ", "Writes "),
         ("i build ", "Builds "),
         ("i collect ", "Collects "),
-        ("i like ", "Likes "),
-        ("i love ", "Loves "),
-        ("i hate ", "Dislikes "),
         ("i enjoy ", "Enjoys "),
-        ("i need to ", "Needs to "),
-        ("i have to ", "Has to "),
         ("i switched ", "Switched "),
         ("i moved ", "Moved "),
         ("i changed ", "Changed "),
         ("i usually ", "Usually "),
         ("i always ", "Always "),
         ("i never ", "Never "),
-        ("i'm ", "Is "),
-        ("i am ", "Is "),
         ("prefer ", "Prefers "),
     ];
     for (prefix, replacement) in VERB_MAP {
@@ -803,6 +885,9 @@ fn clean_synthesized_summary(raw: &str) -> Option<String> {
         return None;
     }
     if unsafe_to_learn(trimmed).is_some()
+        || contains_tier_a(trimmed)
+        || classify_sensitivity(trimmed) == Sensitivity::PersonalSensitive
+        || is_transient_memory(trimmed)
         || skip_remember_line(trimmed)
         || redact_secrets(trimmed) != trimmed
         || !is_clean_fact_body(trimmed)
@@ -1097,10 +1182,11 @@ fn supersede_matching_body(store: &AmrStore, new_id: &str, old_body: &str) -> Re
         return Ok(());
     }
     let (live, _) = store.recallable();
-    if let Some(target) = live
-        .iter()
-        .find(|node| node.id != new_id && node.body.trim().eq_ignore_ascii_case(old_body))
-    {
+    if let Some(target) = live.iter().find(|node| {
+        node.id != new_id
+            && !node_is_edited_or_pinned(node)
+            && node.body.trim().eq_ignore_ascii_case(old_body)
+    }) {
         store.link_once(new_id, &target.id, EdgeRel::Supersedes)?;
     }
     Ok(())
@@ -1116,7 +1202,10 @@ fn supersede_matching_old_value(
         return Ok(());
     }
     let (live, _) = store.recallable();
-    for node in live.iter().filter(|n| n.id != new_id) {
+    for node in live
+        .iter()
+        .filter(|n| n.id != new_id && !node_is_edited_or_pinned(n))
+    {
         let body_low = node.body.trim().to_ascii_lowercase();
         let has_word = body_low
             .split(|c: char| !c.is_alphanumeric())

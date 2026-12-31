@@ -5221,6 +5221,7 @@ https://xstack.grok.me/post ZEPHYRTAIL"
                             filename: Some("bracket.gcode".into()),
                             message: None,
                             camera_path: None,
+                            cancelled: false,
                         },
                         camera_enabled: false,
                     },
@@ -5397,6 +5398,7 @@ https://xstack.grok.me/post ZEPHYRTAIL"
                     &crate::ask_offers::AskCluster {
                         key: "note-patch".into(),
                         example: "check patch notes".into(),
+                        task: "check patch notes".into(),
                         count: 3,
                         raw_ask_count: 4,
                         distinct_days: 3,

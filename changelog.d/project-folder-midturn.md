@@ -1,0 +1,1 @@
+- Unbound chats can read a single saved Notion board; several boards ask which one. Mid-turn `project_folder` attaches or creates a project without dropping the reply.

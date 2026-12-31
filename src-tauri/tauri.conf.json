@@ -54,6 +54,7 @@
         }
       },
       "deb": {
+        "depends": ["libasound2"],
         "conflicts": ["loadout", "grokhub-shell"],
         "replaces": ["loadout", "grokhub-shell"],
         "provides": ["loadout"],

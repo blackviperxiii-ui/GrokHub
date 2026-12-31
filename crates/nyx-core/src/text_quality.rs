@@ -51,12 +51,117 @@ pub enum QualityVerdict {
     Reject(Vec<RejectReason>),
 }
 
+/// Privacy tag applied to Tier B sensitive memories saved explicitly by the user.
+pub const PRIVATE_SENSITIVE_TAG: &str = "private:sensitive";
+
 /// Evaluate `candidate` for `surface` with no source turns.
 ///
 /// [`Surface::MemoryCard`] treats the call as private in-chat storage.
 pub fn evaluate(surface: Surface, candidate: &str) -> QualityVerdict {
     let private = matches!(surface, Surface::MemoryCard);
     evaluate_with(surface, candidate, &[], private)
+}
+
+/// True when `text` contains Tier A secrets (API keys, tokens, passwords,
+/// private keys, credentials, card numbers, SSNs, national IDs, or bank details)
+/// that must never be stored in any generated memory or fed into new generations.
+pub fn contains_tier_a_secret(text: &str) -> bool {
+    !is_plain_text(text)
+        || crate::redact::holds_secret(text)
+        || crate::amr::unsafe_to_learn(text).is_some()
+        || crate::pii::has_financial_or_gov_id(text)
+}
+
+/// True when `text` contains Tier A secrets or personal identifiers
+/// (API keys, tokens, passwords, private keys, emails, phones, SSNs, cards,
+/// national IDs, bank details, or street addresses).
+pub fn contains_tier_a(text: &str) -> bool {
+    contains_tier_a_secret(text) || crate::pii::redact_pii(text).1 > 0
+}
+
+/// Evaluate a structured open loop (`next_action`, optional `why_now`,
+/// optional `target_artifact`) against the Needs Attention quality and
+/// Tier A/B privacy gates.
+pub fn evaluate_open_loop(
+    next_action: &str,
+    why_now: Option<&str>,
+    target_artifact: Option<&str>,
+    sources: &[&str],
+) -> QualityVerdict {
+    let why = why_now.map(str::trim).filter(|s| !s.is_empty());
+    let art = target_artifact.map(str::trim).filter(|s| !s.is_empty());
+    let mut reasons = match evaluate_with(Surface::NeedsAttention, next_action, sources, false) {
+        QualityVerdict::Accept { .. } => Vec::new(),
+        QualityVerdict::Reject(r) => r,
+    };
+
+    let mut extra_tier_a = false;
+    let mut extra_tier_b = false;
+    let mut extra_third_person = false;
+
+    if let Some(w) = why {
+        if contains_tier_a(w) {
+            extra_tier_a = true;
+            push_unique(&mut reasons, RejectReason::SecretOrNonPlainText);
+        }
+        if classify_sensitivity(w) == Sensitivity::PersonalSensitive {
+            extra_tier_b = true;
+            push_unique(&mut reasons, RejectReason::SensitiveOnAmbientSurface);
+        }
+        if is_third_person_user_narration(w) {
+            extra_third_person = true;
+            push_unique(&mut reasons, RejectReason::ThirdPersonUserNarration);
+        }
+    }
+    if let Some(a) = art {
+        if contains_tier_a(a) {
+            extra_tier_a = true;
+            push_unique(&mut reasons, RejectReason::SecretOrNonPlainText);
+        }
+        if classify_sensitivity(a) == Sensitivity::PersonalSensitive {
+            extra_tier_b = true;
+            push_unique(&mut reasons, RejectReason::SensitiveOnAmbientSurface);
+        }
+    }
+
+    if reasons == [RejectReason::PassiveOrNotActionable]
+        && !extra_tier_a
+        && !extra_tier_b
+        && !extra_third_person
+        && has_waiting_stem(next_action)
+        && !has_hard_passive_stem(next_action)
+    {
+        let mut combined = next_action.trim().to_ascii_lowercase();
+        if let Some(w) = why {
+            combined.push(' ');
+            combined.push_str(&w.to_ascii_lowercase());
+        }
+        if let Some(a) = art {
+            combined.push(' ');
+            combined.push_str(&a.to_ascii_lowercase());
+        }
+        if !has_hard_passive_stem(&combined)
+            && !has_vague_waiting_filler(&combined)
+            && (has_time_bound_hint(&combined) || has_concrete_unblock_condition(&combined))
+        {
+            reasons.clear();
+        }
+    }
+
+    if reasons.is_empty() {
+        QualityVerdict::Accept {
+            dedup_key: dedup_key(next_action.trim()),
+            sensitivity: Sensitivity::Normal,
+        }
+    } else {
+        QualityVerdict::Reject(reasons)
+    }
+}
+
+fn push_unique(reasons: &mut Vec<RejectReason>, reason: RejectReason) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
 }
 
 /// Evaluate `candidate` against the user turns it was derived from.
@@ -80,20 +185,46 @@ pub fn evaluate_with(
     if trimmed.chars().count() > max_chars(surface) {
         reasons.push(RejectReason::TooLong);
     }
-    if !is_plain_text(trimmed) {
+    if contains_tier_a(trimmed) || sources.iter().any(|source| contains_tier_a_secret(source)) {
         reasons.push(RejectReason::SecretOrNonPlainText);
     }
-    if sources.iter().any(|source| is_echo(trimmed, source)) {
-        reasons.push(RejectReason::EchoesSource);
-    }
-    if third_person_surface(surface) && is_third_person_user_narration(trimmed) {
-        reasons.push(RejectReason::ThirdPersonUserNarration);
-    }
-    if action_surface(surface) && !has_actionable_value(trimmed) {
-        reasons.push(RejectReason::PassiveOrNotActionable);
+
+    let sensitivity = if classify_sensitivity(trimmed) == Sensitivity::PersonalSensitive
+        || sources
+            .iter()
+            .any(|source| classify_sensitivity(source) == Sensitivity::PersonalSensitive)
+    {
+        Sensitivity::PersonalSensitive
+    } else {
+        Sensitivity::Normal
+    };
+
+    if matches!(surface, Surface::MemoryCard) {
+        let explicit_private =
+            private_surface_only && sensitivity == Sensitivity::PersonalSensitive;
+        if !explicit_private {
+            if is_transient_memory(trimmed) {
+                reasons.push(RejectReason::PassiveOrNotActionable);
+                if is_third_person_user_narration(trimmed) {
+                    reasons.push(RejectReason::ThirdPersonUserNarration);
+                }
+            }
+            if sources.iter().any(|source| is_memory_echo(trimmed, source)) {
+                reasons.push(RejectReason::EchoesSource);
+            }
+        }
+    } else {
+        if sources.iter().any(|source| is_echo(trimmed, source)) {
+            reasons.push(RejectReason::EchoesSource);
+        }
+        if third_person_surface(surface) && is_third_person_user_narration(trimmed) {
+            reasons.push(RejectReason::ThirdPersonUserNarration);
+        }
+        if action_surface(surface) && !has_actionable_value(trimmed) {
+            reasons.push(RejectReason::PassiveOrNotActionable);
+        }
     }
 
-    let sensitivity = classify_sensitivity(trimmed);
     if sensitivity == Sensitivity::PersonalSensitive
         && rejects_sensitive(surface, private_surface_only)
     {
@@ -108,6 +239,143 @@ pub fn evaluate_with(
     } else {
         QualityVerdict::Reject(reasons)
     }
+}
+
+/// True when `candidate` on [`Surface::MemoryCard`] is a verbatim or near-verbatim
+/// echo of a transient chat turn (or an un-synthesized raw first-person line).
+/// Durable preferences are allowed to share words with the user's statement.
+pub fn is_memory_echo(candidate: &str, source: &str) -> bool {
+    if !is_echo(candidate, source) {
+        return false;
+    }
+    is_transient_memory(source)
+        || is_transient_memory(candidate)
+        || is_raw_first_person_ephemeral_echo(candidate)
+}
+
+fn is_raw_first_person_ephemeral_echo(text: &str) -> bool {
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    const STANDING_PREFIXES: &[&str] = &[
+        "always ",
+        "never ",
+        "i prefer ",
+        "i use ",
+        "i usually ",
+        "i always ",
+        "i never ",
+        "i live in ",
+        "i play ",
+        "i work at ",
+        "i work as ",
+        "i own ",
+        "i run ",
+        "i code ",
+        "i write ",
+        "i build ",
+        "i collect ",
+        "i enjoy ",
+        "my favorite ",
+        "my favourite ",
+        "my timezone ",
+        "my primary ",
+        "my editor ",
+        "my browser ",
+        "my os ",
+        "my gpu ",
+        "my setup ",
+    ];
+    if STANDING_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    const RAW_FIRST_PERSON: &[&str] = &["i'm ", "im ", "i am ", "i've ", "i was ", "i feel "];
+    RAW_FIRST_PERSON.iter().any(|p| lower.starts_with(p))
+}
+
+/// True when `text` is an ephemeral status update, venting/emotional state,
+/// one-off task status, non-durable chat noise, or third-person narration of a
+/// transient chat turn. Durable facts, preferences, and constraints return `false`.
+pub fn is_transient_memory(text: &str) -> bool {
+    if crate::learning::classify_non_durable(text).is_some() {
+        return true;
+    }
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    if has_waiting_stem(&lower) || has_hard_passive_stem(&lower) || has_vague_waiting_filler(&lower)
+    {
+        return true;
+    }
+    const TRANSIENT_PHRASES: &[&str] = &[
+        // Usage / quota / rate-limit status
+        "usage reset",
+        "usage to reset",
+        "quota reset",
+        "rate limit",
+        "hit my usage",
+        "usage cap",
+        // Emotional / mood / venting states
+        "feeling ",
+        "feels ",
+        "felt ",
+        "stressed out",
+        "burned out",
+        "burnt out",
+        "exhausted",
+        "tired today",
+        "so tired",
+        "really tired",
+        "frustrated",
+        "annoyed",
+        "venting",
+        "rough day",
+        "bad day",
+        "rough morning",
+        "tough day",
+        "long day",
+        "overwhelmed",
+        "anxious",
+        "freaking out",
+        "losing my mind",
+        "bored right now",
+        "hungry right now",
+        "sleepy",
+        "mood is",
+        // One-off task / turn status
+        "currently working on",
+        "currently debugging",
+        "currently fixing",
+        "currently running",
+        "currently stuck",
+        "stuck on ",
+        "just finished ",
+        "just started ",
+        "about to grab",
+        "grabbing coffee",
+        "on my way",
+        "be right back",
+        "right now",
+        "at the moment",
+        "for now",
+        // Third-person chat-turn narration of transient/meta events
+        "check if user",
+        "user mentioned",
+        "the user mentioned",
+        "user said",
+        "the user said",
+        "user asked",
+        "the user asked",
+        "user feels",
+        "the user feels",
+        "user is feeling",
+        "the user is feeling",
+        "user is waiting",
+        "the user is waiting",
+        "user wants to know",
+        "the user wants to know",
+    ];
+    TRANSIENT_PHRASES
+        .iter()
+        .any(|p| contains_word_phrase(&lower, p.trim_end()))
+        && !lower.starts_with("always ")
+        && !lower.starts_with("never ")
 }
 
 /// True when `proposal` repeats `source` closely enough to drop.
@@ -175,13 +443,18 @@ pub fn is_third_person_user_narration(text: &str) -> bool {
 
 /// True when the line asks for a next step the person can take.
 pub fn has_actionable_value(text: &str) -> bool {
-    if passive_stem(text) {
+    if has_hard_passive_stem(text) {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    if has_waiting_stem(&lower) {
+        return !has_vague_waiting_filler(&lower)
+            && (has_time_bound_hint(&lower) || has_concrete_unblock_condition(&lower));
+    }
     starts_with_imperative(&lower)
         || second_person_ask(&lower)
-        || has_due_time(&lower)
+        || decision_question(&lower)
+        || has_time_bound_hint(&lower)
         || has_artifact(&lower)
 }
 
@@ -400,16 +673,92 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn passive_stem(text: &str) -> bool {
+fn has_hard_passive_stem(text: &str) -> bool {
     let lower = collapse_ws(&text.to_ascii_lowercase());
     const STEMS: &[&str] = &[
-        "waiting on",
-        "waiting until",
         "job hunting while",
         "four upgrades carded",
         "user mentioned",
     ];
     STEMS.iter().any(|s| lower.contains(s))
+}
+
+fn has_waiting_stem(text: &str) -> bool {
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    const STEMS: &[&str] = &["waiting on", "waiting for", "waiting until"];
+    STEMS.iter().any(|s| lower.contains(s))
+}
+
+fn has_vague_waiting_filler(lower: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "usage to reset",
+        "more is sorted",
+        "getting more done",
+        "things settle",
+    ];
+    FILLER.iter().any(|s| lower.contains(s))
+}
+
+fn has_concrete_unblock_condition(lower: &str) -> bool {
+    if has_vague_waiting_filler(lower) {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "once ",
+        "when ",
+        "after ",
+        "unblock",
+        "if no reply",
+        "until ",
+    ];
+    const EVENTS: &[&str] = &[
+        "ci",
+        "pr",
+        "review",
+        "reply",
+        "response",
+        "approval",
+        "approved",
+        "merge",
+        "merged",
+        "build",
+        "deploy",
+        "release",
+        "green",
+        "passes",
+        "pass",
+        "lands",
+        "ships",
+        "arrives",
+        "delivered",
+        "quote",
+        "invoice",
+        "confirmation",
+        "print finishes",
+        "test",
+        "checks",
+        "signed",
+    ];
+    const ARTIFACT_VERBS: &[&str] = &[
+        "merge", "deploy", "review", "follow", "ship", "reply", "check", "approved", "passes",
+        "green", "once", "when", "after",
+    ];
+    let has_marker = MARKERS.iter().any(|m| lower.contains(m));
+    let has_event = EVENTS.iter().any(|e| contains_phrase(lower, e));
+    if has_marker && has_event {
+        return true;
+    }
+    has_artifact(lower) && ARTIFACT_VERBS.iter().any(|v| contains_word(lower, v))
+}
+
+fn passive_stem(text: &str) -> bool {
+    if has_hard_passive_stem(text) {
+        return true;
+    }
+    let lower = collapse_ws(&text.to_ascii_lowercase());
+    has_waiting_stem(&lower)
+        && (has_vague_waiting_filler(&lower)
+            || !(has_time_bound_hint(&lower) || has_concrete_unblock_condition(&lower)))
 }
 
 fn starts_with_imperative(lower: &str) -> bool {
@@ -425,7 +774,27 @@ fn second_person_ask(lower: &str) -> bool {
         && (lower.contains(" you") || lower.starts_with("you") || lower.contains("your"))
 }
 
-fn has_due_time(lower: &str) -> bool {
+fn decision_question(lower: &str) -> bool {
+    if lower.starts_with("whether to ") {
+        return true;
+    }
+    if !lower.contains('?') {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "should we ",
+        "should i ",
+        "which ",
+        "do we ",
+        "can we ",
+        "what ",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// True when `text` contains a concrete due time, weekday, date, or relative deadline.
+pub fn has_time_bound_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     const DAYS: &[&str] = &[
         "monday",
         "tuesday",
@@ -437,8 +806,22 @@ fn has_due_time(lower: &str) -> bool {
         "today",
         "tomorrow",
         "tonight",
+        "eod",
     ];
-    if DAYS.iter().any(|d| contains_word(lower, d)) {
+    if DAYS.iter().any(|d| contains_word(&lower, d)) {
+        return true;
+    }
+    const PHRASES: &[&str] = &[
+        "end of day",
+        "end of week",
+        "next week",
+        "next month",
+        "this week",
+        "this morning",
+        "this afternoon",
+        "this evening",
+    ];
+    if PHRASES.iter().any(|p| contains_word_phrase(&lower, p)) {
         return true;
     }
     lower.contains(" a.m.")
@@ -447,7 +830,10 @@ fn has_due_time(lower: &str) -> bool {
         || lower.contains(" pm ")
         || lower.ends_with(" am")
         || lower.ends_with(" pm")
-        || has_clock(lower)
+        || has_clock(&lower)
+        || has_iso_date(&lower)
+        || has_month_day(&lower)
+        || has_relative_duration(&lower)
 }
 
 fn has_clock(lower: &str) -> bool {
@@ -460,11 +846,102 @@ fn has_clock(lower: &str) -> bool {
     false
 }
 
+fn has_iso_date(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    if b.len() < 10 {
+        return false;
+    }
+    for i in 0..=b.len() - 10 {
+        let before_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        let after_ok = i + 10 == b.len() || !b[i + 10].is_ascii_alphanumeric();
+        if before_ok
+            && after_ok
+            && b[i..i + 4].iter().all(u8::is_ascii_digit)
+            && b[i + 4] == b'-'
+            && b[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && b[i + 7] == b'-'
+            && b[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_month_day(lower: &str) -> bool {
+    const MONTHS: &[&str] = &[
+        "jan",
+        "january",
+        "feb",
+        "february",
+        "mar",
+        "march",
+        "apr",
+        "april",
+        "may",
+        "jun",
+        "june",
+        "jul",
+        "july",
+        "aug",
+        "august",
+        "sep",
+        "sept",
+        "september",
+        "oct",
+        "october",
+        "nov",
+        "november",
+        "dec",
+        "december",
+    ];
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.windows(2).any(|w| {
+        MONTHS.contains(&w[0])
+            && w[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+            && w[1].chars().take_while(char::is_ascii_digit).count() <= 2
+    })
+}
+
+fn has_relative_duration(lower: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours", "day", "days", "week",
+        "weeks",
+    ];
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens
+        .windows(3)
+        .any(|w| w[0] == "in" && w[1].chars().all(|c| c.is_ascii_digit()) && UNITS.contains(&w[2]))
+}
+
 fn has_artifact(lower: &str) -> bool {
-    lower.contains("http://")
+    if lower.contains("http://")
         || lower.contains("https://")
         || lower.contains("pr #")
         || (lower.contains('#') && lower.chars().any(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    const EXTS: &[&str] = &[".rs", ".ts", ".tsx", ".md", ".json", ".3mf", ".gcode"];
+    lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '`'))
+        .any(|tok| {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '.' | '"' | '\''));
+            EXTS.iter().any(|ext| {
+                trimmed.len() > ext.len()
+                    && trimmed.ends_with(ext)
+                    && trimmed[..trimmed.len() - ext.len()]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+        })
 }
 
 fn contains_phrase(hay: &str, needle: &str) -> bool {
@@ -600,9 +1077,73 @@ fn contains_word(hay: &str, word: &str) -> bool {
 }
 
 const IMPERATIVE: &[&str] = &[
-    "add", "ask", "book", "bring", "build", "call", "check", "confirm", "draft", "email", "file",
-    "finish", "fix", "land", "open", "pay", "ping", "plan", "print", "read", "reply", "review",
-    "run", "schedule", "send", "ship", "start", "submit", "test", "try", "update", "write",
+    "add",
+    "answer",
+    "approve",
+    "ask",
+    "book",
+    "bring",
+    "build",
+    "buy",
+    "calibrate",
+    "call",
+    "cancel",
+    "check",
+    "choose",
+    "clean",
+    "close",
+    "compare",
+    "complete",
+    "configure",
+    "confirm",
+    "debug",
+    "decide",
+    "deploy",
+    "draft",
+    "email",
+    "file",
+    "finish",
+    "fix",
+    "follow",
+    "inspect",
+    "install",
+    "investigate",
+    "land",
+    "measure",
+    "merge",
+    "open",
+    "order",
+    "pack",
+    "pay",
+    "pick",
+    "ping",
+    "plan",
+    "prepare",
+    "print",
+    "read",
+    "refactor",
+    "renew",
+    "repair",
+    "reply",
+    "resolve",
+    "respond",
+    "review",
+    "run",
+    "schedule",
+    "select",
+    "send",
+    "set",
+    "ship",
+    "sign",
+    "start",
+    "submit",
+    "sync",
+    "test",
+    "try",
+    "update",
+    "upgrade",
+    "verify",
+    "write",
 ];
 
 const STOPWORDS: &[&str] = &[
@@ -640,6 +1181,175 @@ const THE_USER_OBJECT: &[&str] = &[
 ];
 
 const SENSITIVE: &[&str] = &[
+    // Racial / ethnic origin (avoid bare `black`, `white`, `race`)
+    "ethnicity",
+    "ethnic origin",
+    "racial",
+    "ancestry",
+    "indigenous",
+    "hispanic",
+    "latino",
+    "latina",
+    "african american",
+    "asian american",
+    "caucasian",
+    "black heritage",
+    "jewish heritage",
+    // Political opinions
+    "political",
+    "politics",
+    "democrat",
+    "republican",
+    "libertarian",
+    "socialist",
+    "conservative",
+    "liberal",
+    "voted for",
+    "voting for",
+    "political party",
+    "election",
+    "pro-life",
+    "pro-choice",
+    "gun control",
+    // Religious / philosophical beliefs
+    "religion",
+    "religious",
+    "christian",
+    "muslim",
+    "islam",
+    "islamic",
+    "jewish",
+    "judaism",
+    "hindu",
+    "buddhist",
+    "atheist",
+    "agnostic",
+    "catholic",
+    "protestant",
+    "mormon",
+    "church",
+    "mosque",
+    "synagogue",
+    "temple",
+    "pray",
+    "praying",
+    "prayer",
+    "bible",
+    "quran",
+    "torah",
+    "faith",
+    "spiritual belief",
+    // Trade-union membership (avoid bare `union`)
+    "trade union",
+    "labor union",
+    "labour union",
+    "union member",
+    "unionizing",
+    "unionize",
+    "union rep",
+    "collective bargaining",
+    "picket line",
+    "shop steward",
+    // Genetic / biometric data
+    "genetic",
+    "dna test",
+    "23andme",
+    "ancestrydna",
+    "genome",
+    "brca",
+    "biometric",
+    "fingerprint scan",
+    "retina scan",
+    "iris scan",
+    "faceid template",
+    "voiceprint",
+    "blood type",
+    // Health & mental health (avoid bare `disabled`)
+    "overwhelmed",
+    "anxious",
+    "anxiety",
+    "depressed",
+    "depression",
+    "panic",
+    "grief",
+    "therapy",
+    "therapist",
+    "psychiatrist",
+    "psychologist",
+    "counseling",
+    "counselling",
+    "diagnosis",
+    "diagnosed",
+    "cancer",
+    "diabetes",
+    "diabetic",
+    "prescription",
+    "adhd",
+    "autism",
+    "autistic",
+    "bipolar",
+    "ptsd",
+    "ocd",
+    "schizophrenia",
+    "insomnia",
+    "migraine",
+    "asthma",
+    "epilepsy",
+    "pregnant",
+    "pregnancy",
+    "miscarriage",
+    "infertility",
+    "chronic pain",
+    "disability",
+    "medication",
+    "antidepressant",
+    "ssri",
+    "insulin",
+    "chemotherapy",
+    "surgery",
+    "hospitalized",
+    "hospitalization",
+    "medical condition",
+    "health condition",
+    "mental health",
+    "suicidal",
+    "self-harm",
+    "eating disorder",
+    "addiction",
+    "rehab",
+    "sobriety",
+    "alcoholic",
+    "doctor appointment",
+    "oncologist",
+    "cardiologist",
+    "blood pressure",
+    "cholesterol",
+    "autoimmune",
+    "allergic to",
+    "allergy",
+    // Sex life, sexual orientation, and gender identity
+    "sexual orientation",
+    "sex life",
+    "gay",
+    "lesbian",
+    "bisexual",
+    "queer",
+    "asexual",
+    "pansexual",
+    "lgbt",
+    "lgbtq",
+    "lgbtqia",
+    "transgender",
+    "non-binary",
+    "nonbinary",
+    "gender identity",
+    "gender dysphoria",
+    "transitioning",
+    "hormone therapy",
+    "hrt",
+    "coming out",
+    "pronouns are",
+    // HR / employment disputes
     "fire them",
     "fired",
     "pip",
@@ -647,23 +1357,87 @@ const SENSITIVE: &[&str] = &[
     "builds a case",
     "laid off",
     "layoff",
-    "overwhelmed",
-    "anxious",
-    "depressed",
-    "panic",
-    "grief",
-    "therapy",
-    "diagnosis",
-    "diagnosed",
-    "cancer",
-    "diabetes",
-    "prescription",
+    "hr complaint",
+    "hr investigation",
+    "hostile work environment",
+    "wrongful termination",
+    "severance",
+    "furlough",
+    "furloughed",
+    "written up",
+    "disciplinary",
+    "retaliation",
+    "whistleblower",
+    "harassment",
+    "discrimination",
+    "job hunting secretly",
+    // Relationship / family sensitive
     "divorce",
     "custody",
     "breakup",
+    "break up",
+    "broke up",
+    "affair",
+    "cheating on",
+    "cheated on",
+    "restraining order",
+    "domestic violence",
+    "abusive",
+    "estranged",
+    "child support",
+    "alimony",
+    "marriage counseling",
+    "couples therapy",
+    "separated from my",
+    "ex-wife",
+    "ex-husband",
+    "ex-partner",
+    // Legal
+    "lawsuit",
+    "sued",
+    "suing",
+    "arrested",
+    "convicted",
+    "felony",
+    "misdemeanor",
+    "probation",
+    "parole",
+    "criminal record",
+    "court date",
+    "subpoena",
+    "attorney",
+    "lawyer",
+    "legal dispute",
+    "indicted",
+    "bail",
+    "immigration status",
+    "visa status",
+    "deportation",
+    "asylum",
+    // Financial distress / private finances
     "bankrupt",
+    "bankruptcy",
     "eviction",
     "debt collector",
+    "foreclosure",
+    "collections",
+    "garnished",
+    "wage garnishment",
+    "credit score",
+    "in debt",
+    "credit card debt",
+    "student loan debt",
+    "medical debt",
+    "tax audit",
+    "irs audit",
+    "back taxes",
+    "overdue rent",
+    "can't pay rent",
+    "cant pay rent",
+    "salary is",
+    "net worth",
+    "annual income",
+    "paycheck to paycheck",
 ];
 
 #[cfg(test)]
@@ -923,5 +1697,189 @@ mod tests {
     fn dedup_key_keeps_single_digit_identifiers() {
         assert_ne!(dedup_key("Review PR #1"), dedup_key("Review PR #2"));
         assert_eq!(dedup_key("Review PR #1"), dedup_key("review pr 1"));
+    }
+
+    #[test]
+    fn tier_a_catches_secrets_and_personal_identifiers() {
+        assert!(contains_tier_a("Review token sk-abcdefghijklmnopqrstuv"));
+        assert!(contains_tier_a("Email alice@example.com about deploy"));
+        assert!(contains_tier_a("Call 415-555-0199 before Friday"));
+        assert!(contains_tier_a("Confirm SSN 123-45-6789 on form"));
+        assert!(contains_tier_a("Verify card 4111 1111 1111 1111"));
+        assert!(!contains_tier_a("Review PR #3555 camera reconnect fixes"));
+        assert!(!contains_tier_a("Inspect config.json before restart"));
+
+        for line in [
+            "Email alice@example.com about deploy",
+            "Confirm SSN 123-45-6789 on form",
+            "Call 415-555-0199 before Friday",
+        ] {
+            let r = reasons(evaluate(Surface::NeedsAttention, line));
+            assert!(
+                r.contains(&RejectReason::SecretOrNonPlainText),
+                "{line}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_loops_require_concrete_unblock_or_due_time() {
+        // Vague waiting stays rejected.
+        for bad in [
+            "Waiting on usage to reset",
+            "Waiting on Grok usage to reset before getting more done.",
+            "Waiting for things to settle",
+            "Waiting on Alex",
+        ] {
+            let r = reasons(evaluate(Surface::NeedsAttention, bad));
+            assert!(
+                r.contains(&RejectReason::PassiveOrNotActionable),
+                "{bad}: {r:?}"
+            );
+        }
+
+        // Waiting with concrete unblock condition or due time is accepted.
+        for good in [
+            "Waiting on CI green for PR #3555 to merge",
+            "Waiting on vendor quote by Friday 3:00 PM",
+            "Waiting for reply until 2026-12-31",
+            "Waiting until review passes to deploy",
+        ] {
+            accepted(evaluate(Surface::NeedsAttention, good));
+        }
+    }
+
+    #[test]
+    fn owed_decisions_and_time_bound_hints_qualify() {
+        assert!(has_time_bound_hint("Follow up by 2026-12-31"));
+        assert!(has_time_bound_hint("Send summary by Jan 15"));
+        assert!(has_time_bound_hint("Check build in 2 hours"));
+        assert!(has_time_bound_hint("Close ticket by EOD"));
+        assert!(has_time_bound_hint("Review next week"));
+        assert!(!has_time_bound_hint("Fix parser edge case"));
+
+        for good in [
+            "Should we ship beta on Friday?",
+            "Which database backend to pick?",
+            "Whether to enable auto-compact",
+            "Decide which slicer profile to use",
+            "Follow up with the team on 2026-12-31",
+        ] {
+            accepted(evaluate(Surface::NeedsAttention, good));
+        }
+    }
+
+    #[test]
+    fn evaluate_open_loop_checks_why_now_and_target_artifact() {
+        // Waiting item unblocked via structured why_now passes.
+        accepted(evaluate_open_loop(
+            "Waiting on Alex's review",
+            Some("Unblocks merge once PR #3555 checks pass"),
+            Some("PR #3555"),
+            &[],
+        ));
+        // Waiting item due by date in why_now passes.
+        accepted(evaluate_open_loop(
+            "Waiting on vendor quote",
+            Some("Follow up by Friday 3:00 PM"),
+            None,
+            &[],
+        ));
+        // Tier A in why_now or target_artifact fails.
+        let r_secret = reasons(evaluate_open_loop(
+            "Review PR #3555",
+            Some("Email alice@example.com for details"),
+            None,
+            &[],
+        ));
+        assert!(r_secret.contains(&RejectReason::SecretOrNonPlainText));
+
+        let r_art = reasons(evaluate_open_loop(
+            "Review PR #3555",
+            Some("Needed before release"),
+            Some("sk-abcdefghijklmnopqrstuv"),
+            &[],
+        ));
+        assert!(r_art.contains(&RejectReason::SecretOrNonPlainText));
+
+        // Tier B in why_now fails.
+        let r_sens = reasons(evaluate_open_loop(
+            "Follow up tomorrow",
+            Some("Feeling overwhelmed after therapy"),
+            None,
+            &[],
+        ));
+        assert!(r_sens.contains(&RejectReason::SensitiveOnAmbientSurface));
+
+        // Third-person narration in why_now fails.
+        let r_3p = reasons(evaluate_open_loop(
+            "Review draft",
+            Some("User mentioned wanting to change approach"),
+            None,
+            &[],
+        ));
+        assert!(r_3p.contains(&RejectReason::ThirdPersonUserNarration));
+    }
+
+    #[test]
+    fn memory_card_gate_enforces_tier_a_tier_b_and_anti_echo() {
+        // Tier A secrets are rejected even when private_surface_only is true.
+        for secret in [
+            "Use IBAN DE89 3704 0044 0532 0130 00 for payouts",
+            "National ID: AB1234567",
+            "my password is super-secret-value",
+        ] {
+            let r = reasons(evaluate_with(Surface::MemoryCard, secret, &[], true));
+            assert!(
+                r.contains(&RejectReason::SecretOrNonPlainText),
+                "{secret}: {r:?}"
+            );
+        }
+
+        // Tier B sensitive topics are rejected on automatic MemoryCard extraction,
+        // allowed only when explicitly saved as private_surface_only.
+        for sensitive in [
+            "Takes insulin for diabetes daily",
+            "Attends trade union meetings every week",
+            "Going through a divorce right now",
+            "Identifies as non-binary",
+        ] {
+            let auto = reasons(evaluate_with(Surface::MemoryCard, sensitive, &[], false));
+            assert!(
+                auto.contains(&RejectReason::SensitiveOnAmbientSurface),
+                "{sensitive}: {auto:?}"
+            );
+            let explicit = evaluate_with(Surface::MemoryCard, sensitive, &[], true);
+            assert_eq!(
+                explicit,
+                QualityVerdict::Accept {
+                    dedup_key: dedup_key(sensitive),
+                    sensitivity: Sensitivity::PersonalSensitive,
+                },
+                "{sensitive}"
+            );
+        }
+
+        // Durable standing preference is accepted even when sharing words with the source.
+        accepted(evaluate_with(
+            Surface::MemoryCard,
+            "Always use K2 Plus calibration except for TPU",
+            &["Always use K2 Plus calibration except for TPU"],
+            false,
+        ));
+
+        // Transient status updates and third-person narration of transient turns are rejected.
+        for bad in [
+            "Waiting on usage reset",
+            "User is feeling overwhelmed today",
+            "Check if user got their reset",
+            "I'm stressed out today",
+        ] {
+            let verdict = evaluate_with(Surface::MemoryCard, bad, &[bad], false);
+            assert!(
+                matches!(verdict, QualityVerdict::Reject(_)),
+                "expected reject for: {bad}, got {verdict:?}"
+            );
+        }
     }
 }

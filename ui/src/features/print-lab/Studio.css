@@ -231,9 +231,11 @@
   background: var(--panel);
 }
 
+/* Three tabs and their badges go onto a second row before any is cut short. */
 .studio-tabs {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   margin: var(--space-8);
 }
 
@@ -288,7 +290,13 @@
 }
 
 .studio-job {
+  min-width: 0;
   scroll-margin-block: 130px;
+}
+
+/* A slicer's error can hold a path with nowhere to break. */
+.studio-job p {
+  overflow-wrap: anywhere;
 }
 
 .studio-actions {
@@ -323,8 +331,10 @@
 /* Auto-Tune */
 
 .auto-tune {
+  container: auto-tune / inline-size;
   display: grid;
   gap: var(--space-8);
+  min-width: 0;
   padding: var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -342,17 +352,52 @@
   font-weight: 600;
 }
 
+.auto-tune-alert {
+  min-width: 0;
+  max-width: 72ch;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
 .auto-tune-summary {
   display: grid;
   gap: 2px;
+  min-width: 0;
 }
 
 .auto-tune-summary p {
   margin: 0;
+  max-width: 72ch;
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
   overflow-wrap: anywhere;
+}
+
+/* The pill sits on its own line, and the words under it keep their place. */
+.auto-tune-summary .studio-pill {
+  justify-self: start;
+}
+
+.auto-tune-summary .auto-tune-unmeasured {
+  color: var(--amber);
+}
+
+.auto-tune-summary .auto-tune-geometry-hint {
+  color: var(--fg, var(--muted));
+}
+
+/* Every button in the card shows where the keyboard is, inside the card's edge. */
+.auto-tune :is(button, summary):focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .auto-tune .slice-session {
@@ -361,12 +406,80 @@
 }
 
 .auto-tune .slice-session li {
-  flex-wrap: nowrap;
-  align-items: start;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 
 .auto-tune .slice-session li > span {
-  flex-basis: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slice-diff {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.slice-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-tune-skipped {
+  min-width: 0;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.auto-tune-skipped > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+}
+
+.auto-tune-skipped > summary::-webkit-details-marker {
+  display: none;
+}
+
+.auto-tune-skipped > summary:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.auto-tune-skipped ul {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+@container auto-tune (min-width: 460px) {
+  .auto-tune .slice-session li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 4px 12px;
+  }
+
+  .slice-row-actions {
+    justify-content: flex-end;
+  }
+}
+
+@container auto-tune (min-width: 680px) {
+  .auto-tune .slice-session li {
+    gap: 6px 16px;
+  }
+
+  .auto-tune .slice-session li > span {
+    max-width: 72ch;
+  }
 }
 
 /* Advanced settings */
@@ -599,6 +712,12 @@ button.setting-revert {
   height: 100%;
 }
 
+/* Without the chat's column the inspector can be narrower, so a laptop keeps
+   the canvas beside it. */
+.print-lab[data-studio="rail"] .studio {
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 28cqi, 520px);
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-head {
   grid-column: 1 / -1;
 }
@@ -626,11 +745,42 @@ button.setting-revert {
   height: max(260px, 100cqh - 210px);
 }
 
+/* Its height is the room the strip's long error is measured against. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-inspector {
+  container: studio-inspector / size;
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-scroll {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
+}
+
+/* On a laptop the header's fields take the stacked page's sizes, so the
+   printer and CFS pills stay on its one row. */
+@container print-panel (max-width: 1180px) {
+  .print-lab[data-studio="rail"] .studio-files {
+    flex-basis: 640px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-field {
+    flex-basis: 140px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-wide {
+    flex-basis: 210px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-slot {
+    flex-basis: 120px;
+  }
+}
+
+/* The buttons below don't lie over this scroll area, so what is scrolled to
+   needs no room kept clear for them, and fits a short laptop window whole. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) :is(.send-approval, .studio-job) {
+  scroll-margin-block: var(--space-8);
 }
 
 .studio-chat {
@@ -767,6 +917,37 @@ button.setting-revert {
   font-variant-numeric: tabular-nums;
 }
 
+.studio-flow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+}
+
+/* "Copied" takes the room "Copy error" had, so the buttons beside it stay put. */
+.studio-flow-copy {
+  min-width: 7.5em;
+}
+
+/* All of a long error, wrapped to the strip. Past this height it scrolls by
+   itself, so the strip never pushes the buttons under it off the window. Beside
+   the canvas the height comes from the inspector, which leaves room for the
+   tabs, the strip's own buttons and the main button on a short laptop. */
+.studio-flow-more pre {
+  max-height: min(30vh, 16rem, max(4.5rem, 100cqh - 27rem));
+  margin: var(--space-4) 0 0;
+  padding: var(--space-8);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .studio-flow-note {
   min-width: 0;
   margin: 0;
@@ -776,13 +957,13 @@ button.setting-revert {
   overflow-wrap: anywhere;
 }
 
-.studio-flow-details {
+:is(.studio-flow-details, .studio-flow-more) {
   min-width: 0;
   padding-top: var(--space-4);
   border-top: 1px solid var(--border);
 }
 
-.studio-flow-details > summary {
+:is(.studio-flow-details, .studio-flow-more) > summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -794,16 +975,16 @@ button.setting-revert {
   list-style: none;
 }
 
-.studio-flow-details > summary::-webkit-details-marker {
+:is(.studio-flow-details, .studio-flow-more) > summary::-webkit-details-marker {
   display: none;
 }
 
-.studio-flow-details > summary:hover {
+:is(.studio-flow-details, .studio-flow-more) > summary:hover {
   color: var(--text);
   background: var(--hover);
 }
 
-.studio-flow-details > summary::before {
+:is(.studio-flow-details, .studio-flow-more) > summary::before {
   content: "";
   flex: none;
   width: 5px;
@@ -813,7 +994,7 @@ button.setting-revert {
   transform: rotate(-45deg);
 }
 
-.studio-flow-details[open] > summary::before {
+:is(.studio-flow-details, .studio-flow-more)[open] > summary::before {
   transform: rotate(45deg);
 }
 
@@ -854,6 +1035,12 @@ button.setting-revert {
   overflow-wrap: anywhere;
 }
 
+/* In the strip the raw output gets the room the full error gets, less its own
+   heading row, so the main button stays on a short laptop. */
+.studio-foot .studio-flow-details pre {
+  max-height: min(180px, 28vh, max(4.5rem, 100cqh - 29rem));
+}
+
 .studio-foot > .studio-flow:has(~ div:not([hidden])) {
   margin-bottom: var(--space-8);
 }
@@ -871,3 +1058,22 @@ button.setting-revert {
 .studio-foot > [data-running] .studio-promise {
   display: none;
 }
+
+/* Keep the selected model visible while comparing placements on laptops.
+   Only the page scrolls. The inspector remains in the normal grid flow. */
+@media (min-width: 1080px) {
+  .print-lab[data-studio="stacked"] .studio:has(.studio-scroll:not([hidden]) [role="tabpanel"]:not([hidden]) .orientation[data-open="true"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
+    align-items: start;
+    & .studio-head, & .studio-foot { grid-column: 1 / -1; }
+    & .studio-canvas {
+      grid-row: 2 / span 2;
+      position: sticky;
+      top: 7rem;
+    }
+    & .studio-tabs, & .studio-scroll { grid-column: 2; min-width: 0; }
+    & .studio-scroll .slice-form { display: flex; flex-direction: column; }
+  }
+}
+.print-lab[data-studio="stacked"] .studio-scroll select { max-width: min(100%, 540px); }

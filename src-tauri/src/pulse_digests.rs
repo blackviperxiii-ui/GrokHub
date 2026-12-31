@@ -105,6 +105,11 @@ fn local_day(now_ms: u64, offset_min: i32) -> String {
 }
 
 fn local_utc_offset(config_dir: &Path) -> i32 {
+    // Prefer the live window/OS offset (learning hub) over a stale Pulse
+    // file, so ask offers use local time before Pulse is ever opened.
+    if nyx_core::learn::hub::offset_known() {
+        return nyx_core::learn::hub::utc_offset_min();
+    }
     crate::pulse_feed::state(config_dir)
         .utc_offset_min
         .or_else(crate::scheduler::utc_offset)
@@ -802,11 +807,19 @@ pub fn note_ask(config_dir: &Path, text: &str, now_ms: u64) {
     save_ask_ledger(config_dir, &ledger);
 }
 
+type SurfaceTopicTexts = Vec<String>;
+type SurfaceTopicWords = Vec<Vec<String>>;
+
 fn collect_surface_topics(
     config_dir: &Path,
     all_cards: &[UpdateCard],
     now_ms: u64,
-) -> (Vec<String>, Vec<String>) {
+) -> (
+    SurfaceTopicTexts,
+    SurfaceTopicTexts,
+    SurfaceTopicWords,
+    SurfaceTopicWords,
+) {
     let mut active = Vec::new();
     for card in all_cards {
         if card.status == UpdateStatus::Dismissed || ao::is_ask_offer_card(card) {
@@ -869,22 +882,24 @@ fn collect_surface_topics(
         }
     }
 
-    // Shared surface-dedup ledger: live entries from other surfaces and all non-expired dismissals.
+    // Shared surface-dedup ledger: keep already-stemmed topic words as vectors
+    // so matching never runs `topic_words` a second time (double-stem bug).
     let mut dedup = load_surface_dedup(config_dir);
     dedup.prune(now_ms);
-    for entry in &dedup.live {
-        if entry.surface != ASK_OFFER_SURFACE && !entry.topic_words.is_empty() {
-            active.push(entry.topic_words.join(" "));
-        }
-    }
-    let dismissed: Vec<String> = dedup
+    let active_words: Vec<Vec<String>> = dedup
+        .live
+        .iter()
+        .filter(|e| e.surface != ASK_OFFER_SURFACE && !e.topic_words.is_empty())
+        .map(|e| e.topic_words.clone())
+        .collect();
+    let dismissed_words: Vec<Vec<String>> = dedup
         .dismissed
         .iter()
         .filter(|e| !e.topic_words.is_empty())
-        .map(|e| e.topic_words.join(" "))
+        .map(|e| e.topic_words.clone())
         .collect();
 
-    (active, dismissed)
+    (active, Vec::new(), active_words, dismissed_words)
 }
 
 fn ask_offers(ctx: &Ctx, sw: &Switches) -> usize {
@@ -920,8 +935,12 @@ fn ask_offers(ctx: &Ctx, sw: &Switches) -> usize {
         .map(|c| c.source_id.clone())
         .filter(|s| !s.is_empty())
         .collect();
-    let (active_surface_topics, dismissed_surface_topics) =
-        collect_surface_topics(&ctx.config_dir, &all_cards, ctx.now);
+    let (
+        active_surface_topics,
+        dismissed_surface_topics,
+        active_surface_topic_words,
+        dismissed_surface_topic_words,
+    ) = collect_surface_topics(&ctx.config_dir, &all_cards, ctx.now);
     let out = ao::tick(ao::TickInput {
         settings: &sw.ask_offers,
         ledger: &mut ledger,
@@ -929,6 +948,8 @@ fn ask_offers(ctx: &Ctx, sw: &Switches) -> usize {
         live_sources: &live,
         active_surface_topics: &active_surface_topics,
         dismissed_surface_topics: &dismissed_surface_topics,
+        active_surface_topic_words: &active_surface_topic_words,
+        dismissed_surface_topic_words: &dismissed_surface_topic_words,
         today: &ctx.day,
         now_ms: ctx.now,
     });

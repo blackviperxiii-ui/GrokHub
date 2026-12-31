@@ -808,7 +808,7 @@ fn read_sse(reader: &mut impl BufRead) -> Result<Option<(String, String)>, Strin
 }
 
 /// Scheme + host[:port] for an http(s) URL. Userinfo is dropped; host is lowercased.
-fn http_origin(url: &str) -> Option<String> {
+pub(super) fn http_origin(url: &str) -> Option<String> {
     let url = url.trim();
     let (scheme, rest) = url
         .strip_prefix("https://")

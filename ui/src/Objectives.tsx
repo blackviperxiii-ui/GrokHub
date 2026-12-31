@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
 import { CardSkeleton, Goals, TRY_AGAIN } from "./Goals";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
+import { mergeMissionWithPlan, usePlanSnapshot } from "./features/todos/planStore";
 import "./features/workboard/Workboard.css";
 
 /** The tag at the end of a step's row, as the cabin's Objectives writes it. */
@@ -55,6 +56,7 @@ export function Objectives({
     setPrevChat(conversationId);
     setPage(null);
   }
+  const planSnapshot = usePlanSnapshot(conversationId);
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -106,9 +108,15 @@ export function Objectives({
     }
   }
 
-  const mission = page?.mission ?? null;
+  const mission = useMemo(
+    () => mergeMissionWithPlan(page?.mission ?? null, planSnapshot, conversationId),
+    [page, planSnapshot, conversationId],
+  );
   const steps = mission?.steps.filter((s) => s.status !== "cancelled") ?? [];
-  const current = steps.findIndex((s) => s.status !== "verified");
+  const hasLivePlan = Boolean(planSnapshot && !planSnapshot.dismissed && planSnapshot.conversationId === conversationId);
+  const current = steps.findIndex((s) =>
+    hasLivePlan ? s.status !== "verified" && s.status !== "unverified" : s.status !== "verified",
+  );
   const canAccept = !remote && Boolean(mission?.canAccept);
 
   return (
@@ -142,8 +150,8 @@ export function Objectives({
           );
         }}
       >
-        {page === null && !note && <CardSkeleton label="Loading objectives…" />}
-        {page && (
+        {page === null && !note && !hasLivePlan && <CardSkeleton label="Loading objectives…" />}
+        {(page || hasLivePlan) && (
           <div className="card objectives-card">
             <div className="xp-line">
               <span className="xp-level">Today's objectives</span>
@@ -165,12 +173,15 @@ export function Objectives({
                   {STATUS[mission.status] ?? mission.status}
                 </p>
                 <ol className="objectives-steps" aria-label="Steps">
-                  {steps.map((s, i) => (
-                    <li key={s.id} className={`${s.status}${i === current ? " current" : ""}`}>
-                      <span className="objectives-text">{s.text}</span>
-                      {STEP_TAGS[s.status] && <span className="objectives-tag">{STEP_TAGS[s.status]}</span>}
-                    </li>
-                  ))}
+                  {steps.map((s, i) => {
+                    const tag = hasLivePlan && s.status === "unverified" ? "DONE" : STEP_TAGS[s.status];
+                    return (
+                      <li key={s.id} className={`${s.status}${i === current ? " current" : ""}`}>
+                        <span className="objectives-text">{s.text}</span>
+                        {tag && <span className="objectives-tag">{tag}</span>}
+                      </li>
+                    );
+                  })}
                 </ol>
                 <div className="card-buttons">
                   <button
@@ -201,10 +212,12 @@ export function Objectives({
             ) : (
               <p className="home-muted">{NO_STEPS}</p>
             )}
-            <div className="objectives-streak-foot">
-              <Weeks week={page.xp.week} />
-              {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
-            </div>
+            {page && (
+              <div className="objectives-streak-foot">
+                <Weeks week={page.xp.week} />
+                {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
+              </div>
+            )}
           </div>
         )}
       </Goals>

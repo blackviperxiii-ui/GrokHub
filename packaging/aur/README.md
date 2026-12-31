@@ -5,7 +5,7 @@ Nyx Agent is built with Tauri. The desktop app and the LAN hub, built from sourc
 ## From a clone
 
 ```bash
-sudo pacman -S --needed git rustup base-devel pkgconf nodejs npm webkit2gtk-4.1 libayatana-appindicator
+sudo pacman -S --needed git rustup base-devel pkgconf nodejs npm webkit2gtk-4.1 libayatana-appindicator alsa-lib
 rustup default stable
 git clone https://github.com/blackviperxiii-ui/GrokHub.git
 cd GrokHub

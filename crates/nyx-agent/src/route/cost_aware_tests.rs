@@ -219,22 +219,67 @@ fn casual_chat_stays_here_even_when_a_pin_or_a_busy_machine_would_leave() {
     };
     assert_eq!(stays(warm), Some((Lane::Local, "cost:local_warm")));
     assert_eq!(
-        stays(Local {
-            busy: true,
-            ..warm
-        }),
+        stays(Local { busy: true, ..warm }),
         Some((Lane::Local, "cost:local_warm"))
     );
     // No local model: Prefer Cloud still takes the free lane.
     assert_eq!(stays(Local::default()), Some((Lane::FreeCloud, "")));
-    let hard = Task {
-        hard: true,
-        ..task
-    };
+    let hard = Task { hard: true, ..task };
     assert_eq!(
         went(Input {
             casual: true,
             task: &hard,
+            local: warm,
+            ..input(&hard)
+        }),
+        Some((Lane::Frontier, "cost:frontier_hard"))
+    );
+}
+
+#[test]
+fn gaming_or_busy_small_ask_takes_free_cloud_before_a_paid_plan() {
+    let task = task(TaskClass::ShortEdit);
+    let busy = Local {
+        busy: true,
+        ..local(&task, HardwareTier::Tier2, LocalModel::Warm)
+    };
+    assert_eq!(
+        went(Input {
+            local: busy,
+            ..input(&task)
+        }),
+        Some((Lane::FreeCloud, "cost:free_local_busy"))
+    );
+    assert_eq!(
+        went(Input {
+            local: busy,
+            free: None,
+            ..input(&task)
+        }),
+        Some((Lane::Frontier, "")),
+        "no free lane left: a paid plan still answers"
+    );
+    assert_eq!(
+        went(Input {
+            local: busy,
+            free: None,
+            paid: false,
+            ..input(&task)
+        }),
+        None,
+        "no cloud connected: nothing to escalate to while the GPU is busy"
+    );
+}
+
+#[test]
+fn hard_ask_with_cloud_takes_frontier_past_free_and_local() {
+    let hard = Task {
+        hard: true,
+        ..task(TaskClass::Coding)
+    };
+    let warm = local(&hard, HardwareTier::Tier3, LocalModel::Warm);
+    assert_eq!(
+        went(Input {
             local: warm,
             ..input(&hard)
         }),

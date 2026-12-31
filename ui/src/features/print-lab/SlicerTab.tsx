@@ -115,7 +115,7 @@ export function SlicerTab({
   const [canvas, setCanvas] = useState<HTMLElement | null>(null);
   const [tuneFoot, setTuneFoot] = useState<HTMLElement | null>(null);
   const [sendFoot, setSendFoot] = useState<HTMLElement | null>(null);
-  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot }), [header, link, canvas, tuneFoot]);
+  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot, showPlate: () => setShowsPlate(true) }), [header, link, canvas, tuneFoot]);
   const railId = useId();
   const request = useRef(0);
   const shown = useRef("");
@@ -290,6 +290,12 @@ export function SlicerTab({
       } else canceled.current = flow.id;
     }
     setFlow(null);
+  }
+
+  /** Starts the run that stopped once more, or says why it can't start now. */
+  function retryRun() {
+    const blocked = form.current ? form.current.prepare() : "The slice settings are still loading. Try again in a moment.";
+    if (blocked !== null) setFlow({ kind: "stopped", id: ++runs.current, reason: blocked });
   }
 
   function show(next: RailTab) {
@@ -537,6 +543,7 @@ export function SlicerTab({
               percent={running && shownFlow.kind === "running" && job.id > shownFlow.after ? job.percent : null}
               onCancel={cancelRun}
               onReview={rail === "send" ? undefined : () => show("send")}
+              onRetry={retryRun}
               onDismiss={() => setFlow(null)}
             />
           )}

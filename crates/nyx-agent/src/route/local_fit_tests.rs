@@ -63,7 +63,7 @@ fn fits(req: &ResponsesRequest, n_ctx: u64) -> bool {
 #[test]
 fn a_big_window_sends_the_request_unchanged() {
     let req = real_request(vec![text("user", "hi")]);
-    let (out, done) = fit(&req, 131_072);
+    let (out, done) = fit(&req, 131_072, false, false);
     assert_eq!(done, Fitted::default());
     assert_eq!(out.input, req.input);
     assert_eq!(out.tools, req.tools);
@@ -78,7 +78,7 @@ fn the_full_chat_prompt_does_not_fit_small_windows_before_fitting() {
 #[test]
 fn an_8k_window_fits_a_chat_turn_with_room_to_answer() {
     let req = real_request(vec![text("user", "what's in my downloads folder?")]);
-    let (out, done) = fit(&req, 8_192);
+    let (out, done) = fit(&req, 8_192, false, false);
     assert!(fits(&out, 8_192), "{} tokens", request_tokens(&out));
     assert_eq!(done.turns_dropped, 0);
     let names: Vec<&str> = out
@@ -103,7 +103,7 @@ fn an_8k_window_fits_a_chat_turn_with_room_to_answer() {
 #[test]
 fn a_4k_window_fits_and_keeps_the_safety_and_cabin_rules() {
     let req = real_request(vec![text("user", "hey")]);
-    let (out, done) = fit(&req, 4_096);
+    let (out, done) = fit(&req, 4_096, false, false);
     assert!(fits(&out, 4_096), "{} tokens", request_tokens(&out));
     assert!(done.tools_cut && done.system_cut);
     let names: Vec<&str> = out
@@ -126,7 +126,7 @@ fn a_4k_window_fits_and_keeps_the_safety_and_cabin_rules() {
 #[test]
 fn a_small_window_and_a_talk_chat_still_offer_the_lookups() {
     let req = real_request(vec![text("user", "what's the best budget ssd right now?")]);
-    let (out, done) = fit(&req, 4_096);
+    let (out, done) = fit(&req, 4_096, false, false);
     assert!(done.tools_cut);
     let names: Vec<&str> = out
         .tools
@@ -162,7 +162,7 @@ fn a_long_chat_keeps_the_newest_whole_turns_and_says_so() {
     history.push(text("assistant", "Got it."));
     history.push(text("user", "what's my dog called?"));
     let req = real_request(history);
-    let (out, done) = fit(&req, 8_192);
+    let (out, done) = fit(&req, 8_192, false, false);
     assert!(fits(&out, 8_192), "{} tokens", request_tokens(&out));
     assert!(done.turns_dropped > 0);
     assert!(first_text(&out.input[0]).ends_with(TRIMMED_NOTE));
@@ -199,7 +199,7 @@ fn older_turns_lose_their_cabin_notes_and_the_newest_keeps_them() {
     }
     history.push(text("user", &newest));
     let req = real_request(history);
-    let (out, done) = fit(&req, 8_192);
+    let (out, done) = fit(&req, 8_192, false, false);
     assert!(done.notes_cut);
     assert_eq!(done.turns_dropped, 0);
     let users: Vec<&str> = out
@@ -239,7 +239,7 @@ fn a_huge_agents_md_is_cut_at_a_line_and_says_so() {
         hosted_search: false,
         call_timeout: None,
     };
-    let (out, done) = fit(&req, 4_096);
+    let (out, done) = fit(&req, 4_096, false, false);
     assert!(fits(&out, 4_096), "{} tokens", request_tokens(&out));
     assert!(done.agents_cut);
     assert_eq!(done.turns_dropped, 0);
@@ -385,7 +385,7 @@ fn a_code_tab_ask_on_an_8k_device_window_drops_its_skills_and_fits() {
 #[test]
 fn a_device_window_that_holds_the_code_skills_keeps_them() {
     let req = code_tab_request("local-fit-code-64k");
-    let (out, _) = fit(&req, 65_536);
+    let (out, _) = fit(&req, 65_536, false, false);
     let system = first_text(&out.input[0]);
     assert!(system.contains("<code_skills>"));
     assert!(system.contains("\n### follow-through\n"), "{system}");
@@ -398,7 +398,7 @@ fn one_message_longer_than_the_window_keeps_its_start_and_end() {
     let body = format!("{start}{}{end}", "line of a very long log\n".repeat(4_000));
     let req = real_request(vec![text("user", &body)]);
     let n_ctx = 4_096;
-    let (out, done) = fit(&req, n_ctx);
+    let (out, done) = fit(&req, n_ctx, false, false);
     assert!(done.newest_clipped, "{done:?}");
     assert!(
         request_tokens(&out) <= n_ctx - reply_reserve(n_ctx),
@@ -410,7 +410,7 @@ fn one_message_longer_than_the_window_keeps_its_start_and_end() {
     assert!(sent.ends_with(end));
     assert!(sent.contains(CLIPPED_NOTE));
     // A message that fits is never clipped.
-    let (_, small) = fit(&real_request(vec![text("user", "hi")]), n_ctx);
+    let (_, small) = fit(&real_request(vec![text("user", "hi")]), n_ctx, false, false);
     assert!(!small.newest_clipped);
 }
 
@@ -421,7 +421,7 @@ fn a_clip_drops_the_newest_notes_first_and_never_cuts_a_short_message() {
     let notes = "cabin note line\n".repeat(200);
     let body = format!("{WRAPPER_START}{notes}{WRAPPER_END}\n\n{typed}");
     let req = real_request(vec![text("user", &body)]);
-    let (out, done) = fit(&req, 4_096);
+    let (out, done) = fit(&req, 4_096, false, false);
     let sent = first_text(out.input.last().unwrap());
     assert!(done.notes_cut && done.newest_clipped, "{done:?}");
     assert!(!sent.contains(WRAPPER_START) && !sent.contains("cabin note line"));
@@ -458,7 +458,7 @@ fn long_chat(turns: usize) -> Vec<InputItem> {
 #[test]
 fn a_chats_cuts_stay_put_so_the_next_turn_only_appends() {
     let mut req = real_request(long_chat(30));
-    let (first, done) = fit(&req, 8_192);
+    let (first, done) = fit(&req, 8_192, false, false);
     assert!(fits(&first, 8_192));
     assert!(done.tools_cut && done.turns_dropped > 0);
     let original = req.clone();
@@ -466,7 +466,7 @@ fn a_chats_cuts_stay_put_so_the_next_turn_only_appends() {
     for i in 0..2 {
         req.input.push(text("assistant", "ok"));
         req.input.push(text("user", &format!("and then {i}?")));
-        let (next, again) = fit(&req, 8_192);
+        let (next, again) = fit(&req, 8_192, false, false);
         assert!(fits(&next, 8_192));
         assert_eq!(again.turns_dropped, done.turns_dropped);
         assert_eq!(
@@ -480,19 +480,22 @@ fn a_chats_cuts_stay_put_so_the_next_turn_only_appends() {
     // first cut sat to that line depends on the platform's system prompt.)
     let mut fresh = original;
     fresh.conversation_id = chat_id();
-    assert_eq!(fit(&fresh, 8_192).1.turns_dropped, done.turns_dropped);
+    assert_eq!(
+        fit(&fresh, 8_192, false, false).1.turns_dropped,
+        done.turns_dropped
+    );
 }
 
 #[test]
 fn when_the_history_must_move_it_moves_by_a_quarter_of_the_room() {
     let mut req = real_request(long_chat(30));
-    let (_, done) = fit(&req, 8_192);
+    let (_, done) = fit(&req, 8_192, false, false);
     let mut moved = None;
     for i in 0..40 {
         req.input.push(text("assistant", "ok"));
         req.input
             .push(text("user", &format!("more {i} {}", "filler ".repeat(60))));
-        let (out, now) = fit(&req, 8_192);
+        let (out, now) = fit(&req, 8_192, false, false);
         assert!(fits(&out, 8_192));
         assert!(now.turns_dropped >= done.turns_dropped, "never moves back");
         if now.turns_dropped != done.turns_dropped {
@@ -509,13 +512,13 @@ fn when_the_history_must_move_it_moves_by_a_quarter_of_the_room() {
 #[test]
 fn a_bigger_window_or_another_chat_start_begins_clean() {
     let req = real_request(long_chat(30));
-    let (_, small) = fit(&req, 8_192);
-    let (_, big) = fit(&req, 131_072);
+    let (_, small) = fit(&req, 8_192, false, false);
+    let (_, big) = fit(&req, 131_072, false, false);
     assert_eq!((small.tools_cut, big.tools_cut), (true, false));
     assert_eq!(big.turns_dropped, 0);
     let mut other = real_request(long_chat(3));
     other.conversation_id = req.conversation_id.clone();
-    let (_, clean) = fit(&other, 131_072);
+    let (_, clean) = fit(&other, 131_072, false, false);
     assert_eq!(clean, Fitted::default());
 }
 
@@ -531,7 +534,7 @@ fn a_4k_window_keeps_load_tool_schema_so_deferred_tools_stay_reachable() {
     let req = real_request(vec![text("user", "hey")]);
     assert!(tool_names(&req).contains(&"load_tool_schema"));
     assert!(tool_names(&req).contains(&"tool_search"));
-    let (out, done) = fit(&req, 4_096);
+    let (out, done) = fit(&req, 4_096, false, false);
     assert!(done.tools_cut);
     assert!(fits(&out, 4_096), "{} tokens", request_tokens(&out));
     let names = tool_names(&out);
@@ -843,7 +846,7 @@ fn downloads_card_replay_preserves_goal_card_and_errors_across_windows() {
     // AC-1 + AC-3 at n_ctx 4096: goal, card carry, tool error, and last message survive;
     // old "If you need something from them, ask" never appears.
     let req4 = real_request(replay());
-    let (out4, done4) = fit(&req4, 4_096);
+    let (out4, done4) = fit(&req4, 4_096, false, false);
     assert!(fits(&out4, 4_096), "{} tokens", request_tokens(&out4));
     let rendered4 = all_text(&out4.input);
     assert!(
@@ -862,11 +865,11 @@ fn downloads_card_replay_preserves_goal_card_and_errors_across_windows() {
     );
 
     // AC-2 at n_ctx 8192 and 16384: drops zero turns.
-    let (out8, done8) = fit(&real_request(replay()), 8_192);
+    let (out8, done8) = fit(&real_request(replay()), 8_192, false, false);
     assert_eq!(done8.turns_dropped, 0);
     assert!(!all_text(&out8.input).contains("If you need something from them, ask"));
 
-    let (out16, done16) = fit(&real_request(replay()), 16_384);
+    let (out16, done16) = fit(&real_request(replay()), 16_384, false, false);
     assert_eq!(done16.turns_dropped, 0);
     assert!(!all_text(&out16.input).contains("If you need something from them, ask"));
 
@@ -875,7 +878,7 @@ fn downloads_card_replay_preserves_goal_card_and_errors_across_windows() {
     let rt = crate::route::local_http::HttpLocalRuntime::new("http://127.0.0.1:9", "t")
         .with_slots(4, true, in_flight);
     let _ = rt.context_tokens(); // ensures signature usage; offline 16384 stays unsplit:
-    let (out_unified, done_unified) = fit(&real_request(replay()), 16_384);
+    let (out_unified, done_unified) = fit(&real_request(replay()), 16_384, false, false);
     assert_eq!(done_unified.turns_dropped, 0);
     assert_eq!(out_unified.input.len(), out16.input.len());
 
@@ -883,4 +886,91 @@ fn downloads_card_replay_preserves_goal_card_and_errors_across_windows() {
         "DOWNLOADS_REPLAY turns_dropped_4k={} turns_dropped_8k={} turns_dropped_16k={}",
         done4.turns_dropped, done8.turns_dropped, done16.turns_dropped
     );
+}
+
+/// A coding turn's request in a project chat: the chat's own tools and the
+/// code graph, diagnostics and several-hunk edit a coding turn adds.
+fn coding_request() -> ResponsesRequest {
+    let mut req = real_request(vec![text("user", "fix the parser in src/parse.rs")]);
+    for name in ["repo_map", "code_explore", "lsp", "multi_edit"] {
+        if !tool_names(&req).contains(&name) {
+            req.tools.push(crate::tools::native_schema(name).unwrap());
+        }
+    }
+    req
+}
+
+/// What an 8k window keeps of [`coding_request`]'s tools.
+fn kept_on_8k(coding: bool, offline: bool) -> Vec<String> {
+    let req = coding_request();
+    assert!(!fits(&req, 8_192));
+    let (out, done) = fit(&req, 8_192, coding, offline);
+    assert!(done.tools_cut);
+    assert!(fits(&out, 8_192));
+    tool_names(&out).into_iter().map(str::to_string).collect()
+}
+
+const FILE_AND_SHELL: [&str; 8] = [
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "get_command_or_subagent_output",
+    "write",
+    "search_replace",
+    "run_terminal_command",
+];
+
+#[test]
+fn an_offline_coding_turn_on_8k_gives_the_web_tools_room_to_the_code_tools() {
+    let _off = crate::route::connectivity::ForceOffline::on();
+    // The router's cached state, read the way a turn reads it.
+    let offline = crate::tools::coding::offline();
+    assert!(offline);
+    let mut want: Vec<&str> = FILE_AND_SHELL.to_vec();
+    want.extend([
+        "todo_write",
+        "tool_search",
+        "load_tool_schema",
+        "repo_map",
+        "code_explore",
+        "lsp",
+        "multi_edit",
+    ]);
+    assert_eq!(kept_on_8k(true, offline), want);
+}
+
+#[test]
+fn the_web_tools_and_the_code_tools_each_follow_their_own_switch() {
+    // Online and not coding, as before: the web search stays, the code graph goes.
+    let mut chat: Vec<&str> = FILE_AND_SHELL.to_vec();
+    chat.extend(["web_search", "tool_search", "load_tool_schema"]);
+    assert_eq!(kept_on_8k(false, false), chat);
+    // Online coding: both.
+    let mut coding: Vec<&str> = FILE_AND_SHELL.to_vec();
+    coding.extend([
+        "web_search",
+        "todo_write",
+        "tool_search",
+        "load_tool_schema",
+        "repo_map",
+        "code_explore",
+        "lsp",
+        "multi_edit",
+    ]);
+    assert_eq!(kept_on_8k(true, false), coding);
+    // Offline and not coding: neither.
+    let mut offline: Vec<&str> = FILE_AND_SHELL.to_vec();
+    offline.extend(["tool_search", "load_tool_schema"]);
+    assert_eq!(kept_on_8k(false, true), offline);
+}
+
+#[test]
+fn a_request_that_fits_keeps_its_web_tools_offline() {
+    // Offline lets the web tools go when room is short; it does not take
+    // them from a window that holds the whole list.
+    let req = coding_request();
+    let (out, done) = fit(&req, 131_072, true, true);
+    assert!(!done.tools_cut);
+    assert_eq!(out.tools, req.tools);
 }

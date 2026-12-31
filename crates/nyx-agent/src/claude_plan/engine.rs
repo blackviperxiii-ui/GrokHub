@@ -357,6 +357,7 @@ impl ClaudePlanEngine {
             if !ended {
                 emit(AcpEvent::Done {
                     stop_reason: "cancelled".into(),
+                    reply: None,
                 });
             }
             return;
@@ -367,6 +368,7 @@ impl ClaudePlanEngine {
                 // The stream already said why in plain words.
                 return emit(AcpEvent::Done {
                     stop_reason: "error".into(),
+                    reply: None,
                 });
             }
             let why = match last_line(&errors) {
@@ -568,6 +570,7 @@ impl Engine for ClaudePlanEngine {
         if self.cancel.is_cancelled() {
             emit(AcpEvent::Done {
                 stop_reason: "cancelled".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -597,6 +600,7 @@ fn fail(emit: &mut dyn FnMut(AcpEvent), why: String) {
     emit(AcpEvent::Err(why));
     emit(AcpEvent::Done {
         stop_reason: "error".into(),
+        reply: None,
     });
 }
 
@@ -1067,7 +1071,8 @@ mod tests {
                     },
                     AcpEvent::Text("pong".into()),
                     AcpEvent::Done {
-                        stop_reason: "end_turn".into()
+                        stop_reason: "end_turn".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1147,7 +1152,8 @@ mod tests {
                         hard: false,
                     }),
                     AcpEvent::Done {
-                        stop_reason: "end_turn".into()
+                        stop_reason: "end_turn".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1253,7 +1259,8 @@ mod tests {
                             .into()
                     ),
                     AcpEvent::Done {
-                        stop_reason: "error".into()
+                        stop_reason: "error".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1275,7 +1282,8 @@ mod tests {
             assert_eq!(
                 seen[1],
                 AcpEvent::Done {
-                    stop_reason: "error".into()
+                    stop_reason: "error".into(),
+                    reply: None,
                 }
             );
         }
@@ -1292,7 +1300,8 @@ mod tests {
                 vec![
                     AcpEvent::Err(OFFLINE_PLAN.to_string()),
                     AcpEvent::Done {
-                        stop_reason: "error".into()
+                        stop_reason: "error".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1337,7 +1346,8 @@ mod tests {
             assert_eq!(
                 seen.last(),
                 Some(&AcpEvent::Done {
-                    stop_reason: "cancelled".into()
+                    stop_reason: "cancelled".into(),
+                    reply: None,
                 })
             );
             assert!(
@@ -1357,7 +1367,8 @@ mod tests {
             assert_eq!(
                 run(&mut e, "hi"),
                 vec![AcpEvent::Done {
-                    stop_reason: "cancelled".into()
+                    stop_reason: "cancelled".into(),
+                    reply: None,
                 }]
             );
             assert!(!dir.join("stdin").exists(), "Claude Code never ran");
@@ -1393,7 +1404,8 @@ mod tests {
                     },
                     AcpEvent::Unsteered(vec!["also check b.txt".into()]),
                     AcpEvent::Done {
-                        stop_reason: "end_turn".into()
+                        stop_reason: "end_turn".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1424,7 +1436,8 @@ mod tests {
                             .into()
                     ),
                     AcpEvent::Done {
-                        stop_reason: "error".into()
+                        stop_reason: "error".into(),
+                        reply: None,
                     },
                 ]
             );
@@ -1444,7 +1457,8 @@ mod tests {
             assert_eq!(
                 seen.last(),
                 Some(&AcpEvent::Done {
-                    stop_reason: "error".into()
+                    stop_reason: "error".into(),
+                    reply: None,
                 })
             );
             let args = std::fs::read_to_string(dir.join("args")).unwrap();
@@ -1468,7 +1482,8 @@ mod tests {
             assert_eq!(
                 run(&mut e, "hi").last(),
                 Some(&AcpEvent::Done {
-                    stop_reason: "end_turn".into()
+                    stop_reason: "end_turn".into(),
+                    reply: None,
                 })
             );
         }

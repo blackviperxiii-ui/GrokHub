@@ -250,21 +250,70 @@ pub fn remember_context(
         continue_learning: card.continue_learning.trim().to_string(),
         category: cat_trimmed.to_string(),
     };
+    if !super::admit::is_explicit(source, &draft.tags) {
+        let new_dk = crate::text_quality::dedup_key(&summary);
+        let new_topic = super::user_model::canonical_topic(&summary);
+        let new_cat = profile
+            .category
+            .unwrap_or_else(|| super::lexicon::category_for(&summary).unwrap_or_default());
+        let (live, _) = store.recallable();
+        if let Some(existing) = live.iter().find(|n| {
+            n.node_type.is_user_model()
+                && n.id != draft.id
+                && (crate::text_quality::dedup_key(n.body.lines().next().unwrap_or("").trim())
+                    == new_dk
+                    || (!new_topic.is_empty()
+                        && n.category() == new_cat
+                        && super::user_model::canonical_topic(&n.body) == new_topic))
+        }) {
+            if super::user_model::node_is_edited_or_pinned(existing) {
+                return Ok(Remembered::Known(existing.id.clone()));
+            }
+            if store
+                .touch_context(&existing.id, &meta, sensitivity, now_ms)
+                .unwrap_or(false)
+            {
+                teach_context(store, &existing.id, now_ms);
+            }
+            return Ok(Remembered::Known(existing.id.clone()));
+        }
+    }
     match store.remember_with_meta(&draft, &profile, &meta) {
         Ok(id) => {
             let id = id.as_str().to_string();
             if draft.node_type.is_user_model() {
                 super::user_model::supersede_same_topic(store, &id)?;
             }
+            teach_context(store, &id, now_ms);
             Ok(Remembered::New(id))
         }
         Err(AmrError::DuplicateId(id)) => {
             if card.revive {
                 store.revive(&id)?;
             }
-            let _ = store.touch_context(&id, &meta, sensitivity, now_ms);
+            if store
+                .touch_context(&id, &meta, sensitivity, now_ms)
+                .unwrap_or(false)
+            {
+                teach_context(store, &id, now_ms);
+            }
             Ok(Remembered::Known(id))
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Tells the running learning engine about the card just written, as it
+/// reads back from disk. No store lock is held here, and the node is loaded
+/// before the engine's lock is taken. Best effort: with no engine, learning
+/// paused, or a store that is not the engine's own, the write stands and
+/// nothing is learned.
+fn teach_context(store: &AmrStore, id: &str, now_ms: u64) {
+    use crate::learn::hub;
+    if hub::paused() || store.is_scratch() || !hub::owns_amr(store.root()) {
+        return;
+    }
+    if let Some(node) = store.live_node(id) {
+        hub::note_context_nodes(&[node], now_ms);
     }
 }

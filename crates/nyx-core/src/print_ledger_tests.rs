@@ -670,3 +670,106 @@ fn a_print_with_no_material_takes_it_from_the_spool_the_person_gave_it() {
     assert_eq!(kept[0].filaments[0].material, "ABS");
     assert_eq!(warped(), 1);
 }
+
+#[test]
+fn spool_memory_isolated_across_nozzles_printers_and_materials() {
+    let lab = Lab::new("calibration");
+    let id = lab.spool("PLA", "");
+    let other = lab.spool("PLA", "");
+    let change = SpoolEdit {
+        id: Some(id.clone()),
+        ..Default::default()
+    };
+    let first = Calibration {
+        printer: "Shop".into(),
+        nozzle: 0.4,
+        pressure_advance: Some(0.028),
+        flow_ratio: Some(0.98),
+        max_volumetric_speed: Some(16.0),
+        shrinkage_pct: Some(99.0),
+        shrinkage_z_pct: Some(94.0),
+        ..Default::default()
+    };
+    let second = Calibration {
+        printer: "Bench".into(),
+        nozzle: 0.6,
+        flow_ratio: Some(1.01),
+        ..Default::default()
+    };
+    save_spool_with_measurements(&lab.0, change.clone(), vec![first.clone(), second], NOW).unwrap();
+    let ledger = load(&lab.0).unwrap();
+    let recalled = ledger.calibration(&id, "shop", 0.4).unwrap();
+    assert_eq!(recalled.measured_at_ms, NOW);
+    assert_eq!(recalled.pa_source, Some(PaSource::UserMeasured));
+    assert_eq!(recalled.size_unit, Some(SizeUnit::MeasuredPercent));
+    assert_eq!(recalled.pressure_advance, first.pressure_advance);
+    assert_eq!(recalled.flow_ratio, first.flow_ratio);
+    assert_eq!(recalled.max_volumetric_speed, first.max_volumetric_speed);
+    assert_eq!(recalled.shrinkage_pct, first.shrinkage_pct);
+    assert_eq!(recalled.shrinkage_z_pct, first.shrinkage_z_pct);
+    assert!(ledger.calibration(&other, "Shop", 0.4).is_none());
+    assert!(ledger.calibration(&id, "Bench", 0.4).is_none());
+    assert!(ledger.calibration(&id, "Shop", 0.6).is_none());
+
+    let clear = Calibration {
+        printer: "Shop".into(),
+        nozzle: 0.4,
+        ..Default::default()
+    };
+    save_spool_with_measurements(&lab.0, change.clone(), vec![clear], NOW + 1).unwrap();
+    let saved = load(&lab.0).unwrap();
+    assert!(saved.calibration(&id, "Shop", 0.4).is_none());
+    assert_eq!(
+        saved.calibration(&id, "Bench", 0.6).unwrap().flow_ratio,
+        Some(1.01)
+    );
+
+    save_spool(
+        &lab.0,
+        SpoolEdit {
+            material: Some("PETG".into()),
+            ..change
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    assert!(load(&lab.0)
+        .unwrap()
+        .calibration(&id, "Bench", 0.6)
+        .is_none());
+}
+
+#[test]
+fn ambiguous_legacy_size_and_unverified_pa_are_visible_but_inactive() {
+    let ledger: Ledger = serde_json::from_str(
+        r#"{"spools":[{"id":"s","material":"PLA",
+        "calibrations":[{"printer":"p","nozzle":0.4,"material":"PLA","pressureAdvance":0.04,
+        "shrinkage_pct":1,"flowRatio":0.99}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ledger.spools[0].calibrations[0].shrinkage_pct, Some(1.0));
+    let recalled = ledger.calibration("s", "p", 0.4).unwrap();
+    assert_eq!(recalled.flow_ratio, Some(0.99));
+    assert_eq!(recalled.pressure_advance, None);
+    assert_eq!(recalled.shrinkage_pct, None);
+    assert!(serde_json::from_str::<SpoolEdit>(r#"{"calibrations":[]}"#).is_err());
+}
+
+#[test]
+fn pins_survive_reload_and_stay_with_their_model_and_printer() {
+    use crate::print3d::profiles::{SettingKey, SettingValue};
+    let lab = Lab::new("pins");
+    std::fs::write(lab.0.join(LEDGER_FILE), r#"{"spools":[{"id":"old"}]}"#).unwrap();
+    let key = SettingKey::Walls;
+    let value = SettingValue::Number(3.0);
+    assert!(load(&lab.0).unwrap().pins.is_empty());
+    set_pin(&lab.0, "cube", "Shop", key, Some(value.clone())).unwrap();
+    let ledger = load(&lab.0).unwrap();
+    assert_eq!(ledger.pins("cube", "Shop").get(&key), Some(&value));
+    assert!(ledger.pins("vase", "Shop").is_empty());
+    assert!(ledger.pins("cube", "Bench").is_empty());
+    set_pin(&lab.0, "cube", "Shop", key, None).unwrap();
+    let reloaded = load(&lab.0).unwrap();
+    assert!(reloaded.pins.is_empty());
+    assert_eq!(reloaded.spools[0].id, "old");
+}
