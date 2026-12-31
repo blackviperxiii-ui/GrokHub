@@ -1,30 +1,29 @@
 # Compass: mesh sync (peer-to-peer memory, skills, settings, chats and attachments)
 
 ## Owns
-- `crates/nyx-core/src/mesh_sync.rs`: paged deltas, item log, echo `held_by`, blob retry, collection kinds.
+- `crates/nyx-core/src/mesh_sync.rs`: paged deltas (`export_page_for`, `apply_page_from`), SQLite item log, echo `held_by`, blob retry, collection kinds, `sync_with_peer` / `sync_with_peer_opts` (pass-scoped AMR/FTS, `more_pending`).
 - `crates/nyx-core/src/mesh_collections/`: category policy, export gates, owner-gated routines (`chatpin:` pins; Sync 02 owns `chatstate:` archive/trash).
-- `crates/nyx-core/src/sync_clock.rs` / `sync_gc.rs`: HLC, tombstone acks, 30/90-day GC, `cursor_expired`.
-- `crates/nyx-core/src/chat_state.rs`: archive/trash/restore; Main and `syncDisabled` stay local.
-- `crates/nyx-core/src/mesh_chat.rs` / `chat_sync_policy.rs`: sanitize, merge, blobs; excluded chats stay present.
-- `crates/nyx-hub/src/mesh_link.rs` / `src-tauri/src/hub_join.rs`: E2EE pages, blob chunks, mesh-link advert.
+- `sync_clock.rs` / `sync_gc.rs`: HLC; tombstone acks, 30/90-day GC, `cursor_expired`. `sync_signal.rs`: local-write wakes vs remote-apply.
+- `mesh_chat.rs` / `mesh_blob_index.rs` / `mesh_scan_cache.rs` / `mesh_item_log.rs` / `mesh_sync_pass.rs`: chat merge, lazy blobs (1 MiB auto / Sync now), chunk bitmaps, 24h GC grace, scan cache, WAL item log, one backup+FTS per pass.
+- `chat_state.rs` / `chat_sync_policy.rs`: archive/trash; Main and `syncDisabled` stay local; excluded chats stay present.
+- `nyx-hub/mesh_link.rs` + `fleet_reconnect.rs` + `hub_join` reconnect: E2EE pages/blobs, `missingBlobs` objects, `max_auto_blob` / caps / `LinkFault`, LAN→Tailscale→Relay, `upgrade_due`, wake debounce, live `sync://applied`.
 ## Quick commands
 - `cargo nextest run -p nyx-core -E 'test(sync_) | test(mesh_)' --locked`
 - `cargo test -p nyx-hub --lib mesh_link -- --test-threads=1`
 ## Key files
 - `mesh_collections/category.rs` + `sync_ops.rs`: SyncCategory toggles and owner rules.
-- `amr/store.rs` / `edge_orset.rs` / `app_json.rs`: sealed cursors, OR-set edges, gone prefs.
-- `crates/nyx-hub/src/server.rs`: `/v1/sync/delta` and `/v1/sync/blob`.
+- `crates/nyx-core/src/amr/store.rs` + `edge_orset.rs`: paged memory, sealed deferral, OR-set edges.
+- `crates/nyx-core/src/app_json.rs`: allowlisted prefs, HLC stamps, `syncPersonalLocations`, `local_write` wake.
+- `crates/nyx-hub/src/server.rs`: `/v1/sync/delta` + `/v1/sync/blob` (caps, `missingBlobs` objects).
 ## Change recipe
 - Collection kind: add SyncCategory gate, wire Devices toggle, test in `mesh_collections/tests.rs`.
 - Archive/trash: `chat_state.rs` + `ItemKind::ChatState` only — not collections.
-- Wire: optional serde fields only; legacy pages omit `maxBytes`.
+- New kind: `ItemKind` → `refresh_items` → `apply_page_from` → `mesh_sync_tests.rs`. Wire: optional serde only; legacy omits `maxBytes`; string `missingBlobs` still parse.
 ## What breaks it
-- Echoing held items; advancing past sealed AMR; tombstoning Main/opted-out chats.
+- Echoing `held_by` back, bumping rev without content change, tombstoning Main/opted-out chats, `local_write` during remote apply, or `WritesOff` aborting non-AMR kinds.
 ## What depends on it
-- Devices fleet links, chat tab stamps, `HttpPeerLink` caps.
+- Devices fleet UI, `sync://applied` listeners, `chat_tabs` stamps, `HttpPeerLink` caps.
 ## Non-obvious
-- `personalLocations` needs both peers opted in; `held_by` stops repeat sends.
-- `cursor_expired` snapshots stay flagged until `!more`; omission never deletes chats.
-- Lock order: policy gate → item-log → pending; never hold the gate across I/O.
+- Version-vector cursors; state-based relay. Lazy blobs until open/Sync now; unrequested blob POSTs rejected. `cursor_expired` snapshots until `!more` (export/import seen-sets). `personalLocations` needs both opt-ins; late opt-in re-emits. Skill body/enabled use independent HLCs; blob failure retries while push continues. Lock: policy → item-log → pending. Pin mismatch is hard `CertificateMismatch`. Collection digests ignore volatile HLCs; refresh passes the real hub device id (never literal `"local"` as a persisted routine owner).
 ## See also
 - [nyx-hub](nyx-hub.md), [hub-mode](hub-mode.md), [nyx-core](nyx-core.md)

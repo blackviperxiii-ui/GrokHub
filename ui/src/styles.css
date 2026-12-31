@@ -2739,6 +2739,32 @@ button.md-copy {
   color: var(--danger-text);
 }
 
+.deferred-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.35rem 0;
+  min-width: 0;
+}
+.deferred-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+.deferred-attachments-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deferred-attachments-hint {
+  opacity: 0.75;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
 .attach-chips .note {
   flex-basis: 100%;
   margin: 0;

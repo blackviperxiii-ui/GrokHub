@@ -470,6 +470,31 @@ pub(crate) async fn sync_fleet_peer(
 }
 
 #[tauri::command]
+pub(crate) async fn ensure_chat_attachment(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    name: String,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::ensure_chat_attachment(&dir, &conversation_id, &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_chat_deferred_attachments(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_core::mesh_chat::DeferredAttachment>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(hub_join::list_chat_deferred_attachments(
+            &dir,
+            &conversation_id,
+        ))
+    })
+    .await?
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_share_peer(
     share: State<'_, Arc<hub_share::HubShare>>,
     peer_id: String,

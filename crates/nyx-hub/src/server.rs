@@ -1158,12 +1158,29 @@ fn handle(
             nyx_agent::notify_history_changed();
         }
         let cursor = store.sync_cursor();
+        let missing_blobs: Vec<Value> = report
+            .missing_blobs
+            .iter()
+            .map(|sha| {
+                let (offset, bitmap) =
+                    if let Some(manifest) = nyx_core::mesh_blob_index::load_manifest(&cfg, sha) {
+                        nyx_core::mesh_blob_index::resume_offset(&cfg, sha, manifest.total_size)
+                    } else {
+                        (nyx_core::mesh_chat::partial_blob_len(&cfg, sha), None)
+                    };
+                let mut obj = json!({ "sha256": sha, "offset": offset });
+                if let Some(b) = bitmap {
+                    obj["bitmap"] = json!(b);
+                }
+                obj
+            })
+            .collect();
         let mut resp = json!({
             "ok": true,
             "syncEpoch": sync_epoch,
             "cursor": cursor,
             "merged": merged,
-            "missingBlobs": report.missing_blobs,
+            "missingBlobs": missing_blobs,
         });
         if let Some(since) = push.since {
             let since = nyx_core::mesh_sync::SyncCursor {

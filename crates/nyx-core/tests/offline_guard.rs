@@ -93,8 +93,12 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-code/src/link.rs", 1, "clone_remote (git clone of a remote URL when linking a Code project): offline::refuse first, before any folder is made"),
     ("crates/nyx-code/src/ship.rs", 1, "origin_branch (ls-remote of the branch before a confirmed Open PR): offline::refuse first; the transports are pinned by PUSH_PINS"),
     ("src-tauri/src/github.rs", 1, "Connectors GitHub Who am I / List repos: guard_quiet (the token, no chat data) + public_only, no redirects; the test path is loopback only"),
-    ("src-tauri/src/github_readiness.rs", 1, "Connectors GitHub readiness probe: offline::refuse first, then http::agent public_only"),
+    ("src-tauri/src/github_readiness.rs", 1, "Connectors GitHub readiness / Who am I: offline::refuse first, then guard_quiet (token only) + public_only before http::agent"),
     ("crates/nyx-agent/src/board_github.rs", 1, "project-chat GitHub board watcher: guard_quiet (the saved token, no chat data) + public_only, api.github.com only, no redirects; the test path is loopback only"),
+    // Tool-intent word lists include the English token "fetch" (not git fetch).
+    ("crates/nyx-agent/src/mcp/mod.rs", 1, "MCP tool intent lexicon: the English word \"fetch\" in a classify list, not a network exit"),
+    ("crates/nyx-agent/src/session_tools.rs", 4, "session tool intent lexicon: the English word \"fetch\" in classify lists, not a network exit"),
+    ("crates/nyx-agent/src/tools/registry.rs", 1, "tool registry intent lexicon: the English word \"fetch\" in a classify list, not a network exit"),
     ("src-tauri/src/voice.rs", 1, "push-to-talk speech to text: guard_quiet (chat data) before the POST; the test override is plain-http loopback only"),
     ("src-tauri/src/voice_live.rs", 1, "voice mode text to speech: guard_quiet (chat data) before the POST; the test override is plain-http loopback only"),
     ("src-tauri/src/stt_stream.rs", 2, "voice mode speech stream (TCP connect, then the WebSocket upgrade): guard_quiet (chat data) before the socket, and Offline only is checked again before each audio block; the test override is plain-ws loopback only"),
