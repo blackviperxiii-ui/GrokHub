@@ -199,6 +199,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Send reply suggestions on click",
   },
   {
+    id: "behavior-custom-chips",
+    section: "behavior",
+    label: "Custom chips",
+    help: "Create and pin your own suggestion chips. They show in the composer row with +N overflow.",
+    keywords: ["custom chips", "pinned chips", "quick chips", "suggestions", "pin"],
+    targetText: "Custom chips",
+  },
+  {
     id: "behavior-autocomplete",
     section: "behavior",
     label: "Sentence autocomplete",

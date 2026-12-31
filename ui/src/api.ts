@@ -482,6 +482,22 @@ export function settleHiddenChip(surface: ChipSurface, id: string, answer: Hidde
   return invoke<boolean>("settle_hidden_chip", { surface, id, answer, clock: wallClock() });
 }
 
+/** A chip the person wrote in Settings → Behavior. */
+export type CustomChip = {
+  id: string;
+  label: string;
+  value: string;
+  pinned: boolean;
+};
+
+export function getCustomChips(): Promise<CustomChip[]> {
+  return invoke<CustomChip[]>("get_custom_chips");
+}
+
+export function setCustomChips(chips: CustomChip[]): Promise<CustomChip[]> {
+  return invoke<CustomChip[]>("set_custom_chips", { chips });
+}
+
 /** One answer on a question card; the label is what gets sent. */
 export type ElicitChoice = {
   label: string;

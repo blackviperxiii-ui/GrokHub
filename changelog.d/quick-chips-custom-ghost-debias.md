@@ -1,0 +1,1 @@
+- Quick Chips: custom/pinned chips in Settings, Tab accepts the top chip as ghost text when the composer is empty, Shift+Click tip on chips, and position-bias debiasing via a shuffled-row slice with clipped IPS weights (holdout unchanged; pre-pick chips stay unobserved).
