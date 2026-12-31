@@ -525,6 +525,37 @@ fn sync_print_calibration_is_printer_scoped() {
 }
 
 #[test]
+fn sync_print_spool_apply_creates_empty_calibrations() {
+    // Beta broke Spool { … } after calibrations landed; keep the mesh apply path compiling.
+    let dir = tmp("print-spool-calibrations");
+    set_category(&dir, SyncCategory::PrintLab, true).unwrap();
+    let rec = collection(
+        "print",
+        "spool:new-a",
+        "a",
+        9,
+        serde_json::json!({
+            "subtype": "spool",
+            "printerSyncId": "psync-safe",
+            "spoolId": "new-a",
+            "name": "Shop PLA",
+            "material": "PLA",
+            "grams": 800.0
+        }),
+    );
+    assert_eq!(apply_collections(&dir, "a", &[rec], 9).unwrap(), 1);
+    let ledger = crate::print_ledger::load(&dir).unwrap();
+    let spool = ledger
+        .spools
+        .iter()
+        .find(|s| s.id == "new-a")
+        .expect("synced spool");
+    assert_eq!(spool.material, "PLA");
+    assert_eq!(spool.grams, 800.0);
+    assert!(spool.calibrations.is_empty());
+}
+
+#[test]
 fn sync_learning_opt_in_excludes_sensitive_data_and_situational_context() {
     let dir = tmp("learn");
     assert!(!category_enabled(&dir, SyncCategory::Learning));

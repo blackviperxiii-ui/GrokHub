@@ -869,15 +869,11 @@ pub use trajectory::{
 };
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
-    encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
-    strip_turn_labels, strip_turn_labels_keep_blank, thought_text, tool_detail_is_status,
-    tool_display_title, tool_group_label, tool_status_failed, tool_status_running,
-    turn_needs_timeline, turn_says, views_up_to_last_user, LiveBlock, LiveKind, ToolRow, TurnPart,
-};
-pub use visible_reply::{
-    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
-    user_requested_writing, visible_reply_text, visible_reply_text_for, VisibleParts,
-    VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
+    encode_turn, has_turn_label, is_expected_test_exit, label_holdback, last_say, live_reply_text,
+    split_at_last_sentence, strip_turn_labels, strip_turn_labels_keep_blank, thought_text,
+    tool_detail_is_status, tool_display_title, tool_group_label, tool_row_failed,
+    tool_status_failed, tool_status_running, turn_needs_timeline, turn_says, views_up_to_last_user,
+    LiveBlock, LiveKind, ToolRow, TurnPart,
 };
 pub use update_feed::{
     archive_digest, archived_digests, audio_check_card, automate_offer_card, automation_done_card,
@@ -911,6 +907,11 @@ pub use usage::{
 pub use verify::{
     can_mark_done, has_goal_complete, has_verify_ok, interpret_verify, verify_ok_after_user_turn,
     verify_script_path, VerifyResult,
+};
+pub use visible_reply::{
+    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
+    user_requested_writing, visible_reply_text, visible_reply_text_for, StepMeta, StepRole,
+    VisibleParts, VisibleReplyFilter, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
 };
 pub use voice::{
     cabin_eyes_for_turn, dedicated_voice_model, hey_grok_on_press, hey_grok_route,
