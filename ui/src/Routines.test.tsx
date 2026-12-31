@@ -119,7 +119,15 @@ describe("Routines", () => {
       .mockResolvedValueOnce([
         row({ name: "remote-job", runsHere: false, ownerDeviceName: "Laptop", on: true }),
       ])
-      .mockResolvedValueOnce([row({ name: "remote-job", runsHere: true, on: true })]);
+      .mockResolvedValueOnce([
+        row({
+          name: "remote-job",
+          runsHere: false,
+          ownerDeviceName: "Laptop",
+          ownershipPending: true,
+          on: true,
+        }),
+      ]);
     const user = userEvent.setup();
     render(<Routines />);
     const card = within(await screen.findByRole("listitem", { name: "remote-job" }));
@@ -128,6 +136,8 @@ describe("Routines", () => {
     expect(card.queryByRole("button", { name: "Run now" })).toBeNull();
     await user.click(card.getByRole("button", { name: "Run on this device" }));
     expect(api.claimRoutineOwnership).toHaveBeenCalledWith("remote-job");
+    expect(await card.findByText("Waiting for Laptop to hand off")).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Waiting for owner…" })).toBeDisabled();
   });
 
   it("switches a routine off", async () => {

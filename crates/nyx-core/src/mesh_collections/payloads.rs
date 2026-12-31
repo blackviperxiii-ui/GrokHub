@@ -169,6 +169,14 @@ pub struct RoutinePayload {
     pub owner_device_id: String,
     #[serde(default)]
     pub ownership_epoch: u64,
+    /// Claimant waiting for the current owner to acknowledge a handoff.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_owner: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pending_epoch: u64,
+    /// Wall clock when the pending claim was filed (ms), for offline timeout.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pending_claimed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_labels: Vec<String>,
     /// Portable instruction steps only (no local shell/scripts/env).
@@ -176,6 +184,10 @@ pub struct RoutinePayload {
     pub portable_steps: Vec<String>,
     #[serde(default)]
     pub timezone: String,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

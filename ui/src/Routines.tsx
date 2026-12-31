@@ -62,6 +62,9 @@ export function runsLine(row: RoutineRow, now: number): string {
 }
 
 export function runsOnLine(row: RoutineRow): string | null {
+  if (row.ownershipPending) {
+    return `Waiting for ${row.ownerDeviceName || "the owner"} to hand off`;
+  }
   if (row.runsHere !== false) return null;
   return `Runs on ${row.ownerDeviceName || "another device"}`;
 }
@@ -381,7 +384,12 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                       {busy === row.name ? "Running…" : "Run now"}
                     </button>
                   )}
-                  {!broken && !runsHere && (
+                  {!broken && !runsHere && row.ownershipPending && (
+                    <button type="button" className="wb-card-primary" disabled>
+                      Waiting for owner…
+                    </button>
+                  )}
+                  {!broken && !runsHere && !row.ownershipPending && (
                     <button
                       type="button"
                       className="wb-card-primary"

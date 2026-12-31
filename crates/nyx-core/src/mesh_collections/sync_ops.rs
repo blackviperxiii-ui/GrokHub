@@ -126,6 +126,9 @@ struct UsageEntry {
     at_ms: u64,
 }
 
+/// How long a pending claim waits for the owner before the claimant may take over.
+pub const ROUTINE_CLAIM_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutineSyncMeta {
@@ -137,6 +140,9 @@ pub struct RoutineSyncMeta {
     pub pending_owner: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub pending_epoch: u64,
+    /// When the pending claim was filed (wall ms). Used for offline timeout takeover.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pending_claimed_at_ms: u64,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -416,14 +422,28 @@ fn remember_loop_source_chat(config_dir: &Path, key: &str, source_chat: Option<&
     let _ = write_json(&config_dir.join(LOOP_META_FILE), &store);
 }
 
+/// Resolve the source chat for a loop: OpenLoop field first, then mesh meta.
+fn resolved_loop_source_chat(
+    config_dir: &Path,
+    key: &str,
+    open_loop_source: Option<&str>,
+) -> Option<String> {
+    open_loop_source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| loop_source_chat(config_dir, key))
+}
+
 /// True when this open-loop must stay local (excluded chat / Main / paused chats).
 fn loop_excluded_from_sync(
     config_dir: &Path,
     policy: &crate::chat_sync_policy::ChatSyncPolicy,
     key: &str,
+    open_loop_source: Option<&str>,
 ) -> bool {
     let canonical = crate::anticipation::normalize_loop_key(key);
-    if let Some(chat) = loop_source_chat(config_dir, key) {
+    if let Some(chat) = resolved_loop_source_chat(config_dir, key, open_loop_source) {
         if !crate::chat_sync_policy::chat_sync_allowed(policy, &chat) {
             return true;
         }
@@ -545,11 +565,25 @@ fn scan_loops(
     let store = crate::anticipation::load(config_dir);
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     for loop_item in store.loops {
-        if loop_excluded_from_sync(config_dir, &policy, &loop_item.key) {
+        // Persist OpenLoop provenance into mesh meta so export exclusion
+        // survives even if the store is later rewritten without the field.
+        if let Some(chat) = loop_item.source_chat.as_deref() {
+            remember_loop_source_chat(config_dir, &loop_item.key, Some(chat));
+        }
+        if loop_excluded_from_sync(
+            config_dir,
+            &policy,
+            &loop_item.key,
+            loop_item.source_chat.as_deref(),
+        ) {
             continue;
         }
-        let source_chat = loop_source_chat(config_dir, &loop_item.key)
-            .filter(|sid| crate::chat_sync_policy::chat_sync_allowed(&policy, sid));
+        let source_chat = resolved_loop_source_chat(
+            config_dir,
+            &loop_item.key,
+            loop_item.source_chat.as_deref(),
+        )
+        .filter(|sid| crate::chat_sync_policy::chat_sync_allowed(&policy, sid));
         let payload = OpenLoopPayload {
             key: loop_item.key.clone(),
             summary: mesh_chat::sanitize_sync_text(&loop_item.summary, config_dir),
@@ -997,6 +1031,20 @@ fn scan_routines(
         let key = format!("routine:{name}");
         let meta_path = entry.path().join(ROUTINE_SYNC_SIDECAR);
         let mut meta: RoutineSyncMeta = read_json(&meta_path);
+        // Owner auto-acks a pending claim on scan so the next export carries
+        // the completed handoff without a separate UI step.
+        if !meta.pending_owner.trim().is_empty()
+            && meta.owner_device_id == device_id
+            && !is_placeholder_device_id(device_id)
+        {
+            if let Ok(epoch) = acknowledge_routine_claim(config_dir, &name, device_id) {
+                meta = read_json(&meta_path);
+                let _ = epoch;
+            }
+        } else if !meta.pending_owner.trim().is_empty() && meta.pending_owner == device_id {
+            let _ = finalize_routine_claim_if_due(config_dir, &name, device_id, now_ms);
+            meta = read_json(&meta_path);
+        }
         let routine_path = entry.path().join(crate::routine::FILE);
         if let Ok(raw) = fs::read_to_string(&routine_path) {
             if let Ok(routine) = serde_json::from_str::<crate::routine::Routine>(&raw) {
@@ -1034,6 +1082,9 @@ fn scan_routines(
                     about: mesh_chat::sanitize_sync_text(&routine.about, config_dir),
                     owner_device_id: owner,
                     ownership_epoch: meta.ownership_epoch.max(1),
+                    pending_owner: meta.pending_owner.clone(),
+                    pending_epoch: meta.pending_epoch,
+                    pending_claimed_at_ms: meta.pending_claimed_at_ms,
                     trigger_labels,
                     portable_steps,
                     timezone: String::new(),
@@ -1061,6 +1112,14 @@ fn scan_routines(
                 if parsed.ownership_epoch == 0 {
                     parsed.ownership_epoch = meta.ownership_epoch.max(1);
                 }
+                // Sidecar meta is authoritative for ownership + pending claims.
+                if !meta.owner_device_id.trim().is_empty() {
+                    parsed.owner_device_id = meta.owner_device_id.clone();
+                    parsed.ownership_epoch = meta.ownership_epoch.max(1);
+                }
+                parsed.pending_owner = meta.pending_owner.clone();
+                parsed.pending_epoch = meta.pending_epoch;
+                parsed.pending_claimed_at_ms = meta.pending_claimed_at_ms;
                 if is_placeholder_device_id(&parsed.owner_device_id) {
                     continue;
                 }
@@ -1214,7 +1273,7 @@ pub fn retained_present_keys(config_dir: &Path, log_keys: &BTreeSet<String>) -> 
                 }
             }
             "loop" => {
-                if loop_excluded_from_sync(config_dir, &policy, id) || work_bad {
+                if loop_excluded_from_sync(config_dir, &policy, id, None) || work_bad {
                     keep.insert(key.clone());
                 }
             }
@@ -1331,6 +1390,9 @@ fn apply_loop(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, Str
             existing.pinned = parsed.pinned;
             existing.accepted = parsed.accepted;
             existing.opened_ms = existing.opened_ms.min(parsed.opened_ms.max(1));
+            if existing.source_chat.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                existing.source_chat = parsed.source_chat.clone();
+            }
         } else {
             store.loops.push(crate::anticipation::OpenLoop {
                 key: parsed.key.clone(),
@@ -1350,6 +1412,7 @@ fn apply_loop(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, Str
                 extended_window_start_ms: None,
                 snoozed_until_ms: None,
                 content_fingerprint: None,
+                source_chat: parsed.source_chat.clone(),
             });
         }
         Ok(())
@@ -1683,7 +1746,11 @@ fn apply_learning(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool,
     Ok(false)
 }
 
-fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, String> {
+fn apply_routine(
+    config_dir: &Path,
+    rec: &CollectionSyncRecord,
+    now_ms: u64,
+) -> Result<bool, String> {
     if !category_enabled(config_dir, SyncCategory::Routines) {
         return Ok(false);
     }
@@ -1700,21 +1767,71 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let meta_path = dir.join(ROUTINE_SYNC_SIDECAR);
         let existing: RoutineSyncMeta = read_json(&meta_path);
-        if existing.ownership_epoch > parsed.ownership_epoch {
+        // Local pending claim with a higher base epoch must not be clobbered
+        // by a stale remote that lacks the claim.
+        if existing.ownership_epoch > parsed.ownership_epoch
+            && existing.pending_epoch >= existing.ownership_epoch
+            && !existing.pending_owner.is_empty()
+            && parsed.pending_owner.is_empty()
+        {
+            return Ok(false);
+        }
+        if existing.ownership_epoch > parsed.ownership_epoch
+            && existing.pending_owner.is_empty()
+            && parsed.pending_owner.is_empty()
+        {
             // Newer local ownership wins; ignore stale transfer.
             return Ok(false);
         }
-        write_json(
-            &meta_path,
-            &RoutineSyncMeta {
-                owner_device_id: parsed.owner_device_id.clone(),
-                ownership_epoch: parsed.ownership_epoch,
-                pending_owner: existing.pending_owner,
-                pending_epoch: existing.pending_epoch,
-            },
-        )?;
+        let me = local_hub_device_id(config_dir);
+        let mut next = RoutineSyncMeta {
+            owner_device_id: parsed.owner_device_id.clone(),
+            ownership_epoch: parsed.ownership_epoch,
+            pending_owner: parsed.pending_owner.clone(),
+            pending_epoch: parsed.pending_epoch,
+            pending_claimed_at_ms: parsed.pending_claimed_at_ms,
+        };
+        // Prefer the fresher pending claim when both sides have one.
+        if !existing.pending_owner.is_empty()
+            && (parsed.pending_owner.is_empty()
+                || existing.pending_epoch > parsed.pending_epoch
+                || (existing.pending_epoch == parsed.pending_epoch
+                    && existing.pending_claimed_at_ms > parsed.pending_claimed_at_ms))
+        {
+            next.pending_owner = existing.pending_owner.clone();
+            next.pending_epoch = existing.pending_epoch;
+            next.pending_claimed_at_ms = existing.pending_claimed_at_ms;
+            // Keep the higher known ownership epoch as the base.
+            next.ownership_epoch = existing.ownership_epoch.max(parsed.ownership_epoch);
+            next.owner_device_id = if existing.ownership_epoch >= parsed.ownership_epoch {
+                existing.owner_device_id.clone()
+            } else {
+                parsed.owner_device_id.clone()
+            };
+        }
+        write_json(&meta_path, &next)?;
+        // Current owner receiving a pending claim auto-acks immediately.
+        if !next.pending_owner.is_empty() {
+            if me.as_deref() == Some(next.owner_device_id.as_str()) {
+                let _ = acknowledge_routine_claim(config_dir, &parsed.name, &next.owner_device_id);
+            } else if me.as_deref() == Some(next.pending_owner.as_str()) {
+                let _ = finalize_routine_claim_if_due(
+                    config_dir,
+                    &parsed.name,
+                    &next.pending_owner,
+                    now_ms,
+                );
+            }
+        }
         // Portable definition sidecar for non-owner read-only display.
-        write_json(&dir.join("routine.portable.json"), &parsed)?;
+        let mut portable = parsed.clone();
+        let meta_after: RoutineSyncMeta = read_json(&meta_path);
+        portable.owner_device_id = meta_after.owner_device_id.clone();
+        portable.ownership_epoch = meta_after.ownership_epoch;
+        portable.pending_owner = meta_after.pending_owner.clone();
+        portable.pending_epoch = meta_after.pending_epoch;
+        portable.pending_claimed_at_ms = meta_after.pending_claimed_at_ms;
+        write_json(&dir.join("routine.portable.json"), &portable)?;
         // Do not write shell/scripts; local scripts stay on the owner.
         return Ok(true);
     }
@@ -1736,6 +1853,7 @@ fn apply_routine(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, 
                 ownership_epoch: parsed.ownership_epoch,
                 pending_owner: prev.pending_owner,
                 pending_epoch: prev.pending_epoch,
+                pending_claimed_at_ms: prev.pending_claimed_at_ms,
             },
         );
         write_json(&config_dir.join(AUTOMATION_OWNERS_FILE), &owners)?;
@@ -1756,7 +1874,7 @@ pub fn apply_collections(
     config_dir: &Path,
     _device_id: &str,
     records: &[CollectionSyncRecord],
-    _now_ms: u64,
+    now_ms: u64,
 ) -> Result<usize, String> {
     let mut applied = 0usize;
     let mut meta = load_collection_meta(config_dir);
@@ -1779,7 +1897,7 @@ pub fn apply_collections(
             "notice" => apply_notice(config_dir, rec)?,
             "print" => apply_print(config_dir, rec)?,
             "learnbelief" | "learnhabit" => apply_learning(config_dir, rec)?,
-            "routine" | "automation" => apply_routine(config_dir, rec)?,
+            "routine" | "automation" => apply_routine(config_dir, rec, now_ms)?,
             _ => false,
         };
         if ok {
@@ -1893,10 +2011,14 @@ pub fn local_device_may_run_automation(config_dir: &Path, automation_id: &str) -
 /// Claim routine ownership. Unassigned routines (or re-claims by the current
 /// owner) take effect immediately. Claims against another active owner are
 /// queued as `pending_*` until that owner acknowledges — never a silent hijack.
+///
+/// `now_ms` stamps `pending_claimed_at_ms` so an offline owner past
+/// [`ROUTINE_CLAIM_TIMEOUT_MS`] lets the claimant finish the handoff.
 pub fn claim_routine_owner(
     config_dir: &Path,
     routine_name: &str,
     claimer: &str,
+    now_ms: u64,
 ) -> Result<RoutineClaimOutcome, String> {
     if is_placeholder_device_id(claimer) {
         return Err("cannot claim a routine as device \"local\"".into());
@@ -1914,13 +2036,16 @@ pub fn claim_routine_owner(
         meta.ownership_epoch = meta.ownership_epoch.max(1);
         meta.pending_owner.clear();
         meta.pending_epoch = 0;
+        meta.pending_claimed_at_ms = 0;
         write_json(&path, &meta)?;
         return Ok(RoutineClaimOutcome::Taken {
             epoch: meta.ownership_epoch,
         });
     }
+    // Re-filing the same pending claim refreshes the timeout clock.
     meta.pending_owner = claimer.to_string();
     meta.pending_epoch = meta.ownership_epoch.saturating_add(1).max(1);
+    meta.pending_claimed_at_ms = now_ms.max(1);
     write_json(&path, &meta)?;
     Ok(RoutineClaimOutcome::Pending {
         epoch: meta.pending_epoch,
@@ -1951,8 +2076,41 @@ pub fn acknowledge_routine_claim(
     meta.ownership_epoch = meta.pending_epoch.max(meta.ownership_epoch.saturating_add(1));
     meta.pending_owner.clear();
     meta.pending_epoch = 0;
+    meta.pending_claimed_at_ms = 0;
     write_json(&path, &meta)?;
     Ok(meta.ownership_epoch)
+}
+
+/// Apply a pending claim when the owner is offline past the safe timeout, or
+/// the routine is unassigned. Returns the new epoch when takeover succeeded.
+pub fn finalize_routine_claim_if_due(
+    config_dir: &Path,
+    routine_name: &str,
+    claimer: &str,
+    now_ms: u64,
+) -> Result<Option<u64>, String> {
+    let path = config_dir
+        .join("routines")
+        .join(routine_name)
+        .join(ROUTINE_SYNC_SIDECAR);
+    let mut meta: RoutineSyncMeta = read_json(&path);
+    if meta.pending_owner != claimer || is_placeholder_device_id(claimer) {
+        return Ok(None);
+    }
+    let owner_gone = meta.owner_device_id.trim().is_empty()
+        || is_placeholder_device_id(&meta.owner_device_id);
+    let timed_out = meta.pending_claimed_at_ms > 0
+        && now_ms.saturating_sub(meta.pending_claimed_at_ms) >= ROUTINE_CLAIM_TIMEOUT_MS;
+    if !(owner_gone || timed_out) {
+        return Ok(None);
+    }
+    meta.owner_device_id = claimer.to_string();
+    meta.ownership_epoch = meta.pending_epoch.max(meta.ownership_epoch.saturating_add(1));
+    meta.pending_owner.clear();
+    meta.pending_epoch = 0;
+    meta.pending_claimed_at_ms = 0;
+    write_json(&path, &meta)?;
+    Ok(Some(meta.ownership_epoch))
 }
 
 /// Explicit ownership handoff by the current owner (or bootstrap when unassigned).
@@ -1981,7 +2139,11 @@ pub fn transfer_routine_owner(
             }
             Some(_) => {
                 // Not the owner — queue a claim instead of hijacking.
-                return match claim_routine_owner(config_dir, routine_name, new_owner)? {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(1);
+                return match claim_routine_owner(config_dir, routine_name, new_owner, now_ms)? {
                     RoutineClaimOutcome::Taken { epoch } => Ok(epoch),
                     RoutineClaimOutcome::Pending { epoch } => Ok(epoch),
                 };
@@ -1998,6 +2160,7 @@ pub fn transfer_routine_owner(
     meta.ownership_epoch = meta.ownership_epoch.saturating_add(1).max(1);
     meta.pending_owner.clear();
     meta.pending_epoch = 0;
+    meta.pending_claimed_at_ms = 0;
     write_json(&path, &meta)?;
     Ok(meta.ownership_epoch)
 }

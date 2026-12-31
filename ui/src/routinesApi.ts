@@ -40,6 +40,8 @@ export interface RoutineRow {
   ownerDeviceName?: string | null;
   /** True when this device owns the routine or no owner is set yet. */
   runsHere?: boolean;
+  /** True when this device claimed ownership and is waiting for the owner. */
+  ownershipPending?: boolean;
 }
 
 export const listRoutines = () => call<RoutineRow[]>("list_routines");

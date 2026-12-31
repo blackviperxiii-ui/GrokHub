@@ -75,6 +75,8 @@ pub struct Row {
     pub owner_device_name: Option<String>,
     /// True when this computer may execute the routine.
     pub runs_here: bool,
+    /// True when this device has a pending ownership claim waiting on the owner.
+    pub ownership_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +171,14 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
             let owner_device_name = owner_device_id
                 .as_ref()
                 .and_then(|id| fleet_peer_name(config_dir, id));
+            let me = nyx_core::mesh_collections::local_hub_device_id(config_dir);
+            let ownership_pending = owner
+                .as_ref()
+                .map(|o| {
+                    !o.pending_owner.is_empty()
+                        && me.as_deref() == Some(o.pending_owner.as_str())
+                })
+                .unwrap_or(false);
             let runs_here =
                 nyx_core::mesh_collections::local_device_may_run_routine(config_dir, &name);
             Row {
@@ -191,6 +201,7 @@ pub fn rows(config_dir: &Path) -> Vec<Row> {
                 owner_device_id,
                 owner_device_name,
                 runs_here,
+                ownership_pending,
             }
         })
         .collect()

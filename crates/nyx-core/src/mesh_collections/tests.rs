@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::hub_sync::{AmrDelta, CollectionSyncRecord, SyncHlc};
 use crate::mesh_collections::{
     acknowledge_routine_claim, apply_collections, category_enabled, claim_routine_owner,
-    collection_digest, list_categories, peer_accepts_kind, portable_trigger_label,
-    record_peer_kinds, record_print_usage, retained_present_keys, scan_live_collections,
-    set_category, set_chat_pin_explicit, strip_unsupported_collections, this_device_owns_routine,
-    transfer_routine_owner, RoutineClaimOutcome, SyncCategory, WorkCardPayload, SCHEMA_VERSION,
+    collection_digest, finalize_routine_claim_if_due, list_categories, peer_accepts_kind,
+    portable_trigger_label, record_peer_kinds, record_print_usage, retained_present_keys,
+    routine_owner_meta, scan_live_collections, set_category, set_chat_pin_explicit,
+    strip_unsupported_collections, this_device_owns_routine, transfer_routine_owner,
+    RoutineClaimOutcome, SyncCategory, WorkCardPayload, ROUTINE_CLAIM_TIMEOUT_MS, SCHEMA_VERSION,
 };
 use crate::routine::Trigger;
 use crate::mesh_sync::ItemKind;
@@ -872,6 +873,7 @@ fn sync_excluded_chatpin_and_loop_are_retained_not_tombstoned() {
             extended_window_start_ms: None,
             snoozed_until_ms: None,
             content_fingerprint: None,
+            source_chat: None,
         });
         Ok(())
     })
@@ -982,12 +984,12 @@ fn sync_routine_never_persists_local_owner_and_claims_need_ack() {
 
     write_hub_device(&dir, "dev-a");
     // Bootstrap claim by first real device.
-    match claim_routine_owner(&dir, "morning", "dev-a").unwrap() {
+    match claim_routine_owner(&dir, "morning", "dev-a", 1_000).unwrap() {
         RoutineClaimOutcome::Taken { epoch } => assert_eq!(epoch, 1),
         other => panic!("expected Taken, got {other:?}"),
     }
     // Second device queues a pending claim — does not hijack.
-    match claim_routine_owner(&dir, "morning", "dev-b").unwrap() {
+    match claim_routine_owner(&dir, "morning", "dev-b", 2_000).unwrap() {
         RoutineClaimOutcome::Pending { epoch } => assert_eq!(epoch, 2),
         other => panic!("expected Pending, got {other:?}"),
     }
@@ -1034,4 +1036,182 @@ fn sync_routine_trigger_labels_strip_local_paths() {
     let body = serde_json::to_string(rec).unwrap();
     assert!(!body.contains("/var/secret"));
     assert!(body.contains("file:*.csv"));
+}
+
+#[test]
+fn sync_local_open_loop_from_private_chat_is_not_exported() {
+    let dir = tmp("loop-source-chat");
+    set_category(&dir, SyncCategory::Workboard, true).unwrap();
+    set_category(&dir, SyncCategory::ChatOrg, true).unwrap();
+    fs::create_dir_all(dir.join("learn")).unwrap();
+    // Mark the source chat private (syncDisabled) via shell chat tabs policy.
+    fs::write(
+        dir.join("shell-chat-tabs.json"),
+        serde_json::json!({
+            "tabs": {
+                "shell-private-2": { "syncDisabled": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Local creation path: dialogue_reflect outcomes carry session_id.
+    let line = r#"{"session_id":"shell-private-2","trigger":"turn_idle","at_ms":100,"output":{"open_loops":[{"key":"follow-up-note","summary":"Follow up on the private note","next_action":"Follow up on the private note","status":"open"}],"workflow_patterns":[]}}"#;
+    fs::write(
+        dir.join("learn/dialogue_reflect_outcomes.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    let store = crate::anticipation::ingest_from_outcomes_jsonl(&dir, 10, 200);
+    assert_eq!(store.loops.len(), 1);
+    assert_eq!(
+        store.loops[0].source_chat.as_deref(),
+        Some("shell-private-2"),
+        "local ingest must record the source chat"
+    );
+    // No mesh-loop-meta.json seeded — exclusion must use OpenLoop.source_chat.
+    assert!(
+        !dir.join("mesh-loop-meta.json").exists(),
+        "test must not rely on pre-seeded loop meta"
+    );
+    let live = scan_live_collections(&dir, "dev", 2_000);
+    assert!(
+        !live.contains_key("loop:follow-up-note"),
+        "loop from a syncDisabled chat must not export"
+    );
+    // Meta should be filled from OpenLoop during scan for retained-key checks.
+    let retained = retained_present_keys(
+        &dir,
+        &["loop:follow-up-note".into()].into_iter().collect(),
+    );
+    assert!(
+        retained.contains("loop:follow-up-note"),
+        "excluded loop must be retained (no false tombstone)"
+    );
+}
+
+#[test]
+fn sync_routine_claim_handoff_completes_across_two_devices() {
+    let a = tmp("claim-a");
+    let b = tmp("claim-b");
+    for dir in [&a, &b] {
+        set_category(dir, SyncCategory::Routines, true).unwrap();
+        fs::create_dir_all(dir.join("routines/morning")).unwrap();
+        fs::write(
+            dir.join("routines/morning/routine.json"),
+            serde_json::json!({
+                "version": 1,
+                "name": "morning",
+                "about": "start the day",
+                "triggers": [],
+                "steps": [{ "id": "ping", "tool": "notify", "args": {} }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    write_hub_device(&a, "dev-a");
+    write_hub_device(&b, "dev-b");
+
+    // Device A takes ownership.
+    match claim_routine_owner(&a, "morning", "dev-a", 1_000).unwrap() {
+        RoutineClaimOutcome::Taken { epoch } => assert_eq!(epoch, 1),
+        other => panic!("expected Taken on A, got {other:?}"),
+    }
+    let a_export = scan_live_collections(&a, "dev-a", 1_100);
+    assert!(
+        a_export.contains_key("routine:morning"),
+        "A should export morning; keys={:?}",
+        a_export.keys().collect::<Vec<_>>()
+    );
+    let a_rec = a_export
+        .get("routine:morning")
+        .expect("A exports owned routine")
+        .clone();
+    apply_collections(&b, "dev-b", &[a_rec], 1_200).unwrap();
+    assert!(this_device_owns_routine(&b, "dev-a", "morning"));
+    assert!(!this_device_owns_routine(&b, "dev-b", "morning"));
+
+    // Device B claims — pending only until A acknowledges via sync.
+    match claim_routine_owner(&b, "morning", "dev-b", 2_000).unwrap() {
+        RoutineClaimOutcome::Pending { epoch } => assert_eq!(epoch, 2),
+        other => panic!("expected Pending on B, got {other:?}"),
+    }
+    assert!(
+        !this_device_owns_routine(&b, "dev-b", "morning"),
+        "claimer must not hijack before ack"
+    );
+    let meta_b = routine_owner_meta(&b, "morning").expect("meta");
+    assert_eq!(meta_b.pending_owner, "dev-b");
+    assert_eq!(meta_b.pending_claimed_at_ms, 2_000);
+
+    // B exports the pending claim inside the routine payload.
+    let b_export = scan_live_collections(&b, "dev-b", 2_100);
+    let b_rec = b_export
+        .get("routine:morning")
+        .expect("B exports pending claim")
+        .clone();
+    let payload = b_rec.payload.as_ref().expect("payload");
+    assert_eq!(
+        payload.get("pendingOwner").and_then(|v| v.as_str()),
+        Some("dev-b")
+    );
+
+    // A applies B's export and auto-acks as current owner.
+    apply_collections(&a, "dev-a", &[b_rec], 2_200).unwrap();
+    assert!(
+        this_device_owns_routine(&a, "dev-b", "morning"),
+        "owner A must auto-ack so B becomes owner"
+    );
+    let meta_a = routine_owner_meta(&a, "morning").expect("meta after ack");
+    assert!(meta_a.pending_owner.is_empty());
+    assert_eq!(meta_a.owner_device_id, "dev-b");
+    assert_eq!(meta_a.ownership_epoch, 2);
+
+    // A re-exports; B applies and takes over.
+    let a_export2 = scan_live_collections(&a, "dev-a", 2_300);
+    let a_rec2 = a_export2
+        .get("routine:morning")
+        .expect("A exports transferred ownership")
+        .clone();
+    apply_collections(&b, "dev-b", &[a_rec2], 2_400).unwrap();
+    assert!(this_device_owns_routine(&b, "dev-b", "morning"));
+    assert!(!this_device_owns_routine(&b, "dev-a", "morning"));
+}
+
+#[test]
+fn sync_routine_claim_times_out_when_owner_stays_offline() {
+    let dir = tmp("claim-timeout");
+    set_category(&dir, SyncCategory::Routines, true).unwrap();
+    fs::create_dir_all(dir.join("routines/night")).unwrap();
+    fs::write(
+        dir.join("routines/night/routine.json"),
+        serde_json::json!({
+            "version": 1,
+            "name": "night",
+            "about": "",
+            "triggers": [],
+            "steps": [{ "id": "a", "tool": "notify", "args": {} }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_hub_device(&dir, "dev-b");
+    claim_routine_owner(&dir, "night", "dev-a", 1_000).unwrap();
+    match claim_routine_owner(&dir, "night", "dev-b", 2_000).unwrap() {
+        RoutineClaimOutcome::Pending { .. } => {}
+        other => panic!("expected Pending, got {other:?}"),
+    }
+    // Before timeout: still pending.
+    assert!(finalize_routine_claim_if_due(&dir, "night", "dev-b", 3_000)
+        .unwrap()
+        .is_none());
+    assert!(!this_device_owns_routine(&dir, "dev-b", "night"));
+    // Past timeout: claimant takes over.
+    let due = 2_000 + ROUTINE_CLAIM_TIMEOUT_MS;
+    let epoch = finalize_routine_claim_if_due(&dir, "night", "dev-b", due)
+        .unwrap()
+        .expect("timeout takeover");
+    assert_eq!(epoch, 2);
+    assert!(this_device_owns_routine(&dir, "dev-b", "night"));
 }
