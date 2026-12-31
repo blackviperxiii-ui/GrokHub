@@ -53,6 +53,19 @@ describe("route why tooltip", () => {
     expect(ROUTE_WHY[code]).toBe(text);
   });
 
+  // SwapTrigger (card 2) → sticky:switch:* mapping shares the same plain English.
+  it.each([
+    ["residency:swap:task_class", "sticky:switch:task_class"],
+    ["residency:swap:failure", "sticky:switch:failure"],
+    ["residency:swap:context", "sticky:switch:context"],
+    ["residency:swap:hardware", "sticky:switch:hardware"],
+    ["residency:swap:user_pick", "sticky:switch:user_pick"],
+  ] as const)("maps SwapTrigger %s through sticky %s", (trigger, sticky) => {
+    expect(routeWhy(trigger)).toBe(ROUTE_WHY[sticky]);
+    expect(routeWhy(trigger)).toBe(routeWhy(sticky));
+    expect(routeWhy(trigger)).not.toMatch(/VRAM|quant|GPU/i);
+  });
+
   it("falls back for an unknown code", () => {
     expect(routeWhy("not:a:real:code")).toBe(ROUTE_WHY_FALLBACK);
     expect(routeWhy(undefined, "already warm on this computer")).toBe(

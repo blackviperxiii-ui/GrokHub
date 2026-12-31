@@ -438,6 +438,7 @@ fn a_decision_line_names_the_class_and_the_machine_but_not_the_words() {
         free_mb: Some(9_000),
         cpu_pct: Some(71),
         on_battery: false,
+        swap: None,
     };
     assert_eq!(
         d.line(),
@@ -460,6 +461,7 @@ fn the_log_keeps_a_week_and_writes_a_turns_model_once() {
         free_mb: None,
         cpu_pct: None,
         on_battery: false,
+        swap: None,
     };
     log_decision(&dir, &mk(now - 8 * day, 90_001, "old"));
     log_decision(&dir, &mk(now, 90_002, "small"));

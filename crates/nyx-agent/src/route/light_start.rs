@@ -916,6 +916,21 @@ pub const LOG_FILE: &str = "routing.jsonl";
 /// Lines older than this are dropped on the next write.
 pub const LOG_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
+/// Structured fields written when a local model is loaded or swapped.
+/// Optional on ordinary per-turn lines; always set on dedicated swap lines.
+/// Never holds raw user text — conversation is a hash only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapFields<'a> {
+    pub conversation_hash: Option<&'a str>,
+    pub turn_index: Option<u32>,
+    pub from_model: Option<&'a str>,
+    pub to_model: Option<&'a str>,
+    /// [`super::sticky::SwapTrigger::code`], `"cold_start"`, or `"none"`.
+    pub trigger: &'a str,
+    /// Short machine evidence (`structural`, `sustained:2`, `ctx:…`, …).
+    pub evidence: &'a str,
+}
+
 /// One routing decision. It holds no words of the user's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision<'a> {
@@ -928,11 +943,13 @@ pub struct Decision<'a> {
     pub free_mb: Option<u64>,
     pub cpu_pct: Option<u8>,
     pub on_battery: bool,
+    /// Present when this line records a load or swap.
+    pub swap: Option<SwapFields<'a>>,
 }
 
 impl Decision<'_> {
     pub fn line(&self) -> String {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "at": self.at_ms,
             "class": self.start.class.label(),
             "pressure": self.start.pressure.label(),
@@ -946,9 +963,71 @@ impl Decision<'_> {
             "weak": self.start.weak,
             "ambiguous": self.start.ambiguous,
             "triaged": self.start.triaged,
-        })
-        .to_string()
+        });
+        if let (Some(swap), Some(obj)) = (&self.swap, v.as_object_mut()) {
+            if let Some(h) = swap.conversation_hash {
+                obj.insert("conversation_hash".into(), serde_json::json!(h));
+            }
+            if let Some(t) = swap.turn_index {
+                obj.insert("turn_index".into(), serde_json::json!(t));
+            }
+            if let Some(from) = swap.from_model {
+                obj.insert("from_model".into(), serde_json::json!(from));
+            }
+            if let Some(to) = swap.to_model {
+                obj.insert("to_model".into(), serde_json::json!(to));
+            }
+            obj.insert("trigger".into(), serde_json::json!(swap.trigger));
+            obj.insert("evidence".into(), serde_json::json!(swap.evidence));
+        }
+        v.to_string()
     }
+}
+
+/// Pending swap context from [`super::sticky::evaluate_residency`] for this thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSwap {
+    pub conversation_hash: Option<String>,
+    pub turn_index: u32,
+    pub from_model: Option<String>,
+    pub to_model: String,
+    pub trigger: String,
+    pub evidence: String,
+}
+
+thread_local! {
+    static PENDING_SWAP: std::cell::RefCell<Option<PendingSwap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Remember the latest residency decision's swap context for routing.jsonl.
+pub fn set_pending_swap(pending: PendingSwap) {
+    PENDING_SWAP.with(|c| *c.borrow_mut() = Some(pending));
+}
+
+/// Clear any pending swap context (tests).
+pub fn clear_pending_swap() {
+    PENDING_SWAP.with(|c| *c.borrow_mut() = None);
+}
+
+/// Peek the pending swap context without clearing it.
+pub fn pending_swap() -> Option<PendingSwap> {
+    PENDING_SWAP.with(|c| c.borrow().clone())
+}
+
+/// Take and clear the pending swap context.
+pub fn take_pending_swap() -> Option<PendingSwap> {
+    PENDING_SWAP.with(|c| c.borrow_mut().take())
+}
+
+/// Hash of a conversation id for the routing log (never raw text).
+/// Empty ids yield `None`.
+pub fn conversation_hash(conversation_id: &str) -> Option<String> {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(nyx_core::learn::playbook_log::hash_run_id(id))
 }
 
 /// Append a decision to `{dir}/routing.jsonl` unless the same model was
@@ -964,6 +1043,40 @@ pub fn log_decision(dir: &Path, d: &Decision<'_>) {
         log.last_logged = Some(key);
     }
     let _ = append_line(dir, d.at_ms, &d.line());
+}
+
+/// Append a structured swap / unload line (deferred tick or Quiet Hours).
+/// Bypasses the per-turn model dedupe so a deferred load is never dropped.
+/// A write that fails is dropped: routing never waits on it.
+pub fn log_swap(
+    dir: &Path,
+    at_ms: u64,
+    from_model: Option<&str>,
+    to_model: Option<&str>,
+    trigger: &str,
+    evidence: &str,
+    conversation_hash: Option<&str>,
+    turn_index: Option<u32>,
+) {
+    let mut v = serde_json::Map::new();
+    v.insert("at".into(), serde_json::json!(at_ms));
+    if let Some(h) = conversation_hash {
+        v.insert("conversation_hash".into(), serde_json::json!(h));
+    }
+    if let Some(t) = turn_index {
+        v.insert("turn_index".into(), serde_json::json!(t));
+    }
+    if let Some(from) = from_model {
+        v.insert("from_model".into(), serde_json::json!(from));
+    }
+    if let Some(to) = to_model {
+        v.insert("to_model".into(), serde_json::json!(to));
+        v.insert("model".into(), serde_json::json!(to));
+    }
+    v.insert("trigger".into(), serde_json::json!(trigger));
+    v.insert("evidence".into(), serde_json::json!(evidence));
+    let line = serde_json::Value::Object(v).to_string();
+    let _ = append_line(dir, at_ms, &line);
 }
 
 fn append_line(dir: &Path, now_ms: u64, line: &str) -> std::io::Result<()> {
