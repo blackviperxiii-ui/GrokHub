@@ -1038,45 +1038,12 @@ fn casual_ok(m: &LocalModel) -> bool {
     coding_ok(m) && !super::local_ladder::is_reasoning_local(m.id)
 }
 
-/// Record a casual-lane model switch in the Learning event log (ids and
-/// reason only; never the user's words) so future flapping is diagnosable.
-fn note_casual_switch(from_id: &str, to_id: &str, reason: &str) {
-    if from_id == to_id || !nyx_core::learn::events::started() {
-        return;
-    }
-    let now_ms = super::local_sidecar::unix_ms();
-    let rec_gen = nyx_core::learn::hub::recording_generation().unwrap_or(0);
-    let ctx_hash = nyx_core::learn::hub::context().context_hash();
-    let did = format!("casual_sticky:{from_id}:{to_id}:{now_ms}");
-    let features = format!(
-        r#"{{"from":{from},"to":{to},"reason":{reason},"lane":"casual"}}"#,
-        from = serde_json::to_string(from_id).unwrap_or_else(|_| "\"\"".into()),
-        to = serde_json::to_string(to_id).unwrap_or_else(|_| "\"\"".into()),
-        reason = serde_json::to_string(reason).unwrap_or_else(|_| "\"\"".into()),
+fn note_casual_switch(from_id: &str, to_id: &str, _reason: &str) {
+    super::sticky::note_switch(
+        from_id,
+        to_id,
+        super::sticky::SwitchReason::LeaveReasoner,
     );
-    let rec = nyx_core::learn::events::DecisionRecord::new(
-        did,
-        now_ms,
-        "casual_sticky",
-        1,
-        to_id.to_string(),
-        vec![from_id.to_string(), to_id.to_string()],
-        None,
-        false,
-        ctx_hash,
-        nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
-        features,
-        Vec::new(),
-        nyx_core::learn::events::EligibilityFlags {
-            guard: false,
-            holdout: false,
-            privacy_stage: 0,
-        },
-        rec_gen,
-        true,
-        None,
-    );
-    nyx_core::learn::events::record_decision(rec);
 }
 
 /// Fastest casual-capable model on disk at or below `home` (by catalog
