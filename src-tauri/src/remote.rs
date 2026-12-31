@@ -3014,6 +3014,103 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err() || http_refused(port));
     }
 
+    fn serve_recording(access: &WebAccess) -> (u16, String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let dispatch: Dispatch = Arc::new(move |command, args| {
+            recorded.lock().unwrap().push(command.to_string());
+            match command {
+                "get_settings" => Ok(json!({ "model": "grok-4.7" })),
+                "send_chat" => Ok(json!(format!(
+                    "got {}",
+                    args["text"].as_str().unwrap_or("")
+                ))),
+                _ => Err(format!("{command} failed")),
+            }
+        });
+        let assets: Assets = Arc::new(|path| match path {
+            "index.html" => Some((b"<html>app</html>".to_vec(), "text/html".into())),
+            _ => None,
+        });
+        let view = access
+            .start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None, dispatch, assets)
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("a localhost link");
+        (port, view.code, seen)
+    }
+
+    #[test]
+    fn paired_browser_cannot_manage_chat_channels() {
+        let access = WebAccess::default();
+        let (port, code, dispatched) = serve_recording(&access);
+        let commands = [
+            ("approve_channel_code", r#"{"code":"123456"}"#),
+            (
+                "connect_channel",
+                r#"{"kind":"telegram","token":"test-bot-token"}"#,
+            ),
+            ("disconnect_channel", r#"{"kind":"telegram"}"#),
+            ("get_channels", "{}"),
+            (
+                "unpair_channel_sender",
+                r#"{"kind":"telegram","sender":"user-1"}"#,
+            ),
+            (
+                "set_channel_asks",
+                r#"{"kind":"telegram","sender":"user-1","on":false}"#,
+            ),
+            ("add_channel_webhook", r#"{"name":"alerts"}"#),
+            ("remove_channel_webhook", r#"{"name":"alerts"}"#),
+            ("allow_email_sender", r#"{"sender":"user@example.com"}"#),
+            ("get_channel_pairing_requests", "{}"),
+            ("approve_channel_pairing", r#"{"id":"req-1"}"#),
+            ("ignore_channel_pairing", r#"{"id":"req-1"}"#),
+            ("mark_channel_pairing_notified", r#"{"ids":["req-1"]}"#),
+        ];
+
+        for (command, args) in commands {
+            let path = format!("/remote/v1/call/{command}");
+            assert_eq!(
+                http(port, "POST", &path, None, args).0,
+                401,
+                "{command} without pairing code"
+            );
+            let (status, _, body) = http(port, "POST", &path, Some(&code), args);
+            assert_eq!(
+                (status, parse(&body)),
+                (200, json!({ "ok": false, "error": refused(), "seq": 0 })),
+                "{command} returned {body}"
+            );
+        }
+
+        assert!(
+            dispatched.lock().unwrap().is_empty(),
+            "channel commands must not reach dispatch: {:?}",
+            *dispatched.lock().unwrap()
+        );
+
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/remote/v1/call/send_chat",
+            Some(&code),
+            r#"{"conversationId":"c1","text":"hi"}"#,
+        );
+        assert_eq!(
+            (status, parse(&body)),
+            (200, json!({ "ok": true, "value": "got hi", "seq": 0 }))
+        );
+        assert_eq!(*dispatched.lock().unwrap(), vec!["send_chat".to_string()]);
+
+        access.stop();
+    }
+
     /// After `stop` the socket may linger briefly, but no request is served.
     fn http_refused(port: u16) -> bool {
         let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)) else {
