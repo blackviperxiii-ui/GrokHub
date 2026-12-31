@@ -4338,4 +4338,107 @@ mod tests {
         assert_eq!(from_store.continue_learning, ctx.continue_learning);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pulse_memory_context_excludes_legacy_and_tagged_tier_b_without_deleting() {
+        use crate::amr::{AmrStore, Node, NodeDraft, NodeType, PRIVATE_SENSITIVE_TAG};
+
+        let dir = std::env::temp_dir().join(format!("nyx-pulse-privacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = AmrStore::at(&dir);
+        store.init().unwrap();
+        let now = 1_760_000_000_000u64;
+
+        store
+            .remember(&NodeDraft {
+                id: "safe".into(),
+                node_type: NodeType::Fact,
+                body: "Uses K2 Plus calibration for PLA prints".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                ..NodeDraft::default()
+            })
+            .unwrap();
+        store
+            .remember(&NodeDraft {
+                id: "legacy-tier-b".into(),
+                node_type: NodeType::Fact,
+                body: "Takes insulin for diabetes daily".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                ..NodeDraft::default()
+            })
+            .unwrap();
+        store
+            .remember(&NodeDraft {
+                id: "tagged-tier-b".into(),
+                node_type: NodeType::Fact,
+                body: "Prefers quiet evening routines".into(),
+                source: "user".into(),
+                tags: vec![PRIVATE_SENSITIVE_TAG.into()],
+                confidence: 0.9,
+                ..NodeDraft::default()
+            })
+            .unwrap();
+
+        let nodes = vec![
+            Node {
+                id: "safe".into(),
+                node_type: NodeType::Preference,
+                body: "Uses K2 Plus calibration for PLA prints".into(),
+                confidence: 0.9,
+                ..Default::default()
+            },
+            Node {
+                id: "legacy-tier-b".into(),
+                node_type: NodeType::Fact,
+                body: "Takes insulin for diabetes daily".into(),
+                confidence: 0.9,
+                ..Default::default()
+            },
+            Node {
+                id: "tagged-tier-b".into(),
+                node_type: NodeType::Preference,
+                body: "Prefers quiet evening routines".into(),
+                tags: vec![PRIVATE_SENSITIVE_TAG.into()],
+                confidence: 0.9,
+                ..Default::default()
+            },
+        ];
+
+        let ctx = PulseMemoryContext::from_nodes(&nodes, now);
+        let joined = format!(
+            "{} {} {}",
+            ctx.focus_topics.join(" "),
+            ctx.learned_insights.join(" "),
+            ctx.continue_learning.join(" ")
+        );
+        assert!(joined.contains("K2 Plus"), "{joined}");
+        assert!(!joined.to_lowercase().contains("insulin"), "{joined}");
+        assert!(!joined.to_lowercase().contains("diabetes"), "{joined}");
+        assert!(
+            !joined.to_lowercase().contains("evening routines"),
+            "{joined}"
+        );
+
+        let from_store = PulseMemoryContext::from_store(&store, now);
+        let store_joined = from_store.learned_insights.join(" ");
+        assert!(
+            !store_joined.to_lowercase().contains("insulin"),
+            "{store_joined}"
+        );
+        assert!(
+            !store_joined.to_lowercase().contains("evening routines"),
+            "{store_joined}"
+        );
+        // Dismissing an ambient suggestion hides it from ambient surfaces without deleting the stored memory.
+        let mut suggestion = idea("ambient-k2", "Review K2 Plus calibration profile", "", 10);
+        assert!(pulse_visible(&suggestion, now));
+        suggestion.status = UpdateStatus::Dismissed;
+        assert!(!pulse_visible(&suggestion, now));
+
+        // Legacy and tagged memories must remain stored (never bulk-deleted).
+        assert_eq!(store.recallable().0.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -58,4 +58,25 @@ describe("route why tooltip", () => {
     expect(pillLabel("cloud", "Grok 4.7")).toBe("Cloud · Grok 4.7");
     expect(pillLabel(undefined, "Grok 4.7")).toBe("Grok 4.7");
   });
+
+  it("uses honest trigger-specific copy for stage4 escalations and prefers dynamic detail", () => {
+    for (const code of [
+      "stage4:repeat_loop",
+      "stage4:tool_errors",
+      "stage4:edit_misses",
+      "stage4:check_failures",
+      "stage4:contended",
+      "stage4:no_capable_local",
+      "stage4:two_strikes",
+    ]) {
+      expect(ROUTE_WHY[code]).toBeTruthy();
+      expect(routeWhy(code)).not.toContain("missed twice in a row");
+      expect(routeWhy(code)).not.toMatch(/VRAM|quant|GPU/i);
+    }
+    const detail = "Moved to cloud after Qwen3 Coder 30B got stuck in a repeated blocked tool loop.";
+    expect(routeWhy("stage4:repeat_loop", detail)).toBe(detail);
+    expect(routeWhy("auto:gaming_online", "Moved to cloud because a game is running while Qwen3 Coder 30B was selected.")).toBe(
+      "Moved to cloud because a game is running while Qwen3 Coder 30B was selected.",
+    );
+  });
 });

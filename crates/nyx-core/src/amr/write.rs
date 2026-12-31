@@ -250,6 +250,34 @@ pub fn remember_context(
         continue_learning: card.continue_learning.trim().to_string(),
         category: cat_trimmed.to_string(),
     };
+    if !super::admit::is_explicit(source, &draft.tags) {
+        let new_dk = crate::text_quality::dedup_key(&summary);
+        let new_topic = super::user_model::canonical_topic(&summary);
+        let new_cat = profile
+            .category
+            .unwrap_or_else(|| super::lexicon::category_for(&summary).unwrap_or_default());
+        let (live, _) = store.recallable();
+        if let Some(existing) = live.iter().find(|n| {
+            n.node_type.is_user_model()
+                && n.id != draft.id
+                && (crate::text_quality::dedup_key(n.body.lines().next().unwrap_or("").trim())
+                    == new_dk
+                    || (!new_topic.is_empty()
+                        && n.category() == new_cat
+                        && super::user_model::canonical_topic(&n.body) == new_topic))
+        }) {
+            if super::user_model::node_is_edited_or_pinned(existing) {
+                return Ok(Remembered::Known(existing.id.clone()));
+            }
+            if store
+                .touch_context(&existing.id, &meta, sensitivity, now_ms)
+                .unwrap_or(false)
+            {
+                teach_context(store, &existing.id, now_ms);
+            }
+            return Ok(Remembered::Known(existing.id.clone()));
+        }
+    }
     match store.remember_with_meta(&draft, &profile, &meta) {
         Ok(id) => {
             let id = id.as_str().to_string();

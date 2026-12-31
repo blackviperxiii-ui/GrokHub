@@ -2200,6 +2200,7 @@ mod tests {
             pinned: false,
             user_edited: false,
             slot_key: None,
+            private_sensitive: false,
         };
         let soul_row = MemoryRow {
             id: "mem-soul".into(),

@@ -293,7 +293,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string; worked?: boolean }
+  | { kind: "done"; stop: string; worked?: boolean; reply?: string[] }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -488,11 +488,21 @@ export type SessionMode = "chat" | "plan" | "btw";
 
 export type ElicitAction = "accept" | "decline" | "cancel";
 
+export interface EventMeta {
+  runId?: string;
+  turnId?: string;
+  stepId?: string;
+  attemptId?: string;
+  /** Monotonic sequence per run; duplicates with the same identity are ignored. */
+  seq?: number;
+}
+
 export interface ChatEnvelope {
   conversationId: string;
   event: ChatEvent;
   /** From a helper that can outlive the reply: shown even when no reply runs. */
   helper?: boolean;
+  meta?: EventMeta;
 }
 
 export const CHAT_EVENT = "chat://event";
@@ -591,6 +601,11 @@ export function setGrokCliProxy(on: boolean): Promise<Settings> {
 /** The local shell uses this only for completion-notice targeting. */
 export function setViewedChat(conversationId: string | null): Promise<void> {
   return invoke<void>("set_viewed_chat", { conversationId });
+}
+
+/** The tray's tooltip shows this number: what the bell counts as unread. */
+export function setTrayUnread(count: number): Promise<void> {
+  return invoke<void>("set_tray_unread", { count });
 }
 
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
@@ -1616,6 +1631,8 @@ export interface MemoryRow {
   userEdited?: boolean;
   /** Rolling summary slot key when present. */
   slotKey?: string | null;
+  /** True when the entry is sensitive and stays off ambient dashboards. */
+  privateSensitive?: boolean;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1878,6 +1895,7 @@ export interface MemoryGraphNode {
   proposed: boolean;
   paused: boolean;
   superseded: boolean;
+  privateSensitive?: boolean;
 }
 
 export type MemoryEdgeKind =

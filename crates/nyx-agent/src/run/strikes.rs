@@ -34,13 +34,17 @@ pub(super) struct Strikes {
     spent: bool,
     /// This turn already left the free cloud models.
     left_free: bool,
+    /// Local models already tried during this turn so escalation steps forward.
+    tried_local: Vec<String>,
 }
 
 impl Strikes {
     pub(super) fn reset(&mut self) {
+        let tried_local = std::mem::take(&mut self.tried_local);
         *self = Self {
             spent: self.spent,
             left_free: self.left_free,
+            tried_local,
             ..Self::default()
         };
     }
@@ -245,6 +249,62 @@ pub(super) fn counts(state: &TurnState) -> bool {
     state.step_on_device || state.step_on_free
 }
 
+fn trigger_for(why: &str) -> crate::route::escalate::StrikeTrigger {
+    use crate::route::escalate::StrikeTrigger;
+    if why == EDITS {
+        StrikeTrigger::EditMisses
+    } else if why == CHECKS {
+        StrikeTrigger::CheckFailures
+    } else {
+        let low = why.to_ascii_lowercase();
+        if low.contains("repeat") || low.contains("loop") {
+            StrikeTrigger::RepeatLoop
+        } else {
+            StrikeTrigger::ToolErrors
+        }
+    }
+}
+
+fn local_model_display(conversation_id: &str, model_id: &str) -> String {
+    let bare = model_id
+        .strip_prefix(crate::route::local::LOCAL_PREFIX)
+        .unwrap_or(model_id);
+    if !crate::route::local::is_local(model_id) {
+        if let Some(m) = nyx_core::local_setup::model_by_id(bare) {
+            return m.name.to_string();
+        }
+        if !model_id.trim().is_empty() {
+            return model_id.to_string();
+        }
+    }
+    crate::route::local_live::current_local_display_name(conversation_id)
+        .unwrap_or_else(|| model_id.to_string())
+}
+
+fn current_local_model_id(input: &LoopIn<'_>, state: &TurnState) -> String {
+    if let Some(step) = state.step_model.as_deref() {
+        return step.to_string();
+    }
+    if let Some(loaded) = crate::route::local_sidecar::loaded() {
+        if let Some(m) = crate::route::local_swap::catalog_for(&loaded.model) {
+            return m.id.to_string();
+        }
+        if let Some(stem) = loaded.model.file_stem() {
+            let s = stem.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    input.model.to_string()
+}
+
+fn record_tried_local(tried: &mut Vec<String>, model: &str) {
+    if !model.is_empty() && !tried.iter().any(|t| t == model) {
+        tried.push(model.to_string());
+    }
+}
+
 /// Moves the rest of the turn to a stronger model and tells it where the
 /// device or free model got stuck. False when nothing can take over (no model signed
 /// in or reachable, or the turn has to stay here): the turn then goes on
@@ -265,38 +325,127 @@ pub(super) fn hand_off(
     if !counts(state) || spent || input.depth > 0 || input.conversation_id.is_empty() {
         return false;
     }
-    let dir = crate::perm::app_config_dir();
-    let ready = if free {
-        crate::route::live::paid_ready(&dir, input.conversation_id, history)
-    } else {
-        crate::route::live::frontier_ready(&dir, input.conversation_id, history)
-    };
-    if !ready {
-        return false;
-    }
+    let app_dir = crate::perm::app_config_dir();
+    let cfg_dir = crate::perm::config_dir();
     if free {
+        if crate::route::action_escalate::stay_local_from_history(history) {
+            return false;
+        }
+        if !crate::route::live::paid_ready(&app_dir, input.conversation_id, history) {
+            return false;
+        }
         crate::route::cost_aware::leave_free(
             input.conversation_id,
             crate::route::cost_aware::Reason::EscalateFreeWeak,
         );
-    } else {
-        crate::route::escalate::strike_out(input.conversation_id);
+        let already_read = state.repeats.already_read_summary();
+        let note = escalation_context(
+            history,
+            changed,
+            "free cloud",
+            why,
+            &state.strikes.errors,
+            state.repeats.latest_steer(),
+            &already_read,
+        );
+        history.push(cabin_note(&note));
+        let tried_local = std::mem::take(&mut state.strikes.tried_local);
+        state.strikes = Strikes {
+            spent: true,
+            left_free: true,
+            tried_local,
+            ..Strikes::default()
+        };
+        state.repeats.clear_write_counts_for_handoff();
+        state.stall = crate::stall::Stall::default();
+        state.stall_tracker.reset();
+        state.schema_repairs = 0;
+        state.bad_args_streak = 0;
+        state.text_edit_retries = 0;
+        return true;
     }
-    let who = if free { "free cloud" } else { "on-device" };
+
+    let stay_local = crate::route::escalate::local_only(&cfg_dir, input.conversation_id)
+        || crate::route::action_escalate::stay_local_from_history(history);
+    let current_local = current_local_model_id(input, state);
+    record_tried_local(&mut state.strikes.tried_local, &current_local);
+
+    let situational = if stay_local {
+        None
+    } else {
+        crate::route::action_escalate::situational_cloud_required()
+    };
+
+    if situational.is_none() {
+        if let Some(next_local) = crate::route::action_escalate::pick_stronger_local(
+            &current_local,
+            &state.strikes.tried_local,
+            true,
+        ) {
+            crate::route::escalate::hold(input.conversation_id, &next_local);
+            state.step_model = Some(next_local.clone());
+            record_tried_local(&mut state.strikes.tried_local, &next_local);
+            let already_read = state.repeats.already_read_summary();
+            let note = escalation_context(
+                history,
+                changed,
+                "smaller on-device",
+                why,
+                &state.strikes.errors,
+                state.repeats.latest_steer(),
+                &already_read,
+            );
+            history.push(cabin_note(&note));
+            let tried_local = std::mem::take(&mut state.strikes.tried_local);
+            state.strikes = Strikes {
+                spent: false,
+                left_free: false,
+                tried_local,
+                ..Strikes::default()
+            };
+            state.repeats.clear_write_counts_for_handoff();
+            state.stall = crate::stall::Stall::default();
+            state.stall_tracker.reset();
+            state.schema_repairs = 0;
+            state.bad_args_streak = 0;
+            state.text_edit_retries = 0;
+            return true;
+        }
+    }
+
+    if stay_local {
+        return false;
+    }
+    if !crate::route::live::frontier_ready(&app_dir, input.conversation_id, history) {
+        return false;
+    }
+    let trigger = match situational {
+        Some(crate::route::action_escalate::SituationalCloud::Gaming) => {
+            crate::route::escalate::StrikeTrigger::Gaming
+        }
+        Some(crate::route::action_escalate::SituationalCloud::Contended) => {
+            crate::route::escalate::StrikeTrigger::Contended
+        }
+        None => trigger_for(why),
+    };
+    let local_name = local_model_display(input.conversation_id, &current_local);
+    crate::route::escalate::strike_out_with(input.conversation_id, trigger, Some(local_name));
     let already_read = state.repeats.already_read_summary();
     let note = escalation_context(
         history,
         changed,
-        who,
+        "on-device",
         why,
         &state.strikes.errors,
         state.repeats.latest_steer(),
         &already_read,
     );
     history.push(cabin_note(&note));
+    let tried_local = std::mem::take(&mut state.strikes.tried_local);
     state.strikes = Strikes {
         spent: true,
-        left_free: free,
+        left_free: false,
+        tried_local,
         ..Strikes::default()
     };
     state.repeats.clear_write_counts_for_handoff();
@@ -593,5 +742,155 @@ mod tests {
         let clipped = clip(&format!("{}the point", "x".repeat(2_000)));
         assert_eq!(clipped.chars().count(), 601);
         assert!(clipped.starts_with('…') && clipped.ends_with("the point"));
+    }
+
+    struct NoCalls;
+    impl crate::ModelClient for NoCalls {
+        fn stream(
+            &self,
+            _req: &crate::ResponsesRequest,
+            _cancel: &crate::CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            Ok(crate::TurnOutput::default())
+        }
+    }
+
+    struct NeverHalt;
+    impl crate::run::HaltCheck for NeverHalt {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    fn test_hand_off(
+        conv: &str,
+        model: &str,
+        history: &mut Vec<InputItem>,
+        why: &str,
+        reg: nyx_core::model_registry::Registry,
+    ) -> (bool, Option<String>, bool, Option<String>) {
+        let _reg_action = crate::route::action_escalate::RegistryForTests::set(reg);
+        let root = crate::harness::test_dir(conv);
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _scope = crate::route::escalate::TurnScope::begin(conv);
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            crate::gate::ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &NoCalls,
+            workspace: &ws,
+            model,
+            effort: None,
+            system: "",
+            conversation_id: conv,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut state = TurnState::new(&input, "fix bug", false, None, false, 0);
+        state.step_on_device = true;
+        state.step_on_free = false;
+        let moved = hand_off(&input, history, &[], why, &mut state);
+        let held = crate::route::escalate::held(conv);
+        let struck_out = crate::route::escalate::frontier_turn(conv)
+            == Some(crate::route::escalate::Frontier::StruckOut);
+        let step_model = state.step_model.clone();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(held, step_model);
+        (moved, step_model, struck_out, state.strikes.spent.then(|| "spent".into()))
+    }
+
+    #[test]
+    fn explicit_stay_local_never_escalates_to_cloud_even_when_stuck() {
+        use nyx_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let mut history = vec![
+            crate::run::events::user_message("run this local coding task offline", None),
+            crate::run::events::user_message("keep going", None),
+        ];
+        let conv = format!("strikes-stay-local-{}", std::process::id());
+        let (moved, step_model, struck_out, spent) = test_hand_off(
+            &conv,
+            "qwen3-coder-30b-a3b",
+            &mut history,
+            "a repeated blocked tool loop",
+            reg,
+        );
+        assert!(!moved, "must not escalate to cloud when staying local");
+        assert_eq!(step_model, None);
+        assert!(!struck_out);
+        assert_eq!(spent, None);
+    }
+
+    #[test]
+    fn auto_mode_steps_up_to_stronger_local_coding_model_before_cloud() {
+        use nyx_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let mut history = vec![crate::run::events::user_message("fix the unit test", None)];
+        let conv = format!("strikes-local-first-{}", std::process::id());
+        let (moved, step_model, struck_out, spent) = test_hand_off(
+            &conv,
+            "qwen2.5-coder-7b",
+            &mut history,
+            "a repeated blocked tool loop",
+            reg,
+        );
+        assert!(moved, "should step up to stronger local model");
+        assert_eq!(step_model.as_deref(), Some("qwen3-coder-30b-a3b"));
+        assert!(!struck_out, "must not jump to cloud when stronger local exists");
+        assert_eq!(spent, None, "must keep strike budget open after local step-up");
+    }
+
+    #[test]
+    fn trigger_mapping_and_strike_detail_describe_real_cause() {
+        use crate::route::escalate::{StrikeDetail, StrikeTrigger};
+        assert_eq!(
+            trigger_for("a repeated blocked tool loop"),
+            StrikeTrigger::RepeatLoop
+        );
+        assert_eq!(trigger_for(super::EDITS), StrikeTrigger::EditMisses);
+        assert_eq!(trigger_for(super::CHECKS), StrikeTrigger::CheckFailures);
+        assert_eq!(trigger_for(super::CALLS), StrikeTrigger::ToolErrors);
+        let detail = StrikeDetail {
+            trigger: StrikeTrigger::RepeatLoop,
+            local_model: Some("Qwen3 Coder 30B".into()),
+        };
+        let why = detail.plain_why();
+        assert!(why.contains("Qwen3 Coder 30B"), "{why}");
+        assert!(why.contains("repeated blocked tool loop"), "{why}");
+        assert!(!why.contains("missed twice in a row"), "{why}");
     }
 }

@@ -68,16 +68,153 @@ pub(crate) fn explicit_stay_local(user_text: &str) -> bool {
     MARKERS.iter().any(|m| t.contains(m))
 }
 
-/// Stay on-device for this turn: the current ask says so, or a go-ahead
-/// inherits an earlier offline / local-coding ask.
+/// Stay on-device for this turn: the current ask says so, or a go-ahead /
+/// continuation inherits an earlier offline / local-coding ask.
 pub(crate) fn stay_local_for_turn(user_text: &str, prior_user: &[&str]) -> bool {
     if explicit_stay_local(user_text) {
         return true;
     }
-    matches!(
+    let inherits = matches!(
         super::action_intent::classify(user_text, prior_user),
         Some(intent) if intent.inherits_prior
-    ) && prior_user.iter().any(|t| explicit_stay_local(t))
+    ) || crate::brain::is_go_on(user_text);
+    inherits && prior_user.iter().any(|t| explicit_stay_local(t))
+}
+
+/// True when the latest user turn in `history` (or a prior ask it continues)
+/// explicitly asked to stay offline / on-device / local coding.
+pub(crate) fn stay_local_from_history(history: &[crate::InputItem]) -> bool {
+    let newest = history.iter().rev().find_map(|item| {
+        let crate::InputItem::Message { role, content } = item else {
+            return None;
+        };
+        if role != "user" {
+            return None;
+        }
+        let crate::ContentPart::InputText(t) = content.first()? else {
+            return None;
+        };
+        let text = crate::prefix_cache::visible_user_text(t);
+        if super::action_intent::is_internal_user_note(text) {
+            return None;
+        }
+        Some(text)
+    });
+    let Some(current) = newest else {
+        return false;
+    };
+    let prior = super::action_intent::prior_user_from_input(history);
+    let prior_refs = super::action_intent::prior_refs(&prior);
+    stay_local_for_turn(current, &prior_refs)
+}
+
+/// Situational conditions that justify escalating directly to cloud in Auto mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SituationalCloud {
+    Gaming,
+    Contended,
+}
+
+/// Returns why cloud escalation is immediately required by machine conditions,
+/// or `None` when the machine can keep running locally.
+pub(crate) fn situational_cloud_required() -> Option<SituationalCloud> {
+    if super::gaming::is_active() {
+        return Some(SituationalCloud::Gaming);
+    }
+    if super::contention::is_contended()
+        || matches!(
+            super::local::LocalCapacity::now().level,
+            nyx_core::local_governor::Level::Throttle | nyx_core::local_governor::Level::Unload
+        )
+    {
+        return Some(SituationalCloud::Contended);
+    }
+    None
+}
+
+/// Pick a stronger installed local model not in `tried`.
+///
+/// When `prefer_coding` is true, prefers coding-tagged local models before
+/// falling back to any stronger installed local model. Never returns an online
+/// model.
+pub(crate) fn pick_stronger_local(
+    current: &str,
+    tried: &[String],
+    prefer_coding: bool,
+) -> Option<String> {
+    use super::local::model_params_b;
+    use super::local_ladder::{fits_surface, rank_mb, LocalSurface};
+
+    let reg = registry();
+    let bench = super::user_bench::load(&crate::perm::app_config_dir());
+    let tried_set: HashSet<&str> = tried.iter().map(String::as_str).collect();
+    let locals: Vec<(&str, f64, u64)> = reg
+        .models
+        .keys()
+        .map(String::as_str)
+        .filter(|id| is_local_model(&reg, id) && !super::local::is_local(id))
+        .filter(|id| {
+            reg.get(id)
+                .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
+        })
+        .filter(|id| !tried_set.contains(id) && *id != current && !bench.matches_model(id))
+        .map(|id| (id, model_params_b(id).unwrap_or(0.0), rank_mb(id)))
+        .collect();
+    if locals.is_empty() {
+        return None;
+    }
+
+    let cur_params = model_params_b(current).or_else(|| {
+        reg.models
+            .keys()
+            .map(String::as_str)
+            .filter(|id| is_local_model(&reg, id) && !super::local::is_local(id))
+            .filter(|id| {
+                reg.get(id)
+                    .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
+            })
+            .filter_map(model_params_b)
+            .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.min(p))))
+    });
+    let cur_mb = rank_mb(current);
+    let cmp_strength = |a: &(&str, f64, u64), b: &(&str, f64, u64)| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.0.cmp(a.0))
+    };
+    let is_stronger = |params: f64, mb: u64| match cur_params {
+        Some(floor) => {
+            params > floor || (params.total_cmp(&floor).is_eq() && mb > cur_mb && params > 0.0)
+        }
+        None => params > 0.0 || mb > cur_mb,
+    };
+
+    if prefer_coding {
+        let coding: Vec<(&str, f64, u64)> = locals
+            .iter()
+            .copied()
+            .filter(|(id, _, _)| fits_surface(LocalSurface::Code, id))
+            .collect();
+        let current_is_coding =
+            super::local::is_local(current) || fits_surface(LocalSurface::Code, current);
+        if !current_is_coding {
+            if let Some((id, _, _)) = coding.into_iter().max_by(cmp_strength) {
+                return Some(id.to_string());
+            }
+        } else if let Some((id, _, _)) = coding
+            .into_iter()
+            .filter(|(_, p, mb)| is_stronger(*p, *mb))
+            .max_by(cmp_strength)
+        {
+            return Some(id.to_string());
+        }
+    }
+
+    locals
+        .into_iter()
+        .filter(|(_, p, mb)| is_stronger(*p, *mb))
+        .max_by(cmp_strength)
+        .map(|(id, _, _)| id.to_string())
 }
 
 /// Next capable model not in `tried`, or `None` when exhausted.
