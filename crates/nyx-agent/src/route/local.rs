@@ -1844,6 +1844,11 @@ fn start_for_turn(
         info.turn,
     );
     start.triaged = answer.is_some();
+    // Structural coding is filled here (text is available) so local_swap can
+    // refuse a BestFor(Code) upgrade on casual/general turns that ask::read
+    // only scored as Debug from everyday words.
+    start.structural_coding =
+        classified.class == ls::TaskClass::Coding || ls::structural_coding_evidence(text, coding);
     if own == Own::NewTurn {
         ls::remember(start);
     }
@@ -2160,8 +2165,7 @@ pub(super) fn serve_request_streaming(
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
             if !harness_id.is_empty() {
-                let model_name =
-                    super::local_sidecar::model_name(&crate::perm::app_config_dir());
+                let model_name = super::local_sidecar::model_name(&crate::perm::app_config_dir());
                 crate::local_harness::with_session(&harness_id, |s| {
                     s.model_id = model_name.clone();
                 });

@@ -237,9 +237,10 @@ pub(crate) fn rank_mb(id: &str) -> u64 {
 /// Choose [`LocalTier::Light`] or [`LocalTier::Standard`] for the current turn.
 ///
 /// Escalates to `Standard` when the turn asks for deeper reasoning, climbed
-/// the ladder, carries long context/text, or runs a heavy skill; drops back to
-/// `Light` on casual / calm follow-up turns so hot-swaps work in both
-/// directions.
+/// the ladder, or runs a heavy skill; drops back to `Light` on casual / calm
+/// follow-up turns so hot-swaps work in both directions. Context only
+/// escalates when the required tokens exceed 85% of the loaded model's real
+/// window (`loaded_ctx`); with no known window, length alone never escalates.
 #[allow(clippy::too_many_arguments)]
 pub fn tier_for_turn(
     text: &str,
@@ -251,6 +252,7 @@ pub fn tier_for_turn(
     size: Option<sizing::TaskSize>,
     heavy_skill: bool,
     prior_user: &[&str],
+    loaded_ctx: Option<u64>,
 ) -> LocalTier {
     let tokens = (text.len() as u64).div_ceil(4);
     // Card/task agentic asks escalate to Standard. Ordinary coding ("fix typo")
@@ -261,14 +263,19 @@ pub fn tier_for_turn(
             .map(|i| i.kind),
         Some(super::action_intent::ActionKind::Agentic)
     );
+    // Escalate for context only past 85% of the loaded window. Unknown window
+    // → no context escalation (the old fixed 4_000-token / 220-char cliffs
+    // swapped casual chat for no real need).
+    let context_escalated = loaded_ctx
+        .filter(|&w| w > 0)
+        .is_some_and(|w| ctx_tokens.saturating_mul(100) >= w.saturating_mul(85));
     let escalated = agentic_turn
         || heavy_skill
         || steer == ladder::Steer::Harder
         || pick.is_some_and(|p| p.moved == ladder::Move::Up)
         || matches!(size, Some(sizing::TaskSize::Long))
         || difficulty >= 0.65
-        || ctx_tokens >= 4_000
-        || text.chars().count() >= 220
+        || context_escalated
         || local_scale::need(class, tokens, text) == local_scale::Need::Hard;
     if escalated {
         LocalTier::Standard
@@ -554,6 +561,7 @@ mod tests {
                 None,
                 false,
                 &prior,
+                None,
             ),
             LocalTier::Standard,
             "go-ahead that inherits a card ask must climb to Standard"
@@ -569,9 +577,81 @@ mod tests {
                 None,
                 false,
                 &[],
+                None,
             ),
             LocalTier::Light,
             "bare go-ahead with no prior stays Light"
+        );
+    }
+
+    #[test]
+    fn ac8_context_escalation_uses_loaded_window_not_fixed_cliffs() {
+        // On an 8_192-token window: 4_500 and 6_000 stay Light; past 85% may escalate.
+        // The old 220-char rule no longer escalates casual chat.
+        let long_chars = "x".repeat(300);
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                4_500,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Light,
+            "4_500 / 8192 is under 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                6_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Light,
+            "6_000 / 8192 is under 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                "hi",
+                "chat:default",
+                7_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Standard,
+            "7_000 / 8192 is past 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                6_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                None,
+            ),
+            LocalTier::Light,
+            "unknown window: no context escalation"
         );
     }
 

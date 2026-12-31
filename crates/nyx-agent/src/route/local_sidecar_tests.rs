@@ -2706,6 +2706,7 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
         triaged: false,
         grace_secs: 120,
         turn: 1,
+        structural_coding: true,
     });
     let mut planted = idle_child_sidecar(600, unix_secs());
     planted.model = big_path.clone();

@@ -2265,6 +2265,7 @@ fn light(grace_secs: u64) -> Start {
         triaged: false,
         grace_secs,
         turn: 1,
+        structural_coding: false,
     }
 }
 
@@ -2279,6 +2280,7 @@ fn start_at(class: TaskClass, tier: Tier, pressure: Pressure) -> Start {
         triaged: false,
         grace_secs: 120,
         turn: 1,
+        structural_coding: matches!(class, TaskClass::Coding),
     }
 }
 
@@ -3138,7 +3140,8 @@ fn casual_turns_stay_sticky_on_fast_chat_not_the_reasoner() {
                 model,
                 stand_in: Some(StandIn::StartLight)
             } if model == &gemma
-        ) || (matches!(&p, Plan::Keep) && loaded == Some((&gemma, Some(StandIn::StartLight))));
+        ) || (matches!(&p, Plan::Keep)
+            && loaded == Some((&gemma, Some(StandIn::StartLight))));
         assert!(
             on_gemma,
             "turn {i} ({text:?}): expected sticky Gemma, got {p:?}"
@@ -3189,10 +3192,8 @@ fn coding_turns_stay_sticky_on_warm_coder_absent_triggers() {
     let disk = on_disk_of(&[SMALL, MID, MINISTRAL_8B]);
     let home = file(MINISTRAL_8B);
     let coder = file(MID);
-    let mut loaded: Option<(&Path, Option<StandIn>)> = Some((
-        &coder,
-        Some(StandIn::BestFor(TaskKind::Code)),
-    ));
+    let mut loaded: Option<(&Path, Option<StandIn>)> =
+        Some((&coder, Some(StandIn::BestFor(TaskKind::Code))));
     for i in 0..4 {
         let n = Now {
             home: &home,
@@ -3232,4 +3233,248 @@ fn near_tie_scores_do_not_flip_away_from_warm_casual() {
         Plan::Keep,
         "warm casual model is sticky; near-ties must not flap"
     );
+}
+
+/// Build Start the way the live path does: classify + start_for + structural flag.
+fn start_from_text(text: &str, coding_session: bool) -> Start {
+    let classified = light_start::classify(&light_start::Turn {
+        class: "chat:default",
+        text,
+        ctx_tokens: 200,
+        coding: coding_session,
+        picture: false,
+        prior_user: &[],
+    });
+    let mut start = light_start::start_for(classified, Pressure::Normal, false, false, 120, 3);
+    start.structural_coding = classified.class == TaskClass::Coding
+        || light_start::structural_coding_evidence(text, coding_session);
+    start
+}
+
+/// Task kind through the real ask → local_task path (not hand-set).
+fn task_from_text(text: &str) -> Option<TaskKind> {
+    super::super::local::turn_kind("chat:default", 200, text, false)
+}
+
+#[test]
+fn ac1_casual_then_debug_phrasing_keeps_resident_light_model() {
+    // Replay of routing log rows 38–40: two casual light turns, then a
+    // "why is…" general/debug-phrasing turn with no code. Must Keep the
+    // resident StartLight model and never BestFor(Code).
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let casual = "hey there, quick one for you";
+    let start0 = start_from_text(casual, false);
+    assert_eq!(start0.class, TaskClass::Casual);
+    assert_eq!(start0.tier, Tier::Light);
+    assert!(!start0.structural_coding);
+
+    let after_casual = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start0),
+        task: task_from_text(casual),
+        scale: with_room(huge_room()),
+        secs_since_swap: 1,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(after_casual), Plan::Keep, "casual stays on light");
+
+    // 61–99 chars, contains "why is", no fence / path / stack.
+    let follow = "looking back on it why is the setup feeling so off to me today";
+    let chars = follow.chars().count();
+    assert!(
+        (61..=99).contains(&chars),
+        "follow-up length {chars} should match the saved-log shape"
+    );
+    let start1 = start_from_text(follow, false);
+    assert!(
+        matches!(
+            start1.class,
+            TaskClass::Casual | TaskClass::QuickQa | TaskClass::General
+        ),
+        "follow-up stays in the chat family, got {:?}",
+        start1.class
+    );
+    assert!(!start1.structural_coding);
+    let task1 = task_from_text(follow);
+    assert_eq!(
+        task1,
+        Some(TaskKind::Code),
+        "ask::read Debug phrasing must still map to Code via turn_kind"
+    );
+
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start1),
+        task: task1,
+        scale: with_room(huge_room()),
+        secs_since_swap: 25, // inside the 120 s cooldown, matching the log gap
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-1: Keep the resident light model");
+    // Direct target check: stand-in must not be BestFor(Code).
+    let (_, why) = target(&n);
+    assert_ne!(
+        why,
+        Some(StandIn::BestFor(TaskKind::Code)),
+        "AC-1: stand-in is not a coding-strength upgrade"
+    );
+}
+
+#[test]
+fn ac2_general_after_settings_pick_skips_code_best_for_without_structure() {
+    // Rows 36–37 pattern: a general/debug-phrasing turn on the Settings pick
+    // must not load BestFor(Code) without structural coding evidence. Cross-turn
+    // residency across conversations is card 2.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let follow = "looking back on it why is the setup feeling so off to me today";
+    let start = start_from_text(follow, false);
+    assert!(!start.structural_coding);
+    let task = task_from_text(follow);
+    assert_eq!(task, Some(TaskKind::Code));
+    let n = Now {
+        loaded: Some((&home, None)),
+        start: Some(start),
+        task,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    let p = plan(n);
+    match p {
+        Plan::Keep => {}
+        Plan::Load { stand_in, .. } | Plan::Later { stand_in, .. } => {
+            assert_ne!(
+                stand_in,
+                Some(StandIn::BestFor(TaskKind::Code)),
+                "AC-2: no coding-strength upgrade without structural evidence"
+            );
+        }
+    }
+}
+
+#[test]
+fn ac3_chat_family_never_best_for_code_without_structural_evidence() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    for class in [TaskClass::Casual, TaskClass::QuickQa, TaskClass::General] {
+        let start = Start {
+            class,
+            tier: Tier::Light,
+            pressure: Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 1,
+            structural_coding: false,
+        };
+        let n = Now {
+            loaded: Some((&light_path, Some(StandIn::StartLight))),
+            start: Some(start),
+            task: Some(TaskKind::Code),
+            dynamic: true,
+            scale: with_room(huge_room()),
+            secs_since_swap: u64::MAX,
+            ..now(&home, &disk)
+        };
+        let (_, why) = target(&n);
+        assert_ne!(
+            why,
+            Some(StandIn::BestFor(TaskKind::Code)),
+            "AC-3: {class:?} without structural evidence"
+        );
+        assert_eq!(plan(n), Plan::Keep, "AC-3 Keep for {class:?}");
+    }
+}
+
+#[test]
+fn ac4_real_coding_turn_still_gets_coding_model() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let text = "fix the compile error in src/main.rs:\n```rust\nfn main() {}\n```";
+    let start = start_from_text(text, false);
+    assert_eq!(start.class, TaskClass::Coding);
+    assert!(start.structural_coding);
+    let task = task_from_text(text);
+    assert_eq!(task, Some(TaskKind::Code));
+    let n = Now {
+        start: Some(start),
+        task,
+        scale: with_room(huge_room()),
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        loads(CODER_7B, Some(StandIn::BestFor(TaskKind::Code))),
+        "AC-4: structural coding still upgrades"
+    );
+}
+
+#[test]
+fn ac5_casual_to_general_flip_alone_never_swaps_start_light() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let general = Start {
+        class: TaskClass::General,
+        tier: Tier::Light,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    };
+    for (secs, label) in [(25u64, "inside cooldown"), (200u64, "after cooldown")] {
+        let n = Now {
+            loaded: Some((&light_path, Some(StandIn::StartLight))),
+            start: Some(general),
+            task: Some(TaskKind::Chat),
+            scale: with_room(huge_room()),
+            secs_since_swap: secs,
+            ..now(&home, &disk)
+        };
+        assert_eq!(plan(n), Plan::Keep, "AC-5 Keep {label}");
+    }
+}
+
+#[test]
+fn ac6_length_alone_never_swaps_resident_light() {
+    let disk = on_disk_of(&[BIG, SMALL]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let statement = "a".repeat(300);
+    let start = start_from_text(&statement, false);
+    assert_eq!(start.class, TaskClass::Casual);
+    assert_eq!(start.tier, Tier::Light);
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Chat),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-6 300-char statement Keep");
+
+    let question = format!("{}?", "what about this idea ".repeat(10));
+    assert!(question.chars().count() >= 200);
+    let start_q = start_from_text(&question, false);
+    assert_eq!(start_q.class, TaskClass::QuickQa);
+    assert_eq!(start_q.tier, Tier::Light);
+    let nq = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start_q),
+        task: Some(TaskKind::Chat),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(nq), Plan::Keep, "AC-6 200-char question Keep");
 }
