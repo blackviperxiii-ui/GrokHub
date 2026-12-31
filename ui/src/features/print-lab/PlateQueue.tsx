@@ -431,6 +431,9 @@ export function PlateQueue({
                   <div className="plate-queue-meta">
                     <span>{item.printer}</span>
                     {item.estimateSecs !== null && <span>{duration(item.estimateSecs)}</span>}
+                    {item.estimateGrams != null && item.estimateGrams > 0 && (
+                      <span>{Math.round(item.estimateGrams * 10) / 10} g</span>
+                    )}
                     {cfsLabel && <span>{cfsLabel}</span>}
                   </div>
                   {item.state === "failed" && item.failureReason && (

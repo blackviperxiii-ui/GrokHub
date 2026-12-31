@@ -113,6 +113,8 @@ export interface SendApprovalCard {
   checks: PreflightCheck[];
   mappings: SlotMappingSummary[];
   wasteNotes: string[];
+  /** Opt-in low-filament heads-up before print start. */
+  lowFilament?: string | null;
 }
 
 export interface SendStartResult {

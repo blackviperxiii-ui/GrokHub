@@ -168,6 +168,19 @@ pub struct PlateSlotMapping {
     pub slot_id: Option<i64>,
 }
 
+/// Per-slot filament the slice said this plate needs (0-based tool).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateFilamentNeed {
+    pub tool: u8,
+    #[serde(default)]
+    pub material: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub grams: Option<f32>,
+}
+
 /// One sliced plate lined up in a printer's queue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +191,12 @@ pub struct QueuedPlate {
     pub printer: String,
     #[serde(default)]
     pub estimate_secs: Option<u64>,
+    /// Sum of per-slot grams from the slice, when known.
+    #[serde(default)]
+    pub estimate_grams: Option<f32>,
+    /// Per CFS / tool slot needs from the slice comments.
+    #[serde(default)]
+    pub filaments: Vec<PlateFilamentNeed>,
     #[serde(default)]
     pub thumbnail: Option<String>,
     #[serde(default)]
@@ -891,6 +910,8 @@ mod tests {
             name: file.into(),
             printer: "Workshop".into(),
             estimate_secs: Some(3600),
+            estimate_grams: None,
+            filaments: Vec::new(),
             thumbnail: None,
             mappings: vec![
                 PlateSlotMapping {

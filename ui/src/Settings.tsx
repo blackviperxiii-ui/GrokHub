@@ -60,6 +60,7 @@ import { Learned } from "./Learned";
 import { Privacy } from "./Privacy";
 import { ErrorReports } from "./features/error-reports/ErrorReports";
 import { SlicerEngines } from "./features/slicer-engines/SlicerEngines";
+import { LowFilamentSettings } from "./features/print-lab/LowFilamentSettings";
 import { PlateQueueSettings } from "./features/print-lab/PlateQueueSettings";
 import {
   CATEGORY_LABELS,
@@ -698,6 +699,7 @@ export function Settings({
                 <div className="settings-cards">
                   <SlicerEngines />
                   <PlateQueueSettings />
+                  <LowFilamentSettings />
                 </div>
               )}
               {section === "code" && caps.code && dev.visible && <CodeSettings showDeveloper={dev.visible} />}

@@ -50,12 +50,13 @@ export function PlaybookMismatchReview() {
 
   useEffect(() => {
     let live = true;
+    const generation = gen;
     queueMicrotask(() => {
       if (live) void load(limit);
     });
     return () => {
       live = false;
-      ++gen.current;
+      ++generation.current;
     };
   }, [limit, load]);
 

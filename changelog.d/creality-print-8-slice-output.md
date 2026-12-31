@@ -1,0 +1,1 @@
+- Print Lab: parse Creality Print 8.0 G-code estimates (per-slot mm/g/cm³/cost, type/color, layers, version) into the plate queue and filament ledger, with an opt-in low-filament heads-up from the ledger when 8.0 omits remaining-spool lines.

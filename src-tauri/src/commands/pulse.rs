@@ -55,7 +55,7 @@ pub(crate) async fn playbook_mismatch_summary(
 ) -> Result<nyx_core::learn::playbook_log::MismatchSummary, String> {
     let dir = state.config_dir.clone();
     let lim = limit.unwrap_or(nyx_core::learn::playbook_log::MISMATCH_TOP_N as u32) as usize;
-    off_main(move || nyx_core::learn::playbook_log::summarize(&dir, lim)).await
+    off_main(move || nyx_core::learn::playbook_log::summarize(&dir, lim)).await?
 }
 
 /// Local-only private learning timeline; not part of paired-web commands.
