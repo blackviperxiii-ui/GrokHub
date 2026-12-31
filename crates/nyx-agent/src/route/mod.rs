@@ -95,6 +95,7 @@ mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
+pub mod sticky;
 pub mod local_task;
 pub mod local_tie;
 pub mod local_triage;

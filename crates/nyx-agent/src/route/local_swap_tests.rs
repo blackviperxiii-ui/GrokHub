@@ -3182,6 +3182,37 @@ fn casual_turns_stay_sticky_on_fast_chat_not_the_reasoner() {
     );
 }
 
+/// Multi-turn coding: once a coding stand-in is warm, consecutive Code turns
+/// Keep it — no score-only flap without a swap cooldown / BestFor margin.
+#[test]
+fn coding_turns_stay_sticky_on_warm_coder_absent_triggers() {
+    let disk = on_disk_of(&[SMALL, MID, MINISTRAL_8B]);
+    let home = file(MINISTRAL_8B);
+    let coder = file(MID);
+    let mut loaded: Option<(&Path, Option<StandIn>)> = Some((
+        &coder,
+        Some(StandIn::BestFor(TaskKind::Code)),
+    ));
+    for i in 0..4 {
+        let n = Now {
+            home: &home,
+            loaded,
+            task: Some(TaskKind::Code),
+            secs_since_swap: 5, // inside cooldown: must Keep
+            secs_since_use: 1,
+            scale: with_room(huge_room()),
+            ..now(&home, &disk)
+        };
+        let p = plan(n);
+        assert_eq!(
+            p,
+            Plan::Keep,
+            "coding turn {i}: warm BestFor must stick without a trigger, got {p:?}"
+        );
+        loaded = Some((&coder, Some(StandIn::BestFor(TaskKind::Code))));
+    }
+}
+
 #[test]
 fn near_tie_scores_do_not_flip_away_from_warm_casual() {
     // Two everyday chat models: warm MID stays when already loaded for Light
