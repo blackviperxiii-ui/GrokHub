@@ -2,13 +2,9 @@ import { errorText } from "./errorText";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   addPermissionRule,
-  allowHubSendEveryTime,
-  askHubSendEachTime,
   forgetGrant,
-  getHubSendGrant,
   getPermissions,
   removePermissionRule,
-  type HubSendGrant,
   type PermissionPage,
   type RuleKind,
 } from "./api";
@@ -22,10 +18,6 @@ export const UNTRUSTED_RULES =
   "Its allow rules apply only after you trust this folder under Connectors → Hooks.";
 export const GRANTS_NOTE =
   "Allowed earlier for this project. New ones go in as an Allow rule above.";
-export const HUB_GRANT_NOTE =
-  "/sync and /inhabit share chats and memory with paired computers. They send only while this is on Allow every time; Off also drops anything already published.";
-export const ALLOW_EVERY_TIME = "Allow every time";
-export const ASK_EACH_TIME = "Off";
 
 // Nothing asks first any more, so a new rule is Allow or Deny. Ask rules
 // saved before still load, show and can be removed.
@@ -41,7 +33,6 @@ const LABEL: Record<RuleKind, string> = { allow: "Allow", ask: "Ask", deny: "Den
  * files the gate reads. */
 export function Permissions() {
   const [page, setPage] = useState<PermissionPage | null>(null);
-  const [hub, setHub] = useState<HubSendGrant | null>(null);
   const [rule, setRule] = useState("");
   const [kind, setKind] = useState<RuleKind>("allow");
   const [note, setNote] = useState<string | null>(null);
@@ -49,7 +40,6 @@ export function Permissions() {
 
   useEffect(() => {
     getPermissions().then(setPage, (err) => setNote(errorText(err)));
-    getHubSendGrant().then(setHub, () => setHub(null));
   }, []);
 
   async function run(work: () => Promise<PermissionPage>, done: string) {
@@ -63,20 +53,6 @@ export function Permissions() {
       // The cabin may have changed the list; show what the files hold now.
       await getPermissions().then(setPage, () => {});
       return false;
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function setHubGrant(everyTime: boolean) {
-    if (busy || !hub || hub.everyTime === everyTime) return;
-    setBusy(true);
-    try {
-      setHub(await (everyTime ? allowHubSendEveryTime() : askHubSendEachTime()));
-      setNote(null);
-    } catch (err) {
-      setNote(errorText(err));
-      await getHubSendGrant().then(setHub, () => {});
     } finally {
       setBusy(false);
     }
@@ -161,37 +137,6 @@ export function Permissions() {
             </>
           )}
         </div>
-        {hub && (
-          <section aria-label="Paired computers">
-            <h2>Paired computers</h2>
-            <p className="note">{HUB_GRANT_NOTE}</p>
-            {hub.status && (
-              <p className="note" role="status">
-                {hub.status}
-              </p>
-            )}
-            <div className="chip-group" role="group" aria-label="Paired computers send">
-              <button
-                type="button"
-                className="chip"
-                aria-pressed={hub.everyTime}
-                disabled={busy}
-                onClick={() => void setHubGrant(true)}
-              >
-                {ALLOW_EVERY_TIME}
-              </button>
-              <button
-                type="button"
-                className="chip"
-                aria-pressed={!hub.everyTime}
-                disabled={busy}
-                onClick={() => void setHubGrant(false)}
-              >
-                {ASK_EACH_TIME}
-              </button>
-            </div>
-          </section>
-        )}
         {page && page.grants.length > 0 && (
           <div className="settings-group">
             <h2>Remembered commands</h2>

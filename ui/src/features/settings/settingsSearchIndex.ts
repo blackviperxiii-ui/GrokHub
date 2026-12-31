@@ -388,14 +388,6 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Command rules",
   },
   {
-    id: "permissions-paired-computers",
-    section: "permissions",
-    label: "Paired computers",
-    help: "/sync and /inhabit share chats and memory with paired computers only while set to Allow every time.",
-    keywords: ["paired computers", "sync", "inhabit"],
-    targetText: "Paired computers",
-  },
-  {
     id: "permissions-remembered",
     section: "permissions",
     label: "Remembered commands",

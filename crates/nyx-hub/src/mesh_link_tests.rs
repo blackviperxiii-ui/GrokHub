@@ -202,6 +202,7 @@ fn sync_as(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let replica = Replica {
         config_dir: &me.cfg,
@@ -258,6 +259,7 @@ fn link_to<'a>(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     }
 }
 
@@ -660,6 +662,7 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let err = link
         .pull(
@@ -843,6 +846,7 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
 
@@ -1228,4 +1232,120 @@ fn sync_pairing_sends_no_data_before_verification() {
     };
     let r2 = sync(&p2, &a, &mut p2_to_a, PAGE_BYTES);
     assert_eq!(r2.applied.chats_applied, 2);
+}
+
+#[test]
+fn sync_three_device_mesh_with_legacy_peer_and_upgrade() {
+    let a = Device::start("dev-a");
+    let b = Device::start("dev-b");
+    let c = Device::start("dev-c");
+    let d_legacy = Device::start("dev-d");
+
+    // Simulate an upgraded hub-state.json on A that held a legacy plaintext snapshot.
+    let a_state_path = a.cfg.join("hub-state.json");
+    let mut legacy_json = serde_json::json!({
+        "deviceId": "dev-a",
+        "deviceName": "Computer dev-a",
+        "peers": [],
+        "snapshot": { "threads": [{ "id": "legacy-plaintext-thread" }] }
+    });
+    std::fs::write(
+        &a_state_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let purge = nyx_core::state::purge_legacy_hub_snapshots(&a_state_path);
+    assert!(purge.failed.is_empty());
+    let cleaned = std::fs::read_to_string(&a_state_path).unwrap();
+    assert!(!cleaned.contains("legacy-plaintext-thread"));
+    assert!(!cleaned.contains("\"snapshot\""));
+    let _ = legacy_json.take();
+
+    let mut b_to_a = join(&b, &a);
+    let mut c_to_b = join(&c, &b);
+    let d_to_a = join(&d_legacy, &a);
+
+    // /v1/snapshot returns 410 Gone for authenticated callers.
+    let resp_get = a
+        .agent()
+        .get(&format!("{}/v1/snapshot", a.base()))
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .any_status()
+        .call()
+        .unwrap();
+    assert_eq!(resp_get.status(), 410);
+    let resp_put = a
+        .agent()
+        .put(&format!("{}/v1/snapshot", a.base()))
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .header("Content-Type", "application/json")
+        .any_status()
+        .send_string(r#"{"snapshot":{"threads":[]}}"#)
+        .unwrap();
+    assert_eq!(resp_put.status(), 410);
+
+    // Populate A with a memory node and SOUL.md / USER.md.
+    a.remember("mesh-fact-1", "upgraded mesh fact");
+    std::fs::create_dir_all(a.cfg.join("memory")).unwrap();
+    std::fs::write(a.cfg.join("memory/SOUL.md"), "Steady and concise.").unwrap();
+    std::fs::write(a.cfg.join("memory/USER.md"), "Likes clear summaries.").unwrap();
+    std::fs::write(a.cfg.join("memory/MEMORY.md"), "stay-local-only").unwrap();
+
+    // A -> B -> C sync encrypted with memory_docs capability.
+    let run_ba = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(run_ba.applied.memory_docs_applied, 2);
+    let run_cb = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(run_cb.applied.memory_docs_applied, 2);
+    for dev in [&b, &c] {
+        assert_eq!(
+            std::fs::read_to_string(dev.cfg.join("memory/SOUL.md")).unwrap(),
+            "Steady and concise."
+        );
+        assert_eq!(
+            std::fs::read_to_string(dev.cfg.join("memory/USER.md")).unwrap(),
+            "Likes clear summaries."
+        );
+        assert!(!dev.cfg.join("memory/MEMORY.md").exists());
+        assert_eq!(dev.node_ids(), vec!["mesh-fact-1"]);
+    }
+
+    // Legacy peer D requests /v1/sync/delta WITHOUT caps=memory_docs.
+    let legacy_resp = a
+        .agent()
+        .get(&format!(
+            "{}/v1/sync/delta?since=0&itemsSince=0&maxBytes={PAGE_BYTES}",
+            a.base()
+        ))
+        .header("Authorization", &format!("Bearer {}", d_to_a.token))
+        .call()
+        .unwrap();
+    assert_eq!(legacy_resp.status(), 200);
+    let legacy_json: serde_json::Value = legacy_resp.into_json().unwrap();
+    let legacy_env: nyx_core::fleet_sync_crypto::SyncEnvelope =
+        serde_json::from_value(legacy_json["envelope"].clone()).unwrap();
+    let legacy_aad = nyx_core::fleet_sync_crypto::SyncChunkAad {
+        hub_id: a.id.clone(),
+        sender_id: a.id.clone(),
+        recipient_id: d_legacy.id.clone(),
+        chunk_id: nyx_core::hub_sync::AMR_DELTA_CHUNK_ID.to_string(),
+        seq: legacy_json["nextCursor"].as_u64().unwrap_or(0),
+    };
+    let legacy_delta = d_legacy
+        .store
+        .open_sealed_delta(&legacy_env, &d_to_a.root, d_to_a.epoch, &legacy_aad)
+        .unwrap();
+    assert!(legacy_delta.memory_docs.is_empty());
+    assert_eq!(legacy_delta.nodes.len(), 1);
+
+    // Now D upgrades and uses HttpPeerLink (advertises caps=memory_docs).
+    let mut d_upgraded = d_to_a;
+    sync(&d_legacy, &a, &mut d_upgraded, PAGE_BYTES);
+    assert_eq!(
+        std::fs::read_to_string(d_legacy.cfg.join("memory/SOUL.md")).unwrap(),
+        "Steady and concise."
+    );
+    assert_eq!(
+        std::fs::read_to_string(d_legacy.cfg.join("memory/USER.md")).unwrap(),
+        "Likes clear summaries."
+    );
 }

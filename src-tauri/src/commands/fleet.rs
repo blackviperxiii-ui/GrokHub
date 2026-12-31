@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 #[cfg(desktop)]
-use crate::{agent, companions, fleet, hub_join, hub_send, hub_share};
+use crate::{agent, companions, fleet, hub_join, hub_share};
 use crate::{
     capabilities, off_main, off_main_in_turn, remote, remote_call, remote_devices, ShellState,
 };
@@ -292,36 +292,6 @@ pub(crate) async fn nearby_shares(
 ) -> Result<Vec<nyx_core::NearbyShare>, String> {
     let dir = state.config_dir.clone();
     off_main(move || hub_join::discover_nearby_all(&dir)).await?
-}
-
-/// Settings → Permissions → Paired computers: standing hub send grant.
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn get_hub_send_grant(
-    state: State<'_, ShellState>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::grant_row(&dir, "")).await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn allow_hub_send_every_time(
-    state: State<'_, ShellState>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::allow_every_time(&dir)).await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn ask_hub_send_each_time(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let share = Arc::clone(&share);
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::ask_each_time(&dir, &share)).await?
 }
 
 #[cfg(desktop)]
