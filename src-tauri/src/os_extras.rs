@@ -1491,7 +1491,7 @@ pub struct NotificationStatus {
 }
 
 #[tauri::command]
-pub async fn get_notification_status(app: AppHandle) -> NotificationStatus {
+pub async fn get_notification_status(app: AppHandle) -> Result<NotificationStatus, String> {
     off_main(move || {
         let state = app.state::<ShellState>();
         let settings = crate::current(&state);
