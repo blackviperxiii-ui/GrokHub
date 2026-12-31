@@ -204,7 +204,9 @@ fn collect_unsupported_keywords(root: &Value, schema: &Value, path: &str, out: &
 }
 
 /// Detect a multi-parameter tool call whose arguments are empty (`""` or `{}`).
-/// Catches engine bugs like llama.cpp #34529 even when no field is marked `required`.
+/// Catches engine bugs like llama.cpp #34529 that emit blank calls for tools
+/// that declare required fields. Tools with all-optional parameters (for
+/// example `board_cards` filter queries) still accept `{}`.
 pub fn empty_multi_param_call(tools: &[Value], name: &str, arguments: &str) -> Option<String> {
     let params = tool_parameters(tools, name)?;
     let prop_count = params
@@ -212,6 +214,13 @@ pub fn empty_multi_param_call(tools: &[Value], name: &str, arguments: &str) -> O
         .and_then(Value::as_object)
         .map_or(0, serde_json::Map::len);
     if prop_count < 2 {
+        return None;
+    }
+    let required_count = params
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if required_count == 0 {
         return None;
     }
     let is_empty = if arguments.trim().is_empty() {
@@ -813,8 +822,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_multi_param_call_rejects_empty_args_even_without_required() {
+    fn empty_multi_param_call_rejects_empty_args_when_required_fields_exist() {
         let tools = vec![
+            serde_json::json!({
+                "name": "required_multi",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }),
             serde_json::json!({
                 "name": "optional_multi",
                 "parameters": {
@@ -831,14 +851,19 @@ mod tests {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"}
-                    }
+                    },
+                    "required": ["query"]
                 }
             }),
         ];
-        assert!(empty_multi_param_call(&tools, "optional_multi", "").is_some());
-        assert!(empty_multi_param_call(&tools, "optional_multi", "{}").is_some());
-        assert!(schema_miss(&tools, "optional_multi", "{}").is_some());
-        assert!(empty_multi_param_call(&tools, "optional_multi", r#"{"path":"a.rs"}"#).is_none());
+        assert!(empty_multi_param_call(&tools, "required_multi", "").is_some());
+        assert!(empty_multi_param_call(&tools, "required_multi", "{}").is_some());
+        assert!(schema_miss(&tools, "required_multi", "{}").is_some());
+        assert!(empty_multi_param_call(&tools, "required_multi", r#"{"path":"a.rs"}"#).is_none());
+        // All-optional multi-param tools (board_cards filters) accept {}.
+        assert!(empty_multi_param_call(&tools, "optional_multi", "").is_none());
+        assert!(empty_multi_param_call(&tools, "optional_multi", "{}").is_none());
+        assert!(schema_miss(&tools, "optional_multi", "{}").is_none());
         assert!(empty_multi_param_call(&tools, "single_param", "{}").is_none());
     }
 }

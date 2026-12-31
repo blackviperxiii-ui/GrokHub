@@ -290,9 +290,7 @@ pub fn snapshot(config_dir: &Path, now_ms: u64) -> OnlineAvailability {
 
 /// Best available online provider right now from cached state (no network probe).
 pub fn best_candidate(config_dir: &Path, now_ms: u64) -> Option<ProviderAvailability> {
-    snapshot(config_dir, now_ms)
-        .best_candidate(now_ms)
-        .cloned()
+    snapshot(config_dir, now_ms).best_candidate(now_ms).cloned()
 }
 
 /// Mark `config_dir`'s cached availability dirty so the next `snapshot()`
@@ -497,7 +495,11 @@ mod tests {
         assert_eq!(avail.best_candidate(1_000).unwrap().id, "openrouter");
 
         let mut backed_off = avail;
-        backed_off.providers.get_mut("openrouter").unwrap().backoff_until_ms = 60_000;
+        backed_off
+            .providers
+            .get_mut("openrouter")
+            .unwrap()
+            .backoff_until_ms = 60_000;
         backed_off.providers.get_mut("openrouter").unwrap().health = HealthStatus::BackedOff;
         assert_eq!(backed_off.best_candidate(1_000).unwrap().id, "xai");
         assert_eq!(backed_off.best_candidate(60_000).unwrap().id, "openrouter");
