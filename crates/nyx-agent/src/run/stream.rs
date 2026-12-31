@@ -11,8 +11,8 @@ use super::compact::{run_compact_pass, CompactPass};
 use super::events::{
     cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id,
 };
-use super::prepare::PreparedRequest;
 use super::overlap::OverlapSuppressor;
+use super::prepare::PreparedRequest;
 use super::visible_stream::{self, VisibleStep};
 use super::{
     strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
@@ -22,6 +22,34 @@ use super::{
 
 /// Times one turn picks itself back up after a busy or dropped model.
 pub(super) const MAX_RESUMES: u32 = 2;
+/// Times a local call watchdog trip retries locally on the same model.
+const MAX_LOCAL_WATCHDOG_RETRIES: u32 = 1;
+/// Shown when a local call trips the no-progress watchdog again after retrying.
+pub(super) const LOCAL_NO_PROGRESS_STOP: &str =
+    "The local model stopped making progress, even after one retry.";
+const WATCHDOG_RETRY_CAP: usize = 128;
+
+#[derive(Clone)]
+struct WatchdogRetryState {
+    count: u32,
+    local_model: Option<String>,
+}
+
+fn watchdog_retries() -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<WatchdogRetryState>>
+{
+    static RETRIES: std::sync::Mutex<crate::lru_map::LruMap<WatchdogRetryState>> =
+        std::sync::Mutex::new(crate::lru_map::LruMap::new(WATCHDOG_RETRY_CAP));
+    RETRIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn watchdog_retry_key(input: &LoopIn<'_>, state: &super::TurnState) -> String {
+    format!(
+        "{}:{}:{}",
+        input.conversation_id,
+        input.agent_id.unwrap_or(""),
+        state.router_turn_id.unwrap_or(0),
+    )
+}
 
 /// HTTP 400 or 422: the provider refused what was sent, which a bad tool
 /// schema can cause.
@@ -34,13 +62,18 @@ fn refused_over_a_schema(err: &ClientError) -> bool {
 /// prompt too long never resumes.
 fn resumable(err: &ClientError) -> bool {
     !err.is_context_length()
-        && (err.is_retryable() || matches!(err, ClientError::IdleTimeout | ClientError::CutOff(_)))
+        && (err.is_retryable()
+            || matches!(err, ClientError::IdleTimeout | ClientError::CutOff(_))
+            || crate::route::local_http::is_local_no_progress(err))
 }
 
 /// The error the chat shows once the turn has stopped. A model still busy
 /// after its resumes reads as a plain sentence, not the provider's raw body,
 /// and never as a retry still under way (the chat would wait on it forever).
 fn final_error(err: &ClientError) -> String {
+    if crate::route::local_http::is_local_no_progress(err) {
+        return LOCAL_NO_PROGRESS_STOP.into();
+    }
     match err {
         ClientError::RateLimited { .. } | ClientError::Server { .. } if resumable(err) => {
             BUSY_GAVE_UP.into()
@@ -521,6 +554,16 @@ pub(super) fn stream_and_decode_step(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> StepOutcome {
     // What the chat showed of this reply, kept if the reply fails partway.
+    let wd_key = watchdog_retry_key(input, state);
+    if let Some(saved) = watchdog_retries().get(&wd_key).cloned()
+        && saved.count > 0
+        && !crate::route::local::is_local(&prepared.req.model)
+        && crate::route::local::available()
+    {
+        prepared.req.model = saved
+            .local_model
+            .unwrap_or_else(|| crate::route::local::live_tier().to_string());
+    }
     let mut shown = String::new();
     let mut held_text = String::new();
     let requested_writing = nyx_core::user_requested_writing(user_text);
@@ -645,6 +688,7 @@ pub(super) fn stream_and_decode_step(
     }
     let mut turn = match streamed {
         Ok(turn) => {
+            watchdog_retries().remove(&wd_key);
             note_rate_recovered(input, state, &mut *on_event);
             if prepared.req.hosted_search
                 && !state.native_search_failed
@@ -677,11 +721,13 @@ pub(super) fn stream_and_decode_step(
             turn
         }
         Err(ClientError::Cancelled) => {
+            watchdog_retries().remove(&wd_key);
             clear_rate_retry(input, state, &mut *on_event);
             return StepOutcome::Stop(StopReason::Cancelled);
         }
         Err(err) if err.is_context_length() => {
             if state.overflow_compacted {
+                watchdog_retries().remove(&wd_key);
                 return StepOutcome::Stop(StopReason::Error(
                     crate::compact::CONTEXT_STILL_TOO_LARGE.into(),
                 ));
@@ -709,24 +755,16 @@ pub(super) fn stream_and_decode_step(
                     // Same scrub as CutOff (#3621): never persist raw thought
                     // monologue into history / resume_prefix on overflow retry.
                     if !shown.trim().is_empty() {
-                        let kept =
-                            nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat);
+                        let kept = nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat);
                         let meta = StepMeta {
                             turn_id: input.conversation_id.to_string(),
-                            step_id: visible_stream::step_id(
-                                input.conversation_id,
-                                state.turns,
-                            ),
+                            step_id: visible_stream::step_id(input.conversation_id, state.turns),
                             role: nyx_core::StepRole::Interrupted,
-                            offered_tools: visible_stream::offered_tool_names(
-                                &state.last_tools,
-                            ),
+                            offered_tools: visible_stream::offered_tool_names(&state.last_tools),
                             requested_writing,
                             ..StepMeta::default()
                         };
-                        if let Some(text) =
-                            visible_stream::assistant_history_text(&kept, &meta)
-                        {
+                        if let Some(text) = visible_stream::assistant_history_text(&kept, &meta) {
                             let text = restore_trailing_ws(&kept, &text);
                             upsert_resume_partial(history, &text);
                             state.resume_prefix = Some(text);
@@ -735,9 +773,11 @@ pub(super) fn stream_and_decode_step(
                     return StepOutcome::RetryStep;
                 }
                 CompactPass::Cancelled => {
+                    watchdog_retries().remove(&wd_key);
                     return StepOutcome::Stop(StopReason::Cancelled);
                 }
                 CompactPass::Failed => {
+                    watchdog_retries().remove(&wd_key);
                     return StepOutcome::Stop(StopReason::Error(err.to_string()));
                 }
             }
@@ -797,9 +837,19 @@ pub(super) fn stream_and_decode_step(
             let partial = for_resume
                 .as_ref()
                 .is_some_and(|text| !text.trim().is_empty());
-            let resume = state.resumes < MAX_RESUMES
-                && resumable(&err)
-                && !(cut && std::mem::replace(&mut state.free_cut, true));
+            let local_watchdog = crate::route::local_http::is_local_no_progress(&err);
+            let prior_wd = if local_watchdog {
+                watchdog_retries().get(&wd_key).map_or(0, |s| s.count)
+            } else {
+                0
+            };
+            let resume = if local_watchdog {
+                prior_wd < MAX_LOCAL_WATCHDOG_RETRIES
+            } else {
+                state.resumes < MAX_RESUMES
+                    && resumable(&err)
+                    && !(cut && std::mem::replace(&mut state.free_cut, true))
+            };
             if partial && (cut || matches!(err, ClientError::FreePool(_))) {
                 on_event(LoopEvent::Interrupted { resuming: resume });
             }
@@ -807,6 +857,36 @@ pub(super) fn stream_and_decode_step(
             // same step goes again on the next route (the failed model
             // cools down), with every tool result so far, and no "continue"
             // from them.
+            if resume && local_watchdog {
+                let local_model = if crate::route::local::is_local(&prepared.req.model) {
+                    Some(prepared.req.model.clone())
+                } else {
+                    crate::route::handoff::last_served(input.conversation_id)
+                        .filter(|m| crate::route::local::is_local(m))
+                        .or_else(|| {
+                            crate::route::local::available()
+                                .then(|| crate::route::local::live_tier().to_string())
+                        })
+                };
+                watchdog_retries().insert(
+                    &wd_key,
+                    WatchdogRetryState {
+                        count: prior_wd + 1,
+                        local_model,
+                    },
+                );
+                state.resume_prefix = for_resume.filter(|t| !t.trim().is_empty());
+                on_event(LoopEvent::Thought(
+                    "The local model stopped making progress, so I'm retrying once locally.".into(),
+                ));
+                if !resume_wait(1, &err, input.cancel) {
+                    watchdog_retries().remove(&wd_key);
+                    clear_rate_retry(input, state, &mut *on_event);
+                    return StepOutcome::Stop(StopReason::Cancelled);
+                }
+                state.turns = state.turns.saturating_sub(1);
+                return StepOutcome::RetryStep;
+            }
             if resume {
                 state.resume_prefix = for_resume.filter(|t| !t.trim().is_empty());
                 state.resumes += 1;
@@ -845,12 +925,14 @@ pub(super) fn stream_and_decode_step(
                 }
                 on_event(LoopEvent::Thought(resume_thought(state.resumes).into()));
                 if !resume_wait(state.resumes, &err, input.cancel) {
+                    watchdog_retries().remove(&wd_key);
                     clear_rate_retry(input, state, &mut *on_event);
                     return StepOutcome::Stop(StopReason::Cancelled);
                 }
                 state.turns = state.turns.saturating_sub(1);
                 return StepOutcome::RetryStep;
             }
+            watchdog_retries().remove(&wd_key);
             clear_rate_retry(input, state, &mut *on_event);
             let why = if cut && partial {
                 INTERRUPTED.into()
@@ -865,8 +947,10 @@ pub(super) fn stream_and_decode_step(
     state.turns_since_compact = state.turns_since_compact.saturating_add(1);
     state.usage.add(&turn.usage);
     {
-        let ask_kind = crate::route::ask::read(user_text, &crate::route::ask::AskContext::default()).kind;
-        let is_coding_step = crate::route::hybrid::active_step_for_session(input.conversation_id).is_some()
+        let ask_kind =
+            crate::route::ask::read(user_text, &crate::route::ask::AskContext::default()).kind;
+        let is_coding_step = crate::route::hybrid::active_step_for_session(input.conversation_id)
+            .is_some()
             || matches!(
                 ask_kind,
                 crate::route::ask::AskKind::CodeSmall
@@ -880,8 +964,7 @@ pub(super) fn stream_and_decode_step(
                 || matches!(
                     ask_kind,
                     crate::route::ask::AskKind::Plan | crate::route::ask::AskKind::Design
-                )
-            {
+                ) {
                 crate::route::coding_tokens::CodingRole::Planner
             } else {
                 crate::route::coding_tokens::CodingRole::Executor
@@ -1098,7 +1181,12 @@ pub(super) fn stream_and_decode_step(
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
                         state.coding_tokens.tracker.note_retry();
-                        drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
+                        drop_failed_draft(
+                            history,
+                            on_event,
+                            &last_assistant,
+                            &mut state.overlap_prior,
+                        );
                         if strikes::counts(state) && state.strikes.note_edit_miss(&why) {
                             let stuck = strikes::EDITS;
                             strikes::hand_off(input, history, modified_paths, stuck, state);
@@ -1153,8 +1241,7 @@ pub(super) fn stream_and_decode_step(
         } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
             last_assistant = visible_parts.answer;
         } else {
-            last_assistant =
-                nyx_core::collapse_exact_repeat_with(&raw, state.keep_repeat);
+            last_assistant = nyx_core::collapse_exact_repeat_with(&raw, state.keep_repeat);
         }
     } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
         last_assistant = visible_parts.answer;
@@ -1231,5 +1318,236 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         assert!(!resume_wait(1, &short, &cancel));
+    }
+
+    struct CountingCloudClient(std::sync::atomic::AtomicUsize);
+
+    impl crate::ModelClient for CountingCloudClient {
+        fn stream(
+            &self,
+            _req: &crate::ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ClientError::Protocol("cloud must not be called".into()))
+        }
+    }
+
+    fn spawn_watchdog_sse_server(
+        hang_count: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let first_disconnected = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let reqs_c = Arc::clone(&requests);
+        let disc_c = Arc::clone(&first_disconnected);
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = crate::route::local_sidecar::fake_server::read_http_request(&mut stream)
+                    .unwrap_or_default();
+                if !req.contains("chat/completions") {
+                    let body = r#"{"default_generation_settings":{"n_ctx":8192}}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.flush();
+                    continue;
+                }
+                let n = reqs_c.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+                if n < hang_count {
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+                    );
+                    let _ = stream.flush();
+                    let start = Instant::now();
+                    let mut i = 0usize;
+                    while start.elapsed() < Duration::from_secs(3) && !stop_c.load(Ordering::SeqCst)
+                    {
+                        std::thread::sleep(Duration::from_millis(40));
+                        let frame = if i.is_multiple_of(2) {
+                            ": keep-alive\n\n"
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{}}]}\n\n"
+                        };
+                        i += 1;
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            if n == 0 {
+                                disc_c.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"Fixed after retry.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (base, requests, first_disconnected, stop, handle)
+    }
+
+    struct NeverHalt;
+    impl crate::HaltCheck for NeverHalt {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    fn run_local_turn_with_server(
+        name: &str,
+        base: &str,
+    ) -> (super::super::LoopOut, Vec<LoopEvent>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir =
+            std::env::temp_dir().join(format!("nyx-wd-stream-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _config = crate::perm::ConfigGuard::set(&dir);
+        let rt = crate::route::local_http::HttpLocalRuntime::new(base, "t");
+        let _on = crate::route::local::ForceOn::with(Some(Arc::new(rt)));
+        let cloud = CountingCloudClient(AtomicUsize::new(0));
+        let (cancel, steer) = (CancelToken::new(), crate::SteerQueue::new());
+        let input = LoopIn {
+            client: &cloud,
+            workspace: &dir,
+            model: "local:qwen3-coder-30b-a3b",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: name,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: crate::gate::Gate::phase_readonly(),
+            desktop: None,
+            permits: &crate::gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = Vec::new();
+        let mut events = Vec::new();
+        let out = super::super::run_loop(&input, &mut history, "say hi", None, &mut |ev| {
+            events.push(ev);
+        });
+        let cloud_calls = cloud.0.load(Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, events, cloud_calls)
+    }
+
+    #[test]
+    fn watchdog_resumable_and_plain_error_leave_other_errors_unchanged() {
+        let wd_err = ClientError::Protocol(crate::route::local_http::LOCAL_NO_PROGRESS_ERR.into());
+        assert!(resumable(&wd_err));
+        assert_eq!(final_error(&wd_err), LOCAL_NO_PROGRESS_STOP);
+
+        let idle = ClientError::IdleTimeout;
+        assert!(resumable(&idle));
+        assert_eq!(final_error(&idle), idle.to_string());
+        assert_eq!(MAX_RESUMES, 2);
+    }
+
+    /// AC-1 + AC-6: after one hung local call trips the watchdog, the loop
+    /// retries once locally on the same model and finishes normally with zero
+    /// cloud calls.
+    #[test]
+    fn local_watchdog_retries_once_locally_and_succeeds_without_cloud() {
+        use std::sync::atomic::Ordering;
+
+        let _wd = crate::route::local_http::WatchdogTestGuard::fixed(
+            Duration::from_millis(200),
+            Duration::from_millis(220),
+        );
+        let (base, requests, first_disconnected, stop, server) = spawn_watchdog_sse_server(1);
+        let (out, events, cloud_calls) = run_local_turn_with_server("wd-retry-ok", &base);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(cloud_calls, 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(
+            first_disconnected.load(Ordering::SeqCst),
+            "first hung request should be cancelled/disconnected"
+        );
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                LoopEvent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shown.contains("Fixed after retry."),
+            "unexpected reply: {shown:?}"
+        );
+    }
+
+    /// AC-7: when the local retry also trips the watchdog, stop immediately
+    /// with the plain report and make no third request and no cloud call.
+    #[test]
+    fn local_watchdog_stops_with_plain_report_after_second_trip() {
+        use std::sync::atomic::Ordering;
+
+        let _wd = crate::route::local_http::WatchdogTestGuard::fixed(
+            Duration::from_millis(200),
+            Duration::from_millis(220),
+        );
+        let (base, requests, first_disconnected, stop, server) = spawn_watchdog_sse_server(5);
+        let (out, _events, cloud_calls) = run_local_turn_with_server("wd-retry-fail", &base);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+
+        assert_eq!(out.stop, StopReason::Error(LOCAL_NO_PROGRESS_STOP.into()));
+        assert_eq!(cloud_calls, 0);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "must make exactly 1 initial call + 1 local retry"
+        );
+        assert!(first_disconnected.load(Ordering::SeqCst));
     }
 }
