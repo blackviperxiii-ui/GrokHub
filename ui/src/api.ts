@@ -5193,6 +5193,29 @@ export function forgetLearnedPatterns(): Promise<LearnedView> {
   return invoke<LearnedView>("forget_learned_patterns");
 }
 
+/** Local playbook mismatch review (developer diagnostic; no prompt text). */
+export interface PlaybookMismatchRow {
+  playbookName: string;
+  playbookIdHash: string;
+  intent: string;
+  injected: number;
+  completed: number;
+  abandonedOrCorrected: number;
+  mismatchRate: number;
+}
+
+export interface PlaybookMismatchSummary {
+  rows: PlaybookMismatchRow[];
+  total: number;
+  hasMore: boolean;
+}
+
+export function playbookMismatchSummary(limit?: number): Promise<PlaybookMismatchSummary> {
+  return invoke<PlaybookMismatchSummary>("playbook_mismatch_summary", {
+    limit: limit ?? null,
+  });
+}
+
 /** Settings → Pulse → Interests (src-tauri/src/interests.rs). */
 export interface InterestTopic {
   topic: string;

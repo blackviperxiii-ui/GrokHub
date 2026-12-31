@@ -51,6 +51,7 @@ pub mod chat_state;
 pub mod chat_view;
 pub mod chatgpt_siwc;
 pub mod chip_health;
+pub mod chip_ope;
 pub mod chip_rank;
 #[cfg(test)]
 mod chip_replay_tests;
