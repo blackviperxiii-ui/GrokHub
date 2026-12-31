@@ -4927,6 +4927,29 @@ fn start_scheduler(app: &tauri::App) {
 /// answered through `answer_inbox`, like the inbox row. A webhook a saved
 /// routine listens for runs that routine instead ([`routine_runs`]).
 #[cfg(desktop)]
+fn run_channel_inbox_message(dir: &Path, prompt: &str, session: &str) -> Result<String, String> {
+    let (client, model, workspace, _) = scheduled_route(dir)?;
+    let _config = nyx_agent::perm::ConfigGuard::set(dir);
+    let done = unattended::run(unattended::Job {
+        client,
+        model,
+        workspace,
+        session_id: session.to_string(),
+        prompt: prompt.to_string(),
+        // Fixed, so text in a message can't name the tool set.
+        tools_from: Some(String::new()),
+        gate: unattended::RunGate::BACKGROUND,
+        cancel: nyx_agent::CancelToken::new(),
+        resume: false,
+    });
+    if done.error.is_empty() {
+        Ok(done.text)
+    } else {
+        Err(done.error)
+    }
+}
+
+#[cfg(desktop)]
 fn start_channel_inbox(app: AppHandle) {
     let config_dir = app.state::<ShellState>().config_dir.clone();
     channel_inbox::recover(&config_dir, nyx_core::now_ms());
@@ -4995,27 +5018,7 @@ fn start_channel_inbox(app: AppHandle) {
                         Ok(fired.result.text)
                     })
                 },
-                &mut |prompt, session| {
-                    let (client, model, workspace, _) = scheduled_route(dir)?;
-                    let _config = nyx_agent::perm::ConfigGuard::set(dir);
-                    let done = unattended::run(unattended::Job {
-                        client,
-                        model,
-                        workspace,
-                        session_id: session.to_string(),
-                        prompt: prompt.to_string(),
-                        // Fixed, so text in a message can't name the tool set.
-                        tools_from: Some(String::new()),
-                        gate: unattended::RunGate::BACKGROUND,
-                        cancel: nyx_agent::CancelToken::new(),
-                        resume: false,
-                    });
-                    if done.error.is_empty() {
-                        Ok(done.text)
-                    } else {
-                        Err(done.error)
-                    }
-                },
+                &mut |prompt, session| run_channel_inbox_message(dir, prompt, session),
                 &mut |to, text| channels::send_answer(dir, &store, to, text),
             );
         }
@@ -9155,5 +9158,686 @@ mod scheduled_run_alert_body_tests {
             scheduled_run_alert_body(&result("Disk is 91% full.", "", "end_turn")),
             "Disk is 91% full."
         );
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod channel_local_only_run_tests {
+    use super::{channel_inbox, model_client, run_channel_inbox_message, unattended};
+    use nyx_core::msg_channels::{self, ChannelKind, Forwarded};
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(unix)]
+    const LOCAL_ANSWER: &str = "Local model answer: build is green.";
+
+    struct TestEnv {
+        dir: PathBuf,
+        ws: PathBuf,
+        _config: nyx_agent::perm::ConfigGuard,
+        _files_root: nyx_core::test_support::files_root::Pin,
+    }
+
+    impl TestEnv {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "nyx-channel-local-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let files_root = dir.join("files");
+            let ws = dir.join("ws");
+            std::fs::create_dir_all(&files_root).expect("create temp files root");
+            std::fs::create_dir_all(&ws).expect("create temp workspace dir");
+            crate::settings::save(
+                &dir,
+                &crate::settings::ShellSettings {
+                    workspace: ws.to_string_lossy().into_owned(),
+                    ..crate::settings::ShellSettings::default()
+                },
+            )
+            .expect("save settings");
+            nyx_agent::route::local_sidecar::stop_global();
+            nyx_agent::route::local_sidecar::clear_paths_cache();
+            nyx_agent::route::local::clear_start_error();
+            nyx_agent::route::local::set_enabled(false);
+            let config = nyx_agent::perm::ConfigGuard::set(&dir);
+            let files_pin = nyx_core::test_support::files_root::pin_files_root(&files_root);
+            Self {
+                dir,
+                ws,
+                _config: config,
+                _files_root: files_pin,
+            }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            nyx_agent::route::local_sidecar::stop_global();
+            nyx_agent::route::local_sidecar::clear_paths_cache();
+            nyx_agent::route::local::clear_start_error();
+            nyx_agent::route::local::set_enabled(false);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn tiny_gguf_bytes() -> Vec<u8> {
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&("general.architecture".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"general.architecture");
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+        gguf.extend_from_slice(b"llama");
+        gguf
+    }
+
+    #[cfg(unix)]
+    fn setup_fake_local_ai(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = dir.join("bin");
+        let models_dir = dir.join("models");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+        let log_path = dir.join("fake_local_requests.jsonl");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import argparse
+import http.server
+import json
+import os
+import sys
+
+if "--version" in sys.argv:
+    print("version: 12963 (fake000)")
+    sys.exit(0)
+if "--help" in sys.argv:
+    print("usage: llama-server --host HOST --port PORT -m MODEL")
+    sys.exit(0)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, default=0)
+args, _ = parser.parse_known_args()
+
+API_KEY = os.environ.get("LLAMA_API_KEY", "")
+LOG_PATH = {log_path:?}
+ANSWER = {answer:?}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        pass
+
+    def _auth_ok(self):
+        return self.headers.get("Authorization", "") == f"Bearer {{API_KEY}}"
+
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            body = json.dumps({{"status": "ok"}}).encode()
+            self.send_response(200 if self._auth_ok() else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/props"):
+            body = json.dumps({{"default_generation_settings": {{"n_ctx": 8192}}, "total_slots": 1}}).encode()
+            self.send_response(200 if self._auth_ok() else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        if not self.path.startswith("/v1/chat/completions"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        if not self._auth_ok():
+            self.send_response(401)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{{}}"
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"method": "POST", "path": self.path, "body": payload}}) + "\n")
+            f.flush()
+        if payload.get("stream"):
+            chunk = {{
+                "id": "chatcmpl-fake-local",
+                "object": "chat.completion.chunk",
+                "choices": [{{"index": 0, "delta": {{"role": "assistant", "content": ANSWER}}, "finish_reason": None}}],
+            }}
+            done = {{
+                "id": "chatcmpl-fake-local",
+                "object": "chat.completion.chunk",
+                "choices": [{{"index": 0, "delta": {{}}, "finish_reason": "stop"}}],
+                "usage": {{"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17}},
+            }}
+            body = (
+                f"data: {{json.dumps(chunk)}}\n\n"
+                f"data: {{json.dumps(done)}}\n\n"
+                "data: [DONE]\n\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = json.dumps({{
+                "id": "chatcmpl-fake-local",
+                "object": "chat.completion",
+                "choices": [{{"index": 0, "message": {{"role": "assistant", "content": ANSWER}}, "finish_reason": "stop"}}],
+                "usage": {{"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17}},
+            }}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+server = http.server.HTTPServer((args.host, args.port), Handler)
+server.serve_forever()
+"#,
+            log_path = log_path.display().to_string(),
+            answer = LOCAL_ANSWER,
+        );
+        let binary = bin_dir.join("llama-server");
+        std::fs::write(&binary, script).expect("write fake llama-server");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake llama-server");
+        std::fs::write(models_dir.join("test-local.gguf"), tiny_gguf_bytes())
+            .expect("write minimal gguf");
+        std::fs::write(dir.join("app.json"), r#"{"localModel":true}"#).expect("write app.json");
+        nyx_agent::route::local_sidecar::clear_paths_cache();
+        nyx_agent::route::host::sync(dir);
+        log_path
+    }
+
+    #[cfg(unix)]
+    struct SpyCloudClient {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[cfg(unix)]
+    impl nyx_agent::ModelClient for SpyCloudClient {
+        fn stream(
+            &self,
+            _req: &nyx_agent::ResponsesRequest,
+            _cancel: &nyx_agent::CancelToken,
+            _sink: &mut dyn FnMut(nyx_agent::StreamEvent),
+        ) -> Result<nyx_agent::TurnOutput, nyx_agent::ClientError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(nyx_agent::ClientError::Auth {
+                status: 401,
+                message: "no key".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_no_key_registry(dir: &Path) {
+        use nyx_core::model_registry::{
+            store, Credential, Listing, ModelMeta, Prices, Registry, SourceKind,
+        };
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::None;
+        let grok = ModelMeta {
+            id: "grok-4.7".into(),
+            context_length: Some(128_000),
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            tool_calling: Some(true),
+            prices: Prices {
+                prompt: Some(1),
+                cached: Some(1),
+                completion: Some(1),
+                ..Prices::default()
+            },
+            ..ModelMeta::default()
+        };
+        let local_listing = Listing::new(
+            SourceKind::Local,
+            nyx_agent::route::local::TIERS
+                .iter()
+                .map(|t| nyx_agent::route::local::tier_meta(t))
+                .collect(),
+        );
+        reg.apply_refresh(
+            &[Listing::new(SourceKind::XaiApi, vec![grok]), local_listing],
+            &[],
+            1,
+        );
+        store::save_registry(dir, &reg).expect("save registry");
+    }
+
+    #[cfg(unix)]
+    fn read_requests(log_path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    #[test]
+    fn channel_inbox_no_model_available_records_problem_without_cloud() {
+        let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::new("no-model");
+        let _offline = nyx_core::offline::force_for_thread(true);
+        nyx_agent::route::host::sync(&env.dir);
+
+        assert!(
+            model_client().is_err(),
+            "expected no cloud sign-in or key in test environment"
+        );
+        assert!(
+            !nyx_agent::route::local::available(),
+            "expected no local model available"
+        );
+
+        msg_channels::queue_message(
+            &env.dir,
+            &Forwarded {
+                channel: ChannelKind::Telegram,
+                sender: "777",
+                label: "user",
+                reply_to: "5001",
+                text: "is the build green?",
+            },
+            1_000,
+        )
+        .expect("queue telegram message");
+
+        let mut sent = Vec::new();
+        let handled = channel_inbox::drain_with(
+            &env.dir,
+            &mut |_, _| None,
+            &mut |_, _| None,
+            &mut |prompt, session| run_channel_inbox_message(&env.dir, prompt, session),
+            &mut |to, text| {
+                sent.push((to.clone(), text.to_string()));
+                Ok(())
+            },
+        );
+        assert_eq!(handled, 1);
+        assert!(sent.is_empty(), "nothing should be sent back: {sent:?}");
+        let done = channel_inbox::recent(&env.dir, 10);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["answer"], "");
+        let problem = done[0]["problem"]
+            .as_str()
+            .expect("problem must be a plain string");
+        assert!(!problem.trim().is_empty(), "problem must not be empty");
+        assert!(
+            !env.dir.join("egress.jsonl").exists(),
+            "no cloud egress should be logged"
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_channel_local_only(tag: &str, channel: ChannelKind, sender: &str, reply_to: &str) {
+        let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::new(tag);
+        let log_path = setup_fake_local_ai(&env.dir);
+
+        assert!(
+            model_client().is_err(),
+            "expected no cloud sign-in or key in test environment"
+        );
+        assert!(
+            nyx_agent::route::local::available(),
+            "expected fake Local AI to be available"
+        );
+
+        let decide_probe = |label: &str| {
+            let call = nyx_agent::route::live::RouteCall {
+                provider: nyx_agent::route::PROVIDER_XAI,
+                class: "background:unattended",
+                model: "grok-4.7",
+                session: "channel-probe",
+                text: "is the build green?",
+                providers: true,
+                ..nyx_agent::route::live::RouteCall::default()
+            };
+            let d = nyx_agent::route::live::decide(&env.dir, &call, nyx_core::now_ms());
+            eprintln!(
+                "DECIDE[{tag}/{label}]: on_device={} provider={} model={} no_route={} rules={:?}",
+                d.on_device(),
+                d.route.provider,
+                d.route.model,
+                d.route.no_route,
+                d.route.rule_ids
+            );
+            d
+        };
+
+        let empty_dec = decide_probe("empty-registry");
+        write_no_key_registry(&env.dir);
+        let pop_dec = decide_probe("populated-no-key-registry");
+
+        // Probe unattended::run with a spy cloud client (offline OFF; zero real network).
+        let cloud_calls = Arc::new(AtomicUsize::new(0));
+        let spy = Arc::new(SpyCloudClient {
+            calls: Arc::clone(&cloud_calls),
+        });
+        let spy_done = unattended::run(unattended::Job {
+            client: spy,
+            model: "grok-4.7".into(),
+            workspace: env.ws.clone(),
+            session_id: format!("channel-spy-{tag}"),
+            prompt: "is the build green?".into(),
+            tools_from: Some(String::new()),
+            gate: unattended::RunGate::BACKGROUND,
+            cancel: nyx_agent::CancelToken::new(),
+            resume: false,
+        });
+        let spy_local_reqs = read_requests(&log_path);
+        eprintln!(
+            "SPY[{tag}]: cloud_calls={} local_reqs={} text={:?} error={:?} stop={:?} start_failure={:?} no_runtime_msg={:?} server_log={:?}",
+            cloud_calls.load(Ordering::SeqCst),
+            spy_local_reqs.len(),
+            spy_done.text,
+            spy_done.error,
+            spy_done.stop_reason,
+            nyx_agent::route::local::start_failure(),
+            nyx_agent::route::local::no_runtime_msg(),
+            nyx_agent::route::local_sidecar::latest_server_log(&env.dir),
+        );
+
+        // Clear request log before driving the real production channel inbox path under offline guard.
+        let _ = std::fs::remove_file(&log_path);
+        msg_channels::queue_message(
+            &env.dir,
+            &Forwarded {
+                channel,
+                sender,
+                label: "user",
+                reply_to,
+                text: "is the build green?",
+            },
+            1_000,
+        )
+        .expect("queue channel message");
+
+        let mut sent = Vec::new();
+        let offline_guard = nyx_core::offline::force_for_thread(true);
+        let handled = channel_inbox::drain_with(
+            &env.dir,
+            &mut |_, _| None,
+            &mut |_, _| None,
+            &mut |prompt, session| run_channel_inbox_message(&env.dir, prompt, session),
+            &mut |to, text| {
+                sent.push((to.clone(), text.to_string()));
+                Ok(())
+            },
+        );
+        drop(offline_guard);
+
+        let done = channel_inbox::recent(&env.dir, 10);
+        let local_reqs = read_requests(&log_path);
+        let egress_exists = env.dir.join("egress.jsonl").exists();
+        eprintln!(
+            "INBOX_OFFLINE[{tag}]: handled={} local_reqs={} sent={:?} done={:?} egress_exists={}",
+            handled,
+            local_reqs.len(),
+            sent,
+            done,
+            egress_exists
+        );
+
+        assert!(
+            empty_dec.on_device() && pop_dec.on_device(),
+            "router did not choose local directly for background:unattended: empty=(on_device={}, provider={}, model={}, rules={:?}), populated=(on_device={}, provider={}, model={}, rules={:?})",
+            empty_dec.on_device(),
+            empty_dec.route.provider,
+            empty_dec.route.model,
+            empty_dec.route.rule_ids,
+            pop_dec.on_device(),
+            pop_dec.route.provider,
+            pop_dec.route.model,
+            pop_dec.route.rule_ids,
+        );
+        assert_eq!(
+            cloud_calls.load(Ordering::SeqCst),
+            0,
+            "cloud client must not be called before local model"
+        );
+        assert_eq!(handled, 1);
+        assert!(
+            !local_reqs.is_empty(),
+            "fake local server received no requests"
+        );
+        assert_eq!(
+            sent,
+            vec![(
+                channel_inbox::ReplyTo {
+                    channel,
+                    sender: sender.into(),
+                    to: reply_to.into(),
+                },
+                LOCAL_ANSWER.to_string(),
+            )]
+        );
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["answer"], LOCAL_ANSWER);
+        assert_eq!(done[0]["problem"], Value::Null);
+        assert!(!egress_exists, "no cloud egress should be logged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn channel_inbox_local_only_routing_gap_reproducer() {
+        let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::new("gap-repro");
+        let log_path = setup_fake_local_ai(&env.dir);
+
+        assert!(
+            model_client().is_err(),
+            "expected no cloud sign-in or key in test environment"
+        );
+        assert!(
+            nyx_agent::route::local::available(),
+            "expected fake Local AI to be available"
+        );
+        assert!(
+            super::scheduled_route(&env.dir).is_ok(),
+            "scheduled_route should succeed via chat_client's local fallback"
+        );
+
+        let decide_probe = |label: &str| {
+            let call = nyx_agent::route::live::RouteCall {
+                provider: nyx_agent::route::PROVIDER_XAI,
+                class: "background:unattended",
+                model: "grok-4.7",
+                session: "channel-gap-probe",
+                text: "is the build green?",
+                providers: true,
+                ..nyx_agent::route::live::RouteCall::default()
+            };
+            let d = nyx_agent::route::live::decide(&env.dir, &call, nyx_core::now_ms());
+            eprintln!(
+                "GAP_DECIDE[{label}]: on_device={} provider={} model={} no_route={} rules={:?}",
+                d.on_device(),
+                d.route.provider,
+                d.route.model,
+                d.route.no_route,
+                d.route.rule_ids
+            );
+            d
+        };
+
+        // Bug 1: background:unattended is not in LOCAL_CLASSES / OFFLINE_CLASSES / CLASS_TABLE,
+        // so live::decide sends Attempt 0 to xai (empty bearer) instead of local.
+        let empty_dec = decide_probe("empty-registry");
+        assert!(!empty_dec.on_device());
+        assert_eq!(empty_dec.route.provider, nyx_agent::route::PROVIDER_XAI);
+        assert_eq!(empty_dec.route.model, "grok-4.7");
+        assert!(!empty_dec.route.no_route);
+
+        write_no_key_registry(&env.dir);
+        let pop_dec = decide_probe("populated-no-key-registry");
+        assert!(!pop_dec.on_device());
+        assert_eq!(pop_dec.route.provider, nyx_agent::route::PROVIDER_XAI);
+        assert_eq!(pop_dec.route.model, "grok-4.7");
+        assert!(!pop_dec.route.no_route);
+
+        // Bugs 1 & 4: with the sidecar cold, Attempt 0 hits the cloud client and Attempt 1
+        // failover refuses to cold-start the sidecar for Need::Background.
+        let cold_cloud_calls = Arc::new(AtomicUsize::new(0));
+        let cold_spy = Arc::new(SpyCloudClient {
+            calls: Arc::clone(&cold_cloud_calls),
+        });
+        let cold_done = unattended::run(unattended::Job {
+            client: cold_spy,
+            model: "grok-4.7".into(),
+            workspace: env.ws.clone(),
+            session_id: "channel-gap-cold".into(),
+            prompt: "is the build green?".into(),
+            tools_from: Some(String::new()),
+            gate: unattended::RunGate::BACKGROUND,
+            cancel: nyx_agent::CancelToken::new(),
+            resume: false,
+        });
+        let cold_local_reqs = read_requests(&log_path);
+        eprintln!(
+            "GAP_COLD: cloud_calls={} local_reqs={} error={:?} stop={:?}",
+            cold_cloud_calls.load(Ordering::SeqCst),
+            cold_local_reqs.len(),
+            cold_done.error,
+            cold_done.stop_reason
+        );
+        assert_eq!(cold_cloud_calls.load(Ordering::SeqCst), 1);
+        assert!(cold_local_reqs.is_empty());
+        assert!(
+            cold_done
+                .error
+                .contains("the local server isn't running yet"),
+            "unexpected cold error: {}",
+            cold_done.error
+        );
+
+        // Bug 3: even once the fake loopback llama-server is warmed explicitly, Attempt 0 still
+        // hits the cloud client and Attempt 1 failover hits local::serve() -> classify() JSON
+        // path instead of chat completion.
+        nyx_agent::route::local_sidecar::ensure_global(&env.dir)
+            .expect("fake llama-server must boot");
+        let _ = std::fs::remove_file(&log_path);
+        let warm_cloud_calls = Arc::new(AtomicUsize::new(0));
+        let warm_spy = Arc::new(SpyCloudClient {
+            calls: Arc::clone(&warm_cloud_calls),
+        });
+        let warm_done = unattended::run(unattended::Job {
+            client: warm_spy,
+            model: "grok-4.7".into(),
+            workspace: env.ws.clone(),
+            session_id: "channel-gap-warm".into(),
+            prompt: "is the build green?".into(),
+            tools_from: Some(String::new()),
+            gate: unattended::RunGate::BACKGROUND,
+            cancel: nyx_agent::CancelToken::new(),
+            resume: false,
+        });
+        let warm_local_reqs = read_requests(&log_path);
+        eprintln!(
+            "GAP_WARM: cloud_calls={} local_reqs={} text={:?} error={:?} stop={:?} first_req={:?}",
+            warm_cloud_calls.load(Ordering::SeqCst),
+            warm_local_reqs.len(),
+            warm_done.text,
+            warm_done.error,
+            warm_done.stop_reason,
+            warm_local_reqs.first()
+        );
+        assert_eq!(warm_cloud_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !warm_local_reqs.is_empty(),
+            "warmed fake llama-server should receive the Attempt 1 failover request"
+        );
+        let first_body_str = warm_local_reqs[0]["body"].to_string();
+        assert!(
+            first_body_str.contains("routine")
+                && first_body_str.contains("needs_attention")
+                && first_body_str.contains("sensitive"),
+            "expected classify() JSON prompt on background:unattended local failover, got: {first_body_str}"
+        );
+
+        // Bug 2: under offline-only mode, Router::choose refuses with offline:switch before
+        // touching the local model at all.
+        nyx_agent::route::local_sidecar::stop_global();
+        let _ = std::fs::remove_file(&log_path);
+        msg_channels::queue_message(
+            &env.dir,
+            &Forwarded {
+                channel: ChannelKind::Telegram,
+                sender: "777",
+                label: "user",
+                reply_to: "5001",
+                text: "is the build green?",
+            },
+            1_000,
+        )
+        .expect("queue telegram message");
+        let mut sent = Vec::new();
+        let offline_guard = nyx_core::offline::force_for_thread(true);
+        let handled = channel_inbox::drain_with(
+            &env.dir,
+            &mut |_, _| None,
+            &mut |_, _| None,
+            &mut |prompt, session| run_channel_inbox_message(&env.dir, prompt, session),
+            &mut |to, text| {
+                sent.push((to.clone(), text.to_string()));
+                Ok(())
+            },
+        );
+        drop(offline_guard);
+        let done = channel_inbox::recent(&env.dir, 10);
+        let offline_local_reqs = read_requests(&log_path);
+        let egress_exists = env.dir.join("egress.jsonl").exists();
+        eprintln!(
+            "GAP_OFFLINE: handled={} local_reqs={} sent={:?} done={:?} egress_exists={}",
+            handled,
+            offline_local_reqs.len(),
+            sent,
+            done,
+            egress_exists
+        );
+        assert_eq!(handled, 1);
+        assert!(sent.is_empty());
+        assert!(offline_local_reqs.is_empty());
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["answer"], "");
+        let problem = done[0]["problem"]
+            .as_str()
+            .expect("problem must be recorded when offline");
+        assert!(!problem.trim().is_empty());
+        assert!(!egress_exists, "no cloud egress should be logged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "production routing gap (Fix #5): background:unattended is not routed to local without cloud credentials; see PR report"]
+    fn channel_inbox_run_answered_by_local_model_without_cloud_key() {
+        check_channel_local_only("telegram", ChannelKind::Telegram, "777", "5001");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "production routing gap (Fix #5): background:unattended is not routed to local without cloud credentials; see PR report"]
+    fn channel_inbox_discord_run_answered_by_local_model_without_cloud_key() {
+        check_channel_local_only("discord", ChannelKind::Discord, "42", "900");
     }
 }

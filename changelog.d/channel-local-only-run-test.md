@@ -1,0 +1,1 @@
+- Channels: extract the channel inbox run helper and add local-only channel inbox tests covering missing credentials and documenting the local-only unattended routing gap.
