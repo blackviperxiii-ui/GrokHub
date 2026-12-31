@@ -1,0 +1,1 @@
+- Quick Chips: gate anticipation, reply trailers, and other-thread chips through the shared text quality / sensitivity checks, and reject composer ghost suggestions that only repeat the draft's trailing clause.
