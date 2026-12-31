@@ -416,74 +416,9 @@ pub fn take_under_bar(conversation_id: &str) -> bool {
 }
 
 /// Under this many tokens a second a reply reads slower than most people
-/// read, and the picker rates the model Slow.
+/// read, and the picker rates the model Slow. Kept for health logging and
+/// Settings — never shown as a Chat warning.
 pub const SLOW_TOK_S: f64 = 5.0;
-
-/// The model the slow hint was last said for, so a chat sees it once per
-/// loaded model and not under every reply.
-static SLOW_SAID: Mutex<Option<String>> = Mutex::new(None);
-
-/// The plain line for a model answering at `tok_s`. `split` names what to
-/// try instead when part of a dense model runs on the CPU.
-pub fn slow_line(tok_s: f64, split: Option<&str>) -> String {
-    match split {
-        None => format!(
-            "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
-        ),
-        Some(smaller) => format!(
-            "This computer's model is answering slowly, about {tok_s:.1} tokens a second, because part of it runs on the CPU. {smaller} that fits the GPU will feel much quicker. Your pick stays until you change it in Settings."
-        ),
-    }
-}
-
-/// [`slow_line`] when `model`'s reply ran under [`SLOW_TOK_S`] and `said`
-/// doesn't already hold `model`; it then holds it.
-fn slow_hint(
-    said: &mut Option<String>,
-    model: &str,
-    tok_s: Option<f64>,
-    split: Option<&str>,
-) -> Option<String> {
-    let t = tok_s.filter(|t| *t > 0.0 && *t < SLOW_TOK_S)?;
-    if said.as_deref() == Some(model) {
-        return None;
-    }
-    *said = Some(model.to_string());
-    Some(slow_line(t, split))
-}
-
-/// The model the no-room line was last said for, like [`SLOW_SAID`].
-static NO_ROOM_SAID: Mutex<Option<String>> = Mutex::new(None);
-
-/// The line for a drafter left off `model`'s launch for want of memory, once
-/// per loaded model (`said` holds the last one).
-fn no_room_hint(
-    said: &mut Option<String>,
-    model: &str,
-    status: Option<&(String, Decision)>,
-) -> Option<String> {
-    let (drafter, Decision::Off(local_spec::DRAFT_NO_ROOM)) = status? else {
-        return None;
-    };
-    if said.as_deref() == Some(model) {
-        return None;
-    }
-    *said = Some(model.to_string());
-    Some(format!(
-        "{drafter} was left off: there isn't enough free memory for it beside {model}, so replies run at the model's own speed."
-    ))
-}
-
-/// What to try instead of a dense model split with the CPU: the next smaller
-/// catalog model, else a smaller quant of the added file.
-fn smaller_than(model: Option<&local_setup::LocalModel>) -> String {
-    model
-        .and_then(|m| super::local_autoconfig::next_smaller(m.id))
-        .map_or_else(
-            || "A smaller quant of this model".to_string(),
-            |m| format!("A smaller model such as {}", m.name),
-        )
-}
 
 pub fn take_warning(conversation_id: &str) -> Option<String> {
     WARN_LINE.lock().ok()?.remove(conversation_id)
@@ -529,26 +464,8 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
-    let split = l
-        .launch
-        .as_ref()
-        .is_some_and(super::local_autoconfig::dense_split)
-        .then(|| smaller_than(catalog));
-    let slow = SLOW_SAID.lock().ok().and_then(|mut said| {
-        slow_hint(
-            &mut said,
-            &name,
-            local_spec::reply_stats().0,
-            split.as_deref(),
-        )
-    });
-    let no_room = NO_ROOM_SAID
-        .lock()
-        .ok()
-        .and_then(|mut said| no_room_hint(&mut said, &name, status.as_ref()));
-    if let (Some(line), Ok(mut warns)) = (slow.or(no_room), WARN_LINE.lock()) {
-        warns.entry(conversation_id.to_string()).or_insert(line);
-    }
+    // Slow-model and drafter no-room advisories stay in the health log /
+    // Settings Slow rating — never WARN_LINE / Chat.
     if let Ok(mut kinds) = LAST_KIND.lock() {
         match super::local_task::current_kind() {
             Some(kind) => kinds.insert(conversation_id.to_string(), kind),
@@ -697,21 +614,6 @@ pub fn must_stay_here(conversation_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_draft_model_without_room_is_said_once_per_model() {
-        let status = |why| ("X draft model".to_string(), Decision::Off(why));
-        let no_room = status(local_spec::DRAFT_NO_ROOM);
-        let mut said = None;
-        assert_eq!(
-            no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)).as_deref(),
-            Some("X draft model was left off: there isn't enough free memory for it beside Gemma 4 E4B, so replies run at the model's own speed.")
-        );
-        assert_eq!(no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)), None);
-        assert!(no_room_hint(&mut said, "Gemma 4 E2B", Some(&no_room)).is_some());
-        let tools = status(local_spec::TOOLS_OFF);
-        assert_eq!(no_room_hint(&mut None, "Gemma 4 E4B", Some(&tools)), None);
-    }
-
     #[test]
     fn routing_reason_and_chat_line_explain_why_local_was_used() {
         assert_eq!(
@@ -1210,48 +1112,78 @@ mod tests {
         assert!(runs_here("voice-c2"));
     }
 
+    /// On-device server with `model` loaded until dropped.
+    struct Planted;
+    impl Planted {
+        fn set(model_id: &str) -> Self {
+            let file = nyx_core::local_setup::model_by_id(model_id)
+                .expect("in the catalog")
+                .file;
+            local_sidecar::plant_model_for_test(&std::path::Path::new("/home/user/models").join(file));
+            Self
+        }
+    }
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            local_sidecar::stop_global();
+            local_spec::forget_running();
+        }
+    }
+
     #[test]
     fn a_slow_reply_says_so_once_per_model() {
-        let mut said = None;
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None, None), None);
-        assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0), None),
-            None
+        // Was: Chat got a once-per-model slow advisory. Now: none.
+        let id = "slow-once-per-model";
+        let _planted = Planted::set("gemma-4-e4b-it-abliterated-q4_k");
+        local_spec::plant_reply_for_test(Some(3.2), None);
+        note_reply(id, None);
+        assert!(
+            take_line(id).is_some(),
+            "badge still lands for the local reply"
         );
         assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3), None),
-            None
+            take_warning(id),
+            None,
+            "slow reply must not fill Chat WARN_LINE"
         );
-        assert_eq!(said, None, "a fast reply says nothing and keeps nothing");
-        assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2), None).as_deref(),
-            Some("This computer's model is answering slowly, about 3.2 tokens a second. A smaller model in Settings will feel quicker.")
-        );
-        assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0), None),
-            None
-        );
-        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9), None).is_some());
-        assert_eq!(said.as_deref(), Some("Qwen3 8B"));
+        forget_line(id);
     }
 
     #[test]
     fn a_slow_split_names_the_cpu_and_a_smaller_model_once() {
-        let mut said = None;
-        let split = super::smaller_than(None);
+        // Was: Chat named the CPU split and a smaller model. Now: none.
+        let id = "slow-split-once";
+        let _planted = Planted::set("gemma-4-e4b-it-abliterated-q4_k");
+        local_spec::plant_reply_for_test(Some(2.4), None);
+        note_reply(id, None);
         assert_eq!(
-            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)).as_deref(),
-            Some("This computer's model is answering slowly, about 2.4 tokens a second, because part of it runs on the CPU. A smaller quant of this model that fits the GPU will feel much quicker. Your pick stays until you change it in Settings.")
+            take_warning(id),
+            None,
+            "CPU-split slow advisory must not fill Chat WARN_LINE"
         );
+        forget_line(id);
+    }
+
+    #[test]
+    fn a_reply_under_slow_tok_s_leaves_take_warning_empty() {
+        let id = "under-slow-tok-s";
+        let _planted = Planted::set("gemma-4-e4b-it-abliterated-q4_k");
+        local_spec::plant_reply_for_test(
+            Some(SLOW_TOK_S - 0.1),
+            Some((
+                "X draft model".into(),
+                Decision::Off(local_spec::DRAFT_NO_ROOM),
+            )),
+        );
+        note_reply(id, None);
         assert_eq!(
-            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)),
-            None
+            take_warning(id),
+            None,
+            "under SLOW_TOK_S + no-room drafter must leave take_warning empty"
         );
-        let seed = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs");
-        let next = crate::route::local_autoconfig::next_smaller(seed.unwrap().id).unwrap();
-        assert_eq!(
-            super::smaller_than(seed),
-            format!("A smaller model such as {}", next.name)
-        );
+        // Genuine warnings still land.
+        note_blind(id);
+        assert_eq!(take_warning(id).as_deref(), Some(BLIND_LINE));
+        forget_line(id);
     }
 }
