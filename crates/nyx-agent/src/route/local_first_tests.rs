@@ -863,6 +863,7 @@ fn ac1_live_decide_and_choose_keep_resident_local_on_casual() {
         loaded_fits_casual: true,
         vision_required: false,
         complex_task: false,
+        coding_intent: false,
     });
     assert_eq!(seeded.target_model, RESIDENT);
     assert!(seeded.keep_loaded);

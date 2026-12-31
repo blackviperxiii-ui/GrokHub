@@ -688,6 +688,13 @@ fn specialist_override() -> Option<super::sticky::SwapTrigger> {
     super::sticky::residency_lock_override().filter(|t| t.is_specialist())
 }
 
+fn is_coding_override() -> bool {
+    matches!(
+        specialist_override(),
+        Some(super::sticky::SwapTrigger::CodingIntent)
+    )
+}
+
 /// The model the next load should run.
 pub fn plan(n: Now<'_>) -> Plan {
     // Background work rides on what is loaded; it never swaps a model.
@@ -705,6 +712,7 @@ pub fn plan(n: Now<'_>) -> Plan {
         specialist_override(),
         Some(super::sticky::SwapTrigger::ComplexTask)
     );
+    let coding_override = is_coding_override();
     let drop_back = super::sticky::residency_drop_back_target().is_some();
     let (target, stand_in) = target(&n);
     let Some((running, why)) = n.loaded else {
@@ -727,14 +735,15 @@ pub fn plan(n: Now<'_>) -> Plan {
         || (!forced_mismatch
             && !running_forbidden
             && !complex_override
+            && !coding_override
             && !drop_back
             && stays_big(&n, running, why, stand_in));
     // A chat's ask is the person's own word: it skips the cooldown, the wait
     // for a quiet chat and the app's own background requests, but never
     // swaps a model mid-reply. Entering or leaving the 18+ specialist, an
-    // explicit ladder pick, a forced pick switch, a complex-task override or
-    // drop-back, or replacing a surface-forbidden running model swaps right
-    // away too.
+    // explicit ladder pick, a forced pick switch, a complex-task or prose
+    // coding override or drop-back, or replacing a surface-forbidden running
+    // model swaps right away too.
     let asked = n.chat.is_some();
     let leaving_adult =
         why == Some(StandIn::BestFor(TaskKind::Adult)) && n.task != Some(TaskKind::Adult);
@@ -781,12 +790,14 @@ pub fn plan(n: Now<'_>) -> Plan {
         || leaving_reasoner
         || forced_mismatch
         || complex_override
+        || coding_override
         || drop_back;
     let busy = if asked
         || n.explicit_pick
         || running_forbidden
         || forced_mismatch
         || complex_override
+        || coding_override
         || drop_back
     {
         replies_in_flight(&n)
@@ -1113,6 +1124,12 @@ fn target_with(n: &Now<'_>, allow_vision: bool) -> (PathBuf, Option<StandIn>) {
             return p;
         }
     } else if n.dynamic {
+        // CodingIntent residency override: step up to the best capable coding
+        // model installed on disk (catalog skill + fit + speed, honoring
+        // code_candidates tool-standing rules), or stay on resident if none.
+        if is_coding_override() {
+            return coding_specialist_target(n, home, resident);
+        }
         if let Some(kind) = n.task {
             if let Some(p) = best_for(n, home, kind, resident) {
                 return p;
@@ -1158,7 +1175,9 @@ fn target_with(n: &Now<'_>, allow_vision: bool) -> (PathBuf, Option<StandIn>) {
         // preserves StartLight instead of reloading a larger blind home.
         let skip_start_light = matches!(
             specialist_override(),
-            Some(super::sticky::SwapTrigger::ComplexTask)
+            Some(
+                super::sticky::SwapTrigger::ComplexTask | super::sticky::SwapTrigger::CodingIntent
+            )
         ) || (allow_vision
             && matches!(
                 specialist_override(),
@@ -1575,10 +1594,78 @@ pub fn ask_outcome(n: &Now<'_>) -> Option<AskOutcome> {
 /// (`nyx_core::local_facts`). Only code tasks lean on them, so any other
 /// task sees every model as clear.
 fn tool_standing(n: &Now<'_>, m: &LocalModel) -> ToolStanding {
-    if n.task != Some(TaskKind::Code) {
+    if n.task != Some(TaskKind::Code) && !is_coding_override() {
         return ToolStanding::Clear;
     }
     local_setup::facts(m.id).map_or(ToolStanding::Clear, |f| f.tool_standing(n.engine_build))
+}
+
+/// Best capable installed coding model for a same-turn [`SwapTrigger::CodingIntent`]
+/// override. Uses catalog coding skill, hardware fit/speed, and `code_candidates`
+/// tool-standing rules (no hardcoded model ids). Stays on the resident model
+/// when no better fitting coding model is installed.
+fn coding_specialist_target(
+    n: &Now<'_>,
+    home: &LocalModel,
+    resident: u64,
+) -> (PathBuf, Option<StandIn>) {
+    let base = n.loaded.and_then(|(p, _)| catalog_for(p)).unwrap_or(home);
+    let base_score = task_score(n, base, TaskKind::Code);
+    let base_standing = tool_standing(n, base);
+    let min_standing = base_standing.max(ToolStanding::NotDefault);
+    let steps_up = |m: &LocalModel| {
+        tool_standing(n, m) > base_standing
+            && (base_standing == ToolStanding::Held
+                || task_score(n, m, TaskKind::Code) >= base_score)
+    };
+    let room = n.scale.room.as_ref();
+    let best = n
+        .on_disk
+        .iter()
+        .filter(|(m, p)| {
+            tool_standing(n, m) >= min_standing && coding_ok(m) && !n.refused.contains(p)
+        })
+        .filter(|(m, _)| may_run(n, home, m, room, resident))
+        .max_by(|(a, _), (b, _)| {
+            steps_up(a)
+                .cmp(&steps_up(b))
+                .then_with(|| {
+                    if steps_up(a) {
+                        tool_standing(n, a).cmp(&tool_standing(n, b))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(task_score(n, a, TaskKind::Code).cmp(&task_score(n, b, TaskKind::Code)))
+                .then_with(|| match room {
+                    Some(r) => speed(a, r, resident).cmp(&speed(b, r, resident)),
+                    None => std::cmp::Ordering::Equal,
+                })
+                .then(b.run_mb.cmp(&a.run_mb))
+        });
+    if let Some((best_m, best_path)) = best {
+        if let Some((running, running_why)) = n.loaded {
+            if catalog_for(running).is_some_and(|r| r.id == best_m.id) {
+                return (running.to_path_buf(), running_why);
+            }
+        }
+        let swap = n
+            .loaded
+            .is_some_and(|(running, _)| running != best_path.as_path());
+        let wait = if swap { load_points(n, best_m) } else { 0 };
+        if steps_up(best_m)
+            || task_score(n, best_m, TaskKind::Code)
+                >= base_score.saturating_add(BEST_MARGIN).saturating_add(wait)
+        {
+            let why = (best_m.id != home.id).then_some(StandIn::BestFor(TaskKind::Code));
+            return (best_path.clone(), why);
+        }
+    }
+    if let Some((running, why)) = n.loaded {
+        (running.to_path_buf(), why)
+    } else {
+        (n.home.to_path_buf(), None)
+    }
 }
 
 /// The models a code task may move to from `home`: never one whose tool calls
@@ -1627,9 +1714,13 @@ fn may_run(
 }
 
 /// True when a casual / quick_qa / general light_start class may still take
-/// a coding-strength BestFor: only with structural coding evidence. A
-/// TaskKind::Code that came only from ask::read Debug phrasing does not.
+/// a coding-strength BestFor: only with structural coding evidence or an active
+/// [`SwapTrigger::CodingIntent`] override. A TaskKind::Code that came only from
+/// ask::read Debug phrasing does not.
 fn code_best_for_ok(n: &Now<'_>) -> bool {
+    if is_coding_override() {
+        return true;
+    }
     match n.start {
         Some(s)
             if matches!(

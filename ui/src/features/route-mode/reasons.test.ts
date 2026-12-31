@@ -56,6 +56,10 @@ describe("route why tooltip", () => {
       "sticky:switch:complex",
       "Switched because this ask needs a stronger model for multi-step work.",
     ],
+    [
+      "sticky:switch:coding",
+      "Switched to a coding model because this ask is a coding task.",
+    ],
   ])("shows sticky switch reason %s on the model line", (code, text) => {
     expect(routeWhy(code)).toBe(text);
     expect(ROUTE_WHY[code]).toBe(text);
@@ -70,6 +74,7 @@ describe("route why tooltip", () => {
     ["residency:swap:user_pick", "sticky:switch:user_pick"],
     ["residency:swap:vision", "sticky:switch:vision"],
     ["residency:swap:complex", "sticky:switch:complex"],
+    ["residency:swap:coding", "sticky:switch:coding"],
   ] as const)("maps SwapTrigger %s through sticky %s", (trigger, sticky) => {
     expect(routeWhy(trigger)).toBe(ROUTE_WHY[sticky]);
     expect(routeWhy(trigger)).toBe(routeWhy(sticky));

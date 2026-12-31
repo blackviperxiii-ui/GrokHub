@@ -2072,8 +2072,13 @@ pub(super) fn serve_request_streaming(
         || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
             && super::local_sidecar::loaded().is_some()
             && TIERS.contains(&req.model.trim()));
+    let coding_override = matches!(
+        super::sticky::residency_lock_override(),
+        Some(super::sticky::SwapTrigger::CodingIntent)
+    );
     let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(
         !is_code_turn
+            && !coding_override
             && !local_only_reuse
             && super::local_swap::chat_avoids_coders(&config_dir, &req.model),
     );
@@ -2566,6 +2571,7 @@ mod residency_serve_tests {
             loaded_fits_casual: true,
             vision_required: false,
             complex_task: false,
+            coding_intent: false,
         });
         let overflow = evaluate_residency(ResidencyInput {
             conversation_id: id,
@@ -2582,6 +2588,7 @@ mod residency_serve_tests {
             loaded_fits_casual: true,
             vision_required: false,
             complex_task: false,
+            coding_intent: false,
         });
         assert_eq!(overflow.swap_trigger, Some(SwapTrigger::ContextOverflow));
         assert!(!overflow.keep_loaded);

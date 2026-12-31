@@ -52,6 +52,8 @@ pub enum SwitchReason {
     Vision,
     /// Genuinely complex multi-step / agentic work needs a stronger model.
     Complex,
+    /// Plain-prose coding request needs the best capable coding model (same turn).
+    Coding,
 }
 
 impl SwitchReason {
@@ -67,6 +69,7 @@ impl SwitchReason {
             Self::TaskStart => "sticky:switch:task_start",
             Self::Vision => "sticky:switch:vision",
             Self::Complex => "sticky:switch:complex",
+            Self::Coding => "sticky:switch:coding",
         }
     }
 
@@ -86,6 +89,7 @@ impl SwitchReason {
             Self::Complex => {
                 "Switched because this ask needs a stronger model for multi-step work."
             }
+            Self::Coding => "Switched to a coding model because this ask is a coding task.",
         }
     }
 }
@@ -288,6 +292,8 @@ pub enum SwapTrigger {
     VisionRequired,
     /// Genuinely complex multi-step / agentic work needs a stronger model (same turn).
     ComplexTask,
+    /// Plain-prose coding request needs the best capable coding model (same turn).
+    CodingIntent,
 }
 
 impl SwapTrigger {
@@ -300,6 +306,7 @@ impl SwapTrigger {
             Self::UserPick => "residency:swap:user_pick",
             Self::VisionRequired => "residency:swap:vision",
             Self::ComplexTask => "residency:swap:complex",
+            Self::CodingIntent => "residency:swap:coding",
         }
     }
 
@@ -313,6 +320,7 @@ impl SwapTrigger {
             Self::UserPick => SwitchReason::UserPick,
             Self::VisionRequired => SwitchReason::Vision,
             Self::ComplexTask => SwitchReason::Complex,
+            Self::CodingIntent => SwitchReason::Coding,
         }
     }
 
@@ -336,12 +344,16 @@ impl SwapTrigger {
                 | Self::UserPick
                 | Self::VisionRequired
                 | Self::ComplexTask
+                | Self::CodingIntent
         )
     }
 
-    /// Specialist capability overrides (vision / complex): same-turn, no 2-turn wait.
+    /// Specialist capability overrides (vision / complex / coding): same-turn, no 2-turn wait.
     pub fn is_specialist(self) -> bool {
-        matches!(self, Self::VisionRequired | Self::ComplexTask)
+        matches!(
+            self,
+            Self::VisionRequired | Self::ComplexTask | Self::CodingIntent
+        )
     }
 }
 
@@ -443,6 +455,8 @@ pub struct ResidencyInput<'a> {
     pub vision_required: bool,
     /// Conservative complex / multi-step / agentic signal (never length alone).
     pub complex_task: bool,
+    /// Plain-prose coding request on the newest user turn (no fence, path, or trace).
+    pub coding_intent: bool,
 }
 
 /// Conservative complexity gate used by [`evaluate_residency`] and live routing.
@@ -578,10 +592,22 @@ pub fn evaluate_residency(input: ResidencyInput<'_>) -> ResidencyDecision {
     let turn_index = residency(conversation_id)
         .map(|s| s.turn_index)
         .unwrap_or(1);
+    let from_model = prior
+        .map(|p| p.model_id)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            decision.swap_trigger.and_then(|_| {
+                input
+                    .resident_model
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
+        });
     super::light_start::set_pending_swap(super::light_start::PendingSwap {
         conversation_hash: super::light_start::conversation_hash(conversation_id),
         turn_index,
-        from_model: prior.map(|p| p.model_id).filter(|id| !id.is_empty()),
+        from_model,
         to_model: decision.target_model.clone(),
         trigger: trigger.to_string(),
         evidence: decision.evidence.to_string(),
@@ -700,6 +726,31 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
         );
         return decision;
     }
+    if input.coding_intent && !input.structural {
+        let target = if !proposed.is_empty() {
+            proposed.to_string()
+        } else {
+            prior
+                .as_ref()
+                .map(|p| p.model_id.clone())
+                .unwrap_or_default()
+        };
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::CodingIntent),
+            evidence: "coding_intent",
+        };
+        commit_swap_specialist(
+            input,
+            prior.as_ref(),
+            &target,
+            ResidencyLane::Coding,
+            &decision,
+            true,
+        );
+        return decision;
+    }
 
     let Some(prev) = prior else {
         // Cold start / first turn: adopt the proposed (or loaded casual) model.
@@ -729,9 +780,9 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
         };
     };
 
-    // Drop back to the light resident after a complex step-up completes.
+    // Drop back to the light resident after a specialist step-up completes.
     if let Some(base) = prev.base_model.as_ref() {
-        if input.lane == ResidencyLane::Casual && !input.structural {
+        if input.lane == ResidencyLane::Casual && !input.structural && !input.coding_intent {
             let calm = prev.calm_after_specialist.saturating_add(1);
             if calm >= COMPLEX_DROP_BACK_TURNS {
                 let target = base.clone();
@@ -1210,6 +1261,9 @@ mod tests {
             SwitchReason::Unavailable,
             SwitchReason::LeaveReasoner,
             SwitchReason::TaskStart,
+            SwitchReason::Vision,
+            SwitchReason::Complex,
+            SwitchReason::Coding,
         ]
         .into_iter()
         .map(SwitchReason::code)
@@ -1261,6 +1315,7 @@ mod tests {
             loaded_fits_casual: true,
             vision_required: false,
             complex_task: false,
+            coding_intent: false,
         }
     }
 
@@ -1342,7 +1397,8 @@ mod tests {
                 SwapTrigger::UserPick => next.user_pick = true,
                 SwapTrigger::TaskClassSustained
                 | SwapTrigger::VisionRequired
-                | SwapTrigger::ComplexTask => unreachable!(),
+                | SwapTrigger::ComplexTask
+                | SwapTrigger::CodingIntent => unreachable!(),
             }
             let d = evaluate_residency(next);
             assert_eq!(d.swap_trigger, Some(trigger), "{evidence}");
@@ -1433,6 +1489,11 @@ mod tests {
                 SwapTrigger::ComplexTask,
                 "sticky:switch:complex",
                 "Switched because this ask needs a stronger model for multi-step work.",
+            ),
+            (
+                SwapTrigger::CodingIntent,
+                "sticky:switch:coding",
+                "Switched to a coding model because this ask is a coding task.",
             ),
         ];
         for (trigger, sticky, plain) in cases {

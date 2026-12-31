@@ -2015,6 +2015,18 @@ fn decide_inspect_inner(
             .as_deref()
             .is_none_or(|s| super::local::is_local_model(&reg, s))
     });
+    let structural_coding = ask_structural
+        || ask.as_ref().is_some_and(|a| {
+            matches!(
+                a.kind,
+                super::ask::AskKind::CodeSmall
+                    | super::ask::AskKind::CodeMulti
+                    | super::ask::AskKind::Debug
+            ) && a.structural
+        });
+    let coding_intent = !structural_coding
+        && !call.adult
+        && super::action_intent::prose_coding_intent(call.text, &prior_refs);
     let residency = if key.is_empty() {
         None
     } else {
@@ -2025,15 +2037,7 @@ fn decide_inspect_inner(
                 resident_model: active_local_resident.or(sticky.as_deref()),
                 proposed_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
                 lane: residency_lane,
-                structural: ask_structural
-                    || ask.as_ref().is_some_and(|a| {
-                        matches!(
-                            a.kind,
-                            super::ask::AskKind::CodeSmall
-                                | super::ask::AskKind::CodeMulti
-                                | super::ask::AskKind::Debug
-                        ) && a.structural
-                    }),
+                structural: structural_coding,
                 keyword_only_shift: ask_keyword_only && class_shift,
                 real_failure: stall_model.is_some() || (rejects.unwrap_or(0) > 0 && !verify_ok),
                 context_overflow,
@@ -2057,6 +2061,7 @@ fn decide_inspect_inner(
                         escalated,
                     )
                 },
+                coding_intent,
             },
         ))
     };
