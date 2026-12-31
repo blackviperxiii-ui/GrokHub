@@ -1432,25 +1432,28 @@ describe("Workboard", () => {
   });
 
   it("shows 2/5 progress, 5 step checkboxes, toggles a step, and unlinks cleanly", async () => {
+    const steps: BoardCard["steps"] = [
+      { text: "One", status: "done", how: "read" },
+      { text: "Two", status: "done", how: "edit" },
+      { text: "Three", status: "doing", how: "build" },
+      { text: "Four", status: "planned", how: "test" },
+      { text: "Five", status: "planned", how: "ship" },
+    ];
     const linked = board({
-      todo: [
-        card({
-          id: "w-linked",
-          title: "Linked mission",
-          chat: "shell-chat-5",
-          progress: [2, 5],
-          steps: [
-            { text: "One", status: "done", how: "read" },
-            { text: "Two", status: "done", how: "edit" },
-            { text: "Three", status: "doing", how: "build" },
-            { text: "Four", status: "planned", how: "test" },
-            { text: "Five", status: "planned", how: "ship" },
-          ],
-        }),
-      ],
+      todo: [card({ id: "w-linked", title: "Linked mission", chat: "shell-chat-5", progress: [2, 5], steps })],
+    });
+    const unlinked = board({
+      todo: [card({ id: "w-linked", title: "Linked mission", chat: null, progress: [2, 5], steps })],
+    });
+    const relinked = board({
+      todo: [card({ id: "w-linked", title: "Linked mission", chat: "shell-chat-5", progress: [2, 5], steps })],
     });
     api.getWorkboard.mockResolvedValue(linked);
-    api.workboardAct.mockResolvedValue(linked);
+    api.workboardAct.mockImplementation(async (_id, what) => {
+      if (what.kind === "unlink") return unlinked;
+      if (what.kind === "relink") return relinked;
+      return linked;
+    });
     render(<Workboard onWork={() => {}} onResume={() => {}} />);
 
     expect(await screen.findByText("2/5")).toBeVisible();
@@ -1467,21 +1470,17 @@ describe("Workboard", () => {
     });
     const more = await openMore("Linked mission");
     await userEvent.click(more.getByRole("menuitem", { name: "Unlink" }));
-    expect(api.workboardAct).not.toHaveBeenCalledWith("w-linked", { kind: "unlink" });
-    const ask = inCard("Linked mission").getByRole("group", { name: "Unlink Linked mission?" });
-    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
-    expect(api.workboardAct).not.toHaveBeenCalledWith("w-linked", { kind: "unlink" });
+    expect(api.workboardAct).toHaveBeenCalledWith("w-linked", { kind: "unlink" });
+    expect(inCard("Linked mission").queryByRole("group", { name: "Unlink Linked mission?" })).toBeNull();
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(screen.getByText("Unlinked Linked mission.")).toBeVisible();
 
-    const moreAgain = await openMore("Linked mission");
-    await userEvent.click(moreAgain.getByRole("menuitem", { name: "Unlink" }));
-    await userEvent.click(
-      within(inCard("Linked mission").getByRole("group", { name: "Unlink Linked mission?" })).getByRole("button", {
-        name: "Unlink",
-      }),
-    );
+    await userEvent.click(undo);
     expect(api.workboardAct).toHaveBeenCalledWith("w-linked", {
-      kind: "unlink",
+      kind: "relink",
+      chat: "shell-chat-5",
     });
+    expect(await screen.findByText("Restored chat link on Linked mission.")).toBeVisible();
   });
 
   it("offers Try again when initial workboard load fails and recovers on retry", async () => {
