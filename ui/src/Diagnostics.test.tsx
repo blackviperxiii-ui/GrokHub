@@ -220,4 +220,47 @@ describe("Diagnostics", () => {
     await userEvent.selectOptions(select, "");
     expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument();
   });
+
+  it("shows Quick Chips empty state when there is not enough data yet", async () => {
+    api.getDiagnostics.mockResolvedValue({
+      ...off,
+      chipHealth: { hasData: false, metrics: [], lines: ["Quick chips: nothing logged yet."] },
+    });
+    render(<Diagnostics />);
+    const section = await screen.findByRole("region", { name: "Quick Chips" });
+    expect(section).toBeVisible();
+    expect(section).toHaveTextContent("Not enough chip data yet.");
+    expect(section.querySelectorAll("button, input, select, [role='switch']")).toHaveLength(0);
+  });
+
+  it("shows read-only Quick Chips holdout metrics even when Diagnostics mode is off", async () => {
+    api.getDiagnostics.mockResolvedValue({
+      ...off,
+      chipHealth: {
+        hasData: true,
+        metrics: [
+          { label: "Rows shown", value: "24" },
+          { label: "Held back (5% holdout)", value: "2" },
+          { label: "Picked rate", value: "38%" },
+          { label: "Hidden rate", value: "4%" },
+          { label: "Next step (with chips)", value: "4.0 s" },
+          { label: "Next step (without chips)", value: "9.0 s" },
+          { label: "Top sources", value: "reply 60%, pred 30%" },
+        ],
+        lines: ["Quick chips: 24 rows shown, 2 held back to compare."],
+      },
+    });
+    render(<Diagnostics />);
+    const section = await screen.findByRole("region", { name: "Quick Chips" });
+    expect(section).toBeVisible();
+    expect(section).toHaveTextContent("Rows shown");
+    expect(section).toHaveTextContent("24");
+    expect(section).toHaveTextContent("Held back (5% holdout)");
+    expect(section).toHaveTextContent("Next step (with chips)");
+    expect(section).toHaveTextContent("4.0 s");
+    expect(section).toHaveTextContent("Next step (without chips)");
+    expect(section).toHaveTextContent("9.0 s");
+    expect(section).toHaveTextContent("reply 60%, pred 30%");
+    expect(section.querySelectorAll("button, input, select, [role='switch']")).toHaveLength(0);
+  });
 });

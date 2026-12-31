@@ -115,6 +115,8 @@ fn the_shared_logs_feed_one_engine() {
         &[brief.clone(), patch.clone()],
         t0 + 1,
     );
+    // The user sends a message (moves on) without picking from the first row.
+    nyx_core::log_chip_next_action(&mut mem, "composer", ChipClient::App, t0 + 2);
     log_chips_shown(
         &mut mem,
         "composer",

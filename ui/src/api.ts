@@ -4705,11 +4705,24 @@ export interface PluginMarket {
   read: boolean;
 }
 
+export interface ChipHealthMetric {
+  label: string;
+  value: string;
+}
+
+export interface ChipHealthView {
+  hasData: boolean;
+  metrics: ChipHealthMetric[];
+  lines: string[];
+}
+
 export interface DiagnosticsPage {
   mode: boolean;
   includeLogs: boolean;
   /** What each Save includes, the cabin's own lines. */
   preview: string[];
+  /** Read-only locally collected Quick Chips holdout health. */
+  chipHealth?: ChipHealthView;
 }
 
 export interface DiagnosticsPreview {

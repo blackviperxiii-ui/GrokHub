@@ -45,11 +45,28 @@ fn pending_take(config_dir: &Path) -> Option<DiagnosticsExport> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChipHealthMetric {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChipHealthView {
+    pub has_data: bool,
+    pub metrics: Vec<ChipHealthMetric>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Page {
     pub mode: bool,
     pub include_logs: bool,
     /// What each Save includes, the cabin's own lines.
     pub preview: Vec<String>,
+    /// Read-only locally collected Quick Chips holdout health (independent of bundle mode).
+    pub chip_health: ChipHealthView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,6 +99,80 @@ fn read_app(config_dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+fn format_pct(ratio: f32) -> String {
+    format!("{}%", (ratio * 100.0).round() as u32)
+}
+
+fn format_secs(ms: u64) -> String {
+    format!("{:.1} s", ms as f32 / 1000.0)
+}
+
+fn build_chip_health_view(config_dir: &Path) -> ChipHealthView {
+    let mem = nyx_core::load_chip_memory(config_dir);
+    let h = nyx_core::chip_health(&mem);
+    let lines = nyx_core::chip_health_lines(&h);
+    let has_data = h.rows > 0 || h.held_back > 0;
+    if !has_data {
+        return ChipHealthView {
+            has_data: false,
+            metrics: Vec::new(),
+            lines,
+        };
+    }
+    let mut metrics = vec![
+        ChipHealthMetric {
+            label: "Rows shown".into(),
+            value: h.rows.to_string(),
+        },
+        ChipHealthMetric {
+            label: format!("Held back ({}% holdout)", nyx_core::HOLDOUT_PERCENT),
+            value: h.held_back.to_string(),
+        },
+        ChipHealthMetric {
+            label: "Picked rate".into(),
+            value: format_pct(h.acceptance()),
+        },
+        ChipHealthMetric {
+            label: "Hidden rate".into(),
+            value: format_pct(h.hide_rate()),
+        },
+        ChipHealthMetric {
+            label: "Next step (with chips)".into(),
+            value: h.next_step_ms.map_or_else(|| "—".into(), format_secs),
+        },
+        ChipHealthMetric {
+            label: "Next step (without chips)".into(),
+            value: h
+                .next_step_ms_held_back
+                .map_or_else(|| "—".into(), format_secs),
+        },
+    ];
+    let top: Vec<String> = h
+        .sources
+        .iter()
+        .filter(|s| s.picked > 0 && s.shown > 0)
+        .take(3)
+        .map(|s| {
+            format!(
+                "{} {}",
+                s.source,
+                format_pct(s.picked as f32 / s.shown as f32)
+            )
+        })
+        .collect();
+    if !top.is_empty() {
+        metrics.push(ChipHealthMetric {
+            label: "Top sources".into(),
+            value: top.join(", "),
+        });
+    }
+    ChipHealthView {
+        has_data: true,
+        metrics,
+        lines,
+    }
+}
+
 pub fn page(config_dir: &Path) -> Page {
     let app = read_app(config_dir);
     let flag = |key: &str| app.get(key).and_then(Value::as_bool) == Some(true);
@@ -90,6 +181,7 @@ pub fn page(config_dir: &Path) -> Page {
         mode: flag(MODE_KEY),
         include_logs,
         preview: diagnostics_preview_lines(include_logs),
+        chip_health: build_chip_health_view(config_dir),
     }
 }
 

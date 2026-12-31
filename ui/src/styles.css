@@ -4624,6 +4624,55 @@ textarea.code {
   }
 }
 
+/* Read-only Quick Chips health in Settings → Labs → Diagnostics.
+   Stacked label/value on laptops; tidy two-column grid on wide screens. */
+.labs .diag-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.labs .diag-chips h4 {
+  font-size: var(--font-prose);
+  margin: 0;
+}
+
+.labs dl.diag-chip-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.labs .diag-chip-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.labs dl.diag-chip-metrics dt {
+  color: var(--muted);
+  font-size: var(--font-small, 0.875rem);
+  overflow-wrap: anywhere;
+}
+
+.labs dl.diag-chip-metrics dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 1400px) {
+  .labs dl.diag-chip-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 24px;
+  }
+}
+
 .journal {
   display: flex;
   flex-direction: column;

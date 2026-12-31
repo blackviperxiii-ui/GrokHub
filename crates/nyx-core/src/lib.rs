@@ -484,11 +484,13 @@ pub use chip_health::{
     chip_health, chip_health_lines, in_holdout, log_chip_next_action, ChipHealth, SourceHealth,
     HOLDOUT_PERCENT,
 };
-pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX};
+pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX, IGNORED_ROW_WEIGHT};
 pub use chip_store::{
-    chip_log_key, chip_snoozed, chip_store_path, load_chip_memory, log_chip_outcome,
-    log_chips_shown, migrate_chip_memory, save_chip_memory, set_row_aside, snooze_chip, unsnooze_chip, ChipClient,
-    ChipEvent, ChipOutcome, ShownChip, CHIP_LOG_MAX, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
+    chip_log_key, chip_snoozed, chip_store_path, close_ignored_chip_row, expire_chip_row,
+    forget_chip_learning, load_chip_memory, log_chip_outcome, log_chips_shown, migrate_chip_memory,
+    migrate_chip_memory_at, save_chip_memory, set_row_aside, snooze_chip, unsnooze_chip,
+    ChipClient, ChipEvent, ChipOutcome, ShownChip, CHIP_LABEL_POLICY_VERSION, CHIP_LOG_MAX,
+    CHIP_ROW_EXPIRY_MS, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
     chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
@@ -503,8 +505,11 @@ pub use chips::{
     remember_chip_click, remember_chip_dismiss, remember_chip_turn_outcome, remember_home_slash,
     remember_home_surface, remember_intent, remember_typed_prompt, retired_mode_value,
     scrub_chat_text_chip_keys, skill_offer_chip, swap_in_code_starters, top_habit_labels,
-    CabinPace, ChipAction, ChipInput, ChipKind, ChipMemory, ChipSignals, ChipStage, ChipThread,
-    PredictedIntent, QuickChip, CHIP_HARD_MAX, CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX, UNDO_CHIP_ID,
+    transition_decay_factor, transition_next_step_odds, transition_probability,
+    transition_vocabulary_size, CabinPace, ChipAction, ChipInput, ChipKind, ChipMemory,
+    ChipSignals, ChipStage, ChipThread, PredictedIntent, QuickChip, TransitionRow, CHIP_HARD_MAX,
+    CHIP_MEMORY_VERSION, CHIP_VISIBLE_MAX, TRANSITION_HALF_LIFE_MS, TRANSITION_LAPLACE_ALPHA,
+    TRANSITION_MIN_OUTGOING, TRANSITION_PRUNE_MIN, UNDO_CHIP_ID,
 };
 pub use connector::{
     connector_url_allowed, extract_connector_cmds, github_api_path, map_website_connector_name,
