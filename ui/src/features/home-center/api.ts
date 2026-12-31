@@ -13,6 +13,8 @@ export interface AttentionCounts {
   openLoops: number;
   helperQuestions: number;
   printerAlerts: number;
+  /** Paused or failed unreviewed Agent Inbox tasks. Older snapshots omit it. */
+  agentInbox?: number;
 }
 
 export interface AttentionItem {
@@ -23,6 +25,7 @@ export interface AttentionItem {
     | "workboard"
     | "open_loop"
     | "printer_alert"
+    | "agent_inbox"
     | string;
   title: string;
   detail: string | null;
