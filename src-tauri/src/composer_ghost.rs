@@ -75,9 +75,60 @@ pub fn normalize_suggestion(raw: &str, draft: &str) -> String {
         return String::new();
     }
     let draft_trim = draft.trim_end();
-    line.strip_prefix(draft_trim)
+    let continuation = line
+        .strip_prefix(draft_trim)
         .map(|tail| tail.trim_start().to_string())
-        .unwrap_or_else(|| line.to_string())
+        .unwrap_or_else(|| line.to_string());
+    if continuation.is_empty() || repeats_trailing_clause(draft_trim, &continuation) {
+        return String::new();
+    }
+    continuation
+}
+
+/// True when `suggestion` only repeats the draft's trailing clause or last words.
+fn repeats_trailing_clause(draft: &str, suggestion: &str) -> bool {
+    let draft_l = collapse_ws(&draft.to_ascii_lowercase());
+    let sug_l = collapse_ws(&suggestion.to_ascii_lowercase());
+    if sug_l.is_empty() {
+        return true;
+    }
+    let sug_words: Vec<&str> = sug_l.split_whitespace().collect();
+    if sug_words.len() >= 2 && draft_l.ends_with(&sug_l) {
+        return true;
+    }
+    let clause = trailing_clause(draft);
+    if clause.split_whitespace().count() >= 3
+        && (nyx_core::text_quality::is_echo(suggestion, clause)
+            || nyx_core::text_quality::legacy_echoes_source(suggestion, clause))
+    {
+        return true;
+    }
+    let draft_words: Vec<&str> = draft_l.split_whitespace().collect();
+    if draft_words.len() >= 4 && sug_words.len() >= 4 {
+        let tail = draft_words[draft_words.len() - 4..].join(" ");
+        let head = sug_words[..4].join(" ");
+        if head == tail || sug_l.starts_with(&tail) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trailing_clause(draft: &str) -> &str {
+    let d = draft.trim_end();
+    for (i, ch) in d.char_indices().rev() {
+        if matches!(ch, ',' | ';' | '.' | '!' | '?' | '\n') {
+            let rest = d[i + ch.len_utf8()..].trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    d
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -90,5 +141,23 @@ mod tests {
         assert_eq!(normalize_suggestion("hello world", "hello"), "world");
         assert_eq!(normalize_suggestion("  world\nmore", "hello"), "world");
         assert_eq!(normalize_suggestion("", "hello"), "");
+    }
+
+    #[test]
+    fn normalize_rejects_trailing_clause_echo() {
+        let draft = "Please start the stream checklist tonight";
+        assert_eq!(
+            normalize_suggestion("start the stream checklist tonight", draft),
+            ""
+        );
+        let draft2 = "Fix the nozzle, then run bed mesh calibration again";
+        assert_eq!(
+            normalize_suggestion("run bed mesh calibration again", draft2),
+            ""
+        );
+        assert_eq!(
+            normalize_suggestion("with a finer layer height", "Print the bracket"),
+            "with a finer layer height"
+        );
     }
 }

@@ -492,8 +492,8 @@ pub use chip_store::{
     ChipEvent, ChipOutcome, ShownChip, CHIP_LOG_MAX, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
-    chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
-    ChipTrailerFilter, CHIP_TRAILER_RULE,
+    chip_block_empty, chip_trailer_on, parse_chip_trailer, parse_chip_trailer_for_turn,
+    review_chip_trailer, split_chip_trailer, ChipTrailerFilter, CHIP_TRAILER_RULE,
 };
 pub use chips::{
     build_quick_chips, cabin_pace, chip_action, chip_dismissed_for_good, chip_intent,

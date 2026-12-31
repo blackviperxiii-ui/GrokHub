@@ -2849,6 +2849,7 @@ fn chip_row(
             excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
         }
         // Surface priority: explicit chat ask > Home > chips > proactive.
+        // On Home, open loops already fill Needs Attention — never also as chips.
         if surface == chips::HOME {
             for loop_ in &store.loops {
                 if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
