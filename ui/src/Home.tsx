@@ -932,6 +932,7 @@ export function Home({
       <QuickChips
         chips={engineStripChips(row.chips)}
         reserve
+        onHold={row.hold}
         onTap={(item, { insert }) => {
           const chip = row.chips.find((c) => c.id === item.id);
           if (chip) tapChip(chip, insert);

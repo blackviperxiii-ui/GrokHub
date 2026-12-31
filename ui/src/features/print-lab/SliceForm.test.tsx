@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPANION_NAME } from "../../brand";
 import * as api from "./api";
 import * as sliceApi from "./sliceApi";
-import { SliceForm } from "./SliceForm";
+import { goalOf, SliceForm } from "./SliceForm";
 
 vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
 vi.mock("./sliceApi", () => ({ slicerCatalog: vi.fn(), slicerOptions: vi.fn() }));
@@ -63,5 +63,12 @@ describe("SliceForm", () => {
     vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicer: "CuraEngine" });
     render(form(0));
     expect(await screen.findByRole("button", { name: "Download CuraEngine & slice" })).toBeVisible();
+  });
+
+  it("preserves articulated purpose in goalOf", () => {
+    expect(goalOf(null, "articulated")).toBe("articulated");
+    expect(goalOf(null, "functional")).toBe("strength");
+    expect(goalOf(null, "decorative")).toBe("quality");
+    expect(goalOf(null, "standard")).toBe("balanced");
   });
 });

@@ -60,6 +60,7 @@ vi.mock("./SessionsBoard", () => ({
   SessionsBoard: () => <div aria-label="Sessions board">Sessions stub</div>,
 }));
 
+import { editorCloseHandlers, editorDirtyPath, isEditorDirty, resetEditorDirtyForTests } from "./features/unsaved/editorDirty";
 import {
   BOARD_EMPTY,
   STAMP_EVERY_MS,
@@ -730,6 +731,62 @@ describe("Workboard", () => {
     expect(statusNote()).toHaveTextContent(
       "Deleted Write release notes.",
     );
+  });
+
+  describe("unsaved card edits", () => {
+    beforeEach(() => resetEditorDirtyForTests());
+
+    async function openMenuItem(name: string) {
+      const more = await openMore("Write release notes");
+      await userEvent.click(more.getByRole("menuitem", { name }));
+    }
+
+    it("notes are marked once typed, and the close prompt saves them or says why not", async () => {
+      api.getWorkboard.mockResolvedValue(TODO);
+      render(<Workboard onWork={() => {}} />);
+      await screen.findByRole("listitem", { name: "Write release notes" });
+      await openMenuItem("Add notes");
+      await userEvent.type(screen.getByLabelText("Notes for the agent"), "  ");
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(screen.getByLabelText("Notes for the agent"), "Be brief");
+      expect(editorDirtyPath()).toBe("Card Write release notes");
+      api.workboardAct.mockRejectedValueOnce(new Error("board file is locked")).mockResolvedValueOnce(TODO);
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("board file is locked"));
+      expect(isEditorDirty()).toBe(true);
+      await act(() => editorCloseHandlers()!.save());
+      expect(api.workboardAct).toHaveBeenLastCalledWith("w-1", { kind: "notes", notes: "  Be brief" });
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.queryByLabelText("Notes for the agent")).toBeNull();
+    });
+
+    it("a title edit is marked until Cancel, and Discard drops it", async () => {
+      api.getWorkboard.mockResolvedValue(TODO);
+      render(<Workboard onWork={() => {}} />);
+      await screen.findByRole("listitem", { name: "Write release notes" });
+      for (const drop of ["Cancel", "Discard"]) {
+        await openMenuItem("Edit");
+        expect(isEditorDirty()).toBe(false);
+        await userEvent.type(screen.getByLabelText("Title"), " today");
+        expect(isEditorDirty()).toBe(true);
+        if (drop === "Cancel") await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        else act(() => editorCloseHandlers()!.discard());
+        expect(isEditorDirty()).toBe(false);
+        expect(screen.queryByLabelText("Title")).toBeNull();
+      }
+      expect(api.workboardAct).not.toHaveBeenCalled();
+    });
+
+    it("the prompt won't save a card with no title, and says so", async () => {
+      api.getWorkboard.mockResolvedValue(TODO);
+      render(<Workboard onWork={() => {}} />);
+      await screen.findByRole("listitem", { name: "Write release notes" });
+      await openMenuItem("Edit");
+      await userEvent.clear(screen.getByLabelText("Title"));
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(screen.getByLabelText("Detail"), "more");
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("Give the card a title first."));
+      expect(api.workboardAct).not.toHaveBeenCalled();
+    });
   });
 
   it("saves notes for the agent and shows the confirmation note on that card", async () => {

@@ -17,9 +17,14 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::{Fleet, SelfTest};
 
+pub mod engine_keys;
 mod overrides;
 mod settings;
 mod tuning;
+pub use engine_keys::{
+    EngineKeySupport, EngineTarget, EngineVersion, KeyScope, ValueShape, ValueTransform,
+    BAMBU_UNSUPPORTED_KEYS, FORBIDDEN_BAMBU_FAMILY_KEYS,
+};
 pub use overrides::Overrides;
 pub use settings::{
     catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,
@@ -99,11 +104,21 @@ pub struct Capabilities {
     pub has_calibration_toggle: bool,
     pub has_chamber_temp: bool,
     pub has_aux_fan: bool,
+    /// Softest Shore A this printer's profile still accepts without a soft-TPU warning.
+    /// `None` means the profile does not define a soft-TPU limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_tpu_min_shore_a: Option<u8>,
     /// Width, depth and height.
     pub bed_size_mm: Option<[f64; 3]>,
     /// Every nozzle the printer model has presets for.
     pub nozzle_sizes: Vec<f64>,
 }
+
+/// Vendor soft-TPU Shore A floors carried as Nyx capability overlays when the
+/// machine JSON has no `soft_tpu_min_shore_a` key. Keyed by `printer_model`
+/// from the profile (same pattern as CFS / calibration families), never by the
+/// display label string.
+const SOFT_TPU_MIN_SHORE_A: &[(&str, u8)] = &[("Creality K2 Plus", 90)];
 
 fn string<'a>(p: &'a Profile, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
@@ -388,6 +403,19 @@ impl ProfileRegistry {
             .collect();
         nozzle_sizes.sort_by(f64::total_cmp);
         nozzle_sizes.dedup();
+        let soft_tpu_min_shore_a = m
+            .get("soft_tpu_min_shore_a")
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_u64().and_then(|n| u8::try_from(n).ok()),
+                Value::String(s) => s.parse().ok(),
+                _ => None,
+            })
+            .or_else(|| {
+                SOFT_TPU_MIN_SHORE_A
+                    .iter()
+                    .find(|(name, _)| *name == model)
+                    .map(|(_, shore)| *shore)
+            });
         Ok(Capabilities {
             has_cfs: CFS_MODELS.contains(&model) || model.contains("CFS"),
             has_calibration_toggle: CALIBRATION_FAMILIES
@@ -395,6 +423,7 @@ impl ProfileRegistry {
                 .any(|family| model.starts_with(family)),
             has_chamber_temp: on("support_chamber_temp_control"),
             has_aux_fan: on("auxiliary_fan"),
+            soft_tpu_min_shore_a,
             bed_size_mm: build_volume(machine, m).map(|v| v.size),
             nozzle_sizes,
         })
@@ -580,7 +609,15 @@ impl ProfileRegistry {
                 .next()
                 .ok_or_else(|| format!("Missing material type for {name}"))?;
             types.push(material);
-            resolved.push(f.clone());
+            // Stored defaults have no measurement provenance, even when enabled upstream.
+            let mut clean = f.clone();
+            clean.remove("pressure_advance");
+            clean.remove("enable_pressure_advance");
+            if strings(&clean, "filament_notes").any(|note| note == crate::creality::MANUAL_PA_NOTE)
+            {
+                clean.remove("filament_notes");
+            }
+            resolved.push(clean);
         }
         Ok(ResolvedProfiles {
             machine: m.clone(),
@@ -671,6 +708,67 @@ impl ResolvedProfiles {
     pub fn build_volume(&self) -> Option<BuildVolume> {
         let machine = string(&self.machine, "name").unwrap_or_default();
         build_volume(machine, &self.machine)
+    }
+
+    /// First-layer line width from the process, in millimetres.
+    pub fn first_layer_line_width(&self) -> f64 {
+        let raw = match self.process.get("initial_layer_line_width") {
+            Some(Value::Array(list)) => list.first().and_then(Value::as_str).unwrap_or(""),
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Number(n)) => {
+                return n
+                    .as_f64()
+                    .filter(|width| *width > 0.0)
+                    .unwrap_or_else(|| self.nozzle());
+            }
+            _ => "",
+        };
+        let parsed = raw
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .unwrap_or(0.0);
+        if raw.contains('%') {
+            if parsed > 0.0 {
+                self.nozzle() * parsed / 100.0
+            } else {
+                self.nozzle()
+            }
+        } else if parsed > 0.0 {
+            parsed
+        } else {
+            self.nozzle()
+        }
+    }
+
+    /// Keep a skirt and a pinned brim from filling gaps between moving parts.
+    /// Unless the person pinned a brim, leave it off: an outer brim around each
+    /// separate body fills nested-ring gaps, and this engine cannot brim only
+    /// the combined outline. Never write inner_only or outer_and_inner here.
+    pub fn keep_moving_gaps_open(&mut self, brim_pinned: bool) {
+        let brim = string(&self.process, "brim_type").unwrap_or_default();
+        let fills_gaps = matches!(brim, "inner_only" | "outer_and_inner");
+        if !brim_pinned || fills_gaps {
+            self.process
+                .insert("brim_type".into(), serde_json::json!("no_brim"));
+        }
+        let brim = string(&self.process, "brim_type").unwrap_or_default();
+        if matches!(brim, "outer_only" | "brim_ears" | "auto_brim") {
+            let gap = string(&self.process, "brim_object_gap")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if gap < 0.2 {
+                self.process
+                    .insert("brim_object_gap".into(), serde_json::json!("0.2"));
+            }
+        }
+        let skirt = string(&self.process, "skirt_distance")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if skirt < 3.0 {
+            self.process
+                .insert("skirt_distance".into(), serde_json::json!("3"));
+        }
     }
 
     /// The selected preset names and the main settings, without printer G-code.
@@ -858,12 +956,14 @@ mod tests {
                 has_calibration_toggle: false,
                 has_chamber_temp: false,
                 has_aux_fan: false,
+                soft_tpu_min_shore_a: None,
                 bed_size_mm: Some([220.0, 220.0, 250.0]),
                 nozzle_sizes: vec![0.4],
             }
         );
         let k2 = of(K2);
         assert!(k2.has_cfs && k2.has_calibration_toggle && k2.has_chamber_temp);
+        assert_eq!(k2.soft_tpu_min_shore_a, Some(90));
         assert_eq!(k2.bed_size_mm, Some([350.0, 350.0, 350.0]));
         assert_eq!(k2.nozzle_sizes, [0.2, 0.4, 0.6, 0.8]);
         assert_eq!(

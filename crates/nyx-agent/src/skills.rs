@@ -74,6 +74,9 @@ pub fn invalidate_discover_cache() {
     if let Ok(mut guard) = DISCOVER_CACHE.lock() {
         *guard = None;
     }
+    // Skills were added, changed or removed here; a peer's apply holds the
+    // remote guard, so this never echoes.
+    nyx_core::sync_signal::local_write();
 }
 
 fn active_synced_root() -> Option<PathBuf> {
@@ -580,6 +583,19 @@ pub fn skill_name_key(name: &str) -> String {
 /// Whether `name` is switched off in `skills_dir`.
 pub fn skill_is_off_in(skills_dir: &Path, name: &str) -> bool {
     skills_off_in(skills_dir).contains(&normalize_name(name))
+}
+
+/// How many skill folders in `skills_dir` hold a `SKILL.md` and aren't
+/// switched off.
+pub fn skills_on_in(skills_dir: &Path) -> usize {
+    let Ok(dirs) = fs::read_dir(skills_dir) else {
+        return 0;
+    };
+    let off = skills_off_in(skills_dir);
+    dirs.flatten()
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .filter(|e| !off.contains(&normalize_name(&e.file_name().to_string_lossy())))
+        .count()
 }
 
 /// Switch a skill off (or back on). An off skill stays on disk and on the

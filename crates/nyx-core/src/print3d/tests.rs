@@ -133,7 +133,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         filament_profiles: vec![PathBuf::from("/cfg/f1.json"), PathBuf::from("/cfg/f2.json")],
         plate: 0,
         arrange: Some(true),
-        orient: Some(false),
         allow_rotations: Some(false),
         convert_unit: false,
         custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
@@ -151,7 +150,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         vec![
             "--slice=0",
             "--arrange=1",
-            "--orient=0",
             "--strict",
             "--allow-rotations=0",
             "--datadir",
@@ -750,4 +748,240 @@ fn the_worker_download_asks_the_guard_before_it_connects() {
     // A host off the list never gets as far as the guard.
     assert!(fetch.open("https://example.org/worker.zip").is_err());
     assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+mod auto_tune {
+    use serde_json::json;
+
+    use super::super::model_analysis::{
+        Bridges, FlatUndersides, Joints, ModelAnalysis, Overhangs, Stance, Thin,
+    };
+    use super::super::profiles::{Overrides, ProfileRegistry, SettingKey, Tuning};
+    use super::super::recommend::{recommend, Goal, Picks};
+    use super::super::safety::{FilamentFacts, Job};
+    use crate::print_ledger::{Outcome, PastPrints};
+
+    const K2: &str = "Creality K2 Plus 0.4 nozzle";
+    const PLA: &str = "Hyper PLA @K2 Plus-all";
+    const TPU: &str = "Generic TPU @K2 Plus-all";
+
+    /// The picks for one filament, with `preset` standing in for what the vendor ships.
+    fn tune(
+        goal: Goal,
+        filament: &str,
+        preset: serde_json::Value,
+        shape: Option<&ModelAnalysis>,
+        past: PastPrints,
+    ) -> Picks {
+        let registry = ProfileRegistry::bundled().unwrap();
+        let mut profiles = registry.resolve(K2, None, &[filament]).unwrap();
+        profiles.tune(Tuning::default(), &[]).unwrap();
+        let preset: Overrides = serde_json::from_value(preset).unwrap();
+        profiles.override_settings(&preset).unwrap();
+        let facts = FilamentFacts {
+            past,
+            ..FilamentFacts::default()
+        };
+        recommend(
+            goal,
+            &Job {
+                preset: &profiles,
+                profiles: &profiles,
+                filaments: &[facts],
+                capabilities: &registry.capabilities(K2).unwrap(),
+                analysis: shape,
+            },
+        )
+    }
+
+    /// A 40 mm cube with this thinnest wall and tightest joint gap.
+    fn cube(thinnest_wall_mm: Option<f64>, tightest_gap_mm: Option<f64>) -> ModelAnalysis {
+        ModelAnalysis {
+            size_mm: [40.0; 3],
+            fits_bed: Some(true),
+            fits_bed_rotated: Some(true),
+            triangles: 12,
+            bodies: 1,
+            floating_bodies: 0,
+            filaments: 1,
+            overhangs: Overhangs::default(),
+            flat_undersides: FlatUndersides::default(),
+            bridges: Bridges::default(),
+            stance: Stance {
+                contact_area_mm2: 1600.0,
+                smallest_contact_mm2: 1600.0,
+                base_width_mm: 40.0,
+                height_mm: 40.0,
+                height_to_base: 1.0,
+                longest_side_mm: 56.57,
+            },
+            thin: Thin {
+                thinnest_wall_mm,
+                ..Thin::default()
+            },
+            joints: Joints {
+                print_in_place: tightest_gap_mm.is_some(),
+                tightest_gap_mm,
+                ..Joints::default()
+            },
+            mesh_issues: Default::default(),
+            sloped_top_area_mm2: 0.0,
+            per_plate: Vec::new(),
+        }
+    }
+
+    fn number(picks: &Picks, key: SettingKey) -> Option<f64> {
+        picks.get(&key).and_then(|pick| pick.value.number())
+    }
+
+    #[test]
+    fn geometry_and_material_select_only_compatible_options() {
+        use SettingKey as K;
+        let mut shape = cube(Some(0.8), Some(0.25));
+        shape.bridges.longest_mm = 10.01;
+        shape.sloped_top_area_mm2 = 150.0;
+        let picks = |shape: &ModelAnalysis, filament, order: &str| {
+            tune(
+                Goal::Quality,
+                filament,
+                json!({
+                    "wallGenerator":"classic", "wallOrder":order, "preciseOuterWall":false,
+                    "supportOnBuildPlateOnly":false, "minLayerTime":3, "bridgeSpeed":60,
+                    "bridgeFan":30, "reduceCrossingWall":false, "scarfSeam":"none"
+                }),
+                Some(shape),
+                PastPrints::default(),
+            )
+        };
+        let detailed = picks(&shape, PLA, "innerOuter");
+        assert_eq!(detailed[&K::WallGenerator].value.choice(), Some("arachne"));
+        assert!(detailed[&K::PreciseOuterWall].value.is_on());
+        assert!(detailed[&K::SupportOnBuildPlateOnly].value.is_on());
+        assert_eq!(number(&detailed, K::MinLayerTime), Some(10.0));
+        assert_eq!(number(&detailed, K::BridgeSpeed), Some(25.0));
+        assert!(number(&detailed, K::BridgeFan).is_some_and(|fan| fan >= 80.0));
+        let rotated = picks(&shape, PLA, "outerInner");
+        assert_eq!(rotated[&K::WallOrder].value.choice(), Some("innerOuter"));
+        shape.joints = Joints::default();
+        shape.bridges.longest_mm = 10.0;
+        shape.thin.thinnest_wall_mm = None;
+        shape.thin.thinnest_pin_mm = Some(1.0);
+        for filament in [TPU, "Generic PETG @K2 Plus-all"] {
+            let selected = picks(&shape, filament, "innerOuter");
+            assert!(selected[&K::ReduceCrossingWall].value.is_on());
+            assert_eq!(selected[&K::WallGenerator].value.choice(), Some("arachne"));
+            assert_eq!(selected.contains_key(&K::ScarfSeam), filament != TPU);
+            assert!(!selected.contains_key(&K::BridgeSpeed));
+            assert!(!selected.contains_key(&K::BridgeFan));
+        }
+    }
+
+    #[test]
+    fn a_thin_wall_never_speeds_tpu_up() {
+        let fast = json!({"outerWallSpeed": 200});
+        let thin = cube(Some(0.8), None);
+        let walls = |filament| {
+            let picks = tune(
+                Goal::Balanced,
+                filament,
+                fast.clone(),
+                Some(&thin),
+                PastPrints::default(),
+            );
+            number(&picks, SettingKey::OuterWallSpeed)
+        };
+        assert_eq!(walls(TPU), Some(30.0));
+        assert_eq!(walls(PLA), Some(60.0));
+    }
+
+    #[test]
+    fn printed_joints_and_the_goal_agree_on_infill() {
+        let jointed = cube(None, Some(0.3));
+        let infill = |goal, preset: u32| {
+            let picks = tune(
+                goal,
+                PLA,
+                json!({"infill": preset}),
+                Some(&jointed),
+                PastPrints::default(),
+            );
+            number(&picks, SettingKey::Infill)
+        };
+        assert_eq!(infill(Goal::Strength, 15), Some(30.0));
+        assert_eq!(infill(Goal::Balanced, 15), Some(25.0));
+        assert_eq!(infill(Goal::Speed, 15), Some(25.0));
+        // The preset already has what joints need, so the 10% for speed goes.
+        assert_eq!(infill(Goal::Speed, 25), None);
+    }
+
+    #[test]
+    fn abs_and_asa_cap_the_fan_without_a_measured_model() {
+        for filament in ["Hyper ABS @K2 Plus-all", "Generic ASA @K2 Plus-all"] {
+            for shape in [None, Some(&cube(None, None))] {
+                let picks = tune(
+                    Goal::Balanced,
+                    filament,
+                    json!({"partFan": 80}),
+                    shape,
+                    PastPrints::default(),
+                );
+                assert_eq!(
+                    number(&picks, SettingKey::PartFan),
+                    Some(30.0),
+                    "{filament}"
+                );
+            }
+        }
+        let pla = tune(
+            Goal::Balanced,
+            PLA,
+            json!({"partFan": 80}),
+            None,
+            PastPrints::default(),
+        );
+        assert_eq!(number(&pla, SettingKey::PartFan), None);
+    }
+
+    #[test]
+    fn auto_tune_turns_calibration_off_for_tpu_only() {
+        let calibration = |filament| {
+            let picks = tune(
+                Goal::Balanced,
+                filament,
+                json!({"calibration": true}),
+                None,
+                PastPrints::default(),
+            );
+            picks
+                .get(&SettingKey::Calibration)
+                .map(|pick| pick.value.is_on())
+        };
+        assert_eq!(calibration(TPU), Some(false));
+        for filament in [PLA, "Generic PETG @K2 Plus-all", "Hyper ABS @K2 Plus-all"] {
+            assert_eq!(calibration(filament), None, "{filament}");
+        }
+
+        let registry = ProfileRegistry::bundled().unwrap();
+        let shipped = |filament, advance: Option<f64>| {
+            let mut profiles = registry.resolve(K2, None, &[filament]).unwrap();
+            profiles.tune(Tuning::default(), &[advance]).unwrap();
+            profiles
+                .setting(SettingKey::Calibration)
+                .map(|on| on.is_on())
+        };
+        assert_eq!(shipped(PLA, None), Some(true));
+        assert_eq!(shipped(PLA, Some(0.036)), Some(false));
+        assert_eq!(shipped(TPU, None), Some(false));
+    }
+
+    #[test]
+    fn the_widest_brim_past_prints_ask_for_wins() {
+        let past = PastPrints {
+            filament: "Hyper PLA".into(),
+            seen: [(Outcome::Adhesion, 1), (Outcome::Warping, 1)].into(),
+            ..PastPrints::default()
+        };
+        let picks = tune(Goal::Balanced, PLA, json!({"brimWidth": 2}), None, past);
+        assert_eq!(number(&picks, SettingKey::BrimWidth), Some(8.0));
+    }
 }

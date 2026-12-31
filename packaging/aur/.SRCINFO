@@ -1,6 +1,6 @@
 pkgbase = grokhub
 	pkgdesc = Nyx Agent: a gaming and PC companion desktop app, built with Tauri, and its LAN hub; no Electron
-	pkgver = 3.17.0
+	pkgver = 3.18.0
 	pkgrel = 1
 	url = https://github.com/blackviperxiii-ui/GrokHub
 	install = grokhub.install
@@ -15,13 +15,14 @@ pkgbase = grokhub
 	depends = webkit2gtk-4.1
 	depends = gtk3
 	depends = libayatana-appindicator
+	depends = alsa-lib
 	depends = hicolor-icon-theme
 	optdepends = ffmpeg: Imagine video
 	optdepends = alsa-utils: Hey Grok mic
 	optdepends = llama-cpp: local model engine (alternative to in-app download)
 	options = !debug
 	options = !lto
-	source = grokhub::git+https://github.com/blackviperxiii-ui/GrokHub.git#tag=v3.17.0
+	source = grokhub::git+https://github.com/blackviperxiii-ui/GrokHub.git#tag=v3.18.0
 	sha256sums = SKIP
 
 pkgname = grokhub

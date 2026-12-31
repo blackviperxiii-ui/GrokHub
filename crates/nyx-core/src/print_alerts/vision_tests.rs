@@ -68,13 +68,13 @@ impl Fake {
             .push_back((200, json!({"detections": detections}).to_string()));
     }
 
-    fn config(&self, vlm: Option<VisionModel>) -> VisionConfig {
+    fn config(&self, vlm: Option<&str>) -> VisionConfig {
         VisionConfig {
             enabled: true,
             obico_port: self.port,
             docker_bridge: false,
             vlm: vlm.map(|model| VisionModelConfig {
-                model,
+                model: model.into(),
                 port: self.port,
             }),
         }
@@ -273,7 +273,7 @@ fn alerts_only_after_two_consecutive_flagged_frames() {
 #[test]
 fn local_vision_model_gives_a_structured_second_opinion() {
     let fake = Fake::new();
-    let mut guard = VisionGuard::new(fake.config(Some(VisionModel::Qwen3Vl8b))).unwrap();
+    let mut guard = VisionGuard::new(fake.config(Some("Qwen3-VL-8B-Instruct-Q4_K_M"))).unwrap();
     warm(&mut guard);
 
     fake.push(0.0);
@@ -321,9 +321,9 @@ fn local_vision_model_gives_a_structured_second_opinion() {
     assert!(mismatch
         .vlm_error
         .unwrap()
-        .contains("isn't serving Qwen3-VL-8B-Instruct-GGUF"));
+        .contains("isn't serving Qwen3-VL-8B-Instruct-Q4_K_M"));
 
-    let mut second = VisionGuard::new(fake.config(Some(VisionModel::Qwen36))).unwrap();
+    let mut second = VisionGuard::new(fake.config(Some("qwen3.6-35b-a3b"))).unwrap();
     warm(&mut second);
     for _ in 0..2 {
         fake.push(0.9);
@@ -339,6 +339,54 @@ fn local_vision_model_gives_a_structured_second_opinion() {
             reason: "Spaghetti on the bed.".into()
         })
     );
+}
+
+#[test]
+fn a_served_model_is_found_by_file_path_or_alias_and_never_by_another_name() {
+    let ids = ["/m/other-7b.gguf", "/m/Eyes-8B-Instruct-Q4_K_M.gguf"];
+    assert_eq!(served(&ids, "Eyes-8B-Instruct-Q4_K_M"), Some(ids[1]));
+    assert_eq!(served(&ids, "eyes-8b"), Some(ids[1]));
+    assert_eq!(
+        served(&["maker/eyes-8b"], "Eyes-8B-Instruct-Q4_K_M"),
+        Some("maker/eyes-8b")
+    );
+    assert_eq!(served(&["eyes:8b"], "eyes:8b"), Some("eyes:8b"));
+    assert_eq!(
+        served(&["eyes-8b", "eyes-8b-q8"], "eyes-8b-q8"),
+        Some("eyes-8b-q8")
+    );
+    assert_eq!(served(&["eyes-80b"], "eyes-8"), None);
+    assert_eq!(served(&["", "other"], "eyes-8b"), None);
+}
+
+#[test]
+fn a_model_with_a_maker_is_never_swapped_for_another_makers() {
+    let ids = ["vendor-a/eyes:8b", "vendor-b/eyes:8b"];
+    assert_eq!(served(&ids, "vendor-b/eyes:8b"), Some(ids[1]));
+    assert_eq!(served(&ids[..1], "vendor-b/eyes:8b"), None);
+    // Ollama puts the registry in front of a model from another one.
+    assert_eq!(
+        served(&["hf.co/Vendor-B/eyes:8b"], "vendor-b/eyes:8b"),
+        Some("hf.co/Vendor-B/eyes:8b")
+    );
+}
+
+#[test]
+fn a_blank_model_name_is_refused() {
+    let config = |model: &str| VisionConfig {
+        enabled: true,
+        vlm: Some(VisionModelConfig {
+            model: model.into(),
+            port: 8080,
+        }),
+        ..VisionConfig::default()
+    };
+    assert_eq!(
+        config(" ").validate().unwrap_err(),
+        "Choose the vision model again."
+    );
+    assert!(config("eyes\n8b").validate().is_err());
+    assert_eq!(config("eyes-8b").validate(), Ok(()));
 }
 
 #[test]

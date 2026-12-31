@@ -235,11 +235,22 @@ fn a_browser_grant_names_the_browser_and_offers_another() {
 
 #[test]
 fn a_long_path_keeps_both_ends() {
-    let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
-    assert_eq!(
-        middle_ellipsis(long, 32),
-        "/tmp/gh-scop…/clients/hale/notes"
-    );
+    let long = std::env::temp_dir()
+        .join("gh-scopes-shots")
+        .join("home")
+        .join("Documents")
+        .join("Projects")
+        .join("2026")
+        .join("clients")
+        .join("hale")
+        .join("notes");
+    let text = long.to_string_lossy();
+    assert!(text.chars().count() > 32, "{text}");
+    let shown = middle_ellipsis(&text, 32);
+    assert_eq!(shown.chars().count(), 32);
+    let (head, tail) = shown.split_once('…').expect("ellipsis");
+    assert!(text.starts_with(head), "{shown}");
+    assert!(text.ends_with(tail), "{shown}");
     assert_eq!(middle_ellipsis("/srv/notes", 32), "/srv/notes");
 }
 

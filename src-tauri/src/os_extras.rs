@@ -6,20 +6,25 @@
 //! A notification never breaks chat: with no notification server (or no
 //! session bus on Linux) the plugin drops it and the turn carries on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nyx_agent::PermAnswer;
-use tauri::{AppHandle, Emitter, Manager, State, Wry};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 use tauri_plugin_notification::{Action, ActionPerformed, ActionType, NotificationExt as _};
 use tauri_plugin_window_state::StateFlags;
 
 use crate::agent::UiEvent;
+use crate::print_lab::notice::{PrintNotice, PRINT_NOTICE_EVENT};
 use crate::settings::ShellSettings;
-use crate::{capabilities, settings, ChatEvent, SettingsView, ShellState, CHAT_EVENT};
+use crate::{
+    capabilities, change_settings, off_main, off_main_in_turn, save_and_view, settings, ChatEvent,
+    SettingsView, ShellState, CHAT_EVENT,
+};
 
 /// Shows the window from anywhere. The egui cabin holds Super+G and
 /// Super+Shift+Esc, so this one stays clear of both.
@@ -86,12 +91,38 @@ pub fn companion_ping_ok(enabled: bool, focused: bool, quiet: bool) -> bool {
 /// The page's event for the bell: a game companion ping went out.
 pub const GAME_NOTICE_EVENT: &str = "game-companion-notice";
 
+/// The page's event for a clicked notification: go to its target.
+pub const NAVIGATE_EVENT: &str = "notice://navigate";
+
+/// Where a click on a notification lands. The page reads `kind` the way it
+/// reads a bell entry's button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DeepLink {
+    /// One chat.
+    Chat {
+        id: String,
+    },
+    /// Print Lab, at this printer when it is named.
+    PrintLab {
+        printer: String,
+    },
+    Automations,
+    Workboard,
+    Pulse,
+}
+
 /// Delivery urgency tier for desktop notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationTier {
-    /// Bypass "Only important": approvals, completed replies, blocked cards.
+    /// Safety and waiting steps: a failing print, an OK to give. Goes out in
+    /// quiet hours and mid-game.
+    Critical,
+    /// Bypass "Only important", but wait out quiet hours and a running game:
+    /// completed replies, blocked cards.
     Urgent,
-    /// Standard completion notices suppressed under "Only important".
+    /// Standard completion notices suppressed under "Only important", in
+    /// quiet hours and mid-game.
     Standard,
     /// Low-noise background notices obeying quiet hours and game suppression.
     Quiet,
@@ -106,15 +137,24 @@ pub enum NotificationKind {
     WorkboardBlocked,
     GameLaunch,
     ProactiveReminder,
+    /// A print failed, or the vision failure guard thinks it is failing.
+    PrintFailure,
+    /// A print finished, stalled, or ran out of filament.
+    PrintStatus,
 }
 
 /// Pure tier lookup table mapping each notification kind to its urgency tier.
 pub const fn tier(kind: NotificationKind) -> NotificationTier {
     match kind {
-        NotificationKind::PermissionAsk
-        | NotificationKind::ReplyFinished
-        | NotificationKind::WorkboardBlocked => NotificationTier::Urgent,
-        NotificationKind::AutomationFinished => NotificationTier::Standard,
+        NotificationKind::PermissionAsk | NotificationKind::PrintFailure => {
+            NotificationTier::Critical
+        }
+        NotificationKind::ReplyFinished | NotificationKind::WorkboardBlocked => {
+            NotificationTier::Urgent
+        }
+        NotificationKind::AutomationFinished | NotificationKind::PrintStatus => {
+            NotificationTier::Standard
+        }
         NotificationKind::GameLaunch | NotificationKind::ProactiveReminder => {
             NotificationTier::Quiet
         }
@@ -131,48 +171,60 @@ pub struct DeliveryInput {
     pub quiet: bool,
     pub gaming: bool,
     pub remote_owned: bool,
+    /// Settings → General: a failing print alerts in quiet hours and mid-game.
+    pub critical_prints: bool,
+    /// Settings → General: Print Lab alerts play the chime.
+    pub chime: bool,
 }
 
-/// Pure delivery decision returned by `decide_delivery`.
+/// Pure delivery decision returned by `decide_delivery`: the channels one
+/// notice goes out on. The bell and the toasts are the page's own channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryDecision {
+    /// The OS notification, only while the window is not the one in front.
     pub os_toast: bool,
-    pub tray_dot: bool,
+    /// The chime, for a Print Lab alert that may interrupt now.
+    pub chime: bool,
 }
 
-/// Pure notification gate deciding whether an OS toast and tray unread badge apply.
+/// Pure notification gate deciding the OS toast and the chime.
 pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
-    if !input.enabled || input.remote_owned || input.focused {
+    if !input.enabled || input.remote_owned {
         return DeliveryDecision {
             os_toast: false,
-            tray_dot: false,
+            chime: false,
         };
     }
-    let allowed = match tier(input.kind) {
-        NotificationTier::Urgent => true,
-        NotificationTier::Standard => !input.notify_important,
+    let hushed = input.quiet || input.gaming;
+    let print = matches!(
+        input.kind,
+        NotificationKind::PrintFailure | NotificationKind::PrintStatus
+    );
+    // With the bypass switched off a failing print waits like a finished reply.
+    let tier = if input.kind == NotificationKind::PrintFailure && !input.critical_prints {
+        NotificationTier::Urgent
+    } else {
+        tier(input.kind)
+    };
+    let allowed = match tier {
+        NotificationTier::Critical => true,
+        NotificationTier::Urgent => !hushed,
+        NotificationTier::Standard => !input.notify_important && !hushed,
         NotificationTier::Quiet => match input.kind {
             NotificationKind::GameLaunch => !input.quiet,
-            NotificationKind::ProactiveReminder => !input.quiet && !input.gaming,
-            _ => !input.quiet,
+            _ => !hushed,
         },
     };
     DeliveryDecision {
-        os_toast: allowed,
-        tray_dot: allowed,
+        os_toast: allowed && !input.focused,
+        chime: allowed && print && input.chime,
     }
 }
 
 static UNREAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAKE_LISTENING: AtomicBool = AtomicBool::new(false);
 
-/// Current count of unread background notifications shown on the tray tooltip.
-#[cfg(test)]
-pub fn unread_count() -> usize {
-    UNREAD_COUNT.load(Ordering::Relaxed)
-}
-
-/// Tray tooltip string reflecting unread background notification count.
+/// Tray tooltip string reflecting the bell's unread count.
 pub fn tray_tooltip(unread: usize) -> String {
     let product = nyx_core::brand::product_name();
     if unread == 0 {
@@ -193,10 +245,18 @@ pub fn tray_tooltip_with_mic(unread: usize, wake_listening: bool) -> String {
     }
 }
 
-fn sync_tray_unread(app: &AppHandle, count: usize) {
+/// The tooltip for what the window last reported: the bell's unread count and
+/// whether the local mic gate is listening.
+fn current_tray_tooltip() -> String {
+    tray_tooltip_with_mic(
+        UNREAD_COUNT.load(Ordering::Relaxed),
+        WAKE_LISTENING.load(Ordering::Relaxed),
+    )
+}
+
+fn sync_tray_tooltip(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
-        let wake = WAKE_LISTENING.load(Ordering::Relaxed);
-        let _ = tray.set_tooltip(Some(tray_tooltip_with_mic(count, wake)));
+        let _ = tray.set_tooltip(Some(current_tray_tooltip()));
     }
 }
 
@@ -204,22 +264,15 @@ fn sync_tray_unread(app: &AppHandle, count: usize) {
 /// actively listening.
 pub fn sync_tray_wake(app: &AppHandle, wake_listening: bool) {
     WAKE_LISTENING.store(wake_listening, Ordering::Relaxed);
-    sync_tray_unread(app, UNREAD_COUNT.load(Ordering::Relaxed));
+    sync_tray_tooltip(app);
 }
 
-/// Increments the tray unread badge when a background notification fires.
-pub fn mark_unread(app: &AppHandle) {
-    let next = UNREAD_COUNT
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    sync_tray_unread(app, next);
-}
-
-/// Clears any unread tray indicator once the person returns to any app window.
-pub fn clear_unread(app: &AppHandle) {
-    if UNREAD_COUNT.swap(0, Ordering::Relaxed) > 0 {
-        sync_tray_unread(app, 0);
-    }
+/// The window's bell is the one count of unread notifications. It reports the
+/// number here whenever it changes, so the tray tooltip always matches it.
+#[tauri::command]
+pub async fn set_tray_unread(app: AppHandle, count: usize) {
+    UNREAD_COUNT.store(count, Ordering::Relaxed);
+    sync_tray_tooltip(&app);
 }
 
 /// True when any webview window in this app currently holds focus.
@@ -263,8 +316,13 @@ pub struct Ask {
 pub struct Pending {
     next: AtomicI32,
     asks: Mutex<HashMap<i32, Ask>>,
+    /// Where each notification still out leads, oldest first.
+    links: Mutex<VecDeque<(i32, DeepLink)>>,
     viewed_chat: Mutex<Option<String>>,
 }
+
+/// How many notifications keep their click target; the oldest drop.
+pub const LINKS_KEPT: usize = 64;
 
 impl Pending {
     pub fn set_viewed_chat(&self, conversation_id: Option<String>) {
@@ -278,6 +336,33 @@ impl Pending {
 
     fn asks(&self) -> MutexGuard<'_, HashMap<i32, Ask>> {
         self.asks.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn links(&self) -> MutexGuard<'_, VecDeque<(i32, DeepLink)>> {
+        self.links.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Records where a click on notification `id` leads. Called before the
+    /// notification shows, so a click can never beat its target.
+    pub fn remember(&self, id: i32, link: DeepLink) {
+        let mut links = self.links();
+        links.retain(|(known, _)| *known != id);
+        links.push_back((id, link));
+        while links.len() > LINKS_KEPT {
+            links.pop_front();
+        }
+    }
+
+    /// Where a click on notification `id` leads. The target stays, since a
+    /// notification center may report a click on the same notification again,
+    /// and a clicked one is the last to drop.
+    pub fn link(&self, id: i32) -> Option<DeepLink> {
+        let mut links = self.links();
+        let at = links.iter().position(|(known, _)| *known == id)?;
+        let entry = links.remove(at)?;
+        let link = entry.1.clone();
+        links.push_back(entry);
+        Some(link)
     }
 
     /// A new notification id, never 0.
@@ -425,14 +510,21 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
     let Some(clicked) = parse_action(performed.action_id()) else {
         return;
     };
-    let Some(answer) = clicked.answer() else {
-        crate::show_main(app);
-        return;
-    };
-    let Some(id) = performed.notification().map(|shown| shown.id()) else {
-        return;
-    };
+    let id = performed.notification().map(|shown| shown.id());
     let state = app.state::<ShellState>();
+    let Some(answer) = clicked.answer() else {
+        // Open, or a click on the body (`tap`): the window comes up on the
+        // notification's own chat, printer or page. A target that has
+        // dropped still opens the window, where the bell has the entry.
+        crate::show_main(app);
+        if let Some(link) = id.and_then(|id| state.notified.link(id)) {
+            let _ = app.emit(NAVIGATE_EVENT, link);
+        }
+        return;
+    };
+    let Some(id) = id else {
+        return;
+    };
     // No step waits on a person's yes now: the click only clears the ask.
     let answered = state.notified.answer_notification(id, |ask| {
         crate::helper_asks::answered(&ask.conversation_id, &ask.call_id);
@@ -440,17 +532,22 @@ fn on_click(app: &AppHandle, performed: &ActionPerformed) {
     if let Some(ask) = answered {
         let _ = app.emit(
             CHAT_EVENT,
-            ChatEvent {
-                conversation_id: &ask.conversation_id,
-                event: &UiEvent::Answered {
+            ChatEvent::new(
+                &ask.conversation_id,
+                &UiEvent::Answered {
                     id: ask.call_id,
                     answer: crate::agent::answer_word(answer).to_string(),
                 },
-            },
+            ),
         );
     }
 }
 
+/// Shows one OS notification. No sound is named: the system's default plays,
+/// and a sound file's path would make a Windows toast silent (the optional
+/// chime is `crate::chime`). Windows leaks about three handles per toast
+/// (tauri-plugin-notification issue #3850, still open), so toasts stay few:
+/// `decide_delivery` sends one only while the window is in the background.
 fn notify(app: &AppHandle, id: i32, title: &str, body: &str, ask: bool) {
     let mut note = app.notification().builder().id(id).title(title).body(body);
     if ask {
@@ -461,17 +558,24 @@ fn notify(app: &AppHandle, id: i32, title: &str, body: &str, ask: bool) {
     }
 }
 
-/// Single desktop notification delivery gate checking focus, settings, quiet hours,
-/// gaming guard, and remote session ownership, and updating the tray unread dot.
-fn deliver(
+/// One notification on its way out.
+struct Note<'a> {
+    kind: NotificationKind,
+    conversation_id: Option<&'a str>,
+    /// Where a click on it lands.
+    link: DeepLink,
+    title: &'a str,
+    body: &'a str,
+    ask: bool,
+}
+
+/// The delivery gate's reading of this moment: focus, settings, quiet hours,
+/// the gaming guard and remote session ownership.
+fn gate(
     app: &AppHandle,
     kind: NotificationKind,
     conversation_id: Option<&str>,
-    id_fn: impl FnOnce() -> i32,
-    title: &str,
-    body: &str,
-    ask: bool,
-) -> bool {
+) -> DeliveryDecision {
     let state = app.state::<ShellState>();
     let settings = crate::current(&state);
     let enabled = settings.notifications && capabilities::current().notifications;
@@ -479,7 +583,7 @@ fn deliver(
         conversation_id.is_some_and(|cid| app.state::<Arc<crate::remote::WebAccess>>().owns(cid));
     let quiet = quiet_now(&state.config_dir, nyx_core::now_ms());
     let gaming = nyx_desktop::game_guard::peek().gaming;
-    let decision = decide_delivery(DeliveryInput {
+    decide_delivery(DeliveryInput {
         kind,
         enabled,
         notify_important: settings.notify_important,
@@ -498,16 +602,62 @@ fn deliver(
         quiet,
         gaming,
         remote_owned,
-    });
+        critical_prints: settings.print_critical_alerts,
+        chime: settings.alert_chime,
+    })
+}
+
+/// Sends `note` on the channels `decision` chose. True when the OS
+/// notification went out.
+fn send(
+    app: &AppHandle,
+    decision: DeliveryDecision,
+    note: &Note<'_>,
+    id_fn: impl FnOnce() -> i32,
+) -> bool {
+    if decision.chime {
+        crate::chime::play();
+    }
     if !decision.os_toast {
         return false;
     }
     let id = id_fn();
-    notify(app, id, title, body, ask);
-    if decision.tray_dot {
-        mark_unread(app);
-    }
+    app.state::<ShellState>()
+        .notified
+        .remember(id, note.link.clone());
+    notify(app, id, note.title, note.body, note.ask);
     true
+}
+
+/// Single desktop notification delivery gate checking focus, settings, quiet hours,
+/// gaming guard, and remote session ownership.
+fn deliver(app: &AppHandle, note: Note<'_>, id_fn: impl FnOnce() -> i32) -> bool {
+    // Catch-up sync must not spam OS notifications or badge bursts.
+    if crate::hub_join::catchup_suppressing() {
+        return false;
+    }
+    let decision = gate(app, note.kind, note.conversation_id);
+    send(app, decision, &note, id_fn)
+}
+
+/// How much of a chat's name a notification shows.
+const TITLE_CHARS: usize = 60;
+
+/// The finished-reply notification's words: the app's name and the chat's,
+/// "your chat" while the chat has no name yet.
+pub fn reply_finished_body(product: &str, chat_title: Option<&str>) -> String {
+    let name = chat_title
+        .map(|title| short(title, TITLE_CHARS))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "your chat".to_string());
+    format!("{product} finished replying in {name}")
+}
+
+/// The chat a turn belongs to: a side answer (`<chat>~side-<n>`) is its chat's.
+fn chat_of(conversation_id: &str) -> &str {
+    conversation_id
+        .split_once("~side-")
+        .map_or(conversation_id, |(chat, _)| chat)
 }
 
 /// Chat's notifications: an OK to give, with Deny and Open, and a finished
@@ -526,33 +676,55 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
             let product = nyx_core::brand::product_name();
             deliver(
                 app,
-                NotificationKind::PermissionAsk,
-                Some(conversation_id),
+                Note {
+                    kind: NotificationKind::PermissionAsk,
+                    conversation_id: Some(conversation_id),
+                    link: DeepLink::Chat {
+                        id: chat_of(conversation_id).to_string(),
+                    },
+                    title: &format!("{product} wants to run {}", short(title, DETAIL_CHARS)),
+                    body: &short(action, DETAIL_CHARS),
+                    ask: true,
+                },
                 || {
                     state.notified.add(Ask {
                         conversation_id: conversation_id.to_string(),
                         call_id: id.clone(),
                     })
                 },
-                &format!("{product} wants to run {}", short(title, DETAIL_CHARS)),
-                &short(action, DETAIL_CHARS),
-                true,
             );
         }
-        UiEvent::Done { stop, worked } => {
+        UiEvent::Done { stop, worked, .. } => {
             let retired = state.notified.end(conversation_id);
             if !retired.is_empty() {
                 let _ = app.notification().remove_active(retired);
             }
             if *worked && says_finished(stop) {
-                deliver(
+                let chat = chat_of(conversation_id);
+                let decision = gate(app, NotificationKind::ReplyFinished, Some(conversation_id));
+                // The chat's name is read only for a notification that shows.
+                let body = if decision.os_toast {
+                    let title = crate::history::saved(&state.config_dir, chat)
+                        .ok()
+                        .map(|saved| saved.title);
+                    reply_finished_body(nyx_core::brand::product_name(), title.as_deref())
+                } else {
+                    String::new()
+                };
+                send(
                     app,
-                    NotificationKind::ReplyFinished,
-                    Some(conversation_id),
+                    decision,
+                    &Note {
+                        kind: NotificationKind::ReplyFinished,
+                        conversation_id: Some(conversation_id),
+                        link: DeepLink::Chat {
+                            id: chat.to_string(),
+                        },
+                        title: "Reply finished",
+                        body: &body,
+                        ask: false,
+                    },
                     || state.notified.fresh_id(),
-                    "Reply finished",
-                    "Grok's reply is ready.",
-                    false,
                 );
             }
         }
@@ -573,16 +745,24 @@ pub fn answered_in_window(
     }
 }
 
-/// A Run now finished while the window was in the background.
-pub fn automation_finished(app: &AppHandle, name: &str) {
+/// An automation run ended while the window was in the background: a Run
+/// now, a scheduled run or a webhook run, finished or failed.
+pub fn automation_finished(app: &AppHandle, name: &str, ok: bool) {
     deliver(
         app,
-        NotificationKind::AutomationFinished,
-        None,
+        Note {
+            kind: NotificationKind::AutomationFinished,
+            conversation_id: None,
+            link: DeepLink::Automations,
+            title: if ok {
+                "Automation finished"
+            } else {
+                "Automation failed"
+            },
+            body: &short(name, DETAIL_CHARS),
+            ask: false,
+        },
         || app.state::<ShellState>().notified.fresh_id(),
-        "Automation finished",
-        &short(name, DETAIL_CHARS),
-        false,
     );
 }
 
@@ -590,12 +770,40 @@ pub fn automation_finished(app: &AppHandle, name: &str) {
 pub fn auto_resume_stopped(app: &AppHandle, text: &str) {
     deliver(
         app,
-        NotificationKind::WorkboardBlocked,
-        None,
+        Note {
+            kind: NotificationKind::WorkboardBlocked,
+            conversation_id: None,
+            link: DeepLink::Workboard,
+            title: "Workboard",
+            body: &short(text, DETAIL_CHARS),
+            ask: false,
+        },
         || app.state::<ShellState>().notified.fresh_id(),
-        "Workboard",
-        &short(text, DETAIL_CHARS),
-        false,
+    );
+}
+
+/// A Print Lab alert: the page's bell and toasts hear it whatever the
+/// window is doing, and the OS notification goes out through the same gate
+/// as every other one. A failing print is Critical; the rest are Standard.
+pub fn print_notice(app: &AppHandle, notice: &PrintNotice) {
+    let _ = app.emit(PRINT_NOTICE_EVENT, notice);
+    deliver(
+        app,
+        Note {
+            kind: if notice.alert.is_failure() {
+                NotificationKind::PrintFailure
+            } else {
+                NotificationKind::PrintStatus
+            },
+            conversation_id: None,
+            link: DeepLink::PrintLab {
+                printer: notice.printer.clone(),
+            },
+            title: &short(&notice.title, DETAIL_CHARS),
+            body: &short(&notice.body, DETAIL_CHARS),
+            ask: false,
+        },
+        || app.state::<ShellState>().notified.fresh_id(),
     );
 }
 
@@ -614,12 +822,15 @@ pub fn game_launch(app: &AppHandle, card: &nyx_core::UpdateCard) {
     let body = card.body.clone().unwrap_or_default();
     if !deliver(
         app,
-        NotificationKind::GameLaunch,
-        None,
+        Note {
+            kind: NotificationKind::GameLaunch,
+            conversation_id: None,
+            link: DeepLink::Pulse,
+            title: &card.title,
+            body: &short(&body, DETAIL_CHARS),
+            ask: false,
+        },
         || app.state::<ShellState>().notified.fresh_id(),
-        &card.title,
-        &short(&body, DETAIL_CHARS),
-        false,
     ) {
         return;
     }
@@ -655,6 +866,8 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         quiet,
         gaming,
         remote_owned: false,
+        critical_prints: settings.print_critical_alerts,
+        chime: settings.alert_chime,
     });
     if !preview.os_toast {
         return;
@@ -666,28 +879,44 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         quiet_hours: quiet,
         day: &day,
     };
+    with_reminder_slot(&state.config_dir, &ask, || {
+        // The person may have started something since the first look.
+        !nyx_desktop::signals::outreach_presence().busy
+            && deliver(
+                app,
+                Note {
+                    kind: NotificationKind::ProactiveReminder,
+                    conversation_id: None,
+                    link: DeepLink::Pulse,
+                    title: "Coming up",
+                    body: &short(title, DETAIL_CHARS),
+                    ask: false,
+                },
+                || state.notified.fresh_id(),
+            )
+    });
+}
+
+/// Takes one of the day's reminder notifications for `send`, and gives it
+/// back when nothing went out: a busy person or a held-back notification
+/// must not use up the day's allowance. True when the reminder was sent.
+fn with_reminder_slot(
+    dir: &std::path::Path,
+    ask: &nyx_core::pulse::PingAsk<'_>,
+    send: impl FnOnce() -> bool,
+) -> bool {
     {
         let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gate = nyx_core::pulse::PingGate::load(&state.config_dir);
-        if !gate.take(&ask) {
-            return;
-        }
-        if gate.save(&state.config_dir).is_err() {
-            return;
+        let mut gate = nyx_core::pulse::PingGate::load(dir);
+        if !gate.take(ask) || gate.save(dir).is_err() {
+            return false;
         }
     }
-    if nyx_desktop::signals::outreach_presence().busy {
-        return;
+    if send() {
+        return true;
     }
-    deliver(
-        app,
-        NotificationKind::ProactiveReminder,
-        None,
-        || state.notified.fresh_id(),
-        "Coming up",
-        &short(title, DETAIL_CHARS),
-        false,
-    );
+    refund_proactive_toast(dir, ask.day);
+    false
 }
 
 /// Reserve one of the day's proactive notifications. A count that cannot be
@@ -731,12 +960,17 @@ pub(crate) fn proactive_conversation(
             && !presence.low_power
             && deliver(
                 app,
-                NotificationKind::ProactiveReminder,
-                Some(&out.conversation_id),
+                Note {
+                    kind: NotificationKind::ProactiveReminder,
+                    conversation_id: Some(&out.conversation_id),
+                    link: DeepLink::Chat {
+                        id: out.conversation_id.clone(),
+                    },
+                    title: &short(&out.title, DETAIL_CHARS),
+                    body: &short(&out.text, DETAIL_CHARS),
+                    ask: false,
+                },
                 || state.notified.fresh_id(),
-                &short(&out.title, DETAIL_CHARS),
-                &short(&out.text, DETAIL_CHARS),
-                false,
             )
     };
     // Only an OS notification uses the daily toast allowance. The in-app
@@ -764,12 +998,6 @@ fn hotkey(app: &AppHandle, on: bool) -> Result<(), String> {
             .map_err(|err| format!("Couldn't clear the hotkey: {err}")),
         _ => Ok(()),
     }
-}
-
-fn store(state: &ShellState, next: ShellSettings) -> Result<SettingsView, String> {
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(crate::view(&next))
 }
 
 const LEGACY_WIN_OLD_AUTOSTART_NAME: &str = "GrokHub Shell";
@@ -1006,57 +1234,85 @@ fn cleanup_legacy_autostart() {
 
 /// Settings → General → start at login, as the OS has it.
 #[tauri::command]
-pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
+pub async fn get_autostart(app: AppHandle) -> Result<bool, String> {
     capabilities::needs(capabilities::current().autostart, "Start at login")?;
-    app.autolaunch().is_enabled().map_err(|err| err.to_string())
+    off_main(move || app.autolaunch().is_enabled().map_err(|err| err.to_string())).await?
 }
 
 #[tauri::command]
-pub fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
+pub async fn set_autostart(app: AppHandle, on: bool) -> Result<bool, String> {
     capabilities::needs(capabilities::current().autostart, "Start at login")?;
-    let login = app.autolaunch();
-    if on {
-        login.enable().map_err(|err| err.to_string())?;
-        let active = login.is_enabled().map_err(|err| err.to_string())?;
-        if active {
+    off_main_in_turn(move || {
+        let login = app.autolaunch();
+        if on {
+            login.enable().map_err(|err| err.to_string())?;
+            let active = login.is_enabled().map_err(|err| err.to_string())?;
+            if active {
+                cleanup_legacy_autostart();
+            }
+            Ok(active)
+        } else {
+            login.disable().map_err(|err| err.to_string())?;
             cleanup_legacy_autostart();
+            login.is_enabled().map_err(|err| err.to_string())
         }
-        Ok(active)
-    } else {
-        login.disable().map_err(|err| err.to_string())?;
-        cleanup_legacy_autostart();
-        login.is_enabled().map_err(|err| err.to_string())
-    }
+    })
+    .await?
 }
 
 /// Settings → General → the summon hotkey. Saved only once it is set.
 #[tauri::command]
-pub fn set_summon_hotkey(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    on: bool,
-) -> Result<SettingsView, String> {
+pub async fn set_summon_hotkey(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().summon_hotkey, "The summon hotkey")?;
-    hotkey(&app, on)?;
-    store(
-        &state,
-        ShellSettings {
-            summon_hotkey: on,
-            ..crate::current(&state)
-        },
-    )
+    off_main_in_turn(move || {
+        hotkey(&app, on)?;
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                summon_hotkey: on,
+                ..now
+            })
+        })?;
+        Ok(crate::view(&next))
+    })
+    .await?
 }
 
 #[tauri::command]
-pub fn set_notifications(state: State<'_, ShellState>, on: bool) -> Result<SettingsView, String> {
+pub async fn set_notifications(app: AppHandle, on: bool) -> Result<SettingsView, String> {
     capabilities::needs(capabilities::current().notifications, "Notifications")?;
-    store(
-        &state,
-        ShellSettings {
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
             notifications: on,
-            ..crate::current(&state)
-        },
-    )
+            ..now
+        })
+    })
+    .await
+}
+
+/// Settings → General: a failing print alerts in quiet hours and mid-game.
+#[tauri::command]
+pub async fn set_print_critical_alerts(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    capabilities::needs(capabilities::current().notifications, "Notifications")?;
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
+            print_critical_alerts: on,
+            ..now
+        })
+    })
+    .await
+}
+
+/// Settings → General: Print Lab alerts play the chime.
+#[tauri::command]
+pub async fn set_alert_chime(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    capabilities::needs(capabilities::current().notifications, "Notifications")?;
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
+            alert_chime: on,
+            ..now
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1306,105 +1562,375 @@ mod tests {
 
     #[test]
     fn tier_table_maps_every_notification_kind() {
-        assert_eq!(
-            tier(NotificationKind::PermissionAsk),
-            NotificationTier::Urgent
-        );
-        assert_eq!(
-            tier(NotificationKind::ReplyFinished),
-            NotificationTier::Urgent
-        );
-        assert_eq!(
-            tier(NotificationKind::WorkboardBlocked),
-            NotificationTier::Urgent
-        );
-        assert_eq!(
-            tier(NotificationKind::AutomationFinished),
-            NotificationTier::Standard
-        );
-        assert_eq!(tier(NotificationKind::GameLaunch), NotificationTier::Quiet);
-        assert_eq!(
-            tier(NotificationKind::ProactiveReminder),
-            NotificationTier::Quiet
-        );
+        use NotificationKind::*;
+        let table = [
+            (PermissionAsk, NotificationTier::Critical),
+            (PrintFailure, NotificationTier::Critical),
+            (ReplyFinished, NotificationTier::Urgent),
+            (WorkboardBlocked, NotificationTier::Urgent),
+            (AutomationFinished, NotificationTier::Standard),
+            (PrintStatus, NotificationTier::Standard),
+            (GameLaunch, NotificationTier::Quiet),
+            (ProactiveReminder, NotificationTier::Quiet),
+        ];
+        for (kind, want) in table {
+            assert_eq!(tier(kind), want, "{kind:?}");
+        }
     }
+
+    const BASE: DeliveryInput = DeliveryInput {
+        kind: NotificationKind::AutomationFinished,
+        enabled: true,
+        notify_important: false,
+        focused: false,
+        quiet: false,
+        gaming: false,
+        remote_owned: false,
+        critical_prints: true,
+        chime: false,
+    };
+    const SHOWN: DeliveryDecision = DeliveryDecision {
+        os_toast: true,
+        chime: false,
+    };
+    const NOTHING: DeliveryDecision = DeliveryDecision {
+        os_toast: false,
+        chime: false,
+    };
 
     #[test]
     fn deliver_gate_suppresses_when_focused_and_enforces_tier_rules() {
-        let base = DeliveryInput {
-            kind: NotificationKind::AutomationFinished,
-            enabled: true,
-            notify_important: false,
-            focused: false,
-            quiet: false,
-            gaming: false,
-            remote_owned: false,
-        };
-        assert_eq!(
-            decide_delivery(base),
-            DeliveryDecision {
-                os_toast: true,
-                tray_dot: true
-            }
-        );
-        // Any focused app window suppresses both toast and unread tray badge.
+        assert_eq!(decide_delivery(BASE), SHOWN);
+        // Any focused app window suppresses the toast.
         assert_eq!(
             decide_delivery(DeliveryInput {
                 focused: true,
                 kind: NotificationKind::PermissionAsk,
-                ..base
+                ..BASE
             }),
-            DeliveryDecision {
-                os_toast: false,
-                tray_dot: false
-            }
+            NOTHING
         );
-        // "Only important" drops Standard automation finishes but keeps Urgent asks.
+        // "Only important" drops Standard automation finishes but keeps asks.
         assert_eq!(
             decide_delivery(DeliveryInput {
                 notify_important: true,
-                kind: NotificationKind::AutomationFinished,
-                ..base
+                ..BASE
             }),
-            DeliveryDecision {
-                os_toast: false,
-                tray_dot: false
-            }
+            NOTHING
         );
         assert_eq!(
             decide_delivery(DeliveryInput {
                 notify_important: true,
                 kind: NotificationKind::PermissionAsk,
-                ..base
+                ..BASE
             }),
-            DeliveryDecision {
-                os_toast: true,
-                tray_dot: true
-            }
+            SHOWN
         );
         // Quiet reminders respect both quiet hours and active gaming.
         assert_eq!(
             decide_delivery(DeliveryInput {
                 kind: NotificationKind::ProactiveReminder,
                 gaming: true,
-                ..base
+                ..BASE
             }),
-            DeliveryDecision {
-                os_toast: false,
-                tray_dot: false
-            }
+            NOTHING
         );
         assert_eq!(
             decide_delivery(DeliveryInput {
                 kind: NotificationKind::GameLaunch,
                 quiet: true,
-                ..base
+                ..BASE
+            }),
+            NOTHING
+        );
+        // Notifications switched off, or a chat a paired browser owns: nothing.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                enabled: false,
+                kind: NotificationKind::PrintFailure,
+                chime: true,
+                ..BASE
+            }),
+            NOTHING
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                remote_owned: true,
+                kind: NotificationKind::ReplyFinished,
+                ..BASE
+            }),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn quiet_hours_and_a_game_hold_urgent_and_standard_but_not_critical() {
+        use NotificationKind::*;
+        for kind in [
+            ReplyFinished,
+            WorkboardBlocked,
+            AutomationFinished,
+            PrintStatus,
+        ] {
+            assert_eq!(
+                decide_delivery(DeliveryInput {
+                    kind,
+                    quiet: true,
+                    ..BASE
+                }),
+                NOTHING,
+                "{kind:?} in quiet hours"
+            );
+            assert_eq!(
+                decide_delivery(DeliveryInput {
+                    kind,
+                    gaming: true,
+                    ..BASE
+                }),
+                NOTHING,
+                "{kind:?} mid-game"
+            );
+            assert_eq!(decide_delivery(DeliveryInput { kind, ..BASE }), SHOWN);
+        }
+        for kind in [PrintFailure, PermissionAsk] {
+            assert_eq!(
+                decide_delivery(DeliveryInput {
+                    kind,
+                    quiet: true,
+                    gaming: true,
+                    notify_important: true,
+                    ..BASE
+                }),
+                SHOWN,
+                "{kind:?} is critical"
+            );
+        }
+    }
+
+    #[test]
+    fn the_print_failure_bypass_is_one_switch_and_asks_never_lose_it() {
+        let off = DeliveryInput {
+            critical_prints: false,
+            quiet: true,
+            ..BASE
+        };
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                ..off
+            }),
+            NOTHING,
+            "with the switch off a failing print waits out quiet hours"
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                quiet: false,
+                gaming: true,
+                ..off
+            }),
+            NOTHING
+        );
+        // Still important: "Only important" never hides a failing print.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                quiet: false,
+                notify_important: true,
+                ..off
+            }),
+            SHOWN
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PermissionAsk,
+                ..off
+            }),
+            SHOWN
+        );
+    }
+
+    #[test]
+    fn the_chime_is_for_print_lab_alerts_that_may_interrupt_now() {
+        let on = DeliveryInput {
+            chime: true,
+            ..BASE
+        };
+        let chimes = |input| decide_delivery(input).chime;
+        assert!(chimes(DeliveryInput {
+            kind: NotificationKind::PrintFailure,
+            ..on
+        }));
+        assert!(chimes(DeliveryInput {
+            kind: NotificationKind::PrintStatus,
+            ..on
+        }));
+        // The window in front still chimes: its toast is easy to miss.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                focused: true,
+                ..on
             }),
             DeliveryDecision {
                 os_toast: false,
-                tray_dot: false
+                chime: true
             }
         );
+        assert!(!chimes(DeliveryInput {
+            kind: NotificationKind::PrintStatus,
+            quiet: true,
+            ..on
+        }));
+        assert!(chimes(DeliveryInput {
+            kind: NotificationKind::PrintFailure,
+            quiet: true,
+            ..on
+        }));
+        assert!(!chimes(DeliveryInput {
+            kind: NotificationKind::ReplyFinished,
+            ..on
+        }));
+        assert!(!chimes(DeliveryInput {
+            kind: NotificationKind::PrintFailure,
+            ..BASE
+        }));
+    }
+
+    #[test]
+    fn a_finished_reply_names_the_app_and_the_chat() {
+        let product = nyx_core::brand::product_name();
+        assert_eq!(
+            reply_finished_body(product, Some("Trip plans")),
+            format!("{product} finished replying in Trip plans")
+        );
+        for untitled in [None, Some(""), Some("  \n ")] {
+            assert_eq!(
+                reply_finished_body(product, untitled),
+                format!("{product} finished replying in your chat")
+            );
+        }
+        assert!(!reply_finished_body(product, Some("Trip plans")).contains("Grok's"));
+        assert_eq!(
+            reply_finished_body("App", Some(&"x".repeat(200))),
+            format!("App finished replying in {}…", "x".repeat(59))
+        );
+        assert_eq!(chat_of("shell-c9~side-2"), "shell-c9");
+        assert_eq!(chat_of("shell-c9"), "shell-c9");
+    }
+
+    #[test]
+    fn a_click_finds_its_notification_target_and_only_the_oldest_drop() {
+        let pending = Pending::default();
+        let chat = |n: i32| DeepLink::Chat {
+            id: format!("shell-{n}"),
+        };
+        pending.remember(1, chat(1));
+        pending.remember(
+            2,
+            DeepLink::PrintLab {
+                printer: "voron".into(),
+            },
+        );
+        assert_eq!(pending.link(1), Some(chat(1)));
+        assert_eq!(pending.link(1), Some(chat(1)), "a second click still lands");
+        assert_eq!(pending.link(99), None);
+        // 63 more: 65 remembered in all, so exactly one drops. Notification 1
+        // was clicked last, so the unclicked 2 is the oldest.
+        for n in 3..=65 {
+            pending.remember(n, chat(n));
+        }
+        assert_eq!(pending.links().len(), LINKS_KEPT);
+        assert_eq!(pending.link(2), None, "the oldest unclicked target dropped");
+        assert_eq!(pending.link(1), Some(chat(1)));
+        assert_eq!(pending.link(3), Some(chat(3)));
+        assert_eq!(pending.link(65), Some(chat(65)));
+        // The same id again replaces its target instead of holding two.
+        pending.remember(65, DeepLink::Automations);
+        assert_eq!(pending.links().len(), LINKS_KEPT);
+        assert_eq!(pending.link(65), Some(DeepLink::Automations));
+    }
+
+    #[test]
+    fn a_click_target_reaches_the_page_tagged_by_kind() {
+        let json = |link: DeepLink| serde_json::to_value(link).unwrap();
+        assert_eq!(
+            json(DeepLink::Chat {
+                id: "shell-c9".into()
+            }),
+            serde_json::json!({ "kind": "chat", "id": "shell-c9" })
+        );
+        assert_eq!(
+            json(DeepLink::PrintLab {
+                printer: "voron".into()
+            }),
+            serde_json::json!({ "kind": "printLab", "printer": "voron" })
+        );
+        assert_eq!(
+            json(DeepLink::Automations),
+            serde_json::json!({ "kind": "automations" })
+        );
+        assert_eq!(
+            json(DeepLink::Workboard),
+            serde_json::json!({ "kind": "workboard" })
+        );
+        assert_eq!(
+            json(DeepLink::Pulse),
+            serde_json::json!({ "kind": "pulse" })
+        );
+    }
+
+    #[test]
+    fn a_reminder_that_was_not_sent_gives_its_slot_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-reminder-refund-{}-{}",
+            std::process::id(),
+            nyx_core::new_token()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let day = "2026-11-18";
+        let ask = nyx_core::pulse::PingAsk {
+            time_sensitive: true,
+            game_running: false,
+            quiet_hours: false,
+            day,
+        };
+        let sent_on = || nyx_core::pulse::PingGate::load(&dir).sent_on(day);
+        // Busy, or the notification was held back: the day's count is untouched.
+        for _ in 0..5 {
+            assert!(!with_reminder_slot(&dir, &ask, || false));
+            assert_eq!(sent_on(), 0);
+        }
+        // The slot is held while the notification goes out.
+        assert!(with_reminder_slot(&dir, &ask, || {
+            assert_eq!(sent_on(), 1);
+            true
+        }));
+        assert_eq!(sent_on(), 1);
+        assert!(with_reminder_slot(&dir, &ask, || true));
+        assert_eq!(sent_on(), 2);
+        // The day is spent: nothing is asked to send, and nothing is refunded.
+        assert!(!with_reminder_slot(&dir, &ask, || panic!("no slot left")));
+        assert_eq!(sent_on(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tray_tooltip_shows_the_count_the_bell_last_reported() {
+        let product = nyx_core::brand::product_name();
+        // What `set_tray_unread` stores is the whole count, never an increment.
+        UNREAD_COUNT.store(4, Ordering::Relaxed);
+        assert_eq!(current_tray_tooltip(), format!("{product} • 4 unread"));
+        UNREAD_COUNT.store(1, Ordering::Relaxed);
+        WAKE_LISTENING.store(true, Ordering::Relaxed);
+        assert_eq!(
+            current_tray_tooltip(),
+            format!("{product} • 1 unread • Mic listening locally")
+        );
+        WAKE_LISTENING.store(false, Ordering::Relaxed);
+        UNREAD_COUNT.store(0, Ordering::Relaxed);
+        assert_eq!(current_tray_tooltip(), product);
     }
 
     #[test]
@@ -1412,10 +1938,6 @@ mod tests {
         let product = nyx_core::brand::product_name();
         assert_eq!(tray_tooltip(0), product);
         assert_eq!(tray_tooltip(3), format!("{product} • 3 unread"));
-        UNREAD_COUNT.store(2, Ordering::Relaxed);
-        assert_eq!(unread_count(), 2);
-        UNREAD_COUNT.store(0, Ordering::Relaxed);
-        assert_eq!(unread_count(), 0);
         assert_eq!(
             tray_tooltip_with_mic(0, true),
             format!("{product} • Mic listening locally")

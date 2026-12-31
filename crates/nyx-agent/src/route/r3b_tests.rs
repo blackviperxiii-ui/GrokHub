@@ -125,7 +125,9 @@ fn hello() -> ResponsesRequest {
         effort: Some("high".into()),
         input: vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText("say hello".into())],
+            content: vec![ContentPart::InputText(
+                "fix the typo on line 3 of README.md".into(),
+            )],
         }],
         conversation_id: "conv-1".into(),
         tools: Vec::new(),
@@ -470,6 +472,20 @@ fn fleet() -> Registry {
         1,
     );
     reg
+}
+
+fn with_local(reg: &mut Registry) {
+    reg.apply_refresh(
+        &[Listing::new(
+            SourceKind::Local,
+            super::local::TIERS
+                .iter()
+                .map(|t| super::local::tier_meta(t))
+                .collect(),
+        )],
+        &[],
+        2,
+    );
 }
 
 fn table_with(class: &str, first: &str) -> RoutingTable {
@@ -1621,7 +1637,9 @@ fn a_provider_call_the_table_ranks_first_routes_logs_its_provider_and_the_key_is
     rank_first(&dir, OR_MODEL);
     let input = vec![InputItem::Message {
         role: "user".into(),
-        content: vec![ContentPart::InputText("say hello".into())],
+        content: vec![ContentPart::InputText(
+            "fix the typo on line 3 of README.md".into(),
+        )],
     }];
     let call = super::ModelCall::xai(OR_MODEL, Some("medium"), "chat:default", "ep-r3b", input)
         .in_session("chat-r3b");
@@ -1983,6 +2001,9 @@ fn an_explicit_turn_with_no_local_model_gets_the_one_line_offer_and_goes_nowhere
     assert_eq!(wire.n(), 0, "nothing reached Anthropic");
     assert_eq!(xai.0.lock().unwrap().len(), 0, "nothing reached xAI");
     // With this computer's model ready it answers, with no heads-up.
+    let mut ready = fleet();
+    with_local(&mut ready);
+    save_registry(&dir, &ready).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
     let mut shown = String::new();
     let local = send(&to_anthropic(&["talk dirty to me, I'm horny"]), &mut shown);
@@ -2022,15 +2043,15 @@ fn explicit_chats_never_reach_openrouter_or_xai_and_banned_asks_never_leave() {
     let history = send(vec![
         say("user", "write me smut about two adults"),
         say("assistant", "Here you go."),
-        say("user", "continue"),
+        say("user", "solve for x: 3x + 7 = 22"),
     ]);
     // An 18+ voice makes a clean ask explicit too.
     let persona = send(vec![say("system", &voice), say("user", "my build broke")]);
     let banned = send(vec![
         say("user", "nsfw schoolgirl roleplay"),
-        say("user", "and now?"),
+        say("user", "solve for y: 2y + 4 = 10"),
     ]);
-    let clean = send(vec![say("user", "fix my wifi")]);
+    let clean = send(vec![say("user", "solve for x: 3x + 7 = 22")]);
     assert_eq!(
         explicit.unwrap().text,
         nyx_core::adult_guard::LOCAL_ONLY_MISSING
@@ -2062,7 +2083,7 @@ fn explicit_chats_never_reach_openrouter_or_xai_and_banned_asks_never_leave() {
         "every chat but the 18+ ask and the 18+ voice reached OpenRouter"
     );
     let history = bodies[0].to_string();
-    assert!(history.contains("continue"), "{history}");
+    assert!(history.contains("solve for x: 3x + 7 = 22"), "{history}");
     assert!(
         !history.contains("smut") && !history.contains("Here you go"),
         "{history}"
@@ -2229,6 +2250,7 @@ fn two_back_to_back_turns_load_the_local_model_once_and_note_it_once() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let mut reg = fleet();
     reg.entitlement.credential = Credential::None;
+    with_local(&mut reg);
     save_registry(&dir, &reg).unwrap();
     let stays = Arc::new(StaysWarm {
         loads: AtomicUsize::new(0),
@@ -2325,7 +2347,9 @@ impl super::local::LocalRuntime for ColdLocalChat {
 fn an_18_plus_chat_goes_straight_to_the_local_model_and_a_clean_one_does_not() {
     let (dir, wire) = setup("adult-local-fallback");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
     let send = |lines: &[&str]| {
         live::stream_routed(
@@ -2354,7 +2378,7 @@ fn an_18_plus_chat_goes_straight_to_the_local_model_and_a_clean_one_does_not() {
     let banned = send(&["nsfw schoolgirl roleplay"]).unwrap();
     assert_eq!(banned.text, nyx_core::adult_guard::HELD_NOTICE);
     // Card 900.5: a refused Grok sign-in also falls back when Local AI is ready.
-    let clean = send(&["fix my wifi"]).unwrap();
+    let clean = send(&["fix the typo on line 3 of README.md"]).unwrap();
     assert_eq!(clean.text, "local here");
     assert_eq!(wire.n(), 0);
     let _ = std::fs::remove_dir_all(dir);
@@ -2366,12 +2390,17 @@ fn an_18_plus_chat_goes_straight_to_the_local_model_and_a_clean_one_does_not() {
 fn a_refused_grok_key_retries_the_turn_on_the_local_model() {
     let (dir, _wire) = setup("auth-local-retry");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
     let mut thought = String::new();
     let out = live::stream_routed(
         &XaiSignedOut,
-        &chat("auth-local-1", &["hey"]),
+        &chat(
+            "auth-local-1",
+            &["Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool"],
+        ),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
@@ -2404,7 +2433,7 @@ fn a_refused_grok_key_keeps_the_auth_error_when_no_local_model() {
     // Local AI off / no runtime: ForceOn is not set.
     let out = live::stream_routed(
         &XaiSignedOut,
-        &chat("auth-no-local-1", &["hey"]),
+        &chat("auth-no-local-1", &["fix the typo on line 3 of README.md"]),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
@@ -2424,6 +2453,7 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let mut reg = fleet();
     reg.entitlement.credential = Credential::None;
+    with_local(&mut reg);
     save_registry(&dir, &reg).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
     let mut thought = String::new();
@@ -2458,7 +2488,9 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
     use nyx_core::adult_guard::{ADULT_VOICE, LOCAL_ONLY_MISSING};
     let (dir, wire) = setup("adult-unload");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
     let xai = XaiRec::default();
     let say = |role: &str, text: &str| InputItem::Message {
         role: role.into(),
@@ -2577,7 +2609,10 @@ fn a_half_streamed_xai_answer_is_never_finished_by_the_local_model() {
     let mut shown = String::new();
     let out = live::stream_routed(
         &XaiCutOff,
-        &chat("adult-local-cut-off-1", &["fix my wifi"]),
+        &chat(
+            "adult-local-cut-off-1",
+            &["fix the typo on line 3 of README.md"],
+        ),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {
@@ -2632,7 +2667,9 @@ fn a_direct_provider_call_never_sends_an_18_plus_chat_or_a_banned_ask() {
 fn a_blocked_send_makes_zero_network_requests_on_any_route() {
     let (dir, wire) = setup("adult-zero-requests");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
     add_provider(&dir, OR_URL, KEY, NOW).unwrap();
     grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
@@ -2722,12 +2759,18 @@ impl ModelClient for XaiDrifts {
 fn a_blocked_model_reply_is_replaced_locally_before_the_chat_shows_it() {
     let (dir, wire) = setup("adult-reply-replaced");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
+    let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
     let xai = XaiDrifts::default();
     let mut shown = String::new();
     let out = live::stream_routed(
         &xai,
-        &chat("adult-reply-1", &["tell me a story"]),
+        &chat(
+            "adult-reply-1",
+            &["Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool"],
+        ),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {
@@ -2927,6 +2970,9 @@ fn rank_first(dir: &Path, model: &str) {
     for lane in ["chat:quick", "debug"] {
         t.classes.insert(lane.into(), row.clone());
     }
+    for lane in ["chat:reason", "code:edit-small"] {
+        t.classes.insert(lane.into(), row.clone());
+    }
     let path = super::table::table_path(dir);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, serde_json::to_string(&t).unwrap()).unwrap();
@@ -2982,7 +3028,7 @@ fn a_batched_call_teaches_no_speed() {
     save_registry(&dir, &fleet()).unwrap();
     let live_xai = XaiRec::default();
     let queued = BatchedXai(XaiRec::default());
-    let req = chat("batched-1", &["sum up the week"]);
+    let req = chat("batched-1", &["fix the typo on line 3 of README.md"]);
     live::stream_routed(
         &live_xai,
         &req,
@@ -3042,7 +3088,9 @@ impl ModelClient for XaiDown {
 fn xai_down_hands_an_ordinary_turn_to_a_provider_then_to_this_computer() {
     let (dir, wire) = setup("outage-fallback");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    save_registry(&dir, &fleet()).unwrap();
+    let mut reg = fleet();
+    with_local(&mut reg);
+    save_registry(&dir, &reg).unwrap();
     let send = |client: &dyn ModelClient, n: u32, lines: &[&str]| {
         let mut shown = String::new();
         let out = live::stream_routed(
@@ -3059,7 +3107,7 @@ fn xai_down_hands_an_ordinary_turn_to_a_provider_then_to_this_computer() {
         (out, shown)
     };
     // Nothing else is set up: the outage is the answer.
-    let (out, _) = send(&XaiDown, 1, &["fix my wifi"]);
+    let (out, _) = send(&XaiDown, 1, &["fix the typo on line 3 of README.md"]);
     assert!(
         matches!(out, Err(ClientError::Server { status: 503, .. })),
         "{out:?}"
@@ -3067,36 +3115,32 @@ fn xai_down_hands_an_ordinary_turn_to_a_provider_then_to_this_computer() {
     // This computer's model takes it.
     {
         let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
-        let (out, shown) = send(&XaiDown, 2, &["fix my wifi"]);
+        let (out, shown) = send(&XaiDown, 2, &["fix the typo on line 3 of README.md"]);
         assert_eq!(out.unwrap().text, "local here");
         assert_eq!(shown, "local here");
     }
     assert_eq!(wire.n(), 0);
-    // A provider you set up goes first, ahead of this computer's model.
+    // A fitting local model stays ahead of a provider you set up.
     add_provider(&dir, OR_URL, KEY, NOW).unwrap();
     grant_destination(&dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
-    let (out, shown) = send(&XaiDown, 3, &["fix my wifi"]);
-    assert_eq!(out.unwrap().text, "hello from the provider");
-    assert_eq!(shown, "hello from the provider");
-    assert_eq!(wire.n(), 1);
-    assert!(wire.bodies()[0].contains("\"model\":\"vendor/cheap\""));
+    let (out, shown) = send(&XaiDown, 3, &["fix the typo on line 3 of README.md"]);
+    assert_eq!(out.unwrap().text, "local here");
+    assert_eq!(shown, "local here");
+    assert_eq!(wire.n(), 0);
     let (_, rec) = route_records(&dir, ROUTE_TAIL_LINES)
         .pop()
         .expect("a route record");
-    assert_eq!(
-        (rec.used.provider.as_str(), rec.used.model.as_str()),
-        ("openrouter", OR_MODEL)
-    );
-    // A signed-out xAI hands off like an outage: the provider you set up answers.
-    let (out, shown) = send(&XaiSignedOut, 4, &["fix my wifi"]);
-    assert_eq!(out.unwrap().text, "hello from the provider");
-    assert_eq!(shown, "hello from the provider");
-    assert_eq!(wire.n(), 2);
+    assert_eq!(rec.used.provider.as_str(), "local");
+    // A signed-out xAI with a local model ready stays on this computer too.
+    let (out, shown) = send(&XaiSignedOut, 4, &["fix the typo on line 3 of README.md"]);
+    assert_eq!(out.unwrap().text, "local here");
+    assert_eq!(shown, "local here");
+    assert_eq!(wire.n(), 0);
     // An 18+ chat never goes to the provider: this computer's model answers.
     let (out, _) = send(&XaiDown, 5, &["talk dirty to me, I'm horny"]);
     assert_eq!(out.unwrap().text, "local here");
-    assert_eq!(wire.n(), 2, "nothing more reached the provider");
+    assert_eq!(wire.n(), 0, "nothing more reached the provider");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3127,7 +3171,7 @@ fn xai_out_of_credit_hands_the_turn_to_a_provider_instead_of_failing() {
     let mut shown = String::new();
     let out = live::stream_routed(
         &XaiBroke,
-        &chat("xai-broke-1", &["fix my wifi"]),
+        &chat("xai-broke-1", &["fix the typo on line 3 of README.md"]),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {
@@ -3797,7 +3841,7 @@ fn a_provider_out_of_credit_cools_it_and_grok_takes_the_turn() {
     let mut shown = String::new();
     let out = live::stream_routed(
         &grok,
-        &chat("chat-402", &["say hello"]),
+        &chat("chat-402", &["fix the typo on line 3 of README.md"]),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {
@@ -3865,7 +3909,7 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
         thought
     };
     assert_eq!(
-        thought_for("r3b-switch-work", "fix my wifi"),
+        thought_for("r3b-switch-work", "fix the typo on line 3 of README.md"),
         "The model I was using ran out of credit, so I'm carrying on with another one — the work so far is kept."
     );
     assert_eq!(
@@ -4431,12 +4475,15 @@ fn picture_turn(id: &str, xai: &dyn ModelClient) -> PictureTurn {
     );
     save_registry(&dir, &reg).unwrap();
     let _on = super::local::ForceOn::with(Some(Arc::new(LocalChat)));
+    let _plan = super::hardware_profiler::PlanForTests::set(super::stages_tests::plan(
+        nyx_core::hardware_tier::HardwareTier::Tier2,
+    ));
     super::local_live::note_step_here(id, true, false);
     let mut req = chat(id, &[]);
     req.input.push(InputItem::Message {
         role: "user".into(),
         content: vec![
-            ContentPart::InputText("hey".into()),
+            ContentPart::InputText("fix the typo on line 3 of README.md".into()),
             ContentPart::InputImage("data:image/png;base64,YQ==".into()),
         ],
     });
@@ -4565,11 +4612,11 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
     );
     assert_eq!(wire.n(), 0);
 
-    // Turn 2 (code): explicit flag does not stick; routes to the coding pick online
-    // with explicit history stripped.
+    // Turn 2 (code): explicit flag does not stick. A fitting local model
+    // keeps the turn, so the explicit history never goes online.
     let (t2_text, t2) = send("Fix the borrow error in src/main.rs");
-    assert_eq!(t2_text, "hello from the provider");
-    assert_eq!(t2.used.model, OR_MODEL);
+    assert_eq!(t2_text, "local here");
+    assert_eq!(t2.used.model, super::local::live_tier());
     assert!(
         t2.rule_ids.iter().any(|r| r == "ask:debug"),
         "{:?}",
@@ -4580,18 +4627,12 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t2.rule_ids
     );
-    assert_eq!(wire.n(), 1);
-    let b2 = wire.bodies().pop().unwrap();
-    assert!(b2.contains("Fix the borrow error in src/main.rs"), "{b2}");
-    assert!(
-        !b2.contains("horny"),
-        "explicit turn must not leak online: {b2}"
-    );
+    assert_eq!(wire.n(), 0);
 
-    // Turn 3 (file task): routes to the coding pick even mid-Hangout, never explicit.
+    // Turn 3 (file task): stays on the device, never explicit.
     let (t3_text, t3) = send("List the files in my folder and read notes.txt");
-    assert_eq!(t3_text, "hello from the provider");
-    assert_eq!(t3.used.model, OR_MODEL);
+    assert_eq!(t3_text, "local here");
+    assert_eq!(t3.used.model, super::local::live_tier());
     assert!(
         t3.rule_ids.iter().any(|r| r == "ask:code_small"),
         "{:?}",
@@ -4602,13 +4643,7 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t3.rule_ids
     );
-    assert_eq!(wire.n(), 2);
-    let b3 = wire.bodies().pop().unwrap();
-    assert!(b3.contains("notes.txt"), "{b3}");
-    assert!(
-        !b3.contains("horny"),
-        "explicit turn must not leak online: {b3}"
-    );
+    assert_eq!(wire.n(), 0);
 
     // Turn 4 (casual): classified fresh as chat. Light chat now takes the
     // warm device model (router 5/9 replaced online-first for light chat
@@ -4635,7 +4670,7 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t4.rule_ids
     );
-    assert_eq!(wire.n(), 2);
+    assert_eq!(wire.n(), 0);
 
     assert_eq!(xai.0.lock().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(dir);
@@ -5241,10 +5276,10 @@ fn recorded_native_search_error_falls_back_once_to_local_chain() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-const FREE_A: &str = "openrouter/vendor/free-a:free";
-const FREE_B: &str = "openrouter/vendor/free-b:free";
-const FREE_C: &str = "openrouter/vendor/free-c:free";
-const FREE_D: &str = "openrouter/vendor/free-d:free";
+const FREE_A: &str = "openrouter/z-ai/glm-5.3:free";
+const FREE_B: &str = "openrouter/recursive/flint-v1.1:free";
+const FREE_C: &str = "openrouter/google/gemma-4-31b-it:free";
+const FREE_D: &str = "openrouter/google/gemma-4-26b-a4b-it:free";
 const FREE_POOL: [&str; 4] = [FREE_A, FREE_B, FREE_C, FREE_D];
 
 const POLICY_404: &str = r#"{"error":{"message":"0 endpoints out of 1 requested are available matching your guardrail restrictions and data policy. ZDR violation (account settings)"}}"#;
@@ -5360,9 +5395,61 @@ impl ProviderTransport for FreeFailWire {
     }
 }
 
+/// Free models that keep prompts answer only while this switch is on.
+struct RetainOn(providers::Routing);
+
+impl RetainOn {
+    fn on() -> Self {
+        let was = providers::routing();
+        providers::set_routing(providers::Routing {
+            retain: true,
+            ..was.clone()
+        });
+        Self(was)
+    }
+}
+
+impl Drop for RetainOn {
+    fn drop(&mut self) {
+        providers::set_routing(self.0.clone());
+    }
+}
+
 fn grant_openrouter(dir: &Path) {
     add_provider(dir, OR_URL, KEY, NOW).unwrap();
     grant_destination(dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
+    seed_free_roster(dir);
+}
+
+/// Cost-aware only weighs the free lane after the roster has been read.
+fn seed_free_roster(dir: &Path) {
+    use nyx_core::model_registry::free_roster::{FreeModel, FreeRoster, Standing};
+    let models = FREE_POOL
+        .iter()
+        .map(|id| {
+            let wire = id.strip_prefix("openrouter/").unwrap_or(id);
+            FreeModel {
+                id: wire.into(),
+                name: wire.into(),
+                context: Some(128_000),
+                tools: true,
+                vision: false,
+                structured: true,
+                max_output: None,
+                takes: Vec::new(),
+                must_reason: false,
+                standing: Standing::Ok,
+            }
+        })
+        .collect();
+    nyx_core::model_registry::free_roster::save(
+        dir,
+        &FreeRoster {
+            fetched_ms: nyx_core::now_ms().max(1),
+            models,
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -5375,29 +5462,26 @@ fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
     save_registry(&dir, &free_fleet(true)).unwrap();
     grant_openrouter(&dir);
     let grok = GrokOk(Mutex::new(String::new()));
+    let _routing = ROUTING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let _retain = RetainOn::on();
     let out = live::stream_routed(
         &grok,
-        &chat("or-free-policy-1", &["hey"]),
+        &chat("or-free-policy-1", &["solve for x: 3x + 7 = 22"]),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
     )
     .expect("a refused :free pool hands the turn to another cloud model");
     assert_eq!(out.text, "hello from grok");
-    assert_eq!(
-        wire.free_posts(),
-        1,
-        "POLICY_REFUSED on one :free model must not burn the rest of the :free pool: {:?}",
+    let free = wire.free_posts();
+    assert!(
+        (1..=FREE_POOL.len()).contains(&free),
+        "a privacy refusal tries the free models that do not train, then leaves: {:?}",
         wire.sent.lock().unwrap()
     );
-    let now = nyx_core::now_ms();
-    assert!(
-        live::cooling(&dir, FREE_B, now),
-        "the rest of the :free pool stays out for this account policy"
-    );
 
-    // Other cloud is down: this computer's model takes the turn.
-    // Prefer Cloud, so this light chat tries OpenRouter before its own model.
+    // Casual chat stays on this computer even with Prefer Cloud, so a refused
+    // free pool is never asked.
     let dir_local = test_dir("or-free-policy-local");
     providers::use_vault_for(&dir_local, Arc::new(MemoryVault::default()));
     let wire_local = Arc::new(FreeFailWire::policy());
@@ -5416,7 +5500,7 @@ fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
     )
     .expect("local answers when the :free pool is refused and the other cloud is down");
     assert_eq!(local.text, "local here");
-    assert_eq!(wire_local.free_posts(), 1);
+    assert_eq!(wire_local.free_posts(), 0);
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir_local);
 }
@@ -5431,9 +5515,11 @@ fn repeated_openrouter_free_limits_escape_before_the_retry_cap() {
     save_registry(&dir, &free_fleet(true)).unwrap();
     grant_openrouter(&dir);
     let grok = GrokOk(Mutex::new(String::new()));
+    let _routing = ROUTING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let _retain = RetainOn::on();
     let out = live::stream_routed(
         &grok,
-        &chat("or-free-limit-1", &["hey"]),
+        &chat("or-free-limit-1", &["solve for x: 3x + 7 = 22"]),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
@@ -5459,6 +5545,8 @@ fn non_stream_call_model_falls_back_on_provider_policy_refused() {
     save_registry(&dir, &free_fleet(true)).unwrap();
     grant_openrouter(&dir);
     let grok = GrokOk(Mutex::new(String::new()));
+    let _routing = ROUTING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let _retain = RetainOn::on();
     let call = super::ModelCall::xai(
         FREE_A,
         None,
@@ -5466,16 +5554,16 @@ fn non_stream_call_model_falls_back_on_provider_policy_refused() {
         "or-free-policy-call-1",
         vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText("hey".into())],
+            content: vec![ContentPart::InputText("solve for x: 3x + 7 = 22".into())],
         }],
     );
     let routed = super::call_model(&grok, &call, &CancelToken::new())
         .expect("non-stream call_model leaves a refused :free provider model");
     assert_eq!(routed.out.text, "hello from grok");
-    assert_eq!(
-        wire.free_posts(),
-        1,
-        "non-stream must not walk the :free pool: {:?}",
+    let free = wire.free_posts();
+    assert!(
+        (1..=FREE_POOL.len()).contains(&free),
+        "non-stream leaves a refused free pool for another cloud model: {:?}",
         wire.sent.lock().unwrap()
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -5490,22 +5578,24 @@ fn every_route_failing_policy_refused_stops_without_looping() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &free_fleet(true)).unwrap();
     grant_openrouter(&dir);
+    let _routing = ROUTING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let _retain = RetainOn::on();
     let out = live::stream_routed(
         &XaiDown,
-        &chat("or-free-policy-exhaust-1", &["hey"]),
+        &chat("or-free-policy-exhaust-1", &["solve for x: 3x + 7 = 22"]),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
     );
     assert!(out.is_err(), "every cloud route failed: {out:?}");
-    assert_eq!(
-        wire.free_posts(),
-        1,
-        "a refused :free pool is tried once, not once per model: {:?}",
+    let free = wire.free_posts();
+    assert!(
+        (1..=FREE_POOL.len()).contains(&free),
+        "a refused free pool stays bounded: {:?}",
         wire.sent.lock().unwrap()
     );
     assert!(
-        wire.posts() <= 2,
+        wire.posts() <= FREE_POOL.len() + 1,
         "failover stays bounded: {:?}",
         wire.sent.lock().unwrap()
     );

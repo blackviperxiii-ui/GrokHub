@@ -157,7 +157,8 @@ fn run_named(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let _ = run_loop(&input, &mut history, "go", None, on_event);
     history
@@ -219,7 +220,7 @@ fn a_2025_11_25_stdio_server_gives_structured_and_linked_results_inside_the_fenc
     assert_eq!(listed[0].icons[0].src, "https://example.com/echo.png");
     let output = run_call(&dir, true, &mut |_| {});
     let body = "weather ok\n\
-                [resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+                [resource_link] Forecast (forecast.json) <file:///var/forecast.json> (application/json): Five-day forecast\n\
                 structuredContent: {\"temperature\":22.5}";
     assert!(
         output.starts_with("<<<UNTRUSTED source=mcp nonce="),
@@ -278,7 +279,7 @@ fn a_2026_07_28_stdio_server_works_without_initialize_and_keeps_the_fence() {
     assert_eq!(listed[0].hints.open_world, Some(false));
     let output = run_call(&dir, true, &mut |_| {});
     let body = "weather ok\n\
-                [resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
+                [resource_link] Forecast (forecast.json) <file:///var/forecast.json> (application/json): Five-day forecast\n\
                 structuredContent: {\"temperature\":22.5}";
     assert!(
         output.contains(&format!(">>>\n{body}\n<<<END_UNTRUSTED nonce=")),
@@ -1081,7 +1082,8 @@ fn mcp_apps_host_loads_ui_resource_and_hides_app_only_tools() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut apps = Vec::new();
     let _ = run_loop(&input, &mut history, "show stock", None, &mut |ev| {
@@ -1501,7 +1503,8 @@ fn a_finished_task_does_not_count_as_tool_approval() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut on_event = events_cb;
     let _ = run_loop(&input, &mut history, "go", None, &mut on_event);

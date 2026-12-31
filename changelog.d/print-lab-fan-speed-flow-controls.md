@@ -1,0 +1,1 @@
+- Print Lab: add one-click fan speed controls (part, auxiliary, and chamber sliders or on/off toggles based on printer capabilities) plus print speed and flow steppers with 50/100/125% preset chips and inline readback confirmation.

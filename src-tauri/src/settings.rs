@@ -126,6 +126,14 @@ pub struct ShellSettings {
     /// Notifications only for what needs you: an OK to give or a reply, not
     /// a finished automation (auto setup's "only important").
     pub notify_important: bool,
+    /// Settings → General → a failing print alerts in quiet hours and
+    /// mid-game. On until the person turns it off.
+    #[serde(default = "on")]
+    pub print_critical_alerts: bool,
+    /// Settings → General → Print Lab alerts play a chime. Off until the
+    /// person turns it on.
+    #[serde(default)]
+    pub alert_chime: bool,
     /// Settings → Code → Pushes and PRs. An unreadable block loads as Ask.
     #[serde(deserialize_with = "crate::code_ship::lenient")]
     pub code_ship: crate::code_ship::CodeShip,
@@ -409,6 +417,8 @@ impl Default for ShellSettings {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            print_critical_alerts: true,
+            alert_chime: false,
             code_ship: crate::code_ship::CodeShip::default(),
             desktop_nyx: false,
             desktop_nyx_undocked: false,
@@ -616,6 +626,8 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,
@@ -685,6 +697,8 @@ mod tests {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            print_critical_alerts: false,
+            alert_chime: true,
             code_ship: crate::code_ship::CodeShip::default(),
             desktop_nyx: true,
             desktop_nyx_undocked: true,
@@ -823,6 +837,8 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,
@@ -936,6 +952,8 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,

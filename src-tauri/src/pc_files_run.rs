@@ -27,6 +27,7 @@ use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 use serde::Serialize;
 
 use crate::pc_files;
+use crate::print_lab::notice::PrintNotice;
 
 /// How often the loop wakes to see which job is due.
 const BEAT: Duration = Duration::from_secs(5);
@@ -50,7 +51,8 @@ pub struct Did {
     pub tidy_posted: bool,
     pub models_posted: usize,
     pub backup_posted: bool,
-    pub print_posted: usize,
+    /// One per printer alert whose Pulse card was new.
+    pub print_notices: Vec<PrintNotice>,
 }
 
 fn home() -> PathBuf {
@@ -514,15 +516,19 @@ fn cache_snapshot(config_dir: &Path, agent: &http::Agent, saved: &SavedPrinter) 
 }
 
 /// One poll of the saved printers that are on. `fetch` reads a printer.
+/// Returns a notice for each new alert. The ledger's cooldown
+/// (`print_alerts::dedupe_key`) keeps a repeat of the same alert from
+/// notifying twice; whether its Pulse card was kept does not decide it, so a
+/// card dismissed earlier cannot silence the next failure.
 fn print_tick(
     config_dir: &Path,
     now: u64,
     fetch: &dyn Fn(&SavedPrinter) -> Option<PrinterStatus>,
     snapshot: &dyn Fn(&SavedPrinter) -> Option<String>,
-) -> usize {
+) -> Vec<PrintNotice> {
     let settings = pc_files::print_switches(config_dir);
     if !settings.enabled {
-        return 0;
+        return Vec::new();
     }
     let mut ledger = pc_files::load_ledger(config_dir);
     ledger.last_poll_ms = now;
@@ -533,6 +539,7 @@ fn print_tick(
         .map(|(k, p)| (k.clone(), p.clone()))
         .collect();
     let mut cards = Vec::new();
+    let mut notices = Vec::new();
     for (key, saved) in printers {
         let Some(status) = fetch(&saved) else {
             continue;
@@ -545,31 +552,38 @@ fn print_tick(
                 }
             }
             cards.push(card);
+            // A print someone cancelled is their own action, not a failure
+            // to interrupt them with.
+            if !alert.status.cancelled {
+                notices.push(PrintNotice::from_alert(&alert));
+            }
         }
     }
     let _ = pc_files::merge_poll(config_dir, ledger);
-    cards
-        .into_iter()
-        .filter(|card| crate::pulse::add_post(config_dir, card.clone()).unwrap_or(false))
-        .count()
+    for card in cards {
+        let _ = crate::pulse::add_post(config_dir, card);
+    }
+    notices
 }
 
 // ---- The loop -------------------------------------------------------------
 
-/// Start the helper thread.
-pub fn start(config_dir: PathBuf) {
+/// Start the helper thread. `on_print` hears each new printer alert, for the
+/// bell, the toasts and the desktop notification.
+pub fn start(config_dir: PathBuf, on_print: impl Fn(&PrintNotice) + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name("pc-files".into())
         .spawn(move || {
             let mut run = Run::default();
             loop {
                 std::thread::sleep(BEAT);
-                beat(
+                let did = beat(
                     &config_dir,
                     std::process::id(),
                     nyx_core::now_ms(),
                     &mut run,
                 );
+                did.print_notices.iter().for_each(&on_print);
             }
         });
 }
@@ -625,7 +639,7 @@ pub fn beat(config_dir: &Path, pid: u32, now: u64, run: &mut Run) -> Did {
             }
             Some(status)
         };
-        did.print_posted = print_tick(config_dir, now, &fetch, &|p| {
+        did.print_notices = print_tick(config_dir, now, &fetch, &|p| {
             cache_snapshot(config_dir, &agent, p)
         });
     }

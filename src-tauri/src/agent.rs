@@ -17,6 +17,42 @@ use nyx_agent::{
 use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
+/// Ends the learning turn-busy bit when a chat prompt returns or unwinds.
+#[cfg(desktop)]
+struct SituationalTurnGuard;
+
+#[cfg(desktop)]
+impl Drop for SituationalTurnGuard {
+    fn drop(&mut self) {
+        crate::situational::note_turn_end();
+    }
+}
+
+/// Casual chat in a Claude-plan conversation uses the native engine this turn.
+fn casual_plan_turn(text: &str) -> bool {
+    let ask = nyx_agent::route::ask::read(
+        text,
+        &nyx_agent::route::ask::AskContext {
+            ctx_tokens: 0,
+            needs_image: false,
+            planned_tools: 0,
+            plan_mode: false,
+            prior: None,
+            // No chat history in scope here; empty matches AskContext::default().
+            prior_user: &[],
+        },
+    );
+    // A money or health decision can read as everyday chat. It is not casual.
+    ask.light_chat()
+        && !nyx_agent::route::cost_aware::classify(&nyx_agent::route::cost_aware::Signals {
+            text,
+            ask: Some(&ask),
+            class: "chat:default",
+            ..nyx_agent::route::cost_aware::Signals::default()
+        })
+        .hard
+}
+
 /// The cabin's attended chat gate in the mode Settings picked. A soft step
 /// runs in Auto and Always alike; a hard-class step (delete, send, money,
 /// credentials) runs on its rail or is refused with the reason in every mode.
@@ -176,6 +212,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// Replace the streaming reply for one agent step with new `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. The page keeps the words and says so under
     /// them. `resuming`: it goes on by itself.
     Interrupted {
@@ -227,6 +268,9 @@ pub enum UiEvent {
         stop: String,
         /// True for tool-using or multi-step work, not a plain chat reply.
         worked: bool,
+        /// Canonical assistant reply segments for this run (authoritative).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<Vec<String>>,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
     /// names a real action (nyx_core::chips::reply_suggestions).
@@ -246,6 +290,7 @@ pub enum UiEvent {
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos {
         todos: Vec<nyx_core::wire::TodoWire>,
+        plan: nyx_core::wire::PlanMeta,
     },
     /// Grok or a connector needs an answer: a question, or a connector's form
     /// or link.
@@ -536,7 +581,11 @@ fn recap_event(
             .iter()
             .map(|(_, row)| WireStep {
                 title: row.title.clone(),
-                failed: nyx_core::turn_timeline::tool_status_failed(&row.status),
+                failed: nyx_core::turn_timeline::tool_row_failed(
+                    &row.title,
+                    &row.status,
+                    &row.detail,
+                ),
             })
             .collect(),
     })
@@ -592,6 +641,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::TextReplace { step_id, text } => UiEvent::TextReplace { step_id, text },
         AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
@@ -612,13 +662,14 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error {
             message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
-        AcpEvent::Done { stop_reason } => UiEvent::Done {
+        AcpEvent::Done { stop_reason, reply } => UiEvent::Done {
             stop: stop_reason,
             worked: false,
+            reply,
         },
         AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
-        AcpEvent::Todos(todos) => UiEvent::Todos { todos },
+        AcpEvent::Todos { todos, plan } => UiEvent::Todos { todos, plan },
         AcpEvent::Findings(body) => findings_event(&body),
         // Checked again here, so the page only ever gets a spec the core
         // rules allow (plain text, intent ids, size caps).
@@ -742,6 +793,8 @@ struct Job {
     asked_ms: u64,
     /// The desktop episode this message belongs to, or `None` for a plain turn.
     episode: Option<nyx_agent::EpisodeSeed>,
+    /// Who started this root run for Chat/Workboard plan ownership.
+    plan: nyx_agent::PlanRunCtx,
     emit: Box<dyn FnMut(UiEvent) + Send>,
     done: Sender<Result<String, String>>,
 }
@@ -1037,7 +1090,7 @@ impl Session {
     /// Runs one prompt and waits for it. Blocks while a tool waits for an
     /// answer, so call it off the UI thread. Nothing in `text` counts as
     /// typed, so its `@` references stay text: a message the person sent goes
-    /// through [`Session::prompt_typed`].
+    /// through [`Session::prompt_typed`]. Missing plan origin defaults to Nyx.
     pub fn prompt(
         &self,
         text: &str,
@@ -1060,7 +1113,36 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
-        self.prompt_with_print_lab(text, typed, attachments, route, None, emit)
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::default(),
+            emit,
+        )
+    }
+
+    /// User-origin prompt (composer / voice / remote user).
+    pub fn prompt_user(
+        &self,
+        text: &str,
+        typed: nyx_core::Typed,
+        attachments: Vec<crate::attach::Staged>,
+        route: Route,
+        trigger: nyx_core::wire::PlanTrigger,
+        emit: Box<dyn FnMut(UiEvent) + Send>,
+    ) -> Result<String, String> {
+        self.prompt_with_print_lab(
+            text,
+            typed,
+            attachments,
+            route,
+            None,
+            nyx_agent::PlanRunCtx::user(trigger),
+            emit,
+        )
     }
 
     /// [`Session::prompt_typed`] with the Print Lab selection of this turn.
@@ -1071,6 +1153,7 @@ impl Session {
         attachments: Vec<crate::attach::Staged>,
         route: Route,
         print_lab_view: Option<crate::print_lab::context::ContextRequest>,
+        plan: nyx_agent::PlanRunCtx,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
         if text.trim().is_empty() && attachments.is_empty() {
@@ -1091,6 +1174,12 @@ impl Session {
         self.desk_turn.store(route.desktop, Ordering::SeqCst);
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.busy.store(true, Ordering::SeqCst);
+        #[cfg(desktop)]
+        crate::situational::note_turn_begin();
+        // Clears the learning turn-busy bit on every exit path, including
+        // panic unwind from the worker wait.
+        #[cfg(desktop)]
+        let _turn_guard = SituationalTurnGuard;
         let ran = self
             .jobs
             .send(Job {
@@ -1101,6 +1190,7 @@ impl Session {
                 route,
                 asked_ms: nyx_core::now_ms(),
                 episode: seed,
+                plan,
                 emit,
                 done,
             })
@@ -1249,24 +1339,21 @@ struct FollowUpTurn<'a> {
     said: &'a str,
     reply: &'a str,
     block: &'a str,
-    failed: bool,
+    last: crate::chips::LastTurn,
     mode: SessionMode,
 }
 
-/// The reply's chips, saved with the chat (the turn was recorded before
-/// Done, so its count is the chat's now), and the chips block reviewed
+/// The reply's chips and how the turn ended, saved with the chat (the turn was
+/// recorded before Done, so its count is the chat's now), and the chips block reviewed
 /// against how its chips did.
 fn follow_ups(
     config_dir: &std::path::Path,
     conversation_id: &str,
     turn: FollowUpTurn<'_>,
-) -> Option<crate::chips::FollowUps> {
+) -> crate::chips::FollowUps {
     let now = nyx_core::now_ms();
     crate::chips::review_trailer(config_dir, now);
-    let chips = crate::chips::reply_chips(turn.said, turn.reply, turn.block, turn.failed);
-    if chips.is_empty() {
-        return None;
-    }
+    let chips = crate::chips::reply_chips(turn.said, turn.reply, turn.block, turn.last.failed);
     let at = nyx_agent::load_session(conversation_id)
         .map(|info| crate::chips::user_turns(&crate::chips::chat_pairs(&info)))
         .ok();
@@ -1275,12 +1362,13 @@ fn follow_ups(
         at: at.unwrap_or(0),
         mode: turn.mode.as_str().to_string(),
         saved_ms: now,
+        last: turn.last,
     };
     // A chat with no saved file (scratch) still shows them, but keeps none.
     if at.is_some() {
-        let _ = crate::chips::save_follow_ups(config_dir, conversation_id, Some(ups.clone()));
+        crate::chips::keep_turn(config_dir, conversation_id, ups.clone());
     }
-    Some(ups)
+    ups
 }
 
 /// What a chat's worker thread owns besides its queues.
@@ -1609,6 +1697,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             route,
             asked_ms,
             episode,
+            plan: plan_ctx,
             mut emit,
             done,
         } = job;
@@ -1669,7 +1758,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 continue;
             }
         }
-        let plan_cli =
+        // Casual chat in a Claude-plan conversation answers on this computer.
+        // The saved plan choice stays for the next non-casual turn.
+        let plan_cli = if casual_plan_turn(&text) {
+            None
+        } else {
             match crate::claude_chat::turn_cli(&config_dir, &conversation_id, &route.workspace) {
                 Some(Err(why)) => {
                     let _ = done.send(Err(why));
@@ -1677,7 +1770,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 Some(Ok(cli)) => Some(cli),
                 None => None,
-            };
+            }
+        };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
         // Project chats never ask for reply chips (and strip any that leak).
@@ -1704,6 +1798,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
+        // Later filter passes (desktop deltas / Done / copy) must keep drafts
+        // the user explicitly asked for — same flag as the agent stream.
+        let requested_writing = nyx_core::user_requested_writing(&text);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
@@ -1816,6 +1913,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             };
             // A message with desktop control on belongs to the chat's episode.
             engine.set_episode(episode.filter(|_| route.desktop));
+            engine.set_plan_ctx(plan_ctx);
             // The desktop Halt (the cabin's hotkey or a halt stamp) stops this prompt too.
             #[cfg(desktop)]
             engine.set_halt(Box::new(nyx_agent::StampHalt {
@@ -1893,11 +1991,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
             }
             if matches!(&ui, UiEvent::Plan { text } if !text.trim().is_empty())
-                || matches!(&ui, UiEvent::Todos { todos } if todos.len() > 1)
+                || matches!(&ui, UiEvent::Todos { todos, .. } if todos.len() > 1)
             {
                 multi_step_work = true;
             }
-            if let UiEvent::Done { stop: s, worked } = &mut ui {
+            if let UiEvent::Done { stop: s, worked, .. } = &mut ui {
                 *worked = !tool_rows.is_empty() || multi_step_work;
                 // Halt cancels a waiting tool too; the turn reads as halted.
                 if halted.load(Ordering::SeqCst) {
@@ -1921,7 +2019,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
-                    *text = nyx_core::scrub_visible_assistant_text(text);
+                    // Keep requested_writing so a draft ask survives this pass.
+                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     if text.is_empty() {
                         return;
                     }
@@ -1930,6 +2029,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::TextReplace { text, .. } => {
+                    // Finish may re-send the full buffer including a trailing
+                    // `<chips>` block. Feed the trailer so follow-ups still
+                    // parse; do not re-run marker/tool-tag filters (those already
+                    // saw the streamed deltas). `correct` keeps the draft mark.
+                    *text = trailer.feed(text);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
+                    let scrubbed =
+                        nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = scrubbed.clone();
+                    reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
@@ -1969,6 +2081,20 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     detail,
                     ..
                 } => {
+                    if (title == "project_folder" || title.starts_with("project_folder "))
+                        && status == "completed"
+                    {
+                        if let Some(path) =
+                            crate::projects::chat::folder(&config_dir, &conversation_id)
+                        {
+                            crate::code_agent::bind_project(&config_dir, &conversation_id);
+                            nyx_agent::code_panel::bind_session(
+                                &conversation_id,
+                                &config_dir,
+                                Some(&path),
+                            );
+                        }
+                    }
                     let row = nyx_core::turn_timeline::ToolRow {
                         status: status.clone(),
                         title: title.clone(),
@@ -1980,7 +2106,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     reply_fold.saw_tool();
                 }
-                UiEvent::Done { stop: s, .. } => {
+                UiEvent::Done { stop: s, reply: canon, .. } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
@@ -2000,16 +2126,28 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text(&tail);
+                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::scrub_visible_assistant_text(
-                        &nyx_core::collapse_exact_repeat(&reply),
-                    );
+                    let keep_repeat = nyx_core::user_asked_to_repeat(&text);
+                    // Collapse each tool-bounded segment on its own so Done
+                    // can replace bubbles around tool cards without joining them.
+                    let mut segs: Vec<String> = reply_fold
+                        .segments()
+                        .into_iter()
+                        .map(|seg| {
+                            nyx_core::scrub_visible_assistant_text_for(
+                                &nyx_core::collapse_exact_repeat_with(&seg, keep_repeat),
+                                requested_writing,
+                            )
+                        })
+                        .filter(|seg| !seg.trim().is_empty())
+                        .collect();
+                    reply = segs.join("");
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
@@ -2023,6 +2161,18 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         );
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
+                            // Done must not put the Finished block back into
+                            // the bubble the recap card already took it from.
+                            if let UiEvent::Recap { body, .. } = &card {
+                                if let Some(last) = segs.last_mut() {
+                                    if let Some((without, _)) = nyx_core::recap::split_recap(last) {
+                                        *last = without;
+                                    } else if last.contains("Finished") {
+                                        *last = body.clone();
+                                    }
+                                }
+                                reply = segs.join("");
+                            }
                             emit(card);
                         }
                         let on_device = model_line.is_some();
@@ -2038,9 +2188,22 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                             emit(card);
                         }
                     }
+                    if !segs.is_empty() {
+                        *canon = Some(segs);
+                    }
                     let btw = route.session == SessionMode::Btw;
                     if route.suggestions && crate::chips::follow_ups_wanted(btw, s) {
-                        let failed = s == "error" || error.is_some();
+                        let last = crate::chips::LastTurn {
+                            failed: s == "error" || error.is_some(),
+                            truncated: nyx_core::stream_was_truncated(Some(s)),
+                            tool_failed: tool_rows.last().is_some_and(|(_, row)| {
+                                nyx_core::turn_timeline::tool_row_failed(
+                                    &row.title,
+                                    &row.status,
+                                    &row.detail,
+                                )
+                            }),
+                        };
                         let ups = follow_ups(
                             &config_dir,
                             &conversation_id,
@@ -2048,11 +2211,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                                 said: &text,
                                 reply: &reply,
                                 block: &block,
-                                failed,
+                                last,
                                 mode: route.session,
                             },
                         );
-                        if let Some(card) = ups.as_ref().and_then(suggestions_for) {
+                        if let Some(card) = suggestions_for(&ups) {
                             emit(card);
                         }
                     }
@@ -2077,7 +2240,17 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         }
                     }
                 }
-                UiEvent::Error { message } => error = Some(message.clone()),
+                UiEvent::Error { message } => {
+                    #[cfg(desktop)]
+                    {
+                        let lower = message.to_ascii_lowercase();
+                        let stalled = lower.contains("stall")
+                            || lower.contains("kept failing")
+                            || lower.contains("repeating");
+                        crate::situational::note_turn_error(stalled);
+                    }
+                    error = Some(message.clone());
+                }
                 UiEvent::Unverified {
                     paths,
                     replaced_text,
@@ -2163,6 +2336,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn casual_chat_in_a_claude_plan_stays_on_the_native_engine() {
+        assert!(casual_plan_turn("hi"));
+        assert!(casual_plan_turn("what is a monad?"));
+        assert!(!casual_plan_turn(
+            "should I sell my stocks to pay off the mortgage?"
+        ));
+        assert!(!casual_plan_turn(
+            "Refactor the payment service and the ledger across every crate in the repo"
+        ));
+    }
+
+    #[test]
     fn a_refused_turn_with_no_local_model_gets_the_install_card_only_with_the_switch_on() {
         use nyx_core::local_skills::TaskKind;
         assert_eq!(offer_after(true, true, None), OfferAfter::Refused);
@@ -2191,12 +2376,86 @@ mod tests {
     fn bare_done_event_is_not_a_work_completion() {
         assert_eq!(
             ui_event(AcpEvent::Done {
-                stop_reason: "end_turn".into()
+                stop_reason: "end_turn".into(),
+                reply: None,
             }),
             Some(UiEvent::Done {
                 stop: "end_turn".into(),
-                worked: false
+                worked: false,
+                reply: None,
             })
+        );
+    }
+
+    #[test]
+    fn done_delivers_canonical_reply_when_live_text_was_duplicated() {
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text(unit);
+        fold.push_text("\n\n");
+        fold.push_text(unit);
+        let raw = fold.text().to_string();
+        assert_eq!(raw, format!("{unit}\n\n{unit}"));
+        let collapsed = nyx_core::scrub_visible_assistant_text(&nyx_core::collapse_exact_repeat_with(
+            &raw,
+            nyx_core::user_asked_to_repeat("what color would you pick"),
+        ));
+        assert_eq!(collapsed, unit);
+        assert_ne!(collapsed, raw);
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: false,
+            reply: Some(vec![collapsed]),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: false,
+                reply: Some(vec![unit.into()]),
+            }
+        );
+    }
+
+    #[test]
+    fn done_reply_keeps_segments_around_tools_and_strips_finished_for_recap() {
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text("Let me read the file.");
+        fold.saw_tool();
+        fold.push_text("The file is valid.\n\nFinished\n- Done: Read the file");
+        let segs = fold.segments();
+        assert_eq!(
+            segs,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.\n\nFinished\n- Done: Read the file".to_string()
+            ]
+        );
+        let (body, _) = nyx_core::recap::split_recap(segs.last().unwrap()).expect("recap");
+        let mut canon = segs;
+        *canon.last_mut().unwrap() = body;
+        assert_eq!(
+            canon,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.".to_string()
+            ]
+        );
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: true,
+            reply: Some(canon),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: true,
+                reply: Some(vec![
+                    "Let me read the file.".into(),
+                    "The file is valid.".into()
+                ]),
+            }
         );
     }
 
@@ -2213,6 +2472,7 @@ mod tests {
         kept.saw_tool();
         kept.push_text("B");
         assert_eq!(kept.text(), "AB");
+        assert_eq!(kept.segments(), vec!["A".to_string(), "B".to_string()]);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -2682,14 +2942,30 @@ mod tests {
             })
         );
         let events = run.events.lock().expect("events");
+        // OneTool claimed "All done." without verifying; drive stalls and
+        // replaces that false completion with the honest Not done note.
         assert!(events.contains(&UiEvent::Text {
             text: "All done.".into()
         }));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DraftDropped)),
+            "expected DraftDropped before the blocked note: {events:?}"
+        );
+        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Text { text } if text == blocked)),
+            "expected blocked Text: {events:?}"
+        );
         assert_eq!(
             events.last(),
             Some(&UiEvent::Done {
                 stop: "end_turn".into(),
                 worked: true,
+                reply: Some(vec![blocked.into()]),
             })
         );
     }

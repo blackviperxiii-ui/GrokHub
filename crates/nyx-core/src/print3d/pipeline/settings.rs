@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::super::profiles::{BuildVolume, ResolvedProfiles};
+use super::super::engines::EngineId;
+use super::super::profiles::{engine_keys, BuildVolume, ResolvedProfiles, SettingKey as K};
 use super::{invalid, SliceError};
 
 /// The presets of a job with one filament.
@@ -197,6 +198,8 @@ impl<'a> Settings<'a> {
     }
 
     /// The G-code that sets the filament's pressure advance on this printer.
+    /// PrusaSlicer ignores a `pressure_advance` INI key, so callers inject this
+    /// into start filament G-code instead.
     pub fn pressure_advance(&self) -> Option<String> {
         if !self.on("enable_pressure_advance") {
             return None;
@@ -206,6 +209,103 @@ impl<'a> Settings<'a> {
             Some("klipper") => format!("SET_PRESSURE_ADVANCE ADVANCE={advance}"),
             _ => format!("M900 K{advance}"),
         })
+    }
+
+    /// Emit settings shared between the two single-filament engines. Keep
+    /// measured percentages in the profiles until this last conversion.
+    pub fn translated(&self, id: EngineId, mut set: impl FnMut(&str, String)) {
+        let mut write = |key, value: String| {
+            if let engine_keys::EngineKeySupport::Supported(binding) =
+                engine_keys::resolve(engine_keys::EngineTarget::pinned(id), key, None)
+            {
+                for &name in binding.keys {
+                    let canonical = key.spec().profile_key();
+                    let mapped = (!key.measured_size() && canonical != Some(name))
+                        .then(|| self.text(name))
+                        .flatten();
+                    set(name, mapped.unwrap_or_else(|| value.clone()));
+                }
+            }
+        };
+        let cura = id == EngineId::CuraEngine;
+        let number = |key: K, default| {
+            key.spec()
+                .profile_key()
+                .and_then(|name| self.number(name))
+                .unwrap_or(default)
+        };
+        let ratio_unit = if cura { 100.0 } else { 1.0 };
+        write(
+            K::FilamentFlowRatio,
+            plain(number(K::FilamentFlowRatio, 1.0) * ratio_unit),
+        );
+        write(
+            K::BridgeFlow,
+            plain(number(K::BridgeFlow, 1.0) * ratio_unit),
+        );
+        write(K::BridgeSpeed, plain(self.speed("bridge_speed", 50.0)));
+        write(
+            K::BridgeFan,
+            plain(number(
+                K::BridgeFan,
+                self.number("fan_max_speed").unwrap_or(100.0),
+            )),
+        );
+        write(K::MinLayerTime, plain(number(K::MinLayerTime, 5.0).round()));
+        for key in [K::FilamentShrink, K::FilamentShrinkageZ] {
+            let target = engine_keys::EngineTarget::pinned(id);
+            if let engine_keys::EngineKeySupport::Supported(binding) =
+                engine_keys::resolve(target, key, None)
+            {
+                let name = binding.keys[0];
+                if let Some(raw) = self.text(name) {
+                    let parsed = raw.parse::<f64>().ok().filter(|n| n.is_finite());
+                    let already_mapped = match id {
+                        EngineId::PrusaSlicer => {
+                            parsed.is_some_and(|n| (-10.0..=10.0).contains(&n))
+                        }
+                        EngineId::CuraEngine => {
+                            parsed.is_some_and(|n| (10000.0 / 150.0..=200.0).contains(&n))
+                        }
+                        _ => false,
+                    };
+                    if already_mapped {
+                        write(key, raw);
+                        continue;
+                    }
+                }
+            }
+            if let Some(converted) = key
+                .spec()
+                .profile_key()
+                .and_then(|name| self.text(name))
+                .and_then(|t| t.trim().trim_end_matches('%').parse().ok())
+                .and_then(|size| engine_keys::shrinkage(id, size).ok())
+            {
+                write(key, plain(converted));
+            }
+        }
+        let on_plate = self.on("support_on_build_plate_only");
+        if cura {
+            if self.on("enable_support") {
+                write(
+                    K::SupportOnBuildPlateOnly,
+                    if on_plate { "buildplate" } else { "everywhere" }.into(),
+                );
+            }
+        } else {
+            write(K::SupportOnBuildPlateOnly, u8::from(on_plate).to_string());
+            write(
+                K::ReduceCrossingWall,
+                u8::from(self.on("reduce_crossing_wall")).to_string(),
+            );
+            write(
+                K::WallGenerator,
+                self.text("wall_generator")
+                    .filter(|w| w == "arachne")
+                    .unwrap_or("classic".into()),
+            );
+        }
     }
 
     /// Everything the presets set, for the templates to look up.

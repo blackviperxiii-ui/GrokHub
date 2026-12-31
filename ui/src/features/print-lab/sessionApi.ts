@@ -11,6 +11,8 @@ export type SettingValue = boolean | number | string | { z: number; filament: nu
 export interface SessionSelection {
   model: string | null;
   plate: PlacedModel[];
+  /** Which plate of a multi-plate 3MF Auto-Tune measures (0-based). */
+  selectedPlate?: number | null;
   machine: string;
   /** The saved printer that matches, so its spools can be looked up. */
   printer: string | null;
@@ -22,7 +24,7 @@ export interface SessionSelection {
   supports: boolean;
   brim: boolean;
   waste: WasteReduction;
-  filaments: { name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null; color: string | null }[];
+  filaments: { spoolId?: string; name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null; color: string | null }[];
   /** Whether the person picked the slots. */
   keepSlots: boolean;
 }
@@ -31,13 +33,86 @@ export interface SettingState {
   key: string;
   label: string;
   group: string;
+  unit?: string;
   value: SettingValue | null;
   source: "preset" | "ai" | "user";
   why?: string;
   preset?: SettingValue;
+  rulesValue?: SettingValue;
+  aiReviewValue?: SettingValue;
+  aiReviewWhy?: string;
   /** The AI's value under one the person set. */
   recommended?: { value: SettingValue; why: string };
+  /** Whether this setting is pinned across AI tunes and re-slices. */
+  pinned?: boolean;
+  /** Per-filament effective values when they differ across slots. */
+  perFilament?: (SettingValue | null)[];
 }
+
+export type ConfidenceLevel = "low" | "medium" | "high";
+export type ReviewModelSource = "local" | "online";
+export type ProposalDecision = "undecided" | "accepted" | "rejected";
+
+export interface AiReviewProposal {
+  key: string;
+  label: string;
+  unit: string;
+  from: SettingValue | null;
+  value: SettingValue;
+  originalValue?: SettingValue;
+  clamped?: boolean;
+  clampNote?: string;
+  reason: string;
+  confidence: ConfidenceLevel | number;
+  source: string;
+}
+
+export interface AiReviewDropped {
+  key: string;
+  reason: string;
+}
+
+export type ReviewOutcomeStatus = "proposals" | "looksGood" | "allDropped" | "fallback" | "skipped";
+
+export interface AutoTuneReviewResult {
+  reviewId: string;
+  fingerprint: string;
+  status: ReviewOutcomeStatus;
+  modelSource?: ReviewModelSource;
+  verdict?: "changes" | "looks_good";
+  proposals: AiReviewProposal[];
+  dropped: AiReviewDropped[];
+  adjusted: string[];
+  errorCategory?: string;
+  cpuOnly: boolean;
+  softBudgetMs: number;
+  hardBudgetMs: number;
+  escalated: boolean;
+}
+
+export interface AiReviewReply {
+  review: AutoTuneReviewResult;
+  state: SlicerSession;
+  stale: boolean;
+}
+
+export interface AiReviewStatusEvent {
+  status: "reviewing" | "escalating";
+}
+
+export type AiReviewDecideRequest =
+  | {
+      action: "apply";
+      reviewId: string;
+      acceptedKeys: string[];
+      rejectedKeys: string[];
+      pinKeys: string[];
+      unpinKeys: string[];
+    }
+  | { action: "undo" }
+  | { action: "revertOne"; key: string }
+  | { action: "pin"; key: string; value: SettingValue; reviewId?: string }
+  | { action: "unpin"; key: string };
 
 export interface SafetyFinding {
   rule: string;
@@ -47,15 +122,32 @@ export interface SafetyFinding {
   fix?: { label: string; settings: Record<string, SettingValue | null>; sideSpool?: number[] };
 }
 
+export interface Orientation {
+  /** Direction in the measured pose to put on the bed. */
+  normal: [number, number, number];
+  turnOnBed?: boolean;
+  reductionPct: number;
+}
+
 /** What the app measured on the plate. */
 export interface ModelAnalysis {
   sizeMm: [number, number, number];
   fitsBed: boolean | null;
+  fitsBedRotated?: boolean | null;
   bodies: number;
-  overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
+  floatingBodies?: number;
+  overhangs: { steepestDeg: number; unsupportedAreaMm2: number; orientation?: Orientation };
+  bridges?: { count: number; longestMm: number };
   stance: { heightToBase: number };
-  thin: { thinnestWallMm: number | null };
-  joints: { printInPlace: boolean };
+  thin: { thinnestWallMm: number | null; thinnestPinMm?: number | null };
+  meshIssues?: { openEdges: number; nonManifoldEdges: number };
+  joints: {
+    printInPlace: boolean;
+    tightestGapMm?: number | null;
+    bedIslands?: number;
+    smallestLayer1GapMm?: number | null;
+    articulated?: boolean;
+  };
 }
 
 /** What the printer and nozzle can do. */
@@ -64,6 +156,8 @@ export interface PrinterCapabilities {
   hasCalibrationToggle: boolean;
   hasChamberTemp: boolean;
   hasAuxFan: boolean;
+  /** Softest Shore A this printer accepts without a soft-TPU warning. */
+  softTpuMinShoreA?: number | null;
 }
 
 /** What a setting takes. */
@@ -79,7 +173,7 @@ export interface SettingGroup {
   settings: { key: string; label: string; kind: SettingKind }[];
 }
 
-export type TuneGoal = "balanced" | "quality" | "speed" | "strength";
+export type TuneGoal = "balanced" | "quality" | "speed" | "strength" | "articulated";
 
 /** What one Auto-Tune did. */
 export interface TuneReport {
@@ -92,6 +186,10 @@ export interface TuneReport {
 }
 
 export interface SlicerSession {
+  pins?: string[];
+  invalidPins?: Record<string, string>;
+  saveError?: string | null;
+  recall?: { notes: string[]; skipped: string[]; measuredPa: boolean };
   /** Goes up with every change. */
   revision: number;
   machine: string;
@@ -117,13 +215,36 @@ export function sessionSync(selection: SessionSelection): Promise<SessionReply> 
 }
 
 /** `null` lets go of a setting. */
-export function sessionEdit(edits: Record<string, SettingValue | null>): Promise<SessionReply> {
-  return call<SessionReply>("print_lab_session_edit", { edits });
+export function sessionEdit(edits: Record<string, SettingValue | null>, pin?: string): Promise<SessionReply> {
+  return call<SessionReply>("print_lab_session_edit", { edits, pin });
 }
 
-/** Measure the plate and put the AI's settings in. What the person set stays. */
+/** Measure the plate and put the rules settings in. What the person set stays. */
 export function sessionTune(goal: TuneGoal): Promise<SessionReply> {
   return call<SessionReply>("print_lab_session_tune", { goal });
+}
+
+/** Run the local-first AI pre-slice review pass over the rules baseline. */
+export function sessionAiReview(goal: TuneGoal, intent?: string): Promise<AiReviewReply> {
+  return call<AiReviewReply>("print_lab_session_ai_review", {
+    goal,
+    intent: intent?.trim() ? intent.trim() : null,
+  });
+}
+
+/** Commit accept/reject/pin choices, undo the last apply, or revert one setting. */
+export function sessionAiReviewDecide(decision: AiReviewDecideRequest): Promise<SessionReply> {
+  return call<SessionReply>("print_lab_session_ai_review_decide", { decision });
+}
+
+/** Cancel an in-flight AI review and discard staged proposals. */
+export function sessionAiReviewCancel(): Promise<void> {
+  return call<void>("print_lab_session_ai_review_cancel", {});
+}
+
+/** Hear live status updates (`reviewing` / `escalating`) while an AI review runs. */
+export function onAiReviewStatus(handler: (event: AiReviewStatusEvent) => void): Promise<() => void> {
+  return subscribe<AiReviewStatusEvent>("print-lab://ai-review-status", handler);
 }
 
 /** Says which tab is open, so the AI knows what the person looks at. */

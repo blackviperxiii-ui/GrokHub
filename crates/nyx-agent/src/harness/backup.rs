@@ -19,6 +19,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use nyx_core::proc_util::output_whole;
+
 use super::changes::UndoAsk;
 use super::hard::HardClass;
 
@@ -907,11 +909,14 @@ pub fn snapshot_git_ref(
     tool: &str,
     summary: &str,
 ) -> Result<BackupManifest, String> {
-    let head_out = nyx_core::proc_util::command("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
+    let head_out = output_whole(
+        nyx_core::proc_util::command("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_root),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("git rev-parse HEAD failed: {e}"))?;
     if !head_out.status.success() {
         return Err(format!(
             "cannot snapshot git HEAD in {}: {}",
@@ -924,22 +929,28 @@ pub fn snapshot_git_ref(
         return Err(format!("empty git HEAD in {}", repo_root.display()));
     }
 
-    let branch_out = nyx_core::proc_util::command("git")
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let branch_out = output_whole(
+        nyx_core::proc_util::command("git")
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .current_dir(repo_root),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
 
     let action_id = new_action_id();
     let backup_ref = format!("refs/loadout-backups/{action_id}");
-    let ref_out = nyx_core::proc_util::command("git")
-        .args(["update-ref", &backup_ref, &head_oid])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("git update-ref {backup_ref} failed: {e}"))?;
+    let ref_out = output_whole(
+        nyx_core::proc_util::command("git")
+            .args(["update-ref", &backup_ref, &head_oid])
+            .current_dir(repo_root),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("git update-ref {backup_ref} failed: {e}"))?;
     if !ref_out.status.success() {
         return Err(format!(
             "git update-ref {backup_ref} failed: {}",
@@ -948,11 +959,14 @@ pub fn snapshot_git_ref(
     }
 
     // Verify backup ref resolves back to the exact HEAD OID before acting.
-    let verify_out = nyx_core::proc_util::command("git")
-        .args(["rev-parse", "--verify", &backup_ref])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|e| format!("verify git backup ref {backup_ref}: {e}"))?;
+    let verify_out = output_whole(
+        nyx_core::proc_util::command("git")
+            .args(["rev-parse", "--verify", &backup_ref])
+            .current_dir(repo_root),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("verify git backup ref {backup_ref}: {e}"))?;
     if !verify_out.status.success()
         || String::from_utf8_lossy(&verify_out.stdout).trim() != head_oid
     {
@@ -967,18 +981,20 @@ pub fn snapshot_git_ref(
     // Save any pre-existing uncommitted diff as an extra patch safety net.
     let mut patch_rel = None;
     let mut total_bytes = 0u64;
-    if let Ok(diff_out) = nyx_core::proc_util::command("git")
-        .args(["diff", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-    {
-        if diff_out.status.success() && !diff_out.stdout.is_empty() {
-            let patch_path = payload_dir.join("worktree.patch");
-            fs::write(&patch_path, &diff_out.stdout)
-                .map_err(|e| format!("write git patch backup: {e}"))?;
-            total_bytes = diff_out.stdout.len() as u64;
-            patch_rel = Some("worktree.patch".to_string());
-        }
+    let diff_out = output_whole(
+        nyx_core::proc_util::command("git")
+            .args(["diff", "HEAD"])
+            .current_dir(repo_root),
+        GIT_RESTORE_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("git diff HEAD backup failed: {e}"))?;
+    if diff_out.status.success() && !diff_out.stdout.is_empty() {
+        let patch_path = payload_dir.join("worktree.patch");
+        fs::write(&patch_path, &diff_out.stdout)
+            .map_err(|e| format!("write git patch backup: {e}"))?;
+        total_bytes = diff_out.stdout.len() as u64;
+        patch_rel = Some("worktree.patch".to_string());
     }
 
     let manifest = BackupManifest {
@@ -1112,10 +1128,12 @@ fn is_reg_not_found(stderr: &[u8]) -> bool {
 
 #[cfg(windows)]
 fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<String>, u64), String> {
-    let q = nyx_core::proc_util::command("reg")
-        .args(["query", key])
-        .output()
-        .map_err(|e| format!("reg query {key} failed: {e}"))?;
+    let q = output_whole(
+        nyx_core::proc_util::command("reg").args(["query", key]),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("reg query {key} failed: {e}"))?;
     if !q.status.success() {
         if is_reg_not_found(&q.stderr) {
             return Ok((false, None, 0));
@@ -1125,10 +1143,17 @@ fn export_registry_key(key: &str, reg_path: &Path) -> Result<(bool, Option<Strin
             String::from_utf8_lossy(&q.stderr).trim()
         ));
     }
-    let out = nyx_core::proc_util::command("reg")
-        .args(["export", key, &reg_path.to_string_lossy(), "/y"])
-        .output()
-        .map_err(|e| format!("reg export {key} failed: {e}"))?;
+    let out = output_whole(
+        nyx_core::proc_util::command("reg").args([
+            "export",
+            key,
+            &reg_path.to_string_lossy(),
+            "/y",
+        ]),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("reg export {key} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "reg export {key} failed: {}",
@@ -1262,10 +1287,12 @@ pub fn snapshot_service(
 
 #[cfg(windows)]
 fn query_service_start_type(name: &str) -> Result<String, String> {
-    let out = nyx_core::proc_util::command("sc")
-        .args(["qc", name])
-        .output()
-        .map_err(|e| format!("sc qc {name} failed: {e}"))?;
+    let out = output_whole(
+        nyx_core::proc_util::command("sc").args(["qc", name]),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("sc qc {name} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "sc qc {name} failed: {}",
@@ -1335,10 +1362,12 @@ pub fn snapshot_drivers(
 
 #[cfg(windows)]
 fn collect_driver_inventory() -> Result<Vec<u8>, String> {
-    let out = nyx_core::proc_util::command("pnputil")
-        .args(["/enum-drivers"])
-        .output()
-        .map_err(|e| format!("pnputil /enum-drivers failed: {e}"))?;
+    let out = output_whole(
+        nyx_core::proc_util::command("pnputil").args(["/enum-drivers"]),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("pnputil /enum-drivers failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "pnputil /enum-drivers failed: {}",
@@ -1402,10 +1431,16 @@ fn try_create_restore_point(description: &str) -> RestorePointBackup {
     let script = format!(
         "Checkpoint-Computer -Description '{clean_desc}' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
     );
-    match nyx_core::proc_util::command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    {
+    match output_whole(
+        nyx_core::proc_util::command("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ]),
+        RESTORE_POINT_TIMEOUT,
+        SNAPSHOT_CAP,
+    ) {
         Ok(out) if out.status.success() => RestorePointBackup {
             description: clean_desc,
             created: true,
@@ -1567,19 +1602,73 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
     }
 }
 
+/// Peel a Windows drive that a model wrote with a leading slash or a
+/// `file:///` URL (`/C:/x`, `/c:\x`, `file:///C:/x` → `C:/x`). POSIX paths
+/// (`/home/x`) are unchanged. Windows-aware on every host so path forms and
+/// tests stay consistent.
+pub(crate) fn normalize_windows_drive_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_url = trimmed
+        .strip_prefix("file://")
+        .map(|rest| {
+            // `file:///C:/x` → `/C:/x`; `file://C:/x` → `C:/x`.
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            percent_decode_path(rest)
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let bytes = without_url.as_bytes();
+    // `/C:/…` or `/c:\…` — slash, drive letter, colon.
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        without_url[1..].to_string()
+    } else {
+        without_url
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// A Windows drive path (`C:/x` or `C:\x`) even when this host is POSIX —
+/// `Path::is_absolute` is false for those on Linux/macOS.
+fn has_windows_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
+}
+
 /// `raw` as a path: `~` is the home folder, and a relative path is inside
-/// `workspace`.
+/// `workspace`. Leading-slash Windows drive forms are normalized first.
 pub(crate) fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
+    let raw = normalize_windows_drive_path(raw);
     let expanded = if raw == "~" {
-        home_dir().unwrap_or_else(|| PathBuf::from(raw))
+        home_dir().unwrap_or_else(|| PathBuf::from(raw.as_str()))
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         home_dir()
             .map(|h| h.join(rest))
-            .unwrap_or_else(|| PathBuf::from(raw))
+            .unwrap_or_else(|| PathBuf::from(raw.as_str()))
     } else {
-        PathBuf::from(raw)
+        PathBuf::from(raw.as_str())
     };
-    if expanded.is_absolute() {
+    if expanded.is_absolute() || has_windows_drive(&raw) {
         expanded
     } else if let Some(ws) = workspace.filter(|w| !w.as_os_str().is_empty()) {
         ws.join(expanded)
@@ -1915,10 +2004,12 @@ fn restore_manifest_registry(config_dir: &Path, manifest: &BackupManifest) -> Re
 #[cfg(windows)]
 fn import_registry_key(reg: &RegistryBackup, reg_path: &Path) -> Result<(), String> {
     if !reg.existed {
-        let _ = nyx_core::proc_util::command("reg")
-            .args(["delete", &reg.key, "/f"])
-            .output()
-            .map_err(|e| format!("reg delete {} failed: {e}", reg.key))?;
+        let _ = output_whole(
+            nyx_core::proc_util::command("reg").args(["delete", &reg.key, "/f"]),
+            SNAPSHOT_TIMEOUT,
+            SNAPSHOT_CAP,
+        )
+        .map_err(|e| format!("reg delete {} failed: {e}", reg.key))?;
         return Ok(());
     }
     if let Some(expected_hash) = &reg.sha256 {
@@ -1930,10 +2021,12 @@ fn import_registry_key(reg: &RegistryBackup, reg_path: &Path) -> Result<(), Stri
             ));
         }
     }
-    let out = nyx_core::proc_util::command("reg")
-        .args(["import", &reg_path.to_string_lossy()])
-        .output()
-        .map_err(|e| format!("reg import {} failed: {e}", reg.key))?;
+    let out = output_whole(
+        nyx_core::proc_util::command("reg").args(["import", &reg_path.to_string_lossy()]),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("reg import {} failed: {e}", reg.key))?;
     if !out.status.success() {
         return Err(format!(
             "reg import {} failed: {}",
@@ -1964,10 +2057,12 @@ fn sc_config_args<'a>(name: &'a str, start_type: &'a str) -> [&'a str; 4] {
 #[cfg(windows)]
 fn apply_service_start_type(name: &str, start_type: &str) -> Result<(), String> {
     let args = sc_config_args(name, start_type);
-    let out = nyx_core::proc_util::command("sc")
-        .args(args)
-        .output()
-        .map_err(|e| format!("sc config {name} failed: {e}"))?;
+    let out = output_whole(
+        nyx_core::proc_util::command("sc").args(args),
+        SNAPSHOT_TIMEOUT,
+        SNAPSHOT_CAP,
+    )
+    .map_err(|e| format!("sc config {name} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "sc config {name} start= {start_type} failed: {}",
@@ -2162,6 +2257,14 @@ fn cleanup_git_backup_ref(manifest: &BackupManifest) {
     }
 }
 
+/// How long one step that takes or restores a snapshot may run.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long Windows may take to make a restore point.
+#[cfg(windows)]
+const RESTORE_POINT_TIMEOUT: Duration = Duration::from_secs(300);
+/// The most a snapshot step may print. More fails the step, so a cut-off patch
+/// is never kept as a backup.
+const SNAPSHOT_CAP: u64 = 256 * 1024 * 1024;
 /// How long a git restore step (checkout, reset, apply) may run.
 const GIT_RESTORE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long deleting the backup ref may run.
@@ -3341,5 +3444,41 @@ SERVICE_NAME: Spooler
         assert!(!outside.join("empty").exists());
 
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn windows_leading_slash_drive_paths_normalize_and_posix_stays() {
+        assert_eq!(
+            normalize_windows_drive_path("/C:/Users/user/Desktop/x"),
+            "C:/Users/user/Desktop/x"
+        );
+        assert_eq!(
+            normalize_windows_drive_path(r"/c:\Users\user\Desktop\x"),
+            r"c:\Users\user\Desktop\x"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("file:///C:/Users/user/a.rs"),
+            "C:/Users/user/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("file://C:/Users/user/a.rs"),
+            "C:/Users/user/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("/home/user/project"),
+            "/home/user/project"
+        );
+        assert_eq!(
+            normalize_windows_drive_path("C:/already/ok"),
+            "C:/already/ok"
+        );
+        let ws = Path::new("/tmp/ws");
+        let resolved = resolve_path("/C:/Users/user/Desktop/SPEC.md", Some(ws));
+        assert_eq!(
+            resolved.to_string_lossy().replace('\\', "/"),
+            "C:/Users/user/Desktop/SPEC.md"
+        );
+        let posix = resolve_path("/home/user/x", Some(ws));
+        assert_eq!(posix, PathBuf::from("/home/user/x"));
     }
 }

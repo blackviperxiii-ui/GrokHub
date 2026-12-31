@@ -71,6 +71,9 @@ vi.mock("./features/home-center/api", async (importOriginal) => ({
   getHomeCenter: homeCenter.getHomeCenter,
   getHomeCenterSnapshot: () => Promise.resolve(null),
   dismissHomeOpenLoop: () => Promise.resolve(),
+  pinHomeOpenLoop: () => Promise.resolve(true),
+  snoozeHomeOpenLoop: () => Promise.resolve(0),
+  acceptHomeOpenLoop: () => Promise.resolve(true),
 }));
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
@@ -112,6 +115,7 @@ vi.mock("./Imagine", () => ({ Imagine: () => null }));
 vi.mock("./Settings", () => ({ Settings: ({ goTo }: { goTo?: { section: string } }) => <p>Settings page {goTo?.section}</p> }));
 
 import { App } from "./App";
+import { NOTICES_STORAGE_KEY } from "./notices";
 import type { HomeCenterSnapshot } from "./features/home-center/api";
 import { clearHomeSnapshotCache } from "./features/home-center/snapshot";
 
@@ -158,6 +162,7 @@ const tab = (name: string) => within(screen.getByRole("navigation", { name: "Vie
 
 describe("where Home and the chat can take you", () => {
   beforeEach(() => {
+    localStorage.removeItem(NOTICES_STORAGE_KEY);
     homeCenter.getHomeCenter.mockReset().mockRejectedValue(new Error("no home center"));
     clearHomeSnapshotCache();
     api.getCapabilities.mockReset();
@@ -368,10 +373,10 @@ describe("Home deep links", () => {
     expect(api.pulseAct.mock.calls).toEqual([["i1", "accept"]]);
     expect(await screen.findByText("Drafts tidy my downloads")).toBeVisible();
     const toasts = screen.getByRole("list", { name: "Recent notifications" });
-    expect(within(toasts).getByRole("alert")).toHaveTextContent("Pulse couldn't mark that idea as taken: disk full");
+    expect(within(toasts).getByRole("status")).toHaveTextContent("Pulse couldn't mark that idea as taken: disk full");
     // The person's own click, so the bell keeps nothing.
     await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
-    expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent("Nothing new.");
+    expect(screen.getByRole("dialog", { name: "Notifications" })).toHaveTextContent("Nothing new.");
   });
 
   it("keeps a paired browser on Home when a tile targets Print Lab", async () => {
@@ -487,7 +492,8 @@ describe("Home triage and the Notifications drawer", () => {
     await userEvent.click(
       within(screen.getByRole("region", { name: "Needs attention" })).getByRole("button", { name: "Dismiss" }),
     );
-    expect(within(toasts()).getByText("Dismissed: Check gateway logs")).toBeInTheDocument();
+    expect(screen.queryByText("Check gateway logs")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
     await userEvent.click(
       within(within(whatsNew).getByText("First post").closest("li")!).getByRole("button", { name: "Dismiss" }),
     );
@@ -495,16 +501,16 @@ describe("Home triage and the Notifications drawer", () => {
     await userEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
     const marked = within(toasts()).getByText("Marked 2 items seen");
 
-    // No unread number on the bell, and nothing in the menu.
-    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
-    const drawer = screen.getByRole("region", { name: "Notifications" });
-    expect(within(drawer).queryAllByRole("listitem")).toHaveLength(0);
-    expect(drawer).toHaveTextContent("Nothing new.");
-
-    // The toast's Undo still works.
+    // The toast's Undo works.
     await userEvent.click(within(marked.closest("li")!).getByRole("button", { name: "Undo" }));
     expect(within(whatsNew).getByText("Second post")).toBeInTheDocument();
     expect(within(whatsNew).queryByText("First post")).toBeNull();
     expect(api.pulseAct).not.toHaveBeenCalled();
+
+    // No unread number on the bell, and nothing in the menu.
+    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    const drawer = screen.getByRole("dialog", { name: "Notifications" });
+    expect(within(drawer).queryAllByRole("listitem")).toHaveLength(0);
+    expect(drawer).toHaveTextContent("Nothing new.");
   });
 });

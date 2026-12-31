@@ -5,6 +5,8 @@
 //! - [`gcode`] fills in the presets' G-code for engines that don't know the
 //!   Bambu family's placeholders.
 //! - [`bambu_family`], [`prusa`] and [`cura`] know each engine's command line.
+//! - [`sanitize`] validates and repairs slicer-incompatible settings and parses
+//!   CLI errors.
 //! - [`layers`] writes variable layer heights and color changes into a job.
 //! - [`run`] runs it, with progress, stopping and a stand-in screen.
 //! - [`pack`] turns bare G-code into the file Print Lab prints from.
@@ -20,6 +22,7 @@ mod layers;
 mod pack;
 mod prusa;
 mod run;
+pub mod sanitize;
 mod settings;
 
 use std::collections::HashSet;
@@ -27,6 +30,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub use sanitize::{
+    format_readable_error, format_repair_note, parse_slicer_issues, SettingRepair, SlicerIssue,
+};
 
 use super::engines::{build, engine, launch::Screen, EngineId};
 use super::estimates::{read_estimates, PlateEstimate};
@@ -83,6 +90,38 @@ impl SliceJob<'_> {
     }
 }
 
+/// Completed slice estimates together with any compatibility adjustments made.
+#[derive(Debug, Clone)]
+pub struct SliceOutcome {
+    pub plates: Vec<PlateEstimate>,
+    pub repairs: Vec<SettingRepair>,
+    pub repair_note: Option<String>,
+}
+
+/// Failed slice with both the structured `SliceError` and any raw CLI output.
+#[derive(Debug, Clone)]
+pub struct SliceFailure {
+    pub error: SliceError,
+    pub raw_output: Option<String>,
+}
+
+impl SliceFailure {
+    /// Plain-words error naming the rejected setting and allowed range/values
+    /// when known, otherwise `self.error.from_engine(engine_name)`.
+    pub fn readable(&self, engine_name: &str) -> String {
+        sanitize::format_readable_error(engine_name, &self.error, self.raw_output.as_deref())
+    }
+}
+
+impl From<SliceError> for SliceFailure {
+    fn from(error: SliceError) -> Self {
+        Self {
+            error,
+            raw_output: None,
+        }
+    }
+}
+
 /// The G-code an engine leaves behind.
 #[derive(Debug)]
 enum Output {
@@ -100,6 +139,7 @@ struct Plan {
     /// its progress to.
     pipe_at: Option<usize>,
     output: Output,
+    repairs: Vec<SettingRepair>,
 }
 
 /// How to drive one engine. Everything it does happens in its own process.
@@ -159,8 +199,7 @@ fn simple_job(name: &str, job: &SliceJob<'_>) -> Result<(), SliceError> {
     Ok(())
 }
 
-const NO_ORIENT: &str =
-    "can't turn models to print better. Leave orienting off, or choose OrcaSlicer in Settings";
+const NO_ORIENT: &str = "requires an explicit placement. Apply Auto-Orient in Print Lab first";
 
 /// Slice `job` with `program` and write the result to `output`, a
 /// `.gcode.3mf`. `dir` is the job's own folder. It holds the models too: a
@@ -175,7 +214,22 @@ pub fn slice(
     cancelled: &dyn Fn() -> bool,
     on: &mut dyn FnMut(SliceProgress),
 ) -> Result<Vec<PlateEstimate>, SliceError> {
-    slice_on(
+    slice_detailed(id, program, job, dir, output, cancelled, on)
+        .map(|done| done.plates)
+        .map_err(|failed| failed.error)
+}
+
+/// Like [`slice`], also returning compatibility repairs or raw slicer output.
+pub fn slice_detailed(
+    id: EngineId,
+    program: &Path,
+    job: &SliceJob<'_>,
+    dir: &Path,
+    output: &Path,
+    cancelled: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(SliceProgress),
+) -> Result<SliceOutcome, SliceFailure> {
+    slice_on_detailed(
         &Screen::current(),
         id,
         program,
@@ -187,6 +241,7 @@ pub fn slice(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn slice_on(
     screen: &Screen,
@@ -198,14 +253,30 @@ fn slice_on(
     cancelled: &dyn Fn() -> bool,
     on: &mut dyn FnMut(SliceProgress),
 ) -> Result<Vec<PlateEstimate>, SliceError> {
+    slice_on_detailed(screen, id, program, job, dir, output, cancelled, on)
+        .map(|done| done.plates)
+        .map_err(|failed| failed.error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_on_detailed(
+    screen: &Screen,
+    id: EngineId,
+    program: &Path,
+    job: &SliceJob<'_>,
+    dir: &Path,
+    output: &Path,
+    cancelled: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(SliceProgress),
+) -> Result<SliceOutcome, SliceFailure> {
     if let Some(why) = build::refusal(id, program) {
-        return Err(SliceError::Refused(why));
+        return Err(SliceError::Refused(why).into());
     }
     if job.models.is_empty() {
-        return Err(invalid("pick a model to slice"));
+        return Err(invalid("pick a model to slice").into());
     }
     if job.profiles.filaments.is_empty() {
-        return Err(invalid("pick a filament"));
+        return Err(invalid("pick a filament").into());
     }
     let filaments = job.profiles.filaments.len();
     if let Some(n) = job
@@ -216,34 +287,91 @@ fn slice_on(
     {
         return Err(invalid(format!(
             "filament {n} is not in this job, which has {filaments}"
-        )));
+        ))
+        .into());
     }
     for matrix in job.models.iter().filter_map(|m| m.transform.as_ref()) {
         validate_matrix(matrix).map_err(invalid)?;
     }
     // The engines split lists of files at semicolons.
     if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains(';')) {
-        return Err(invalid("the job folder needs a path without semicolons"));
+        return Err(invalid("the job folder needs a path without semicolons").into());
     }
     fs::create_dir_all(dir).map_err(|e| invalid(format!("create the job folder: {e}")))?;
     let engine_name = engine(id).name;
     let adapter = adapter(id);
-    let plan = adapter.plan(job, program, dir)?;
+    let mut plan = adapter.plan(job, program, dir)?;
+    let mut repairs = std::mem::take(&mut plan.repairs);
     if cancelled() {
-        return Err(SliceError::Cancelled);
+        return Err(SliceError::Cancelled.into());
     }
-    let run = run::Run {
+    let first_run = run::Run {
         id,
         program,
         dir,
         timeout: job.timeout,
         screen,
     };
-    run.engine(adapter, &plan, cancelled, on)?;
-    let package = match plan.output {
+    let final_output = match first_run.engine(adapter, &plan, cancelled, on) {
+        Ok(()) => plan.output,
+        Err(first_failure) => {
+            if cancelled()
+                || matches!(
+                    first_failure.error,
+                    SliceError::Cancelled
+                        | SliceError::TimedOut
+                        | SliceError::SpawnFailed(_)
+                        | SliceError::Refused(_)
+                )
+            {
+                return Err(SliceFailure {
+                    error: first_failure.error,
+                    raw_output: first_failure.raw_output,
+                });
+            }
+            let combined = format!(
+                "{}\n{}",
+                first_failure.raw_output.as_deref().unwrap_or(""),
+                first_failure.error.from_engine(engine_name)
+            );
+            if !sanitize::is_param_validation_failure(first_failure.exit_code, &combined) {
+                return Err(SliceFailure {
+                    error: first_failure.error,
+                    raw_output: first_failure.raw_output,
+                });
+            }
+            match retry_once(
+                screen,
+                id,
+                adapter,
+                program,
+                job,
+                dir,
+                &combined,
+                &mut repairs,
+                cancelled,
+                on,
+            ) {
+                Some(Ok(out)) => out,
+                Some(Err(retry_failure)) => {
+                    return Err(SliceFailure {
+                        error: retry_failure.error,
+                        raw_output: retry_failure.raw_output.or(first_failure.raw_output),
+                    });
+                }
+                None => {
+                    return Err(SliceFailure {
+                        error: first_failure.error,
+                        raw_output: first_failure.raw_output,
+                    });
+                }
+            }
+        }
+    };
+    let package = match final_output {
         Output::Package(path) => {
             if !path.is_file() {
-                return Err(SliceError::MissingOutput(path));
+                return Err(SliceError::MissingOutput(path).into());
             }
             path
         }
@@ -258,12 +386,10 @@ fn slice_on(
         plate.cost = plate.cost.or_else(|| cost(plate, job.profiles));
     }
     if plates.is_empty() {
-        return Err(SliceError::InvalidOutput(format!(
-            "{engine_name} wrote no G-code"
-        )));
+        return Err(SliceError::InvalidOutput(format!("{engine_name} wrote no G-code")).into());
     }
     if cancelled() {
-        return Err(SliceError::Cancelled);
+        return Err(SliceError::Cancelled.into());
     }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
@@ -271,7 +397,125 @@ fn slice_on(
     }
     fs::copy(&package, output)
         .map_err(|e| SliceError::InvalidOutput(format!("save {}: {e}", output.display())))?;
-    Ok(plates)
+    let repair_note = sanitize::format_repair_note(&repairs);
+    Ok(SliceOutcome {
+        plates,
+        repairs,
+        repair_note,
+    })
+}
+
+/// Attempt at most one sanitized retry when the slicer rejected parameter values.
+/// Returns `None` if no actionable fix could be derived from the slicer output.
+#[allow(clippy::too_many_arguments)]
+fn retry_once(
+    screen: &Screen,
+    id: EngineId,
+    adapter: &dyn SliceEngine,
+    program: &Path,
+    job: &SliceJob<'_>,
+    dir: &Path,
+    combined_output: &str,
+    repairs: &mut Vec<SettingRepair>,
+    cancelled: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(SliceProgress),
+) -> Option<Result<Output, run::RunFailure>> {
+    let issues = sanitize::parse_slicer_issues(combined_output);
+    if issues.is_empty() {
+        return None;
+    }
+
+    let mut retry_profiles = job.profiles.clone();
+    let mut changed = false;
+    changed |= sanitize::apply_issue_fixes_to_map(
+        id,
+        &issues,
+        &mut retry_profiles.machine,
+        false,
+        repairs,
+    );
+    for filament in &mut retry_profiles.filaments {
+        changed |= sanitize::apply_issue_fixes_to_map(id, &issues, filament, false, repairs);
+    }
+    changed |=
+        sanitize::apply_issue_fixes_to_map(id, &issues, &mut retry_profiles.process, true, repairs);
+
+    let retry_inputs_dir = dir.join("retry-inputs");
+    let mut retry_models = Vec::with_capacity(job.models.len());
+    for (index, model) in job.models.iter().enumerate() {
+        if model.is_3mf() {
+            if let Ok(bytes) = fs::read(&model.path) {
+                let mut model_repairs = Vec::new();
+                let fix = |map: &mut serde_json::Map<String, serde_json::Value>,
+                           r: &mut Vec<SettingRepair>| {
+                    sanitize::apply_issue_fixes_to_map(id, &issues, map, false, r);
+                };
+                if let Ok(cleaned) = sanitize::rewrite_sanitized_3mf(
+                    id,
+                    &bytes,
+                    false,
+                    Some(&fix),
+                    &mut model_repairs,
+                ) {
+                    if !model_repairs.is_empty() || cleaned != bytes {
+                        if fs::create_dir_all(&retry_inputs_dir).is_ok() {
+                            let copy = retry_inputs_dir.join(format!("model-{index}.3mf"));
+                            if fs::write(&copy, &cleaned).is_ok() {
+                                for item in model_repairs {
+                                    sanitize::record_repair(repairs, item);
+                                }
+                                changed = true;
+                                retry_models.push(JobModel {
+                                    path: copy,
+                                    ..model.clone()
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        retry_models.push(model.clone());
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let retry_dir = dir.join("retry");
+    if let Err(e) = fs::create_dir_all(&retry_dir) {
+        return Some(Err(invalid(format!("create retry folder: {e}")).into()));
+    }
+    let retry_job = SliceJob {
+        models: retry_models,
+        profiles: &retry_profiles,
+        ..*job
+    };
+    let retry_plan = match adapter.plan(&retry_job, program, &retry_dir) {
+        Ok(mut plan) => {
+            for item in plan.repairs.drain(..) {
+                sanitize::record_repair(repairs, item);
+            }
+            plan
+        }
+        Err(err) => return Some(Err(err.into())),
+    };
+    if cancelled() {
+        return Some(Err(SliceError::Cancelled.into()));
+    }
+    let retry_run = run::Run {
+        id,
+        program,
+        dir: &retry_dir,
+        timeout: job.timeout,
+        screen,
+    };
+    Some(
+        retry_run
+            .engine(adapter, &retry_plan, cancelled, on)
+            .map(|()| retry_plan.output),
+    )
 }
 
 /// What a plate's filament costs, by the presets' price for a kilogram. `None`

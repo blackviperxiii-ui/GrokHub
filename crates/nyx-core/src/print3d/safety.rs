@@ -45,9 +45,21 @@ pub enum Rule {
     BedGrip,
     WarpingCorners,
     ColorBleed,
+    /// First-layer gaps between moving parts that may fuse.
+    Layer1Gaps,
+    /// A brim the person kept on an articulated model.
+    ArticulatedBrim,
+    /// A body that sits above the bed with nothing under it.
+    FloatingBody,
+    /// Open or non-manifold edges that Print Lab can repair.
+    MeshHealth,
+    /// Abrasive (CF/GF) filament on a nozzle that is too small.
+    AbrasiveNozzle,
+    /// Soft TPU on a printer that warns against it.
+    SoftTpuPrinter,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Severity {
     /// The job doesn't slice like this.
@@ -106,19 +118,20 @@ pub struct Job<'a> {
 }
 
 /// What a material family takes, in °C.
-struct Limits {
-    name: &'static str,
-    nozzle: (f64, f64),
-    bed: (f64, f64),
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialLimits {
+    pub name: &'static str,
+    pub nozzle: (f64, f64),
+    pub bed: (f64, f64),
 }
 
-const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> Limits {
-    Limits { name, nozzle, bed }
+const fn limits(name: &'static str, nozzle: (f64, f64), bed: (f64, f64)) -> MaterialLimits {
+    MaterialLimits { name, nozzle, bed }
 }
 
 /// Longer names first where one starts with another. The ranges hold every
 /// preset that ships with the app and the makers' usual advice.
-const FAMILIES: [Limits; 14] = [
+const FAMILIES: [MaterialLimits; 14] = [
     limits("PLA", (180.0, 240.0), (0.0, 70.0)),
     limits("PETG", (215.0, 275.0), (50.0, 95.0)),
     limits("PET", (205.0, 320.0), (50.0, 100.0)),
@@ -135,14 +148,171 @@ const FAMILIES: [Limits; 14] = [
     limits("HIPS", (215.0, 255.0), (70.0, 115.0)),
 ];
 
-fn family(material: &str) -> Option<&'static Limits> {
-    let material = material.trim().to_ascii_uppercase();
-    FAMILIES.iter().find(|f| material.starts_with(f.name))
+fn tokens(material: &str) -> Vec<String> {
+    material
+        .to_ascii_uppercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_soft_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "TPU" | "TPE" | "FLEX" | "PEBA" | "NINJAFLEX" | "85A" | "95A"
+    ) || tok
+        .strip_suffix('A')
+        .and_then(|value| value.parse::<u8>().ok())
+        .is_some_and(|n| (70..=98).contains(&n))
+}
+
+fn match_family_token(tok: &str) -> Option<&'static str> {
+    if tok == "PETG" || tok.starts_with("PETG") {
+        Some("PETG")
+    } else if tok == "PCTG" || tok.starts_with("PCTG") {
+        Some("PCTG")
+    } else if tok == "BVOH" {
+        Some("BVOH")
+    } else if tok == "HIPS" {
+        Some("HIPS")
+    } else if is_soft_token(tok) {
+        Some("TPU")
+    } else if tok == "NYLON"
+        || tok.starts_with("NYLON")
+        || tok == "PA"
+        || tok.strip_prefix("PA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HT" | "HTCF" | "CF15")
+        })
+    {
+        Some("PA")
+    } else if tok == "PLA"
+        || tok.strip_prefix("PLA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HF" | "HT" | "HS" | "LW" | "PRO" | "PLUS")
+        })
+    {
+        Some("PLA")
+    } else if tok == "ABS"
+        || tok.strip_prefix("ABS").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HT" | "FR")
+        })
+    {
+        Some("ABS")
+    } else if tok == "ASA"
+        || tok.strip_prefix("ASA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "AERO")
+        })
+    {
+        Some("ASA")
+    } else if tok == "PPS"
+        || tok
+            .strip_prefix("PPS")
+            .is_some_and(|r| matches!(r, "CF" | "GF" | "U"))
+    {
+        Some("PPS")
+    } else if tok == "PET"
+        || tok
+            .strip_prefix("PET")
+            .is_some_and(|r| matches!(r, "CF" | "GF"))
+    {
+        Some("PET")
+    } else if tok == "PC"
+        || tok.strip_prefix("PC").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "FR" | "PBT" | "ABS")
+        })
+    {
+        Some("PC")
+    } else if tok == "PP"
+        || tok
+            .strip_prefix("PP")
+            .is_some_and(|r| matches!(r, "CF" | "GF"))
+    {
+        Some("PP")
+    } else if tok == "PVA" {
+        Some("PVA")
+    } else {
+        None
+    }
+}
+
+/// The canonical material family name matched anywhere in a filament name.
+pub(crate) fn family_name(material: &str) -> Option<&'static str> {
+    let toks = tokens(material);
+    // Check specific/longer families across all tokens before shorter ones.
+    let checks: [fn(&str) -> Option<&'static str>; 4] = [
+        |t| (t == "PETG" || t.starts_with("PETG")).then_some("PETG"),
+        |t| (t == "PCTG" || t.starts_with("PCTG")).then_some("PCTG"),
+        |t| (is_soft_token(t)).then_some("TPU"),
+        match_family_token,
+    ];
+    for check in checks {
+        if let Some(name) = toks.iter().find_map(|t| check(t)) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn family(material: &str) -> Option<&'static MaterialLimits> {
+    let name = family_name(material)?;
+    FAMILIES.iter().find(|f| f.name == name)
+}
+
+/// Shared material temperature limits for both safety checks and the AI review guard.
+pub fn material_family_limits(material: &str) -> Option<MaterialLimits> {
+    family(material).copied()
 }
 
 /// Whether a material is too soft for a CFS and for the calibration lines.
 pub fn is_soft(material: &str) -> bool {
-    material.to_ascii_uppercase().contains("TPU")
+    tokens(material).iter().any(|t| is_soft_token(t))
+}
+
+/// Shore A hardness from a filament name such as `TPU 90A` or `95A`.
+pub fn shore_a(material: &str) -> Option<u8> {
+    tokens(material).into_iter().find_map(|t| {
+        t.strip_suffix('A')
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|n| (50..=98).contains(n))
+    })
+}
+
+/// Whether the filament name looks abrasive (CF/GF/carbon/glass/glow/metal-fill).
+pub fn abrasive_by_name(material: &str) -> bool {
+    let upper = material.to_ascii_uppercase();
+    let toks = tokens(material);
+    toks.iter().any(|t| {
+        t == "CF"
+            || t == "GF"
+            || t == "CARBON"
+            || t == "GLASS"
+            || t == "GLOW"
+            || t.contains("METAL")
+            || t.ends_with("CF")
+            || t.ends_with("GF")
+    }) || upper.contains("-CF")
+        || upper.contains("-GF")
+        || upper.contains("CARBON")
+        || upper.contains("GLASS")
+        || upper.contains("GLOW")
+        || upper.contains("METAL-FILL")
+        || upper.contains("METALFILL")
+}
+
+/// Whether a filament needs a hardened nozzle: name tokens, HRC ≥ 40, or abrasive flag.
+pub fn needs_hardened_nozzle(
+    material: &str,
+    required_hrc: Option<f64>,
+    filament_abrasive: Option<bool>,
+) -> bool {
+    abrasive_by_name(material)
+        || required_hrc.is_some_and(|h| h >= 40.0)
+        || filament_abrasive == Some(true)
 }
 
 /// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
@@ -166,6 +336,18 @@ fn brightness(color: &str) -> Option<f64> {
             .map(f64::from)
     };
     Some((0.2126 * part(0)? + 0.7152 * part(2)? + 0.0722 * part(4)?) / 255.0)
+}
+
+/// Whether a model's bounding box can fit on the bed with a 90° or 45° Z-rotation.
+fn fits_z_rotated([w, d, h]: [f64; 3], [x, y, z]: [f64; 3]) -> bool {
+    const EPS: f64 = 1e-3;
+    if h > z + EPS {
+        return false;
+    }
+    let fits_90 = d <= x + EPS && w <= y + EPS;
+    let diag = (w + d) / std::f64::consts::SQRT_2;
+    let fits_45 = diag <= x + EPS && diag <= y + EPS;
+    fits_90 || fits_45
 }
 
 fn fix(label: &str, settings: &[(SettingKey, Option<SettingValue>)]) -> Option<Fix> {
@@ -206,6 +388,11 @@ pub fn correct_presets(profiles: &mut ResolvedProfiles) {
 
 fn needs_cool_chamber(material: &str) -> bool {
     family(material).is_some_and(|f| matches!(f.name, "PLA" | "PETG"))
+}
+
+/// Shared check for materials that soften/clog in a heated chamber (> COOL_CHAMBER °C).
+pub fn material_needs_cool_chamber(material: &str) -> bool {
+    needs_cool_chamber(material)
 }
 
 /// Why a job can't slice, when something has to change first.
@@ -306,6 +493,22 @@ impl Job<'_> {
                     ),
                 });
             }
+            // Soft-TPU advisory is driven by the printer profile capability, never by
+            // matching a display name string.
+            if let Some(limit) = self.capabilities.soft_tpu_min_shore_a {
+                let hardness = shore_a(preset).or_else(|| shore_a(loaded));
+                if let Some(hardness) = hardness.filter(|h| *h <= limit) {
+                    found.push(Finding {
+                        rule: Rule::SoftTpuPrinter,
+                        severity: Severity::Warn,
+                        settings: Vec::new(),
+                        message: format!(
+                            "This printer's profile warns that TPU of {limit}A and softer may not print reliably (vendor wiki cites {limit}A and softer; store guide cites below 85A). This filament is {hardness}A."
+                        ),
+                        fix: None,
+                    });
+                }
+            }
         }
         let hot = self
             .number(SettingKey::ChamberTemp, n)
@@ -375,7 +578,7 @@ impl Job<'_> {
                 fix: None,
             });
         };
-        let known: Vec<(usize, &Limits)> = presets
+        let known: Vec<(usize, &MaterialLimits)> = presets
             .iter()
             .enumerate()
             .filter_map(|(n, m)| Some((n, family(m)?)))
@@ -412,13 +615,52 @@ impl Job<'_> {
                 rule: Rule::TpuCalibration,
                 severity: Severity::Block,
                 settings: vec![SettingKey::Calibration],
-                message: "Calibration is on for a TPU print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
+                message: "Calibration is on for a soft filament print. The soft filament smears the calibration lines, so pressure advance and flow come out wrong.".into(),
                 fix: fix("Turn calibration off", &[(SettingKey::Calibration, Some(false.into()))]),
             });
         }
     }
 
     fn check_shape(&self, a: &ModelAnalysis, presets: &[String], found: &mut Vec<Finding>) {
+        if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
+            let [w, d, h] = a.size_mm;
+            let rotated = a
+                .fits_bed_rotated
+                .unwrap_or_else(|| fits_z_rotated(a.size_mm, [x, y, z]));
+            if rotated {
+                found.push(Finding {
+                    rule: Rule::TooBig,
+                    severity: Severity::Warn,
+                    settings: Vec::new(),
+                    message: format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. Rotate to fit on the bed, or scale it down."),
+                    fix: None,
+                });
+            } else {
+                found.push(Finding {
+                    rule: Rule::TooBig,
+                    severity: Severity::Block,
+                    settings: Vec::new(),
+                    message: format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. It cannot fit even rotated — scale it down or split it."),
+                    fix: None,
+                });
+            }
+        }
+        let nozzle = self.profiles.nozzle();
+        for (n, material) in presets.iter().enumerate() {
+            let hrc = self.profiles.filament_raw_number(n, "required_nozzle_HRC");
+            let abrasive = self.profiles.filament_raw_bool(n, "filament_abrasive");
+            if needs_hardened_nozzle(material, hrc, abrasive) && nozzle < 0.4 - 1e-9 {
+                found.push(Finding {
+                    rule: Rule::AbrasiveNozzle,
+                    severity: Severity::Block,
+                    settings: Vec::new(),
+                    message: format!(
+                        "{material} is abrasive and needs a nozzle of at least 0.4 mm (0.6 mm is typical). The active nozzle is {nozzle} mm."
+                    ),
+                    fix: None,
+                });
+            }
+        }
         let mut warn = |rule, settings: &[SettingKey], message: String, fix| {
             found.push(Finding {
                 rule,
@@ -428,12 +670,29 @@ impl Job<'_> {
                 fix,
             });
         };
-        if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
-            let [w, d, h] = a.size_mm;
+        if a.floating_bodies > 0 {
+            let n = a.floating_bodies;
+            let pieces = if n == 1 { "piece sits" } else { "pieces sit" };
             warn(
-                Rule::TooBig,
+                Rule::FloatingBody,
                 &[],
-                format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. Scale it down, turn it or split it."),
+                format!(
+                    "{n} {pieces} above the build plate. Drop them to the bed or add supports so they are not printed in mid-air."
+                ),
+                None,
+            );
+        }
+        let open = a.mesh_issues.open_edges;
+        let non = a.mesh_issues.non_manifold_edges;
+        if open > 0 || non > 0 {
+            warn(
+                Rule::MeshHealth,
+                &[],
+                format!(
+                    "This mesh has {open} open edge{} and {non} non-manifold edge{}. Use Print Lab's built-in repair before slicing.",
+                    if open == 1 { "" } else { "s" },
+                    if non == 1 { "" } else { "s" },
+                ),
                 None,
             );
         }
@@ -462,6 +721,9 @@ impl Job<'_> {
                 if flat {
                     settings.extend(dense.clone());
                 }
+                if on(SettingKey::AdaptiveLayers) && self.profiles.trees() {
+                    settings.push((SettingKey::AdaptiveLayers, Some(false.into())));
+                }
                 warn(
                     Rule::Supports,
                     &[SettingKey::Supports],
@@ -485,7 +747,66 @@ impl Job<'_> {
             );
         }
         let brim = self.profiles.setting(SettingKey::BrimType);
-        if brim.as_ref().and_then(|b| b.choice()) != Some("none") {
+        let brim_choice = brim.as_ref().and_then(|b| b.choice());
+        let raw_brim = self.profiles.raw_process_str("brim_type");
+        let explicit_brim = matches!(brim_choice, Some("outer" | "inner" | "both" | "ears"))
+            || matches!(
+                raw_brim,
+                Some("outer_only" | "inner_only" | "outer_and_inner" | "brim_ears")
+            );
+        let brim_not_none =
+            explicit_brim || matches!(brim_choice, Some("auto")) || raw_brim == Some("auto_brim");
+        if a.joints.articulated {
+            if let Some(gap) = a.joints.smallest_layer1_gap_mm {
+                let nozzle = self.profiles.nozzle();
+                let line = self.profiles.first_layer_line_width();
+                if gap < super::model_analysis::layer1_expand_fuse_mm(line, nozzle) {
+                    let foot = self
+                        .profiles
+                        .setting(SettingKey::ElephantFoot)
+                        .and_then(|value| value.number())
+                        .unwrap_or(0.0);
+                    let raise = foot < 0.2;
+                    let message = if raise {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
+                        )
+                    } else {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation is already {foot} mm."
+                        )
+                    };
+                    warn(
+                        Rule::Layer1Gaps,
+                        &[SettingKey::ElephantFoot],
+                        message,
+                        raise
+                            .then(|| {
+                                fix(
+                                    "Set elephant-foot compensation to 0.2 mm",
+                                    &[(SettingKey::ElephantFoot, Some(0.2.into()))],
+                                )
+                            })
+                            .flatten(),
+                    );
+                }
+            }
+            if brim_not_none {
+                warn(
+                    Rule::ArticulatedBrim,
+                    &[SettingKey::BrimType],
+                    "A brim can fuse the moving parts of this model. The gaps stay open without it.".into(),
+                    None,
+                );
+            }
+            // Combined contact holds the print; a brim around each island would
+            // fill the gaps, so the bed-grip brim fix stays off.
+            return;
+        }
+        // Only skip bed-grip / corner-warp checks when a real brim is explicitly on
+        // or the model is print-in-place (a brim would fuse its moving joints).
+        // "auto" may still omit the brim.
+        if explicit_brim || a.joints.print_in_place {
             return;
         }
         let s = &a.stance;

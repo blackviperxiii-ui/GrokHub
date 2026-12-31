@@ -96,7 +96,7 @@ fn doc_table_split_match_and_severity() {
             false,
             false,
         ),
-        ("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
+        ("/var/x/ls -la", Some("/var/x/ls -la"), false, false),
         ("lsof", Some("lsof"), false, false),
         ("git status && git diff", None, true, false),
         ("git status && rm -rf /", None, false, true),
@@ -141,7 +141,7 @@ fn doc_table_split_match_and_severity() {
         ("$(rm -rf /)", None, false, true),
         ("echo `rm -rf /`", None, false, true),
         ("cat < /etc/passwd", None, false, true),
-        ("ls > /tmp/out", None, false, true),
+        ("ls > /var/out", None, false, true),
         ("ls > /dev/null", Some("ls"), true, false),
         ("env -S 'rm -rf /'", None, false, true),
         ("LD_PRELOAD=x ls", Some("ls"), false, true),
@@ -956,7 +956,8 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, crate::run::StopReason::EndTurn);
@@ -1006,7 +1007,8 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history2 = Vec::new();
     let out2: LoopOut = run_loop(&input2, &mut history2, "go", None, &mut |_| {});
     assert_eq!(out2.stop, crate::run::StopReason::EndTurn);
@@ -1064,7 +1066,8 @@ fn always_allow_loop_runs_every_step_and_never_asks() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "scan my computer", None, &mut |_| {});
     let outputs: Vec<String> = history
@@ -1602,7 +1605,7 @@ fn a_wrapper_run_from_a_path_earns_no_pass_for_what_it_wraps() {
         "tools/ionice -c 3 cat a",
         "tools/chrt 1 ls",
         "tools/stdbuf -o L cat a",
-        "/tmp/x/timeout 5 ls",
+        "/var/x/timeout 5 ls",
         "timeout 5 tools/env ls",
     ] {
         assert!(!shell_is_readonly(local), "{local} is not a read");
@@ -2264,7 +2267,8 @@ fn a_chat_with_permission_rules_reads_back_a_long_outputs_cut_lines() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "count to 6000", None, &mut |_| {});
     let output_of = |id: &str| {
@@ -2321,6 +2325,30 @@ fn windows_drive_paths_stay_strict_while_matching_case_and_verbatim_prefix() {
     ));
     assert!(matchers::path_escapes(ws, r"..\outside.txt"));
     assert!(matchers::path_escapes(ws, "~/notes.txt"));
+}
+
+#[test]
+fn leading_slash_windows_drive_forms_match_plain_drive_paths() {
+    let ws = Path::new("C:/Users/alice/GrokHub-Work");
+    assert!(!matchers::path_escapes(
+        ws,
+        "/C:/Users/alice/GrokHub-Work/notes.txt"
+    ));
+    assert!(!matchers::path_escapes(
+        ws,
+        r"/c:\Users\alice\GrokHub-Work\notes.txt"
+    ));
+    assert!(!matchers::path_escapes(
+        ws,
+        "file:///C:/Users/alice/GrokHub-Work/notes.txt"
+    ));
+    let forms = matchers::path_forms(ws, "/C:/Users/alice/GrokHub-Work/notes.txt").unwrap();
+    assert!(
+        forms.iter().any(|f| f.eq_ignore_ascii_case("C:/Users/alice/GrokHub-Work/notes.txt")),
+        "{forms:?}"
+    );
+    // POSIX absolute paths are unchanged and stay outside a Windows workspace.
+    assert!(matchers::path_escapes(ws, "/home/user/x"));
 }
 
 #[test]

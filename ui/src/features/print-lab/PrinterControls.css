@@ -1,4 +1,5 @@
 .printer-controls {
+  container: printer-controls / inline-size;
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -29,6 +30,240 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.printer-controls-tuning {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.printer-controls-fans {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.printer-controls-rates-block {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.printer-controls-rates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.printer-controls-fan-item,
+.printer-controls-rate-item {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  align-content: start;
+}
+
+.printer-controls-item-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-caption);
+}
+
+.printer-controls-item-head label {
+  min-width: 0;
+}
+
+.printer-controls-readback {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.printer-controls-slider {
+  --slider-track-size: 6px;
+  --slider-thumb-size: 14px;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: var(--border);
+  --slider-fill-color: var(--accent);
+  --slider-thumb-color: var(--accent);
+  --slider-direction: to right;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 0;
+  --slider-progress: calc(
+    progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+  );
+
+  appearance: none;
+  inline-size: 100%;
+  block-size: 24px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.printer-controls-slider:dir(rtl) {
+  --slider-direction: to left;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  .printer-controls-slider {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) /
+      (var(--attr-max) - var(--attr-min)) * 100%
+    );
+  }
+}
+
+.printer-controls-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+.printer-controls-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+.printer-controls-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+.printer-controls-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+.printer-controls-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+.printer-controls-slider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.printer-controls-slider:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.printer-controls-rate-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.printer-controls-stepper,
+.printer-controls-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.printer-controls-stepper button,
+.printer-controls-chip {
+  min-inline-size: 28px;
+  padding: 2px 7px;
+  font-size: var(--font-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.printer-controls-chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.printer-controls-state {
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.printer-controls-state-pending {
+  color: var(--muted);
+}
+
+.printer-controls-state-confirmed {
+  color: var(--ok-text);
+}
+
+.printer-controls-state-mismatch {
+  color: var(--warn-text, var(--amber));
+}
+
+.printer-controls-state-error {
+  color: var(--danger-text);
+}
+
+@container printer-controls (inline-size >= 680px) {
+  .printer-controls-tuning {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 16px;
+  }
+
+  .printer-controls-fans {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 16px;
+    flex: 2 1 360px;
+  }
+
+  .printer-controls-fan-item {
+    flex: 1 1 130px;
+  }
+
+  .printer-controls-rates-block {
+    flex: 2 1 320px;
+  }
+
+  .printer-controls-rates {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 16px;
+  }
+
+  .printer-controls-rate-item {
+    flex: 1 1 180px;
+  }
 }
 
 .printer-controls-temps {

@@ -16,21 +16,21 @@ Recommendation rule: **adopt** only if cost per solved task falls and success de
 
 | Arm | Success | Cost/solved | Δ cost/solved | In tokens | Cached | Prefix-stable | Schema B/req | Calls/task | Tools/call | Noise | Rec |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| baseline (switches off) | 100.00% (22/22) | 8755.36 | — | 460533 | 268655 | 98.65% | 24416 | 2.45 | 0.31 | — | — |
-| R3 tool-output summaries | 100.00% (22/22) | 8755.36 | 0 | 460533 | 268655 | 98.65% | 24416 | 2.45 | 0.31 | yes | spike |
-| R4 deferred tools | 100.00% (22/22) | 7528.36 | -1227 (-14.01%) | 395502 | 230618 | 98.43% | 19599 | 2.45 | 0.31 | yes | adopt |
-| R5 batched read-only | 100.00% (22/22) | 8755.36 | 0 | 460533 | 268655 | 98.65% | 24416 | 2.45 | 0.31 | yes | spike |
-| prompt diet (lean prompt, sparse line numbers) | 100.00% (22/22) | 7956.86 | -798.50 (-9.12%) | 418205 | 243894 | 98.51% | 24416 | 2.45 | 0.31 | yes | adopt |
-| all on | 100.00% (22/22) | 7528.36 | -1227 (-14.01%) | 395502 | 230618 | 98.43% | 19599 | 2.45 | 0.31 | yes | adopt |
+| baseline (switches off) | 100.00% (22/22) | 8865.64 | — | 466355 | 272051 | 98.66% | 24847 | 2.45 | 0.31 | — | — |
+| R3 tool-output summaries | 100.00% (22/22) | 8865.64 | 0 | 466355 | 272051 | 98.66% | 24847 | 2.45 | 0.31 | yes | spike |
+| R4 deferred tools | 100.00% (22/22) | 7654.64 | -1211 (-13.66%) | 402172 | 234510 | 98.45% | 20093 | 2.45 | 0.31 | yes | adopt |
+| R5 batched read-only | 100.00% (22/22) | 8865.64 | 0 | 466355 | 272051 | 98.66% | 24847 | 2.45 | 0.31 | yes | spike |
+| prompt diet (lean prompt, sparse line numbers) | 100.00% (22/22) | 8106.64 | -759 (-8.56%) | 426128 | 248522 | 98.54% | 24847 | 2.45 | 0.31 | yes | adopt |
+| all on | 100.00% (22/22) | 7654.64 | -1211 (-13.66%) | 402172 | 234510 | 98.45% | 20093 | 2.45 | 0.31 | yes | adopt |
 
 ## Per-technique notes
 
-- **baseline (switches off)**: 22/22 success, 54 model calls, 460533 input tokens of which 268655 cached (98.65% prefix-stable), 24416 schema bytes per request, cost/solved 8755.36.
+- **baseline (switches off)**: 22/22 success, 54 model calls, 466355 input tokens of which 272051 cached (98.66% prefix-stable), 24847 schema bytes per request, cost/solved 8865.64.
 - **R3 tool-output summaries**: **spike** (Δ cost/solved 0). no request byte, call or schema change on this fixture set. Fixture tool outputs are a few bytes, below the size that triggers a summary.
-- **R4 deferred tools**: **adopt** (Δ cost/solved -1227 (-14.01%)). input tokens 460533 → 395502; prefix-stable 98.65% → 98.43%; schema bytes/request 24416 → 19599
+- **R4 deferred tools**: **adopt** (Δ cost/solved -1211 (-13.66%)). input tokens 466355 → 402172; prefix-stable 98.66% → 98.45%; schema bytes/request 24847 → 20093
 - **R5 batched read-only**: **spike** (Δ cost/solved 0). no request byte, call or schema change on this fixture set. R5 runs consecutive read-only calls from one reply in parallel; the model still decides how many calls a reply holds, so requests and model calls stay the same and only wall time (not measured here) can move.
-- **prompt diet (lean prompt, sparse line numbers)**: **adopt** (Δ cost/solved -798.50 (-9.12%)). input tokens 460533 → 418205; prefix-stable 98.65% → 98.51%
-- **all on**: **adopt** (Δ cost/solved -1227 (-14.01%)). input tokens 460533 → 395502; prefix-stable 98.65% → 98.43%; schema bytes/request 24416 → 19599
+- **prompt diet (lean prompt, sparse line numbers)**: **adopt** (Δ cost/solved -759 (-8.56%)). input tokens 466355 → 426128; prefix-stable 98.66% → 98.54%
+- **all on**: **adopt** (Δ cost/solved -1211 (-13.66%)). input tokens 466355 → 402172; prefix-stable 98.66% → 98.45%; schema bytes/request 24847 → 20093
 
 ## Verdict
 

@@ -34,7 +34,7 @@ use crate::timing::{self, Stat};
 use crate::CancelToken;
 
 const SESSION: &str = "bench-chat";
-const ASK: &str = "summarize the release notes for the cabin and list what changed";
+const ASK: &str = "fix the bug in src/queue.rs";
 
 /// A config folder the size of a few weeks of use.
 fn fixture(name: &str) -> PathBuf {
@@ -273,7 +273,8 @@ fn agent_task(workspace: &Path, stub: &Stub, i: usize) {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(
         &input,

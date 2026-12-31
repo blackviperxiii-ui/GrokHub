@@ -58,6 +58,21 @@ export interface DiscoveredPrinter {
   alreadySaved: boolean;
 }
 
+export interface FansView {
+  part: number | null;
+  aux: number | null;
+  case: number | null;
+}
+
+export interface ControlCapabilitiesView {
+  fanPercent: boolean;
+  partFan: boolean;
+  auxFan: boolean;
+  caseFan: boolean;
+  speed: boolean;
+  flow: boolean;
+}
+
 export interface TelemetryView {
   name: string;
   reachable: boolean;
@@ -80,6 +95,10 @@ export interface TelemetryView {
   message?: string | null;
   excludeObject?: ExcludeObjectView | null;
   light?: boolean;
+  fans?: FansView | null;
+  speedPct?: number | null;
+  flowPct?: number | null;
+  capabilities?: ControlCapabilitiesView | null;
   boxStatus?: BoxStatusView | null;
   boxes?: CfsBoxView[];
   sampledAtMs?: number | null;

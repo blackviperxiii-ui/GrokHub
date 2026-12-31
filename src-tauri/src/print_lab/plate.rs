@@ -22,6 +22,143 @@ use super::{
 use crate::ShellState;
 
 static SLICER_LOCK: Mutex<()> = Mutex::new(());
+use nyx_core::print3d::{model_analysis::AnalysisSource, orient};
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrientationRequest {
+    id: String,
+    name: String,
+    printer: String,
+    matrix: PlateMatrix,
+    rendered_stl: Option<String>,
+    source_sha256: String,
+    decorative: Option<[f32; 3]>,
+}
+#[derive(Serialize)]
+pub(crate) struct OrientationResult {
+    stamp: String,
+    result: orient::Preview,
+}
+
+fn calculate(dir: &Path, request: &OrientationRequest) -> Result<OrientationResult, String> {
+    plate::validate_matrix(&request.matrix)?;
+    let source = library::library_path(dir, &request.name)?;
+    let bytes = read_model_bytes(&source)?;
+    if request.source_sha256 != nyx_core::model_download::sha256_hex(&bytes) {
+        return Err("Model changed on disk. Reload it before trying again.".into());
+    }
+    let (settings, _) = session::with(dir, |live, registry| {
+        let machine = &request.printer;
+        let size = registry
+            .build_volume(machine)
+            .ok_or("Select a printer with a build volume.")?
+            .size;
+        let profiles = if live.selection().machine == *machine {
+            live.orientation_profiles(registry)?
+        } else {
+            registry.resolve(machine, None, &[])?
+        };
+        Ok(orient::Settings::from_profile(
+            &profiles,
+            size,
+            request.decorative,
+        ))
+    })?;
+    let scratch = Scratch::new()?;
+    let format = mesh_format(&source).ok_or("Unsupported model.")?;
+    let (path, transform) = match format {
+        "glb" => {
+            let path = scratch.0.join("placed.stl");
+            fs::write(
+                &path,
+                decode(
+                    request
+                        .rendered_stl
+                        .as_deref()
+                        .ok_or("Missing GLB geometry.")?,
+                )?,
+            )
+            .map_err(|e| e.to_string())?;
+            (path, None)
+        }
+        "stl" | "3mf" | "obj" => {
+            let path = scratch.0.join(format!("model.{format}"));
+            fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            (path, Some(request.matrix))
+        }
+        _ => return Err("Unsupported model.".into()),
+    };
+    let stop = || {
+        !ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&request.id)
+    };
+    let result = orient::preview(AnalysisSource { path, transform }, &settings, &stop)?;
+    if stop() {
+        return Err("Canceled".into());
+    }
+    let data = serde_json::to_vec(&(
+        request,
+        settings.bed,
+        settings.layer,
+        settings.angle,
+        &result,
+    ))
+    .map_err(|e| e.to_string())?;
+    Ok(OrientationResult {
+        stamp: nyx_core::model_download::sha256_hex(&data),
+        result,
+    })
+}
+
+async fn run_orientation(
+    state: State<'_, ShellState>,
+    request: OrientationRequest,
+) -> Result<OrientationResult, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    let id = request.id.clone();
+    if !ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.clone())
+    {
+        return Err("Already calculating.".into());
+    }
+    let answer = tauri::async_runtime::spawn_blocking(move || calculate(&dir, &request)).await;
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    answer.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub(crate) async fn print_lab_orientation_preview(
+    state: State<'_, ShellState>,
+    request: OrientationRequest,
+) -> Result<OrientationResult, String> {
+    run_orientation(state, request).await
+}
+#[tauri::command]
+pub(crate) async fn print_lab_orientation_apply(
+    state: State<'_, ShellState>,
+    request: OrientationRequest,
+    stamp: String,
+    index: usize,
+) -> Result<orient::OptionPose, String> {
+    let checked = run_orientation(state, request).await?;
+    if checked.stamp != stamp {
+        return Err("Placement changed. Try Auto-Orient again.".into());
+    }
+    checked.result.approved(index).cloned()
+}
+#[tauri::command]
+pub(crate) fn print_lab_orientation_cancel(id: String) {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +197,7 @@ fn decode(data: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The OrcaSlicer the plate tools run: the copy chosen in Settings, the one
-/// installed here, or one found on this computer. No other engine can orient,
+/// installed here, or one found on this computer. No other engine can
 /// arrange or convert a model without slicing it.
 fn orca(config: &Path) -> Option<PathBuf> {
     let host = Host::current()?;
@@ -131,15 +268,13 @@ fn save_copy(
 
     let suffix = match req.operation {
         PlateOperation::Save => "copy",
-        PlateOperation::Orient => "oriented",
         PlateOperation::Arrange => "arranged",
         PlateOperation::ConvertUnit => "converted",
     };
     let result = if req.operation == PlateOperation::Save {
         fs::read(&inputs[0]).map_err(|e| e.to_string())?
     } else {
-        let binary =
-            binary.ok_or("Download OrcaSlicer to use Auto-Orient, Arrange and Convert units.")?;
+        let binary = binary.ok_or("Download OrcaSlicer to use Arrange and Convert units.")?;
         let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _in_use = engines::keep_in_place(EngineId::OrcaSlicer);
         let out = scratch.0.join("output");
@@ -412,7 +547,7 @@ mod tests {
         .is_err());
         assert!(save_copy(
             &config.0,
-            &request("part.stl", PlateOperation::Orient),
+            &request("part.stl", PlateOperation::Arrange),
             None
         )
         .is_err());
@@ -430,7 +565,7 @@ mod tests {
         fs::write(dir.join("part.stl"), box_stl(10., 20., 30.)).unwrap();
         let ready = plate::transformed_copy(
             &dir.join("part.stl"),
-            &request("part.stl", PlateOperation::Orient).matrix,
+            &request("part.stl", PlateOperation::Arrange).matrix,
             None,
         )
         .unwrap();
@@ -461,11 +596,11 @@ mod tests {
         install_slicer(&config.0).unwrap();
         let saved = save_copy(
             &config.0,
-            &request("part.stl", PlateOperation::Orient),
+            &request("part.stl", PlateOperation::Arrange),
             orca(&config.0).as_deref(),
         )
         .unwrap();
-        assert_eq!(saved.name, "part-oriented.3mf");
+        assert_eq!(saved.name, "part-arranged.3mf");
         assert_eq!(fs::read_to_string(config.0.join("runs")).unwrap(), "ran\n");
     }
 
@@ -483,16 +618,6 @@ mod tests {
         let small = box_stl(1., 1.5, 2.);
         fs::write(dir.join("tall.stl"), &tall).unwrap();
         fs::write(dir.join("small.stl"), &small).unwrap();
-
-        let oriented = save_copy(
-            &config.0,
-            &request("tall.stl", PlateOperation::Orient),
-            Some(&binary),
-        )
-        .unwrap();
-        let oriented_info = nyx_core::print3d::read_3mf(&dir.join(&oriented.name)).unwrap();
-        let size = oriented_info.bounds_mm.unwrap().extents;
-        assert!(size[2] < 100., "oriented size: {size:?}");
 
         let mut arrange = request("tall.stl", PlateOperation::Arrange);
         arrange.additional = vec!["small.stl".into()];

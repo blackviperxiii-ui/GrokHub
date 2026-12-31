@@ -12,6 +12,7 @@ export function chatTabApiStubs() {
     listDeletedChats: () => Promise.resolve([] as typeof emptyTab[]),
     chatTabSwitch: () => Promise.resolve({ ...emptyTab }),
     chatTabPin: () => Promise.resolve(false),
+    chatTabSetSync: () => Promise.resolve({ ...emptyTab }),
     chatTabRename: () => Promise.resolve(),
     chatTabArchive: () => Promise.resolve({ ...emptyTab }),
     chatTabUnarchive: () => Promise.resolve({ ...emptyTab }),
@@ -63,6 +64,7 @@ export function chatTabApiStubs() {
     codeProjects: () => Promise.resolve({ bound: "", projects: [] }),
     onRemoteAlert: () => Promise.resolve(() => {}),
     setViewedChat: () => Promise.resolve(),
+    setTrayUnread: () => Promise.resolve(),
     // Held follow-ups and Steer/Queue stay empty unless a suite drives them.
     loadHeldFollowups: () => Promise.resolve([] as string[]),
     saveHeldFollowups: () => Promise.resolve(),

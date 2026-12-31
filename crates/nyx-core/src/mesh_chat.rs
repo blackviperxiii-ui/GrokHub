@@ -6,14 +6,14 @@
 //! SHA-256-addressed blobs only to targets previously declared in a synced delta.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
-use rusqlite::{params, Connection};
+use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -68,6 +68,12 @@ pub struct PendingAttachment {
     pub sha256: String,
     pub size: u64,
     pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_category: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_retry_ms: u64,
 }
 
 /// Outcome of receiving one chunk into `{config_dir}/mesh-blobs/`.
@@ -320,7 +326,76 @@ pub fn sanitize_sync_text(input: &str, config_dir: &Path) -> String {
     let stripped = strip_config_dir_prefix(input, config_dir);
     let normalized = normalize_attach_send_paths(&stripped);
     let shared = crate::redact::redact_for_share(&normalized);
-    redact_mesh_tokens(&shared)
+    let paths = strip_machine_paths(&shared);
+    redact_mesh_tokens(&paths)
+}
+
+/// Strip Windows drive/UNC, `/home/user`, `/Users/user`, `/Volumes`, `file://`,
+/// and workspace roots. Leave `https://` URLs and already-canonical local copies.
+fn strip_machine_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            i += end;
+            continue;
+        }
+        if rest.starts_with("sessions/") {
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            i += end;
+            continue;
+        }
+        if let Some(len) = machine_path_len(rest) {
+            out.push_str("[path]");
+            i += len;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn machine_path_len(s: &str) -> Option<usize> {
+    let prefixes = [
+        "file://",
+        "/home/user/",
+        "/Users/user/",
+        "/Volumes/",
+        "\\\\",
+    ];
+    for p in prefixes {
+        if s.starts_with(p) {
+            if p == "\\\\" {
+                let rest = &s[2..];
+                if !(rest.contains('\\') || rest.contains('/')) {
+                    continue;
+                }
+            }
+            return Some(path_token_len(s));
+        }
+    }
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+    {
+        return Some(path_token_len(s));
+    }
+    None
+}
+
+fn path_token_len(s: &str) -> usize {
+    s.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+        .unwrap_or(s.len())
 }
 
 /// Expand canonical `sessions/<id>/attach/<name>` inside attachment send lines back
@@ -904,15 +979,9 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
             } else {
                 (lh.title.clone(), lh.renamed, lh.title_updated_ms)
             };
-            let local_upd = local.as_ref().map_or(0, |c| c.updated_ms);
-            let model = match (lh.model.is_empty(), rh.model.is_empty()) {
-                (true, false) => rh.model.clone(),
-                (false, true) => lh.model.clone(),
-                _ if (remote.updated_ms, rh.model.as_str()) > (local_upd, lh.model.as_str()) => {
-                    rh.model.clone()
-                }
-                _ => lh.model.clone(),
-            };
+            let _ = remote.updated_ms;
+            // Model stays on this device: ignore remote ChatSyncHeader.model.
+            let model = lh.model.clone();
             let forked_from = match (lh.forked_from.is_empty(), rh.forked_from.is_empty()) {
                 (true, false) => rh.forked_from.clone(),
                 (false, true) => lh.forked_from.clone(),
@@ -932,6 +1001,7 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
         (None, Some(rh)) => {
             let mut h = rh.clone();
             h.id = remote.id.clone();
+            h.model.clear();
             if h.title.trim().is_empty() {
                 h.title = "Chat".to_string();
             }
@@ -1052,6 +1122,11 @@ pub fn scan_live_attachments(
 ) -> (BTreeSet<String>, BTreeMap<String, AttachmentSyncRecord>) {
     let mut present = BTreeSet::new();
     let mut safe = BTreeMap::new();
+    let mut cache = crate::mesh_scan_cache::load(config_dir);
+    let mut cache_dirty = false;
+    let mut index = crate::mesh_blob_index::load(config_dir);
+    let mut index_dirty = false;
+    let now = crate::mesh_blob_index::now_ms();
     let Ok(sessions) = fs::read_dir(config_dir.join("sessions")) else {
         return (present, safe);
     };
@@ -1087,31 +1162,56 @@ pub fn scan_live_attachments(
                 continue;
             }
             let f_path = file_entry.path();
-            let Ok(f_meta) = fs::symlink_metadata(&f_path) else {
+            let Some((size, mtime_ns, file_id)) = crate::mesh_scan_cache::file_stat(&f_path) else {
                 continue;
             };
-            if f_meta.file_type().is_symlink() || !f_meta.is_file() {
-                continue;
-            }
             let key = format!("{session_id}/{name}");
             present.insert(key.clone());
-            if f_meta.len() > MAX_ATTACHMENT_BYTES {
+            if size > MAX_ATTACHMENT_BYTES {
                 continue;
             }
-            let Ok(bytes) = fs::read(&f_path) else {
-                continue;
+            let rel = crate::mesh_scan_cache::ScanCache::rel_key(config_dir, &f_path);
+            let (sha256, eligible) = if let Some(hit) =
+                crate::mesh_scan_cache::cached_if_fresh(&cache, &rel, size, mtime_ns, file_id)
+            {
+                (hit.sha256.clone(), hit.eligible)
+            } else {
+                crate::mesh_scan_cache::note_content_read();
+                let Ok(bytes) = fs::read(&f_path) else {
+                    continue;
+                };
+                let eligible = attachment_safe_to_sync(&name, &bytes);
+                let sha256 = if eligible {
+                    crate::mesh_scan_cache::note_content_hash();
+                    sha256_bytes(&bytes)
+                } else {
+                    String::new()
+                };
+                cache.entries.insert(
+                    rel.clone(),
+                    crate::mesh_scan_cache::ScanCacheEntry {
+                        size,
+                        mtime_ns,
+                        sha256: sha256.clone(),
+                        eligible,
+                        file_id,
+                    },
+                );
+                cache_dirty = true;
+                (sha256, eligible)
             };
-            if !attachment_safe_to_sync(&name, &bytes) {
+            if !eligible || sha256.is_empty() {
                 continue;
             }
-            let sha256 = sha256_bytes(&bytes);
+            index.insert(&sha256, &rel, now);
+            index_dirty = true;
             safe.insert(
                 key,
                 AttachmentSyncRecord {
                     session_id: session_id.clone(),
                     name,
                     sha256,
-                    size: bytes.len() as u64,
+                    size,
                     updated_ms: file_mtime_ms(&f_path),
                     deleted: false,
                     deleted_at_ms: 0,
@@ -1119,18 +1219,37 @@ pub fn scan_live_attachments(
             );
         }
     }
+    if cache_dirty {
+        let _ = crate::mesh_scan_cache::save(config_dir, &cache);
+    }
+    if index_dirty {
+        let _ = crate::mesh_blob_index::save(config_dir, &index);
+    }
     (present, safe)
 }
 
 /// Find any safe local attachment copy whose content hash equals `sha256`.
+/// Only an allowed (syncing) chat can serve bytes; if an allowed chat has
+/// identical bytes, that copy is used even when an excluded chat also has them.
 pub fn find_local_blob_path(config_dir: &Path, sha256: &str) -> Option<PathBuf> {
     if !valid_sha256_hex(sha256) {
         return None;
     }
+    if let Some(path) = crate::mesh_blob_index::lookup(config_dir, sha256) {
+        return Some(path);
+    }
+    // Controlled single rebuild when the index misses.
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
     let sessions = fs::read_dir(config_dir.join("sessions")).ok()?;
+    let mut index = crate::mesh_blob_index::load(config_dir);
+    let now = crate::mesh_blob_index::now_ms();
+    let mut found = None;
     for session_entry in sessions.flatten() {
         let session_id = session_entry.file_name().to_str()?.to_string();
         if !safe_session_id(&session_id) {
+            continue;
+        }
+        if !crate::chat_sync_policy::chat_sync_allowed(&policy, &session_id) {
             continue;
         }
         let dir = session_entry.path().join("attach");
@@ -1158,15 +1277,29 @@ pub fn find_local_blob_path(config_dir: &Path, sha256: &str) -> Option<PathBuf> 
             {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok((head, total)) =
+                crate::mesh_blob_index::read_range(&path, 0, MAX_ATTACHMENT_BYTES as usize + 1)
+            else {
                 continue;
             };
-            if attachment_safe_to_sync(&name, &bytes) && sha256_bytes(&bytes) == sha256 {
-                return Some(path);
+            if total > MAX_ATTACHMENT_BYTES {
+                continue;
+            }
+            if attachment_safe_to_sync(&name, &head) && sha256_bytes(&head) == sha256 {
+                let rel = crate::mesh_scan_cache::ScanCache::rel_key(config_dir, &path);
+                index.insert(sha256, &rel, now);
+                found = Some(path);
+                break;
             }
         }
+        if found.is_some() {
+            break;
+        }
     }
-    None
+    if found.is_some() {
+        let _ = crate::mesh_blob_index::save(config_dir, &index);
+    }
+    found
 }
 
 /// If the target file or any safe local attachment already has `sha256`, ensure
@@ -1194,7 +1327,17 @@ pub fn copy_existing_blob_to_target(
     let Some(src) = find_local_blob_path(config_dir, sha256) else {
         return Ok(false);
     };
+    let Ok(src_meta) = fs::symlink_metadata(&src) else {
+        return Ok(false);
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Ok(false);
+    }
     let bytes = fs::read(&src).map_err(|e| format!("read blob: {e}"))?;
+    // Never copy bytes that no longer match the requested content hash.
+    if sha256_bytes(&bytes) != sha256 {
+        return Ok(false);
+    }
     if !attachment_safe_to_sync(name, &bytes) {
         return Ok(false);
     }
@@ -1217,14 +1360,8 @@ pub fn read_local_blob_chunk(
     let Some(path) = find_local_blob_path(config_dir, sha256) else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|e| format!("read blob: {e}"))?;
-    let total_size = bytes.len() as u64;
-    if offset > total_size {
-        return Err("blob offset past end".into());
-    }
-    let start = usize::try_from(offset).map_err(|_| "blob offset overflow".to_string())?;
-    let end = start.saturating_add(max_bytes).min(bytes.len());
-    let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]);
+    let (bytes, total_size) = crate::mesh_blob_index::read_range(&path, offset, max_bytes)?;
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(Some(BlobChunk {
         sha256: sha256.to_string(),
         total_size,
@@ -1266,6 +1403,10 @@ pub fn add_pending_attachment(config_dir: &Path, rec: &AttachmentSyncRecord) -> 
     {
         return Err("invalid pending attachment".into());
     }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.session_id) {
+        return Ok(());
+    }
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read_pending_locked(config_dir)?;
     if let Some(existing) = list
@@ -1288,6 +1429,9 @@ pub fn add_pending_attachment(config_dir: &Path, rec: &AttachmentSyncRecord) -> 
             sha256: rec.sha256.clone(),
             size: rec.size,
             updated_ms: rec.updated_ms,
+            error_category: String::new(),
+            attempts: 0,
+            next_retry_ms: 0,
         });
     }
     write_pending_locked(config_dir, &list)
@@ -1321,23 +1465,221 @@ pub fn remove_pending_for_session(config_dir: &Path, session_id: &str) -> Result
     Ok(())
 }
 
-/// Unique blob hashes currently waiting to be pulled.
+/// Record a per-blob pull failure and schedule the next retry (1–60s, jittered).
+pub fn note_blob_retry(config_dir: &Path, sha256: &str, category: &str, now_ms: u64) {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut list) = read_pending_locked(config_dir) else {
+        return;
+    };
+    let mut dirty = false;
+    for p in &mut list {
+        if p.sha256 != sha256 {
+            continue;
+        }
+        p.attempts = p.attempts.saturating_add(1);
+        p.error_category = category.to_string();
+        let shift = p.attempts.min(6);
+        let base = 1000u64.saturating_mul(1u64 << shift).min(60_000);
+        let jitter = (now_ms ^ (p.attempts as u64).wrapping_mul(1103515245)) % 500;
+        // First miss retries on the next sync so a dropped chunk can resume at once.
+        p.next_retry_ms = if p.attempts <= 1 {
+            now_ms
+        } else {
+            now_ms.saturating_add(base.saturating_add(jitter).clamp(1000, 60_000))
+        };
+        dirty = true;
+    }
+    if dirty {
+        let _ = write_pending_locked(config_dir, &list);
+    }
+}
+
+/// True when this hash is still waiting and its retry window has not opened.
+pub fn blob_retry_waiting(config_dir: &Path, sha256: &str, now_ms: u64) -> bool {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_pending_locked(config_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|p| p.sha256 == sha256 && p.next_retry_ms > now_ms)
+}
+
+/// Unique blob hashes currently waiting to be pulled for allowed chats only.
+/// Large attachments are deferred until [`request_blob_download`] unless
+/// `include_lazy` is true (manual open / Sync-now force).
 pub fn pending_blob_hashes(config_dir: &Path) -> Vec<String> {
+    pending_blob_hashes_filtered(config_dir, false)
+}
+
+/// Like [`pending_blob_hashes`], optionally including deferred lazy blobs.
+pub fn pending_blob_hashes_filtered(config_dir: &Path, include_lazy: bool) -> Vec<String> {
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let requested = load_blob_requests(config_dir);
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut list) = read_pending_locked(config_dir) else {
+        return Vec::new();
+    };
+    let before = list.len();
+    list.retain(|p| crate::chat_sync_policy::chat_sync_allowed(&policy, &p.session_id));
+    if list.len() != before {
+        let _ = write_pending_locked(config_dir, &list);
+    }
+    let mut seen = BTreeSet::new();
+    for p in list {
+        let auto = crate::mesh_blob_index::should_auto_pull(p.size);
+        if include_lazy || auto || requested.contains(&p.sha256) {
+            seen.insert(p.sha256);
+        }
+    }
+    seen.into_iter().collect()
+}
+
+const BLOB_REQUESTS_FILE: &str = "mesh-blob-requests.json";
+
+fn blob_requests_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(BLOB_REQUESTS_FILE)
+}
+
+fn load_blob_requests(config_dir: &Path) -> BTreeSet<String> {
+    match fs::read_to_string(blob_requests_path(config_dir)) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        Err(_) => BTreeSet::new(),
+    }
+}
+
+fn save_blob_requests(config_dir: &Path, set: &BTreeSet<String>) -> Result<(), String> {
+    if set.is_empty() {
+        let _ = fs::remove_file(blob_requests_path(config_dir));
+        return Ok(());
+    }
+    private_dir(config_dir)?;
+    let body = serde_json::to_vec_pretty(set).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&blob_requests_path(config_dir), &body)
+}
+
+/// Mark a deferred (lazy) attachment for download on the next sync or immediate pull.
+pub fn request_blob_download(config_dir: &Path, sha256: &str) -> Result<(), String> {
+    if !valid_sha256_hex(sha256) {
+        return Err("invalid blob sha256".into());
+    }
+    let mut set = load_blob_requests(config_dir);
+    set.insert(sha256.to_string());
+    save_blob_requests(config_dir, &set)
+}
+
+/// Outcome of asking for a deferred attachment's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlobFetchStatus {
+    /// File is already on this computer.
+    Ready,
+    /// Download was requested; sync will pull when a peer that holds it is online.
+    Pulling,
+    /// No paired peer is reachable to serve the bytes.
+    UnavailableOffline,
+}
+
+/// Pending deferred attachments for one chat (metadata present, bytes not yet local).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredAttachment {
+    pub session_id: String,
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// List deferred (lazy) attachments still waiting for bytes in `session_id`.
+pub fn list_deferred_attachments(config_dir: &Path, session_id: &str) -> Vec<DeferredAttachment> {
+    if !safe_session_id(session_id) {
+        return Vec::new();
+    }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, session_id) {
+        return Vec::new();
+    }
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(list) = read_pending_locked(config_dir) else {
         return Vec::new();
     };
-    let mut seen = BTreeSet::new();
-    for p in list {
-        seen.insert(p.sha256);
+    list.into_iter()
+        .filter(|p| {
+            p.session_id == session_id
+                && !crate::mesh_blob_index::should_auto_pull(p.size)
+                && !attach_file_path(config_dir, &p.session_id, &p.name).is_file()
+        })
+        .map(|p| DeferredAttachment {
+            session_id: p.session_id,
+            name: p.name,
+            sha256: p.sha256,
+            size: p.size,
+        })
+        .collect()
+}
+
+/// Look up a pending attachment by chat + filename.
+pub fn pending_attachment_for(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+) -> Option<PendingAttachment> {
+    if !safe_session_id(session_id) || !safe_attach_name(name) {
+        return None;
     }
-    seen.into_iter().collect()
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(list) = read_pending_locked(config_dir) else {
+        return None;
+    };
+    list.into_iter()
+        .find(|p| p.session_id == session_id && p.name == name)
+}
+
+/// Request (or confirm) bytes for a deferred attachment. Callers wake sync after
+/// [`BlobFetchStatus::Pulling`]. When `any_peer_online` is false, returns
+/// [`BlobFetchStatus::UnavailableOffline`] after recording the request so Retry works later.
+pub fn ensure_attachment_bytes(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+    any_peer_online: bool,
+) -> Result<BlobFetchStatus, String> {
+    if attach_file_path(config_dir, session_id, name).is_file() {
+        return Ok(BlobFetchStatus::Ready);
+    }
+    let Some(pending) = pending_attachment_for(config_dir, session_id, name) else {
+        return Err("That attachment is not waiting on another device.".into());
+    };
+    request_blob_download(config_dir, &pending.sha256)?;
+    if !any_peer_online {
+        return Ok(BlobFetchStatus::UnavailableOffline);
+    }
+    Ok(BlobFetchStatus::Pulling)
+}
+
+/// Whether a pending hash is waiting but deferred as lazy (too large for auto-pull).
+pub fn lazy_blob_waiting(config_dir: &Path, sha256: &str) -> bool {
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(list) = read_pending_locked(config_dir) else {
+        return false;
+    };
+    list.iter().any(|p| {
+        p.sha256 == sha256
+            && crate::chat_sync_policy::chat_sync_allowed(&policy, &p.session_id)
+            && !crate::mesh_blob_index::should_auto_pull(p.size)
+    })
 }
 
 /// Length of an already-downloaded partial blob on disk (for resume).
 pub fn partial_blob_len(config_dir: &Path, sha256: &str) -> u64 {
     if !valid_sha256_hex(sha256) {
         return 0;
+    }
+    // Prefer first-missing from bitmap when present.
+    if let Some(manifest) = crate::mesh_blob_index::load_manifest(config_dir, sha256) {
+        let (offset, _) =
+            crate::mesh_blob_index::resume_offset(config_dir, sha256, manifest.total_size);
+        return offset;
     }
     fs::symlink_metadata(part_blob_path(config_dir, sha256))
         .ok()
@@ -1347,6 +1689,10 @@ pub fn partial_blob_len(config_dir: &Path, sha256: &str) -> u64 {
 
 /// Append one chunk of an expected pending attachment blob and finalize all
 /// matching targets once the SHA-256 matches.
+///
+/// Upgraded peers may send out-of-order chunks tracked by a persisted bitmap.
+/// Legacy sequential peers keep appending from `partial_blob_len`. Per-chunk
+/// `fsync` is skipped; the part file is synced once before the atomic rename.
 pub fn receive_blob_chunk(
     config_dir: &Path,
     chunk: &BlobChunk,
@@ -1357,15 +1703,28 @@ pub fn receive_blob_chunk(
     if chunk.total_size > MAX_ATTACHMENT_BYTES {
         return Err("attachment blob exceeds size cap".into());
     }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
     let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = read_pending_locked(config_dir)?;
     let targets: Vec<PendingAttachment> = list
         .iter()
-        .filter(|p| p.sha256 == chunk.sha256)
+        .filter(|p| {
+            p.sha256 == chunk.sha256
+                && crate::chat_sync_policy::chat_sync_allowed(&policy, &p.session_id)
+        })
         .cloned()
         .collect();
-    if targets.is_empty() {
+    let any_for_hash = list.iter().any(|p| p.sha256 == chunk.sha256);
+    if !any_for_hash {
         return Err("unrequested attachment blob".into());
+    }
+    if targets.is_empty() {
+        list.retain(|p| p.sha256 != chunk.sha256);
+        write_pending_locked(config_dir, &list)?;
+        return Ok(BlobReceiveOutcome {
+            complete: true,
+            written_targets: Vec::new(),
+        });
     }
     if targets.iter().any(|t| t.size != chunk.total_size) {
         return Err("attachment blob size mismatch".into());
@@ -1383,48 +1742,91 @@ pub fn receive_blob_chunk(
     if end > chunk.total_size {
         return Err("blob chunk extends past total size".into());
     }
+
     let dir = blobs_dir(config_dir);
     private_dir(&dir)?;
     let part = part_blob_path(config_dir, &chunk.sha256);
-    if chunk.offset == 0 {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&part)
-            .map_err(|e| format!("open partial blob: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(&decoded)
-            .map_err(|e| format!("write partial blob: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("sync partial blob: {e}"))?;
-    } else {
-        let cur_len = fs::metadata(&part)
-            .map_err(|_| "missing partial blob".to_string())?
-            .len();
+    let chunks_n = crate::mesh_blob_index::chunk_count(chunk.total_size);
+    let idx = crate::mesh_blob_index::chunk_index(chunk.offset);
+    let chunk_hash = crate::mesh_blob_index::chunk_sha256(&decoded);
+
+    let mut bitmap = crate::mesh_blob_index::load_bitmap(config_dir, &chunk.sha256);
+    let mut manifest = crate::mesh_blob_index::load_manifest(config_dir, &chunk.sha256)
+        .unwrap_or_else(|| crate::mesh_blob_index::ChunkManifest {
+            total_size: chunk.total_size,
+            chunk_hashes: vec![String::new(); chunks_n.max(1)],
+        });
+    if manifest.chunk_hashes.len() != chunks_n.max(1) && chunks_n > 0 {
+        manifest.chunk_hashes = vec![String::new(); chunks_n];
+        manifest.total_size = chunk.total_size;
+    }
+
+    let using_bitmap = !bitmap.bits.is_empty() || chunk.offset == 0;
+    if !using_bitmap || (bitmap.bits.is_empty() && chunk.offset > 0) {
+        // Legacy sequential: offset must equal current length.
+        let cur_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if cur_len != chunk.offset {
             return Err(format!(
                 "blob chunk offset mismatch: expected {cur_len}, got {}",
                 chunk.offset
             ));
         }
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&part)
-            .map_err(|e| format!("append partial blob: {e}"))?;
-        file.write_all(&decoded)
-            .map_err(|e| format!("write partial blob: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("sync partial blob: {e}"))?;
+    } else if !bitmap.bits.is_empty() && bitmap.get(idx) {
+        // Idempotent replay of an already-verified chunk.
+        let part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if bitmap.all_set(chunks_n) && part_len >= chunk.total_size {
+            // Fall through to finalize.
+        } else {
+            return Ok(BlobReceiveOutcome::default());
+        }
     }
 
-    if end < chunk.total_size {
+    crate::mesh_blob_index::write_chunk_at(&part, chunk.offset, &decoded, chunk.total_size)?;
+
+    // Only mark a chunk complete when writes have reached the end of its
+    // span. Do not persist an empty bitmap: sequential mid-chunk progress
+    // resumes from the part file's length instead.
+    let chunk_start = (idx as u64) * BLOB_CHUNK_BYTES as u64;
+    let chunk_end = chunk_start
+        .saturating_add(BLOB_CHUNK_BYTES as u64)
+        .min(chunk.total_size);
+    let covers_chunk = end >= chunk_end;
+    if chunks_n > 0 && covers_chunk {
+        if bitmap.bits.is_empty() {
+            bitmap = crate::mesh_blob_index::ChunkBitmap::new(chunks_n);
+        }
+        bitmap.set(idx);
+        if idx < manifest.chunk_hashes.len() {
+            use std::io::Seek;
+            let span_len = chunk_end.saturating_sub(chunk_start) as usize;
+            let mut full = vec![0u8; span_len];
+            let mut file = fs::File::open(&part).map_err(|e| format!("open part: {e}"))?;
+            file.seek(std::io::SeekFrom::Start(chunk_start))
+                .map_err(|e| format!("seek part: {e}"))?;
+            file.read_exact(&mut full)
+                .map_err(|e| format!("read part span: {e}"))?;
+            manifest.chunk_hashes[idx] = crate::mesh_blob_index::chunk_sha256(&full);
+        } else {
+            let _ = chunk_hash;
+        }
+        crate::mesh_blob_index::save_bitmap(config_dir, &chunk.sha256, &bitmap)?;
+        crate::mesh_blob_index::save_manifest(config_dir, &chunk.sha256, &manifest)?;
+    }
+
+    let part_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let complete = if chunks_n == 0 {
+        chunk.total_size == 0
+    } else if !bitmap.bits.is_empty() {
+        bitmap.all_set(chunks_n) && part_len >= chunk.total_size
+    } else {
+        part_len >= chunk.total_size && end >= chunk.total_size
+    };
+    if !complete {
         return Ok(BlobReceiveOutcome::default());
     }
+
+    // Single fsync before finalize / atomic rename into attach/.
+    crate::mesh_blob_index::fsync_path(&part)?;
 
     let mut all = Vec::with_capacity(chunk.total_size as usize);
     fs::File::open(&part)
@@ -1432,6 +1834,14 @@ pub fn receive_blob_chunk(
         .map_err(|e| format!("read completed blob: {e}"))?;
     if all.len() as u64 != chunk.total_size || sha256_bytes(&all) != chunk.sha256 {
         let _ = fs::remove_file(&part);
+        let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(
+            config_dir,
+            &chunk.sha256,
+        ));
+        let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(
+            config_dir,
+            &chunk.sha256,
+        ));
         return Err("attachment blob hash mismatch".into());
     }
 
@@ -1443,6 +1853,17 @@ pub fn receive_blob_chunk(
         private_dir(&attach_dir(config_dir, &target.session_id))?;
         let dest = attach_file_path(config_dir, &target.session_id, &target.name);
         crate::work_file::write_private_atomic(&dest, &all)?;
+        crate::mesh_blob_index::record(
+            config_dir,
+            &chunk.sha256,
+            &dest,
+            crate::mesh_blob_index::now_ms(),
+        );
+        let mut cache = crate::mesh_scan_cache::load(config_dir);
+        cache.invalidate_path(&crate::mesh_scan_cache::ScanCache::rel_key(
+            config_dir, &dest,
+        ));
+        let _ = crate::mesh_scan_cache::save(config_dir, &cache);
         written_targets.push((
             target.session_id.clone(),
             target.name.clone(),
@@ -1451,6 +1872,14 @@ pub fn receive_blob_chunk(
         ));
     }
     let _ = fs::remove_file(&part);
+    let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(
+        config_dir,
+        &chunk.sha256,
+    ));
+    let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(
+        config_dir,
+        &chunk.sha256,
+    ));
     list.retain(|p| p.sha256 != chunk.sha256);
     write_pending_locked(config_dir, &list)?;
     Ok(BlobReceiveOutcome {
@@ -1582,7 +2011,8 @@ pub fn open_sealed_blob_chunk(
 /// and stamp format consumed by `nyx-agent`'s `session_search` tool.
 pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
     private_dir(config_dir)?;
-    let mut db = Connection::open(config_dir.join("session_search.sqlite"))
+    // The agent's search tool opens the same file, maybe right now.
+    let mut db = crate::sqlite_wal::open_wal(&config_dir.join("session_search.sqlite"))
         .map_err(|e| format!("open session_search.sqlite: {e}"))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, title TEXT NOT NULL, created INTEGER NOT NULL);
@@ -1634,7 +2064,12 @@ pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
 
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    if known.len() == disk.len() && disk.iter().all(|(id, (s, _))| known.get(id) == Some(s)) {
+        return Ok(());
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     for id in known.keys().filter(|id| !disk.contains_key(*id)) {
         tx.execute("DELETE FROM said WHERE chat = ?1", [id])
             .map_err(|e| e.to_string())?;
@@ -1790,6 +2225,18 @@ mod tests {
     }
 
     #[test]
+    fn the_rebuilt_search_index_is_wal() {
+        let dir = tmp("search-wal");
+        rebuild_session_search_index(&dir).unwrap();
+        let mode: String = rusqlite::Connection::open(dir.join("session_search.sqlite"))
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sanitize_and_localize_round_trip_attach_paths_and_strip_secrets() {
         let a = Path::new("/tmp/device-a");
         let b = Path::new("/tmp/device-b");
@@ -1893,11 +2340,13 @@ mod tests {
         let (ab, changed_ab) = merge_chat(Some(chat_a.clone()), &rec_b);
         let (ba, changed_ba) = merge_chat(Some(chat_b.clone()), &rec_a);
         assert!(changed_ab && changed_ba);
-        assert_eq!(ab.header, ba.header);
+        assert_eq!(ab.header.title, ba.header.title);
         assert_eq!(ab.messages, ba.messages);
         assert_eq!(ab.local_cwd, "/work/a");
         assert_eq!(ba.local_cwd, "/work/b");
         assert_eq!(ab.header.title, "Renamed title");
+        assert_eq!(ab.header.model, "m1");
+        assert_eq!(ba.header.model, "m2");
 
         let (again, changed_again) = merge_chat(Some(ab.clone()), &rec_b);
         assert!(!changed_again);
@@ -1987,5 +2436,45 @@ mod tests {
         assert!(!safe_session_id("shell-scratch-abc"));
         assert!(!safe_session_id("../evil"));
         assert!(safe_session_id("shell-abc-123"));
+    }
+
+    #[test]
+    fn copy_existing_blob_refuses_stale_indexed_bytes() {
+        let cfg = std::env::temp_dir().join(format!(
+            "nyx-mesh-chat-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&cfg);
+        fs::create_dir_all(&cfg).unwrap();
+        let src_sid = "shell-src";
+        let dst_sid = "shell-dst";
+        let original = b"attachment bytes version-one";
+        let sha = sha256_bytes(original);
+        let src = attach_file_path(&cfg, src_sid, "photo.txt");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, original).unwrap();
+        crate::mesh_blob_index::record(&cfg, &sha, &src, crate::mesh_blob_index::now_ms());
+
+        // Healthy copy works.
+        assert!(copy_existing_blob_to_target(&cfg, &sha, dst_sid, "photo.txt").unwrap());
+        assert_eq!(
+            fs::read(attach_file_path(&cfg, dst_sid, "photo.txt")).unwrap(),
+            original
+        );
+
+        // Corrupt the indexed source without updating the index hash.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&src, b"attachment bytes VERSION-TWO-stale").unwrap();
+        fs::remove_file(attach_file_path(&cfg, dst_sid, "photo.txt")).unwrap();
+        assert!(
+            !copy_existing_blob_to_target(&cfg, &sha, dst_sid, "copy.txt").unwrap(),
+            "must not copy bytes that no longer match sha256"
+        );
+        assert!(!attach_file_path(&cfg, dst_sid, "copy.txt").exists());
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

@@ -111,6 +111,8 @@ impl ToolTagFilter {
                     } else {
                         out.push_str(&format!("<tool_call>{body}"));
                     }
+                } else if let Some(call) = plain_shell_call(&name, body.trim()) {
+                    self.calls.push(call);
                 } else if body.trim_start().starts_with(['{', '[']) {
                     self.calls.push(WrittenCall {
                         name,
@@ -165,7 +167,7 @@ impl ToolTagFilter {
             State::Open => {
                 self.held.push(c);
                 let name = &self.held[1..self.held.len() - c.len_utf8()];
-                let name_ok = |n: &str| is_tool_name(n);
+                let name_ok = |n: &str| is_written_tag_name(n);
                 match c {
                     'a'..='z' | '0'..='9' | '_' | '-' if self.held.len() <= NAME_MAX + 2 => {
                         if self.held.len() == 2 && !c.is_ascii_lowercase() {
@@ -185,7 +187,7 @@ impl ToolTagFilter {
                     ' ' if name_ok(name) => {}
                     '>' if self.held.ends_with("/>") => {
                         let name = self.held[1..self.held.len() - 2].trim().to_string();
-                        if is_tool_name(&name) {
+                        if is_written_tag_name(&name) {
                             self.calls.push(WrittenCall {
                                 name,
                                 body: String::new(),
@@ -244,10 +246,13 @@ impl ToolTagFilter {
             }
             State::Inside(name) => {
                 self.body.push(c);
-                if self
-                    .body
-                    .trim_start()
-                    .starts_with(|c: char| !matches!(c, '{' | '[' | '<'))
+                // Plain command text for shell tags is a written call; other
+                // non-JSON bodies are prose (re-emit so Chat never sees markup
+                // only for real tool tags that hold arguments).
+                let trim = self.body.trim_start();
+                if !trim.is_empty()
+                    && !trim.starts_with(['{', '[', '<'])
+                    && !accepts_plain_command_body(name)
                 {
                     let name = std::mem::take(name);
                     let body = std::mem::take(&mut self.body);
@@ -278,6 +283,10 @@ impl ToolTagFilter {
                 out.push_str(&format!("<tool_call>{body}"));
                 return;
             }
+        }
+        if let Some(call) = plain_shell_call(&name, body) {
+            self.calls.push(call);
+            return;
         }
         self.calls.push(WrittenCall {
             name,
@@ -339,6 +348,31 @@ fn registry_name(name: &str) -> bool {
 /// Hyphens stay, so a registry id such as `notion__notion-fetch` counts.
 fn is_tool_name(name: &str) -> bool {
     registry_name(name) && name.contains('_')
+}
+
+/// Tag names that open a written call, including the one-word shell alias.
+fn is_written_tag_name(name: &str) -> bool {
+    is_tool_name(name) || name == "command"
+}
+
+/// Shell tags whose body may be the command text itself, not JSON.
+fn accepts_plain_command_body(name: &str) -> bool {
+    matches!(name, "shell_command" | "command" | "run_terminal_command")
+}
+
+/// Map a plain shell tag body to `run_terminal_command` with `{"command": …}`.
+fn plain_shell_call(name: &str, body: &str) -> Option<WrittenCall> {
+    if !accepts_plain_command_body(name) {
+        return None;
+    }
+    let command = body.trim();
+    if command.is_empty() || command.starts_with(['{', '[', '<']) {
+        return None;
+    }
+    Some(WrittenCall {
+        name: "run_terminal_command".into(),
+        body: serde_json::json!({ "command": command }).to_string(),
+    })
 }
 
 /// `<parameter=KEY>VALUE</parameter>` pairs as one JSON object.
@@ -529,8 +563,10 @@ impl OpenTag {
                 body,
             });
         }
-        let holds = text[body..].trim_start().starts_with(['{', '[', '<']);
-        (is_tool_name(name) && holds).then(|| Self {
+        let rest = text[body..].trim_start();
+        let holds = rest.starts_with(['{', '[', '<']);
+        let plain_shell = accepts_plain_command_body(name) && !rest.is_empty() && !holds;
+        (is_written_tag_name(name) && (holds || plain_shell)).then(|| Self {
             open: format!("<{name}>"),
             close: format!("</{name}>"),
             body,
@@ -548,14 +584,24 @@ impl OpenTag {
     fn holds(&self, text: &str, place: usize) -> bool {
         let before = &text[self.body..place];
         let count = |mark| before.matches(mark).count();
-        let in_argument = if before.trim_start().starts_with(['{', '[']) {
+        let trim = before.trim_start();
+        let in_argument = if trim.starts_with(['{', '[']) {
             in_string(before)
         } else {
             count("<parameter=") > count("</parameter>")
         };
-        let started = before.trim_start().starts_with(['{', '[', '<']);
+        let started = trim.starts_with(['{', '[', '<']);
+        // A plain shell command body has no JSON opener; the whole span to
+        // the closer still holds the call's arguments.
+        let plain_shell = !trim.is_empty()
+            && !started
+            && self
+                .open
+                .strip_prefix('<')
+                .and_then(|n| n.strip_suffix('>'))
+                .is_some_and(accepts_plain_command_body);
         let closes = |end| place < end && !text[place..end].contains(&self.open);
-        in_argument || (started && self.end(text).is_some_and(closes))
+        in_argument || ((started || plain_shell) && self.end(text).is_some_and(closes))
     }
 }
 
@@ -1249,5 +1295,60 @@ mod tests {
             assert_eq!(call.body, "{\"path\":\"x\"}");
             assert_eq!(strip_tool_tags(&text), "");
         }
+    }
+
+    /// The exact leaked reply shape from the local coding-gate audit: a small
+    /// local model wrote `<shell_command>…</shell_command>` as chat text.
+    const LEAKED_SHELL: &str = r#"<shell_command>cd "$env:USERPROFILE\Desktop\ts-harness"; node --experimental-strip-types --test src/harness.test.ts ; tsc --noEmit</shell_command>"#;
+
+    #[test]
+    fn a_plain_shell_command_tag_is_a_written_run_terminal_call() {
+        let call = one(LEAKED_SHELL);
+        assert_eq!(call.name, "run_terminal_command");
+        let args: Value = serde_json::from_str(&call.body).expect("json args");
+        assert_eq!(
+            args["command"].as_str(),
+            Some(
+                r#"cd "$env:USERPROFILE\Desktop\ts-harness"; node --experimental-strip-types --test src/harness.test.ts ; tsc --noEmit"#
+            )
+        );
+        assert_eq!(strip_tool_tags(LEAKED_SHELL), "");
+        assert!(
+            !strip_tool_tags(&format!("Done.\n{LEAKED_SHELL}")).contains("<shell_command>"),
+            "markup must not leak to Chat"
+        );
+        for (tag, cmd) in [
+            ("command", "npm --version"),
+            ("run_terminal_command", "cargo test -p nyx-core"),
+            ("shell_command", "Get-ChildItem"),
+        ] {
+            let text = format!("<{tag}>{cmd}</{tag}>");
+            let call = one(&text);
+            assert_eq!(call.name, "run_terminal_command", "{text}");
+            let args: Value = serde_json::from_str(&call.body).unwrap();
+            assert_eq!(args["command"].as_str(), Some(cmd), "{text}");
+            assert_eq!(strip_tool_tags(&text), "");
+        }
+        // Code fences and inline code stay examples, never calls.
+        let fenced = format!("```\n{LEAKED_SHELL}\n```");
+        assert_eq!(written_calls(&fenced), []);
+        assert_eq!(strip_tool_tags(&fenced), fenced);
+        let inline = "Type `<shell_command>ls</shell_command>` to run.";
+        assert_eq!(written_calls(inline), []);
+        assert_eq!(strip_tool_tags(inline), inline);
+    }
+
+    #[test]
+    fn streamed_plain_shell_command_is_held_back_the_same() {
+        let mut f = ToolTagFilter::new();
+        let mut shown = String::new();
+        for piece in LEAKED_SHELL.as_bytes().chunks(7) {
+            shown.push_str(&f.feed(std::str::from_utf8(piece).unwrap()));
+        }
+        shown.push_str(&f.finish());
+        assert_eq!(shown, "");
+        let calls = f.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "run_terminal_command");
     }
 }

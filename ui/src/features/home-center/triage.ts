@@ -28,7 +28,7 @@ const MAX_SEEN = 1_000;
 const CONFIRM_KINDS = new Set(["approve", "destructive", "spend", "externalSend"]);
 
 /** Safe to run on the click, whatever risk a snapshot from an older version gives them. */
-const ONE_CLICK_KINDS = new Set(["nav", "open", "openChat", "resume"]);
+const ONE_CLICK_KINDS = new Set(["nav", "open", "openChat", "resume", "pin"]);
 
 const PRINTER_CONTROLS: Record<string, { control: PrinterControl; ask: string; working: string }> = {
   printer_pause: {
@@ -98,6 +98,12 @@ export function needsLink(action: ItemAction): boolean {
 function rawAttentionId(item: AttentionItem): string {
   const prefix = `${item.source}:`;
   return item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id;
+}
+
+export function rawOpenLoopKey(item: AttentionItem): string {
+  return item.id.startsWith("open_loop:")
+    ? item.id.slice("open_loop:".length)
+    : item.targetId || rawAttentionId(item);
 }
 
 function rawWhatsNewCardId(item: WhatsNewItem): string {

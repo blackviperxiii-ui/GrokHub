@@ -52,8 +52,10 @@ fn cube() -> ModelAnalysis {
     ModelAnalysis {
         size_mm: [40.0; 3],
         fits_bed: Some(true),
+        fits_bed_rotated: Some(true),
         triangles: 12,
         bodies: 1,
+        floating_bodies: 0,
         filaments: 1,
         overhangs: Overhangs::default(),
         flat_undersides: FlatUndersides::default(),
@@ -68,7 +70,9 @@ fn cube() -> ModelAnalysis {
         },
         thin: Thin::default(),
         joints: Joints::default(),
+        mesh_issues: Default::default(),
         sloped_top_area_mm2: 0.0,
+        per_plate: Vec::new(),
     }
 }
 
@@ -320,9 +324,220 @@ fn parts_that_come_loose_get_a_brim() {
     let mut huge = cube();
     huge.size_mm = [400.0, 40.0, 40.0];
     huge.fits_bed = Some(false);
-    let (rule, _, message, _) = only(check(&plain, &[], Some(&huge)));
-    assert_eq!(rule, Rule::TooBig);
-    assert_eq!(message, "The model is 400 × 40 × 40 mm and the printer builds 350 × 350 × 350 mm. Scale it down, turn it or split it.");
+    huge.fits_bed_rotated = Some(true);
+    let (rule, severity, message, _) = only(check(&plain, &[], Some(&huge)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Warn));
+    assert!(message.contains("Rotate to fit"), "{message}");
+
+    // Cannot fit even rotated (400 x 200 on 350 x 350 -> diag 424 > 350).
+    let mut impossible = cube();
+    impossible.size_mm = [400.0, 200.0, 40.0];
+    impossible.fits_bed = Some(false);
+    impossible.fits_bed_rotated = Some(false);
+    let (rule, severity, _, _) = only(check(&plain, &[], Some(&impossible)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Block));
+
+    // Too tall never fits rotated either.
+    let mut too_tall = cube();
+    too_tall.size_mm = [40.0, 40.0, 400.0];
+    too_tall.fits_bed = Some(false);
+    too_tall.fits_bed_rotated = Some(false);
+    let (rule, severity, _, _) = only(check(&plain, &[], Some(&too_tall)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Block));
+}
+
+#[test]
+fn branded_families_and_soft_filaments_match_tokens() {
+    assert_eq!(family_name("Hyper PLA"), Some("PLA"));
+    assert_eq!(family_name("Generic PETG"), Some("PETG"));
+    assert_eq!(family_name("Bambu PLA Basic"), Some("PLA"));
+    assert_eq!(family_name("Polymaker ABS"), Some("ABS"));
+    assert_eq!(family_name("Polymaker Nylon PA12"), Some("PA"));
+    assert_eq!(family_name("Nylon"), Some("PA"));
+    assert_eq!(family_name("PCTG-CF"), Some("PCTG"));
+    assert_eq!(family_name("PET-CF"), Some("PET"));
+    assert_eq!(family_name("PPS-CF"), Some("PPS"));
+    assert_eq!(family_name("PP-GF"), Some("PP"));
+    assert_eq!(family_name("PLA"), Some("PLA"));
+
+    assert!(is_soft("NinjaFlex TPE 85A"));
+    assert!(is_soft("TPU 95A"));
+    assert!(is_soft("Generic TPE"));
+    assert!(is_soft("PolyFlex 90A"));
+    assert!(is_soft("70A"));
+    assert!(is_soft("98A"));
+    assert!(!is_soft("PLA"));
+    assert!(!is_soft("PETG"));
+    assert!(!is_soft("ABS"));
+}
+
+#[test]
+fn auto_brim_still_triggers_bed_grip_and_warping_corners() {
+    let mut tall = cube();
+    tall.stance.base_width_mm = 8.0;
+    tall.stance.height_to_base = 5.0;
+    let auto_pla = job(&[PLA], json!({"brimType": "auto"}));
+    assert_eq!(only(check(&auto_pla, &[], Some(&tall))).0, Rule::BedGrip);
+
+    let mut wide = cube();
+    wide.stance.longest_side_mm = 200.0;
+    let auto_abs = job(&[ABS], json!({"brimType": "auto"}));
+    assert_eq!(
+        only(check(&auto_abs, &[], Some(&wide))).0,
+        Rule::WarpingCorners
+    );
+}
+
+#[test]
+fn supports_fix_clears_adaptive_layers_when_trees_are_active() {
+    let mut arm = cube();
+    arm.overhangs.steepest_deg = 70.0;
+    arm.overhangs.unsupported_area_mm2 = 200.0;
+    let varied_tree = job(
+        &[PLA],
+        json!({"adaptiveLayers": true, "supports": false, "supportStyle": "tree"}),
+    );
+    let (rule, _, _, fix) = only(check(&varied_tree, &[], Some(&arm)));
+    assert_eq!(rule, Rule::Supports);
+    let fix = fix.unwrap();
+    assert_eq!(
+        fix.settings.get(&SettingKey::AdaptiveLayers),
+        Some(&Some(false.into()))
+    );
+    let mut fixed = varied_tree.clone();
+    let applied: Overrides = fix
+        .settings
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    fixed.override_settings(&applied).unwrap();
+    assert!(!check(&fixed, &[], Some(&arm))
+        .iter()
+        .any(|f| f.rule == Rule::TreesUnderVariedLayers));
+}
+
+fn articulated(gap: f64) -> ModelAnalysis {
+    let mut shape = cube();
+    shape.bodies = 4;
+    shape.stance.contact_area_mm2 = 800.0;
+    shape.stance.smallest_contact_mm2 = 16.0;
+    shape.stance.height_mm = 40.0;
+    shape.stance.height_to_base = 10.0;
+    shape.stance.base_width_mm = 4.0;
+    shape.joints.bed_islands = 4;
+    shape.joints.smallest_layer1_gap_mm = Some(gap);
+    shape.joints.articulated = true;
+    shape.joints.print_in_place = gap < 0.6;
+    if shape.joints.print_in_place {
+        shape.joints.tightest_gap_mm = Some(gap);
+    }
+    shape
+}
+
+#[test]
+fn articulated_parts_keep_the_first_layer_gaps_open() {
+    let plain = job(&[PLA], json!({}));
+    assert_eq!(check(&plain, &[], Some(&articulated(1.5))), []);
+    let tall = {
+        let mut shape = cube();
+        shape.stance.base_width_mm = 8.0;
+        shape.stance.height_to_base = 5.0;
+        shape
+    };
+    assert_eq!(only(check(&plain, &[], Some(&tall))).0, Rule::BedGrip);
+
+    let (rule, severity, message, fix) = only(check(&plain, &[], Some(&articulated(0.2))));
+    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
+    assert_eq!(
+        fix.as_ref().map(|f| f.label.as_str()),
+        Some("Set elephant-foot compensation to 0.2 mm")
+    );
+    let line = plain.first_layer_line_width();
+    assert_eq!(
+        message,
+        format!(
+            "The smallest first-layer gap is 0.2 mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
+        )
+    );
+    assert!(!message.contains("minimum"));
+
+    let raised = job(&[PLA], json!({"elephantFoot": 0.3}));
+    let (rule, severity, message, fix) = only(check(&raised, &[], Some(&articulated(0.2))));
+    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
+    assert_eq!(fix, None);
+    assert!(message.contains("already 0.3 mm"));
+    assert!(!message.contains("Set elephant-foot"));
+
+    let pinned = job(&[PLA], json!({"brimType": "outer"}));
+    let (rule, _, message, fix) = only(check(&pinned, &[], Some(&articulated(1.5))));
+    assert_eq!((rule, fix), (Rule::ArticulatedBrim, None));
+    assert_eq!(
+        message,
+        "A brim can fuse the moving parts of this model. The gaps stay open without it."
+    );
+}
+
+#[test]
+fn a_quality_tune_leaves_the_brim_off_articulated_parts() {
+    use super::super::recommend::{recommend, Goal};
+    let capabilities = ProfileRegistry::bundled()
+        .unwrap()
+        .capabilities(K2)
+        .unwrap();
+    let profiles = job(&[PLA], json!({"elephantFoot": 0}));
+    let shape = articulated(1.5);
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &profiles,
+            profiles: &profiles,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&shape),
+        },
+    );
+    assert_eq!(
+        picks
+            .get(&SettingKey::ElephantFoot)
+            .map(|p| p.value.clone()),
+        Some(0.15.into())
+    );
+    let brimmed = job(&[PLA], json!({"brimType": "outer", "elephantFoot": 0}));
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &brimmed,
+            profiles: &brimmed,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&shape),
+        },
+    );
+    assert_eq!(
+        picks.get(&SettingKey::BrimType).map(|p| p.value.clone()),
+        Some("none".into())
+    );
+    assert_eq!(
+        picks.get(&SettingKey::BrimType).map(|p| p.why.as_str()),
+        Some("This model has 4 parts that need to move, so I left the brim off. A brim would fill the 1.5 mm gaps and glue them together.")
+    );
+    let tight = articulated(0.2);
+    let picks = recommend(
+        Goal::Quality,
+        &Job {
+            preset: &profiles,
+            profiles: &profiles,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: Some(&tight),
+        },
+    );
+    assert_eq!(
+        picks
+            .get(&SettingKey::ElephantFoot)
+            .map(|p| p.value.clone()),
+        Some(0.2.into())
+    );
 }
 
 #[test]
@@ -425,4 +640,172 @@ fn a_quality_plan_picks_even_layers_or_normal_supports() {
     assert_eq!(plan(0.0, 0.0), [Some(json!(true)), None]);
     assert_eq!(plan(400.0, 0.0), [None, Some(json!("organic"))]);
     assert_eq!(plan(400.0, 390.0), [Some(json!(true)), None]);
+}
+
+#[test]
+fn floating_bodies_warn() {
+    let mut shape = cube();
+    shape.floating_bodies = 2;
+    let (rule, severity, message, _) = only(check(&job(&[PLA], json!({})), &[], Some(&shape)));
+    assert_eq!((rule, severity), (Rule::FloatingBody, Severity::Warn));
+    assert!(message.contains("2 pieces"), "{message}");
+}
+
+#[test]
+fn mesh_health_warns_for_open_edges() {
+    let mut shape = cube();
+    shape.mesh_issues.open_edges = 4;
+    shape.mesh_issues.non_manifold_edges = 1;
+    let (rule, severity, message, _) = only(check(&job(&[PLA], json!({})), &[], Some(&shape)));
+    assert_eq!((rule, severity), (Rule::MeshHealth, Severity::Warn));
+    assert!(message.contains("repair"), "{message}");
+}
+
+#[test]
+fn abrasive_on_small_nozzle_blocks() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let machine = "Creality K2 Plus 0.2 nozzle";
+    let Ok(caps) = registry.capabilities(machine) else {
+        return;
+    };
+    let cf = registry
+        .compatible_filaments(machine)
+        .find(|f| f.to_ascii_uppercase().contains("PLA-CF") || f.to_ascii_uppercase().contains("CF"))
+        .unwrap_or(PLA);
+    let mut profiles = registry.resolve(machine, None, &[cf]).unwrap();
+    profiles.tune(Tuning::default(), &[]).unwrap();
+    correct_presets(&mut profiles);
+    let found = Job {
+        preset: &profiles,
+        profiles: &profiles,
+        filaments: &[],
+        capabilities: &caps,
+        analysis: Some(&cube()),
+    }
+    .check();
+    if needs_hardened_nozzle(cf, None, None) || cf.to_ascii_uppercase().contains("CF") {
+        assert!(
+            found.iter().any(|f| f.rule == Rule::AbrasiveNozzle && f.severity == Severity::Block),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn soft_tpu_warns_when_profile_defines_a_limit() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let k2_caps = registry.capabilities(K2).unwrap();
+    assert_eq!(k2_caps.soft_tpu_min_shore_a, Some(90));
+
+    let profiles = job(&[TPU], json!({}));
+    let warn_90 = check(
+        &profiles,
+        &[FilamentFacts {
+            loaded: Some("TPU 90A".into()),
+            ..FilamentFacts::default()
+        }],
+        None,
+    );
+    assert!(
+        warn_90.iter().any(|f| f.rule == Rule::SoftTpuPrinter && f.severity == Severity::Warn),
+        "{warn_90:?}"
+    );
+    let warn_85 = check(
+        &profiles,
+        &[FilamentFacts {
+            loaded: Some("TPU 85A".into()),
+            ..FilamentFacts::default()
+        }],
+        None,
+    );
+    assert!(warn_85.iter().any(|f| f.rule == Rule::SoftTpuPrinter), "{warn_85:?}");
+    let ok_95 = check(
+        &profiles,
+        &[FilamentFacts {
+            loaded: Some("TPU 95A".into()),
+            ..FilamentFacts::default()
+        }],
+        None,
+    );
+    assert!(!ok_95.iter().any(|f| f.rule == Rule::SoftTpuPrinter), "{ok_95:?}");
+
+    // Printers whose profile does not define a soft-TPU Shore A limit must not warn.
+    let other = registry.machines().find(|p| {
+        registry
+            .capabilities(p)
+            .ok()
+            .is_some_and(|c| c.soft_tpu_min_shore_a.is_none())
+            && registry.compatible_filaments(p).any(|f| family_name(f) == Some("TPU"))
+    });
+    if let Some(other) = other {
+        let filament = registry
+            .compatible_filaments(other)
+            .find(|f| family_name(f) == Some("TPU"))
+            .expect("TPU filament");
+        let caps = registry.capabilities(other).unwrap();
+        assert!(caps.soft_tpu_min_shore_a.is_none());
+        let mut resolved = registry.resolve(other, None, &[filament]).unwrap();
+        resolved.tune(Tuning::default(), &[]).unwrap();
+        correct_presets(&mut resolved);
+        let found = Job {
+            preset: &resolved,
+            profiles: &resolved,
+            filaments: &[FilamentFacts {
+                loaded: Some("TPU 90A".into()),
+                ..FilamentFacts::default()
+            }],
+            capabilities: &caps,
+            analysis: None,
+        }
+        .check();
+        assert!(
+            !found.iter().any(|f| f.rule == Rule::SoftTpuPrinter),
+            "unexpected SoftTpuPrinter on {other}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn abrasive_on_0_6_nozzle_is_not_blocked() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let machine = "Creality K2 Plus 0.6 nozzle";
+    let Ok(caps) = registry.capabilities(machine) else {
+        return;
+    };
+    let cf = registry
+        .compatible_filaments(machine)
+        .find(|f| f.to_ascii_uppercase().contains("CF"))
+        .unwrap_or(PLA);
+    let mut profiles = registry.resolve(machine, None, &[cf]).unwrap();
+    profiles.tune(Tuning::default(), &[]).unwrap();
+    correct_presets(&mut profiles);
+    let found = Job {
+        preset: &profiles,
+        profiles: &profiles,
+        filaments: &[],
+        capabilities: &caps,
+        analysis: Some(&cube()),
+    }
+    .check();
+    assert!(
+        !found.iter().any(|f| f.rule == Rule::AbrasiveNozzle && f.severity == Severity::Block),
+        "{found:?}"
+    );
+}
+
+
+#[test]
+fn shore_and_abrasive_helpers() {
+    assert_eq!(shore_a("Generic TPU 90A"), Some(90));
+    assert_eq!(shore_a("TPU 85A @K2"), Some(85));
+    assert_eq!(shore_a("TPU 95A"), Some(95));
+    assert_eq!(shore_a("Hyper PLA"), None);
+    assert!(abrasive_by_name("PLA-CF"));
+    assert!(abrasive_by_name("PETG-GF"));
+    assert!(abrasive_by_name("Carbon Fiber Nylon"));
+    assert!(abrasive_by_name("Glow PLA"));
+    assert!(!abrasive_by_name("Hyper PLA"));
+    assert!(needs_hardened_nozzle("PLA", Some(40.0), None));
+    assert!(needs_hardened_nozzle("Mystery", None, Some(true)));
+    assert!(!needs_hardened_nozzle("Hyper PLA", Some(0.0), Some(false)));
 }

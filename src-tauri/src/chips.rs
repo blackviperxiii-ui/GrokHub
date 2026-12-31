@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use nyx_core::{ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx};
+use nyx_core::learn::{decide, habit, hub};
+use nyx_core::{
+    ChipAction, ChipClient, ChipInput, ChipMemory, ChipSignals, QuickChip, RankCtx, SkillMd,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Lane;
@@ -75,6 +78,8 @@ pub fn shell_view(nav: &str) -> Option<&'static str> {
         "night" => "automations",
         "agents" => "agents",
         "chat" => "chat",
+        // The page's own id (`viewRegistry.ts`) has a dash.
+        "printlab" => "print-lab",
         _ => return None,
     })
 }
@@ -142,6 +147,21 @@ pub struct FollowUps {
     pub mode: String,
     #[serde(default)]
     pub saved_ms: u64,
+    /// How that turn ended.
+    #[serde(default)]
+    pub last: LastTurn,
+}
+
+/// How a chat's last turn ended, for its row's chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LastTurn {
+    /// It ended in an error.
+    pub failed: bool,
+    /// The reply was cut off at the output limit.
+    pub truncated: bool,
+    /// Its final tool step failed.
+    pub tool_failed: bool,
 }
 
 /// Follow-ups go through one lock, so two chats ending at once keep both.
@@ -178,6 +198,14 @@ pub fn save_follow_ups(dir: &Path, chat: &str, ups: Option<FollowUps>) -> Result
     }
     let raw = serde_json::to_string(&all).map_err(|e| e.to_string())?;
     nyx_core::pulse_writer::write_atomic(&dir.join(FOLLOW_UPS_FILE), &raw)
+}
+
+/// Saves how a turn ended and its chips, or clears what the chat had when
+/// there is nothing to say: a message asked again keeps the same turn count,
+/// so an earlier try's error would otherwise still show.
+pub fn keep_turn(dir: &Path, chat: &str, ups: FollowUps) {
+    let empty = ups.chips.is_empty() && ups.last == LastTurn::default();
+    let _ = save_follow_ups(dir, chat, (!empty).then_some(ups));
 }
 
 /// The chat's follow-ups while they still belong to its last reply.
@@ -239,6 +267,25 @@ pub fn follow_ups_wanted(btw: bool, stop: &str) -> bool {
     !btw && stop != "cancelled" && stop != crate::agent::HALTED
 }
 
+/// Whether a page with Print Lab can act on a chip.
+fn can_show(chip: &QuickChip) -> bool {
+    wire(chip, "").is_some()
+}
+
+fn can_show_without_print_lab(chip: &QuickChip) -> bool {
+    wire(chip, "").is_some_and(|c| c.view != Some("print-lab"))
+}
+
+/// The chips the page that asked can act on. Print Lab opens on a desktop
+/// only: not in a paired browser, and not in the phone app.
+fn shows(remote: bool, caps: &crate::capabilities::Capabilities) -> fn(&QuickChip) -> bool {
+    if caps.print_lab && !remote {
+        can_show
+    } else {
+        can_show_without_print_lab
+    }
+}
+
 /// What the page asks a row for.
 pub struct RowAsk<'a> {
     pub surface: &'a str,
@@ -246,6 +293,12 @@ pub struct RowAsk<'a> {
     pub chat: &'a [(String, String)],
     pub draft: &'a str,
     pub follow_ups: &'a [QuickChip],
+    /// How the open chat's last turn ended.
+    pub last: LastTurn,
+    /// The person's own saved skills that are on.
+    pub skill_count: u32,
+    /// The project folder last worked in, by name; empty for none.
+    pub last_project: &'a str,
     pub mode: &'a str,
     /// Some AI source can answer ([`crate::ai_ready`]).
     pub ai_ready: bool,
@@ -256,6 +309,8 @@ pub struct RowAsk<'a> {
     pub now_ms: u64,
     /// Feature chips (focus help) prepended into the pool.
     pub extra: &'a [QuickChip],
+    /// The skills that are installed and on: a habit chip runs one of these.
+    pub skills: &'a [SkillMd],
     /// A paired browser asked, not the desktop window.
     pub remote: bool,
     /// Settings → Behavior: the composer's near ties lean this way.
@@ -271,6 +326,7 @@ pub struct Rows {
     /// The chip each row last lost to ×, for Undo and "Don't suggest again".
     /// Kept after an Undo: the page shows it again before the next row.
     hidden: HashMap<String, QuickChip>,
+    habits: Option<RowHabits>,
 }
 
 /// What the person chose for a chip they had just hidden.
@@ -281,6 +337,13 @@ pub enum HiddenAnswer {
     Undo,
     /// Don't suggest it again.
     Mute,
+}
+
+/// The habit chips the composer's row was given on one boundary. A repaint of
+/// that row takes them from here: only a new row weighs habits again.
+struct RowHabits {
+    boundary: u64,
+    chips: Vec<QuickChip>,
 }
 
 /// The desktop and a paired browser each keep their own last row per
@@ -305,42 +368,29 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     let mut held = rows.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = std::mem::take(&mut held.ranked);
-    let mut pool = pool(&mem, &ask);
-    if ask.surface == CODE {
-        nyx_core::swap_in_code_starters(&mut pool, ask.chat.is_empty());
-        // The starters join after the pool dropped the hidden chips.
-        pool.retain(|c| {
-            !nyx_core::chip_snoozed(&mem, c, ask.now_ms)
-                && !nyx_core::chip_dismissed_for_good(&mem, c)
-        });
-    }
-    // Only the open chat's row leans; Home and the palette stay as ranked.
-    if ask.surface == COMPOSER {
-        lean(&mut pool, ask.lane);
-    }
     let seed = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (ask.surface, ask.chat.len(), ask.hour, ask.follow_ups.len()).hash(&mut h);
         h.finish()
     };
-    let ranked = nyx_core::rank_quick_chips(
-        &mut mem,
-        pool,
-        RankCtx {
-            surface: ask.surface,
-            client: client(ask.remote),
-            hour: ask.hour,
-            now_ms: ask.now_ms,
-            seed,
-            max: nyx_core::CHIP_ROW_MAX,
-        },
-    );
-    // Only chips the page can do are shown, logged and kept for the tap.
-    let shown: Vec<QuickChip> = ranked
-        .into_iter()
-        .filter(|c| wire(c, ask.mode).is_some())
-        .collect();
+    let ctx = RankCtx {
+        surface: ask.surface,
+        client: client(ask.remote),
+        hour: ask.hour,
+        now_ms: ask.now_ms,
+        seed,
+        max: nyx_core::CHIP_ROW_MAX,
+    };
+    let mut pool = ready_pool(&mem, &ask, ask.extra);
+    let habits = habits_for(&mut held.habits, &mem, &ask, &pool, ctx);
+    if !habits.is_empty() {
+        // Built again with them, so they pass every filter the others did.
+        pool = ready_pool(&mem, &ask, &[ask.extra, &habits].concat());
+    }
+    // The pool holds only chips this page can do (`can_show`), so the row,
+    // the log and the tap all see the same ones.
+    let shown = nyx_core::rank_quick_chips(&mut mem, pool, ctx);
     nyx_core::log_chips_shown(
         &mut mem,
         ask.surface,
@@ -357,7 +407,106 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
     out
 }
 
-fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
+/// Under every chip that shows whatever is typed (85 and up), so a habit
+/// leaves the row while the draft is about something else.
+const HABIT_SCORE: f32 = 84.0;
+
+/// The learned habit chips that belong in this row: the main composer on the
+/// desktop only, and nothing during quiet hours, a game, a running turn or
+/// Halt. A held-back or gated row asks for none, so it never spends the
+/// day's try.
+fn habits_for(
+    kept: &mut Option<RowHabits>,
+    mem: &ChipMemory,
+    ask: &RowAsk<'_>,
+    pool: &[QuickChip],
+    ctx: RankCtx<'_>,
+) -> Vec<QuickChip> {
+    if ask.surface != COMPOSER || ask.remote || ask.skills.is_empty() {
+        return Vec::new();
+    }
+    let now = hub::context().situation();
+    if ask.quiet_hours || now.quiet || now.busy || now.halted {
+        return Vec::new();
+    }
+    // The first-run guide keeps its row.
+    if pool.iter().any(|c| c.id.starts_with("guide-")) {
+        return Vec::new();
+    }
+    let boundary = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (ctx.seed, ask.chat.last()).hash(&mut h);
+        for skill in ask.skills {
+            (&skill.name, &skill.slash).hash(&mut h);
+        }
+        hub::dial(decide::Area::Chips).as_str().hash(&mut h);
+        h.finish()
+    };
+    if let Some(row) = kept.as_ref().filter(|row| row.boundary == boundary) {
+        let mut chips = row.chips.clone();
+        chips.retain(|c| hub::habit_stands(&c.id));
+        return chips;
+    }
+    if !nyx_core::chip_rank::row_shows(mem, pool, ctx) {
+        return Vec::new();
+    }
+    let skills = offerable(mem, ask, pool);
+    let chips = hub::habit_chips(&skills, now, HABIT_SCORE, ask.now_ms);
+    *kept = Some(RowHabits {
+        boundary,
+        chips: chips.clone(),
+    });
+    chips
+}
+
+/// The skills whose habit chip could stay on this row. The rest are left out
+/// before the habits are weighed: hidden for good, just asked for, or already
+/// there as a feature's offer or a chip the person pinned.
+fn offerable(mem: &ChipMemory, ask: &RowAsk<'_>, pool: &[QuickChip]) -> Vec<SkillMd> {
+    let said = ask
+        .chat
+        .iter()
+        .rev()
+        .find(|(role, _)| role == "user")
+        .map_or("", |(_, text)| text.as_str());
+    let mut taken = nyx_core::chip_rank::pinned_chips(pool, ask.now_ms);
+    taken.extend(ask.extra);
+    ask.skills
+        .iter()
+        .filter(|skill| {
+            let chip = habit::skill_chip(skill);
+            !nyx_core::chip_dismissed_for_good(mem, &chip)
+                && !nyx_core::echoes_source(&chip.label, said)
+                && !nyx_core::echoes_source(&chip.value, said)
+                && !taken.iter().any(|t| {
+                    t.value.eq_ignore_ascii_case(&chip.value)
+                        || t.label.eq_ignore_ascii_case(&chip.label)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The surface's candidates with `extra` in front, ready to rank.
+fn ready_pool(mem: &ChipMemory, ask: &RowAsk<'_>, extra: &[QuickChip]) -> Vec<QuickChip> {
+    let mut chips = pool(mem, ask, extra);
+    if ask.surface == CODE {
+        nyx_core::swap_in_code_starters(&mut chips, ask.chat.is_empty());
+        // The starters join after the pool dropped the hidden chips.
+        chips.retain(|c| {
+            !nyx_core::chip_snoozed(mem, c, ask.now_ms)
+                && !nyx_core::chip_dismissed_for_good(mem, c)
+        });
+    }
+    // Only the open chat's row leans; Home and the palette stay as ranked.
+    if ask.surface == COMPOSER {
+        lean(&mut chips, ask.lane);
+    }
+    chips
+}
+
+fn pool(mem: &ChipMemory, ask: &RowAsk<'_>, extra: &[QuickChip]) -> Vec<QuickChip> {
     let last_slash = mem.last_slash.clone().unwrap_or_default();
     let last_surface = mem.last_surface.clone().unwrap_or_default();
     nyx_core::build_quick_chips(ChipInput {
@@ -371,7 +520,9 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         memory: mem,
         dismissed: &[],
         reply_chips: ask.follow_ups,
-        last_failed: false,
+        last_failed: ask.last.failed,
+        last_truncated: ask.last.truncated,
+        last_tool_failed: ask.last.tool_failed,
         hour: ask.hour,
         now_ms: ask.now_ms,
         max: nyx_core::CHIP_HARD_MAX,
@@ -379,8 +530,8 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
         first_run: ask.first_run,
         last_slash: &last_slash,
         last_surface: &last_surface,
-        last_project: "",
-        skill_count: 0,
+        last_project: ask.last_project,
+        skill_count: ask.skill_count,
         session_mode: ask.mode,
         signals: ChipSignals {
             weekday: ask.weekday,
@@ -388,7 +539,8 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
             connector_tools_unreachable: nyx_agent::mcp::connected_service_names().is_empty(),
             ..ChipSignals::default()
         },
-        extra: ask.extra,
+        extra,
+        can_show: shows(ask.remote, &crate::capabilities::current()),
     })
 }
 
@@ -396,12 +548,16 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
 /// did. The lane only breaks near ties: an on-lane chip gains at most two
 /// thirds of a tenth of the top score, so a much stronger suggestion is never
 /// pushed down for being off-lane, and the ranker weighs the leaned score
-/// like any other, so the row it logs is the row that shows.
+/// like any other, so the row it logs is the row that shows. A chip that leads
+/// for how the last turn ended gains as much as any on-lane chip, so it stays
+/// first.
 pub fn lean(chips: &mut [QuickChip], lane: Lane) {
     let top = chips.iter().map(|c| c.score).fold(0.0_f32, f32::max);
     let step = (top * 0.1).max(f32::EPSILON) / 3.0;
     for c in chips.iter_mut() {
-        c.score += step * f32::from(2 - lane_rank(c, lane));
+        let leads = c.score == top && nyx_core::is_turn_outcome_chip(&c.id);
+        let rank = if leads { 0 } else { lane_rank(c, lane) };
+        c.score += step * f32::from(2 - rank);
     }
     chips.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
@@ -526,6 +682,9 @@ pub fn outcome(
     // The row was acted on: the next showing is a new one.
     held.shown.remove(&key);
     held.hidden.remove(&key);
+    if key == shown_key(COMPOSER, false) {
+        held.habits = None;
+    }
     // Saved under the lock: a tap and a row never write over each other.
     let _ = nyx_core::save_chip_memory(dir, &mem);
     drop(held);
@@ -658,6 +817,7 @@ mod tests {
                 key: "pack".into(),
                 summary: "Pack for the trip".into(),
                 status: "open".into(),
+                ..Default::default()
             }],
             &[],
             1_000,
@@ -768,6 +928,9 @@ mod tests {
                     chat,
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -776,6 +939,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 1_000,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -837,6 +1001,9 @@ mod tests {
                     chat,
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -845,6 +1012,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -895,6 +1063,9 @@ mod tests {
                     chat: &[],
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -903,6 +1074,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 2_000,
                     extra: &[],
+                    skills: &[],
                     lane: Lane::default(),
                     remote: false,
                 },
@@ -961,6 +1133,9 @@ mod tests {
                     chat: &[],
                     draft: "",
                     follow_ups: &[],
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -969,6 +1144,7 @@ mod tests {
                     quiet_hours: false,
                     now_ms: 2_000,
                     extra: &extra,
+                    skills: &[],
                     lane: Lane::default(),
                     remote,
                 },
@@ -1060,6 +1236,9 @@ mod tests {
                 chat: &[],
                 draft: "",
                 follow_ups: &[],
+                last: LastTurn::default(),
+                skill_count: 0,
+                last_project: "",
                 mode: "chat",
                 ai_ready: true,
                 first_run: false,
@@ -1068,6 +1247,7 @@ mod tests {
                 quiet_hours: false,
                 now_ms: 2_000,
                 extra: &extra,
+                skills: &[],
                 lane: Lane::default(),
                 remote: false,
             },
@@ -1124,6 +1304,8 @@ mod tests {
         );
         let go = wire(&chip("nav-1", "__nav:night", ChipKind::Nav), "chat").unwrap();
         assert_eq!((go.action, go.view), (Tap::Go, Some("automations")));
+        let lab = wire(&chip("reply-0", "__nav:printlab", ChipKind::Nav), "chat").unwrap();
+        assert_eq!((lab.action, lab.view), (Tap::Go, Some("print-lab")));
         // A page the shell doesn't have, a review chip, a one-tap and a
         // retired model chip never reach the page.
         assert_eq!(
@@ -1165,6 +1347,10 @@ mod tests {
             at: 2,
             mode: "plan".into(),
             saved_ms: 1,
+            last: LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            },
         };
         save_follow_ups(&dir, "shell-a", Some(ups.clone())).unwrap();
         assert_eq!(follow_ups(&dir, "shell-a", 2), Some(ups));
@@ -1254,6 +1440,9 @@ mod tests {
             chat: &[],
             draft: "",
             follow_ups: &[],
+            last: LastTurn::default(),
+            skill_count: 0,
+            last_project: "",
             mode: "chat",
             ai_ready: true,
             first_run: false,
@@ -1262,6 +1451,7 @@ mod tests {
             quiet_hours: false,
             now_ms,
             extra: &[],
+            skills: &[],
             lane: Lane::Coding,
             remote: false,
         };
@@ -1322,6 +1512,9 @@ mod tests {
             chat: &chat,
             draft: "",
             follow_ups: &follow,
+            last: LastTurn::default(),
+            skill_count: 0,
+            last_project: "",
             mode: "chat",
             ai_ready: true,
             first_run: false,
@@ -1330,6 +1523,7 @@ mod tests {
             quiet_hours: false,
             now_ms: 1_000,
             extra: &[],
+            skills: &[],
             lane: Lane::Coding,
             remote: false,
         };
@@ -1565,6 +1759,10 @@ mod tests {
                     chat: &chat,
                     draft: "",
                     follow_ups: &follow,
+                    last: LastTurn::default(),
+                    skill_count: 0,
+                    skills: &[],
+                    last_project: "",
                     mode: "chat",
                     ai_ready: true,
                     first_run: false,
@@ -1590,5 +1788,152 @@ mod tests {
         let home = order(HOME, Lane::Life);
         assert_eq!(home.len(), 2, "{home:?}");
         assert_eq!(order(HOME, Lane::Coding), home);
+    }
+
+    /// A row for a chat of `turns`, as the desktop or a browser asks for it.
+    fn row_for(
+        turns: &[(&str, &str)],
+        last: LastTurn,
+        follow_ups: &[QuickChip],
+        extra: &[QuickChip],
+        remote: bool,
+    ) -> Vec<Chip> {
+        let chat: Vec<_> = turns
+            .iter()
+            .map(|(role, text)| (role.to_string(), text.to_string()))
+            .collect();
+        let dir = temp_dir("row-for");
+        let shown = row(
+            &dir,
+            &Mutex::new(Rows::default()),
+            RowAsk {
+                surface: COMPOSER,
+                chat: &chat,
+                draft: "",
+                follow_ups,
+                last,
+                skill_count: 2,
+                last_project: "my-app",
+                mode: "chat",
+                ai_ready: true,
+                first_run: false,
+                hour: 10,
+                weekday: 2,
+                quiet_hours: false,
+                now_ms: 1_000,
+                extra,
+                skills: &[],
+                lane: Lane::default(),
+                remote,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        shown
+    }
+
+    #[test]
+    fn how_the_last_turn_ended_leads_the_row() {
+        let turns = [("user", "write the guide"), ("assistant", "Step one, then")];
+        let first = |last| row_for(&turns, last, &[], &[], false)[0].label.clone();
+        assert_eq!(
+            first(LastTurn {
+                failed: true,
+                ..LastTurn::default()
+            }),
+            "Root cause + fix"
+        );
+        assert_eq!(
+            first(LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            }),
+            "Continue"
+        );
+        let calm = row_for(&turns, LastTurn::default(), &[], &[], false);
+        assert!(
+            calm.iter()
+                .all(|c| c.id != "last-truncated" && c.id != "err-diagnose"),
+            "{calm:?}"
+        );
+    }
+
+    #[test]
+    fn the_lane_never_lifts_a_chip_over_the_cut_off_one() {
+        let turns = [
+            ("user", "implement the parser"),
+            ("assistant", "```\nfn parse() {\n    let error ="),
+        ];
+        let last = LastTurn {
+            truncated: true,
+            ..LastTurn::default()
+        };
+        let shown = row_for(&turns, last, &[], &[], false);
+        assert_eq!(shown[0].id, "last-truncated", "{shown:?}");
+    }
+
+    #[test]
+    fn chips_the_page_cannot_do_leave_no_gap_in_the_row() {
+        let top = |id: &str, value: &str, kind| QuickChip {
+            label: id.into(),
+            score: 200.0,
+            ..chip(id, value, kind)
+        };
+        let cabin_only = [
+            top("cabin-shell", "$ ls", ChipKind::Shell),
+            top("cabin-palette", "__nav:command", ChipKind::Nav),
+            top("cabin-ideas", "__nav:ideas", ChipKind::Nav),
+        ];
+        let turns = [("user", "hi there"), ("assistant", "Hello.")];
+        for turns in [&[][..], &turns[..]] {
+            let shown = row_for(turns, LastTurn::default(), &[], &cabin_only, false);
+            assert_eq!(shown.len(), 3, "{shown:?}");
+            assert!(shown.iter().all(|c| !c.id.starts_with("cabin-")));
+        }
+    }
+
+    #[test]
+    fn print_lab_shows_on_the_desktop_and_never_in_a_browser() {
+        let open = nyx_core::parse_chip_trailer("open|printlab|Open Print Lab");
+        let turns = [
+            ("user", "slice this part"),
+            ("assistant", "Ready to slice."),
+        ];
+        let has = |remote| {
+            row_for(&turns, LastTurn::default(), &open, &[], remote)
+                .iter()
+                .any(|c| c.view == Some("print-lab"))
+        };
+        assert!(has(false));
+        assert!(!has(true));
+    }
+
+    #[test]
+    fn the_phone_app_has_no_print_lab_chip() {
+        let open = &nyx_core::parse_chip_trailer("open|printlab|Open Print Lab")[0];
+        let on = |os| shows(false, &crate::capabilities::for_env(os, false))(open);
+        assert_eq!(
+            ["linux", "windows", "macos", "android", "ios"].map(on),
+            [true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_plain_reply_clears_what_an_earlier_try_saved() {
+        let dir = temp_dir("last-turn");
+        let last = LastTurn {
+            failed: true,
+            ..LastTurn::default()
+        };
+        let ups = |last| FollowUps {
+            at: 1,
+            last,
+            ..FollowUps::default()
+        };
+        keep_turn(&dir, "shell-a", ups(last));
+        assert_eq!(follow_ups(&dir, "shell-a", 1).map(|u| u.last), Some(last));
+        // The same message asked again, and it worked.
+        keep_turn(&dir, "shell-a", ups(LastTurn::default()));
+        assert_eq!(follow_ups(&dir, "shell-a", 1), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -45,6 +45,9 @@
 !define NYX_STARTUP_APPROVED "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 !define NYX_TASK_AUTOMATIONS "Nyx Agent automations"
 !define NYX_TASK_FLEET "Nyx Agent fleet"
+; Per-user Run entries used instead of elevated schtasks ONLOGON (same names).
+!define NYX_RUN_AUTOMATIONS "Nyx Agent automations"
+!define NYX_RUN_FLEET "Nyx Agent fleet"
 !define /ifndef WS_EX_LAYOUTRTL 0x00400000
 !define /ifndef BST_CHECKED 1
 
@@ -375,13 +378,18 @@ FunctionEnd
       RMDir /r "$DOCUMENTS\GrokHub"
     ${EndIf}
 
-    ; Start at login (current + legacy value names) and StartupApproved.
+    ; Start at login (current + legacy value names), fleet/automations Run
+    ; entries, and StartupApproved.
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_RUN_NAME}"
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_PREV_NAME}"
     DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${LOADOUT_OLD_NAME}"
+    DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${NYX_RUN_FLEET}"
+    DeleteRegValue HKCU "${LOADOUT_RUN_KEY}" "${NYX_RUN_AUTOMATIONS}"
     DeleteRegValue HKCU "${NYX_STARTUP_APPROVED}" "${LOADOUT_RUN_NAME}"
     DeleteRegValue HKCU "${NYX_STARTUP_APPROVED}" "${LOADOUT_PREV_NAME}"
     DeleteRegValue HKCU "${NYX_STARTUP_APPROVED}" "${LOADOUT_OLD_NAME}"
+    DeleteRegValue HKCU "${NYX_STARTUP_APPROVED}" "${NYX_RUN_FLEET}"
+    DeleteRegValue HKCU "${NYX_STARTUP_APPROVED}" "${NYX_RUN_AUTOMATIONS}"
 
     ; Installer manufacturer/product keys and leftover uninstall entries.
     DeleteRegKey SHCTX "${MANUPRODUCTKEY}"

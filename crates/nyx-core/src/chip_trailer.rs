@@ -25,7 +25,7 @@ talk, feelings or hanging out.
 kind|target|label
 </chips>
 kind is ask (target is the whole next message the person would send) or open (target \
-is one of: settings, imagine, history, workboard, pulse, skills, automations). label \
+is one of: settings, imagine, history, workboard, pulse, skills, automations, printlab). label \
 is 2 to 5 plain words. Each line is a different next step. Never restate your reply, \
 name only things already in this chat, never offer to send, delete, pay or buy, and \
 write nothing after the block.";
@@ -374,6 +374,14 @@ mod tests {
                 ("reply-1", "Explain why the build failed"),
             ]
         );
+    }
+
+    #[test]
+    fn print_lab_is_a_page_a_reply_can_open() {
+        let chips = parse_chip_trailer("open|printlab|Open Print Lab");
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].value, "__nav:printlab");
+        assert_eq!(chips[0].kind, ChipKind::Nav);
     }
 
     #[test]

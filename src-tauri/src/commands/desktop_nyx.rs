@@ -2,7 +2,7 @@
 
 use tauri::{AppHandle, Manager, State};
 
-use crate::{current, desktop_nyx, nyx, settings, ShellSettings, ShellState};
+use crate::{change_settings, current, desktop_nyx, nyx, ShellSettings, ShellState};
 
 /// Labs / dock: desktop companion state (switch, undock, wardrobe, effects).
 #[tauri::command]
@@ -35,17 +35,14 @@ pub(crate) fn desktop_nyx_talk(app: AppHandle, talk: Option<desktop_nyx::Talk>) 
     let _ = app.emit_to(desktop_nyx::LABEL, desktop_nyx::TALK_EVENT, talk);
 }
 
-/// Every desktop-companion write: save, store, apply the window when asked
+/// After every desktop-companion write is saved: apply the window when asked
 /// (`show_window` hides it while docked), then the tray and every page hear
 /// it, even when the window couldn't be applied.
 fn desktop_nyx_commit(
     app: &AppHandle,
-    state: &ShellState,
     next: ShellSettings,
     window: bool,
 ) -> Result<desktop_nyx::State, String> {
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     let shown = if window {
         desktop_nyx::show_window(app, &next).map(|()| {
             let _ = desktop_nyx::apply_behind(app, next.desktop_nyx_behind);
@@ -71,8 +68,8 @@ async fn desktop_nyx_write(
     change: impl FnOnce(ShellSettings) -> Result<ShellSettings, String>,
 ) -> Result<desktop_nyx::State, String> {
     let _one = DESKTOP_NYX_WRITES.lock().await;
-    let next = change(current(state))?;
-    desktop_nyx_commit(app, state, next, window)
+    let next = change_settings(state, change)?;
+    desktop_nyx_commit(app, next, window)
 }
 
 /// The desktop-companion writers are async: building her webview from a

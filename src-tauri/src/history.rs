@@ -254,6 +254,14 @@ pub fn list(config_dir: &Path) -> Vec<ChatRow> {
     marked(found).into_iter().map(|(row, _)| row).collect()
 }
 
+/// The project of the chat used last among `rows`, by name. Pins don't count.
+pub fn last_project(rows: Vec<ChatRow>) -> Option<String> {
+    rows.into_iter()
+        .filter(|row| row.project.is_some())
+        .max_by_key(|row| row.updated)
+        .and_then(|row| row.project)
+}
+
 /// Every chat as saved, newest activity first, pins left out of the order.
 pub fn all_saved(config_dir: &Path) -> Vec<SessionInfo> {
     let _config = ConfigGuard::set(config_dir);
@@ -297,6 +305,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             None
         }
     };
+    let mut last_user_ask = String::new();
     for row in nyx_agent::shown_rows(info) {
         match row {
             ShownRow::Thought(thought) => out.push(Line {
@@ -371,13 +380,19 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                         .then(|| (caption.to_string(), picture.to_string()))
                     },
                 );
+                let writing = nyx_core::user_requested_writing(&last_user_ask);
+                let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
                 let (text, picture) = match creative {
                     Some((caption, picture)) => (caption, Some(picture)),
                     None => (
-                        nyx_core::scrub_visible_assistant_text(
-                            &nyx_core::objectives::without_markers(
-                                &nyx_core::split_chip_trailer(&text).0,
+                        nyx_core::collapse_exact_repeat_with(
+                            &nyx_core::scrub_visible_assistant_text_for(
+                                &nyx_core::objectives::without_markers(
+                                    &nyx_core::split_chip_trailer(&text).0,
+                                ),
+                                writing,
                             ),
+                            keep,
                         ),
                         None,
                     ),
@@ -398,6 +413,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 if nyx_core::hide_from_transcript("user", &text) {
                     continue;
                 }
+                last_user_ask = text.clone();
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
                 // The automatic Print Lab snapshot is for the model; the person
                 // sees the message they sent.
@@ -1629,6 +1645,101 @@ mod tests {
         assert_eq!(crate::chips::follow_ups(&config, id, 2), None);
     }
 
+    /// A model whose every reply is cut at the output limit, or fails.
+    struct Broken {
+        cut: bool,
+    }
+
+    impl ModelClient for Broken {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            if !self.cut {
+                return Err(ClientError::Auth {
+                    status: 401,
+                    message: "bad key".into(),
+                });
+            }
+            Ok(TurnOutput {
+                text: "Step one, then".into(),
+                truncated: true,
+                truncate_reason: Some("max_output_tokens".into()),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_off_or_failed_is_saved_for_the_chats_row() {
+        use crate::chips::LastTurn;
+        let ended = |id: &str, client: Arc<dyn ModelClient + Send + Sync>| {
+            let (config, workspace) = (temp_dir("last-cfg"), temp_dir("last-ws"));
+            let route = Route {
+                client,
+                auth_kind: AuthKind::ApiKey,
+                workspace,
+                mode: PermMode::Auto,
+                desktop: false,
+                session: SessionMode::Chat,
+                voice: String::new(),
+                voice_session: None,
+                suggestions: true,
+                lead: false,
+            };
+            let session = Session::spawn_with(id, config.clone(), no_desktop);
+            let _ = session.prompt(
+                "write the backup drive setup guide",
+                Vec::new(),
+                route,
+                Box::new(|_| {}),
+            );
+            crate::chips::follow_ups(&config, id, 1)
+                .map(|ups| ups.last)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            ended("shell-last-cut", Arc::new(Broken { cut: true })),
+            LastTurn {
+                truncated: true,
+                ..LastTurn::default()
+            }
+        );
+        assert_eq!(
+            ended("shell-last-failed", Arc::new(Broken { cut: false })),
+            LastTurn {
+                failed: true,
+                ..LastTurn::default()
+            }
+        );
+        assert_eq!(
+            ended("shell-last-fine", Model::new("Plug it in.", false)),
+            LastTurn::default()
+        );
+    }
+
+    #[test]
+    fn the_last_project_is_the_newest_chats_and_a_pin_does_not_count() {
+        let chat = |updated, project: Option<&str>, pinned| ChatRow {
+            id: format!("shell-{updated}"),
+            title: String::new(),
+            created: 0,
+            updated,
+            pinned,
+            project: project.map(str::to_string),
+            main: false,
+        };
+        let rows = vec![
+            chat(1, Some("old-app"), true),
+            chat(3, None, false),
+            chat(2, Some("my-app"), false),
+        ];
+        assert_eq!(last_project(rows).as_deref(), Some("my-app"));
+        assert_eq!(last_project(Vec::new()), None);
+    }
+
     #[test]
     fn a_saved_chat_exports_as_markdown_and_never_over_an_older_file() {
         let (config, workspace) = (temp_dir("export-cfg"), temp_dir("export-ws"));
@@ -2783,6 +2894,93 @@ mod tests {
     }
 
     #[test]
+    fn compacted_chat_lines_keep_full_history_and_hide_artifacts() {
+        let (config, workspace) = (temp_dir("compact-hist-cfg"), temp_dir("compact-hist-ws"));
+        let id = "shell-compact-history";
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("On it.", false),
+            "fix the dock",
+        );
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("Done.", false),
+            "and the bar",
+        );
+        {
+            let _guard = ConfigGuard::set(&config);
+            let summary = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "This session is being continued from a previous conversation that ran out of context. \
+                     The summary below covers the earlier portion of the conversation.\n\n\
+                     <conversation_summary>\nFixed the dock and the bar.\n</conversation_summary>"
+                        .into(),
+                )],
+            };
+            let ledger = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "<harness_ledger>\nKept by the app from the tool calls themselves.\n\
+                     Files written:\n- /home/user/SPEC.md\n</harness_ledger>"
+                        .into(),
+                )],
+            };
+            let rules = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "<standing_rules>\nKeep it short.\n\
+                     <dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>"
+                        .into(),
+                )],
+            };
+            let roof_ask = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText("now the roof".into())],
+            };
+            let roof_reply = nyx_agent::InputItem::Message {
+                role: "assistant".into(),
+                content: vec![nyx_agent::ContentPart::InputText("Roof done.".into())],
+            };
+            nyx_agent::record_compacted_turn(
+                id,
+                "",
+                "grok-4.20",
+                &[summary, ledger, rules, roof_ask, roof_reply],
+                (2, 0),
+                &[],
+                &nyx_agent::Usage::default(),
+                "",
+            )
+            .expect("compaction");
+        }
+        let transcript = load(&config, id, LOAD_CAP).expect("load compacted");
+        let texts: Vec<&str> = transcript.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(texts.contains(&"fix the dock"), "{texts:?}");
+        assert!(texts.contains(&"On it."), "{texts:?}");
+        assert!(texts.contains(&"and the bar"), "{texts:?}");
+        assert!(texts.contains(&"Done."), "{texts:?}");
+        assert!(texts.contains(&"now the roof"), "{texts:?}");
+        assert!(texts.contains(&"Roof done."), "{texts:?}");
+        for artifact in [
+            "This session is being continued",
+            "<harness_ledger>",
+            "<standing_rules>",
+            "<conversation_summary>",
+            "<dangerous_actions>",
+        ] {
+            assert!(
+                texts.iter().all(|t| !t.contains(artifact)),
+                "artifact {artifact:?} in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reactions_remap_on_forget_clear_on_compaction_and_toggle_pin_is_concurrent_safe() {
         let (config, workspace) = (temp_dir("remap-pin-cfg"), temp_dir("remap-pin-ws"));
         let id = "shell-remap-drift";
@@ -2838,7 +3036,19 @@ mod tests {
             .expect("compaction");
         }
         let after_compact = load(&config, id, LOAD_CAP).expect("load after compact");
-        assert!(after_compact.lines[0].reactions.is_empty());
+        // Full history stays; pre-compaction reaction ids were cleared.
+        assert!(
+            after_compact
+                .lines
+                .iter()
+                .any(|line| line.text == "first answer"),
+            "{:?}",
+            after_compact.lines
+        );
+        assert!(after_compact
+            .lines
+            .iter()
+            .all(|line| line.reactions.is_empty()));
 
         // Concurrent toggle_pin across 8 chats loses zero pins.
         let mut chat_ids = Vec::new();

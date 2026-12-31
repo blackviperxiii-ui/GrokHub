@@ -3,7 +3,7 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::{memory, off_main, workspace, ShellState};
+use crate::{memory, off_main, off_main_in_turn, workspace, ShellState};
 
 #[tauri::command]
 pub(crate) async fn get_memory(state: State<'_, ShellState>) -> Result<memory::Notes, String> {
@@ -67,53 +67,59 @@ pub(crate) async fn search_memory(
 }
 
 #[tauri::command]
-pub(crate) fn edit_memory_row(
+pub(crate) async fn edit_memory_row(
     state: State<'_, ShellState>,
     id: String,
     text: String,
 ) -> Result<memory::Notes, String> {
-    memory::edit_row(&workspace(&state), &id, &text)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::edit_row(&work, &id, &text)).await?
 }
 
 #[tauri::command]
-pub(crate) fn forget_memory_row(
+pub(crate) async fn forget_memory_row(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<memory::Notes, String> {
-    memory::forget_row(&workspace(&state), &id)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::forget_row(&work, &id)).await?
 }
 
 #[tauri::command]
-pub(crate) fn undo_forget_memory_row(
+pub(crate) async fn undo_forget_memory_row(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<memory::Notes, String> {
-    memory::undo_forget_row(&workspace(&state), &id)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::undo_forget_row(&work, &id)).await?
 }
 
 #[tauri::command]
-pub(crate) fn approve_memory_row(
+pub(crate) async fn approve_memory_row(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<memory::Notes, String> {
-    memory::approve_row(&workspace(&state), &id)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::approve_row(&work, &id)).await?
 }
 
 #[tauri::command]
-pub(crate) fn set_memory_writes(
+pub(crate) async fn set_memory_writes(
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<memory::Notes, String> {
-    memory::set_writes(&workspace(&state), on)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::set_writes(&work, on)).await?
 }
 
 #[tauri::command]
-pub(crate) fn pause_memory_row(
+pub(crate) async fn pause_memory_row(
     state: State<'_, ShellState>,
     id: String,
     paused: bool,
 ) -> Result<memory::Notes, String> {
-    memory::pause_row(&workspace(&state), &id, paused)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::pause_row(&work, &id, paused)).await?
 }
 
 #[tauri::command]
@@ -132,12 +138,13 @@ pub(crate) async fn rollback_soul_memory() -> Result<memory::MemoryFiles, String
 }
 
 #[tauri::command]
-pub(crate) fn add_personal_fact(
+pub(crate) async fn add_personal_fact(
     state: State<'_, ShellState>,
     text: String,
     group: String,
 ) -> Result<memory::Notes, String> {
-    memory::add_fact(&workspace(&state), &text, &group)
+    let work = workspace(&state);
+    off_main_in_turn(move || memory::add_fact(&work, &text, &group)).await?
 }
 
 /// Saves the readable copy in Downloads on this computer. Desktop only.
@@ -216,31 +223,31 @@ pub(crate) async fn tidy_memory_ledger() -> Result<memory::MemoryFiles, String> 
 }
 
 #[tauri::command]
-pub(crate) fn apply_memory_raw_tidy() -> Result<memory::MemoryFiles, String> {
-    memory::apply_raw_tidy()
+pub(crate) async fn apply_memory_raw_tidy() -> Result<memory::MemoryFiles, String> {
+    off_main_in_turn(memory::apply_raw_tidy).await?
 }
 
 #[tauri::command]
-pub(crate) fn dismiss_memory_raw_tidy() -> Result<memory::MemoryFiles, String> {
-    memory::dismiss_raw_tidy()
+pub(crate) async fn dismiss_memory_raw_tidy() -> Result<memory::MemoryFiles, String> {
+    off_main_in_turn(memory::dismiss_raw_tidy).await?
 }
 
 #[tauri::command]
-pub(crate) fn get_memory_retention() -> memory::RetentionSetting {
-    memory::retention_setting()
+pub(crate) async fn get_memory_retention() -> Result<memory::RetentionSetting, String> {
+    off_main(memory::retention_setting).await
 }
 
 #[tauri::command]
-pub(crate) fn set_memory_retention(days: u32) -> Result<memory::RetentionSetting, String> {
-    memory::set_retention(days)
+pub(crate) async fn set_memory_retention(days: u32) -> Result<memory::RetentionSetting, String> {
+    off_main_in_turn(move || memory::set_retention(days)).await?
 }
 
 #[tauri::command]
-pub(crate) fn get_chat_archive() -> memory::ArchiveSetting {
-    memory::archive_setting()
+pub(crate) async fn get_chat_archive() -> Result<memory::ArchiveSetting, String> {
+    off_main(memory::archive_setting).await
 }
 
 #[tauri::command]
-pub(crate) fn set_chat_archive(days: u32) -> Result<memory::ArchiveSetting, String> {
-    memory::set_archive(days)
+pub(crate) async fn set_chat_archive(days: u32) -> Result<memory::ArchiveSetting, String> {
+    off_main_in_turn(move || memory::set_archive(days)).await?
 }

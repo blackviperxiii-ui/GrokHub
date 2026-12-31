@@ -364,7 +364,7 @@ fn live_reply_item(capped: Arc<live::Capped>, budget_ticks: i64) -> ItemResult {
     let mut stop = String::new();
     let _ = engine.prompt(LIVE_REPLY_PROMPT, None, &mut |ev| match ev {
         AcpEvent::Text(chunk) => reply.push_str(&chunk),
-        AcpEvent::Done { stop_reason } => stop = stop_reason,
+        AcpEvent::Done { stop_reason, .. } => stop = stop_reason,
         AcpEvent::Err(msg) if stop.is_empty() => stop = format!("error:{msg}"),
         _ => {}
     });
@@ -1527,10 +1527,12 @@ fn fixture_passes(dir: &Path) -> bool {
         cmd.arg(BUGFIX_TEST.0);
         cmd
     };
-    let Ok(output) = cmd.current_dir(dir).output() else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).contains("ok")
+    nyx_core::proc_util::output_within(
+        cmd.current_dir(dir),
+        std::time::Duration::from_secs(60),
+        64 * 1024,
+    )
+    .is_some_and(|stdout| stdout.contains("ok"))
 }
 
 fn write_mcp_config(cfg: &Path, server: &Path) -> Result<(), String> {

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type FormEvent,
@@ -9,12 +10,17 @@ import {
   sessionToggleTodo,
   steerTask,
   stopTask,
+  type PlanStateWire,
   type TodoWire,
+  type Xp,
 } from "../../api";
+import { isPlanSummaryState } from "./planVisibility";
 import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
 import { useModalFocus } from "../../ui";
+import { XpBar } from "../../xp";
 import { useRailSlot } from "../rail/RailContext";
+import { dedupeTodos, dismissPlan, publishManualToggle } from "./planStore";
 
 export type TodoSurface = "rail" | "pill" | "code" | "inline";
 
@@ -36,6 +42,12 @@ export interface TodoPlanProps {
   onComment?: (todo: TodoWire) => void;
   onCommentPlan?: () => void;
   onMarkDone?: () => void;
+  /** When set, completed/stopped plans render as a one-line summary until expanded. */
+  planState?: PlanStateWire;
+  summaryLabel?: string;
+  markDoneError?: string | null;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
 }
 
 /** A row's state when it is neither open nor done, in words. */
@@ -45,6 +57,19 @@ const STATE_TAGS: Record<string, string> = {
   failed: "Failed",
   cancelled: "Stopped",
 };
+
+function normalizeLabel(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Returns `how` only when it adds information distinct from the step title. */
+export function distinctHow(content: string, how?: string | null): string | null {
+  if (!how) return null;
+  const trimmed = how.trim();
+  if (!trimmed) return null;
+  if (normalizeLabel(trimmed) === normalizeLabel(content)) return null;
+  return trimmed;
+}
 
 /** Milestone label for a work-order plan row. */
 export function workOrderPhase(todo: TodoWire): string {
@@ -90,10 +115,11 @@ export function summarizeTodos(todos: readonly TodoWire[]): {
   total: number;
   allDone: boolean;
 } {
-  const work = isWorkPlan(todos);
+  const deduped = dedupeTodos(todos);
+  const work = isWorkPlan(deduped);
   const rows: Array<{ todo: TodoWire; index: number }> = [];
   let done = 0;
-  todos.forEach((todo, index) => {
+  deduped.forEach((todo, index) => {
     // Plain plans hide cancelled steps; work-order plans keep them as stopped.
     if (todo.status === "cancelled" && !work) return;
     if (todo.status === "completed") done += 1;
@@ -144,6 +170,7 @@ function TodoTaskDetail({
     close.current?.focus();
   }, []);
   const tag = todoStateTag(todo);
+  const how = distinctHow(todo.content, todo.how);
   return (
     <div className="fix-backdrop" onClick={onClose}>
       <div
@@ -167,9 +194,9 @@ function TodoTaskDetail({
           </button>
         </div>
         {tag && <p className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</p>}
-        {todo.how && (
+        {how && (
           <p>
-            <span className="side-strong">How</span> {todo.how}
+            <span className="side-strong">How</span> {how}
           </p>
         )}
         {todo.order && (
@@ -204,7 +231,7 @@ function TodoTaskDetail({
             )}
           </div>
         )}
-        {!todo.how && !todo.order && !(todo.findings?.length) && !todo.verification && (
+        {!how && !todo.order && !(todo.findings?.length) && !todo.verification && (
           <p className="todo-plan-how">No extra detail for this step yet.</p>
         )}
         {onComment && (
@@ -236,8 +263,16 @@ export function TodoPlan({
   onComment,
   onCommentPlan,
   onMarkDone,
+  planState,
+  summaryLabel,
+  markDoneError,
+  xp,
+  onOpenObjectives,
 }: TodoPlanProps) {
+  const idPrefix = useId();
+  const summary = planState && isPlanSummaryState(planState);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [steerOpen, setSteerOpen] = useState<string | null>(null);
@@ -281,6 +316,29 @@ export function TodoPlan({
 
   if (total === 0) return null;
 
+  if (summary && summaryLabel) {
+    return (
+      <ChatPlanSummary
+        label={summaryLabel}
+        expanded={summaryOpen}
+        onExpandedChange={setSummaryOpen}
+        todos={todos}
+        conversationId={conversationId}
+        surface={surface}
+        linked={linked}
+        onTodos={onTodos}
+        onAddToBoard={onAddToBoard}
+        onError={onError}
+        onComment={onComment}
+        onCommentPlan={onCommentPlan}
+        onMarkDone={onMarkDone}
+        markError={markDoneError}
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
+      />
+    );
+  }
+
   const handleToggle = (index: number, nextDone: boolean) => {
     if (onToggle) {
       void Promise.resolve(onToggle(index, nextDone)).catch((err) => onError?.(errorText(err)));
@@ -294,6 +352,7 @@ export function TodoPlan({
     void sessionToggleTodo(chat, index, nextDone).then(
       (next) => {
         if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          publishManualToggle(chat, next);
           onTodos?.(next);
         }
       },
@@ -369,6 +428,11 @@ export function TodoPlan({
       <div className="todo-plan-head">
         <span className="side-strong">{title}</span>
         <TodoProgress done={done} total={total} label={`${title} progress`} />
+        {collapsed && onOpenObjectives && (
+          <button type="button" className="quiet" onClick={onOpenObjectives}>
+            Open Objectives
+          </button>
+        )}
         {defaultCollapsed && (
           <button
             type="button"
@@ -504,6 +568,8 @@ export function TodoPlan({
                 </li>
               );
             }
+            const plainHow = distinctHow(todo.content, todo.how);
+            const titleId = `${idPrefix}-todo-${index}`;
             return (
               <li
                 key={key}
@@ -513,21 +579,24 @@ export function TodoPlan({
                   <input
                     type="checkbox"
                     checked={checked}
-                    aria-label={todo.content}
+                    aria-labelledby={titleId}
                     onChange={() => handleToggle(index, !checked)}
                   />
                   <button
                     type="button"
                     className="todo-plan-open"
+                    aria-labelledby={tag ? `${titleId} ${titleId}-state` : titleId}
                     onClick={() => openDetail(key)}
                   >
-                    <span className="todo-plan-text">{todo.content}</span>
+                    <span id={titleId} className="todo-plan-text">{todo.content}</span>
                     {tag && (
-                      <span className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</span>
+                      <span id={`${titleId}-state`} className={`todo-plan-state todo-plan-state--${todo.status}`}>
+                        {tag}
+                      </span>
                     )}
                   </button>
                 </div>
-                {!compact && !omitFiller && todo.how && <span className="todo-plan-how">{todo.how}</span>}
+                {!compact && !omitFiller && plainHow && <span className="todo-plan-how">{plainHow}</span>}
               </li>
             );
           })}
@@ -540,11 +609,20 @@ export function TodoPlan({
         </p>
       )}
 
-      {!collapsed && onAddToBoard && (
+      {!collapsed && xp && !compact && !omitFiller && <XpBar xp={xp} />}
+
+      {!collapsed && (onAddToBoard || onOpenObjectives) && (
         <div className="todo-plan-actions">
-          <button type="button" className="quiet" onClick={() => void onAddToBoard()}>
-            {linked ? "On board ✓" : "Add to board"}
-          </button>
+          {onAddToBoard && (
+            <button type="button" className="quiet" onClick={() => void onAddToBoard()}>
+              {linked ? "On board ✓" : "Add to board"}
+            </button>
+          )}
+          {onOpenObjectives && (
+            <button type="button" className="quiet" onClick={onOpenObjectives}>
+              Open Objectives
+            </button>
+          )}
         </div>
       )}
 
@@ -574,6 +652,93 @@ const RAIL_PLAN_MAX = 200;
 const RAIL_COMPACT_BELOW = 120;
 const RAIL_EXPAND_ABOVE = 168;
 
+/** Collapsed done/stopped line with optional full steps and Mark done. */
+export function ChatPlanSummary({
+  label,
+  expanded,
+  onExpandedChange,
+  todos,
+  conversationId,
+  surface,
+  linked = false,
+  onTodos,
+  onAddToBoard,
+  onError,
+  onComment,
+  onCommentPlan,
+  onMarkDone,
+  markError,
+  xp,
+  onOpenObjectives,
+}: {
+  label: string;
+  expanded: boolean;
+  onExpandedChange: (open: boolean) => void;
+  todos: readonly TodoWire[];
+  conversationId?: string;
+  surface: TodoSurface;
+  linked?: boolean;
+  onTodos?: (next: TodoWire[]) => void;
+  onAddToBoard?: () => void | Promise<void>;
+  onError?: (message: string) => void;
+  onComment?: (todo: TodoWire) => void;
+  onCommentPlan?: () => void;
+  onMarkDone?: () => void;
+  markError?: string | null;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
+}) {
+  return (
+    <div
+      className={`todo-plan-summary todo-plan-summary--${surface}`}
+      data-testid="todo-plan-summary"
+    >
+      <div className="todo-plan-summary-head">
+        <button
+          type="button"
+          className="quiet todo-plan-summary-toggle"
+          aria-expanded={expanded}
+          onClick={() => onExpandedChange(!expanded)}
+        >
+          {label}
+        </button>
+        {!expanded && onOpenObjectives && (
+          <button type="button" className="quiet" onClick={onOpenObjectives}>
+            Open Objectives
+          </button>
+        )}
+        {!expanded && onMarkDone && (
+          <button type="button" className="quiet" onClick={onMarkDone}>
+            Mark done
+          </button>
+        )}
+      </div>
+      {markError && (
+        <p className="note" role="alert">
+          {markError}
+        </p>
+      )}
+      {expanded && (
+        <TodoPlan
+          todos={todos}
+          conversationId={conversationId}
+          surface={surface === "rail" ? "inline" : surface}
+          defaultCollapsed={false}
+          linked={linked}
+          onTodos={onTodos}
+          onAddToBoard={onAddToBoard}
+          onError={onError}
+          onComment={onComment}
+          onCommentPlan={onCommentPlan}
+          onMarkDone={onMarkDone}
+          xp={xp}
+          onOpenObjectives={onOpenObjectives}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Chat right-rail host for `TodoPlan`. A completed plan stays until the user
  * marks it done. */
 export function RailTodoPlan({
@@ -585,6 +750,11 @@ export function RailTodoPlan({
   onError,
   onComment,
   onCommentPlan,
+  onMarkDone,
+  planState,
+  summaryLabel,
+  xp,
+  onOpenObjectives,
 }: {
   todos: readonly TodoWire[];
   conversationId: string;
@@ -594,13 +764,18 @@ export function RailTodoPlan({
   onError?: (message: string) => void;
   onComment?: (todo: TodoWire) => void;
   onCommentPlan?: () => void;
+  onMarkDone?: () => void;
+  planState?: PlanStateWire;
+  summaryLabel?: string;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
 }) {
   const { total, allDone } = summarizeTodos(todos);
   const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(true);
   const [prevHeight, setPrevHeight] = useState<number | null>(null);
-  const dismissed = dismissedId === planId && allDone;
+  const dismissed = dismissedId === planId && allDone && !onMarkDone;
 
   const slot = useRailSlot({
     id: "todos",
@@ -641,7 +816,17 @@ export function RailTodoPlan({
         onError={onError}
         onComment={onComment}
         onCommentPlan={onCommentPlan}
-        onMarkDone={() => setDismissedId(planId)}
+        onMarkDone={
+          onMarkDone ??
+          (() => {
+            dismissPlan(conversationId, planId);
+            setDismissedId(planId);
+          })
+        }
+        planState={planState}
+        summaryLabel={summaryLabel}
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
       />
     </section>
   );

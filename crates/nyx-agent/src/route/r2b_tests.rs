@@ -391,7 +391,7 @@ fn expensive_models_route_directly_without_a_grant_or_ask_card() {
         model: "grok-heavy",
         episode,
         session: "s",
-        text: "hi",
+        text: "fix the bug in src/queue.rs",
         needs_tools: true,
         ..RouteCall::default()
     };
@@ -428,7 +428,7 @@ fn high_weekly_spend_and_legacy_config_never_block_chat_or_background() {
         model: "grok-4.3",
         episode: "ep-b",
         session: "s",
-        text: "hi",
+        text: "fix the bug in src/queue.rs",
         ..RouteCall::default()
     };
     let spent = |usd: f64| RouteDone {
@@ -469,7 +469,7 @@ fn the_route_record_after_a_prefix_break_says_where_and_why() {
         model: "grok-4.3",
         episode: &conv,
         session: &conv,
-        text: "hi",
+        text: "fix the bug in src/queue.rs",
         ..RouteCall::default()
     };
     let ok = RouteDone {

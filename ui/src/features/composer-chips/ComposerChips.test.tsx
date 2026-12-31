@@ -3,7 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QuickChips, type StripChip } from "../../Chips";
+import stylesCss from "../../styles.css?raw";
+import homeCss from "../home-center/HomeCommandCenter.css?raw";
 import type { ChipTap } from "./chipKeys";
+import chipCss from "./composer-chips.css?raw";
 
 /** jsdom has no layout, so these stand in for the browser's widths: 8px a
  * letter, a 40px frame and ×, and labels that stop at 16rem. */
@@ -198,6 +201,17 @@ describe("quick chips in the composer", () => {
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
     expect(inline()).toEqual(["a"]);
     expect(screen.getByLabelText("Message")).toHaveFocus();
+  });
+
+  it("keeps 2px red :focus-visible rings on quick chips and Home pills", () => {
+    const styles = stylesCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const home = homeCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const chips = chipCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(styles).toMatch(/\.quick-chip-item:has\(:focus-visible\)\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(home).toMatch(/\.home-pill-btn:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(home).not.toMatch(/\.home-pill-btn:focus-visible\s*\{[^}]*outline:\s*none/);
+    expect(home).toMatch(/\.home-quick-chip:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--red\)/);
+    expect(chips).toMatch(/\.composer-chip-list \.quick-chip-item:has\(:focus-visible\)\s*\{[^}]*outline-offset:\s*-2px/);
   });
 
   it("Delete on a chip in the list hides it, closes the list and goes back to the box", async () => {

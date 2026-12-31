@@ -2,12 +2,14 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import { printLabFilament } from "./ledgerApi";
 import * as sessionApi from "./sessionApi";
 import type { SettingState, SlicerSession } from "./sessionApi";
 import * as sliceApi from "./sliceApi";
 import { SliceForm } from "./SliceForm";
 
 vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabFleet: vi.fn(), printLabTelemetry: vi.fn() }));
+vi.mock("./ledgerApi", () => ({ printLabFilament: vi.fn() }));
 vi.mock("./sliceApi", () => ({ slicerCatalog: vi.fn(), slicerOptions: vi.fn() }));
 vi.mock("./sessionApi", async (original) => ({
   ...(await original<typeof sessionApi>()),
@@ -33,6 +35,7 @@ function next(change: Partial<SlicerSession>): SlicerSession {
 const AI_INFILL = setting("infill", "Infill", 10, { source: "ai", why: "Less infill prints faster.", preset: 15 });
 
 beforeEach(() => {
+  vi.mocked(printLabFilament).mockResolvedValue({ spools: [], resins: [] });
   live = { revision: 1, machine: MACHINE, filaments: [], settings: [setting("walls", "Walls", 2), setting("infill", "Infill", 15)], warnings: [] };
   vi.mocked(api.printLabModels).mockResolvedValue([{ name: "part.stl", format: "stl" }]);
   vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [{ name: "Box", link: "", lan: true, k2Plus: false }] });
@@ -84,7 +87,7 @@ describe("the setup shared with Print Lab Chat", () => {
     expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
     const list = screen.getByRole("region", { name: "Changed settings" });
     expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "Infill 10 Less infill prints faster.Undo", "Ironing top The lid shows.Undo", "Supports off Nothing hangs.Undo",
+      "Infill 15 → 10 Less infill prints faster.PinUndo", "Ironing top The lid shows.PinUndo", "Supports off Nothing hangs.PinUndo",
     ]);
     await user.click(slice);
     expect(onSlice.mock.calls[0][0]).toMatchObject({ overrides: { infill: 10, ironing: "top", supports: false } });
@@ -111,6 +114,42 @@ describe("the setup shared with Print Lab Chat", () => {
     expect(onSlice.mock.calls[0][0].overrides).toEqual({ walls: 6, infill: 10 });
   });
 
+  it("passes the same spool identity to the session and slice without copying its PA", async () => {
+    vi.mocked(printLabFilament).mockResolvedValue({ resins: [], spools: [{
+      id: "red", name: "Red PLA", material: "PLA", printer: "Box", vendor: "", color: "#ff0000",
+      grams: 500, capacity: null, slot: null, tag: { kind: "byHand" },
+    }] });
+    const user = userEvent.setup();
+    const { slice, onSlice } = await open();
+    await user.selectOptions(screen.getByLabelText("Calibration spool"), "red");
+    await waitFor(() => expect(sessionApi.sessionSync).toHaveBeenLastCalledWith(expect.objectContaining({
+      printer: "Box", filaments: [expect.objectContaining({ spoolId: "red", pressureAdvance: null })],
+    })));
+    await waitFor(() => expect(slice).toBeEnabled());
+    await user.click(slice);
+    expect(onSlice.mock.calls[0][0]).toMatchObject({
+      printer: "Box", filaments: [{ name: PLA, spoolId: "red", pressureAdvance: null }],
+    });
+  });
+
+  it("shows measurements and keeps skipped pins actionable", async () => {
+    const user = userEvent.setup();
+    await open();
+    act(() => announce(next({
+      settings: [AI_INFILL, setting("walls", "Walls", 2)],
+      recall: { notes: ["Measured flow ratio 0.98"], measuredPa: false, skipped: ["Measured size outside range"] },
+      invalidPins: { walls: "Walls pin skipped." },
+    })));
+    expect(screen.getByText("Measured flow ratio 0.98")).toBeVisible();
+    expect(screen.queryByText(/AI (PA|flow) .*ran/i)).toBeNull();
+    await user.click(screen.getByText(/Skipped settings/));
+    expect(screen.getByText("Measured size outside range")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Pin Infill" }));
+    expect(sessionApi.sessionEdit).toHaveBeenCalledWith({ infill: 10 }, "infill");
+    await user.click(screen.getByRole("button", { name: "Unpin Walls" }));
+    expect(sessionApi.sessionEdit).toHaveBeenCalledWith({ walls: null }, "walls");
+  });
+
   it("leaves a half-typed number alone", async () => {
     const user = userEvent.setup();
     await open();
@@ -134,6 +173,19 @@ describe("the setup shared with Print Lab Chat", () => {
     await user.click(screen.getByRole("button", { name: "Set the chamber to 35 °C" }));
     expect(sessionApi.sessionFix).toHaveBeenCalledWith("chamberTemp");
     await waitFor(() => expect(screen.queryByText("A 50 °C chamber is too warm for PLA.")).not.toBeInTheDocument());
+  });
+
+  it("shows the first-layer gap warning inline, with no dialog", async () => {
+    await open();
+    const warning: sessionApi.SafetyFinding = {
+      rule: "layer1Gaps", severity: "warn", settings: ["elephantFoot"],
+      message: "The smallest first-layer gap is 0.2 mm. The first-layer line width is 0.5 mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it.",
+      fix: { label: "Set elephant-foot compensation to 0.2 mm", settings: { elephantFoot: 0.2 } },
+    };
+    act(() => announce(next({ warnings: [warning] })));
+    expect(screen.getByText(warning.message)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Set elephant-foot compensation to 0.2 mm" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("routes TPU to the side spool and tells what a picked slot holds", async () => {

@@ -118,7 +118,6 @@ pub struct SliceRequest {
     /// `0` slices all plates; `1..` slices a single plate.
     pub plate: u32,
     pub arrange: Option<bool>,
-    pub orient: Option<bool>,
     pub allow_rotations: Option<bool>,
     pub convert_unit: bool,
     /// Fail on a slicing warning that is otherwise only logged. 2.5 and newer.
@@ -139,7 +138,6 @@ impl Default for SliceRequest {
             custom_gcodes: None,
             plate: 0,
             arrange: None,
-            orient: None,
             allow_rotations: None,
             convert_unit: false,
             strict: false,
@@ -285,9 +283,6 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
     if let Some(arrange) = req.arrange {
         args.push(OsString::from(format!("--arrange={}", u8::from(arrange))));
     }
-    if let Some(orient) = req.orient {
-        args.push(OsString::from(format!("--orient={}", u8::from(orient))));
-    }
     if req.convert_unit {
         args.push(OsString::from("--convert-unit"));
     }
@@ -421,7 +416,6 @@ pub fn export_stls(
 #[serde(rename_all = "kebab-case")]
 pub enum PlateOperation {
     Save,
-    Orient,
     Arrange,
     ConvertUnit,
 }
@@ -430,13 +424,12 @@ fn preparation_request(req: &SliceRequest, operation: PlateOperation) -> SliceRe
     SliceRequest {
         strict: false,
         arrange: Some(operation == PlateOperation::Arrange),
-        orient: Some(operation == PlateOperation::Orient),
         convert_unit: operation == PlateOperation::ConvertUnit,
         ..req.clone()
     }
 }
 
-/// Arguments that orient, arrange or convert a model and export it as 3MF.
+/// Arguments that arrange or convert a model and export it as 3MF.
 pub fn build_prepare_args(
     req: &SliceRequest,
     operation: PlateOperation,

@@ -79,7 +79,7 @@ fn place_of(session: &str) -> (Option<String>, Option<String>) {
     )
 }
 
-const ASK: &str = "what is a monad?";
+const ASK: &str = "solve for x: 3x + 7 = 22";
 
 #[test]
 fn a_plain_ask_goes_to_a_free_model_before_a_frontier_subscription() {
@@ -138,7 +138,7 @@ fn a_hard_ask_and_a_retry_go_straight_to_the_paid_model() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _routing = Retain::on();
     let grok = Paid::default();
-    let hard = "should I sell my stocks to pay off the mortgage?";
+    let hard = "Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool";
     assert_eq!(turn(&grok, "cost-hard", hard).out.unwrap().text, "paid");
     assert_eq!(
         place_of("cost-hard"),
@@ -267,6 +267,47 @@ fn off_means_no_free_request_and_a_picked_free_model_stays_free() {
 }
 
 #[test]
+fn with_free_models_off_a_cold_local_model_goes_before_the_paid_one() {
+    let (dir, wire) = auto("off-local");
+    with_local(&dir);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    let _plan = PlanForTests::set(plan(HardwareTier::Tier2));
+    let _on = local::ForceOn::with(Some(Arc::new(Cold)));
+    cost_aware::set_enabled(&dir, false).unwrap();
+    let decide = |session: &str, text: &str| {
+        let call = live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            episode: session,
+            session,
+            turn_id: Some(1),
+            text,
+            ctx_tokens: 3_000,
+            providers: true,
+            ..live::RouteCall::default()
+        };
+        live::decide(&dir, &call, nyx_core::now_ms())
+    };
+    let plain = decide("cost-off-local", ASK);
+    assert!(plain.on_device(), "{:?}", plain.route);
+    let placed = plain.placed.unwrap();
+    assert_eq!(placed.lane, Lane::Local);
+    assert_eq!(placed.reason, Some(Reason::LocalWarm));
+    // The switch doesn't keep a high-stakes ask here either.
+    let hard = decide(
+        "cost-off-local-hard",
+        "should I sell my stocks to pay off the mortgage?",
+    );
+    assert_eq!(hard.route.model, "grok-4.7");
+    let placed = hard.placed.unwrap();
+    assert_eq!(placed.lane, Lane::Frontier);
+    assert_eq!(placed.reason, Some(Reason::FrontierHard));
+    assert_eq!(wire.asked().len(), 0);
+}
+
+#[test]
 fn a_person_without_a_paid_model_never_sends_a_paid_request() {
     let (dir, wire) = auto("unpaid");
     // OpenRouter lists paid models too, for an account without credit.
@@ -284,7 +325,7 @@ fn a_person_without_a_paid_model_never_sends_a_paid_request() {
     let hard = turn(
         &nobody,
         "cost-unpaid",
-        "should I sell my stocks for the mortgage?",
+        "Refactor the payment service and the ledger across every crate in the repo",
     );
     assert_eq!(hard.out.unwrap().text, "hello for free");
     assert_eq!(
@@ -351,6 +392,41 @@ impl local::LocalRuntime for Broken {
     }
 }
 
+/// This computer's engine, installed and not loaded yet.
+struct Cold;
+
+impl local::LocalRuntime for Cold {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.1 }))
+    }
+    fn warmed(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_local_engine_that_fails_on_casual_chat_does_not_leave() {
+    let (dir, wire) = auto("local-casual");
+    with_local(&dir);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let _plan = PlanForTests::set(plan(HardwareTier::Tier2));
+    let _on = local::ForceOn::with(Some(Arc::new(Broken(tries.clone()))));
+    let grok = Paid::default();
+    let t = turn(&grok, "cost-local-casual", "hi");
+    assert!(t.out.is_err(), "{:?}", t.out);
+    assert!(tries.load(Ordering::SeqCst) >= 1, "local went first");
+    assert_eq!(grok.calls(), 0);
+    assert_eq!(wire.asked().len(), 0);
+}
+
 #[test]
 fn a_local_engine_that_fails_hands_over_to_free_then_paid() {
     for (label, free_up, text, place, code) in [
@@ -375,7 +451,7 @@ fn a_local_engine_that_fails_hands_over_to_free_then_paid() {
         }
         let grok = Paid::default();
         let session = format!("cost-local-{label}");
-        let t = turn(&grok, &session, "hi");
+        let t = turn(&grok, &session, ASK);
         assert_eq!(t.out.unwrap().text, text, "{label}");
         assert!(
             tries.load(Ordering::SeqCst) >= 1,
@@ -431,7 +507,8 @@ fn run_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = crate::run::run_loop(&input, &mut history, ask, None, &mut |_| {});
     (out.stop, history)
@@ -456,7 +533,7 @@ fn a_finished_tool_call_is_not_run_again_after_the_free_model_drops_out() {
         (200, body.to_string())
     });
     let grok = Paid::default();
-    let ask = "rename helper to parse_line";
+    let ask = "rename helper in src/lib.rs";
     let (stop, history) = run_turn(&grok, &dir, "cost-resume", ask);
     assert_eq!(stop, crate::run::StopReason::EndTurn);
     assert_eq!(grok.calls(), 1);
@@ -485,7 +562,7 @@ fn two_bad_tool_calls_on_a_free_model_finish_the_turn_on_the_paid_one() {
         (200, body.to_string())
     });
     let grok = Paid::default();
-    let ask = "rename helper to parse_line";
+    let ask = "rename helper in src/lib.rs";
     let (stop, history) = run_turn(&grok, &dir, "cost-strikes", ask);
     assert_eq!(stop, crate::run::StopReason::EndTurn);
     assert_eq!(
@@ -513,7 +590,7 @@ fn two_bad_tool_calls_on_a_free_model_finish_the_turn_on_the_paid_one() {
         "{}",
         notes[0]
     );
-    assert!(notes[0].contains("The ask: rename helper to parse_line"));
+    assert!(notes[0].contains("The ask: rename helper in src/lib.rs"));
 }
 
 #[test]
@@ -553,7 +630,7 @@ fn a_turn_logs_its_lane_what_it_saved_and_nothing_that_was_said() {
     assert_eq!(moved.estimated_frontier_tokens_saved, 0);
     assert!(!moved.auto_escalated, "an outage isn't a weak model");
     let raw = std::fs::read(&file).unwrap();
-    assert!(!String::from_utf8_lossy(&raw).contains("monad"));
+    assert!(!String::from_utf8_lossy(&raw).contains("3x + 7"));
 }
 
 /// The same day of chats with the switch on and off. Run with `--nocapture`
@@ -561,16 +638,16 @@ fn a_turn_logs_its_lane_what_it_saved_and_nothing_that_was_said() {
 #[test]
 fn a_day_of_chats_uses_fewer_frontier_tokens_with_the_switch_on() {
     let asks = [
-        "what is a monad?",
-        "summarize the plot of Hamlet in three lines",
-        "explain how a heat pump works",
-        "translate 'good morning, how are you' to French and Spanish",
-        "write a short thank-you note to a neighbor",
-        "compare tabs and spaces for indentation",
-        "should I sell my stocks to pay off the mortgage?",
-        "delete all files in the old backups folder",
-        "what are three good names for a cat?",
-        "rewrite this to be friendlier: send the report today",
+        "solve for x: 3x + 7 = 22",
+        "prove that the square root of 2 is irrational",
+        "compute the eigenvalues of [[2, 1], [1, 2]]",
+        "refactor the parser in src/lex.rs",
+        "rename helper in src/lib.rs",
+        "integrate x squared from 0 to 1",
+        "Refactor the payment service and the ledger across every crate in the repo",
+        "solve the linear system 2x + y = 5 and x - y = 1",
+        "review the pull request that changes the auth middleware",
+        "migrate the database schema without downtime across every crate in the repo",
     ];
     let day = |on: bool| {
         let (dir, wire) = auto(if on { "day-on" } else { "day-off" });
@@ -627,6 +704,7 @@ fn choosing_a_lane_takes_far_less_than_five_milliseconds() {
             free: best.map(|(_, bar)| cost_aware::Free { bar, quota }),
             free_on: true,
             paid: true,
+            casual: false,
         });
         assert_eq!(
             std::hint::black_box(choice).and_then(|c| c.reason),
@@ -757,6 +835,8 @@ fn private_text_anywhere_in_a_chat_never_reaches_a_model_that_trains() {
         }
         let grok = Paid::default();
         let t = try_turn(&grok, &format!("cost-private-{label}"), input);
+        // With no local model, private chat still answers online and never
+        // uses a model that trains.
         assert_eq!(t.out.unwrap().text, "paid", "{label}");
         assert_eq!(wire.asked().len(), 0, "{label}: {:?}", wire.asked());
         // The same models take a chat with nothing private in it.
@@ -775,7 +855,9 @@ fn backups_named_beside_a_private_ask_do_not_train_on_it_either() {
         if select_free {
             select(&dir, Selection::Free).unwrap();
         }
-        let input = vec![said("draft a reply to user@example.com")];
+        let input = vec![said(
+            "solve the recurrence T(n) = 2T(n/2) + n for user@example.com",
+        )];
         let t = try_turn(&Paid::default(), "cost-private-backups", input);
         assert_eq!(t.out.unwrap().text, "hello for free");
         for body in wire.sent() {
@@ -846,7 +928,7 @@ fn a_failed_local_engine_is_not_asked_again_after_free_and_paid_fail() {
             wire.answers(|_| error(503));
         }
         let down = Down(AtomicUsize::new(0));
-        let t = try_turn(&down, &format!("cost-once-{label}"), vec![said("hi")]);
+        let t = try_turn(&down, &format!("cost-once-{label}"), vec![said(ASK)]);
         assert_eq!(t.out.is_ok(), up, "{label}");
         tries.load(Ordering::SeqCst)
     };

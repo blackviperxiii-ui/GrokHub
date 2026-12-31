@@ -318,7 +318,7 @@ fn a_turn_starts_on_the_first_free_model_and_names_the_next_ones() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _routing = Retain::on();
     let grok = Grok::default();
-    let out = say(&grok, "first-1", "what is a monad?").unwrap();
+    let out = say(&grok, "first-1", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(out.text, "hello for free");
     let sent = wire.sent();
     assert_eq!(sent.len(), 1);
@@ -348,7 +348,7 @@ fn a_model_that_is_gone_or_down_hands_the_same_turn_to_the_next_free_one() {
             }
         });
         let grok = Grok::default();
-        let out = say(&grok, &format!("next-{status}"), "what is a monad?");
+        let out = say(&grok, &format!("next-{status}"), "solve for x: 3x + 7 = 22");
         assert_eq!(out.unwrap().text, "hello for free", "{status}");
         let asked = wire.asked();
         assert_eq!(asked.len(), 2, "{status}: {asked:?}");
@@ -360,7 +360,12 @@ fn a_model_that_is_gone_or_down_hands_the_same_turn_to_the_next_free_one() {
         all_free(&wire.sent());
         assert_eq!(grok.0.load(Ordering::SeqCst), 0);
         // The next turn doesn't start on the one that just failed.
-        say(&grok, &format!("after-{status}"), "and a functor?").unwrap();
+        say(
+            &grok,
+            &format!("after-{status}"),
+            "solve for x: 3x + 7 = 22",
+        )
+        .unwrap();
         assert_eq!(wire.asked()[2], expect);
     }
 }
@@ -372,7 +377,7 @@ fn every_free_model_down_is_asked_once_and_nothing_is_paid() {
     let _routing = Retain::on();
     wire.answers(|_| error(404));
     let grok = Grok::default();
-    let out = say(&grok, "all-down", "what is a monad?");
+    let out = say(&grok, "all-down", "solve for x: 3x + 7 = 22");
     assert!(out.is_err(), "{out:?}");
     assert_eq!(
         wire.asked(),
@@ -394,7 +399,14 @@ fn busy_providers_cost_the_step_two_more_requests_at_most() {
     let thought = InputItem::provider_reasoning(&details, GLM).unwrap();
     let out = live::stream_routed(
         &grok,
-        &request("all-busy", vec![said("2+2?"), thought, said("sure?")]),
+        &request(
+            "all-busy",
+            vec![
+                said("solve for x: 3x + 7 = 22"),
+                thought,
+                said("solve for y: 2y - 4 = 10"),
+            ],
+        ),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
@@ -409,7 +421,7 @@ fn busy_providers_cost_the_step_two_more_requests_at_most() {
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);
     // All of those rest. The next turn starts on the one not asked yet.
     wire.answers(|b| ok(b["model"].as_str().unwrap()));
-    say(&grok, "all-busy-2", "and now?").unwrap();
+    say(&grok, "all-busy-2", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.asked()[3], ROUTER);
 }
 
@@ -431,7 +443,7 @@ fn openrouters_own_limit_keeps_the_free_model_and_asks_it_again() {
         (429, json!({ "error": error }).to_string())
     });
     let grok = Grok::default();
-    let out = say(&grok, "platform", "what is a monad?").unwrap();
+    let out = say(&grok, "platform", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(out.text, "hello for free");
     assert_eq!(wire.asked(), [GLM, GLM]);
     assert!(clock::now() >= start + 9_250, "it waited for the reset");
@@ -453,13 +465,13 @@ fn the_accounts_own_limit_or_a_402_ends_the_turn_without_a_paid_request() {
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         wire.answers(move |_| (status, body.into()));
         let grok = Grok::default();
-        let out = say(&grok, label, "what is a monad?");
+        let out = say(&grok, label, "solve for x: 3x + 7 = 22");
         assert!(out.is_err(), "{label}: {out:?}");
         assert_eq!(wire.asked().len(), 1, "{label}: {:?}", wire.asked());
         all_free(&wire.sent());
         assert_eq!(grok.0.load(Ordering::SeqCst), 0);
         // Nor does the next turn try again, on anything.
-        assert!(say(&grok, &format!("{label}-2"), "still there?").is_err());
+        assert!(say(&grok, &format!("{label}-2"), "solve for x: 3x + 7 = 22").is_err());
         assert_eq!(wire.asked().len(), 1, "{label}");
         assert_eq!(grok.0.load(Ordering::SeqCst), 0);
     }
@@ -470,7 +482,7 @@ fn picture(session: &str) -> ResponsesRequest {
     req.input = vec![InputItem::Message {
         role: "user".into(),
         content: vec![
-            ContentPart::InputText("what is this?".into()),
+            ContentPart::InputText("debug the panic shown in this screenshot".into()),
             ContentPart::InputImage("data:image/png;base64,iVBORw0KGgo=".into()),
         ],
     }];
@@ -514,7 +526,7 @@ fn a_model_you_picked_leads_and_a_retired_one_is_passed_over() {
     let _routing = Retain::on();
     let grok = Grok::default();
     select(&dir, Selection::Model(NEMOTRON.into())).unwrap();
-    say(&grok, "picked-1", "what is a monad?").unwrap();
+    say(&grok, "picked-1", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.asked(), [NEMOTRON]);
     // OpenRouter dropped it since: the turn still answers, still for free.
     select(
@@ -522,7 +534,7 @@ fn a_model_you_picked_leads_and_a_retired_one_is_passed_over() {
         Selection::Model("nvidia/nemotron-3-super-120b-a12b:free".into()),
     )
     .unwrap();
-    say(&grok, "picked-2", "and a functor?").unwrap();
+    say(&grok, "picked-2", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.asked(), [NEMOTRON, GLM]);
     // A paid model you picked answers you, and only then is anything paid.
     let mut ledger = load_quota(&dir);
@@ -530,7 +542,7 @@ fn a_model_you_picked_leads_and_a_retired_one_is_passed_over() {
     save_quota(&dir, &ledger).unwrap();
     select(&dir, Selection::Model(PAID.into())).unwrap();
     assert!(!on(&dir));
-    say(&grok, "picked-3", "and a monoid?").unwrap();
+    say(&grok, "picked-3", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.asked(), [NEMOTRON, GLM, PAID]);
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);
 }
@@ -567,7 +579,7 @@ fn a_model_that_trains_is_never_asked_when_the_account_forbids_it() {
         Some(true)
     );
     wire.answers(|_| error(404));
-    assert!(say(&Grok::default(), "no-training", "what is a monad?").is_err());
+    assert!(say(&Grok::default(), "no-training", "solve for x: 3x + 7 = 22").is_err());
     assert_eq!(wire.asked(), [GLM, FLINT, GEMMA_31, GEMMA_26, ROUTER]);
     for body in wire.sent() {
         for id in [PARTICLE, INTELLECT, NEMOTRON] {
@@ -580,7 +592,7 @@ fn a_model_that_trains_is_never_asked_when_the_account_forbids_it() {
 fn with_the_switch_off_only_providers_that_keep_nothing_are_asked() {
     let (dir, wire) = setup("no-retain", json!(true));
     let _cfg = crate::perm::ConfigGuard::set(&dir);
-    say(&Grok::default(), "no-retain", "what is a monad?").unwrap();
+    say(&Grok::default(), "no-retain", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.asked(), [ROUTER]);
     assert_eq!(wire.sent()[0]["provider"]["data_collection"], "deny");
 }
@@ -902,7 +914,7 @@ fn a_spent_free_day_says_so_and_sends_nothing() {
     ledger.openrouter.free_daily_remaining = Some(0);
     save_quota(&dir, &ledger).unwrap();
     let grok = Grok::default();
-    let out = format!("{:?}", say(&grok, "spent-day", "hello"));
+    let out = format!("{:?}", say(&grok, "spent-day", "solve for x: 3x + 7 = 22"));
     assert!(out.contains("free OpenRouter requests"), "{out}");
     assert_eq!(wire.asked().len(), 0);
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);

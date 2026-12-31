@@ -181,10 +181,11 @@ export function faceDirections(object: THREE.Object3D): { normal: Vec3; area: nu
 }
 
 /** Turn the model so the given world-space face normal points down, and put it on the bed. */
-export function layOnFace(pose: ModelPose, normal: Vec3): ModelPose {
+export function layOnFace(pose: ModelPose, normal: Vec3, turnOnBed = false): ModelPose {
   const n = new THREE.Vector3(...normal);
   if (n.lengthSq() === 0) return pose;
   const turn = new THREE.Quaternion().setFromUnitVectors(n.normalize(), new THREE.Vector3(0, 0, -1));
+  if (turnOnBed) turn.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2));
   const current = new THREE.Quaternion().setFromEuler(new THREE.Euler(pose.rx, pose.ry, pose.rz));
   const euler = new THREE.Euler().setFromQuaternion(turn.multiply(current), "XYZ");
   return {
@@ -249,6 +250,44 @@ export function renderedStl(object: THREE.Object3D, pose: ModelPose, volume: Pri
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   }
   return btoa(binary);
+}
+
+/** Mark the chosen direction without modifying a shared mesh or its materials. */
+export function FaceHighlight({ placed, direction }: { placed: THREE.Group; direction: Vec3 }) {
+  const overlay = useMemo(() => {
+    const group = placed.clone(true);
+    const material = new THREE.ShaderMaterial({
+      uniforms: { chosen: { value: new THREE.Vector3(...direction) } },
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+      vertexShader: `
+        varying vec3 world;
+        void main() {
+          vec4 p = vec4(position, 1.);
+          #ifdef USE_INSTANCING
+            p = instanceMatrix * p;
+          #endif
+          world = (modelMatrix * p).xyz;
+          gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
+        }`,
+      fragmentShader: `
+        uniform vec3 chosen;
+        varying vec3 world;
+        void main() {
+          vec3 normal = normalize(cross(dFdx(world), dFdy(world)));
+          if (dot(normal, chosen) < .99999) discard;
+          gl_FragColor = vec4(1., .68, .12, 1.);
+        }`,
+    });
+    group.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.material = material;
+        child.raycast = () => {};
+      }
+    });
+    return { group, material };
+  }, [placed, direction]);
+  useEffect(() => () => overlay.material.dispose(), [overlay]);
+  return <primitive object={overlay.group} />;
 }
 
 function ModelMesh({ placed, onFace }: { placed: THREE.Group; onFace?: (normal: Vec3) => void }) {
@@ -340,10 +379,11 @@ export const PRESETS: { view: ViewName; label: string; title: string }[] = [
   { view: "side", label: "Side", title: "View from the right side" },
 ];
 
-export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT_BUILD_VOLUME, onFace }: {
+export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT_BUILD_VOLUME, onFace, highlight }: {
   object: THREE.Object3D;
   pose: ModelPose;
   artifact?: boolean;
+  highlight?: Vec3;
   volume?: PrinterVolume;
   onFace?: (normal: Vec3) => void;
 }) {
@@ -405,6 +445,7 @@ export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT
         <directionalLight position={[200, -120, 300]} intensity={0.9} />
         {!artifact && <><gridHelper key={`${x}:${y}`} args={[K2_PLUS_VOLUME_MM, 14, "#5b6675", "#3d4653"]} scale={[x / K2_PLUS_VOLUME_MM, 1, y / K2_PLUS_VOLUME_MM]} rotation={[Math.PI / 2, 0, 0]} /><BuildVolume volume={volume} /></>}
         <ModelMesh placed={placed} onFace={onFace} />
+        {highlight && <FaceHighlight placed={placed} direction={highlight} />}
         <Controls scene={scene} rigRef={rig} />
       </Canvas>
       {!artifact && (

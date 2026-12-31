@@ -14,6 +14,7 @@ import {
   forgetMemoryRow,
   getMemory,
   getMemoryFiles,
+  onSyncApplied,
   pauseMemoryRow,
   pinMemoryRow,
   reflectMemory,
@@ -42,7 +43,7 @@ import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { Locations } from "./features/personal-locations/Locations";
 import { MemoryMap } from "./MemoryMap";
-import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
+import { NO_NOTICES, pushToastOnly, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
@@ -421,10 +422,20 @@ export function Memory({
       });
     }
     const unsubscribe = subscribePersonalChanges(refreshNotes);
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (applied.memory) refreshNotes();
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
     refreshNotes();
     return () => {
       live = false;
+      dropped = true;
       unsubscribe();
+      stopSync?.();
     };
   }, [fail, loadTry]);
 
@@ -757,14 +768,10 @@ export function Memory({
         onForget(id, text);
       } else {
         setLocalNotices((now) =>
-          pushNotice(
-            now,
-            "info",
-            `Forgot "${text}"`,
-            Date.now(),
-            { kind: "undoForget", label: "Undo", id },
-            "Personal",
-          ),
+          pushToastOnly(now, "info", `Forgot "${text}"`, Date.now(), {
+            action: { kind: "undoForget", label: "Undo", id },
+            from: "Personal",
+          }),
         );
       }
     } catch (err) {
@@ -943,9 +950,29 @@ export function Memory({
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
+  const sameNormalizedText = (a?: string | null, b?: string | null): boolean => {
+    const norm = (value?: string | null) =>
+      (value ?? "")
+        .trim()
+        .replace(/\s+/g, " ")
+        .replace(/[.!;]+$/g, "")
+        .toLowerCase();
+    const na = norm(a);
+    const nb = norm(b);
+    return Boolean(na && nb && na === nb);
+  };
   const row = (line: MemoryRow) => {
-    const whySaved = line.whySaved?.trim() ?? "";
-    const learned = line.learned?.trim() ?? "";
+    const catLabel = categoryName(line.category);
+    const showGroupBadge = Boolean(line.group?.trim()) && !sameNormalizedText(line.group, catLabel);
+    const rawWhySaved = line.whySaved?.trim() ?? "";
+    const rawLearned = line.learned?.trim() ?? "";
+    const learned = rawLearned && !sameNormalizedText(rawLearned, line.text) ? rawLearned : "";
+    const whySaved =
+      rawWhySaved &&
+      !sameNormalizedText(rawWhySaved, line.text) &&
+      !sameNormalizedText(rawWhySaved, learned)
+        ? rawWhySaved
+        : "";
     const continueLearning = line.continueLearning?.trim() ?? "";
     const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
     const stateLabel = line.paused
@@ -972,8 +999,16 @@ export function Memory({
       >
         <div className="memory-card-head">
           <div className="memory-card-badges">
-            <span className="memory-badge memory-badge-category">{categoryName(line.category)}</span>
-            <span className="memory-badge">{line.group}</span>
+            <span className="memory-badge memory-badge-category">{catLabel}</span>
+            {showGroupBadge && <span className="memory-badge">{line.group}</span>}
+            {line.privateSensitive && (
+              <span
+                className="memory-badge memory-badge-private"
+                title="Private memory — kept off Home, Pulse, and dashboards"
+              >
+                Private
+              </span>
+            )}
           </div>
           <span className={stateClass}>{stateLabel}</span>
         </div>

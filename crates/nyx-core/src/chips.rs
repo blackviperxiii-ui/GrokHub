@@ -428,7 +428,12 @@ pub struct ChipInput<'a> {
     pub memory: &'a ChipMemory,
     pub dismissed: &'a [String],
     pub reply_chips: &'a [QuickChip],
+    /// The chat's last turn ended in an error.
     pub last_failed: bool,
+    /// The chat's last reply was cut off at the output limit.
+    pub last_truncated: bool,
+    /// The last turn's final tool step failed.
+    pub last_tool_failed: bool,
     pub hour: u8,
     pub now_ms: u64,
     pub max: usize,
@@ -445,6 +450,9 @@ pub struct ChipInput<'a> {
     /// skill offer). They rank with every other chip instead of jumping the
     /// row, and obey the same hides and vetoes.
     pub extra: &'a [QuickChip],
+    /// Whether the caller's page can act on a chip. One it can't is dropped
+    /// before the row is cut to `max`, so it never takes a slot.
+    pub can_show: fn(&QuickChip) -> bool,
 }
 
 /// What the app already knows about this PC and the day, beyond the chat.
@@ -950,6 +958,18 @@ pub const SEED_CHIPS: &[(&str, &str)] = &[
 
 const SEED_SCORE: f32 = 30.0;
 
+/// The starters that are only for fun. They stay out of code and trouble.
+const PLAYFUL_SEEDS: &[&str] = &["roast"];
+
+/// A playful starter, or a habit learned from tapping one: that chip has its
+/// own id but keeps the starter's text.
+fn is_playful(c: &QuickChip) -> bool {
+    SEED_CHIPS
+        .iter()
+        .filter(|(key, _)| PLAYFUL_SEEDS.contains(key))
+        .any(|(_, text)| c.value.trim().eq_ignore_ascii_case(text))
+}
+
 /// The Code agent's starter chips: key, label, and what a tap sends. They
 /// take the Hangout starters' place on its row (see [`swap_in_code_starters`]).
 pub const CODE_SEED_CHIPS: &[(&str, &str, &str)] = &[
@@ -1336,6 +1356,10 @@ fn chips_from_last_assistant(
         format!(" ({topic})")
     };
     let has_code = asst.contains("```");
+    let has_diff = asst.contains("```diff")
+        || asst
+            .lines()
+            .any(|l| l.starts_with("diff --git ") || l.starts_with("@@ -"));
     let has_error = regexish(
         &asst.to_ascii_lowercase(),
         &[
@@ -1359,6 +1383,26 @@ fn chips_from_last_assistant(
             ChipKind::Chat,
             96.0,
             "Because the last reply had an error",
+        ));
+    }
+    if has_diff {
+        out.push(chip(
+            "last-diff-review",
+            "Review this diff",
+            "Review the diff in your last message. List anything wrong, risky or missing by severity, with the fix for each.",
+            ChipKind::Chat,
+            95.0,
+            "Because the last reply included a diff",
+        ));
+    }
+    if has_code || has_diff {
+        out.push(chip(
+            "last-code-test",
+            "Test this change",
+            "Test the code in your last message: run the tests that cover it, or write one if there are none, and tell me what fails.",
+            ChipKind::Chat,
+            92.0,
+            "Because the last reply included code",
         ));
     }
     if has_code {
@@ -2117,21 +2161,32 @@ fn slash_home_chip(cmd: &str, score: f32) -> Option<QuickChip> {
 
 fn home_signal_chips(input: &ChipInput<'_>) -> Vec<QuickChip> {
     let mut out = vec![];
+    // What you last worked on and the skills you have open an empty chat.
+    // Once it has messages, the chat's own chips lead.
+    let opening = input.chat.is_empty();
     let project = home_project_title(input.last_project);
-    if !project.is_empty() {
+    if opening && !project.is_empty() {
+        let label = format!("Continue {project}");
+        let short = label.chars().count() <= PROJECT_LABEL_MAX;
         out.push(chip(
             "home-continue",
-            &format!("Continue {project}"),
+            if short { &label } else { "Continue project" },
             &format!("Continue the work on {project}. Pick up where we left off and act now."),
             ChipKind::Chat,
             108.0,
-            "Last project",
+            &if short {
+                "Last project".to_string()
+            } else {
+                format!("Last project: {project}")
+            },
         ));
     }
     if let Some(c) = slash_home_chip(input.last_slash, 106.0) {
         out.push(c);
     }
-    if input.skill_count > 0 || input.last_surface.trim().eq_ignore_ascii_case("skills") {
+    if (opening && input.skill_count > 0)
+        || input.last_surface.trim().eq_ignore_ascii_case("skills")
+    {
         out.push(chip(
             "home-skills",
             "Skills",
@@ -2143,6 +2198,9 @@ fn home_signal_chips(input: &ChipInput<'_>) -> Vec<QuickChip> {
     }
     out
 }
+
+/// Longest "Continue <project>" label that names the project.
+const PROJECT_LABEL_MAX: usize = 20;
 
 /// Longest game name kept whole in a chip label.
 const SIGNAL_GAME_LABEL_MAX: usize = 22;
@@ -2237,6 +2295,10 @@ fn signal_chips(input: &ChipInput<'_>) -> Vec<QuickChip> {
 fn apply_home_signal_boost(chips: &mut [QuickChip], input: &ChipInput<'_>) {
     let slash = home_slash_cmd(input.last_slash).unwrap_or("");
     let surface = input.last_surface.trim().to_ascii_lowercase();
+    // As in `home_signal_chips`, these two only lift an empty chat's row.
+    let opening = input.chat.is_empty();
+    let has_skills = opening && input.skill_count > 0;
+    let has_project = opening && !home_project_title(input.last_project).is_empty();
     // A live-state chip's label names a game or an app ("Imagine Earth").
     for c in chips.iter_mut().filter(|c| !live_state_id(&c.id)) {
         let id = c.id.to_ascii_lowercase();
@@ -2257,10 +2319,10 @@ fn apply_home_signal_boost(chips: &mut [QuickChip], input: &ChipInput<'_>) {
         {
             c.score += 8.0;
         }
-        if (slash == "/skills" || input.skill_count > 0 || surface == "skills")
+        if (slash == "/skills" || has_skills || surface == "skills")
             && (val.contains("__nav:skills") || label == "skills")
         {
-            c.score += if input.skill_count > 0 { 56.0 } else { 28.0 };
+            c.score += if has_skills { 56.0 } else { 28.0 };
             if c.hint == "Default" {
                 c.hint = "Skills you have".into();
             }
@@ -2279,7 +2341,7 @@ fn apply_home_signal_boost(chips: &mut [QuickChip], input: &ChipInput<'_>) {
                 c.score -= 40.0;
             }
         }
-        if !home_project_title(input.last_project).is_empty()
+        if has_project
             && (id.starts_with("prev-") || id == "home-continue" || label.starts_with("continue "))
         {
             c.score += 12.0;
@@ -2909,6 +2971,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
                 && !family_quiet_this_hour(input.memory, &c.id, &c.value, &c.label, input.hour)
                 && !(input.signals.anticheat && touches_the_game(c))
                 && !(input.signals.gaming && waits_while_gaming(c))
+                && (input.can_show)(c)
         });
         chips.truncate(3);
         if let Some(first) = chips.first_mut() {
@@ -3005,6 +3068,27 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         ));
     }
 
+    if input.last_truncated {
+        chips.push(chip(
+            "last-truncated",
+            "Continue",
+            "Your last reply was cut off at the length limit. Continue from exactly where it stopped, in smaller steps, without repeating what you already wrote.",
+            ChipKind::Chat,
+            97.0,
+            "The last reply was cut off",
+        ));
+    }
+    if input.last_tool_failed {
+        chips.push(chip(
+            "last-tool-failed",
+            "Fix the failed step",
+            "The last tool step in your previous turn failed. Say what failed and why, fix it, then finish what I asked.",
+            ChipKind::Chat,
+            96.0,
+            "A tool step failed",
+        ));
+    }
+
     // Only Ask reads without acting; a saved `plan` mode runs as Chat.
     let read_only_mode = input.session_mode.trim().eq_ignore_ascii_case("ask");
     let wants_gui = last_user_wants_gui(input.chat)
@@ -3054,6 +3138,10 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         ));
     }
     chips.extend(stage_chips(stage));
+    if input.last_truncated {
+        // One "Continue", and it is the one that says the reply was cut.
+        chips.retain(|c| c.id != "mid-continue");
+    }
     if input.first_run {
         chips.retain(|c| {
             let label = c.label.to_ascii_lowercase();
@@ -3121,10 +3209,13 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         }
     }
 
+    let serious = stage == ChipStage::Error || ctx.code || ctx.error || input.last_tool_failed;
     chips.retain(|c| {
         let id = c.id.to_ascii_lowercase();
         let val = c.value.trim().to_ascii_lowercase();
-        !dismissed.contains(&id)
+        (input.can_show)(c)
+            && !(serious && is_playful(c))
+            && !dismissed.contains(&id)
             && !dismissed.contains(&val)
             && !chip_dismissed_for_good(input.memory, c)
             && !crate::chip_store::chip_snoozed(input.memory, c, input.now_ms)
@@ -3146,6 +3237,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     if !draft.is_empty() {
         apply_draft_boost(&mut chips, input.draft, &intents);
     }
+    lead_with_turn_outcome(&mut chips, &input);
 
     if stage != ChipStage::Empty && input.chat.len() >= 2 {
         for c in &mut chips {
@@ -3181,6 +3273,31 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
             chips = filtered;
         }
     }
+
+    // A fluent person's empty chat offers only what they do.
+    // Filtered before the pick, so the chips it drops take no slots.
+    if pace == CabinPace::Quiet && stage == ChipStage::Empty && input.draft.trim().is_empty() {
+        chips.retain(|c| {
+            let id = c.id.as_str();
+            id == "ctx-connect"
+                || id.starts_with("home-")
+                || id.starts_with(SEED_PREFIX)
+                || id.starts_with("pred-tod")
+                || id.starts_with("pred-tx")
+                || id.starts_with("pred-habit")
+                || id.starts_with("learn-")
+                || id.starts_with("skill-")
+                || c.value.starts_with('/')
+                || input.extra.iter().any(|x| x.id == c.id)
+        });
+    }
+
+    // A due habit keeps its place in the pool: the ranker gives it a slot.
+    let (mut habits, chips): (Vec<QuickChip>, Vec<QuickChip>) = chips
+        .into_iter()
+        .partition(|c| c.id.starts_with(crate::learn::habit::CHIP_PREFIX));
+    habits.truncate(crate::learn::habit::CHIPS_MAX);
+    let max = max.saturating_sub(habits.len());
 
     let mut picked = vec![];
     let mut kind_count: BTreeMap<u8, usize> = BTreeMap::new();
@@ -3218,21 +3335,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         }
     }
     picked.truncate(max);
-    if pace == CabinPace::Quiet && stage == ChipStage::Empty && input.draft.trim().is_empty() {
-        picked.retain(|c| {
-            let id = c.id.as_str();
-            id.starts_with("home-")
-                || id.starts_with(SEED_PREFIX)
-                || id.starts_with("pred-tod")
-                || id.starts_with("pred-tx")
-                || id.starts_with("pred-habit")
-                || id.starts_with("learn-")
-                || id.starts_with("skill-")
-                || c.value.starts_with('/')
-                || input.extra.iter().any(|x| x.id == c.id)
-        });
-        picked.truncate(2);
-    }
+    picked.append(&mut habits);
     if let Some(first) = picked.first_mut() {
         first.primary = true;
         if first.hint.is_empty() {
@@ -3247,6 +3350,36 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
 /// Score that puts a reply's follow-ups at the front of the row, under only
 /// "Set up AI".
 const FOLLOW_UP_SCORE: f32 = 112.0;
+
+/// The chip that answers how the last turn ended leads the row, over every
+/// boost the others got: what went wrong is known, what comes next is a guess.
+/// "Set up AI" still comes first when nothing can answer. It also moves to the
+/// front of the pool, so [`uniq_by_value`] keeps it over a habit or a feature
+/// offer that has the same label.
+fn lead_with_turn_outcome(chips: &mut [QuickChip], input: &ChipInput<'_>) {
+    let id = if input.last_truncated {
+        "last-truncated"
+    } else if input.last_failed {
+        "err-diagnose"
+    } else if input.last_tool_failed {
+        "last-tool-failed"
+    } else {
+        return;
+    };
+    if !input.ai_ready || !input.draft.trim().is_empty() {
+        return;
+    }
+    let top = chips.iter().map(|c| c.score).fold(0.0_f32, f32::max);
+    if let Some(at) = chips.iter().position(|c| c.id == id) {
+        chips[at].score = top + 1.0;
+        chips[..=at].rotate_right(1);
+    }
+}
+
+/// Whether `id` is a chip [`lead_with_turn_outcome`] puts first.
+pub fn is_turn_outcome_chip(id: &str) -> bool {
+    matches!(id, "last-truncated" | "err-diagnose" | "last-tool-failed")
+}
 
 /// Right after a reply, its one-tap follow-ups ([`reply_suggestions`]) lead
 /// the row. A chip already in the pool with the same label is lifted rather
@@ -3390,6 +3523,7 @@ pub fn nav_from_chip_value(value: &str) -> Option<&'static str> {
         "__nav:command" => Some("command"),
         "__nav:queue" | "__nav:agents" => Some("agents"),
         "__nav:chat" | "__nav:agent" => Some("chat"),
+        "__nav:printlab" => Some("printlab"),
         _ => None,
     }
 }
@@ -3439,6 +3573,8 @@ mod tests {
             dismissed,
             reply_chips: llm,
             last_failed: false,
+            last_truncated: false,
+            last_tool_failed: false,
             hour: 21,
             now_ms: 1_000_000,
             max: 5,
@@ -3451,6 +3587,7 @@ mod tests {
             session_mode: "chat",
             signals: ChipSignals::default(),
             extra: &[],
+            can_show: |_| true,
         }
     }
 
@@ -3940,7 +4077,7 @@ mod tests {
         inp.skill_count = 3;
         assert_eq!(cabin_pace(&inp), CabinPace::Quiet);
         let chips = build_quick_chips(inp);
-        assert!(chips.len() <= 2, "{:?}", labels(&chips));
+        assert!(chips.len() >= 3, "fills a row: {:?}", labels(&chips));
         assert!(
             chips
                 .iter()
@@ -5241,6 +5378,178 @@ mod tests {
         i.usage_messages = 20;
         let chips = build_quick_chips(i);
         assert!(chips.iter().all(|c| c.hint != "Follow-up to that reply"));
+    }
+
+    fn row_of(edit: impl FnOnce(&mut ChipInput<'_>), chat: &[(String, String)]) -> Vec<QuickChip> {
+        let mem = ChipMemory::default();
+        let mut i = input(chat, "", &mem, &[], &[]);
+        i.usage_messages = 20;
+        i.max = CHIP_HARD_MAX;
+        edit(&mut i);
+        build_quick_chips(i)
+    }
+
+    #[test]
+    fn a_cut_off_reply_leads_with_one_continue_chip() {
+        let chat = [
+            msg("user", "write the setup guide"),
+            msg("assistant", "Step one: plug in the drive. Step two: open"),
+        ];
+        let cut = row_of(|i| i.last_truncated = true, &chat);
+        assert_eq!(cut[0].id, "last-truncated", "{:?}", ids(&cut));
+        assert_eq!(cut[0].label, "Continue");
+        assert_eq!(cut.iter().filter(|c| c.label == "Continue").count(), 1);
+        // Cut in the middle of code, where the code chips are boosted.
+        let code = [
+            msg("user", "implement the parser"),
+            msg("assistant", "```\nfn parse() {\n    let error ="),
+        ];
+        let cut = row_of(|i| i.last_truncated = true, &code);
+        assert_eq!(cut[0].id, "last-truncated", "{:?}", ids(&cut));
+        let whole = row_of(|_| {}, &chat);
+        assert_eq!(find(&whole, "last-truncated"), None);
+        assert!(find(&whole, "mid-continue").is_some());
+    }
+
+    #[test]
+    fn a_learned_continue_never_replaces_the_cut_off_chip() {
+        let chat = [
+            msg("user", "write the setup guide"),
+            msg("assistant", "Step one: plug in the drive. Step two: open"),
+        ];
+        let mut mem = ChipMemory::default();
+        let habit = chip(
+            "my-continue",
+            "Continue",
+            "Keep going with the plan.",
+            ChipKind::Chat,
+            50.0,
+            "",
+        );
+        for at in 1..=6 {
+            remember_chip_click(&mut mem, &habit, None, at, 10);
+        }
+        let row = |truncated| {
+            let mut i = input(&chat, "", &mem, &[], &[]);
+            i.usage_messages = 20;
+            i.max = CHIP_HARD_MAX;
+            i.last_truncated = truncated;
+            build_quick_chips(i)
+        };
+        // The habit is in the pool when nothing was cut off.
+        assert!(row(false)
+            .iter()
+            .any(|c| c.value == "Keep going with the plan."));
+        let cut = row(true);
+        assert_eq!(cut[0].id, "last-truncated", "{:?}", ids(&cut));
+        assert_eq!(cut.iter().filter(|c| c.label == "Continue").count(), 1);
+    }
+
+    #[test]
+    fn skills_and_a_project_never_lead_a_chat_under_way() {
+        let chat = [msg("user", "run the tests"), msg("assistant", "Done.")];
+        let known = |i: &mut ChipInput<'_>| {
+            i.skill_count = 3;
+            i.last_project = "my-app";
+        };
+        let open = row_of(known, &[]);
+        assert!(find(&open, "home-skills").is_some(), "{:?}", ids(&open));
+        assert_eq!(
+            find(&open, "home-continue").map(|c| c.label.as_str()),
+            Some("Continue my-app")
+        );
+        let failed = row_of(
+            |i| {
+                known(i);
+                i.last_failed = true;
+            },
+            &chat,
+        );
+        assert_eq!(failed[0].label, "Root cause + fix", "{:?}", ids(&failed));
+        assert_eq!(find(&failed, "home-skills"), None);
+        assert_eq!(find(&failed, "home-continue"), None);
+    }
+
+    #[test]
+    fn a_long_project_name_keeps_the_label_short_and_the_prompt_whole() {
+        let row = row_of(|i| i.last_project = "my-very-long-project-name", &[]);
+        let c = find(&row, "home-continue").expect("chip");
+        assert_eq!(c.label, "Continue project");
+        assert_eq!(c.hint, "Last project: my-very-long-project-name");
+        assert!(c.value.contains("my-very-long-project-name"));
+    }
+
+    #[test]
+    fn a_failed_tool_step_and_a_diff_get_their_own_chips() {
+        let chat = [
+            msg("user", "rename the flag"),
+            msg("assistant", "Renamed:\n```diff\n-old\n+new\n```"),
+        ];
+        let row = row_of(|i| i.last_tool_failed = true, &chat);
+        assert_eq!(row[0].label, "Fix the failed step", "{:?}", ids(&row));
+        assert!(find(&row, "last-diff-review").is_some());
+        assert!(find(&row, "last-code-test").is_some());
+        let prose = [
+            msg("user", "how was the trip"),
+            msg("assistant", "It went well and nobody got lost on the way."),
+        ];
+        let row = row_of(|_| {}, &prose);
+        for id in ["last-tool-failed", "last-diff-review", "last-code-test"] {
+            assert_eq!(find(&row, id), None);
+        }
+    }
+
+    #[test]
+    fn the_roast_stays_out_of_errors_and_code_even_as_a_habit() {
+        let mut mem = ChipMemory::default();
+        let roast = chip(
+            "seed-roast",
+            "Roast my build",
+            "Roast my build",
+            ChipKind::Chat,
+            30.0,
+            "",
+        );
+        for at in 1..=5 {
+            remember_chip_click(&mut mem, &roast, None, at * 1_000, 21);
+        }
+        let roasts = |chat: &[(String, String)], failed: bool| {
+            let mut i = input(chat, "", &mem, &[], &[]);
+            i.usage_messages = 20;
+            i.max = CHIP_HARD_MAX;
+            i.last_failed = failed;
+            build_quick_chips(i)
+                .iter()
+                .any(|c| c.label == "Roast my build")
+        };
+        let plain = [msg("user", "hi"), msg("assistant", "Hello.")];
+        let code = [
+            msg("user", "look at this"),
+            msg("assistant", "```\nfn main() {}\n```"),
+        ];
+        let bug = [msg("user", "there is a bug"), msg("assistant", "Looking.")];
+        assert!(roasts(&[], false), "a relaxed chat still offers it");
+        assert!(roasts(&plain, false));
+        assert!(!roasts(&plain, true), "error stage");
+        assert!(!roasts(&code, false), "code");
+        assert!(!roasts(&bug, false), "debugging");
+    }
+
+    #[test]
+    fn a_chip_the_page_cannot_show_never_takes_a_slot() {
+        let full = row_of(|i| i.max = 3, &[]);
+        assert_eq!(full.len(), 3);
+        let gone = full[0].id.clone();
+        assert_eq!(gone, "empty-imagine");
+        let row = row_of(
+            |i| {
+                i.max = 3;
+                i.can_show = |c| c.id != "empty-imagine";
+            },
+            &[],
+        );
+        assert_eq!(row.len(), 3, "{:?}", ids(&row));
+        assert_eq!(find(&row, &gone), None);
     }
 
     fn with_signals(signals: ChipSignals<'_>, hour: u8) -> Vec<QuickChip> {

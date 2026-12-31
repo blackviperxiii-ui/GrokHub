@@ -9,12 +9,13 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::super::engines::{detect, CREALITY_CLI};
+use super::super::engines::{detect, EngineId, CREALITY_CLI};
 use super::super::profiles::{ColorChange, ResolvedProfiles};
 use super::super::slicer::{build_cli_args, SliceRequest};
 use super::gcode::{render, Names, Part};
-use super::job::project;
+use super::job::project_for_engine;
 use super::layers;
+use super::sanitize;
 use super::settings::{plain, text, Settings};
 use super::{invalid, JobModel, Output, Plan, SliceEngine, SliceError, SliceJob, NO_ORIENT};
 
@@ -44,7 +45,21 @@ impl SliceEngine for CrealityPrint {
         if job.orient {
             return Err(invalid(format!("Creality Print {NO_ORIENT}")));
         }
-        let project = project(job, CREALITY_PROJECT)?;
+        let mut repairs = Vec::new();
+        for model in job.models.iter().filter(|m| m.is_3mf()) {
+            let bytes = fs::read(&model.path).map_err(|e| invalid(e.to_string()))?;
+            sanitize::inspect_3mf_for_engine(EngineId::CrealityPrint, &bytes, &mut repairs)
+                .map_err(invalid)?;
+        }
+        let profiles =
+            sanitize::sanitize_profiles(EngineId::CrealityPrint, job.profiles, &mut repairs);
+        let job = &SliceJob {
+            models: job.models.clone(),
+            profiles: &profiles,
+            ..*job
+        };
+        let project =
+            project_for_engine(EngineId::CrealityPrint, job, CREALITY_PROJECT, &mut repairs)?;
         let (input, out) = (dir.join("job.3mf"), dir.join("out"));
         make(&out)?;
         save(&input, &project.package)?;
@@ -68,6 +83,7 @@ impl SliceEngine for CrealityPrint {
                 dir: out,
                 project: project.package,
             },
+            repairs,
         })
     }
 }
@@ -87,10 +103,24 @@ fn builds_supports(profiles: &ResolvedProfiles) -> bool {
 
 impl SliceEngine for OrcaSlicer {
     fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
-        let profiles = ResolvedProfiles {
-            machine: within_limits(&job.profiles.machine),
-            ..job.profiles.clone()
-        };
+        if job.orient {
+            return Err(invalid(format!("OrcaSlicer {NO_ORIENT}")));
+        }
+        let mut repairs = Vec::new();
+        let mut inspected = Vec::with_capacity(job.models.len());
+        for model in &job.models {
+            if model.is_3mf() {
+                let bytes = fs::read(&model.path).map_err(|e| invalid(e.to_string()))?;
+                let status =
+                    sanitize::inspect_3mf_for_engine(EngineId::OrcaSlicer, &bytes, &mut repairs)
+                        .map_err(invalid)?;
+                inspected.push(Some((status, bytes)));
+            } else {
+                inspected.push(None);
+            }
+        }
+        let profiles =
+            sanitize::sanitize_profiles(EngineId::OrcaSlicer, job.profiles, &mut repairs);
         let job = &SliceJob {
             models: job.models.clone(),
             profiles: &profiles,
@@ -101,7 +131,6 @@ impl SliceEngine for OrcaSlicer {
             output_dir: Some(dir.join("out")),
             plate: job.plate,
             arrange: Some(job.arranges()),
-            orient: job.orient.then_some(true),
             strict: takes_strict(program) && builds_supports(job.profiles),
             ..SliceRequest::default()
         };
@@ -111,22 +140,78 @@ impl SliceEngine for OrcaSlicer {
             save(&path, &color_changes(bands)?)?;
             request.custom_gcodes = Some(path);
         }
-        if job.placed()
+        let single_foreign_3mf = matches!(&job.models[..], [only] if only.is_3mf())
+            && inspected
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|(s, _)| s.foreign_config);
+        let must_rebuild = job.placed()
             || profiles.adaptive_layers == Some(true)
             || (job.models.iter().any(JobModel::is_3mf)
                 && !layers::turned_off(&profiles).is_empty())
-            || job.models.iter().any(|m| m.filament.is_some())
-        {
+            || job.models.iter().any(|m| m.filament.is_some());
+        if must_rebuild {
             // It takes a filament per STL only, so any mix goes into a project.
-            let project = project(job, "OrcaSlicer-2.5.4")?;
+            let project =
+                project_for_engine(EngineId::OrcaSlicer, job, "OrcaSlicer-2.5.4", &mut repairs)?;
             let input = dir.join("job.3mf");
             save(&input, &project.package)?;
             // The models already stand where the prime tower leaves them room.
-            request.arrange = Some(job.orient);
+            request.arrange = Some(false);
             request.datadir = Some(dir.join("data"));
             request.inputs = vec![input];
+        } else if single_foreign_3mf {
+            match project_for_engine(EngineId::OrcaSlicer, job, "OrcaSlicer-2.5.4", &mut repairs) {
+                Ok(project) => {
+                    let input = dir.join("job.3mf");
+                    save(&input, &project.package)?;
+                    request.arrange = Some(false);
+                    request.datadir = Some(dir.join("data"));
+                    request.inputs = vec![input];
+                }
+                Err(err) if job.arrange == Some(true) => {
+                    let Some((_, bytes)) = inspected.first().and_then(Option::as_ref) else {
+                        return Err(err);
+                    };
+                    let cleaned = sanitize::rewrite_sanitized_3mf(
+                        EngineId::OrcaSlicer,
+                        bytes,
+                        true,
+                        None,
+                        &mut repairs,
+                    )
+                    .map_err(invalid)?;
+                    let copy = dir.join("sanitized-0.3mf");
+                    save(&copy, &cleaned)?;
+                    request.inputs = vec![copy];
+                    job.profiles
+                        .prepare_slice(&mut request, &dir.join("profiles"))
+                        .map_err(invalid)?;
+                }
+                Err(err) => return Err(err),
+            }
         } else {
-            request.inputs = job.models.iter().map(|m| m.path.clone()).collect();
+            let mut inputs = Vec::with_capacity(job.models.len());
+            for (index, (model, entry)) in job.models.iter().zip(inspected).enumerate() {
+                if let Some((status, bytes)) = entry {
+                    if status.foreign_config || status.needs_embedded_sanitize {
+                        let cleaned = sanitize::rewrite_sanitized_3mf(
+                            EngineId::OrcaSlicer,
+                            &bytes,
+                            status.foreign_config,
+                            None,
+                            &mut repairs,
+                        )
+                        .map_err(invalid)?;
+                        let copy = dir.join(format!("sanitized-{index}.3mf"));
+                        save(&copy, &cleaned)?;
+                        inputs.push(copy);
+                        continue;
+                    }
+                }
+                inputs.push(model.path.clone());
+            }
+            request.inputs = inputs;
             job.profiles
                 .prepare_slice(&mut request, &dir.join("profiles"))
                 .map_err(invalid)?;
@@ -135,6 +220,7 @@ impl SliceEngine for OrcaSlicer {
             args: build_cli_args(&request)?,
             pipe_at: Some(0),
             output: Output::Package(dir.join("out/sliced.gcode.3mf")),
+            repairs,
         })
     }
 }
@@ -167,8 +253,19 @@ const BAMBU_PROJECT: &str = "BambuStudio-02.00.00.00";
 
 impl SliceEngine for BambuStudio {
     fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
-        let mut process = job.profiles.process.clone();
-        let settings = Settings::new(job.profiles)?;
+        if job.orient {
+            return Err(invalid(format!("Bambu Studio {NO_ORIENT}")));
+        }
+        let mut repairs = Vec::new();
+        for model in job.models.iter().filter(|m| m.is_3mf()) {
+            let bytes = fs::read(&model.path).map_err(|e| invalid(e.to_string()))?;
+            sanitize::inspect_3mf_for_engine(EngineId::BambuStudio, &bytes, &mut repairs)
+                .map_err(invalid)?;
+        }
+        let sanitized =
+            sanitize::sanitize_profiles(EngineId::BambuStudio, job.profiles, &mut repairs);
+        let mut process = sanitized.process.clone();
+        let settings = Settings::new(&sanitized)?;
         for (key, value) in &mut process {
             // It reads `105%` as 105 mm.
             if key.ends_with("line_width") && value.as_str().is_some_and(|v| v.ends_with('%')) {
@@ -186,18 +283,23 @@ impl SliceEngine for BambuStudio {
                 process.insert(key.into(), json!("0"));
             }
         }
+        let sanitized_job = SliceJob {
+            models: job.models.clone(),
+            profiles: &sanitized,
+            ..*job
+        };
         let profiles = ResolvedProfiles {
-            machine: bambu_machine(&job.profiles.machine),
+            machine: bambu_machine(&sanitized.machine),
             process,
-            filaments: bambu_filaments(job)?,
-            ..job.profiles.clone()
+            filaments: bambu_filaments(&sanitized_job)?,
+            ..sanitized
         };
         let job = SliceJob {
             models: job.models.clone(),
             profiles: &profiles,
             ..*job
         };
-        let project = project(&job, BAMBU_PROJECT)?;
+        let project = project_for_engine(EngineId::BambuStudio, &job, BAMBU_PROJECT, &mut repairs)?;
         let (input, out) = (dir.join("job.3mf"), dir.join("out"));
         make(&out)?;
         save(&input, &project.package)?;
@@ -211,11 +313,7 @@ impl SliceEngine for BambuStudio {
             save(&path, &data)?;
             files.push(path.to_string_lossy().into_owned());
         }
-        let place: &[&str] = if job.orient {
-            &["--orient=1", "--arrange=1"]
-        } else {
-            &["--arrange=0"]
-        };
+        let place: &[&str] = &["--arrange=0"];
         let mut args = args(&["--slice", &job.plate.to_string()]);
         args.extend(place.iter().map(OsString::from));
         // The project's version is a fixed one, which may be ahead of a build.
@@ -233,36 +331,14 @@ impl SliceEngine for BambuStudio {
             args,
             pipe_at: Some(0),
             output: Output::Package(out.join("sliced.gcode.3mf")),
+            repairs,
         })
     }
 }
 
-/// OrcaSlicer and Bambu Studio refuse to retract more than 18 mm before a cut
-/// from the command line, though presets they ship ask for more. The printer's
-/// own G-code keeps the length it was written for.
-fn within_limits(machine: &Map<String, Value>) -> Map<String, Value> {
-    const CUT: &str = "retraction_distances_when_cut";
-    let mut out = machine.clone();
-    let Some(length) = text(machine, CUT) else {
-        return out;
-    };
-    if length.parse::<f64>().is_ok_and(|mm| mm > 18.0) {
-        if let Some(gcode) = text(machine, "change_filament_gcode") {
-            let gcode = gcode.replace(&format!("{CUT}[previous_extruder]"), &length);
-            out.insert("change_filament_gcode".into(), json!(gcode));
-        }
-        out.insert(CUT.into(), json!(["18"]));
-    }
-    out
-}
-
 /// The printer in words Bambu Studio knows.
 fn bambu_machine(machine: &Map<String, Value>) -> Map<String, Value> {
-    let mut out = within_limits(machine);
-    if text(machine, "gcode_flavor").as_deref() == Some("marlin2") {
-        // Marlin 2 still reads the commands of the one before it.
-        out.insert("gcode_flavor".into(), json!("marlin"));
-    }
+    let mut out = machine.clone();
     if let Some(end) = text(machine, "machine_end_gcode") {
         // The print ends at its highest layer.
         out.insert(

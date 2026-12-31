@@ -55,6 +55,10 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
+  /** Settings → General → a failing print alerts in quiet hours and mid-game. */
+  printCriticalAlerts?: boolean;
+  /** Settings → General → Print Lab alerts play a chime. */
+  alertChime?: boolean;
   /** Settings → Appearance → Objectives beside chat. Missing from an older
    * desktop, which reads as off. */
   chatObjectives?: boolean;
@@ -196,6 +200,54 @@ export interface TodoWire {
   findings?: string[];
   decisions?: string[];
   verification?: { checks?: string[]; verdict: string };
+  kind?: string;
+  evidence?: string;
+}
+
+/** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
+export type PlanOriginWire = "user" | "nyx" | "legacy_unknown";
+
+/** Lifecycle of one plan record (`nyx_core::wire::PlanState`). */
+export type PlanStateWire =
+  | "active"
+  | "waiting"
+  | "completed"
+  | "stopped"
+  | "retired"
+  | "dismissed";
+
+/** How the owning run was started (`nyx_core::wire::PlanTrigger`). */
+export type PlanTriggerWire =
+  | "composer"
+  | "voice"
+  | "remote_user"
+  | "background"
+  | "proactive"
+  | "routine"
+  | "follow_up"
+  | "helper"
+  | "workflow"
+  | "migration";
+
+/** Backend-stamped metadata for one agent plan (`nyx_core::wire::PlanMeta`). */
+export interface PlanMeta {
+  planId: string;
+  conversationId: string;
+  runId: string;
+  activeRunId: string;
+  origin: PlanOriginWire;
+  trigger?: PlanTriggerWire;
+  state: PlanStateWire;
+  createdMs: number;
+  updatedMs: number;
+  finishedMs?: number;
+  revision: number;
+  boardCardId?: string;
+}
+
+export interface SendChatPlanCtx {
+  planOrigin?: PlanOriginWire;
+  planTrigger?: PlanTriggerWire;
 }
 
 /** What a thought holds: a cloud model's summary, a local model's own words,
@@ -204,6 +256,8 @@ export type ThoughtSource = "summary" | "raw" | "redacted";
 
 export type ChatEvent =
   | { kind: "text"; text: string }
+  /** Replace provisional assistant text (same step) with a full string. */
+  | { kind: "textReplace"; stepId?: string; text: string }
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
@@ -239,7 +293,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string; worked?: boolean }
+  | { kind: "done"; stop: string; worked?: boolean; reply?: string[] }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -343,9 +397,10 @@ export type ChatEvent =
       id: string;
       prompt: string;
     }
-  | {
+    | {
       kind: "todos";
       todos: TodoWire[];
+      plan?: PlanMeta;
     }
   /** A rate-limit wait on the lead turn, or on a helper when `helper` is set.
    * Never saved as reply text. `state` is retrying, recovered, or cleared. */
@@ -441,11 +496,21 @@ export type SessionMode = "chat" | "plan" | "btw";
 
 export type ElicitAction = "accept" | "decline" | "cancel";
 
+export interface EventMeta {
+  runId?: string;
+  turnId?: string;
+  stepId?: string;
+  attemptId?: string;
+  /** Monotonic sequence per run; duplicates with the same identity are ignored. */
+  seq?: number;
+}
+
 export interface ChatEnvelope {
   conversationId: string;
   event: ChatEvent;
   /** From a helper that can outlive the reply: shown even when no reply runs. */
   helper?: boolean;
+  meta?: EventMeta;
 }
 
 export const CHAT_EVENT = "chat://event";
@@ -523,6 +588,16 @@ export function setNotifications(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_notifications", { on });
 }
 
+/** Settings → General: a failing print alerts in quiet hours and mid-game. */
+export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_print_critical_alerts", { on });
+}
+
+/** Settings → General: Print Lab alerts play a chime. */
+export function setAlertChime(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_alert_chime", { on });
+}
+
 export function setDockPanels(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_dock_panels", { on });
 }
@@ -534,6 +609,11 @@ export function setGrokCliProxy(on: boolean): Promise<Settings> {
 /** The local shell uses this only for completion-notice targeting. */
 export function setViewedChat(conversationId: string | null): Promise<void> {
   return invoke<void>("set_viewed_chat", { conversationId });
+}
+
+/** The tray's tooltip shows this number: what the bell counts as unread. */
+export function setTrayUnread(count: number): Promise<void> {
+  return invoke<void>("set_tray_unread", { count });
 }
 
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
@@ -580,6 +660,7 @@ export function sendChat(
   attachments: string[] = [],
   untyped: string[] = [],
   replyTo?: ReplyRef | null,
+  plan?: SendChatPlanCtx,
 ): Promise<string> {
   return invoke<string>("send_chat", {
     conversationId,
@@ -589,8 +670,15 @@ export function sendChat(
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...(plan?.planOrigin ? { planOrigin: plan.planOrigin } : {}),
+    ...(plan?.planTrigger ? { planTrigger: plan.planTrigger } : {}),
     ...printLabViewFor(conversationId),
   });
+}
+
+/** Persist Mark done for one user-origin plan in this chat. */
+export function sessionMarkPlanDone(conversationId: string, planId: string): Promise<PlanMeta> {
+  return invoke<PlanMeta>("session_mark_plan_done", { conversationId, planId });
 }
 
 export function toggleMessageReaction(
@@ -1197,6 +1285,10 @@ export interface ChatTab {
   archivedAt?: number;
   deletedAt?: number;
   project?: string;
+  /** True when this chat does not sync (Main always; regular chats when opted out). */
+  syncDisabled?: boolean;
+  /** True when sync cannot be enabled (Main and previously received Main copies). */
+  syncLocked?: boolean;
 }
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */
@@ -1218,6 +1310,11 @@ export function chatTabSwitch(id: string): Promise<ChatTab> {
 
 export function chatTabPin(id: string): Promise<boolean> {
   return invoke<boolean>("chat_tab_pin", { id });
+}
+
+/** Opt a regular chat out of (or back into) mesh and manual `/sync`. */
+export function chatTabSetSync(id: string, syncDisabled: boolean): Promise<ChatTab> {
+  return invoke<ChatTab>("chat_tab_set_sync", { id, syncDisabled });
 }
 
 export function chatTabRename(id: string, title: string): Promise<void> {
@@ -1542,6 +1639,8 @@ export interface MemoryRow {
   userEdited?: boolean;
   /** Rolling summary slot key when present. */
   slotKey?: string | null;
+  /** True when the entry is sensitive and stays off ambient dashboards. */
+  privateSensitive?: boolean;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1804,6 +1903,7 @@ export interface MemoryGraphNode {
   proposed: boolean;
   paused: boolean;
   superseded: boolean;
+  privateSensitive?: boolean;
 }
 
 export type MemoryEdgeKind =
@@ -2143,6 +2243,9 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** A weather alert still in force: it stays on top even when it was posted
+   * on an earlier day. Absent from an older backend, which reads as false. */
+  weatherAlertActive?: boolean;
   /** Details for a card in the 3D Prints section. */
   print3d?: PulsePrint;
 }
@@ -2267,6 +2370,8 @@ export interface PulseIdea {
   chips: PulseChip[];
   /** Like was tapped and is still on: the row shows a filled heart. */
   loved: boolean;
+  /** Evidence line for repeated-ask routine offers ("You asked this on ..."). */
+  evidence?: string;
   /** A skill the nightly review suggested: the main button is Add skill. */
   skill: boolean;
 }
@@ -2309,7 +2414,10 @@ export interface FixView {
 
 export interface PulsePage {
   feed: PulsePost[];
-  /** How many of `feed` are today's set; "That's all for today" follows them. */
+  /** How many of `feed` are the backend's curated selection, the posts that
+   * ranking put first. Not a calendar day: the Pulse view and the Chat
+   * sidebar group by each post's `createdAt` in the viewer's time zone
+   * (`groupPulseByLocalDay`) and place "That's all for today" from that. */
   today: number;
   /** What the feed writer's last run did, shown on an empty feed. */
   note: string;
@@ -3129,6 +3237,8 @@ export interface Mission {
   canAccept: boolean;
   /** The newest outcome is a success, so Undo has something to undo. */
   accepted: boolean;
+  /** Monotonic revision of the backing plan snapshot. */
+  planRevision?: number;
 }
 
 /** This week on the local clock, Monday first. */
@@ -3769,10 +3879,23 @@ export interface LibraryStatus {
   running: boolean;
 }
 
+/** The lineup's optional coding model: whether it was asked for, and the one
+ * this PC would run. */
+export interface CodingSlot {
+  on: boolean;
+  row: LibraryRow | null;
+  /** Download size of `row`. */
+  size: string | null;
+  /** Why no model fills the slot, or why it can't download now. */
+  note: string | null;
+}
+
 export interface LibraryView {
   tabs: LibraryTab[];
   /** The best lineup for this PC, one model per goal for hot-swap; `ids` may be empty when it is all downloaded. */
   lineup: LibraryQueueOffer | null;
+  /** The lineup's optional coding model. */
+  coding?: CodingSlot;
   everything: LibraryQueueOffer | null;
   status: LibraryStatus;
   /** Files an older catalog downloaded that no row lists now. */
@@ -3787,6 +3910,11 @@ export interface RetiredModelFile {
   /** The catalog row that now downloads another file. */
   replacedBy: string;
   mb: number;
+}
+
+/** Put a coding model in the lineup, or take it out. Downloads nothing. */
+export function setLocalCoding(on: boolean): Promise<LibraryView> {
+  return invoke<LibraryView>("set_local_coding", { on });
 }
 
 /** Reads the hardware, so it can take a moment. */
@@ -4062,6 +4190,90 @@ export function nearbyShares(): Promise<NearbyShare[]> {
   return invoke<NearbyShare[]>("nearby_shares");
 }
 
+export type SyncCategoryId =
+  | "workboard"
+  | "chatOrg"
+  | "notices"
+  | "printLab"
+  | "learning"
+  | "routines";
+
+export interface SyncCategoryRow {
+  id: SyncCategoryId;
+  enabled: boolean;
+  /** Learning and routines are opt-in (default off). */
+  optIn: boolean;
+  label: string;
+  note: string;
+}
+
+const SYNC_CATEGORY_META: Record<
+  SyncCategoryId,
+  Pick<SyncCategoryRow, "label" | "note" | "optIn">
+> = {
+  workboard: {
+    label: "Workboard & Open Loops",
+    note: "",
+    optIn: false,
+  },
+  chatOrg: {
+    label: "Chat pins & folders",
+    note: "",
+    optIn: false,
+  },
+  notices: {
+    label: "Notification read state",
+    note: "",
+    optIn: false,
+  },
+  printLab: {
+    label: "Print Lab filament & calibration",
+    note: "",
+    optIn: false,
+  },
+  learning: {
+    label: "Adaptive Learning",
+    note:
+      "Shares portable preferences and habits across paired computers. Sensitive, health, and location details stay on this computer.",
+    optIn: true,
+  },
+  routines: {
+    label: "Routines & automations",
+    note: "Shares portable definitions. Each routine runs only on its owner device.",
+    optIn: true,
+  },
+};
+
+type SyncCategoryWire = {
+  id: SyncCategoryId;
+  enabled: boolean;
+  optIn?: boolean;
+  label?: string;
+  note?: string;
+};
+
+function normalizeSyncCategory(row: SyncCategoryWire): SyncCategoryRow {
+  const meta = SYNC_CATEGORY_META[row.id];
+  return {
+    id: row.id,
+    enabled: row.enabled,
+    optIn: row.optIn ?? meta.optIn,
+    label: row.label ?? meta.label,
+    note: row.note ?? meta.note,
+  };
+}
+
+/** Devices → per-category mesh sync toggles (mesh-sync categories). */
+export function getSyncCategories(): Promise<SyncCategoryRow[]> {
+  return invoke<SyncCategoryWire[]>("get_sync_categories").then((rows) => rows.map(normalizeSyncCategory));
+}
+
+export function setSyncCategory(id: SyncCategoryId, enabled: boolean): Promise<SyncCategoryRow[]> {
+  return invoke<SyncCategoryWire[]>("set_sync_category", { id, enabled }).then((rows) =>
+    rows.map(normalizeSyncCategory),
+  );
+}
+
 /** Address and code for the Sharing Copy button. */
 export function shareCopyText(address: string, code: string): string {
   return `${address} ${code}`;
@@ -4267,11 +4479,26 @@ export interface FleetLink {
   usingHostGpu?: boolean;
   lastSyncAt?: number | null;
   lastSyncError?: string | null;
-  syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
+  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "error";
   quarantinedSkills?: string[];
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
   meshLink?: boolean;
+}
+
+/** Categories a peer's applied sync touched (no content). */
+export interface SyncApplied {
+  prefs: boolean;
+  memory: boolean;
+  chats: boolean;
+  skills: boolean;
+  catchup: boolean;
+}
+
+export const SYNC_APPLIED_EVENT = "sync://applied";
+
+export function onSyncApplied(handler: (applied: SyncApplied) => void): Promise<UnlistenFn> {
+  return subscribe<SyncApplied>(SYNC_APPLIED_EVENT, handler);
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
@@ -4288,6 +4515,34 @@ export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
 }
 
+/** Deferred large attachment waiting for bytes from another device. */
+export interface DeferredAttachment {
+  sessionId: string;
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export type BlobFetchStatus = "ready" | "pulling" | "unavailableOffline";
+
+export function listChatDeferredAttachments(
+  conversationId: string,
+): Promise<DeferredAttachment[]> {
+  return invoke<DeferredAttachment[]>("list_chat_deferred_attachments", {
+    conversationId,
+  });
+}
+
+export function ensureChatAttachment(
+  conversationId: string,
+  name: string,
+): Promise<BlobFetchStatus> {
+  return invoke<BlobFetchStatus>("ensure_chat_attachment", {
+    conversationId,
+    name,
+  });
+}
+
 export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("unpair_fleet_peer", { hubId });
 }
@@ -4302,6 +4557,14 @@ export function getFleetService(): Promise<FleetServiceView> {
 
 export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export function getSyncPersonalLocations(): Promise<boolean> {
+  return invoke<boolean>("get_sync_personal_locations");
+}
+
+export function setSyncPersonalLocations(on: boolean): Promise<boolean> {
+  return invoke<boolean>("set_sync_personal_locations", { on });
 }
 
 export type TailscaleLinkState =
@@ -5033,6 +5296,43 @@ export function runGithub(tool: GithubTool): Promise<GithubRan> {
   return invoke<GithubRan>("run_github", { tool });
 }
 
+/** Local Git readiness for Connectors → GitHub (never includes credentials). */
+export type GithubReadinessState =
+  | "disconnected"
+  | "checking"
+  | "ready"
+  | "attention"
+  | "missing";
+
+export interface GithubReadinessItem {
+  state: GithubReadinessState;
+  message: string;
+}
+
+export interface GithubReadiness {
+  state: GithubReadinessState;
+  summary: string;
+  git: GithubReadinessItem;
+  gh: GithubReadinessItem;
+  identity: GithubReadinessItem;
+  push: GithubReadinessItem;
+  windowsShell?: GithubReadinessItem;
+  name?: string;
+  email?: string;
+  details: string[];
+  checking: boolean;
+}
+
+/** Read-only snapshot of local Git / gh / Windows readiness. Never writes. */
+export function getGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("get_github_readiness");
+}
+
+/** Apply only missing local Git settings; used by Check / Fix. */
+export function ensureGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("ensure_github_readiness");
+}
+
 /** Connectors → Hooks (src-tauri/src/project_hooks.rs). */
 export type HookOrigin = "user" | "project" | "plugin";
 
@@ -5548,6 +5848,8 @@ export interface HelperWork {
 
 export interface Queue {
   todos: QueueTodo[];
+  /** Chat projection metadata for the active user plan, when any. */
+  plan?: PlanMeta;
   tasks: QueueTask[];
   /** The chat's helper work, also after a relaunch, when it has no tasks. */
   work?: HelperWork[];

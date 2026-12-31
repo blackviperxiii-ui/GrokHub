@@ -250,6 +250,11 @@ impl AmrStore {
         self.writes
     }
 
+    /// True while a locked sealed node is waiting to export after unlock.
+    pub fn has_sealed_deferred(&self) -> bool {
+        !read_sealed_deferred(&self.root).is_empty()
+    }
+
     /// The memory off switch. Later [`Self::remember`] and [`Self::link`]
     /// calls return [`AmrError::WritesOff`] and touch nothing. Forget still
     /// works, so a person can delete a row while learning is off.
@@ -491,7 +496,10 @@ impl AmrStore {
             fs::write(&marker, format!("forgotten: {stamp}\n{extra}")).map_err(io_err)?;
         }
         self.drop_wiki_pages(&|named| named == id.as_str())?;
-        self.unindex(id.as_str())
+        let _ = crate::amr::edge_orset::tombstone_incident(&self.root, id.as_str());
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// True when the node is stored sealed (`nodes/<id>.sealed`).
@@ -561,7 +569,9 @@ impl AmrStore {
                 quoted.as_deref() == Some(line)
             })?;
             self.drop_wiki_pages(&|named| named == id.as_str())?;
-            return self.unindex(id.as_str());
+            self.unindex(id.as_str())?;
+            crate::sync_signal::local_write();
+            return Ok(());
         }
         match fs::remove_file(&marker) {
             Ok(()) => {}
@@ -580,6 +590,7 @@ impl AmrStore {
                 }
             }
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -599,7 +610,9 @@ impl AmrStore {
                 Err(err) => return Err(io_err(err)),
             }
         }
-        self.unindex(id.as_str())
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// A node recall leaves out though it is live: proposed, paused, or from
@@ -634,7 +647,10 @@ impl AmrStore {
         let id = NodeId::parse(id)?;
         let marker = self.node_path(&id)?.with_extension(TOMBSTONE_EXT);
         match fs::remove_file(&marker) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::sync_signal::local_write();
+                Ok(())
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(err)),
         }
@@ -1087,6 +1103,7 @@ impl AmrStore {
         if !draft.sensitivity.sealed() && self.index_path().is_file() && !is_proposed(&node) {
             AmrIndex::open(&self.index_path())?.add(&node)?;
         }
+        crate::sync_signal::local_write();
         Ok(id)
     }
 
@@ -1143,6 +1160,7 @@ impl AmrStore {
         {
             AmrIndex::open(&self.index_path())?.add(node)?;
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1185,24 +1203,29 @@ impl AmrStore {
 
     /// Incorporate new evidence only into an eligible inferred card. A
     /// repeated inference cannot reopen a correction or write the metadata
-    /// of a private observation into a less restricted existing card.
+    /// of a private observation into a less restricted existing card. Says
+    /// whether the card took it in.
     pub(super) fn touch_context(
         &self,
         id: &str,
         meta: &ContextMeta,
         sensitivity: Sensitivity,
         now_ms: u64,
-    ) -> Result<u32, AmrError> {
+    ) -> Result<bool, AmrError> {
         self.with_root_lock(|| {
             let mut node = self
                 .live_node(id)
                 .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
             if node.source == "user"
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "edited" | "pinned"))
                 || self.is_paused(id)
                 || self.superseded_ids().contains(id)
                 || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)
             {
-                return Ok(node.profile.evidence());
+                return Ok(false);
             }
             node.add_evidence(1);
             let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
@@ -1225,7 +1248,7 @@ impl AmrStore {
                 }
             }
             self.rewrite_locked(&node)?;
-            Ok(node.profile.evidence)
+            Ok(true)
         })
     }
 
@@ -1270,6 +1293,15 @@ impl AmrStore {
             .open(dir.join("edges.jsonl"))
             .map_err(io_err)?;
         writeln!(file, "{line}").map_err(io_err)?;
+        let tag = format!("{}:{}", crate::now_ms(), &sha256_hex(line.as_bytes())[..12]);
+        let _ = crate::amr::edge_orset::add_local(
+            &self.root,
+            edge.from.as_str(),
+            edge.rel.as_str(),
+            edge.to.as_str(),
+            &tag,
+        );
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1499,9 +1531,27 @@ impl AmrStore {
         now_ms: u64,
         max_bytes: usize,
     ) -> Result<(AmrDelta, bool), AmrError> {
+        self.export_delta_page_for(since_cursor, source_device_id, now_ms, max_bytes, None)
+    }
+
+    /// Page export that skips AMR nodes this device received from `for_peer`.
+    pub fn export_delta_page_for(
+        &self,
+        since_cursor: u64,
+        source_device_id: &str,
+        now_ms: u64,
+        max_bytes: usize,
+        for_peer: Option<&str>,
+    ) -> Result<(AmrDelta, bool), AmrError> {
         self.with_root_lock(|| {
             let meta = self.refresh_sync_meta_locked(now_ms, &BTreeMap::new(), &[])?;
-            self.export_delta_page_with_meta(since_cursor, source_device_id, meta, max_bytes)
+            self.export_delta_page_with_meta(
+                since_cursor,
+                source_device_id,
+                meta,
+                max_bytes,
+                for_peer,
+            )
         })
     }
 
@@ -1511,7 +1561,7 @@ impl AmrStore {
         source_device_id: &str,
         meta: SyncMeta,
     ) -> Result<AmrDelta, AmrError> {
-        self.export_delta_page_with_meta(since_cursor, source_device_id, meta, usize::MAX)
+        self.export_delta_page_with_meta(since_cursor, source_device_id, meta, usize::MAX, None)
             .map(|(delta, _)| delta)
     }
 
@@ -1521,6 +1571,7 @@ impl AmrStore {
         source_device_id: &str,
         meta: SyncMeta,
         max_bytes: usize,
+        for_peer: Option<&str>,
     ) -> Result<(AmrDelta, bool), AmrError> {
         enum Change<'a> {
             Node(&'a str, &'a SyncNodeMeta),
@@ -1545,6 +1596,7 @@ impl AmrStore {
         let mut used = 0usize;
         let mut last_rev = since_cursor;
         let mut more = false;
+        let mut sealed_floor: Option<u64> = None;
         for (rev, change) in changes {
             let taken = !nodes.is_empty() || !edges.is_empty();
             match change {
@@ -1555,6 +1607,14 @@ impl AmrStore {
                     };
                     let local = self.read_local_sync_state(&id);
                     if local.sealed_locked {
+                        // Keep the public cursor behind this sealed node so it
+                        // is re-exported after unlock. Later public nodes still
+                        // travel on this page.
+                        mark_sealed_deferred(&self.root, id_str);
+                        sealed_floor = Some(sealed_floor.map_or(rev, |f| f.min(rev)));
+                        continue;
+                    }
+                    if for_peer.is_some_and(|p| node_meta.held_by.contains(p)) {
                         last_rev = rev;
                         continue;
                     }
@@ -1574,6 +1634,7 @@ impl AmrStore {
                         paused_at_ms: node_meta.paused_at_ms,
                         tombstone: local.tombstone,
                         rev: node_meta.rev,
+                        hlc: Some(nyx_proto::hub_sync::SyncHlc::from_ms(node_meta.updated_ms)),
                     };
                     let len = json_len(&node);
                     if taken && used.saturating_add(len) > max_bytes {
@@ -1597,6 +1658,13 @@ impl AmrStore {
             }
             last_rev = rev;
         }
+        if let Some(floor) = sealed_floor {
+            let cap = floor.saturating_sub(1).max(since_cursor);
+            last_rev = last_rev.min(cap);
+            if last_rev == since_cursor {
+                more = false;
+            }
+        }
         nodes.sort_by(|a, b| a.rev.cmp(&b.rev).then_with(|| a.id.cmp(&b.id)));
         edges.sort_by(|a, b| {
             a.from
@@ -1605,18 +1673,51 @@ impl AmrStore {
                 .then_with(|| a.to.cmp(&b.to))
         });
 
+        if let Ok(local_edges) = self.edges() {
+            let triples: Vec<(String, String, String)> = local_edges
+                .iter()
+                .map(|e| (e.from.clone(), e.rel.as_str().to_string(), e.to.clone()))
+                .collect();
+            let _ = crate::amr::edge_orset::ensure_legacy(&self.root, &triples);
+        }
+        let (or_edges, edge_tombstones) = crate::amr::edge_orset::export_edges(&self.root);
+        let edges = if or_edges.is_empty() {
+            edges
+        } else {
+            or_edges
+                .into_iter()
+                .filter(|e| {
+                    let key = format!("{}|{}|{}", e.from, e.rel, e.to);
+                    meta.edges.get(&key).copied().unwrap_or(u64::MAX) > since_cursor
+                })
+                .collect()
+        };
+        let edge_tombstones: Vec<_> = edge_tombstones
+            .into_iter()
+            .filter(|t| {
+                let key = format!("tomb|{}|{}|{}|{}", t.from, t.rel, t.to, t.tag);
+                meta.edge_tombs.get(&key).copied().unwrap_or(u64::MAX) > since_cursor
+            })
+            .collect();
+
         Ok((
             AmrDelta {
                 version: AMR_DELTA_VERSION,
                 source_device_id: source_device_id.trim().to_string(),
                 since_cursor,
-                next_cursor: if more { last_rev } else { meta.cursor },
+                next_cursor: if more || sealed_floor.is_some() {
+                    last_rev
+                } else {
+                    meta.cursor
+                },
                 nodes,
                 edges,
                 skills: Vec::new(),
                 prefs: Vec::new(),
                 chats: Vec::new(),
                 attachments: Vec::new(),
+                edge_tombstones,
+                ..AmrDelta::default()
             },
             more,
         ))
@@ -1849,36 +1950,20 @@ impl AmrStore {
             }
         }
 
-        let existing_edges = self.edges()?;
-        let mut seen_edges: BTreeSet<String> = existing_edges.iter().map(edge_key).collect();
-        let mut new_edges: Vec<Edge> = Vec::new();
-        for remote_edge in &delta.edges {
-            let from = NodeId::parse(&remote_edge.from)?;
-            let to = NodeId::parse(&remote_edge.to)?;
-            let rel = EdgeRel::parse(&remote_edge.rel)?;
-            let edge = Edge {
-                from: from.as_str().to_string(),
-                to: to.as_str().to_string(),
-                rel,
-            };
-            let key = edge_key(&edge);
-            if seen_edges.insert(key) {
-                new_edges.push(edge);
-            }
-        }
-        new_edges.sort_by(|a, b| {
-            a.from
-                .cmp(&b.from)
-                .then_with(|| a.rel.as_str().cmp(b.rel.as_str()))
-                .then_with(|| a.to.cmp(&b.to))
-        });
+        let edges_added =
+            crate::amr::edge_orset::merge_remote(&self.root, &delta.edges, &delta.edge_tombstones)
+                .map_err(AmrError::Io)?;
 
         let mut summary = AmrMergeSummary::default();
-        if plan.is_empty() && new_edges.is_empty() {
+        if plan.is_empty() && edges_added == 0 && delta.edge_tombstones.is_empty() {
             if !bump_tombstone_revs.is_empty() || !paused_overrides.is_empty() {
                 let _ =
                     self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
             }
+            self.mark_nodes_from_peer(
+                &delta.source_device_id,
+                delta.nodes.iter().map(|n| n.id.as_str()),
+            )?;
             return Ok(summary);
         }
 
@@ -1887,8 +1972,9 @@ impl AmrStore {
         if !self.is_initialized() {
             self.init()?;
         }
-        if had_existing_state {
+        if had_existing_state && crate::mesh_sync_pass::take_amr_backup_slot() {
             summary.backup_dir = Some(self.create_sync_backup(now_ms)?);
+            crate::mesh_sync_pass::note_amr_backup();
         }
 
         let mut index_dirty = false;
@@ -1935,27 +2021,41 @@ impl AmrStore {
             index_dirty = true;
         }
 
-        if !new_edges.is_empty() {
-            let edges_dir = self.root.join("edges");
-            fs::create_dir_all(&edges_dir).map_err(io_err)?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(edges_dir.join("edges.jsonl"))
-                .map_err(io_err)?;
-            for edge in &new_edges {
-                let line = serde_json::to_string(edge)
-                    .map_err(|err| AmrError::BadEdge(err.to_string()))?;
-                writeln!(file, "{line}").map_err(io_err)?;
-            }
-            summary.edges_added = new_edges.len();
+        if edges_added > 0 {
+            summary.edges_added = edges_added;
         }
 
         if index_dirty {
             self.rebuild_sync_index()?;
         }
         self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
+        self.mark_nodes_from_peer(
+            &delta.source_device_id,
+            delta.nodes.iter().map(|n| n.id.as_str()),
+        )?;
         Ok(summary)
+    }
+
+    fn mark_nodes_from_peer<'a>(
+        &self,
+        peer_id: &str,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Result<(), AmrError> {
+        if peer_id.trim().is_empty() {
+            return Ok(());
+        }
+        let mut meta = read_sync_meta(&self.root)?;
+        let mut dirty = false;
+        for id in ids {
+            if let Some(entry) = meta.nodes.get_mut(id) {
+                entry.origin_node = Some(peer_id.to_string());
+                dirty |= entry.held_by.insert(peer_id.to_string());
+            }
+        }
+        if dirty {
+            write_sync_meta(&self.root, &meta)?;
+        }
+        Ok(())
     }
 
     fn rebuild_sync_index(&self) -> Result<(), AmrError> {
@@ -1997,6 +2097,7 @@ impl AmrStore {
             Some(AmrSyncTombstone {
                 forgotten_at_ms,
                 raw,
+                hlc: Some(nyx_proto::hub_sync::SyncHlc::from_ms(forgotten_at_ms)),
             })
         } else {
             None
@@ -2083,7 +2184,16 @@ impl AmrStore {
             };
             let local = self.read_local_sync_state(&id);
             if local.sealed_locked {
+                mark_sealed_deferred(&self.root, id_str);
                 continue;
+            }
+            if take_sealed_deferred(&self.root, id_str) {
+                // Unlock: bump so peers that already advanced still pull it.
+                if let Some(prev) = meta.nodes.get_mut(id_str) {
+                    meta.cursor = meta.cursor.saturating_add(1);
+                    prev.rev = meta.cursor;
+                    changed = true;
+                }
             }
             let canonical_md = local
                 .node
@@ -2137,6 +2247,8 @@ impl AmrStore {
                         paused: local.paused,
                         paused_at_ms,
                         tombstone_at_ms,
+                        origin_node: None,
+                        held_by: BTreeSet::new(),
                     },
                 );
                 changed = true;
@@ -2182,6 +2294,15 @@ impl AmrStore {
         if meta.edges.len() != before_edges {
             changed = true;
         }
+        let (_, tombs) = crate::amr::edge_orset::export_edges(&self.root);
+        for tomb in tombs {
+            let key = format!("tomb|{}|{}|{}|{}", tomb.from, tomb.rel, tomb.to, tomb.tag);
+            if !meta.edge_tombs.contains_key(&key) {
+                meta.cursor = meta.cursor.saturating_add(1);
+                meta.edge_tombs.insert(key, meta.cursor);
+                changed = true;
+            }
+        }
 
         if changed
             && !self.scratch
@@ -2199,6 +2320,8 @@ struct SyncMeta {
     cursor: u64,
     nodes: BTreeMap<String, SyncNodeMeta>,
     edges: BTreeMap<String, u64>,
+    #[serde(default)]
+    edge_tombs: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2210,6 +2333,10 @@ struct SyncNodeMeta {
     paused: bool,
     paused_at_ms: u64,
     tombstone_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_node: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    held_by: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -2407,6 +2534,47 @@ fn sha256_bytes(text: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+const SEALED_DEFERRED_FILE: &str = "mesh-sealed-cursors.json";
+
+fn sealed_deferred_path(root: &Path) -> PathBuf {
+    root.join(SEALED_DEFERRED_FILE)
+}
+
+fn read_sealed_deferred(root: &Path) -> BTreeSet<String> {
+    fs::read_to_string(sealed_deferred_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_sealed_deferred(root: &Path, ids: &BTreeSet<String>) {
+    let body = serde_json::to_vec_pretty(ids).unwrap_or_else(|_| b"[]".to_vec());
+    let _ = crate::work_file::write_private_atomic(&sealed_deferred_path(root), &body);
+}
+
+fn mark_sealed_deferred(root: &Path, id: &str) {
+    let mut ids = read_sealed_deferred(root);
+    if ids.insert(id.to_string()) {
+        write_sealed_deferred(root, &ids);
+    }
+}
+
+fn take_sealed_deferred(root: &Path, id: &str) -> bool {
+    let mut ids = read_sealed_deferred(root);
+    if ids.remove(id) {
+        write_sealed_deferred(root, &ids);
+        true
+    } else {
+        false
+    }
+}
+
 fn sensitivity_rank(s: Sensitivity) -> u8 {
     match s {
         Sensitivity::Plain => 0,
@@ -2536,7 +2704,13 @@ fn decode_edge_key(key: &str) -> Option<AmrSyncEdge> {
     if from.is_empty() || rel.is_empty() || to.is_empty() {
         return None;
     }
-    Some(AmrSyncEdge { from, to, rel })
+    Some(AmrSyncEdge {
+        from,
+        to,
+        rel,
+        tag: None,
+        removed: false,
+    })
 }
 
 /// How long a node file must sit untouched before a parse failure counts as damage.

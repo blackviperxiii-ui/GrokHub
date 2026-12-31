@@ -9,21 +9,28 @@ use tauri::{AppHandle, State};
 
 #[cfg(desktop)]
 use crate::startup_timing;
-use crate::{shell_update, ShellState};
+use crate::{off_main, off_main_in_turn, shell_update, ShellState};
 
 #[tauri::command]
-pub(crate) fn get_update_status(state: State<'_, ShellState>) -> shell_update::UpdateView {
-    shell_update::UpdateView::now(&state.config_dir)
+pub(crate) async fn get_update_status(
+    state: State<'_, ShellState>,
+) -> Result<shell_update::UpdateView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || shell_update::UpdateView::now(&dir)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_update_channel(
+pub(crate) async fn set_update_channel(
     state: State<'_, ShellState>,
     channel: String,
 ) -> Result<shell_update::UpdateView, String> {
     let channel = nyx_core::Channel::parse(&channel).ok_or("unknown channel")?;
-    shell_update::set_channel(&state.config_dir, channel)?;
-    Ok(shell_update::UpdateView::now(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        shell_update::set_channel(&dir, channel)?;
+        Ok(shell_update::UpdateView::now(&dir))
+    })
+    .await?
 }
 
 #[tauri::command]

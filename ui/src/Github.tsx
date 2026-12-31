@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { getGithub, runGithub, saveGithubToken, type GithubRan, type GithubTool, type GithubView } from "./api";
+import { GitReadiness } from "./features/connectors/GitReadiness";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 
-export const GITHUB_NOTE = "Read-only. Who am I and List repos use your token. Nothing is ever written to GitHub.";
+export const GITHUB_NOTE =
+  "Who am I and List repos only read from GitHub. Connecting also fills in any missing local Git settings on this computer.";
 
 export const TOKEN_SET = "A token is saved in your keyring.";
 
@@ -61,6 +63,7 @@ export function Github() {
       <h2>GitHub</h2>
       <p className="note">{GITHUB_NOTE}</p>
       {view && <p className="note">{view.tokenSet ? TOKEN_SET : TOKEN_UNSET}</p>}
+      <GitReadiness />
       <form
         className="card-buttons"
         onSubmit={(e) => {

@@ -1,6 +1,7 @@
-//! Auto keeps casual chat on this computer: cold or warm, whatever kind of
-//! model is installed, however long the chat is and wherever its last turn
-//! went. Hard work still leaves, and every casual turn that leaves says why.
+//! Auto keeps casual chat on this computer when a local model is installed:
+//! cold or warm, whatever kind of model, however long the chat is and wherever
+//! its last turn went. With none installed the turn goes online. Hard work
+//! still leaves, and every casual turn that leaves says why.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use super::chat_online_first_tests::{
     non_holdout_session, setup_env, CodeSessionGuard, CountingLocalRt, HolderGuard,
 };
+use super::connectivity::ForceOffline;
 use super::hardware_profiler::PlanForTests;
 use super::live::{self, RouteCall};
 use super::local::{self, ForceOn, LocalRuntime};
@@ -21,7 +23,10 @@ use super::local_sidecar::{self, SidecarHolder};
 use super::route_mode::{self, RouteMode, TurnOverride};
 use super::stages_tests::plan;
 use super::{local_fit, Route};
-use crate::client::{ContentPart, InputItem, ResponsesRequest};
+use crate::client::{
+    ClientError, ContentPart, InputItem, ModelClient, ResponsesRequest, StreamEvent, TurnOutput,
+};
+use crate::CancelToken;
 
 const NOW: u64 = 1_000_000;
 const POKING: &str = "everyone at spacexi is just casually poking the bear...";
@@ -169,6 +174,17 @@ fn away(route: &Route, reason: &str) {
     );
 }
 
+/// Casual chat paused instead of leaving this computer.
+#[track_caller]
+fn held(route: &Route, rule: &str) {
+    assert!(route.no_route, "{:?}", route.rule_ids);
+    assert!(
+        route.rule_ids.iter().any(|r| r == rule),
+        "{:?}",
+        route.rule_ids
+    );
+}
+
 /// A saved chat of `turns` long exchanges that ends in `ask`.
 fn long_chat(session: &str, turns: usize, ask: &str) -> ResponsesRequest {
     let say = |role: &str, text: String| InputItem::Message {
@@ -226,6 +242,7 @@ fn both_reported_messages_stay_here_cold_and_warm() {
 fn a_computer_that_was_never_profiled_still_answers_casual_chat() {
     let chat = Chat::new("lf-unprofiled", &[GENERAL]);
     drop(PlanForTests::set(plan(HardwareTier::Tier1)));
+    super::hardware_profiler::forget_live_for_tests();
     assert!(super::hardware_profiler::current().is_none());
     let _cold = cold_device();
     here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), GENERAL);
@@ -247,10 +264,9 @@ fn keep_local_on_a_coder_keeps_the_next_casual_turn_here_too() {
         // Code has the model, so this turn went to the cloud.
         let _code = CodeSessionGuard::set("lf-keep-code");
         local_sidecar::set_holder(SidecarHolder::Code);
-        away(&chat.route(&long(1, POKING)), "local:busy_code");
+        held(&chat.route(&long(1, POKING)), "chat:code_holds_local");
         local_sidecar::clear_holder();
     }
-    assert!(live::session_model(&chat.session).is_some());
     route_mode::note_override(&chat.dir, &chat.session, TurnOverride::KeepLocal).unwrap();
     assert_eq!(live::session_model(&chat.session), None);
 
@@ -290,13 +306,13 @@ fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
     assert_eq!(sent, before);
     // Asking twice cuts nothing for later: a real fit still starts clean.
     assert!(local_fit::would_fit(&sent, 8_192));
-    let (roomy, done) = local_fit::fit(&sent, 262_144);
+    let (roomy, done) = local_fit::fit(&sent, 262_144, false, false);
     assert_eq!(done.turns_dropped, 0);
     assert_eq!(roomy.input.len(), 122);
 }
 
 #[test]
-fn an_ask_that_needs_more_than_the_window_leaves_and_says_so() {
+fn an_ask_that_needs_more_than_the_window_stays_on_this_computer() {
     let chat = Chat::new("lf-needs-all", &[GENERAL]);
     let _cold = cold_device();
     for (turn, ask) in [
@@ -312,7 +328,7 @@ fn an_ask_that_needs_more_than_the_window_leaves_and_says_so() {
             request: Some(&sent),
             ..chat.say(turn, &ask)
         };
-        away(&chat.route(&call), "stage2:context");
+        here(&chat.route(&call), GENERAL);
     }
 }
 
@@ -346,6 +362,213 @@ fn with_no_local_model_the_footer_says_so() {
     );
 }
 
+/// A client that must not be asked: the turn has nowhere to go.
+struct Nowhere;
+
+impl ModelClient for Nowhere {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        _on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        panic!("no model should be asked");
+    }
+}
+
+fn casual_ask(session: &str) -> ResponsesRequest {
+    ResponsesRequest {
+        model: "grok-4.3".into(),
+        effort: None,
+        input: vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText(HOWS_YOUR_DAY.into())],
+        }],
+        conversation_id: session.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    }
+}
+
+fn no_local_casual_call<'a>(session: &'a str) -> RouteCall<'a> {
+    RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: "grok-4.3",
+        session,
+        turn_id: Some(1),
+        text: HOWS_YOUR_DAY,
+        ctx_tokens: 900,
+        providers: true,
+        needs_tools: true,
+        ..RouteCall::default()
+    }
+}
+
+fn assert_no_local_stream_fails_without_asking_for_a_local_model(session: &str) {
+    let streamed = live::stream_routed(
+        &Nowhere,
+        &casual_ask(session),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    let err = streamed.expect_err("no local model and no online route");
+    let text = err.to_string();
+    assert_eq!(text, local::NO_RUNTIME_MSG);
+    assert!(!text.contains("needs a local model"), "{text}");
+}
+
+#[test]
+fn casual_chat_with_no_local_and_no_online_fails_without_asking_for_a_local_model() {
+    // Offline, and nothing installed to answer here.
+    let dir = setup_env("lf-none-offline", true, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _off = ForceOn::with(None);
+    let _offline = ForceOffline::on();
+    super::connectivity::sync_from_core();
+    let session = non_holdout_session("lf-none-offline");
+    let decision = live::decide(&dir, &no_local_casual_call(&session), NOW);
+    assert_eq!(decision.route.provider, "local");
+    assert!(!decision
+        .route
+        .rule_ids
+        .iter()
+        .any(|r| r == live::CASUAL_NEEDS_LOCAL));
+    assert_no_local_stream_fails_without_asking_for_a_local_model(&session);
+    let _ = std::fs::remove_dir_all(dir);
+    drop(_offline);
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+
+    // Online, but no sign-in, no key, and no local model.
+    let _online = nyx_core::offline::force_for_thread(false);
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+    let dir = setup_env("lf-none-unsigned", false, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _off = ForceOn::with(None);
+    let session = non_holdout_session("lf-none-unsigned");
+    let decision = live::decide(&dir, &no_local_casual_call(&session), NOW);
+    assert!(
+        decision.route.rule_ids.iter().any(|r| r == "local:no_keys"),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert!(!decision
+        .route
+        .rule_ids
+        .iter()
+        .any(|r| r == live::CASUAL_NEEDS_LOCAL));
+    assert_no_local_stream_fails_without_asking_for_a_local_model(&session);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Counts replies from the loaded on-device model.
+struct CoderRt(Arc<AtomicUsize>);
+impl LocalRuntime for CoderRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.4 }))
+    }
+    fn chat_stream(
+        &self,
+        _m: &[local::ChatMessage],
+        d: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        d("fn add() {}");
+        Ok("fn add() {}".into())
+    }
+}
+
+/// `Nowhere` panics on any online call, so a reply proves none was made.
+#[test]
+fn offline_a_code_turn_is_answered_by_the_installed_coder_with_no_online_call() {
+    const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+    let chat = Chat::new("lf-offline-coder", &[GENERAL, CODER_30B]);
+    let _offline = ForceOffline::on();
+    let _refuse = nyx_core::offline::force_for_thread(true);
+    super::connectivity::sync_from_core();
+    let replies = Arc::new(AtomicUsize::new(0));
+    let _device = ForceOn::with(Some(Arc::new(CoderRt(replies.clone()))));
+    let _loaded = Loaded::set(CODER_30B);
+    let ask = "write a rust function that adds two numbers";
+    let mut req = casual_ask(&chat.session);
+    req.input = vec![InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(ask.into())],
+    }];
+    let route = chat.route(&RouteCall {
+        class: "code:edit-small",
+        ..chat.say(1, ask)
+    });
+    assert_eq!(route.provider, "local", "{:?}", route.rule_ids);
+    assert_eq!(route.model, CODER_30B, "{:?}", route.rule_ids);
+    let out = live::stream_routed(
+        &Nowhere,
+        &req,
+        &CancelToken::new(),
+        &mut |_| {},
+        "code:edit-small",
+    )
+    .expect("answered here");
+    assert_eq!(out.text, "fn add() {}");
+    assert_eq!(replies.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+struct GovReset;
+impl Drop for GovReset {
+    fn drop(&mut self) {
+        super::local_gov::reset_for_test();
+    }
+}
+
+#[test]
+fn casual_chat_pauses_when_an_installed_model_is_unloaded_for_a_game() {
+    use nyx_core::local_governor::Level;
+    let chat = Chat::new("lf-unload", &[GENERAL]);
+    let _cold = cold_device();
+    let _lock = super::local_gov::test_lock();
+    let _reset = GovReset;
+    super::local_gov::reset_for_test();
+    super::local_gov::apply(Level::Unload, "a game is running");
+    let _game = super::gaming::ForceGamingGuard::set(Some(true));
+    let decision = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
+    assert!(decision.paused(), "{:?}", decision.route.rule_ids);
+    assert!(
+        decision.route.rule_ids.iter().any(|r| r == "local:paused"),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert!(
+        !decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == live::CASUAL_NEEDS_LOCAL),
+        "{:?}",
+        decision.route.rule_ids
+    );
+    assert_eq!(decision.pause_text(), local::LOCAL_PAUSED_MSG);
+    let streamed = live::stream_routed(
+        &Nowhere,
+        &casual_ask(&chat.session),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    let err = streamed.expect_err("paused local model must not go online");
+    let text = err.to_string();
+    assert_eq!(text, local::LOCAL_PAUSED_MSG);
+    assert!(!text.contains("needs a local model"), "{text}");
+}
+
 #[test]
 fn a_casual_turn_after_a_cloud_turn_comes_back_at_any_length() {
     for tokens in [2_000, 15_999, 16_000, 40_000] {
@@ -366,6 +589,93 @@ fn a_casual_turn_after_a_cloud_turn_comes_back_at_any_length() {
         assert_eq!(again.provider, "xai", "{tokens}: {:?}", again.rule_ids);
         here(&chat.route(&at(4, POKING)), GENERAL);
     }
+}
+
+/// An everyday cloud model is pinned to a long chat where a flagship isn't.
+#[test]
+fn a_long_chat_leaves_the_everyday_cloud_model_it_was_on() {
+    for warm in [false, true] {
+        let chat = Chat::new(&format!("lf-pin-{warm}"), &[GENERAL]);
+        let sent = long_chat(&chat.session, 40, HOWS_YOUR_DAY);
+        live::keep_session_model(&chat.session, 1, "grok-4.3");
+        let _device = if warm { warm_device() } else { cold_device() };
+        let _loaded = warm.then(|| Loaded::set(GENERAL));
+        let call = RouteCall {
+            ctx_tokens: 40_000,
+            request: Some(&sent),
+            ..chat.say(2, HOWS_YOUR_DAY)
+        };
+        here(&chat.route(&call), GENERAL);
+    }
+}
+
+#[test]
+fn a_question_about_what_was_said_before_needs_the_untrimmed_chat() {
+    let chat = Chat::new("lf-look-back", &[GENERAL]);
+    let _cold = cold_device();
+    let ask = "what did I say at the start of this conversation?";
+    let route = |turns, turn| {
+        let sent = long_chat(&chat.session, turns, ask);
+        chat.route(&RouteCall {
+            ctx_tokens: crate::compact::estimate_input_tokens(&sent.input),
+            request: Some(&sent),
+            ..chat.say(turn, ask)
+        })
+    };
+    here(&route(2, 1), GENERAL);
+    away(&route(60, 2), "stage2:context");
+}
+
+#[test]
+fn small_talk_never_asks_for_the_whole_chat() {
+    for text in [
+        POKING,
+        HOWS_YOUR_DAY,
+        "earlier today I went for a run",
+        "tell me a joke",
+    ] {
+        assert!(!super::ask::needs_whole_chat(text), "{text}");
+    }
+    for text in [
+        "What did I say at the start of this conversation?",
+        "what did we decide about the name",
+        "recap our chat",
+    ] {
+        assert!(super::ask::needs_whole_chat(text), "{text}");
+    }
+}
+
+#[test]
+fn a_coder_pinned_in_settings_may_chat() {
+    let dir = crate::harness::test_dir("lf-pinned-coder");
+    let requested = GENERAL;
+    assert!(super::local_swap::chat_avoids_coders(&dir, requested));
+    std::fs::write(
+        dir.join("local_ai.json"),
+        json!({ "preferredModel": CODER }).to_string(),
+    )
+    .unwrap();
+    assert!(!super::local_swap::chat_avoids_coders(&dir, requested));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_pinned_model_is_the_one_planned() {
+    let dir = std::env::temp_dir().join(format!("grokhub-lf-forced-{}", std::process::id()));
+    let forced = dir.join("mine.gguf");
+    let listed = dir.join("listed.gguf");
+    assert_eq!(
+        super::cold_start::file_to_start(true, forced.clone(), Some(listed.clone())),
+        forced
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), Some(listed.clone())),
+        listed
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), None),
+        forced
+    );
 }
 
 #[test]

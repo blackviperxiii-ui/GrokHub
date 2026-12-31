@@ -1,6 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { flushSync } from "react-dom";
-import type { StripChip } from "../../Chips";
+import type { RowHold, StripChip } from "../../Chips";
 import { reducedMotion } from "../../rubberBand";
 import { ChipItem } from "./ChipItem";
 import { moveChipFocus, useSlotKeys, useTabStop, type ChipTap } from "./chipKeys";
@@ -74,6 +74,7 @@ export function ComposerChips({
   label,
   busy,
   keys,
+  hold,
   onTap,
   onHide,
 }: {
@@ -82,6 +83,8 @@ export function ComposerChips({
   busy: boolean;
   /** Alt+1..3 tap the chips in the row. */
   keys: boolean;
+  /** Says when the pointer or the keyboard is on the row. */
+  hold?: RowHold;
   onTap: (chip: StripChip, tap: ChipTap) => void;
   onHide?: (chip: StripChip) => void;
 }) {
@@ -222,7 +225,13 @@ export function ComposerChips({
       role="toolbar"
       aria-label={label}
       onKeyDown={onKeyDown}
-      onFocus={onFocus}
+      onFocus={(event) => {
+        onFocus(event);
+        hold?.onFocus(event);
+      }}
+      onBlur={hold?.onBlur}
+      onPointerEnter={hold?.onPointerEnter}
+      onPointerLeave={hold?.onPointerLeave}
       data-open="true"
       data-layout={plan.layout}
       data-align={plan.align}

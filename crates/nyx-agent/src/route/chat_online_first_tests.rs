@@ -243,7 +243,7 @@ pub(super) fn non_holdout_session(prefix: &str) -> String {
 }
 
 #[test]
-fn chat_online_code_loaded_light_ask_picks_openrouter_never_local() {
+fn chat_online_code_loaded_light_ask_pauses_instead_of_leaving() {
     let dir = setup_env(
         "c0117-light-or",
         true,
@@ -276,31 +276,16 @@ fn chat_online_code_loaded_light_ask_picks_openrouter_never_local() {
         ..RouteCall::default()
     };
     let d = live::decide(&dir, &call, NOW);
-    assert!(
-        d.route.model.starts_with("openrouter/"),
-        "expected openrouter/*, got {} rules={:?}",
-        d.route.model,
-        d.route.rule_ids
-    );
-    assert!(!local::is_local(&d.route.model), "{:?}", d.route);
-    assert!(
-        d.route.rule_ids.iter().any(|r| r == "chat:online_first"),
-        "{:?}",
-        d.route.rule_ids
-    );
+    assert!(d.paused(), "{:?}", d.route);
     assert!(
         d.route
             .rule_ids
             .iter()
-            .any(|r| r == "chat:openrouter_light"),
+            .any(|r| r == "chat:code_holds_local"),
         "{:?}",
         d.route.rule_ids
     );
-    assert!(
-        !d.route.rule_ids.iter().any(|r| r == "size:warm_local"),
-        "{:?}",
-        d.route.rule_ids
-    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -589,7 +574,7 @@ fn a_busy_machine_sends_warm_local_code_turns_to_the_cloud() {
 }
 
 #[test]
-fn live_path_chat_routes_to_cloud_while_code_holds_local() {
+fn live_path_chat_pauses_while_code_holds_local() {
     let dir = setup_env("c0117-live-path", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _holder = HolderGuard::set(Some(SidecarHolder::Code));
@@ -615,11 +600,12 @@ fn live_path_chat_routes_to_cloud_while_code_holds_local() {
         "route-trace: provider={} model={} rules={:?}",
         d.route.provider, d.route.model, d.route.rule_ids
     );
-    assert!(!d.route.no_route, "{:?}", d.route);
-    assert_ne!(d.route.provider, local::PROVIDER_LOCAL, "{:?}", d.route);
-    assert!(!local::is_local(&d.route.model), "{:?}", d.route);
+    assert!(d.paused(), "{:?}", d.route);
     assert!(
-        d.route.rule_ids.iter().any(|r| r == "chat:online_first"),
+        d.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "chat:code_holds_local"),
         "{:?}",
         d.route.rule_ids
     );
@@ -696,8 +682,7 @@ fn guard_table_every_chat_call_path_clears_code_and_warm_flags() {
             providers: true,
             ..RouteCall::default()
         };
-        live::decide_inspect(&dir, &call, NOW, |input| {
-            assert!(!input.local_warm, "{label}: local_warm must be false");
+        let d = live::decide_inspect(&dir, &call, NOW, |input| {
             assert!(
                 !input.local_coding_first,
                 "{label}: local_coding_first must be false"
@@ -711,6 +696,9 @@ fn guard_table_every_chat_call_path_clears_code_and_warm_flags() {
                 "{label}: chat_online_first must be true"
             );
         });
+        if d.casual {
+            assert!(d.paused(), "{label}: {:?}", d.route.rule_ids);
+        }
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1011,6 +999,186 @@ fn auto_route_respects_local_first_toggle_when_not_gaming() {
         d.route.rule_ids.iter().any(|r| r == "code:local_only"),
         "{:?}",
         d.route.rule_ids
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Live Auto path that supersedes the dead `auto_route()` table in #3558/#3563.
+fn subscriber_route(label: &str, warm: bool, text: &str) -> String {
+    let dir = setup_env(
+        label,
+        true,
+        true,
+        false,
+        Some(OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            is_free_tier: Some(true),
+            free_daily_remaining: Some(25),
+            ..OpenRouterQuota::default()
+        }),
+    );
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _on = warm.then(|| {
+        ForceOn::with(Some(Arc::new(CountingLocalRt {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })))
+    });
+    let ep = non_holdout_session(label);
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: XAI_MODEL,
+        episode: &ep,
+        session: &ep,
+        text,
+        ctx_tokens: 400,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert!(!d.route.no_route, "{:?}", d.route);
+    let model = d.route.model.clone();
+    let _ = std::fs::remove_dir_all(dir);
+    model
+}
+
+#[test]
+fn live_casual_small_ask_stays_local_then_free_and_hard_ask_goes_frontier() {
+    let small = "what port is HTTP on?";
+    let here = subscriber_route("live-sub-local", true, small);
+    assert!(local::is_local(&here), "{here}");
+    // No local runtime connected: free cloud before a frontier plan.
+    assert_eq!(subscriber_route("live-sub-free", false, small), OR_FREE);
+    let hard = "think hard: design a fault-tolerant Raft consensus engine and analyze split-brain recovery";
+    assert_eq!(subscriber_route("live-sub-hard", true, hard), XAI_MODEL);
+}
+
+#[test]
+fn live_non_casual_small_ask_takes_free_when_code_holds_the_gpu() {
+    let dir = setup_env(
+        "live-code-holds-free",
+        true,
+        true,
+        false,
+        Some(OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            is_free_tier: Some(true),
+            free_daily_remaining: Some(25),
+            ..OpenRouterQuota::default()
+        }),
+    );
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(Some(SidecarHolder::Code));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+    let ep = non_holdout_session("live-held-small");
+    // Chat surface, but not casual light chat: a short research ask.
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: XAI_MODEL,
+        episode: &ep,
+        session: &ep,
+        text: "summarize the tradeoffs between B-trees and LSM trees for a write-heavy database",
+        ctx_tokens: 800,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert_eq!(
+        d.route.model, OR_FREE,
+        "code holding the GPU must take free cloud for a non-casual small ask, got {} rules={:?}",
+        d.route.model, d.route.rule_ids
+    );
+    assert!(!d.route.rule_ids.iter().any(|r| r == "chat:code_holds_local"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_gaming_small_ask_takes_free_cloud_when_connected() {
+    use super::gaming::ForceGamingGuard;
+
+    let dir = setup_env(
+        "live-game-free",
+        true,
+        true,
+        false,
+        Some(OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            is_free_tier: Some(true),
+            free_daily_remaining: Some(25),
+            ..OpenRouterQuota::default()
+        }),
+    );
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _gaming = ForceGamingGuard::set(Some(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+    let ep = non_holdout_session("live-game-small");
+    let _code = CodeSessionGuard::set(&ep);
+    let call = RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: XAI_MODEL,
+        episode: &ep,
+        session: &ep,
+        text: "rename helper in src/lib.rs",
+        ctx_tokens: 1_500,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert_eq!(
+        d.route.model, OR_FREE,
+        "gaming small ask must take free cloud, got {} rules={:?}",
+        d.route.model, d.route.rule_ids
+    );
+    assert!(
+        d.route.rule_ids.iter().any(|r| r == "auto:gaming_online"),
+        "{:?}",
+        d.route.rule_ids
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_no_cloud_connected_keeps_small_asks_local() {
+    let dir = setup_env("live-no-cloud", false, false, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::clone(&calls),
+    })));
+    let ep = non_holdout_session("live-local-only");
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: XAI_MODEL,
+        episode: &ep,
+        session: &ep,
+        text: "what port is HTTP on?",
+        ctx_tokens: 400,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let started = std::time::Instant::now();
+    let d = live::decide(&dir, &call, NOW);
+    let took = started.elapsed();
+    assert!(
+        local::is_local(&d.route.model),
+        "no cloud connected must stay local, got {} rules={:?}",
+        d.route.model,
+        d.route.rule_ids
+    );
+    assert!(
+        took < std::time::Duration::from_millis(50),
+        "cached availability must not block the turn: {took:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

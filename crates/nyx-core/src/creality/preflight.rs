@@ -54,9 +54,7 @@ impl SelfTest {
     /// smear, or the person opted out: they said no, or the file uses a
     /// pressure advance they measured.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
-        let soft = materials
-            .iter()
-            .any(|m| m.to_ascii_uppercase().contains("TPU"));
+        let soft = materials.iter().any(|m| crate::print3d::safety::is_soft(m));
         if soft || opt_out {
             Self::Off
         } else {
@@ -152,13 +150,20 @@ impl Receipt {
         (&self.target, &self.fingerprint)
     }
 
+    /// Each slicer tool the file uses and the CFS slot that feeds it. Tools
+    /// can skip numbers. Empty when the print does not feed from the CFS.
+    pub fn tool_slots(&self) -> &[(u8, Slot)] {
+        match &self.plan {
+            Plan::Cfs { slots, .. } => slots,
+            _ => &[],
+        }
+    }
+
     /// The CFS slots to watch once the print runs; `None` when it does not
     /// feed from the CFS.
     pub fn slot_plan(&self) -> Option<SlotPlan> {
-        let Plan::Cfs { slots, .. } = &self.plan else {
-            return None;
-        };
-        Some(SlotPlan {
+        let slots = self.tool_slots();
+        (!slots.is_empty()).then(|| SlotPlan {
             file: self.file.clone(),
             slots: slots.iter().map(|(_, s)| s.clone()).collect(),
         })
@@ -400,6 +405,7 @@ fn judge(
                 .collect();
             let manual_pa = job.as_ref().is_some_and(|j| j.manual_pa);
             let self_test = SelfTest::for_job(&materials, ask.skip_self_test || manual_pa);
+            let soft = SelfTest::for_job(&materials, false) == SelfTest::Off;
             let plan = match snap.fingerprint.bucket {
                 _ if !feed.is_empty() => Plan::Cfs {
                     path,
@@ -412,6 +418,21 @@ fn judge(
                 Bucket::Halot => Plan::Halot,
                 _ => Plan::Moonraker,
             };
+            let note = match &plan {
+                Plan::Cfs { .. } | Plan::Spool { .. } => Some(match self_test {
+                    SelfTest::On => "Printer calibration requested",
+                    SelfTest::Off if manual_pa => "Printer calibration off: measured pressure advance",
+                    SelfTest::Off if soft => "Printer calibration off: soft filament",
+                    SelfTest::Off => "Printer calibration off: disabled for this job",
+                }),
+                Plan::Moonraker if snap.fingerprint.model.as_deref().is_some_and(|model|
+                    model.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("K2") || word.eq_ignore_ascii_case("F008"))
+                ) => Some("Starting through Moonraker/Fluidd doesn't run this printer's pre-print calibration."),
+                _ => None,
+            };
+            if let Some(note) = note {
+                checks.add("Calibration", Verdict::Pass, note);
+            }
             Some(Receipt {
                 target: target.clone(),
                 fingerprint: snap.fingerprint,
@@ -811,9 +832,16 @@ impl HalotAction {
     pub fn starts(self) -> bool {
         matches!(self, Self::UploadAndStart | Self::Start)
     }
+
+    /// Starting or stopping a print needs a second click. An upload on its
+    /// own and a pause run on the first one.
+    pub fn needs_confirmation(self) -> bool {
+        matches!(self, Self::UploadAndStart | Self::Start | Self::Stop)
+    }
 }
 
-/// What the user ticked on the confirmation card.
+/// What the user ticked on the confirmation card. An upload on its own and a
+/// pause have no card: the click is the approval, and neither moves the printer.
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HalotConfirmation {
@@ -992,12 +1020,12 @@ impl HalotDraft {
                 "the approval is too old. Ask again with the printer as it is now",
             ));
         }
-        if (self.action.uploads() || self.action.starts()) && !confirmation.vat_film_plate {
+        if self.action.starts() && !confirmation.vat_film_plate {
             return failed(ControlError::refused(
                 "confirm that the vat has resin, the film is intact, and the last print is off the plate",
             ));
         }
-        if self.action.uploads() && !confirmation.overwrite {
+        if self.action == HalotAction::UploadAndStart && !confirmation.overwrite {
             return failed(ControlError::refused(
                 "confirm that existing files on the printer may be deleted or replaced",
             ));

@@ -1882,6 +1882,27 @@ describe("LocalAi", () => {
     );
   });
 
+  it("updates the engine from a model-load crash card and says when it is current", async () => {
+    const user = userEvent.setup();
+    const base = view([], {});
+    api.getLocalAi.mockResolvedValue({
+      ...base,
+      loadError: "failed to load model",
+      crashAdvice: {
+        kind: "modelLoadFailed" as const,
+        title: "This model needs a newer engine",
+        detail: "Update the engine.",
+        actions: [{ kind: "updateEngine" as const, label: "Update engine" }],
+      },
+    });
+    api.startLocalEngineDownload.mockResolvedValue({ ...base.engine, state: "ready", progress: null });
+    render(<LocalAi />);
+    const card = await screen.findByRole("alert", { name: "This model needs a newer engine" });
+    await user.click(within(card).getByRole("button", { name: "Update engine" }));
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("The engine is already up to date.")).toBeInTheDocument();
+  });
+
   it("shows the refused-task switch among its cards, once the PC has been read", async () => {
     const base = PROFILES["8 GB GPU"];
     let answer!: (view: typeof base) => void;

@@ -1728,6 +1728,19 @@ span.profile-avatar {
   color: var(--muted);
 }
 
+/* Opted-out regular chat: same border width, dashed, no width change. */
+.chat-tab.not-syncing {
+  border-style: dashed;
+  border-color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-tab.not-syncing:hover:not(:disabled) {
+    border-style: dashed;
+    border-color: var(--red);
+  }
+}
+
 .chat-tab-running {
   display: inline-block;
   width: 6px;
@@ -2726,6 +2739,32 @@ button.md-copy {
   color: var(--danger-text);
 }
 
+.deferred-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.35rem 0;
+  min-width: 0;
+}
+.deferred-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+.deferred-attachments-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deferred-attachments-hint {
+  opacity: 0.75;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
 .attach-chips .note {
   flex-basis: 100%;
   margin: 0;
@@ -3565,14 +3604,18 @@ button.danger:not(:disabled)::before {
 .journal,
 .history,
 .devices,
-.agents,
+.agents {
+  width: 100%;
+  max-width: 880px;
+  margin-inline: auto;
+}
+
 .team,
 .skills,
 .imagine,
 .updates-page {
   width: 100%;
-  max-width: 880px;
-  margin-inline: auto;
+  max-width: none;
 }
 
 /* A page opens with its title and, when it has one, a one-line lede. */
@@ -3660,10 +3703,18 @@ button.danger:not(:disabled)::before {
   gap: 4px;
 }
 
-.memory-map-canvas {
+.memory-map {
+  min-width: 0;
   max-width: 100%;
+}
+
+.memory-map-canvas {
+  width: 100%;
+  max-width: 100%;
+  min-height: 0;
   max-height: 480px;
   overflow: auto;
+  padding: 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
 }
@@ -3716,7 +3767,13 @@ button.danger:not(:disabled)::before {
 }
 
 .memory-map-node:focus-visible {
-  outline: none;
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.memory-map-node:focus-visible circle {
+  stroke: var(--red);
+  stroke-width: 3px;
 }
 
 .memory-map-edge {
@@ -3773,6 +3830,14 @@ button.danger:not(:disabled)::before {
 .memory-map-list summary {
   cursor: pointer;
   margin: 8px 0;
+}
+
+.memory-map-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
 }
 
 .memory-map-link {
@@ -3928,6 +3993,91 @@ button.danger:not(:disabled)::before {
 .memory-files h2 {
   font-size: var(--font-prose);
   margin: 8px 0 0;
+}
+
+.github-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-summary {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.github-readiness-error {
+  margin: 0;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.github-readiness-details {
+  min-width: 0;
+}
+
+.github-readiness-details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.github-readiness-dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 8px 0 0;
+}
+
+@media (min-width: 720px) {
+  .github-readiness-dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.github-readiness-item {
+  min-width: 0;
+}
+
+.github-readiness-item dt {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.github-readiness-item dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-item.attention dd,
+.github-readiness-item.missing dd {
+  color: var(--danger-text);
+}
+
+.github-readiness-detail-list {
+  margin: 8px 0 0;
+  padding-left: 1.2rem;
+  overflow-wrap: anywhere;
 }
 
 .connectors .error,
@@ -5342,9 +5492,7 @@ label.toggle-row {
 
 .pulse .rows.feed {
   width: 100%;
-  /* Wide enough for body text plus a related image beside it later. */
-  max-width: 880px;
-  margin: 0 auto;
+  margin: 0;
 }
 
 .card.feed-card {
@@ -5789,6 +5937,22 @@ a.feed-title:focus-visible {
   padding: 8px 0;
 }
 
+/* A day's heading and the empty-today line: quiet rows of the feed list. */
+.pulse .day-head,
+.pulse .day-empty {
+  list-style: none;
+  min-width: 0;
+  font-size: var(--font-body);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pulse .day-head h3 {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+
 .feed-empty {
   display: flex;
   flex-direction: column;
@@ -5801,7 +5965,7 @@ a.feed-title:focus-visible {
 }
 
 .feed-instructions {
-  max-width: 880px;
+  max-width: min(100%, 72ch);
   width: 100%;
   margin: 0 auto;
   flex-direction: column;
@@ -5869,8 +6033,7 @@ a.feed-title:focus-visible {
 /* Pulse Ideas: Muse-style rows, not cards. */
 .pulse .idea-group {
   width: 100%;
-  max-width: 880px;
-  margin: 0 auto;
+  margin: 0;
 }
 
 .pulse .idea-group h3 {
@@ -5957,16 +6120,66 @@ a.feed-title:focus-visible {
 .idea-text {
   display: flex;
   flex-direction: column;
+  gap: 4px;
   min-width: 0;
+  max-width: 72ch;
 }
 
 .idea-title {
   font-weight: 600;
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
+}
+
+.idea-evidence {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
 }
 
 .idea-summary {
   color: var(--muted);
   font-size: var(--font-body);
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
+}
+
+.idea-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.idea-more-preview {
+  max-width: 36ch;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.idea-row .card-buttons {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-8);
+}
+
+.idea-main:focus-visible,
+.idea-row button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .feed-dismiss {
@@ -6053,11 +6266,13 @@ a.feed-title:focus-visible {
   pointer-events: none;
 }
 
+/* Over the page and anything floating on it (toasts, banners: 24-25), under
+   every dialog (50 and up). */
 .activity-list {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
+  z-index: 30;
   width: min(340px, calc(100vw - 32px));
   list-style: none;
   margin: 0;
@@ -6065,7 +6280,7 @@ a.feed-title:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 60vh;
+  max-height: min(60vh, calc(100dvh - 80px));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -6211,17 +6426,19 @@ a.feed-title:focus-visible {
   justify-content: center;
 }
 
+/* The header and tabs stay put; only the list scrolls. */
 .notice-menu {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
-  width: min(340px, calc(100vw - 32px));
-  padding: 12px 12px 12px;
-  max-height: 60vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  z-index: 30;
+  box-sizing: border-box;
+  width: clamp(320px, 28vw, 460px);
+  max-width: calc(100vw - 24px);
+  max-height: min(72dvh, 640px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -6229,40 +6446,227 @@ a.feed-title:focus-visible {
 }
 
 .notice-menu-head {
+  flex: none;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  padding: 8px 8px 4px 16px;
+}
+
+.notice-menu-title {
+  margin: 0;
+  font-size: var(--font-body);
+  font-weight: 600;
+}
+
+.notice-menu-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+  white-space: nowrap;
+}
+
+.notice-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notice-tabs [role="tab"] {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+
+.notice-tabs [role="tab"][aria-selected="true"] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--red);
+}
+
+.notice-tabs [role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
+.notice-tabpanel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.notice-empty {
+  margin: 0;
+  padding: 24px 16px;
+  color: var(--muted);
+  font-size: var(--font-body);
+  text-align: center;
 }
 
 .notice-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
 }
 
 .notice-item {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px 0;
+  padding: 8px 8px 12px 16px;
+  cursor: pointer;
+}
+
+/* A failed entry is a row like the rest, with red words: it takes none of the
+   shared .error box (its border, fill and centred wrap). */
+.notice-item.error {
+  flex-wrap: nowrap;
+  align-items: stretch;
+  border: 0;
+  border-radius: 0;
+  background: none;
 }
 
 .notice-item + .notice-item {
   border-top: 1px solid var(--border);
 }
 
+.notice-item:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .notice-item:hover {
+    background: var(--hover);
+  }
+}
+
+.notice-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-caption);
+}
+
+.notice-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+}
+
+.notice-category {
+  flex: none;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.notice-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.notice-row-tools {
+  flex: none;
+  display: inline-flex;
+}
+
+.notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.notice-icon:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .notice-icon:hover:not(:disabled) {
+    background: var(--raised);
+    color: var(--text);
+  }
+}
+
+@media (pointer: coarse) {
+  .notice-icon {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+.notice-words {
+  padding-right: 8px;
+  font-size: var(--font-body);
+}
+
+.notice-title,
+.notice-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* The row in use shows all of its words. */
+.notice-item:is(:focus, :focus-within) :is(.notice-title, .notice-text) {
+  -webkit-line-clamp: none;
+}
+
+.notice-item.unread .notice-title {
+  font-weight: 600;
+}
+
+.notice-text {
+  color: var(--muted);
+}
+
+.notice-item.error .notice-title {
+  color: var(--danger-text);
+}
+
 .notice-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  padding-top: 4px;
 }
 
-.notice-item.error .notice-text {
-  color: var(--danger-text);
+.notice-actions button {
+  min-height: 28px;
+  padding: 4px 12px;
+  font-size: var(--font-caption);
 }
 
 /* Phones: the dock is a dot and a count, and its list opens across the
@@ -6280,6 +6684,7 @@ a.feed-title:focus-visible {
     top: auto;
     bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 8px);
     width: auto;
+    max-width: none;
   }
 }
 
@@ -6555,7 +6960,7 @@ th,
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(200px, 18cqi, 320px)), 1fr));
   gap: 12px;
 }
 
@@ -6605,7 +7010,7 @@ th,
 }
 
 .imagine-gallery:has(.artifact-tile) {
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(240px, 20cqi, 360px)), 1fr));
 }
 
 .artifact-tile {
@@ -9429,9 +9834,13 @@ button.trace-row:hover {
   font-weight: 600;
 }
 
-.local-library-lineup-roles {
-  display: flex;
-  flex-wrap: wrap;
+/* One, two or three even columns as the panel widens, never more. */
+.local-library .local-library-lineup-roles {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, max(18rem, calc((100% - 2 * var(--space-8)) / 3))), 1fr)
+  );
   gap: var(--space-8);
   margin: 0;
   padding: 0;
@@ -9439,6 +9848,7 @@ button.trace-row:hover {
 }
 
 .local-library-lineup-roles li {
+  align-content: center;
   padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -9460,6 +9870,32 @@ button.trace-row:hover {
 .local-library-lineup-roles .lineup-role-busy {
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.local-library-lineup-roles .local-library-coding {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-8);
+}
+
+.local-library-coding-name {
+  flex: 1 1 auto;
+}
+
+.local-library-coding-switch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* The panel spans an ultrawide window: keep the switch beside its words. */
+.local-library-coding-switch label.toggle-row {
+  justify-content: flex-start;
+}
+
+.local-library-coding-switch .toggle-text {
+  flex: 0 1 auto;
 }
 
 .local-library-lineup-next {
@@ -12203,6 +12639,13 @@ fieldset.channel label {
   max-width: min(100%, 72ch);
 }
 
+.team.page-shell .rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: stretch;
+}
+
 .automations.page-shell pre,
 .agents.page-shell pre {
   max-width: 100%;
@@ -12219,16 +12662,11 @@ fieldset.channel label {
 }
 
 @container page (min-width: 960px) {
-  .automations.page-shell .rows,
-  .team.page-shell .rows {
+  .automations.page-shell .rows {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
     gap: var(--page-gap);
     align-items: start;
-  }
-
-  .team.page-shell .rows {
-    align-items: stretch;
   }
 
   .agents.page-shell:not(.helpers-panel) .rows {
@@ -12245,6 +12683,13 @@ fieldset.channel label {
 .marketplace.page-shell,
 .mods.page-shell {
   max-width: none;
+}
+
+.skills.page-shell .rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: start;
 }
 
 .marketplace.page-shell {
@@ -12664,10 +13109,10 @@ fieldset.channel label {
   font-size: var(--font-prose);
 }
 
-/* Only a handful of kinds exist, so past 1080p their cards widen instead of
-   leaving empty columns: four across at most. */
+/* Only a handful of kinds exist, so cards widen instead of packing tiny
+   columns: about two on a laptop, three on 1080p, four on 1440p, five on ultrawide. */
 .updates-page.page-shell .rows {
-  --grid-min: max(340px, 23cqi);
+  --grid-min: clamp(420px, 32cqi, 600px);
 }
 
 .updates-page.page-shell .rows > .card {
@@ -12711,7 +13156,6 @@ fieldset.channel label {
 }
 
 @container page (min-width: 960px) {
-  .skills.page-shell .rows,
   .connectors.page-shell .rows,
   .marketplace.page-shell .rows {
     display: grid;
@@ -12791,6 +13235,10 @@ fieldset.channel label {
   min-width: 0;
 }
 
+.pulse.page-shell .card.feed-instructions {
+  max-width: min(100%, 72ch);
+}
+
 .memory.page-shell .memory-view-tabs,
 .pulse.page-shell .pulse-head,
 .pulse.page-shell .switch,
@@ -12798,7 +13246,10 @@ fieldset.channel label {
   flex-wrap: wrap;
 }
 
-.pulse.page-shell .day-end {
+/* Day rows span the whole feed, so each day starts on its own row. */
+.pulse.page-shell .day-end,
+.pulse.page-shell .day-head,
+.pulse.page-shell .day-empty {
   grid-column: 1 / -1;
 }
 
@@ -12834,15 +13285,12 @@ fieldset.channel label {
   }
 }
 
-@container page (min-width: 720px) {
-  .pulse.page-shell .rows.feed,
-  .pulse.page-shell .idea-rows {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
-    grid-auto-flow: dense;
-    gap: var(--page-gap);
-    align-items: start;
-  }
+.pulse.page-shell .rows.feed,
+.pulse.page-shell .idea-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: start;
 }
 
 @container page (min-width: 1080px) {
@@ -13227,6 +13675,7 @@ fieldset.channel label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .todo-plan-label {
@@ -13234,12 +13683,19 @@ fieldset.channel label {
   align-items: flex-start;
   gap: 8px;
   cursor: pointer;
+  min-width: 0;
+}
+
+.todo-plan-label input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .todo-plan-open {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13250,6 +13706,13 @@ fieldset.channel label {
   cursor: pointer;
   min-width: 0;
   flex: 1;
+}
+
+.todo-plan-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .todo-plan-detail-window ul {
@@ -13271,6 +13734,27 @@ fieldset.channel label {
   justify-content: center;
 }
 
+.todo-plan-summary {
+  display: grid;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.todo-plan-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-plan-summary-toggle {
+  font: inherit;
+  text-align: left;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;
@@ -13282,6 +13766,7 @@ fieldset.channel label {
 
 .todo-plan-state {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--font-caption);
   color: var(--muted);
 }
@@ -13294,6 +13779,7 @@ fieldset.channel label {
   padding-left: 24px;
   font-size: var(--font-caption);
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .todo-plan-work-head {
@@ -13302,12 +13788,14 @@ fieldset.channel label {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .todo-plan-expand {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13954,9 +14442,12 @@ fieldset.channel label {
   box-shadow: 0 0 0 2px var(--bg);
 }
 
+.activity-list {
+  padding: 12px;
+}
+
 .activity-list,
 .notice-menu {
-  padding: 12px;
   border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
   box-shadow: var(--elev-2);
   animation: rise-in var(--t-fast) var(--ease-out) backwards;

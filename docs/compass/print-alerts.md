@@ -9,7 +9,7 @@
 
 ## Key files
 - `crates/nyx-core/src/print_alerts.rs`: parse, `observe`, `alert_card`, control paths.
-- `crates/nyx-core/src/print_alerts/vision.rs`: opt-in local vision failure guard. After 30 warm-up frames, it serves WebRTC JPEGs from a temporary local server to a separate Obico detector (AGPL-3.0), with an optional local Qwen vision-model second opinion. Two consecutive flagged frames raise an alert. `src-tauri/src/print_lab/vision.rs` holds in-memory sessions for `ui/src/features/print-lab/VisionGuard.tsx`; pausing uses the existing Tier-2 printer approval.
+- `crates/nyx-core/src/print_alerts/vision.rs`: opt-in local vision failure guard. After 30 warm-up frames, it serves WebRTC JPEGs from a temporary local server to a separate Obico detector (AGPL-3.0), with an optional second opinion from an installed local vision model (`print_lab_vision_models` lists them). Two consecutive flagged frames raise an alert. `src-tauri/src/print_lab/vision.rs` holds in-memory sessions for `ui/src/features/print-lab/VisionGuard.tsx`; pausing uses the existing Tier-2 printer approval.
 - `crates/nyx-core/src/pulse.rs`: alert cards land in the Pulse feed.
 - `crates/nyx-core/src/update_feed.rs`: feed wiring that names print alerts.
 

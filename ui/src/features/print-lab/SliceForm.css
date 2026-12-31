@@ -49,6 +49,17 @@
   margin: 0;
 }
 
+.slice-job-failed {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slice-job-failed > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .slice-note {
   color: var(--muted);
   font-size: var(--font-caption);
@@ -151,4 +162,51 @@
 
 .slice-warning[data-severity="block"] {
   border-left-color: #e5534b;
+}
+
+.orient-suggestion {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.orient-action {
+  justify-self: start;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.orient-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@container (width < 420px) {
+  .orient-suggestion .slice-note {
+    flex-basis: 100%;
+  }
+}
+
+@container studio-form (min-width: 760px) {
+  .simple-field .slice-field select {
+    max-width: 540px;
+  }
+}
+
+.slice-session {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.slice-session li > span { max-inline-size: 68ch; }
+.slice-session :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@container (max-width: 32rem) {
+  .slice-session li { flex-direction: column; align-items: flex-start; }
+  .slice-session li > span { flex: none; max-inline-size: 100%; }
+}
+@container (min-width: 48rem) {
+  .slice-session li { display: grid; grid-template-columns: minmax(0, 1fr) 10rem; }
 }

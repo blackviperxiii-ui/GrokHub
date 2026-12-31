@@ -63,7 +63,8 @@ export interface SliceRequest {
   model: string;
   machine: string;
   process: string;
-  filaments: { name: string; pressureAdvance: number | null }[];
+  printer?: string;
+  filaments: { spoolId?: string; name: string; pressureAdvance: number | null }[];
   purpose: Purpose;
   supports: boolean;
   brim: boolean;
@@ -78,6 +79,16 @@ export interface SliceRequest {
   loaded?: string[];
   keepSlots?: boolean;
   skipCalibration?: boolean;
+  /** Optional AI review id to link accepted decisions to the sliced job. */
+  reviewId?: string;
+}
+
+export interface SettingRepair {
+  key: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+  reason: string;
 }
 
 export type SliceState =
@@ -106,8 +117,10 @@ export type SliceState =
       }[];
       calibration: boolean;
       keepSlots?: boolean;
+      repairNote?: string;
+      repairs?: SettingRepair[];
     }
-  | { state: "failed"; error: string }
+  | { state: "failed"; error: string; details?: string }
   | { state: "stopped" };
 
 export type SliceJob = { id: number; model: string } & SliceState;

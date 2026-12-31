@@ -16,7 +16,7 @@
 //! planner still decides it. With no healthy, included model the call pauses
 //! instead of sending.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -748,6 +748,8 @@ pub struct Decision {
     pub comparison: Option<super::log::RouteComparison>,
     /// The lane the step is in, and why.
     pub placed: Option<super::cost_aware::Placed>,
+    /// Casual chat on the chat surface that this computer's local model can take.
+    pub casual: bool,
 }
 
 impl Decision {
@@ -836,6 +838,9 @@ impl Decision {
         if rule("chat:code_holds_local") {
             return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
         }
+        if rule(CASUAL_NEEDS_LOCAL) {
+            return CASUAL_NEEDS_LOCAL_MSG.to_string();
+        }
         if rule("auto:offline_gaming_hold") {
             return super::auto_route::OFFLINE_GAMING_MSG.to_string();
         }
@@ -866,7 +871,7 @@ impl Decision {
 
 /// Why a turn has no route when that isn't for want of a model: a setting or
 /// something running here holds it.
-const HELD_RULES: [&str; 9] = [
+const HELD_RULES: [&str; 10] = [
     "local:paused",
     "offline:switch",
     "voice:no_local",
@@ -875,8 +880,27 @@ const HELD_RULES: [&str; 9] = [
     "auto:offline_gaming_hold",
     "bench:all_benched",
     "chat:code_holds_local",
+    CASUAL_NEEDS_LOCAL,
     super::cost_aware::OFF_RULE,
 ];
+
+/// Casual chat with no local model able to answer it.
+pub(crate) const CASUAL_NEEDS_LOCAL: &str = "casual:needs_local";
+pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str =
+    "This conversation needs a local model. Enable or install one in Settings → Local AI.";
+
+/// The first step of a user turn records whether it is casual; later steps
+/// of the same turn keep that answer through tools and compaction.
+fn casual_for_turn(call: &RouteCall<'_>, light_chat: bool) -> bool {
+    let Some(turn) = call.turn_id else {
+        return light_chat;
+    };
+    static KEPT: Mutex<Option<HashMap<(String, u64), bool>>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = kept.get_or_insert_with(HashMap::new);
+    *map.entry((call.session.to_string(), turn))
+        .or_insert(light_chat)
+}
 
 /// The id the ladder and the holdout key on: the episode, else the chat session.
 fn episode_key<'a>(call: &RouteCall<'a>) -> &'a str {
@@ -1064,6 +1088,11 @@ fn decide_inspect_inner(
     // A typed chat turn reads its own kind: the lane (its band and model
     // needs) and the effort to start at, blended with its nearest labeled
     // turns when the embedding model is on disk. Everything else keeps its class.
+    let prior_owned = call
+        .request
+        .map(|r| super::action_intent::prior_user_from_input(&r.input))
+        .unwrap_or_default();
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let ask = (base_row.is_some_and(|r| r.class == super::ask::CHAT_CLASS)
         && !call.text.trim().is_empty())
     .then(|| {
@@ -1073,6 +1102,7 @@ fn decide_inspect_inner(
             planned_tools: call.planned_tools,
             plan_mode: call.plan_mode,
             prior: super::ask::prior(key),
+            prior_user: &prior_refs,
         };
         let read = super::ask::read(call.text, &cx);
         // Sensitive text must not be embedded or retained by the learner.
@@ -1352,14 +1382,32 @@ fn decide_inspect_inner(
             })
     });
     let code_holds_local = super::local_sidecar::code_holds_sidecar();
-    let light_chat = ask.as_ref().is_some_and(|a| a.light_chat());
+    let light_chat = casual_for_turn(call, ask.as_ref().is_some_and(|a| a.light_chat()));
+    // Money, health, stakes and the other hard asks can wear everyday words.
+    // They still leave; casual local-only is only for chat with nothing at stake.
+    let hard_chat = super::cost_aware::classify(&super::cost_aware::Signals {
+        text: call.text,
+        ask: ask.as_ref(),
+        class: call.class,
+        ..super::cost_aware::Signals::default()
+    })
+    .hard;
+    let casual_chat = light_chat && !hard_chat;
+    // Residency is the Local AI toggle plus an installed model. Temporary
+    // capacity, such as Unload while a game runs, does not send casual chat away.
+    let local_resident = (super::local::toggle_on() && super::local::installed())
+        || super::fleet_compute::client_should_use_fleet_gpu();
+    let casual_stay = casual_chat && local_resident;
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
-    let gaming_guard = auto_on && super::gaming::is_active();
+    // Casual chat with a local model never leaves, so a game or a busy machine
+    // does not send it away. With no local model it follows the usual path.
+    let gaming_guard = auto_on && super::gaming::is_active() && !casual_stay;
     // A busy machine sends online turns to the cloud; routes that only the
     // device can serve stay.
     let contended = auto_on
         && super::contention::is_contended()
+        && !casual_stay
         && !local_gate.offline_switch
         && !local_gate.offline
         && !super::connectivity::state().prefer_local();
@@ -1461,20 +1509,15 @@ fn decide_inspect_inner(
             );
             limits
         });
-    // Casual chat belongs here whenever a model is installed and free to run,
-    // loaded or not, wherever the chat's last turn went.
-    let casual = (judged
-        && light_chat
-        && chat_online_first
-        && (warm || (could_start && cold != super::cold_start::Window::TooBig)))
-        .then(|| super::stages::Casual {
-            fits_trimmed: fits_trimmed(
-                call,
-                window
-                    .or(limits.map(|l| l.ctx_ceiling))
-                    .unwrap_or_else(super::local::ctx_cap),
-            ),
-        });
+    // Casual chat belongs here when a local model can take it, loaded or not.
+    let casual = (casual_stay && chat_online_first).then(|| super::stages::Casual {
+        fits_trimmed: fits_trimmed(
+            call,
+            window
+                .or(limits.map(|l| l.ctx_ceiling))
+                .unwrap_or_else(super::local::ctx_cap),
+        ),
+    });
     let sent_away = super::escalate::frontier_turn(call.session);
     // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
     // Local / offline already set the local-only gate, so this pin stays off.
@@ -1723,6 +1766,7 @@ fn decide_inspect_inner(
         local: local_gate,
         goal: goal.clone(),
         text: call.text,
+        prior_user: &prior_refs,
         escalate_bias,
         prior_escalated,
         care_first,
@@ -1820,6 +1864,14 @@ fn decide_inspect_inner(
         input.episode_model = sticky.as_deref();
         input.pin_turns = pin_turns;
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    }
+    if sent_away == Some(super::escalate::Frontier::StruckOut) {
+        if let Some(detail) = super::escalate::strike_detail(call.session) {
+            let rule = detail.trigger.rule();
+            if !route.rule_ids.iter().any(|r| r == rule) {
+                route.rule_ids.push(rule.into());
+            }
+        }
     }
     if call.adult || super::adult::refusal_prone(call.text) {
         if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
@@ -1981,8 +2033,7 @@ fn decide_inspect_inner(
         && input.voice_reply.is_none()
         && input.named_model.is_none()
         && agent_tier.is_none()
-        && super::providers::openrouter::pick(config_dir).is_none()
-        && !super::free_roster::on(config_dir);
+        && super::providers::openrouter::pick(config_dir).is_none();
     let mut chosen = chosen;
     let mut placed = None;
     let mut paid_reg = None;
@@ -2034,7 +2085,8 @@ fn decide_inspect_inner(
                 Router::choose(&ask_paid, &view, &profiles, &table, now_ms)
             })
             .filter(|r| !r.no_route && view.get(&r.model).is_some());
-        let paid = paid_route.is_some();
+        // Free-automatic never pays, even when a paid model is signed in.
+        let paid = paid_route.is_some() && !super::free_roster::on(config_dir);
         let need = nyx_core::model_registry::free_roster::Need {
             tools: call.needs_tools,
             vision: call.needs_image || call.images > 0,
@@ -2058,9 +2110,12 @@ fn decide_inspect_inner(
             .filter(|m| task.bar(m, shift) >= task.score)
             .cloned()
             .collect();
+        // A model of its own, or a paired computer's GPU standing in for one.
+        let has_model =
+            super::local::installed() || super::fleet_compute::client_should_use_fleet_gpu();
         let local = Local::read(
             stage,
-            input.local.enabled,
+            input.local.enabled && has_model,
             warm,
             off_device || (code_holds_local && chat_online_first),
         );
@@ -2122,6 +2177,7 @@ fn decide_inspect_inner(
                 free: best.as_ref().map(|(_, bar)| Free { bar: *bar, quota }),
                 free_on,
                 paid,
+                casual: casual_chat,
             });
             (choice, best.as_ref().map(|(wire, _)| wire.clone()))
         });
@@ -2144,11 +2200,7 @@ fn decide_inspect_inner(
                     routed = true;
                 }
             }
-            Some(c)
-                if c.lane == Lane::Local
-                    && !is_local(&route)
-                    && (free_on || matches!(pin, Pin::LeftFree(_))) =>
-            {
+            Some(c) if c.lane == Lane::Local && !is_local(&route) => {
                 // Nothing is loaded yet, so the router looks at this computer
                 // alone: its pick of the installed models, started for this.
                 let mut here = (*reg).clone();
@@ -2172,7 +2224,7 @@ fn decide_inspect_inner(
                 }
             }
             Some(c) if c.lane == Lane::Frontier => {
-                let free_or_here = is_free(&route) || (is_local(&route) && free_on);
+                let free_or_here = is_free(&route) || is_local(&route);
                 if let Some(paid_route) = paid_route.filter(|_| free_or_here || route.no_route) {
                     route = paid_route;
                     if stage.is_some_and(|v| v.side == Side::Local) {
@@ -2267,6 +2319,32 @@ fn decide_inspect_inner(
         })
     {
         route.rule_ids.push(rule.into());
+    }
+    // Code holding the sidecar pauses casual chat. An installed model that
+    // is unloaded right now pauses too. Only a machine with no local model
+    // falls back to a usable online route.
+    if casual_chat && facing && chat_online_first && !call.adult && code_holds_local {
+        route.no_route = true;
+        if !route.rule_ids.iter().any(|r| r == "chat:code_holds_local") {
+            route.rule_ids.push("chat:code_holds_local".into());
+        }
+        placed = None;
+    } else if casual_stay
+        && facing
+        && chat_online_first
+        && !call.adult
+        && !route.no_route
+        && input.local.capacity.paused()
+    {
+        let stayed = super::local::is_local_model(&reg, &route.model)
+            || route.provider == super::local::PROVIDER_LOCAL;
+        if !stayed {
+            route.no_route = true;
+            if !route.rule_ids.iter().any(|r| r == "local:paused") {
+                route.rule_ids.push("local:paused".into());
+            }
+            placed = None;
+        }
     }
     if let Some(placed) = &placed {
         super::cost_aware::place(steer_key, turn, placed);
@@ -2460,6 +2538,11 @@ fn decide_inspect_inner(
         note_send(config_dir, &route.model, now_ms);
     }
     let timing = laps.finish("route:decide");
+    let casual_here = casual_stay
+        && chat_online_first
+        && !route.no_route
+        && (super::local::is_local_model(&reg, &route.model)
+            || route.provider == super::local::PROVIDER_LOCAL);
     Decision {
         route,
         d: (d * 100.0).round() as u32,
@@ -2471,6 +2554,7 @@ fn decide_inspect_inner(
         goal,
         comparison,
         placed,
+        casual: casual_here,
     }
 }
 
@@ -3598,6 +3682,7 @@ pub(crate) fn paid_ready(config_dir: &Path, session: &str, history: &[InputItem]
 
 fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], paid: bool) -> bool {
     if super::escalate::local_only(config_dir, session)
+        || super::action_escalate::stay_local_from_history(history)
         || super::refusal_retry::held(session)
         || super::adult::ask_explicit(history)
         || super::adult::ask_refusal_prone(history)
@@ -3796,6 +3881,18 @@ pub(crate) fn stream_routed_for_turn(
     super::local::retry_for_turn(class);
     super::free_gate::settle_day(&dir, cancel);
     let decision = decide(&dir, &call, now);
+    // Casual chat with a local model never leaves, even if a later rule picked cloud.
+    let decision = if decision.casual && !call.adult && !decision.paused() && !decision.on_device()
+    {
+        let mut held = decision;
+        held.route.no_route = true;
+        if !held.route.rule_ids.iter().any(|r| r == CASUAL_NEEDS_LOCAL) {
+            held.route.rule_ids.push(CASUAL_NEEDS_LOCAL.into());
+        }
+        held
+    } else {
+        decision
+    };
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
         if decision
@@ -4113,6 +4210,9 @@ pub(crate) fn stream_routed_for_turn(
             }
             let mut fleet_streamed = false;
             let mut thought_streamed = false;
+            // The refusal still on screen: it leaves as this computer's first
+            // words show, so they neither follow it nor go with it.
+            let mut drop_refusal = refused.as_ref().is_some_and(|r| r.streamed);
             // Light chat on a loaded heavy home must still be free to step
             // down to the small warm model (start-light-work-up).
             let step_out =
@@ -4127,13 +4227,25 @@ pub(crate) fn stream_routed_for_turn(
                     Some(ev) => {
                         fleet_streamed |= matches!(ev, StreamEvent::TextDelta(_));
                         thought_streamed |= matches!(ev, StreamEvent::ReasoningDelta(_));
-                        super::adult::guard(&mut reply, &mut *sink, ev);
+                        super::adult::guard(
+                            &mut reply,
+                            &mut |ev| {
+                                if matches!(ev, StreamEvent::TextDelta(_))
+                                    && std::mem::take(&mut drop_refusal)
+                                {
+                                    sink(StreamEvent::DraftDropped);
+                                }
+                                sink(ev);
+                            },
+                            ev,
+                        );
                     }
                 });
             let step_out = match (step_out, refused.take()) {
-                // The local model answered: the refusal's text leaves the chat.
-                (Ok(turn), Some(r)) => {
-                    if r.streamed {
+                // The local model answered without showing a word yet: the
+                // refusal's text leaves the chat now.
+                (Ok(turn), Some(_)) => {
+                    if drop_refusal {
                         sink(StreamEvent::DraftDropped);
                     }
                     Ok(turn)
@@ -4143,7 +4255,16 @@ pub(crate) fn stream_routed_for_turn(
                 // error is logged against the local model.
                 (Err(e), Some(r)) if !matches!(e, ClientError::Cancelled) => {
                     failed_hops.push((active_model.clone(), e, started.elapsed()));
-                    reply = r.guard;
+                    if r.streamed && !drop_refusal {
+                        // It broke off after its first words: they make way
+                        // for the refusal again.
+                        sink(StreamEvent::DraftDropped);
+                        reply = nyx_core::adult_guard::ReplyGuard::default();
+                        let text = StreamEvent::TextDelta(r.guard.shown());
+                        super::adult::guard(&mut reply, &mut *sink, text);
+                    } else {
+                        reply = r.guard;
+                    }
                     active_model = r.model;
                     active_on_device = false;
                     active_on_provider = r.on_provider;
@@ -4155,13 +4276,17 @@ pub(crate) fn stream_routed_for_turn(
                 let fleet = active_model == super::local::FLEET_GPU_ROUTE_ID;
                 let may_leave = !forced_adult_local
                     && !must_stay
+                    && !active_decision.casual
                     && allow_cross_provider_failover
                     && fixed_eval.is_none()
                     && active_decision
                         .placed
                         .as_ref()
                         .is_some_and(super::cost_aware::Placed::may_leave_here);
-                if (fleet || may_leave) && !matches!(err, ClientError::Cancelled) && attempt < 4 {
+                if (fleet || may_leave || active_decision.casual)
+                    && !matches!(err, ClientError::Cancelled)
+                    && attempt < 4
+                {
                     here_failed |= !fleet;
                     if fleet_streamed {
                         spare = Some(Spare {
@@ -4171,6 +4296,8 @@ pub(crate) fn stream_routed_for_turn(
                             effort: active_effort.clone(),
                             decision: active_decision.clone(),
                         });
+                    }
+                    if fleet_streamed || !reply.shown().trim().is_empty() {
                         sink(StreamEvent::DraftDropped);
                         reply = nyx_core::adult_guard::ReplyGuard::default();
                     }
@@ -4195,6 +4322,7 @@ pub(crate) fn stream_routed_for_turn(
                         && !(cand_local && here_failed)
                         && !user_bench.matches_model(&cand_model)
                         && cand_model != active_model
+                        && (cand_local || !active_decision.casual)
                         && (cand_local
                             || (!offline_now && !super::adult::to_local(&sent.input, cand_dest)));
                     let next = if dec_ok {
@@ -4205,7 +4333,11 @@ pub(crate) fn stream_routed_for_turn(
                             cand_provider,
                             Some(next_dec),
                         ))
-                    } else if !offline_now && !must_stay && allow_cross_provider_failover {
+                    } else if !offline_now
+                        && !must_stay
+                        && !active_decision.casual
+                        && allow_cross_provider_failover
+                    {
                         outage_stand_in(&dir, &call, retry_now)
                             .filter(|m| {
                                 !tried.contains(m)
@@ -4537,6 +4669,7 @@ pub(crate) fn stream_routed_for_turn(
                     && !(cand_local && here_failed)
                     && !user_bench.matches_model(&cand_model)
                     && cand_model != active_model
+                    && (cand_local || !active_decision.casual)
                     && (cand_local || !tried.contains(&cand_model))
                     && (cand_local || !super::adult::to_local(&sent.input, cand_dest))
                     && (cand_local || (may_follow(&cand_model) && !stays_in_pool(&cand_model)));
@@ -4552,7 +4685,7 @@ pub(crate) fn stream_routed_for_turn(
                 } else {
                     None
                 };
-                if next.is_none() && leave_pool {
+                if next.is_none() && leave_pool && !active_decision.casual {
                     let off = decide_retry_off_providers(&dir, &call, retry_now);
                     let off_model = off.send_model(&req.model);
                     let off_local = off.on_device();
@@ -4581,7 +4714,7 @@ pub(crate) fn stream_routed_for_turn(
                         ));
                     }
                 }
-                if next.is_none() {
+                if next.is_none() && !active_decision.casual {
                     next = outage_stand_in_among(&dir, &call, retry_now, &may_follow)
                         .filter(|m| {
                             !tried.contains(m)
@@ -4651,7 +4784,7 @@ pub(crate) fn stream_routed_for_turn(
                         });
                     }
                 }
-                if left.is_some() && streamed {
+                if streamed {
                     sink(StreamEvent::DraftDropped);
                     reply = nyx_core::adult_guard::ReplyGuard::default();
                 }
@@ -4705,11 +4838,11 @@ pub(crate) fn stream_routed_for_turn(
             }
         }
     }
-    // Nobody else answered: what the free model said comes back.
+    // Nobody else answered: what the free model said comes back (at most once).
     if out.is_err()
         && !cancel.is_cancelled()
         && reply.shown().trim().is_empty()
-        && let Some(spare) = spare
+        && let Some(spare) = spare.take()
     {
         let text = spare.turn.as_ref().map_or(&spare.shown, |t| &t.text);
         let text = StreamEvent::TextDelta(text.clone());
@@ -4768,10 +4901,16 @@ pub(crate) fn stream_routed_for_turn(
                 codes.extend(super::route_mode::mode_rules(
                     super::route_mode::last_steer(&req.conversation_id),
                 ));
-                super::local_live::note_reason_code(
-                    &req.conversation_id,
-                    &super::route_mode::reason_code(&codes, false),
-                );
+                let reason_code = super::route_mode::reason_code(&codes, false);
+                super::local_live::note_reason_code(&req.conversation_id, &reason_code);
+                if codes
+                    .iter()
+                    .any(|r| r.starts_with("stage4:") || r == "auto:gaming_online")
+                {
+                    if let Some(detail) = super::escalate::strike_detail(&req.conversation_id) {
+                        super::local_live::note_why(&req.conversation_id, &detail.plain_why());
+                    }
+                }
                 let free = super::providers::is_free_model(&active_model);
                 let place = if free { "free" } else { "cloud" };
                 super::local_live::note_place(&req.conversation_id, place);

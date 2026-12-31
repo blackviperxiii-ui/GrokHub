@@ -48,7 +48,10 @@ fn ask(client: &dyn ModelClient, req: &ResponsesRequest, class: &str) -> Heard {
 }
 
 fn asks_for_a_file(session: &str) -> ResponsesRequest {
-    let mut req = request(session, vec![said("read the readme file")]);
+    let mut req = request(
+        session,
+        vec![said("debug the failing test in src/queue.rs")],
+    );
     req.tools = vec![read_file()];
     req
 }
@@ -66,7 +69,7 @@ fn every_free_request_streams_and_a_plain_one_asks_for_no_special_server() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _routing = Retain::on();
     let grok = Grok::default();
-    say(&grok, "req-plain", "what is a monad?").unwrap();
+    say(&grok, "req-plain", "solve for x: 3x + 7 = 22").unwrap();
     ask(
         &grok,
         &request("req-bg", vec![said("sum this up: a b c")]),
@@ -135,7 +138,7 @@ fn an_empty_answer_moves_to_the_next_free_model_once() {
     let grok = Grok::default();
     let heard = ask(
         &grok,
-        &request("req-empty", vec![said("hi")]),
+        &request("req-empty", vec![said("solve for x: 3x + 7 = 22")]),
         "chat:default",
     );
     assert_eq!(heard.out.unwrap().text, "hello for free");
@@ -146,7 +149,7 @@ fn an_empty_answer_moves_to_the_next_free_model_once() {
     wire.sent.lock().unwrap().clear();
     let heard = ask(
         &grok,
-        &request("req-empty-2", vec![said("hi")]),
+        &request("req-empty-2", vec![said("solve for x: 3x + 7 = 22")]),
         "chat:default",
     );
     assert_eq!(heard.shown, "");
@@ -235,7 +238,11 @@ fn a_break_after_words_keeps_them_and_rests_the_model() {
         *wire.stream.lock().unwrap() = Some(format!("{PART}{end}"));
         let grok = Grok::default();
         let session = format!("req-cut-{name}");
-        let heard = ask(&grok, &request(&session, vec![said("hi")]), "chat:default");
+        let heard = ask(
+            &grok,
+            &request(&session, vec![said("solve for x: 3x + 7 = 22")]),
+            "chat:default",
+        );
         assert_eq!(heard.shown, "Half an", "{name}");
         assert!(
             matches!(heard.out, Err(ClientError::CutOff(_))),
@@ -247,7 +254,7 @@ fn a_break_after_words_keeps_them_and_rests_the_model() {
         assert_eq!(wire.asked(), [GLM], "{name}");
         // The model that broke off rests: the next step starts on another.
         *wire.stream.lock().unwrap() = None;
-        say(&grok, &session, "go on").unwrap();
+        say(&grok, &session, "solve for y: 2y - 4 = 10").unwrap();
         assert_eq!(wire.asked().last().unwrap(), FLINT, "{name}");
         assert_eq!(grok.0.load(Ordering::SeqCst), 0);
         all_free(&wire.sent());
@@ -264,7 +271,7 @@ fn a_used_up_day_after_words_ends_the_turn_there() {
     let grok = Grok::default();
     let heard = ask(
         &grok,
-        &request("req-cut-day", vec![said("hi")]),
+        &request("req-cut-day", vec![said("solve for x: 3x + 7 = 22")]),
         "chat:default",
     );
     assert_eq!(heard.shown, "Half an");
@@ -372,8 +379,8 @@ fn chat_and_tools_are_never_saved() {
     let _routing = Retain::on();
     let grok = Grok::default();
     // Asking for a reply again is a chat turn like the first.
-    say(&grok, "again", "hi").unwrap();
-    say(&grok, "again", "hi").unwrap();
+    say(&grok, "again", "solve for x: 3x + 7 = 22").unwrap();
+    say(&grok, "again", "solve for x: 3x + 7 = 22").unwrap();
     assert_eq!(wire.sent().len(), 2);
     let mut tools = asks_for_a_file("again-tools");
     tools.tools = vec![read_file()];
@@ -549,13 +556,26 @@ fn turn(grok: &Grok, dir: &Path, session: &str, mut history: Vec<InputItem>) -> 
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let (mut breaks, mut shown) = (Vec::new(), String::new());
-    let out = crate::run::run_loop(&input, &mut history, "hi", None, &mut |ev| match ev {
-        crate::run::LoopEvent::Interrupted { resuming } => breaks.push(resuming),
-        crate::run::LoopEvent::Text(t) => shown.push_str(&t),
-        _ => {}
-    });
+    let mut mark = 0usize;
+    let out = crate::run::run_loop(
+        &input,
+        &mut history,
+        "solve for x: 3x + 7 = 22",
+        None,
+        &mut |ev| match ev {
+            crate::run::LoopEvent::Interrupted { resuming } => breaks.push(resuming),
+            crate::run::LoopEvent::DraftDropped => shown.truncate(mark),
+            crate::run::LoopEvent::Text(t) => {
+                shown.push_str(&t);
+                // A tool-free resume replaces from mark 0 (start of this attempt).
+            }
+            crate::run::LoopEvent::Tool { .. } => mark = shown.len(),
+            _ => {}
+        },
+    );
     Turn {
         stop: out.stop,
         history,
@@ -593,8 +613,9 @@ fn a_reply_that_breaks_off_goes_on_with_the_next_free_model_once() {
     let t = turn(&grok, &dir, "req-turn-goes-on", Vec::new());
     assert_eq!(t.stop, crate::run::StopReason::EndTurn);
     assert_eq!(t.breaks, [true]);
-    assert_eq!(t.shown, "Half anhello for free");
-    assert_eq!(replies(&t.history), ["Half an", "hello for free"]);
+    // A rewrite on the next free model replaces the cut-off draft.
+    assert_eq!(t.shown, "hello for free");
+    assert_eq!(replies(&t.history), ["hello for free"]);
     assert_eq!(wire.asked(), [GLM, FLINT]);
     // The next model is given the words already on screen.
     let next = wire.sent()[1]["messages"].to_string();
@@ -616,7 +637,8 @@ fn a_second_break_ends_the_turn_and_keeps_both_parts() {
         crate::run::StopReason::Error("The response was interrupted.".into())
     );
     assert_eq!(t.breaks, [true, false]);
-    assert_eq!(replies(&t.history), ["Half an", "Half an"]);
+    // Identical cut-off retries keep one partial in history.
+    assert_eq!(replies(&t.history), ["Half an"]);
     assert_eq!(wire.asked(), [GLM, FLINT]);
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);
 }

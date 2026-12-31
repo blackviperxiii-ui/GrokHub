@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use super::schema::Node;
 use super::AmrError;
@@ -14,6 +14,20 @@ use super::AmrError;
 pub const INDEX_FILE: &str = "index.sqlite";
 
 const INDEX_SCHEMA_VERSION: i32 = 2;
+
+const CREATE_TABLES: &str = "
+    CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+        id UNINDEXED, body, tags, why_saved, learned, continue_learning, category
+    );
+    CREATE TABLE IF NOT EXISTS nodes_meta (
+        id TEXT PRIMARY KEY,
+        node_type TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        why_saved TEXT NOT NULL DEFAULT '',
+        learned TEXT NOT NULL DEFAULT '',
+        continue_learning TEXT NOT NULL DEFAULT '',
+        updated TEXT NOT NULL DEFAULT ''
+    );";
 
 /// Structured metadata mirrored in `nodes_meta` inside `index.sqlite`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -39,7 +53,7 @@ pub struct AmrIndex {
 impl AmrIndex {
     /// Open (or create) `index.sqlite` at `path`.
     pub fn open(path: &Path) -> Result<Self, AmrError> {
-        let conn = Connection::open(path).map_err(db_err)?;
+        let conn = crate::sqlite_wal::open_wal(path).map_err(db_err)?;
         let index = Self { conn };
         index.create()?;
         Ok(index)
@@ -54,108 +68,93 @@ impl AmrIndex {
         Ok(index)
     }
 
+    /// Create the tables, moving an older index up to the current schema. The
+    /// move is one transaction with the version bump last, so an error or a
+    /// crash leaves the old rows and the old version in place.
     fn create(&self) -> Result<(), AmrError> {
-        let version: i32 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(db_err)?;
-        if version < INDEX_SCHEMA_VERSION {
-            let had_fts = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='nodes_fts'",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                > 0;
-            let mut migrated: Vec<(String, String, String)> = Vec::new();
-            if had_fts {
-                if let Ok(mut stmt) = self.conn.prepare("SELECT id, body, tags FROM nodes_fts") {
-                    if let Ok(rows) = stmt.query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    }) {
-                        migrated.extend(rows.flatten());
-                    }
-                }
-                self.conn
-                    .execute_batch(
-                        "DROP TABLE IF EXISTS nodes_fts; DROP TABLE IF EXISTS nodes_meta;",
-                    )
-                    .map_err(db_err)?;
-            }
-            self.conn
-                .execute_batch(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(\
-                         id UNINDEXED, body, tags, why_saved, learned, continue_learning, category\
-                     );\
-                     CREATE TABLE IF NOT EXISTS nodes_meta (\
-                         id TEXT PRIMARY KEY,\
-                         node_type TEXT NOT NULL DEFAULT '',\
-                         category TEXT NOT NULL DEFAULT '',\
-                         why_saved TEXT NOT NULL DEFAULT '',\
-                         learned TEXT NOT NULL DEFAULT '',\
-                         continue_learning TEXT NOT NULL DEFAULT '',\
-                         updated TEXT NOT NULL DEFAULT ''\
-                     );\
-                     PRAGMA user_version = 2;",
+        if self.schema_version()? >= INDEX_SCHEMA_VERSION {
+            return self.conn.execute_batch(CREATE_TABLES).map_err(db_err);
+        }
+        let tx = self.write_tx()?;
+        // Another connection may have moved it while this one waited its turn.
+        if self.schema_version()? < INDEX_SCHEMA_VERSION {
+            let old = self.v1_rows()?;
+            tx.execute_batch("DROP TABLE IF EXISTS nodes_fts; DROP TABLE IF EXISTS nodes_meta;")
+                .map_err(db_err)?;
+            tx.execute_batch(CREATE_TABLES).map_err(db_err)?;
+            for (id, body, tags) in old {
+                tx.execute(
+                    "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
+                     VALUES (?1, ?2, ?3, '', '', '', '')",
+                    params![id, body, tags],
                 )
                 .map_err(db_err)?;
-            for (id, body, tags) in migrated {
-                self.conn
-                    .execute(
-                        "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
-                         VALUES (?1, ?2, ?3, '', '', '', '')",
-                        params![id, body, tags],
-                    )
-                    .map_err(db_err)?;
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO nodes_meta (id) VALUES (?1)",
-                        params![id],
-                    )
-                    .map_err(db_err)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO nodes_meta (id) VALUES (?1)",
+                    params![id],
+                )
+                .map_err(db_err)?;
             }
-            return Ok(());
+            tx.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
+                .map_err(db_err)?;
         }
+        tx.commit().map_err(db_err)
+    }
+
+    fn schema_version(&self) -> Result<i32, AmrError> {
         self.conn
-            .execute_batch(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(\
-                     id UNINDEXED, body, tags, why_saved, learned, continue_learning, category\
-                 );\
-                 CREATE TABLE IF NOT EXISTS nodes_meta (\
-                     id TEXT PRIMARY KEY,\
-                     node_type TEXT NOT NULL DEFAULT '',\
-                     category TEXT NOT NULL DEFAULT '',\
-                     why_saved TEXT NOT NULL DEFAULT '',\
-                     learned TEXT NOT NULL DEFAULT '',\
-                     continue_learning TEXT NOT NULL DEFAULT '',\
-                     updated TEXT NOT NULL DEFAULT ''\
-                 );",
-            )
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_err)
     }
 
-    /// Drop every row and index `nodes` instead.
-    pub fn replace_all(&self, nodes: &[Node]) -> Result<(), AmrError> {
-        self.conn
-            .execute("DELETE FROM nodes_fts", [])
+    /// `(id, body, tags)` of every row in an older index, none when it is new.
+    fn v1_rows(&self) -> Result<Vec<(String, String, String)>, AmrError> {
+        let had_fts: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts')",
+                [],
+                |row| row.get(0),
+            )
             .map_err(db_err)?;
-        self.conn
-            .execute("DELETE FROM nodes_meta", [])
-            .map_err(db_err)?;
-        for node in nodes {
-            self.add(node)?;
+        if !had_fts {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, body, tags FROM nodes_fts")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// A transaction that takes the write lock now and rolls back on drop.
+    /// Every write goes through one (see [`crate::sqlite_wal::open_wal`]).
+    fn write_tx(&self) -> Result<Transaction<'_>, AmrError> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(db_err)
+    }
+
+    /// Drop every row and index `nodes` instead, all or nothing.
+    pub fn replace_all(&self, nodes: &[Node]) -> Result<(), AmrError> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM nodes_fts", []).map_err(db_err)?;
+        tx.execute("DELETE FROM nodes_meta", []).map_err(db_err)?;
+        for node in nodes {
+            self.add_rows(node)?;
+        }
+        tx.commit().map_err(db_err)
     }
 
     pub fn add(&self, node: &Node) -> Result<(), AmrError> {
-        self.remove(&node.id)?;
+        let tx = self.write_tx()?;
+        self.add_rows(node)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn add_rows(&self, node: &Node) -> Result<(), AmrError> {
+        self.remove_rows(&node.id)?;
         let category = node.category_name();
         self.conn
             .execute(
@@ -192,6 +191,12 @@ impl AmrIndex {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), AmrError> {
+        let tx = self.write_tx()?;
+        self.remove_rows(id)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn remove_rows(&self, id: &str) -> Result<(), AmrError> {
         self.conn
             .execute("DELETE FROM nodes_fts WHERE id = ?1", params![id])
             .map_err(db_err)?;
@@ -311,3 +316,7 @@ fn index_terms(node: &Node) -> String {
 fn db_err(err: rusqlite::Error) -> AmrError {
     AmrError::Io(format!("index: {err}"))
 }
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod tests;

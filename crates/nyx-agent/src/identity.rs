@@ -77,7 +77,10 @@ fn active_user_lines(config_dir: &Path) -> Vec<String> {
     let mut picked: Vec<(nyx_core::amr::PersonalGroup, String)> = Vec::new();
     for row in best {
         let text = row.text.trim().to_string();
+        // Private/sensitive rows stay out of the ambient <user> block. Chat may
+        // still recall them only on an explicit ask via the injection path.
         if text.is_empty()
+            || row.private_sensitive
             || nyx_core::learn_notes::is_imperative_task_prompt(&text)
             || nyx_core::learn_notes::is_noisy_chat_chatter(&text)
             || picked.iter().any(|(_, t)| *t == text)
@@ -694,5 +697,36 @@ mod tests {
             !empty_after_sanitize.contains("<soul>"),
             "{empty_after_sanitize}"
         );
+    }
+
+    #[test]
+    fn private_sensitive_facts_stay_out_of_the_user_block() {
+        use nyx_core::amr::{NodeDraft, NodeType, PRIVATE_SENSITIVE_TAG};
+
+        let (dir, _guard) = temp_cfg("private-user-block");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        remember_line(&store, &line("Uses K2 Plus calibration for PLA"), 1).unwrap();
+        store
+            .remember(&NodeDraft {
+                id: "tagged-private".into(),
+                node_type: NodeType::Fact,
+                body: "Attends therapy on Tuesdays\n".into(),
+                source: "user".into(),
+                tags: vec![PRIVATE_SENSITIVE_TAG.into()],
+                confidence: 0.95,
+                ..NodeDraft::default()
+            })
+            .unwrap();
+        // Legacy untagged Tier B is classified on read.
+        remember_line(&store, &line("Takes insulin for diabetes daily"), 2).unwrap();
+
+        let block = identity_blocks(&dir);
+        assert!(block.contains("Uses K2 Plus calibration for PLA"), "{block}");
+        assert!(!block.to_lowercase().contains("therapy"), "{block}");
+        assert!(!block.to_lowercase().contains("insulin"), "{block}");
+        assert!(!block.to_lowercase().contains("diabetes"), "{block}");
+        assert_eq!(store.node_file_count(), 3, "private rows stay stored");
     }
 }

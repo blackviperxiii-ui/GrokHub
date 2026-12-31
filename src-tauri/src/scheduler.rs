@@ -51,8 +51,17 @@ pub struct Fired {
     pub result: RunResult,
 }
 
-/// Minutes east of UTC, from the window's clock. The webview knows the local
-/// time zone on every platform; until it reports, nothing fires.
+impl Fired {
+    /// Whether the run is worth a desktop notification. A check that found
+    /// nothing to do is not: a watcher that polls every few minutes would
+    /// raise one each time.
+    pub fn worth_a_notification(&self) -> bool {
+        self.result.stop != DECIDED_NO
+    }
+}
+
+/// Minutes east of UTC, from the window's clock. Until the window reports
+/// (the app may start in the tray), the scheduler uses the OS clock instead.
 static UTC_OFFSET: Mutex<Option<i32>> = Mutex::new(None);
 
 /// The window reports its wall clock at start and every few minutes, so a
@@ -72,8 +81,20 @@ fn offset_of(clock: Clock, now_ms: u64) -> i32 {
         .unwrap_or(guess)
 }
 
+/// The offset the window last reported, or `None` before it has.
 pub fn utc_offset() -> Option<i32> {
     *UTC_OFFSET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Minutes east of UTC, from the OS time zone.
+pub(crate) fn os_offset() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+/// The offset scheduled jobs run on: the window's once it reports, else the
+/// OS time zone.
+fn tick_offset() -> i32 {
+    utc_offset().unwrap_or_else(os_offset)
 }
 
 /// The local wall clock at `now_ms` for a UTC offset. 1 Jan 1970 was a Thursday.
@@ -354,10 +375,7 @@ pub fn start(
         let mut last_err: Option<String> = None;
         loop {
             std::thread::sleep(TICK);
-            let Some(offset) = utc_offset() else {
-                continue;
-            };
-            match tick_live(LeaseOwner::Shell, &config_dir, offset, &route) {
+            match tick_live(LeaseOwner::Shell, &config_dir, tick_offset(), &route) {
                 Ok(fired) => {
                     last_err = None;
                     for f in &fired {
@@ -385,8 +403,7 @@ pub fn run_headless(
 ) -> ! {
     let mut last_err: Option<String> = None;
     loop {
-        let offset = chrono::Local::now().offset().local_minus_utc() / 60;
-        match tick_live(LeaseOwner::Headless, config_dir, offset, &route) {
+        match tick_live(LeaseOwner::Headless, config_dir, os_offset(), &route) {
             Ok(fired) => {
                 last_err = None;
                 for f in &fired {
@@ -450,7 +467,11 @@ fn tick_live(
         &mut preflight,
     )?;
     // Routines' timer and file triggers, under the same lease.
-    fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    // Catch-up sync suppresses routine triggers so a flood of applied items
+    // does not fire automations mid-import.
+    if !crate::hub_join::catchup_suppressing() {
+        fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    }
     Ok(fired)
 }
 
@@ -599,6 +620,24 @@ mod tests {
             minute: 30,
         };
         assert_eq!(offset_of(india, FRI_8AM), 330);
+    }
+
+    #[test]
+    fn before_the_window_reports_jobs_run_on_the_os_clock() {
+        let set = |offset| *UTC_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = offset;
+        let before = utc_offset();
+        set(None);
+        let os = chrono::Local::now();
+        let ticks = local_clock(os.timestamp_millis() as u64, tick_offset());
+        assert_eq!(
+            (ticks.hour, ticks.minute),
+            (chrono::Timelike::hour(&os), chrono::Timelike::minute(&os))
+        );
+
+        // An offset no OS time zone has, so it can only be the window's.
+        set(Some(-601));
+        assert_eq!(tick_offset(), -601);
+        set(before);
     }
 
     #[test]
@@ -1129,6 +1168,7 @@ mod tests {
         )
         .expect("tick");
         assert_eq!(yes[0].result.text, "warned");
+        assert!(yes[0].worth_a_notification());
         let no = tick_deciding(
             &dir,
             &at(nine + DAY),
@@ -1147,6 +1187,7 @@ mod tests {
                 delivery: nyx_core::Delivery::NoDestination,
             }
         );
+        assert!(!no[0].worth_a_notification());
         assert_eq!(
             judged,
             vec![

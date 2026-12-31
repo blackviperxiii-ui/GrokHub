@@ -167,6 +167,9 @@ pub struct Post {
     pub weather_severity: String,
     /// Local expiry line on an alert, empty when none.
     pub weather_until: String,
+    /// A weather alert still in force. The page keeps it on top even when
+    /// it was posted on an earlier day. False on every other post.
+    pub weather_alert_active: bool,
     /// Starter pack or Pulse category for the area filter.
     pub area: String,
     /// Human label for `area`.
@@ -321,6 +324,9 @@ pub struct Idea {
     pub chips: Vec<Chip>,
     /// Like was tapped and is still on: the row shows a filled heart.
     pub loved: bool,
+    /// Evidence line for repeated-ask routine offers ("You asked this on ...").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
     /// A skill the nightly review suggested: the main button is Add skill,
     /// which saves it.
     pub skill: bool,
@@ -350,7 +356,10 @@ pub struct Group {
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub feed: Vec<Post>,
-    /// How many of `feed` are today's set; "That's all for today" follows.
+    /// How many of `feed` are the curated selection that ranking put first
+    /// (recent, capped per source and in total). It is not a calendar day:
+    /// the Pulse view places "That's all for today" from each post's own
+    /// `created_at` in the viewer's time zone.
     pub today: usize,
     pub ideas: Vec<Group>,
     /// What the feed writer's last run did, for an empty feed.
@@ -592,6 +601,18 @@ pub fn edit_cards(
     Ok(added)
 }
 
+/// Remove invalid/legacy `askoffer:` cards under the store lock and save when
+/// any were dropped.
+pub fn prune_ask_offers(config_dir: &Path, now_ms: u64) -> Result<usize, String> {
+    let _store = store();
+    let mut cards = load_unlocked(config_dir)?;
+    let removed = crate::pulse_digests::cleanup_ask_offers(config_dir, &mut cards, now_ms);
+    if removed > 0 {
+        save(config_dir, &cards)?;
+    }
+    Ok(removed)
+}
+
 /// Add one idea run's ideas. Returns how many landed.
 pub fn add_ideas(
     config_dir: &Path,
@@ -707,6 +728,7 @@ fn post(
                 format!("Until {}", nyx_core::pulse_weather::local_clock(ms, offset))
             })
             .unwrap_or_default(),
+        weather_alert_active: nyx_core::pulse_weather::alert_active(card, now_ms),
         area: pc::pulse_area(card),
         area_label: pc::preference_label(card),
         print3d: None,
@@ -752,6 +774,11 @@ fn idea(card: &UpdateCard, now_ms: u64) -> Idea {
             Vec::new()
         },
         loved: card.reaction == Some(CardReaction::Up),
+        evidence: if nyx_core::ask_offers::is_ask_offer_card(card) {
+            card.why.clone().unwrap_or_default().trim().to_string()
+        } else {
+            String::new()
+        },
         skill: card.skill.is_some(),
     }
 }
@@ -916,7 +943,8 @@ pub fn load(config_dir: &Path, day: Option<&Day>, now_ms: u64) -> Result<Page, S
     let _store = store();
     let mut cards = load_unlocked(config_dir)?;
     let collapsed = nyx_core::collapse_feed(&mut cards);
-    if nyx_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed {
+    let pruned_offers = crate::pulse_digests::cleanup_ask_offers(config_dir, &mut cards, now_ms);
+    if nyx_core::expire_ideas(&mut cards, now_ms) > 0 || collapsed || pruned_offers > 0 {
         save(config_dir, &cards)?;
     }
     Ok(page(config_dir, &cards, now_ms))
@@ -990,6 +1018,27 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
             }
             _ => {}
         }
+    }
+    if nyx_core::ask_offers::is_ask_offer_card(&card) {
+        match act {
+            Act::Dismiss | Act::Delete | Act::Dislike | Act::NotThis => {
+                crate::pulse_digests::dismiss_ask_offer(config_dir, &card, now_ms);
+            }
+            Act::NotInterested => {
+                crate::pulse_digests::not_interested_ask_offer(config_dir, &card, now_ms);
+            }
+            _ => {}
+        }
+    } else if matches!(
+        act,
+        Act::Dismiss | Act::Delete | Act::Dislike | Act::NotThis | Act::NotInterested
+    ) {
+        crate::pulse_digests::record_surface_dismissed(
+            config_dir,
+            &card.title,
+            card.prompt.as_deref(),
+            now_ms,
+        );
     }
     let (outcome, shift) = match act {
         // Dismiss absorbs Delete: no category outcome (Delete taste is below).
@@ -1190,6 +1239,10 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     // too, so "Nothing was changed" stays true.
     if let Some(outcome) = outcome {
         react(config_dir, &card, outcome, shift, now_ms);
+        #[cfg(desktop)]
+        if outcome == Outcome::Dismissed {
+            crate::situational::note_dismissal(now_ms);
+        }
     }
     if changed {
         save(config_dir, &cards)?;
@@ -2818,6 +2871,81 @@ mod tests {
             vec!["MEMORY.md".to_string(), pc::LEDGER_FILE.to_string()],
             "no temp file is left"
         );
+    }
+
+    #[test]
+    fn a_post_says_whether_it_is_an_active_weather_alert() {
+        use nyx_core::pulse_weather::{Alert, AlertKind, alert_card};
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let alert = |id: &str, headline: &str, expires_ms: u64| Alert {
+            id: id.into(),
+            event: "Winter Storm Warning".into(),
+            headline: headline.into(),
+            severity: "Severe".into(),
+            effective_ms: None,
+            expires_ms: Some(expires_ms),
+            summary: String::new(),
+            details: String::new(),
+            url: String::new(),
+            kind: AlertKind::Warning,
+        };
+        // Posted two days ago and still in force for another hour.
+        let mut active = alert_card(
+            &alert("urn:oid:active", "Storm still in force", NOW + 3_600_000),
+            NOW - 2 * DAY_MS,
+            0,
+            false,
+        );
+        active.id = "alert-active".into();
+        // Posted this morning and already over, but not yet retired.
+        let mut expired = alert_card(
+            &alert("urn:oid:expired", "Storm that has passed", NOW - 60_000),
+            NOW - 3_600_000,
+            0,
+            false,
+        );
+        expired.id = "alert-expired".into();
+        let mut news = automation_done_card("loop-1", "Board", "summarized 3 cards", NOW - 60_000);
+        news.id = "news".into();
+
+        let d = dirs("alert-active", &[active, expired, news]);
+        let page = load(&d.config, None, NOW).expect("load");
+        assert_eq!(page.feed[0].id, "alert-active", "the active alert leads");
+        // Ranking orders the rest; read each post by its id.
+        let mut flags: Vec<(&str, &str, bool)> = page
+            .feed
+            .iter()
+            .map(|p| {
+                (
+                    p.id.as_str(),
+                    p.weather_kind.as_str(),
+                    p.weather_alert_active,
+                )
+            })
+            .collect();
+        flags.sort();
+        assert_eq!(
+            flags,
+            vec![
+                ("alert-active", "alert", true),
+                ("alert-expired", "alert", false),
+                ("news", "", false),
+            ],
+            "only the alert still in force is marked"
+        );
+
+        let json = serde_json::to_value(&page).expect("json");
+        let sent: std::collections::BTreeMap<&str, &serde_json::Value> = json["feed"]
+            .as_array()
+            .expect("feed")
+            .iter()
+            .map(|p| (p["id"].as_str().expect("id"), &p["weatherAlertActive"]))
+            .collect();
+        assert_eq!(sent["alert-active"], &serde_json::Value::Bool(true));
+        assert_eq!(sent["alert-expired"], &serde_json::Value::Bool(false));
+        assert_eq!(sent["news"], &serde_json::Value::Bool(false));
+        // Stored timestamps go out unchanged, in Unix milliseconds.
+        assert_eq!(json["feed"][0]["createdAt"], NOW - 2 * DAY_MS);
     }
 
     #[test]
