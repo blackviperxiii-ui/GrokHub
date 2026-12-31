@@ -87,7 +87,7 @@ pub fn utc_offset() -> Option<i32> {
 }
 
 /// Minutes east of UTC, from the OS time zone.
-fn os_offset() -> i32 {
+pub(crate) fn os_offset() -> i32 {
     chrono::Local::now().offset().local_minus_utc() / 60
 }
 

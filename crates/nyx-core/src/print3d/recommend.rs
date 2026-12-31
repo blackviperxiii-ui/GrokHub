@@ -91,9 +91,21 @@ impl Picker<'_> {
         }
     }
 
-    fn at_most(&mut self, key: SettingKey, most: f64, why: &str) {
+    pub(super) fn at_most(&mut self, key: SettingKey, most: f64, why: &str) {
         if self.picked_number(key).is_none_or(|now| now > most) {
             self.set(key, most, why);
+        }
+    }
+
+    pub(super) fn note_learned(&mut self, note: String) {
+        if !self.learned_notes.contains(&note) {
+            self.learned_notes.push(note);
+        }
+    }
+
+    pub(super) fn note_adjusted(&mut self, note: String) {
+        if !self.adjusted.contains(&note) {
+            self.adjusted.push(note);
         }
     }
 }
@@ -494,11 +506,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             .or(a.joints.tightest_gap_mm)
             .unwrap_or(0.0);
         let tight = gap > 0.0 && gap < 0.4;
-        p.at_least(
-            K::ElephantFoot,
-            if tight { 0.2 } else { 0.15 },
-            &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
-        );
+        if !p.job.profiles.has_raft() {
+            p.at_least(
+                K::ElephantFoot,
+                if tight { 0.2 } else { 0.15 },
+                &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
+            );
+        }
         p.at_least(
             K::Infill,
             25.0,
@@ -523,11 +537,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             );
         }
     } else if let Some(gap) = a.joints.tightest_gap_mm {
-        p.at_least(
-            K::ElephantFoot,
-            0.15,
-            &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
-        );
+        if !p.job.profiles.has_raft() {
+            p.at_least(
+                K::ElephantFoot,
+                0.15,
+                &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
+            );
+        }
         p.at_least(
             K::Infill,
             25.0,
@@ -565,11 +581,15 @@ fn material_fan_band(material: &str) -> Option<(f64, f64)> {
     Some((low, high))
 }
 
-fn fan_cap_for_materials(p: &Picker<'_>, materials: &[String]) -> Option<f64> {
+pub(super) fn fan_cap_for_materials(p: &Picker<'_>, materials: &[String]) -> Option<f64> {
     let mut cap = f64::INFINITY;
     for (n, material) in materials.iter().enumerate() {
         let band = material_fan_band(material).map(|(_, high)| high);
-        let profile = p.job.profiles.part_fan_max(n);
+        let profile = p
+            .job
+            .preset
+            .part_fan_max(n)
+            .or_else(|| p.job.profiles.part_fan_max(n));
         let material_cap = match (band, profile) {
             (Some(band), Some(profile)) => band.min(profile),
             (Some(band), None) => band,

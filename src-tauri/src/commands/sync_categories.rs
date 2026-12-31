@@ -72,8 +72,10 @@ pub(crate) async fn get_sync_categories(
     off_main(move || list_rows(&dir)).await
 }
 
+/// Mesh-collection category toggle (Sync 05 file). UI "What syncs" uses
+/// `fleet::set_sync_category` which bridges into this store as well.
 #[tauri::command]
-pub(crate) async fn set_sync_category(
+pub(crate) async fn set_mesh_collection_category(
     state: State<'_, ShellState>,
     id: String,
     enabled: bool,

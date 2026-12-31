@@ -12,6 +12,7 @@ import type {
   SyncRecoveryStatus,
   SyncCategoryRow,
 } from "./api";
+import type { SyncCategoryKey, SyncSettings } from "./features/sync/syncApi";
 
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
@@ -35,6 +36,9 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
   getRemoteFleetStatus: vi.fn<() => Promise<RemoteFleetView | null>>(() => Promise.resolve(null)),
   setAwayFromHome: vi.fn<(on: boolean) => Promise<RemoteFleetView>>(),
   setCloudflareTunnel: vi.fn<(enabled: boolean, hostname: string | null) => Promise<RemoteFleetView>>(),
@@ -54,6 +58,65 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+
+const syncApi = vi.hoisted(() => {
+  const defaults: SyncSettings = {
+    pausedPeers: [],
+    categories: {
+      chats: true,
+      attachments: true,
+      memory: true,
+      skills: true,
+      preferences: true,
+      workboard: true,
+      notifications: true,
+      printLab: true,
+      learning: false,
+      routines: false,
+      savedLocations: false,
+    },
+    attachmentMaxMb: 8,
+    autoDownloadAttachments: true,
+  };
+  return {
+    defaults,
+    getSyncStatus: vi.fn(async () => null),
+    subscribeSyncStatus: vi.fn(async () => () => {}),
+    syncAllFleetPeers: vi.fn(async () => null),
+    setFleetPeerPaused: vi.fn(async () => null),
+    getSyncSettings: vi.fn<() => Promise<SyncSettings>>(async () => defaults),
+    setSyncCategory: vi.fn<(key: SyncCategoryKey, on: boolean) => Promise<SyncSettings>>(
+      async (key, on) => ({
+        ...defaults,
+        categories: { ...defaults.categories, [key]: on },
+      }),
+    ),
+    setSyncAttachmentMaxMb: vi.fn<(mb: number) => Promise<SyncSettings>>(async (mb) => ({
+      ...defaults,
+      attachmentMaxMb: mb,
+    })),
+    setSyncAutoDownloadAttachments: vi.fn<(on: boolean) => Promise<SyncSettings>>(async (on) => ({
+      ...defaults,
+      autoDownloadAttachments: on,
+    })),
+    getSyncActivity: vi.fn(async () => ({ entries: [], total: 0, hasMore: false })),
+    clearSyncActivity: vi.fn(async () => undefined),
+    getSyncConflicts: vi.fn(async () => []),
+    resolveSyncConflict: vi.fn(async () => []),
+    getShareQr: vi.fn(async () => null),
+    parsePairQr: vi.fn(async () => null),
+    startVerifiedJoin: vi.fn(async () => null),
+    confirmVerifiedJoin: vi.fn(async () => null),
+    pollVerifiedJoin: vi.fn(async () => null),
+    getSharePendingPair: vi.fn(async () => null),
+    confirmSharePair: vi.fn(async () => null),
+  };
+});
+
+vi.mock("./features/sync/syncApi", async (orig) => {
+  const actual = await orig<typeof import("./features/sync/syncApi")>();
+  return { ...actual, ...syncApi };
+});
 
 import {
   ago,
@@ -241,6 +304,12 @@ describe("Devices", () => {
     });
     api.onSyncApplied.mockResolvedValue(() => {});
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.onSyncApplied.mockReset();
+    api.onSyncApplied.mockResolvedValue(() => {});
+    api.getSyncPersonalLocations.mockReset();
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockReset();
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
     for (const fn of [
       api.getCompanions,
       api.startCompanions,
@@ -270,13 +339,13 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
 
     const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
-    const syncSection = screen.getByRole("region", { name: "What syncs" });
     const joinSection = screen.getByRole("region", { name: "Join another computer" });
-    const moreDetails = screen.getByLabelText("More");
+    const syncSection = screen.getByRole("region", { name: "What syncs" });
+    const moreDetails = screen.getByLabelText("Background service details");
 
-    expect(shareSection.compareDocumentPosition(syncSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(syncSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(joinSection.compareDocumentPosition(syncSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(syncSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // Pairing guidance must describe the data sync, not just Fleet telemetry.
     expect(joinSection).toHaveTextContent("sync both ways");
     expect(joinSection).toHaveTextContent("memory, verified skills, supported settings, chats and eligible attachments");
@@ -285,7 +354,7 @@ describe("Devices", () => {
     expect(screen.getByRole("generic", { name: "Companions" })).not.toBeVisible();
     expect(screen.getByLabelText("Task for this PC")).not.toBeVisible();
 
-    await userEvent.click(within(moreDetails).getByText("More"));
+    await userEvent.click(within(moreDetails).getByText("Background service details"));
     expect(moreDetails).toHaveAttribute("open");
     expect(screen.getByRole("generic", { name: "Companions" })).toBeVisible();
     expect(screen.getByLabelText("Task for this PC")).toBeVisible();
@@ -293,18 +362,20 @@ describe("Devices", () => {
 
   it("loads sync categories off by default for learning and routines, and toggles without confirm", async () => {
     api.getDevices.mockResolvedValue(OFF);
-    api.setSyncCategory.mockImplementation(async (id, enabled) =>
-      SYNC_CATEGORIES.map((cat) => (cat.id === id ? { ...cat, enabled } : cat)),
-    );
+    syncApi.getSyncSettings.mockResolvedValue(syncApi.defaults);
+    syncApi.setSyncCategory.mockImplementation(async (key, on) => ({
+      ...syncApi.defaults,
+      categories: { ...syncApi.defaults.categories, [key]: on },
+    }));
     const user = userEvent.setup();
     render(<Devices onOpenWebAccess={() => {}} />);
-    const syncCard = await screen.findByRole("generic", { name: "Sync categories" });
-    const learning = within(syncCard).getByRole("switch", { name: "Adaptive Learning" });
-    const routines = within(syncCard).getByRole("switch", { name: "Routines & automations" });
+    const syncCard = await screen.findByRole("group", { name: "Sync categories" });
+    const learning = within(syncCard).getByRole("switch", { name: "Sync Learning" });
+    const routines = within(syncCard).getByRole("switch", { name: "Sync Routines" });
     expect(learning).toHaveAttribute("aria-checked", "false");
     expect(routines).toHaveAttribute("aria-checked", "false");
     await user.click(learning);
-    expect(api.setSyncCategory).toHaveBeenCalledWith("learning", true);
+    expect(syncApi.setSyncCategory).toHaveBeenCalledWith("learning", true);
     expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
   });
 
@@ -312,7 +383,7 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     api.startCompanions.mockResolvedValue(COMPANIONS_ON);
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const card = await screen.findByRole("generic", { name: "Companions" });
     expect(await within(card).findByText(COMPANIONS_OFF)).toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
@@ -332,7 +403,7 @@ describe("Devices", () => {
     api.approveCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [PIXEL_YES] });
     api.removeCompanion.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [] });
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     expect(within(row).getByText("Android · Waiting for your yes · Paired 5 min ago")).toBeInTheDocument();
     expect(within(screen.getByRole("listitem", { name: "Box" })).getByText(NO_OFFERS)).toBeInTheDocument();
@@ -363,7 +434,7 @@ describe("Devices", () => {
       companions: [{ ...PIXEL_YES, allowed: ["camera", "sms"] }],
     });
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     await userEvent.click(within(row).getByRole("checkbox", { name: "Text messages" }));
     await userEvent.click(within(row).getByRole("button", { name: "Save" }));
@@ -621,7 +692,7 @@ describe("Devices", () => {
   it("says the task runs here, under the usual approvals", async () => {
     api.getDevices.mockResolvedValue(OFF);
     render(<Devices onOpenWebAccess={() => {}} onRun={vi.fn()} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     expect(await screen.findByRole("button", { name: "Run it here" })).toBeInTheDocument();
     expect(screen.getByText(RUN_NOTE)).toBeInTheDocument();
     expect(RUN_NOTE).toBe(
@@ -633,7 +704,7 @@ describe("Devices", () => {
     api.getDevices.mockResolvedValue(OFF);
     const run = vi.fn();
     render(<Devices onOpenWebAccess={() => {}} onRun={run} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const button = await screen.findByRole("button", { name: "Run it here" });
     expect(button).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Task for this PC"), "  tidy my downloads  ");
@@ -664,7 +735,7 @@ describe("Devices", () => {
     api.getCompanions.mockReset();
     api.getCompanions.mockRejectedValueOnce("Companions are down").mockResolvedValue(COMPANIONS_OFF_VIEW);
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
 
     const join = await screen.findByLabelText("Join");
     await waitFor(() => expect(join).toHaveTextContent(LOAD_FAILED));
@@ -825,7 +896,7 @@ describe("Devices", () => {
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 
     render(<Devices onOpenWebAccess={() => {}} />);
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const shareCard = await screen.findByLabelText("Share");
     const companionsCard = await screen.findByLabelText("Companions");
 
@@ -1036,11 +1107,13 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} />);
 
     const joinCard = await screen.findByLabelText("Join");
-    const syncBtn = await within(joinCard).findByRole("button", { name: "Sync now" });
+    expect(within(joinCard).queryByRole("button", { name: "Sync now" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Sync all now" })).toBeInTheDocument();
     const fleetList = await screen.findByRole("list", { name: "Paired devices" });
     expect(fleetList).toHaveTextContent("Sync: Waiting to sync");
     expect(within(fleetList).getByRole("button", { name: "Revoke" })).toBeInTheDocument();
 
+    const syncBtn = within(fleetList).getByRole("button", { name: "Sync now" });
     await userEvent.click(syncBtn);
     expect(api.syncFleetPeer).toHaveBeenCalledWith("d-desk");
     expect(await screen.findByRole("list", { name: "Paired devices" })).toHaveTextContent(
@@ -1219,7 +1292,7 @@ describe("Devices", () => {
     expect(api.leaveHub).not.toHaveBeenCalled();
     expect(within(join).getByRole("button", { name: "Leave" })).toBeInTheDocument();
 
-    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByText("Background service details"));
     const companion = await screen.findByRole("listitem", { name: "Pixel" });
     await userEvent.click(within(companion).getByRole("button", { name: "Remove" }));
     await userEvent.click(within(companion).getByRole("button", { name: "Cancel" }));

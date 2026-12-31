@@ -22,7 +22,12 @@ const api = vi.hoisted(() => ({
   setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
 }));
 
+const syncApi = vi.hoisted(() => ({
+  setFleetPeerPaused: vi.fn<(peerId: string, paused: boolean) => Promise<void>>(),
+}));
+
 vi.mock("../../api", () => api);
+vi.mock("../sync/syncApi", () => syncApi);
 
 import {
   BACKGROUND_SERVICE_LABEL,
@@ -41,6 +46,7 @@ describe("FleetLinksCard", () => {
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
     api.getSyncPersonalLocations.mockResolvedValue(false);
     api.setSyncPersonalLocations.mockImplementation(async (on) => on);
+    syncApi.setFleetPeerPaused.mockResolvedValue(undefined);
     api.onSyncApplied.mockResolvedValue(() => {});
     api.getSyncRecoveryStatus.mockResolvedValue(HEALTHY_RECOVERY);
   });
@@ -139,7 +145,7 @@ describe("FleetLinksCard", () => {
       { ...synced, syncState: "offline_queued", lastSyncError: "Couldn't reach Desk." },
     ]);
     await userEvent.click(within(updatedRow).getByRole("button", { name: "Sync now" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't reach Desk.");
+    expect(await within(updatedRow).findByRole("alert")).toHaveTextContent("Couldn't reach Desk.");
   });
 
   it("reads nothing while hidden and reads once shown", async () => {
@@ -391,4 +397,63 @@ describe("FleetLinksCard", () => {
     expect(banner).toHaveTextContent("session_search.sqlite.corrupt.1700000000001");
   });
 
+
+  it("isolates busy/error state per peer and toggles Pause/Resume without modals", async () => {
+    const desk: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN Direct",
+      os: "Linux",
+      status: "connected",
+      lastSeenAt: NOW - 5_000,
+      lastError: null,
+      lastSyncAt: NOW - 5_000,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    const studio: FleetLink = {
+      hubId: "d-studio",
+      hubName: "Studio",
+      address: "192.168.1.21:18766",
+      transport: "LAN Direct",
+      os: "macOS",
+      status: "connected",
+      lastSeenAt: NOW - 5_000,
+      lastError: null,
+      lastSyncAt: NOW - 5_000,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    api.getFleetLinks.mockResolvedValue([desk, studio]);
+    let rejectDesk!: (err: unknown) => void;
+    api.syncFleetPeer.mockImplementation((id) =>
+      id === "d-desk"
+        ? new Promise((_, reject) => {
+            rejectDesk = reject;
+          })
+        : Promise.resolve([desk, studio]),
+    );
+
+    render(<FleetLinksCard />);
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    const deskRow = within(list).getByText("Desk").closest("li")!;
+    const studioRow = within(list).getByText("Studio").closest("li")!;
+
+    await userEvent.click(within(deskRow).getByRole("button", { name: "Sync now" }));
+    expect(within(studioRow).getByRole("button", { name: "Sync now" })).not.toBeDisabled();
+
+    await act(async () => {
+      rejectDesk("Desk timed out");
+    });
+    expect(within(deskRow).getByRole("alert")).toHaveTextContent("Desk timed out");
+    expect(within(studioRow).queryByRole("alert")).toBeNull();
+
+    await userEvent.click(within(studioRow).getByRole("button", { name: "Pause" }));
+    expect(syncApi.setFleetPeerPaused).toHaveBeenCalledWith("d-studio", true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 });
+

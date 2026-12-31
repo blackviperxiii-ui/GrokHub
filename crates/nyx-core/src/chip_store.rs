@@ -28,6 +28,8 @@ pub const CHIP_STORE_FILE: &str = "chips.json";
 const CHIP_STORE_CAP: u64 = 8 * 1024 * 1024;
 /// Newest rows kept in the local chip log.
 pub const CHIP_LOG_MAX: usize = 400;
+/// How long × keeps a chip out of every row: "not now", not "never".
+pub const CHIP_SNOOZE_MS: u64 = 4 * 60 * 60 * 1000;
 /// Hex characters of a chip's log key.
 const LOG_KEY_HEX: usize = 12;
 
@@ -68,6 +70,10 @@ pub struct ChipEvent {
     /// Unix ms of the person's first step (a message) after the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<u64>,
+    /// × was pressed on this row, so the row that takes its place says
+    /// nothing about it. A pick or a mute still can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_aside: bool,
 }
 
 impl ChipEvent {
@@ -218,6 +224,57 @@ pub fn chip_log_key(chip: &QuickChip) -> String {
     hex::encode(digest)[..LOG_KEY_HEX].to_string()
 }
 
+/// The hashes a snooze is kept under: the chip's own key, and its text, so
+/// the same suggestion under another id stays away too.
+fn snooze_keys(chip: &QuickChip) -> [String; 2] {
+    let text = format!("text:{}", chip.value.trim().to_lowercase());
+    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+    [chip_log_key(chip), digest[..LOG_KEY_HEX].to_string()]
+}
+
+/// A snooze ends at `until`. One further off than × ever sets was written
+/// before the clock was set back, so it is over too.
+fn snooze_holds(until: u64, now: u64) -> bool {
+    until > now && until - now <= CHIP_SNOOZE_MS
+}
+
+/// × on a chip: keep it out of the rows for [`CHIP_SNOOZE_MS`]. Teaches
+/// nothing, so [`unsnooze_chip`] takes it back whole.
+pub fn snooze_chip(mem: &mut ChipMemory, chip: &QuickChip, now: u64) {
+    mem.snoozed.retain(|_, until| snooze_holds(*until, now));
+    for key in snooze_keys(chip) {
+        mem.snoozed.insert(key, now.saturating_add(CHIP_SNOOZE_MS));
+    }
+}
+
+/// × left `client`'s row on `surface` a chip short: the fresh row that
+/// follows must not count it as passed over.
+pub fn set_row_aside(mem: &mut ChipMemory, surface: &str, client: ChipClient) {
+    if let Some(row) = mem
+        .events
+        .iter_mut()
+        .rev()
+        .find(|e| e.is_on(surface, client))
+    {
+        row.set_aside = true;
+    }
+}
+
+/// Undo on a hidden chip: it may show again at once.
+pub fn unsnooze_chip(mem: &mut ChipMemory, chip: &QuickChip) {
+    for key in snooze_keys(chip) {
+        mem.snoozed.remove(&key);
+    }
+}
+
+/// True while × still keeps `chip` out of the rows.
+pub fn chip_snoozed(mem: &ChipMemory, chip: &QuickChip, now: u64) -> bool {
+    !mem.snoozed.is_empty()
+        && snooze_keys(chip)
+            .iter()
+            .any(|key| mem.snoozed.get(key).is_some_and(|u| snooze_holds(*u, now)))
+}
+
 /// The first word of a chip id, which names the code that made it.
 fn chip_source(chip: &QuickChip) -> String {
     chip.id
@@ -292,7 +349,7 @@ pub(crate) fn shown_signals(
         .iter()
         .rev()
         .find(|e| e.is_on(surface, client))
-        .filter(|e| e.outcome.is_none())
+        .filter(|e| e.outcome.is_none() && !e.set_aside)
     {
         let shown = prev.shown.clone();
         crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
@@ -538,6 +595,74 @@ mod tests {
         log_chips_shown(&mut mem, "composer", ChipClient::App, &[llm], 11);
         let json = serde_json::to_string(&mem.events).expect("json");
         assert!(!json.contains("blender"), "{json}");
+    }
+
+    #[test]
+    fn a_snooze_survives_a_restart_ends_by_itself_and_undoes() {
+        let dir = temp_dir("snooze");
+        let mut mem = ChipMemory::default();
+        let brief = chip("seed-brief", "Give me a brief");
+        let twin = chip("learn-brief", " give me a BRIEF ");
+        let other = chip("seed-duo", "Find a duo");
+        snooze_chip(&mut mem, &brief, 1_000);
+        save_chip_memory(&dir, &mem).expect("save");
+        let mut mem = load_chip_memory(&dir);
+        assert!(chip_snoozed(&mem, &brief, 1_001));
+        assert!(chip_snoozed(&mem, &twin, 1_001), "same text, another id");
+        assert!(!chip_snoozed(&mem, &other, 1_001));
+        assert!(!crate::chips::chip_dismissed_for_good(&mem, &brief));
+        assert!(
+            mem.hits.is_empty() && mem.events.is_empty(),
+            "taught nothing"
+        );
+        let raw = fs::read_to_string(chip_store_path(&dir)).expect("read");
+        assert!(!raw.to_lowercase().contains("brief"), "no chip text: {raw}");
+        // Four hours, to the millisecond.
+        assert!(chip_snoozed(&mem, &brief, 14_400_999));
+        assert!(!chip_snoozed(&mem, &brief, 14_401_000));
+        // A clock set back does not stretch it.
+        assert!(!chip_snoozed(&mem, &brief, 0));
+        unsnooze_chip(&mut mem, &brief);
+        assert_eq!(mem, ChipMemory::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_set_aside_is_not_passed_over_but_a_mute_still_teaches() {
+        let (a, b) = (chip("seed-a", "a"), chip("seed-b", "b"));
+        let row = [a.clone(), b.clone()];
+        let app = ChipClient::App;
+        let replace = |mem: &mut ChipMemory| {
+            let told = shown_signals(mem, "home", app, &row[1..], 2_000);
+            let ignored = told
+                .iter()
+                .filter(|s| s.kind == crate::learn::Kind::Ignored)
+                .count();
+            (ignored, mem.ranker.rows)
+        };
+        let mut left = ChipMemory::default();
+        shown_signals(&mut left, "home", app, &row, 1_000);
+        assert_eq!(replace(&mut left), (3, 1), "two chips and their surface");
+
+        let mut mem = ChipMemory::default();
+        shown_signals(&mut mem, "home", app, &row, 1_000);
+        set_row_aside(&mut mem, "home", app);
+        assert_eq!(replace(&mut mem), (0, 0));
+        outcome_signals(&mut mem, "home", app, &a, false, 3_000);
+        assert!(matches!(
+            mem.events[0].outcome,
+            Some(ChipOutcome::Dismissed { slot: 0, .. })
+        ));
+        assert_eq!(mem.ranker.rows, 1);
+    }
+
+    #[test]
+    fn a_new_snooze_drops_the_ones_that_ended() {
+        let mut mem = ChipMemory::default();
+        snooze_chip(&mut mem, &chip("seed-a", "a"), 1_000);
+        snooze_chip(&mut mem, &chip("seed-b", "b"), 20_000_000);
+        assert_eq!(mem.snoozed.len(), 2, "one chip, its key and its text");
+        assert!(chip_snoozed(&mem, &chip("seed-b", "b"), 20_000_001));
     }
 
     #[test]

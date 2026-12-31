@@ -141,6 +141,7 @@ fn each_class_maps_to_its_tier_and_start_effort() {
         ("repair:diagnose", SpeedQuality::Quality, "high"),
         ("code:multi-file", SpeedQuality::Quality, "high"),
         ("prepare:hard", SpeedQuality::Quality, "high"),
+        ("print_lab:autotune_review", SpeedQuality::Balanced, "low"),
     ];
     assert_eq!(want.len(), CLASS_TABLE.len());
     for (class, tier, start) in want {

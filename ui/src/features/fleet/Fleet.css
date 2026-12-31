@@ -60,7 +60,7 @@
 .fleet-plans,
 .fleet-tools {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   gap: var(--space-16);
   align-items: stretch;
 }
@@ -68,7 +68,7 @@
 .fleet.page-shell .rows,
 .devices.page-shell .rows {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   gap: var(--space-16);
   align-items: stretch;
 }
@@ -368,8 +368,6 @@
 }
 
 .fleet-links-list {
-  max-height: 32rem;
-  overflow: auto;
   contain: content;
 }
 
@@ -451,7 +449,7 @@
 
 .fleet-skel-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   gap: var(--space-16);
 }
 

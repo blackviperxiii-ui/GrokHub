@@ -828,7 +828,7 @@ pub fn attach_file_path(config_dir: &Path, session_id: &str, name: &str) -> Path
     attach_dir(config_dir, session_id).join(name)
 }
 
-fn blobs_dir(config_dir: &Path) -> PathBuf {
+pub(crate) fn blobs_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(BLOBS_DIR)
 }
 
@@ -2034,7 +2034,8 @@ pub fn scan_live_attachments(
             };
             let key = format!("{session_id}/{name}");
             present.insert(key.clone());
-            if size > MAX_ATTACHMENT_BYTES {
+            let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
+            if size > max_bytes {
                 continue;
             }
             let rel = crate::mesh_scan_cache::ScanCache::rel_key(config_dir, &f_path);
@@ -2102,8 +2103,13 @@ pub fn find_local_blob_path(config_dir: &Path, sha256: &str) -> Option<PathBuf> 
     if !valid_sha256_hex(sha256) {
         return None;
     }
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
     if let Some(path) = crate::mesh_blob_index::lookup(config_dir, sha256) {
-        return Some(path);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= max_bytes {
+                return Some(path);
+            }
+        }
     }
     // Controlled single rebuild when the index misses.
     let policy = crate::chat_sync_policy::load_policy(config_dir);
@@ -2140,16 +2146,15 @@ pub fn find_local_blob_path(config_dir: &Path, sha256: &str) -> Option<PathBuf> 
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ATTACHMENT_BYTES
-            {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
                 continue;
             }
             let Ok((head, total)) =
-                crate::mesh_blob_index::read_range(&path, 0, MAX_ATTACHMENT_BYTES as usize + 1)
+                crate::mesh_blob_index::read_range(&path, 0, max_bytes as usize + 1)
             else {
                 continue;
             };
-            if total > MAX_ATTACHMENT_BYTES {
+            if total > max_bytes {
                 continue;
             }
             if attachment_safe_to_sync(&name, &head) && sha256_bytes(&head) == sha256 {
@@ -2181,11 +2186,12 @@ pub fn copy_existing_blob_to_target(
     if !valid_sha256_hex(sha256) || !safe_session_id(session_id) || !safe_attach_name(name) {
         return Err("invalid attachment target".into());
     }
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
     let target = attach_file_path(config_dir, session_id, name);
     if target.is_file()
         && let Ok(meta) = fs::symlink_metadata(&target)
         && !meta.file_type().is_symlink()
-        && meta.len() <= MAX_ATTACHMENT_BYTES
+        && meta.len() <= max_bytes
         && let Ok(bytes) = fs::read(&target)
         && sha256_bytes(&bytes) == sha256
     {
@@ -2263,10 +2269,11 @@ fn write_pending_locked(config_dir: &Path, list: &[PendingAttachment]) -> Result
 
 /// Record a pending attachment target awaiting blob download.
 pub fn add_pending_attachment(config_dir: &Path, rec: &AttachmentSyncRecord) -> Result<(), String> {
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
     if !safe_session_id(&rec.session_id)
         || !safe_attach_name(&rec.name)
         || !valid_sha256_hex(&rec.sha256)
-        || rec.size > MAX_ATTACHMENT_BYTES
+        || rec.size > max_bytes
     {
         return Err("invalid pending attachment".into());
     }
@@ -2567,7 +2574,8 @@ pub fn receive_blob_chunk(
     if !valid_sha256_hex(&chunk.sha256) {
         return Err("invalid blob sha256".into());
     }
-    if chunk.total_size > MAX_ATTACHMENT_BYTES {
+    let max_bytes = crate::sync_settings::effective_attachment_max_bytes(config_dir);
+    if chunk.total_size > max_bytes {
         return Err("attachment blob exceeds size cap".into());
     }
     let policy = crate::chat_sync_policy::load_policy(config_dir);
@@ -2697,7 +2705,7 @@ pub fn receive_blob_chunk(
 
     let mut all = Vec::with_capacity(chunk.total_size as usize);
     fs::File::open(&part)
-        .and_then(|f| f.take(MAX_ATTACHMENT_BYTES + 1).read_to_end(&mut all))
+        .and_then(|f| f.take(max_bytes + 1).read_to_end(&mut all))
         .map_err(|e| format!("read completed blob: {e}"))?;
     if all.len() as u64 != chunk.total_size || sha256_bytes(&all) != chunk.sha256 {
         let _ = fs::remove_file(&part);
@@ -2753,6 +2761,36 @@ pub fn receive_blob_chunk(
         complete: true,
         written_targets,
     })
+}
+
+/// Remove orphaned files from `mesh-blobs/` that are not referenced by any
+/// pending attachment OR any unresolved synced conflict copy.
+pub fn gc_unreferenced_blobs(config_dir: &Path) -> usize {
+    let dir = blobs_dir(config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut keep: BTreeSet<String> = pending_blob_hashes(config_dir).into_iter().collect();
+    for sha in crate::sync_conflicts::referenced_conflict_blob_hashes(config_dir) {
+        keep.insert(sha);
+    }
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let hash = name
+            .strip_prefix(".part-")
+            .unwrap_or(&name)
+            .to_ascii_lowercase();
+        if !valid_sha256_hex(&hash) {
+            continue;
+        }
+        if !keep.contains(&hash) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Remove one attachment file and prune empty parent directories.

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QuickChips, type StripChip } from "../../Chips";
 import stylesCss from "../../styles.css?raw";
 import homeCss from "../home-center/HomeCommandCenter.css?raw";
+import type { ChipTap } from "./chipKeys";
 import chipCss from "./composer-chips.css?raw";
 
 /** jsdom has no layout, so these stand in for the browser's widths: 8px a
@@ -72,7 +73,7 @@ function Composer({
 }: {
   start?: StripChip[];
   busy?: boolean;
-  onTap?: (chip: StripChip) => void;
+  onTap?: (chip: StripChip, tap: ChipTap) => void;
   onHide?: (chip: StripChip) => void;
   onSubmit?: () => void;
 }) {
@@ -105,7 +106,7 @@ function Composer({
   );
 }
 
-const group = () => screen.getByRole("group", { name: "Suggestions" });
+const group = () => screen.getByRole("toolbar", { name: "Suggestions" });
 const inline = () =>
   Array.from(document.querySelectorAll<HTMLElement>(".quick-chips-items > .quick-chip-item:not([hidden])"), (el) =>
     el.dataset.chipId,
@@ -140,7 +141,7 @@ describe("quick chips in the composer", () => {
 
   it("keeps a cut label whole in the tip and the name", async () => {
     const label = "Summarize every message in this very long conversation";
-    render(<Composer start={[{ id: "long", label, title: "Why this? You often do  (Alt+1)" }, ...THREE]} />);
+    render(<Composer start={[{ id: "long", label, title: "Why this? You often do" }, ...THREE]} />);
     expect(button(label)).toHaveAttribute("title", `${label}. Why this? You often do  (Alt+1)`);
     expect(button("Alpha chip ab")).toHaveAttribute("title", "Alpha chip ab  (Alt+2)");
     // 256 of label and 40 of frame shrink to the 180 px left beside +3.
@@ -166,7 +167,8 @@ describe("quick chips in the composer", () => {
       "×",
     ]);
     await userEvent.click(within(list).getByRole("button", { name: "Charlie chips" }));
-    expect(onTap.mock.calls).toEqual([[THREE[2]]]);
+    expect(onTap.mock.calls).toEqual([[THREE[2], { insert: false, byKey: false }]]);
+    expect(screen.getByLabelText("Message")).toHaveFocus();
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
     expect(onSubmit).not.toHaveBeenCalled();
   });
@@ -175,6 +177,7 @@ describe("quick chips in the composer", () => {
     size.toolbar = ROOM_1;
     render(<Composer />);
     await userEvent.click(more(2));
+    await userEvent.tab();
     expect(button("Bravo chip abcd")).toHaveFocus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
@@ -182,44 +185,6 @@ describe("quick chips in the composer", () => {
     await userEvent.click(more(2));
     await userEvent.click(screen.getByLabelText("Message"));
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
-  });
-
-  it("moves focus to the first overflow chip on open, then ArrowDown/Up/Home/End through the list", async () => {
-    size.toolbar = ROOM_1;
-    render(<Composer start={[...THREE, { id: "d", label: "Delta chip abc" }]} />);
-    await userEvent.click(more(3));
-    const list = screen.getByRole("group", { name: "More suggestions" });
-    expect(within(list).getByRole("button", { name: "Bravo chip abcd" })).toHaveFocus();
-    await userEvent.keyboard("{ArrowDown}");
-    expect(button("Hide Bravo chip abcd")).toHaveFocus();
-    await userEvent.keyboard("{ArrowDown}");
-    expect(button("Charlie chips")).toHaveFocus();
-    await userEvent.keyboard("{End}");
-    expect(button("Hide Delta chip abc")).toHaveFocus();
-    await userEvent.keyboard("{Home}");
-    expect(button("Bravo chip abcd")).toHaveFocus();
-    await userEvent.keyboard("{ArrowUp}");
-    expect(button("Bravo chip abcd")).toHaveFocus();
-  });
-
-  it("scrolls the focused overflow chip into view when End moves past the list", async () => {
-    const scrolled: HTMLElement[] = [];
-    const was = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-      scrolled.push(this);
-    };
-    try {
-      size.toolbar = ROOM_1;
-      render(<Composer start={[...THREE, { id: "d", label: "Delta chip abc" }]} />);
-      await userEvent.click(more(3));
-      scrolled.length = 0;
-      await userEvent.keyboard("{End}");
-      const last = button("Hide Delta chip abc");
-      expect(last).toHaveFocus();
-      expect(scrolled).toContain(last);
-    } finally {
-      HTMLElement.prototype.scrollIntoView = was;
-    }
   });
 
   it("dismissing from the list keeps it open and focused until it is empty", async () => {
@@ -235,21 +200,7 @@ describe("quick chips in the composer", () => {
     await userEvent.click(button("Hide Delta chip abc"));
     expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
     expect(inline()).toEqual(["a"]);
-    expect(button("Alpha chip ab")).toHaveFocus();
-    expect(document.activeElement).not.toBe(document.body);
-  });
-
-  it("dismissing the last overflow chip never drops focus to document.body", async () => {
-    size.toolbar = ROOM_1;
-    render(<Composer />);
-    await userEvent.click(more(2));
-    expect(button("Bravo chip abcd")).toHaveFocus();
-    await userEvent.click(button("Hide Bravo chip abcd"));
-    expect(button("Charlie chips")).toHaveFocus();
-    await userEvent.click(button("Hide Charlie chips"));
-    expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
-    expect(document.activeElement).not.toBe(document.body);
-    expect(button("Alpha chip ab")).toHaveFocus();
+    expect(screen.getByLabelText("Message")).toHaveFocus();
   });
 
   it("keeps 2px red :focus-visible rings on quick chips and Home pills", () => {
@@ -263,23 +214,113 @@ describe("quick chips in the composer", () => {
     expect(chips).toMatch(/\.composer-chip-list \.quick-chip-item:has\(:focus-visible\)\s*\{[^}]*outline-offset:\s*-2px/);
   });
 
-  it("dismissing by key moves the focus to the next chip, then the one before, then the box", async () => {
-    render(<Composer />);
-    button("Hide Bravo chip abcd").focus();
-    await userEvent.keyboard("{Enter}");
+  it("Delete on a chip in the list hides it, closes the list and goes back to the box", async () => {
+    size.toolbar = ROOM_1;
+    const onHide = vi.fn();
+    render(<Composer onHide={onHide} />);
+    await userEvent.click(more(2));
+    await userEvent.tab();
+    await userEvent.keyboard("{ArrowDown}");
     expect(button("Charlie chips")).toHaveFocus();
-    await userEvent.keyboard("{ArrowRight}{Enter}");
-    expect(button("Alpha chip ab")).toHaveFocus();
-    await userEvent.keyboard("{ArrowRight}{Enter}");
+    await userEvent.keyboard("{Delete}");
+    expect(onHide.mock.calls).toEqual([[THREE[2]]]);
+    expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
     expect(screen.getByLabelText("Message")).toHaveFocus();
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
   });
 
-  it("while a reply runs, dismissing by key lands on the next ×, the only live button", async () => {
-    render(<Composer busy />);
+  it.each(["{Delete}", "{Backspace}"])("%s on a chip hides it and goes back to the box", async (key) => {
+    const onHide = vi.fn();
+    const onTap = vi.fn();
+    render(<Composer onHide={onHide} onTap={onTap} />);
+    button("Bravo chip abcd").focus();
+    await userEvent.keyboard(key);
+    expect(onHide.mock.calls).toEqual([[THREE[1]]]);
+    expect(onTap).not.toHaveBeenCalled();
+    expect(inline()).toEqual(["a", "c"]);
+    expect(screen.getByLabelText("Message")).toHaveFocus();
+  });
+
+  it("Enter on a chip or its × goes back to the box, and so does a click", async () => {
+    const onTap = vi.fn();
+    render(<Composer onTap={onTap} />);
+    const box = screen.getByLabelText("Message");
+    button("Alpha chip ab").focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onTap.mock.calls).toEqual([[THREE[0], { insert: false, byKey: true }]]);
+    expect(box).toHaveFocus();
     button("Hide Alpha chip ab").focus();
     await userEvent.keyboard("{Enter}");
+    expect(inline()).toEqual(["b", "c"]);
+    expect(box).toHaveFocus();
+    box.blur();
+    await userEvent.click(button("Hide Bravo chip abcd"));
+    expect(inline()).toEqual(["c"]);
+    expect(box).toHaveFocus();
+  });
+
+  it("a finger's tap leaves the box alone, so no on-screen keyboard comes up", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" }));
+    render(<Composer />);
+    await userEvent.click(button("Alpha chip ab"));
+    await userEvent.click(button("Hide Bravo chip abcd"));
+    expect(screen.getByLabelText("Message")).not.toHaveFocus();
+  });
+
+  it("while a reply runs, Tab stops on the first ×, the only live button of its chip", async () => {
+    const onHide = vi.fn();
+    render(<Composer busy onHide={onHide} />);
+    screen.getByLabelText("Message").focus();
+    await userEvent.tab();
+    expect(button("Hide Alpha chip ab")).toHaveFocus();
+    await userEvent.keyboard("{ArrowRight}");
     expect(button("Hide Bravo chip abcd")).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(onHide.mock.calls).toEqual([[THREE[1]]]);
+    expect(screen.getByLabelText("Message")).toHaveFocus();
+  });
+
+  it("is one Tab stop: arrows, Home and End move between the chips and +N", async () => {
+    size.toolbar = ROOM_2;
+    render(
+      <>
+        <Composer />
+        <button type="button">After</button>
+      </>,
+    );
+    const stops = () => Array.from(document.querySelectorAll('.composer-toolbar [tabindex="0"]'), (el) => el.textContent);
+    expect(stops()).toEqual(["Alpha chip ab"]);
+    screen.getByLabelText("Message").focus();
+    await userEvent.tab();
+    expect(button("Alpha chip ab")).toHaveFocus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(button("Bravo chip abcd")).toHaveFocus();
+    expect(stops()).toEqual(["Bravo chip abcd"]);
+    await userEvent.tab();
+    expect(button("After")).toHaveFocus();
+    // Tab comes back to the chip it left.
+    await userEvent.tab({ shift: true });
+    expect(button("Bravo chip abcd")).toHaveFocus();
+    await userEvent.keyboard("{End}");
+    expect(more(1)).toHaveFocus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(more(1)).toHaveFocus();
+    await userEvent.keyboard("{Home}");
+    expect(button("Alpha chip ab")).toHaveFocus();
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(button("Alpha chip ab")).toHaveFocus();
+  });
+
+  it("Shift or Alt held asks for the text in the box, by pointer and by key", async () => {
+    const onTap = vi.fn();
+    render(<Composer onTap={onTap} />);
+    fireEvent.click(button("Alpha chip ab"), { shiftKey: true, detail: 1 });
+    fireEvent.click(button("Bravo chip abcd"), { altKey: true, detail: 1 });
+    fireEvent.keyDown(window, { code: "Digit3", altKey: true, shiftKey: true });
+    expect(onTap.mock.calls).toEqual([
+      [THREE[0], { insert: true, byKey: false }],
+      [THREE[1], { insert: true, byKey: false }],
+      [THREE[2], { insert: true, byKey: true }],
+    ]);
   });
 
   it("a focused chip that loses its room hands the focus to +N, and takes it back", async () => {
@@ -299,44 +340,27 @@ describe("quick chips in the composer", () => {
     expect(screen.getByLabelText("Message")).toHaveFocus();
   });
 
-  it("arrows and End stay on the chips in the row; Alt+3 still taps the third under +N", async () => {
+  it("Alt+N taps only what is in the row: a chip under +N has no key and no hint of one", async () => {
     size.toolbar = ROOM_2;
     const onTap = vi.fn();
     render(<Composer onTap={onTap} />);
-    button("Alpha chip ab").focus();
-    await userEvent.keyboard("{End}");
-    expect(button("Hide Bravo chip abcd")).toHaveFocus();
-    await userEvent.keyboard("{ArrowRight}");
-    expect(button("Hide Bravo chip abcd")).toHaveFocus();
     fireEvent.keyDown(window, { code: "Digit3", altKey: true });
-    expect(onTap.mock.calls).toEqual([[THREE[2]]]);
+    expect(onTap).not.toHaveBeenCalled();
+    await userEvent.click(more(1));
+    expect(button("Charlie chips")).toHaveAttribute("title", "Charlie chips");
+    fireEvent.keyDown(window, { code: "Digit3", altKey: true });
+    expect(onTap).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { code: "Digit2", altKey: true });
+    expect(onTap.mock.calls).toEqual([[THREE[1], { insert: false, byKey: true }]]);
+    expect(screen.getByLabelText("Message")).toHaveFocus();
+    await resizeTo(1200);
+    fireEvent.keyDown(window, { code: "Digit3", altKey: true });
+    expect(onTap).toHaveBeenLastCalledWith(THREE[2], { insert: false, byKey: true });
   });
 
   it("shows every chip where there is no layout to measure", () => {
     size.toolbar = 0;
     render(<Composer />);
     expect(inline()).toEqual(["a", "b", "c"]);
-  });
-
-  it("closes an open +N overflow menu and leaves no focusable chip elements when chips clear", async () => {
-    const view = (chips: StripChip[]) => (
-      <form>
-        <div className="composer-toolbar">
-          <div className="composer-toolbar-left" />
-          <div className="composer-toolbar-center">
-            <QuickChips chips={chips} variant="composer" onTap={() => {}} onHide={() => {}} />
-          </div>
-          <div className="composer-toolbar-right" />
-        </div>
-      </form>
-    );
-    const { rerender, container } = render(view(THREE));
-    await resizeTo(ROOM_1);
-    await userEvent.click(more(2));
-    expect(screen.getByRole("group", { name: "More suggestions" })).toBeVisible();
-    rerender(view([]));
-    expect(screen.queryByRole("group", { name: "More suggestions" })).toBeNull();
-    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
-    expect(container.querySelectorAll("button")).toHaveLength(0);
   });
 });

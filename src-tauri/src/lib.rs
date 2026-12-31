@@ -1241,6 +1241,13 @@ fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
     client.with_service_tier(ServiceTier::from_config(config_dir))
 }
 
+/// Optional xAI client for Print Lab AI pre-slice review (never blocks or prompts).
+pub(crate) fn model_client_for_review(config_dir: &Path) -> Option<XaiClient> {
+    model_client()
+        .ok()
+        .map(|(client, _)| with_service_tier(client, config_dir))
+}
+
 /// [`model_client`] for a chat turn. With no usable sign-in or key and either
 /// Local AI or an added provider ready, the client has no xAI bearer and the
 /// router answers on that route instead.
@@ -1709,8 +1716,11 @@ pub(crate) async fn chat_turn(
     if capabilities::current().pulse && !scratch {
         // What the person says in chat steers the Feed writer's taste note and interest graph.
         pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, nyx_core::now_ms());
-        // Typed asks also feed the repeated-ask automate offers.
-        pulse_digests::note_ask(&config_dir, &text, nyx_core::now_ms());
+        // Only words the person actually typed feed repeated-ask automate offers.
+        let typed_words = typed.as_str().trim();
+        if !typed_words.is_empty() {
+            pulse_digests::note_ask(&config_dir, typed_words, nyx_core::now_ms());
+        }
     }
     // "That was wrong" fails the chat's last task before this turn runs; the
     // turn's own outcome is written when it ends (as the cabin does).
@@ -2945,8 +2955,9 @@ async fn quick_chips(
     .await
 }
 
-/// A tap (`picked`) or a hide on a chip of the row `surface` last showed.
-/// Teaches the ranker and the habits; the page acts on the tap itself.
+/// A tap (`picked`) or a hide on a chip of the row `surface` last showed. A
+/// tap teaches the ranker and the habits, and the page acts on it itself; a
+/// hide is "not now" ([`chips::settle_hidden_chip`] undoes it or makes it final).
 #[tauri::command]
 async fn chip_outcome(
     app: AppHandle,
@@ -4674,6 +4685,14 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "clock")?,
             true,
         ))?),
+        "settle_hidden_chip" => out(block_on(chips::settle_hidden_chip_from(
+            app.clone(),
+            arg(args, "surface")?,
+            arg(args, "id")?,
+            arg(args, "answer")?,
+            arg(args, "clock")?,
+            true,
+        ))?),
         "get_behavior" => out(commands::privacy::get_behavior(state)),
         "get_privacy" => out(block_on(commands::privacy::get_privacy(state))?),
         "get_background" => out(block_on(commands::privacy::get_background(state))?),
@@ -5595,6 +5614,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 hub_join::bind_app(app.handle().clone());
+                hub_join::register_app_handle(app.handle().clone());
                 hub_join::start(
                     app.state::<ShellState>().config_dir.clone(),
                     Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
@@ -5867,6 +5887,7 @@ pub fn run() {
             onboard_identity,
             quick_chips,
             chip_outcome,
+            chips::settle_hidden_chip,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,
@@ -6326,7 +6347,7 @@ pub fn run() {
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
             commands::sync_categories::get_sync_categories,
-            commands::sync_categories::set_sync_category,
+            commands::sync_categories::set_mesh_collection_category,
             #[cfg(desktop)]
             commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
@@ -6403,6 +6424,44 @@ pub fn run() {
             commands::fleet::allow_hub_send_every_time,
             #[cfg(desktop)]
             commands::fleet::ask_hub_send_each_time,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_status,
+            #[cfg(desktop)]
+            commands::fleet::sync_all_fleet_peers,
+            #[cfg(desktop)]
+            commands::fleet::set_fleet_peer_paused,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_settings,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_category,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_attachment_max_mb,
+            #[cfg(desktop)]
+            commands::fleet::set_sync_auto_download_attachments,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::clear_sync_activity,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_conflicts,
+            #[cfg(desktop)]
+            commands::fleet::resolve_sync_conflict,
+            #[cfg(desktop)]
+            commands::fleet::get_sync_item_history,
+            #[cfg(desktop)]
+            commands::fleet::get_share_qr,
+            #[cfg(desktop)]
+            commands::fleet::parse_pair_qr,
+            #[cfg(desktop)]
+            commands::fleet::start_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::confirm_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::poll_verified_join,
+            #[cfg(desktop)]
+            commands::fleet::get_share_pending_pair,
+            #[cfg(desktop)]
+            commands::fleet::confirm_share_pair,
             commands::updates::get_update_status,
             commands::updates::set_update_channel,
             commands::updates::check_shell_update,
@@ -6742,6 +6801,9 @@ pub fn run() {
             print_lab::state::print_lab_session_sync,
             print_lab::state::print_lab_session_edit,
             print_lab::state::print_lab_session_tune,
+            print_lab::state::print_lab_session_ai_review,
+            print_lab::state::print_lab_session_ai_review_decide,
+            print_lab::state::print_lab_session_ai_review_cancel,
             print_lab::state::print_lab_session_tab,
             print_lab::state::print_lab_session_model,
             print_lab::state::print_lab_session_revert,

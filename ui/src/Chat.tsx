@@ -84,6 +84,7 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
+import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
 import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
@@ -430,6 +431,9 @@ export interface Prefill {
   /** Send it as a chat message instead of filling the box (the Command
    * line's run); a running reply takes it at its next step. */
   send?: boolean;
+  /** When `send` is true, keep provenance as typed (Devices task box and
+   * other user-entered send paths). Generated prompts stay untyped. */
+  typed?: boolean;
   /** Shorter line shown in chat when `send` is true and `text` carries extra
    * instructions for the model. */
   shown?: string;
@@ -2055,6 +2059,8 @@ function ChatInner({
   const [autocomplete, setAutocomplete] = useState(false);
   // Settings → Behavior → Composer glow: light around the box while a reply runs here.
   const [glow, setGlow] = useState(false);
+  /** Behavior → Send reply suggestions on click; off, they go in the box first. */
+  const [sendReplyChips, setSendReplyChips] = useState(false);
   /** The ghost suggestion, and the draft it was suggested for. */
   const [ghostFor, setGhostFor] = useState<{ draft: string; text: string } | null>(null);
   const ghostGen = useRef(0);
@@ -2234,10 +2240,12 @@ function ChatInner({
       (page) => {
         setAutocomplete(page.behavior.autocomplete);
         setGlow(page.behavior.composerGlow);
+        setSendReplyChips(page.behavior.sendReplyChips);
       },
       () => {
         setAutocomplete(false);
         setGlow(false);
+        setSendReplyChips(false);
       },
     );
   }, [active]);
@@ -2396,11 +2404,14 @@ function ChatInner({
   }
 
   /** Notes `untyped`, what the window put in message `text` for the app, a
-   * card or a model, as `text` leaves the box. A text with no `@` holds no
-   * reference, so only those with one go with the message. */
+   * card or a model, so the backend never treats it as user-typed text. */
   function noteUntyped(text: string, untyped: readonly string[]) {
-    const kept = untyped.filter((piece) => piece.includes("@"));
+    const kept = untyped.filter((piece) => piece.length > 0);
     if (kept.length > 0) untypedOf.current.set(text, kept);
+    else {
+      untypedOf.current.delete(text);
+      backUntyped.current.delete(text);
+    }
   }
 
   /** Held `lines` go back in the box: what the window put in them stays
@@ -2968,8 +2979,15 @@ function ChatInner({
     }
     if (next.send && next.text) {
       touched.current = true;
-      if (runningChats.current.has(openNow.current)) {
+      if (!next.typed) {
         backUntyped.current.set(next.text, [next.text]);
+        noteUntyped(next.text, [next.text]);
+      } else {
+        // User-entered send (Devices task box): clear any prior untyped mark.
+        backUntyped.current.delete(next.text);
+        noteUntyped(next.text, []);
+      }
+      if (runningChats.current.has(openNow.current)) {
         void steerIn(next.text, next.shown);
       } else {
         // The Command page's line shows as typed, as `/sh` does.
@@ -4295,8 +4313,10 @@ function ChatInner({
 
   /** One tap rule per chip (`nyx_core::ChipAction`): Go opens its page;
    * Ask sends its text when the box is empty and adds it to what is typed
-   * otherwise. A follow-up from a plan's reply plans again. */
-  function tapChip(chip: QuickChip) {
+   * otherwise. A reply's own suggestion goes in the box to edit unless
+   * Settings sends it, and `insert` (Shift or Alt held) never sends. A
+   * follow-up from a plan's reply plans again. */
+  function tapChip(chip: QuickChip, insert: boolean) {
     if (runActiveRef.current || busyRef.current || sendingRef.current) return;
     row.picked(chip);
     if (chip.action === "note") {
@@ -4308,9 +4328,15 @@ function ChatInner({
       return;
     }
     const as = chip.mode === "plan" ? "plan" : undefined;
-    if (draft.trim()) {
+    const typed = draft.trim() !== "";
+    if (typed || insert || (chip.id.startsWith("reply-") && !sendReplyChips)) {
       boxUntyped.current = [...boxUntyped.current, chip.value];
-      setDraft(appendDraft(draft, chip.value));
+      const next = appendDraft(draft, as && !typed ? `/plan ${chip.value}` : chip.value);
+      setDraft(next);
+      window.requestAnimationFrame(() => {
+        composerRef.current?.focus();
+        composerRef.current?.setSelectionRange(next.length, next.length);
+      });
       return;
     }
     touched.current = true;
@@ -4990,6 +5016,9 @@ function ChatInner({
         className={`composer slash-wrap composer-with-chips${glow && busyHere ? " glowing" : ""}`}
         onSubmit={send}
       >
+        {!slashOpen && !mentionOpen && (
+          <HiddenChipNote row={row} place="composer" onSettled={() => composerRef.current?.focus()} />
+        )}
         {slashOpen && (
           <SlashMenu
             hits={slashRows}
@@ -5090,14 +5119,14 @@ function ChatInner({
               busy={runActive || shot.busy}
               keys={active && !hideChips}
               onHold={row.hold}
-              onTap={(item) => {
+              onTap={(item, { insert }) => {
                 if (runActiveRef.current || busyRef.current || sendingRef.current) return;
                 if (item.id.startsWith("shot:")) {
                   shot.onTap(item.id);
                   return;
                 }
                 const chip = row.chips.find((c) => c.id === item.id);
-                if (chip) tapChip(chip);
+                if (chip) tapChip(chip, insert);
               }}
               onHide={(item) => {
                 if (runActiveRef.current || busyRef.current || sendingRef.current) return;

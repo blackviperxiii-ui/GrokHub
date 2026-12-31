@@ -96,6 +96,9 @@ pub struct PeerIdentityRecord {
     pub tailscale_dns_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_url: Option<String>,
+    /// Reported peer operating system (`"Linux"`, `"macOS"`, `"Windows"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     pub joined_at: u64,
     /// The other computer joined this one and opened its own hub back to it
     /// (`/v1/fleet/mesh-link`), so this side can start sync too. The bearer
@@ -850,6 +853,7 @@ mod tests {
             cloudflare_url: None,
             joined_at: 100,
             mesh_link: false,
+            os: None,
         };
         let mut st = PeerReconnectState::new(&record, 1_000);
         assert_eq!(st.on_failure(1_000, 0, "down".into()), 800);
@@ -880,6 +884,7 @@ mod tests {
             cloudflare_url: Some("https://desk.example.com".into()),
             joined_at: 50,
             mesh_link: false,
+            os: None,
         };
         let mdns_hits = [
             // Impostor with wrong fingerprint must be ignored!
@@ -938,6 +943,7 @@ mod tests {
             cloudflare_url: Some("https://desk.example.com".into()),
             joined_at: 1,
             mesh_link: false,
+            os: None,
         };
         let order: Vec<(String, TransportPath)> = resolve_candidates(&peer, &[], &[])
             .into_iter()
@@ -1069,6 +1075,7 @@ mod tests {
             cloudflare_url: None,
             joined_at: 123,
             mesh_link: false,
+            os: None,
         };
         upsert_peer(&dir, rec.clone()).unwrap();
         let loaded = load_peers(&dir);

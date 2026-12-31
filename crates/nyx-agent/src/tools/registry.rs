@@ -369,7 +369,7 @@ pub(crate) fn has_loaded_tool(session: &str, name: &str) -> bool {
     !session.is_empty() && loaded_names(session).iter().any(|n| n == name)
 }
 
-fn remember_loaded(session: &str, name: &str) {
+pub(crate) fn remember_loaded(session: &str, name: &str) {
     let mut map = loaded_by_session()
         .lock()
         .unwrap_or_else(|e| e.into_inner());

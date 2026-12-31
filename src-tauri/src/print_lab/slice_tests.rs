@@ -39,6 +39,7 @@ impl Lab {
         names.sort();
         names
     }
+
 }
 
 impl Drop for Lab {
@@ -57,6 +58,7 @@ impl Drop for Lab {
         }
         let _ = fs::remove_dir_all(&self.0);
     }
+
 }
 
 fn request() -> Value {
@@ -70,6 +72,7 @@ fn request() -> Value {
         "brim": false,
         "install": false,
     })
+
 }
 
 fn begin(lab: &Lab, request: Value) -> Result<SliceView, String> {
@@ -78,6 +81,7 @@ fn begin(lab: &Lab, request: Value) -> Result<SliceView, String> {
         serde_json::from_value(request).unwrap(),
         Box::new(|_| {}),
     )
+
 }
 
 #[test]
@@ -97,6 +101,7 @@ fn the_picker_says_why_an_older_creality_print_cant_slice() {
     );
     fs::write(&program, b"\0Creality_Print V7.3.0.6149\0\0").unwrap();
     assert_eq!(catalog(&lab.0).unwrap().slicer_problem, None);
+
 }
 
 #[test]
@@ -122,6 +127,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     assert!(k2.has_cfs);
     assert_eq!(k2.volume.unwrap().size, [350.0; 3]);
     assert!(options(&lab.0, "no such printer").is_err());
+
 }
 
 #[test]
@@ -211,6 +217,7 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
     );
     assert!(status().is_none());
     assert_eq!(lab.files(), ["part.stl"]);
+
 }
 
 /// Stands in for the CLI: reports progress on the pipe, then waits for a
@@ -253,6 +260,7 @@ with zipfile.ZipFile(os.path.join(value("--outputdir"), value("--export-3mf")), 
     .unwrap();
     engines::set_default(&lab.0, EngineId::OrcaSlicer).unwrap();
     dir
+
 }
 
 /// Waits for the newest slice to reach a state `want` accepts.
@@ -267,6 +275,7 @@ fn wait_for(want: impl Fn(&SliceState) -> bool) -> SliceView {
         assert!(begun.elapsed() < Duration::from_secs(20), "{now:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
+
 }
 
 #[cfg(target_os = "linux")]
@@ -275,6 +284,7 @@ fn walls() -> SliceState {
         percent: Some(16),
         message: "Generating walls".into(),
     }
+
 }
 
 #[cfg(target_os = "linux")]
@@ -365,6 +375,7 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
         ),
         "{done:?}"
     );
+
 }
 
 #[cfg(target_os = "linux")]
@@ -386,6 +397,7 @@ fn orcaslicer_cannot_be_removed_while_it_slices() {
     assert!(matches!(done.state, SliceState::Done { .. }), "{done:?}");
     remove().unwrap();
     assert!(!slicer::installed(&lab.0));
+
 }
 
 #[test]
@@ -398,6 +410,7 @@ fn an_install_shows_its_download_percent() {
         install_step(&Step::Unpacking, "Creality Print"),
         (None, "Installing Creality Print".into())
     );
+
 }
 
 #[cfg(target_os = "linux")]
@@ -424,6 +437,7 @@ fn stop_ends_the_slicer_and_saves_nothing_and_a_failure_says_why() {
         }
     );
     assert_eq!(lab.files(), ["part.stl"]);
+
 }
 
 #[cfg(target_os = "linux")]
@@ -472,6 +486,65 @@ fn a_plate_layout_reaches_the_slicer_with_its_slots_and_overrides() {
     assert!(kept("model_settings.config").contains(r#"key="extruder" value="2""#));
     let settings: Value = serde_json::from_str(&kept("project_settings.config")).unwrap();
     assert_eq!(settings["wall_loops"], "4");
+
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_pre_slice_gate_refuses_unsafe_override_and_links_review_id_on_success() {
+    use nyx_core::print_ledger::{self, AiReviewDecision, ConfidenceLevel};
+
+    let lab = Lab::new("review-link");
+    fs::write(
+        lab.0.join("print-lab/part.stl"),
+        "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let slicer_dir = install_fake_slicer(&lab);
+    fs::write(slicer_dir.join("go"), "").unwrap();
+
+    // Unsafe PLA nozzle temperature must be refused by the final pre-slice gate.
+    let mut unsafe_req = request();
+    unsafe_req["overrides"] = json!({"nozzleTemp": 300});
+    assert!(begin(&lab, unsafe_req).is_err());
+
+    // Record an accepted AI review decision, then slice with its reviewId.
+    print_ledger::record_ai_review_decisions(
+        &lab.0,
+        &[AiReviewDecision {
+            review_id: "rev-slice-1".into(),
+            printer: "Creality K2 Plus 0.4 nozzle".into(),
+            filament_preset: HYPER.into(),
+            material: "PLA".into(),
+            spool: None,
+            setting: nyx_core::print3d::profiles::SettingKey::Walls,
+            from: Some(2.0.into()),
+            to: 4.0.into(),
+            accepted: true,
+            confidence: ConfidenceLevel::High,
+            model_source: "local".into(),
+            intent: Some("strong".into()),
+            at_ms: 1_000,
+            sliced_job_id: None,
+        }],
+    )
+    .unwrap();
+
+    let mut asked = request();
+    asked["overrides"] = json!({"walls": 4});
+    asked["reviewId"] = json!("rev-slice-1");
+    begin(&lab, asked).unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    let SliceState::Done { saved, .. } = done.state else {
+        panic!("{done:?}");
+    };
+    let ledger = print_ledger::load(&lab.0).unwrap();
+    assert_eq!(ledger.ai_reviews.len(), 1);
+    assert_eq!(
+        ledger.ai_reviews[0].sliced_job_id.as_deref(),
+        Some(saved.as_str())
+    );
+
 }
 
 #[test]
@@ -536,5 +609,5 @@ endsolid huge
         err.contains("cannot fit even rotated") && err.contains("400"),
         "expected blocking TooBig error, got: {err}"
     );
-}
 
+}

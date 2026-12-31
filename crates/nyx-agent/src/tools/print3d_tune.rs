@@ -73,12 +73,43 @@ fn answer(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, String> {
             if (ctx.stop)() {
                 return Err("Stopped. Nothing was changed.".into());
             }
+            let (filtered, guard_notes) = if settings.is_empty() {
+                (settings, Vec::new())
+            } else {
+                let review_ctx = session::with(&config, |s, reg| {
+                    s.build_ai_review_context(reg, goal.unwrap_or_default(), None)
+                })
+                .ok()
+                .map(|(c, _)| c);
+                if let Some(rc) = review_ctx {
+                    let guard_ctx = nyx_core::print3d::ai_review::GuardContext {
+                        engine: rc.engine,
+                        capabilities: &rc.capabilities,
+                        preset: &rc.preset,
+                        rules_effective: &rc.rules_effective,
+                        user_locked: &rc.user_locked,
+                        pinned: &rc.pinned,
+                        filament_facts: &rc.filament_facts,
+                        has_measured_pa: rc.has_measured_pa,
+                        analysis: rc.analysis.as_ref(),
+                        model_source: "chat",
+                    };
+                    nyx_core::print3d::ai_review::filter_chat_settings(
+                        &settings,
+                        &change_pinned,
+                        &guard_ctx,
+                    )
+                } else {
+                    (settings, Vec::new())
+                }
+            };
             let request = TuneRequest {
                 goal,
-                settings,
+                settings: filtered,
                 change_pinned,
             };
-            let (reply, state) = session::tune(&config, request)?;
+            let (mut reply, state) = session::tune(&config, request)?;
+            reply.adjusted.extend(guard_notes);
             let mut out = serde_json::to_value(reply).map_err(|e| e.to_string())?;
             out["revision"] = json!(state.revision);
             Ok(out)
@@ -123,6 +154,10 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
 }
 
 pub fn tune_schema() -> Value {
+    let key_enum: Vec<String> = nyx_core::print3d::profiles::SETTINGS
+        .iter()
+        .map(|s| s.key.name())
+        .collect();
     schema(
         TUNE,
         "Tier 1. Read and change the live settings on the Print Lab Slicer tab. The person sees every change at once, with your reason next to it, and can undo it. What the person set by hand (source \"user\") stays; name it in change_pinned only when they asked you to change that setting. Unsafe values are corrected and reported in adjusted. This never slices, uploads or prints.",
@@ -130,12 +165,12 @@ pub fn tune_schema() -> Value {
             "action": {"type": "string", "enum": ["read", "settings", "apply", "revert", "fix"], "description": "read: the model, its measured shape, printer, filaments, slots, every setting with its source, and warnings. settings: every setting key with the values it takes. apply: put settings in. revert: undo. fix: make the change a warning suggests."},
             "goal": {"type": "string", "enum": ["balanced", "quality", "speed", "strength", "articulated"], "description": "apply: work out a whole profile for this from the model's shape, filaments and printer. It replaces your earlier values; settings listed below go on top."},
             "settings": {"type": "array", "items": {"type": "object", "properties": {
-                "key": {"type": "string"},
+                "key": {"type": "string", "enum": key_enum},
                 "value": {"description": "A number, true or false, or an option's id. colorChanges takes a list of heights from the bed up, such as [{\"z\": 5, \"filament\": 2}, {\"z\": 10, \"filament\": 3}]: filament 1 prints below the first height, and four color bands are three changes. A filament number the job doesn't have yet is added on the Slicer tab as another roll of the last one, and matched to a loaded slot. Read again afterwards to see each filament's slot and color."},
                 "why": {"type": "string", "description": "One plain sentence for the person: what it does for this print."}
             }, "required": ["key", "value", "why"]}, "description": "apply: single settings, such as walls or infill."},
-            "change_pinned": {"type": "array", "items": {"type": "string"}, "description": "Settings the person set and has now asked you to change or undo."},
-            "keys": {"type": "array", "items": {"type": "string"}, "description": "revert: only these settings. Without it, all of yours."},
+            "change_pinned": {"type": "array", "items": {"type": "string", "enum": key_enum}, "description": "Settings the person set and has now asked you to change or undo."},
+            "keys": {"type": "array", "items": {"type": "string", "enum": key_enum}, "description": "revert: only these settings. Without it, all of yours."},
             "to": {"type": "string", "enum": ["ai", "preset"], "description": "revert: ai (default) uncovers your value under a pinned one, preset drops yours."},
             "rule": {"type": "string", "description": "fix: the warning's rule."}
         }),

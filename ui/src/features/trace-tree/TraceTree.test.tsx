@@ -107,6 +107,23 @@ describe("TraceTree", () => {
     expect(screen.getByText("Failed")).toBeVisible();
   });
 
+  it("does not show a Failed badge for clean baseline test-runner exits", () => {
+    render(
+      tree([
+        {
+          kind: "tool",
+          id: "t-baseline",
+          title: "run_terminal_command",
+          status: "failed",
+          args: JSON.stringify({ command: "cargo test" }),
+          detail: "exit 101\ntest result: FAILED. 2 passed; 1 failed; 0 ignored",
+        },
+      ]),
+    );
+    expect(screen.queryByText("Failed")).toBeNull();
+    expect(screen.queryByText(/failed/i)).toBeNull();
+  });
+
   it("aggregates multiple failures, wires aria-controls, and shows commentary under the Commentary channel", async () => {
     const { rerender } = render(
       <TraceTree

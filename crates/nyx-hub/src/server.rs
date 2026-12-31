@@ -38,6 +38,17 @@ struct PairRequest {
     public_key: Option<String>,
     #[serde(rename = "syncPublicKey", default)]
     sync_public_key: Option<String>,
+    #[serde(rename = "requireVerify", default)]
+    require_verify: Option<bool>,
+    #[serde(default)]
+    os: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PairVerifyRequest {
+    session_id: String,
+    action: String,
 }
 
 /// Keychain backend used by `nyx-hub` to store per-peer E2EE sync root keys.
@@ -550,6 +561,142 @@ fn handle(
         } else {
             None
         };
+        if pair.require_verify == Some(true) {
+            let (Some(peer_pk), Some(eph)) = (peer_sync_pk, server_sync_eph) else {
+                return reject_body(req, "Verified pairing requires a sync public key.");
+            };
+            let server_pk_hex = eph.public_key_hex();
+            let server_pk_bytes =
+                match nyx_core::fleet_sync_crypto::decode_public_key_hex(&server_pk_hex) {
+                    Ok(pk) => pk,
+                    Err(_) => return reject_body(req, "Couldn't read server sync public key."),
+                };
+            let mut st = lock(state);
+            let device_name = pair.device_name.as_deref().unwrap_or("Computer");
+            let pair_check = st.validate_pair_for_verify(&pair.code, &pair.device_id, device_name);
+            let (peer_id, peer_name) = match pair_check {
+                Ok(id_name) => id_name,
+                Err(nyx_core::state::PairError::NoCode) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        400,
+                        json!({ "ok": false, "error": "No active pairing code — generate one on the host." }),
+                    );
+                }
+                Err(nyx_core::state::PairError::Mismatch) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        403,
+                        json!({ "ok": false, "error": "Pairing code does not match." }),
+                    );
+                }
+                Err(nyx_core::state::PairError::ReservedId) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        403,
+                        json!({ "ok": false, "error": "That device id is reserved by the hub." }),
+                    );
+                }
+                Err(nyx_core::state::PairError::Phone) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        403,
+                        json!({
+                            "ok": false,
+                            "error": format!("Phones can't pair with a {} hub.", nyx_core::brand::product_name()),
+                        }),
+                    );
+                }
+            };
+            let hub_id = st.device_id.clone();
+            let hub_name = st.device_name.clone();
+            let hub_pk = st.identity_public_key.clone();
+            let sync_epoch = st.sync_epoch.max(1);
+            let root_key = match eph.agree(&peer_pk, &pair.code, &peer_id, &hub_id, false) {
+                Ok(k) => k,
+                Err(_) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        400,
+                        json!({ "ok": false, "error": "Invalid sync key exchange." }),
+                    );
+                }
+            };
+            let sas = match nyx_core::pair_verify::derive_verification_sas(
+                &root_key,
+                &nyx_core::pair_verify::PairTranscript {
+                    pair_code: &pair.code,
+                    initiator_id: &peer_id,
+                    responder_id: &hub_id,
+                    initiator_pub: peer_pk,
+                    responder_pub: server_pk_bytes,
+                    initiator_identity_pub: pair.public_key.as_deref(),
+                    responder_identity_pub: hub_pk.as_deref(),
+                    cert_fingerprint,
+                },
+            ) {
+                Ok(s) => s,
+                Err(_) => {
+                    drop(st);
+                    return send_json(
+                        req,
+                        500,
+                        json!({ "ok": false, "error": "Couldn't derive verification code." }),
+                    );
+                }
+            };
+            let session_id = nyx_core::uid("pv");
+            let expires_at = nyx_core::now_ms().saturating_add(nyx_core::pair::PAIR_TTL_MS);
+            st.pending_pair = Some(nyx_core::state::PendingHubPair {
+                session_id: session_id.clone(),
+                peer_id,
+                peer_name,
+                peer_os: pair.os.clone(),
+                peer_public_key: pair
+                    .public_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                server_sync_pk_hex: server_pk_hex.clone(),
+                root_key: Arc::new(root_key),
+                sas: sas.clone(),
+                expires_at,
+                attempts: 0,
+                local_confirmed: false,
+                remote_confirmed: false,
+                state: nyx_core::pair_verify::PairSessionState::Verifying,
+                issued_token: None,
+            });
+            drop(st);
+            let mut hub_obj = json!({
+                "id": hub_id,
+                "name": hub_name,
+                "publicKey": hub_pk,
+                "syncEpoch": sync_epoch,
+            });
+            if let Some(fp) = cert_fingerprint {
+                hub_obj["certFingerprint"] = json!(fp);
+            }
+            let mut resp = json!({
+                "ok": true,
+                "status": "verifying",
+                "sessionId": session_id,
+                "syncPublicKey": server_pk_hex,
+                "verification": sas,
+                "expiresAt": expires_at,
+                "hub": hub_obj,
+            });
+            if let Some(fp) = cert_fingerprint {
+                resp["certFingerprint"] = json!(fp);
+            }
+            return send_json(req, 200, resp);
+        }
         let mut st = lock(state);
         let prev_id = pair.device_id.trim();
         let mut prev_peer = st.peers.iter().find(|p| p.id == prev_id).cloned();
@@ -673,6 +820,138 @@ fn handle(
                 }),
             ),
         };
+    }
+
+    if method == Method::Post && path == "/v1/pair/verify" {
+        if from_web_page(&req) {
+            return reject_web_page(req);
+        }
+        let body = match read_json_capped(&mut req, PAIR_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let vreq: PairVerifyRequest = match serde_json::from_value(body) {
+            Ok(v) => v,
+            Err(_) => return reject_body(req, "Invalid pairing verification request."),
+        };
+        let now = nyx_core::now_ms();
+        let mut st = lock(state);
+        let Some(pending) = st.pending_pair.as_mut() else {
+            drop(st);
+            return send_json(
+                req,
+                404,
+                json!({ "ok": false, "status": "expired", "error": "No pending pairing session." }),
+            );
+        };
+        if pending.session_id != vreq.session_id {
+            pending.attempts = pending.attempts.saturating_add(1);
+            if pending.attempts >= nyx_core::pair::PAIR_MAX_TRIES {
+                st.clear_pending_pair();
+                drop(st);
+                return send_json(
+                    req,
+                    403,
+                    json!({ "ok": false, "status": "too_many_attempts", "error": "Too many verification attempts." }),
+                );
+            }
+            drop(st);
+            return send_json(
+                req,
+                403,
+                json!({ "ok": false, "error": "Verification session does not match." }),
+            );
+        }
+        if now >= pending.expires_at {
+            st.clear_pending_pair();
+            drop(st);
+            return send_json(
+                req,
+                410,
+                json!({ "ok": false, "status": "expired", "error": "Pairing verification expired." }),
+            );
+        }
+        let action = vreq.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "mismatch" | "cancel" => {
+                st.clear_pending_pair();
+                drop(st);
+                return send_json(req, 200, json!({ "ok": true, "status": action }));
+            }
+            "confirm" => {
+                pending.remote_confirmed = true;
+            }
+            "status" => {}
+            _ => {
+                drop(st);
+                return reject_body(req, "Invalid pairing verification action.");
+            }
+        }
+        let both_confirmed = pending.local_confirmed && pending.remote_confirmed;
+        let local_confirmed = pending.local_confirmed;
+        let remote_confirmed = pending.remote_confirmed;
+        let expires_at = pending.expires_at;
+        if !both_confirmed {
+            drop(st);
+            return send_json(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "status": "verifying",
+                    "localConfirmed": local_confirmed,
+                    "remoteConfirmed": remote_confirmed,
+                    "expiresAt": expires_at,
+                }),
+            );
+        }
+        let peer_id_prev = pending.peer_id.clone();
+        let hub_id = st.device_id.clone();
+        let hub_name = st.device_name.clone();
+        let hub_pk = st.identity_public_key.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        let prev_peer = st.peers.iter().find(|p| p.id == peer_id_prev).cloned();
+        let prev_fleet = st.fleet.iter().find(|c| c.id == peer_id_prev).cloned();
+        let Some((peer, root_key)) = st.finalize_pending_pair_peer(&vreq.session_id) else {
+            drop(st);
+            return send_json(
+                req,
+                409,
+                json!({ "ok": false, "error": "Could not finalize pairing session." }),
+            );
+        };
+        drop(st);
+        if let Err(why) =
+            nyx_agent::fleet_keys::store_sync_root_key(&**sync_keys, &peer.id, Some(&root_key))
+        {
+            let mut st = lock(state);
+            restore_pair_snapshot(&mut st, &peer.id, prev_peer, prev_fleet);
+            return send_json(req, 500, json!({ "ok": false, "error": why }));
+        }
+        if let Some(door) = door {
+            door.recheck(state);
+        }
+        let mut hub_obj = json!({
+            "id": hub_id,
+            "name": hub_name,
+            "publicKey": hub_pk,
+            "syncEpoch": sync_epoch,
+        });
+        if let Some(fp) = cert_fingerprint {
+            hub_obj["certFingerprint"] = json!(fp);
+        }
+        let mut resp = json!({
+            "ok": true,
+            "status": "paired",
+            "token": peer.token,
+            "deviceId": peer.id,
+            "syncEpoch": sync_epoch,
+            "hub": hub_obj,
+        });
+        if let Some(fp) = cert_fingerprint {
+            resp["certFingerprint"] = json!(fp);
+        }
+        return send_json(req, 200, resp);
     }
 
     // A signed webhook proves itself with its HMAC, not a pairing token.
@@ -1012,6 +1291,19 @@ fn handle(
             Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cfg) = store
+            .root()
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| config_dir.map(Path::to_path_buf))
+            && nyx_core::sync_settings::is_peer_paused(&cfg, &peer.id)
+        {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Sync is paused for this device." }),
+            );
+        }
         let expected_opt = if sync_proto >= 2 || expected.amr.is_some() || expected.items.is_some()
         {
             Some(&expected)
@@ -1114,13 +1406,6 @@ fn handle(
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = nyx_core::now_ms();
-        let incoming =
-            match store.open_sealed_delta(&push.envelope, &root_key, sync_epoch, &expected_aad) {
-                Ok(delta) => delta,
-                Err(e) => {
-                    return send_json(req, 400, json!({ "ok": false, "error": e.to_string() }))
-                }
-            };
         let Some(cfg) = store.root().parent().map(Path::to_path_buf) else {
             return send_json(
                 req,
@@ -1128,6 +1413,20 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
+        if nyx_core::sync_settings::is_peer_paused(&cfg, &peer.id) {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Sync is paused for this device." }),
+            );
+        }
+        let incoming =
+            match store.open_sealed_delta(&push.envelope, &root_key, sync_epoch, &expected_aad) {
+                Ok(delta) => delta,
+                Err(e) => {
+                    return send_json(req, 400, json!({ "ok": false, "error": e.to_string() }))
+                }
+            };
         let mut report =
             match nyx_core::mesh_sync::apply_page_from(&store, &cfg, &incoming, now_ms, &peer.id) {
                 Ok(report) => report,
@@ -1192,6 +1491,40 @@ fn handle(
         merged.chats_deleted = report.chats_deleted;
         merged.attachments_synced = report.attachments_applied;
         merged.attachments_deleted = report.attachments_deleted;
+        let pulled_count = merged.skills_synced
+            + merged.prefs_synced
+            + merged.chats_synced
+            + merged.attachments_synced
+            + merged.added
+            + merged.updated
+            + merged.tombstoned;
+        let skipped_count = report.skipped_by_category + report.skipped_by_size;
+        let status = if report.conflicts_created > 0 {
+            "conflict"
+        } else if skipped_count > 0 && pulled_count == 0 {
+            "skipped"
+        } else {
+            "ok"
+        };
+        let _ = nyx_core::sync_activity::record_activity(
+            &cfg,
+            &nyx_core::sync_activity::NewSyncActivity {
+                peer_id: &peer.id,
+                peer_name: &peer.name,
+                transport: "LAN Direct",
+                direction: "inbound",
+                status,
+                pulled_count,
+                pushed_count: 0,
+                conflict_count: report.conflicts_created,
+                skipped_count,
+                summary: &format!(
+                    "Inbound sync: {pulled_count} applied, {} conflicts, {skipped_count} skipped",
+                    report.conflicts_created
+                ),
+            },
+            now_ms,
+        );
         if report.chats_applied > 0 || report.chats_deleted > 0 {
             nyx_agent::notify_history_changed();
         }
@@ -1234,6 +1567,7 @@ fn handle(
                 .unwrap_or(nyx_core::hub_sync::SyncCaps {
                     chat_state: true,
                     personal_locations: false,
+                    attachment_max_bytes: None,
                 });
             let page = match export_sync_page(
                 &store,
@@ -1310,6 +1644,23 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
+        if nyx_core::sync_settings::is_peer_paused(&cfg, &peer.id) {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Sync is paused for this device." }),
+            );
+        }
+        if !nyx_core::sync_settings::load_sync_settings(&cfg)
+            .categories
+            .attachments
+        {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Attachment sync is turned off on this device." }),
+            );
+        }
         let chunk =
             match nyx_core::mesh_chat::read_local_blob_chunk(&cfg, &sha256, offset, max_bytes) {
                 Ok(Some(chunk)) => chunk,
@@ -1406,6 +1757,23 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
+        if nyx_core::sync_settings::is_peer_paused(&cfg, &peer.id) {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Sync is paused for this device." }),
+            );
+        }
+        if !nyx_core::sync_settings::load_sync_settings(&cfg)
+            .categories
+            .attachments
+        {
+            return send_json(
+                req,
+                423,
+                json!({ "ok": false, "error": "Attachment sync is turned off on this device." }),
+            );
+        }
         let (complete, written) = match nyx_core::mesh_sync::apply_blob_chunk(&cfg, &chunk) {
             Ok(res) => res,
             Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e.to_string() })),
@@ -1502,6 +1870,7 @@ fn parse_sync_query(
     let mut caps = nyx_core::hub_sync::SyncCaps {
         chat_state: true,
         personal_locations: false,
+        attachment_max_bytes: None,
     };
     let mut expected = nyx_core::hub_sync::SyncLogIds::default();
     let mut sync_proto = 1u8;
@@ -1547,6 +1916,13 @@ fn parse_sync_query(
             }
             "syncProto" => {
                 sync_proto = number(v).unwrap_or(1).min(255) as u8;
+            }
+            "attachmentMaxBytes" => {
+                let parsed = number(v)?;
+                if parsed > 0 {
+                    caps.attachment_max_bytes =
+                        Some(parsed.min(nyx_core::sync_settings::MAX_ATTACHMENT_BYTES_CEILING));
+                }
             }
             _ => {}
         }

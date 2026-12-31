@@ -73,6 +73,7 @@ import { CreativeMomentsPrompt } from "./features/creative-moments/CreativeMomen
 import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
+import { SyncStatusChip } from "./features/sync/SyncStatusChip";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { printLabChat } from "./features/print-lab/chatStore";
 import { listenToPrintLab } from "./features/print-lab/printLabEvents";
@@ -979,11 +980,16 @@ export function App() {
   }
 
   /** A task the person typed and ran on another page: Chat opens and sends it. */
-  function askNow(text: string, plan?: import("./api").SendChatPlanCtx) {
+  function askNow(
+    text: string,
+    plan?: import("./api").SendChatPlanCtx,
+    opts?: { typed?: boolean },
+  ) {
     setPrefill((now) => ({
       text,
       n: (now?.n ?? 0) + 1,
       send: true,
+      typed: opts?.typed,
       planOrigin: plan?.planOrigin,
       planTrigger: plan?.planTrigger,
     }));
@@ -1447,7 +1453,7 @@ export function App() {
             <Devices
               shown={shown}
               onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
-              onRun={askNow}
+              onRun={(text) => askNow(text, undefined, { typed: true })}
             />
           </Page>
         ) : null;
@@ -1496,6 +1502,10 @@ export function App() {
             remote={Boolean(caps.remote)}
             refresh={`${view === "settings"}:${busy}`}
             onSettings={(section) => run({ kind: "settings", section })}
+          />
+          <SyncStatusChip
+            remote={Boolean(caps.remote)}
+            onOpenDevices={() => setView("devices")}
           />
           {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
           <ActivityDock

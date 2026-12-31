@@ -121,3 +121,157 @@ fn auto_tune_measures_a_model_the_tab_has_not_measured() {
     let tuned = tune(&lab.0, Goal::Balanced).unwrap();
     assert_eq!(tuned.state.analysis.unwrap().bodies, 1);
 }
+
+#[test]
+fn ai_review_decide_persists_choices_pins_reverts_and_undoes_review_pins() {
+    use nyx_core::print3d::ai_review::{ReviewModelSource, ReviewVerdict, ValidatedProposal};
+    use nyx_core::print_ledger::ConfidenceLevel;
+
+    let lab = lab();
+    sync(&lab.0, pick(json!({}))).unwrap();
+    tune(&lab.0, Goal::Strength).unwrap();
+
+    let ((fp, walls_from, infill_from), _) = session::with(&lab.0, |session, registry| {
+        let ctx = session.build_ai_review_context(registry, Goal::Strength, Some("strong"))?;
+        let walls_from = ctx
+            .rules_effective
+            .setting(SettingKey::Walls)
+            .unwrap_or_else(|| 2.0.into());
+        let infill_from = ctx
+            .rules_effective
+            .setting(SettingKey::Infill)
+            .unwrap_or_else(|| 15.0.into());
+        Ok((ctx.fingerprint, walls_from, infill_from))
+    })
+    .unwrap();
+
+    let proposals = vec![
+        ValidatedProposal {
+            key: SettingKey::Walls,
+            label: "Walls".into(),
+            unit: String::new(),
+            from: Some(walls_from.clone()),
+            value: 5.0.into(),
+            original_value: None,
+            clamped: false,
+            clamp_note: None,
+            reason: "Extra shell strength for the part.".into(),
+            confidence: ConfidenceLevel::High,
+            source: "local".into(),
+        },
+        ValidatedProposal {
+            key: SettingKey::Infill,
+            label: "Infill".into(),
+            unit: "%".into(),
+            from: Some(infill_from),
+            value: 40.0.into(),
+            original_value: None,
+            clamped: false,
+            clamp_note: None,
+            reason: "Higher density requested.".into(),
+            confidence: ConfidenceLevel::Medium,
+            source: "local".into(),
+        },
+    ];
+
+    session::with(&lab.0, |session, _| {
+        assert!(session.stage_ai_review(
+            "rev-state-1".into(),
+            &fp,
+            ReviewModelSource::Local,
+            ReviewVerdict::Changes,
+            proposals,
+            Vec::new(),
+            Vec::new(),
+            Goal::Strength,
+            Some("strong".into()),
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    let applied = decide_ai_review(
+        &lab.0,
+        AiReviewDecideRequest::Apply {
+            review_id: "rev-state-1".into(),
+            accepted_keys: vec![SettingKey::Walls],
+            rejected_keys: vec![SettingKey::Infill],
+            pin_keys: vec![SettingKey::Walls],
+            unpin_keys: Vec::new(),
+        },
+    )
+    .unwrap();
+    let walls = applied
+        .state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::Walls)
+        .unwrap();
+    assert_eq!(walls.value, Some(5.0.into()));
+    assert!(walls.pinned);
+
+    let ledger = print_ledger::load(&lab.0).unwrap();
+    assert_eq!(ledger.ai_reviews.len(), 2);
+    assert_eq!(ledger.setting_pins.len(), 1);
+
+    // Undo restores the pre-review value and removes pins created by that review.
+    let undone = decide_ai_review(&lab.0, AiReviewDecideRequest::Undo {}).unwrap();
+    let walls_after = undone
+        .state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::Walls)
+        .unwrap();
+    assert_eq!(walls_after.value, Some(walls_from));
+    assert!(!walls_after.pinned);
+    let ledger_after = print_ledger::load(&lab.0).unwrap();
+    assert!(ledger_after.setting_pins.is_empty());
+
+    // Direct pin & unpin persist and clear cleanly.
+    let pinned = decide_ai_review(
+        &lab.0,
+        AiReviewDecideRequest::Pin {
+            key: SettingKey::Walls,
+            value: 6.0.into(),
+            review_id: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        pinned
+            .state
+            .settings
+            .iter()
+            .find(|s| s.key == SettingKey::Walls)
+            .unwrap()
+            .pinned
+    );
+    assert_eq!(print_ledger::load(&lab.0).unwrap().setting_pins.len(), 1);
+
+    let unpinned = decide_ai_review(
+        &lab.0,
+        AiReviewDecideRequest::Unpin {
+            key: SettingKey::Walls,
+        },
+    )
+    .unwrap();
+    assert!(
+        !unpinned
+            .state
+            .settings
+            .iter()
+            .find(|s| s.key == SettingKey::Walls)
+            .unwrap()
+            .pinned
+    );
+    assert!(print_ledger::load(&lab.0).unwrap().setting_pins.is_empty());
+
+    // RevertOne restores a single setting.
+    let _ = decide_ai_review(
+        &lab.0,
+        AiReviewDecideRequest::RevertOne {
+            key: SettingKey::Walls,
+        },
+    )
+    .unwrap();
+}

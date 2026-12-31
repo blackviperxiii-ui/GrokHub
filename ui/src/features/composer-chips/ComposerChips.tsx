@@ -3,7 +3,8 @@ import { flushSync } from "react-dom";
 import type { RowHold, StripChip } from "../../Chips";
 import { reducedMotion } from "../../rubberBand";
 import { ChipItem } from "./ChipItem";
-import { ComposerChipOverflow } from "./ComposerChipOverflow";
+import { moveChipFocus, useSlotKeys, useTabStop, type ChipTap } from "./chipKeys";
+import { ComposerChipOverflow, MORE_ID } from "./ComposerChipOverflow";
 import { planComposerChips, type ChipPlan } from "./composerChipLayout";
 import "./composer-chips.css";
 
@@ -66,23 +67,25 @@ function measure(root: HTMLElement): Plan | null {
 
 /** The quick chips inside the composer's button row: centered on the composer
  * when there is room, else in the space the side buttons leave, with `+N` for
- * those that don't fit. Alt+1..3 stay with `QuickChips`. */
+ * those that don't fit. One Tab stop: the arrows move between the chips, and
+ * a tap or a × hands the focus back to the box. */
 export function ComposerChips({
   chips,
   label,
   busy,
+  keys,
   hold,
-  onKeyDown,
   onTap,
   onHide,
 }: {
   chips: readonly StripChip[];
   label: string;
   busy: boolean;
+  /** Alt+1..3 tap the chips in the row. */
+  keys: boolean;
   /** Says when the pointer or the keyboard is on the row. */
-  hold: RowHold;
-  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
-  onTap: (chip: StripChip) => void;
+  hold?: RowHold;
+  onTap: (chip: StripChip, tap: ChipTap) => void;
   onHide?: (chip: StripChip) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -94,6 +97,14 @@ export function ComposerChips({
   const names = JSON.stringify(chips.map((c) => [c.id, c.label, c.primary, c.hideable]));
   const shown = Math.min(plan.shown, chips.length);
   const overflow = chips.slice(shown);
+  const { stop, onFocus } = useTabStop([
+    ...chips
+      .slice(0, shown)
+      .filter((c) => !busy || (onHide && c.hideable !== false))
+      .map((c) => c.id),
+    ...(overflow.length > 0 ? [MORE_ID] : []),
+  ]);
+  useSlotKeys(chips.slice(0, shown), keys && !busy, tap);
 
   // New chips, or a busy flip that swaps the side buttons: plan before paint.
   // Always a fresh object, so the effect after it runs for every change.
@@ -163,7 +174,19 @@ export function ComposerChips({
     };
   }, []);
 
-  function hide(chip: StripChip, moveFocus: boolean) {
+  /** Back to typing. A finger's tap leaves the focus: the box would bring up
+   * the on-screen keyboard. */
+  function toBox(byKey: boolean) {
+    if (!byKey && window.matchMedia?.("(pointer: coarse)")?.matches) return;
+    root.current?.closest("form")?.querySelector("textarea")?.focus({ preventScroll: true });
+  }
+
+  function tap(chip: StripChip, how: ChipTap) {
+    onTap(chip, how);
+    toBox(how.byKey);
+  }
+
+  function hide(chip: StripChip, from: "row" | "list", byKey: boolean) {
     const el = root.current;
     if (el) {
       before.current = new Map(
@@ -172,52 +195,73 @@ export function ComposerChips({
           .map((item) => [item.dataset.chipId ?? "", item.getBoundingClientRect().left]),
       );
     }
-    if (moveFocus && el) {
-      const at = chips.findIndex((c) => c.id === chip.id);
-      const near = [...chips.slice(at + 1), ...chips.slice(0, at).reverse()].map((c) => c.id);
-      // The last chip takes this component with it.
-      if (near.length === 0) focusFirst(el, []);
-      else refocus.current = near;
-    }
+    const at = overflow.findIndex((c) => c.id === chip.id);
+    const near = [...overflow.slice(at + 1), ...overflow.slice(0, at).reverse()].map((c) => c.id);
+    // The list stays open under a pointer, so the next one is a click away.
+    if (from === "list" && !byKey && near.length > 0) refocus.current = near;
+    else toBox(byKey);
     onHide?.(chip);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const all = (sel: string) => Array.from(event.currentTarget.querySelectorAll<HTMLElement>(sel));
+    if ((event.target as HTMLElement).closest(".composer-chip-list")) {
+      moveChipFocus(
+        event,
+        all(".composer-chip-list > .quick-chip-item"),
+        ["ArrowUp", "ArrowLeft"],
+        ["ArrowDown", "ArrowRight"],
+      );
+      return;
+    }
+    const row = all(".quick-chips-items > .quick-chip-item:not([hidden]), .composer-chip-more");
+    moveChipFocus(event, row, ["ArrowLeft"], ["ArrowRight"]);
   }
 
   return (
     <div
       ref={root}
       className="quick-chips composer-chips"
-      role="group"
+      role="toolbar"
       aria-label={label}
+      onKeyDown={onKeyDown}
+      onFocus={(event) => {
+        onFocus(event);
+        hold?.onFocus(event);
+      }}
+      onBlur={hold?.onBlur}
+      onPointerEnter={hold?.onPointerEnter}
+      onPointerLeave={hold?.onPointerLeave}
       data-open="true"
       data-layout={plan.layout}
       data-align={plan.align}
       style={{ paddingLeft: plan.padStart, paddingRight: plan.padEnd }}
-      {...hold}
     >
-      <div className="quick-chips-items" onKeyDown={onKeyDown}>
+      <div className="quick-chips-items">
         {chips.map((chip, slot) => (
           <ChipItem
             key={chip.id}
             chip={chip}
-            slot={slot}
+            slot={keys ? slot : null}
             busy={busy}
             view={{
               hidden: slot >= shown,
               width: slot === 0 ? plan.firstWidth : null,
               cut: plan.cut.includes(chip.id),
+              tabStop: chip.id === stop,
             }}
-            onTap={onTap}
-            onHide={onHide && hide}
+            onTap={tap}
+            onHide={onHide && ((gone, byKey) => hide(gone, "row", byKey))}
           />
         ))}
       </div>
       {overflow.length > 0 && (
         <ComposerChipOverflow
           chips={overflow}
-          from={shown}
           busy={busy}
-          onTap={onTap}
-          onHide={onHide && ((chip) => hide(chip, true))}
+          tabStop={stop === MORE_ID}
+          onTap={tap}
+          onHide={onHide && ((gone, byKey) => hide(gone, "list", byKey))}
         />
       )}
     </div>
