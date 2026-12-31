@@ -1,2 +1,1 @@
 - Planner/Executor: pin planner and executor models for the whole coding task; only a rescue escalation may change the planner pin.
-- Learning sequence (#3648): keep sequence/shadow/playbook off the live model path — no mid-conversation exploration or swaps from those features.
