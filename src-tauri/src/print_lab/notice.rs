@@ -21,6 +21,8 @@ pub enum PrintAlert {
     Finished,
     /// The print stalled: paused and waiting.
     Paused,
+    /// The bed cooled to the user's threshold for the next queued plate.
+    BedCooled,
 }
 
 /// How loudly the page shows it.
@@ -35,7 +37,7 @@ impl PrintAlert {
     pub fn priority(self) -> Priority {
         match self {
             Self::Failed | Self::Vision | Self::Filament => Priority::Critical,
-            Self::Finished | Self::Paused => Priority::High,
+            Self::Finished | Self::Paused | Self::BedCooled => Priority::High,
         }
     }
 
@@ -109,6 +111,27 @@ impl PrintNotice {
             title: format!("Possible print failure on {name}"),
             body: "Open Print Lab to check the printer. The print continues until you pause it."
                 .into(),
+            printer,
+        }
+    }
+
+    /// One-shot alert when a printer's bed cools to the user's threshold for the next queued plate.
+    pub fn bed_cooled(printer: &str, item_id: &str, item_name: &str, bed_temp_c: f32) -> Self {
+        let printer = printer.trim().to_string();
+        let name = if printer.is_empty() {
+            "Your printer"
+        } else {
+            &printer
+        };
+        let temp = bed_temp_c.round() as i32;
+        Self {
+            key: format!("plate-queue:{printer}:{item_id}:cooled"),
+            alert: PrintAlert::BedCooled,
+            priority: PrintAlert::BedCooled.priority(),
+            title: format!("{name}: bed cooled to {temp} °C"),
+            body: format!(
+                "Ready for the next plate: {item_name}. Open Print Lab to review and start."
+            ),
             printer,
         }
     }
@@ -194,6 +217,26 @@ mod tests {
         assert_eq!(
             PrintNotice::vision("", "vision-1", 1).title,
             "Possible print failure on your printer"
+        );
+    }
+
+    #[test]
+    fn bed_cooled_notice_serializes_with_high_priority_and_non_failure_flag() {
+        let notice = PrintNotice::bed_cooled(" Workshop ", "pq-1", "lid.gcode.3mf", 29.6);
+        assert_eq!(notice.key, "plate-queue:Workshop:pq-1:cooled");
+        assert_eq!(notice.alert, PrintAlert::BedCooled);
+        assert_eq!(notice.priority, Priority::High);
+        assert!(!notice.alert.is_failure());
+        assert_eq!(
+            serde_json::to_value(&notice).unwrap(),
+            serde_json::json!({
+                "key": "plate-queue:Workshop:pq-1:cooled",
+                "alert": "bedCooled",
+                "priority": "high",
+                "printer": "Workshop",
+                "title": "Workshop: bed cooled to 30 °C",
+                "body": "Ready for the next plate: lid.gcode.3mf. Open Print Lab to review and start.",
+            })
         );
     }
 }

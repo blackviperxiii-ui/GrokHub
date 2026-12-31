@@ -3,6 +3,7 @@ import { PanelCard } from "../../PanelCard";
 import type { ElicitItem } from "../../Modes";
 import type { ElicitAction, PanelSpec } from "../../api";
 import type { PrinterControlCard } from "./printerControlsApi";
+import type { SendApprovalCard, SendFilament } from "./sendApi";
 
 /** Only the native printer elicitation is restyled. A model-authored show_panel
  * can never manufacture a printer permit, even if its action has this name. */
@@ -87,6 +88,102 @@ export function PrinterControlApproval({ card, sending, disabled, onApprove, onD
           {sending ? "Sending…" : `Approve: ${card.confirm}`}
         </button>
         <button type="button" className="quiet" disabled={sending} onClick={onDecline}>
+          Not now
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Shared pre-flight approval card for both SendPanel and PlateQueue.
+ * Every physical print start passes through this card and consumes a one-shot receipt. */
+export function PrintStartApprovalPanel({
+  card,
+  filaments = [],
+  approving,
+  requireBedClearCheck = false,
+  onApprove,
+  onDiscard,
+}: {
+  card: SendApprovalCard;
+  filaments?: SendFilament[];
+  approving: boolean;
+  requireBedClearCheck?: boolean;
+  onApprove: () => void;
+  onDiscard: () => void;
+}) {
+  const groupRef = useRef<HTMLDivElement>(null);
+  const [bedCleared, setBedCleared] = useState(false);
+
+  useEffect(() => {
+    groupRef.current?.scrollIntoView?.({ block: "nearest" });
+    groupRef.current?.focus({ preventScroll: true });
+  }, [card.cardId]);
+
+  const canApprove = card.canStart && !approving && (!requireBedClearCheck || bedCleared);
+
+  return (
+    <div
+      ref={groupRef}
+      tabIndex={-1}
+      className="send-approval"
+      role="group"
+      aria-label="Approve print start"
+    >
+      <h4>Confirm print start: {card.file}</h4>
+      <p className="send-muted">{card.printer}</p>
+      {card.mappings.length > 0 && (
+        <ul>
+          {card.mappings.map((m) => (
+            <li key={m.tool}>
+              Filament {filaments.find((f) => f.tool === m.tool)?.index ?? m.tool + 1} (T{m.tool}) → Slot {m.slotLabel}
+            </li>
+          ))}
+        </ul>
+      )}
+      <ul>
+        {card.checks.map((c, idx) => (
+          <li
+            key={idx}
+            className={
+              c.verdict === "fail"
+                ? "send-check-fail"
+                : c.verdict === "confirm"
+                  ? "send-check-confirm"
+                  : "send-check-pass"
+            }
+          >
+            <strong>{c.what}:</strong> {c.detail}
+          </li>
+        ))}
+      </ul>
+      {card.wasteNotes.length > 0 && (
+        <p className="send-muted">{card.wasteNotes.join(" · ")}</p>
+      )}
+      {requireBedClearCheck && (
+        <label className="send-bed-confirm">
+          <input
+            type="checkbox"
+            checked={bedCleared}
+            disabled={approving}
+            onChange={(event) => setBedCleared(event.target.checked)}
+          />
+          <span>I confirmed the build plate is clear and empty</span>
+        </label>
+      )}
+      <div className="send-actions">
+        <button
+          type="button"
+          disabled={!canApprove}
+          onClick={onApprove}
+        >
+          {approving ? "Starting…" : "Approve & start print"}
+        </button>
+        <button
+          type="button"
+          disabled={approving}
+          onClick={onDiscard}
+        >
           Not now
         </button>
       </div>
