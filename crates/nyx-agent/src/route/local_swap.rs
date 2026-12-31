@@ -1035,6 +1035,8 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
 /// True when a catalog row is fine for casual / Light-start chat: not a
 /// Reasoning variant (those add thinking latency and flap VRAM).
 fn casual_ok(m: &LocalModel) -> bool {
+    // Leave Reasoning variants; coding specialists stay eligible for warm
+    // reuse. Cold picks prefer Chat-surface via pick_fastest_casual.
     coding_ok(m) && !super::local_ladder::is_reasoning_local(m.id)
 }
 

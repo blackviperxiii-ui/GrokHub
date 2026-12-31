@@ -175,12 +175,12 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>) {
         }
         _ => (404, "{}".into()),
     };
-    write!(
+    // Client may hang up once it has the status line; BrokenPipe is fine.
+    let _ = write!(
         stream,
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
-    )
-    .unwrap();
+    );
 }
 
 fn printing(file: &str) -> VisionJob {

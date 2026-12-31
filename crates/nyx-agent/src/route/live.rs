@@ -2509,12 +2509,15 @@ fn decide_inspect_inner(
             } else {
                 None
             };
-            // No exploration mid-conversation or mid-coding task; casual
-            // never explores. Exploration only at conversation start.
+            // Casual never explores. Mid-conversation (including mid-coding
+            // task) never explores — stickiness holds the model. Exploration
+            // / learned steering only at conversation start for non-casual
+            // asks (#3653). Coding stickiness is the mid_conversation latch,
+            // not a blanket first-turn ban, so a learned arm can still steer
+            // the opening coding pick.
             let session_turns = session_model(key).map(|(_, t)| t).unwrap_or(0);
             let dwell = session_dwell(key);
             let no_sample = super::sticky::is_casual_kind(a.kind)
-                || super::sticky::is_coding_kind(a.kind)
                 || super::sticky::mid_conversation(session_turns)
                 // Score-only exploration also needs a dwell past MIN_DWELL.
                 || (session_turns > 0 && !super::sticky::score_swap_allowed(dwell))

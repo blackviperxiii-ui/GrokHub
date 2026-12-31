@@ -6,7 +6,6 @@
 //! returns structured JSON. Never touches `main` or `beta` directly.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,7 +172,7 @@ fn fenced_json<'a>(text: &'a str, lang: &str) -> Option<&'a str> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, CodeTaskError> {
-    let out = Command::new("git")
+    let out = nyx_core::proc_util::command("git")
         .args(args)
         .current_dir(repo)
         .output()
@@ -232,7 +231,7 @@ fn changed_files(repo: &Path) -> Result<Vec<String>, CodeTaskError> {
 fn run_verify_command(repo: &Path, command: &str) -> VerifyOutcome {
     let shell = if cfg!(windows) { "cmd" } else { "sh" };
     let flag = if cfg!(windows) { "/C" } else { "-c" };
-    let out = Command::new(shell)
+    let out = nyx_core::proc_util::command(shell)
         .arg(flag)
         .arg(command)
         .current_dir(repo)

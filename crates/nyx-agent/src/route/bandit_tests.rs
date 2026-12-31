@@ -332,7 +332,8 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     let base = live::decide(&dir, &chat("bandit-ep-plain", text), 1_000).route;
     assert!(!base.rule_ids.iter().any(|x| x.starts_with("bandit:")));
     // Forty turns on the stronger model, one rung up, earned clearly more
-    // than the read's arm.
+    // than the read's arm. First-turn coding may still be steered; mid-
+    // conversation stickiness (#3653) blocks later flips.
     assert_eq!(
         arm_id(&base.model, base.effort.as_deref()),
         "grok-4.3@medium"

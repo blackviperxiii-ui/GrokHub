@@ -2771,32 +2771,42 @@ mod tests {
     }
 
     fn seed_session_todos(cfg: &Path, session: &str, items: &[(&str, &str, &str, &str)]) {
-        let json_rows: Vec<serde_json::Value> = items
-            .iter()
-            .map(|(id, content, status, how)| {
-                serde_json::json!({
-                    "id": id,
-                    "content": content,
-                    "status": status,
-                    "how": how,
-                })
-            })
-            .collect();
-        let args = serde_json::json!({ "merge": false, "todos": json_rows }).to_string();
+        let _guard = nyx_agent::perm::ConfigGuard::set(cfg);
         nyx_agent::record_turn(
             session,
             &cfg.display().to_string(),
             "grok-4.7",
-            &[nyx_agent::InputItem::FunctionCall {
-                call_id: "c1".into(),
-                name: "todo_write".into(),
-                arguments: args,
-            }],
+            &[],
             &nyx_agent::Usage::default(),
             "API credits",
             "seed todos",
         )
         .unwrap();
+        let rows: Vec<nyx_agent::TodoItem> = items
+            .iter()
+            .map(|(id, content, status, how)| nyx_agent::TodoItem {
+                id: (*id).into(),
+                content: (*content).into(),
+                status: (*status).into(),
+                how: Some((*how).into()),
+                evidence: (*status == "completed").then(|| "test".into()),
+                ..nyx_agent::TodoItem::default()
+            })
+            .collect();
+        let meta = nyx_core::wire::PlanMeta::new(
+            session,
+            "test-run",
+            nyx_core::wire::PlanOrigin::User,
+            Some(nyx_core::wire::PlanTrigger::Composer),
+        );
+        let path = nyx_agent::session_file(session)
+            .expect("session")
+            .with_extension("todos.json");
+        let body = serde_json::json!({
+            "version": 2,
+            "plans": [{ "meta": meta, "todos": rows }]
+        });
+        std::fs::write(path, body.to_string()).expect("todos sidecar");
     }
 
     #[test]

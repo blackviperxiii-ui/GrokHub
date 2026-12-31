@@ -115,8 +115,9 @@ pub fn is_reasoning_local(id: &str) -> bool {
 }
 
 /// True when `id` is a good casual/small-talk local: chat-capable and not a
-/// reasoning variant. Falls back to any chat-capable model when nothing else
-/// is installed (same as [`can_chat`]'s coding fallback).
+/// reasoning variant. Coding specialists count here so a warm coder can answer
+/// without a reload; [`pick_fastest_casual`] still prefers Chat-surface
+/// everyday models when choosing what to start.
 pub fn fits_casual(id: &str) -> bool {
     if !can_chat(id) {
         return false;
@@ -142,21 +143,32 @@ fn casual_speed_prior(id: &str) -> u32 {
 }
 
 /// The fastest capable casual chat model in `candidates` (hardware-agnostic:
-/// catalog speed prior, then lighter footprint). Prefers [`fits_casual`]; if
-/// none remain, falls back to any [`can_chat`] candidate so a machine with
-/// only a reasoner or coder still answers.
+/// catalog speed prior, then lighter footprint). Prefers Chat-surface everyday
+/// models that [`fits_casual`]; if none remain, falls back to any
+/// [`fits_casual`] / [`can_chat`] candidate so a machine with only a reasoner
+/// or coder still answers.
 pub fn pick_fastest_casual<'a>(candidates: &[&'a str]) -> Option<&'a str> {
     let casual: Vec<&'a str> = candidates
         .iter()
         .copied()
         .filter(|id| fits_casual(id))
         .collect();
-    let pool: &[&'a str] = if casual.is_empty() {
+    // Everyday chat models first so a cold start with both gemma and a coder
+    // lands on gemma (#3651). Coders remain in the outer casual set so a warm
+    // coder can still be reused via fits_casual.
+    let everyday: Vec<&'a str> = casual
+        .iter()
+        .copied()
+        .filter(|id| fits_surface(LocalSurface::Chat, id))
+        .collect();
+    let pool: &[&'a str] = if !everyday.is_empty() {
+        &everyday
+    } else if !casual.is_empty() {
+        &casual
+    } else {
         // Last resort: any chat-capable model, still preferring non-reasoners
         // via the sort below when mixed.
         candidates
-    } else {
-        &casual
     };
     pool.iter()
         .copied()
@@ -1088,8 +1100,12 @@ mod tests {
         assert!(!fits_casual(REASON_8B));
         assert!(fits_casual(CHAT_LIGHT));
         assert!(!is_reasoning_local(CHAT_LIGHT));
+        // A coder is still "casual-capable" (warm reuse) but never preferred
+        // over an everyday chat model on a cold pick.
+        assert!(fits_casual(CODE_LIGHT));
+        assert!(fits_casual("qwen2.5-coder-7b-instruct-q4_k_m"));
 
-        let pool = [CHAT_LIGHT, REASON_8B, CHAT_STANDARD];
+        let pool = [CHAT_LIGHT, REASON_8B, CHAT_STANDARD, CODE_LIGHT];
         assert_eq!(
             pick_for_tier(LocalSurface::Chat, LocalTier::Light, &pool),
             Some(CHAT_LIGHT),
@@ -1098,9 +1114,10 @@ mod tests {
         assert_eq!(
             pick_fastest_casual(&pool),
             Some(CHAT_LIGHT),
-            "fastest casual is the everyday chat model, not the reasoner"
+            "fastest casual is the everyday chat model, not the reasoner or coder"
         );
-        // Only a reasoner installed: still answers rather than pausing.
+        // Only a reasoner or coder installed: still answers rather than pausing.
         assert_eq!(pick_fastest_casual(&[REASON_8B]), Some(REASON_8B));
+        assert_eq!(pick_fastest_casual(&[CODE_LIGHT]), Some(CODE_LIGHT));
     }
 }

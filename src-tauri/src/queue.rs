@@ -728,30 +728,14 @@ mod tests {
     fn a_session_with_a_todo_call_lists_it() {
         let cfg = scratch("todo");
         let id = format!("queue-todo-{}", nyx_core::now_ms());
-        let todos = serde_json::json!({
-            "todos": [
+        save_todos(
+            &cfg,
+            &id,
+            serde_json::json!([
                 {"id": "a", "content": "Read the spec", "status": "completed"},
                 {"id": "b", "content": "Write the page", "status": "in_progress"}
-            ]
-        })
-        .to_string();
-        {
-            let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
-            nyx_agent::record_turn(
-                &id,
-                "/home/user/my-app",
-                "grok-4",
-                &[nyx_agent::InputItem::FunctionCall {
-                    call_id: "call-1".into(),
-                    name: "todo_write".into(),
-                    arguments: todos,
-                }],
-                &nyx_agent::Usage::default(),
-                "API credits",
-                "plan it",
-            )
-            .unwrap();
-        }
+            ]),
+        );
         let queue = queue(&cfg, &id);
         assert_eq!(
             queue.todos,
@@ -1359,23 +1343,47 @@ mod tests {
         assert_eq!(json["redone"], true);
     }
 
-    /// A session file whose one turn wrote these to-dos.
+    /// A user-origin Chat plan with these to-dos (queue reads chat_projection).
     fn save_todos(cfg: &Path, id: &str, todos: serde_json::Value) {
         let _config = nyx_agent::perm::ConfigGuard::set(cfg);
         nyx_agent::record_turn(
             id,
             "/home/user/my-app",
             "grok-4",
-            &[nyx_agent::InputItem::FunctionCall {
-                call_id: "call-1".into(),
-                name: "todo_write".into(),
-                arguments: serde_json::json!({ "todos": todos }).to_string(),
-            }],
+            &[],
             &nyx_agent::Usage::default(),
             "API credits",
             "go",
         )
         .unwrap();
+        write_user_plan_todos(id, todos);
+    }
+
+    /// Persist a Chat-visible user plan sidecar so queue/workboard tests do not
+    /// land on LegacyUnknown replay rows that chat_projection hides.
+    fn write_user_plan_todos(id: &str, todos: serde_json::Value) {
+        let mut items: Vec<nyx_agent::TodoItem> =
+            serde_json::from_value(todos).expect("todo rows");
+        for item in &mut items {
+            if item.status == "completed" && item.evidence.is_none() {
+                // Stamp evidence only — findings would show up in the queue JSON.
+                item.evidence = Some("test".into());
+            }
+        }
+        let meta = nyx_core::wire::PlanMeta::new(
+            id,
+            "test-run",
+            nyx_core::wire::PlanOrigin::User,
+            Some(nyx_core::wire::PlanTrigger::Composer),
+        );
+        let path = nyx_agent::session_file(id)
+            .expect("session")
+            .with_extension("todos.json");
+        let body = serde_json::json!({
+            "version": 2,
+            "plans": [{ "meta": meta, "todos": items }]
+        });
+        std::fs::write(path, body.to_string()).expect("todos sidecar");
     }
 
     #[test]
@@ -1707,31 +1715,15 @@ mod tests {
     fn a_live_session_shows_each_tasks_helper_and_state() {
         let cfg = scratch("lead-tasks");
         let id = format!("queue-lead-{}", nyx_core::now_ms());
-        let todos = serde_json::json!({
-            "todos": [
+        save_todos(
+            &cfg,
+            &id,
+            serde_json::json!([
                 {"id": "task-1", "content": "Add the parser", "status": "in_progress"},
                 {"id": "task-2", "content": "Add the page", "status": "in_progress"},
                 {"id": "task-3", "content": "Write the docs", "status": "pending"}
-            ]
-        })
-        .to_string();
-        {
-            let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
-            nyx_agent::record_turn(
-                &id,
-                "/home/user/my-app",
-                "grok-4",
-                &[nyx_agent::InputItem::FunctionCall {
-                    call_id: "call-1".into(),
-                    name: "todo_write".into(),
-                    arguments: todos,
-                }],
-                &nyx_agent::Usage::default(),
-                "API credits",
-                "go",
-            )
-            .unwrap();
-        }
+            ]),
+        );
         let hub = nyx_agent::hub_for(&id);
         hub.register_agent(None, "task-1: Add the parser", Arc::new(|| {}), "")
             .unwrap();
