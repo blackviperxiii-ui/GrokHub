@@ -499,6 +499,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "OrcaSlicer",
     requires: (c) => Boolean(c.printLab && !c.remote),
   },
+  {
+    id: "plate-queue-cooldown",
+    section: "slicerEngines",
+    label: "Alert when bed cools for the next queued plate",
+    help: "Wait until the printer bed reaches your chosen temperature before alerting that the next queued plate is ready.",
+    keywords: ["plate queue", "cool-down", "cooldown", "bed temperature", "print lab"],
+    targetText: "Alert when bed cools for the next queued plate",
+    requires: (c) => Boolean(c.printLab && !c.remote),
+  },
 
   // Code
   {

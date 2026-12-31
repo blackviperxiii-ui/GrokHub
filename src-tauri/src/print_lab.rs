@@ -34,6 +34,8 @@ mod mesh_jobs;
 pub(crate) mod notice;
 #[path = "print_lab/plate.rs"]
 pub(crate) mod plate;
+#[path = "print_lab/plate_queue.rs"]
+pub(crate) mod plate_queue;
 #[path = "print_lab/resin.rs"]
 pub(crate) mod resin;
 #[path = "print_lab/send.rs"]

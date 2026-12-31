@@ -91,7 +91,7 @@ pub(super) struct LoadedFile {
     summary: Option<PaintedSummary>,
     has_paint_color: bool,
     has_slice_info: bool,
-    prediction_s: Option<f64>,
+    pub(super) prediction_s: Option<f64>,
 }
 
 /// What the Send panel shows about a file. The G-code itself isn't kept, so an
@@ -542,7 +542,7 @@ fn check_mappings(seen: &Snapshot, mappings: &[SlotMappingInput]) -> Result<(), 
     Ok(())
 }
 
-fn prepare_print_with_pace(
+pub(super) fn prepare_print_with_pace(
     config: &Path,
     request: SendPrepareRequest,
 ) -> Result<SendApprovalCard, String> {
@@ -653,7 +653,7 @@ fn prepare_print_with_pace(
     })
 }
 
-fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, String> {
+pub(super) fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, String> {
     let pending = {
         let mut map = lock(&PENDING_STARTS);
         map.remove(&card_id)
@@ -669,7 +669,7 @@ fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, 
     })
 }
 
-fn discard_card(card_id: u64) {
+pub(super) fn discard_card(card_id: u64) {
     let mut map = lock(&PENDING_STARTS);
     map.remove(&card_id);
 }

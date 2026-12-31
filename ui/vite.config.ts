@@ -115,6 +115,7 @@ export default defineConfig(({ command, mode }) => {
         /home-tiles-visuals\.css/,
         /PrintLab\.css/,
         /PrintersTab\.css/,
+        /PlateQueue\.css/,
         /route-mode\.css/,
       ],
     },

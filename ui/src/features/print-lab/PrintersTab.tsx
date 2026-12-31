@@ -17,6 +17,7 @@ import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
 import { nextPollMs } from "./pollBackoff";
+import { PlateQueue } from "./PlateQueue";
 import { PrinterControls } from "./PrinterControls";
 import { usePrintLabChanges } from "./printLabEvents";
 import { safePrintThumbnail } from "./thumbnail";
@@ -420,6 +421,7 @@ function PrinterCard({
         )}
       </div>
       <p>{card.link}</p>
+      <div className="print-lab-card-body">
       <div className="print-lab-printer">
         <div className="print-lab-printer-status">
           {!loaded && !problem && !usbNote && <p role="status">Checking this printer…</p>}
@@ -559,6 +561,14 @@ function PrinterCard({
             </ul>
           )}
         </div>
+      </div>
+      {card.lan && (
+        <PlateQueue
+          printer={card.name}
+          telemetry={telemetry}
+          onStarted={() => pollNowRef.current?.()}
+        />
+      )}
       </div>
       {/* The rule each print follows (nyx-core SelfTest). Nothing saves a choice per printer. */}
       {(telemetry?.calibrationDefault ?? card.k2Plus) && (

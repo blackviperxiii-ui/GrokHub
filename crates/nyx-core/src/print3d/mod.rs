@@ -32,6 +32,7 @@ pub mod paint;
 pub mod painted;
 pub mod pipeline;
 pub mod plate;
+pub mod plate_queue;
 pub mod profiles;
 pub mod recommend;
 pub mod safety;
