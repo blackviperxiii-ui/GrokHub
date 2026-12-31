@@ -1912,6 +1912,10 @@ mod tests {
             "telegram_qr",
             "signal_link_start",
             "signal_link_finish",
+            "get_channel_pairing_requests",
+            "approve_channel_pairing",
+            "ignore_channel_pairing",
+            "mark_channel_pairing_notified",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }

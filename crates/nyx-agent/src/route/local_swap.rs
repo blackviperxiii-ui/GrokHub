@@ -592,13 +592,51 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     local_scale::fits(mb, room, mb, local_scale::HEADROOM_MB)
 }
 
+/// Resolve a residency model id / path to an eligible on-disk path (or `n.home`).
+fn resolve_model_on_disk(n: &Now<'_>, target_id: &str) -> Option<PathBuf> {
+    let raw = target_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bare = raw.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(raw);
+    if let Some((_, p)) = n.on_disk.iter().find(|(m, p)| {
+        !n.refused.contains(p)
+            && coding_ok(m)
+            && (m.id == bare
+                || *p == Path::new(raw)
+                || p.file_name().and_then(|f| f.to_str()) == Some(bare))
+    }) {
+        return Some(p.clone());
+    }
+    let home_path = n.home.to_path_buf();
+    if !n.refused.contains(&home_path)
+        && catalog_for(n.home).is_some_and(|m| m.id == bare && coding_ok(m))
+    {
+        return Some(home_path);
+    }
+    None
+}
+
+/// Recorded drop-back base model path when this turn returns from a complex step-up.
+fn drop_back_target_path(n: &Now<'_>) -> Option<PathBuf> {
+    let target_id = super::sticky::residency_drop_back_target()?;
+    resolve_model_on_disk(n, &target_id)
+}
+
+/// Recorded resident model path when holding or cold-reloading the same resident.
+fn residency_target_path(n: &Now<'_>) -> Option<PathBuf> {
+    let target_id = super::sticky::residency_target()?;
+    resolve_model_on_disk(n, &target_id)
+}
+
 /// True when a residency lock may be broken by a hard override this turn.
 ///
-/// Only RealFailure / ContextOverflow / HardwareContention / UserPick may
-/// break the lock. A request that merely names the already-resident model
-/// (Router::choose → req.model) is not a UserPick. ChatTier alone is not
-/// either.
-fn residency_override(n: &Now<'_>) -> bool {
+/// RealFailure / ContextOverflow / HardwareContention / UserPick and the
+/// specialist triggers (ComplexTask, or VisionRequired when `allow_vision` is
+/// true inside [`vision_plan`]) may break the lock. Ordinary [`plan`] passes
+/// `allow_vision = false` so a declined vision swap never reloads a larger
+/// blind home. Drop-back is handled distinctly via [`drop_back_target_path`].
+fn residency_override_for(n: &Now<'_>, allow_vision: bool) -> bool {
     if !n.residency_lock {
         return true;
     }
@@ -620,8 +658,13 @@ fn residency_override(n: &Now<'_>) -> bool {
     if n.low_battery || n.scale.gaming {
         return true;
     }
+    if super::sticky::residency_drop_back_target().is_some() {
+        return true;
+    }
     if let Some(trigger) = super::sticky::residency_lock_override() {
-        if trigger.overrides_lock() {
+        if trigger.overrides_lock()
+            && (allow_vision || trigger != super::sticky::SwapTrigger::VisionRequired)
+        {
             return true;
         }
     }
@@ -634,6 +677,15 @@ fn residency_override(n: &Now<'_>) -> bool {
         }
     }
     false
+}
+
+fn residency_override(n: &Now<'_>) -> bool {
+    residency_override_for(n, false)
+}
+
+/// Specialist residency override currently armed for this thread, if any.
+fn specialist_override() -> Option<super::sticky::SwapTrigger> {
+    super::sticky::residency_lock_override().filter(|t| t.is_specialist())
 }
 
 /// The model the next load should run.
@@ -649,6 +701,11 @@ pub fn plan(n: Now<'_>) -> Plan {
     if n.residency_lock && n.loaded.is_some() && !residency_override(&n) {
         return Plan::Keep;
     }
+    let complex_override = matches!(
+        specialist_override(),
+        Some(super::sticky::SwapTrigger::ComplexTask)
+    );
+    let drop_back = super::sticky::residency_drop_back_target().is_some();
     let (target, stand_in) = target(&n);
     let Some((running, why)) = n.loaded else {
         return Plan::Load {
@@ -667,12 +724,17 @@ pub fn plan(n: Now<'_>) -> Plan {
         // forced pick targets a different model.
         || (!forced_mismatch && !running_forbidden && why == Some(StandIn::OutOfMemory) && stand_in.is_none())
         || n.refused.contains(&target)
-        || (!forced_mismatch && !running_forbidden && stays_big(&n, running, why, stand_in));
+        || (!forced_mismatch
+            && !running_forbidden
+            && !complex_override
+            && !drop_back
+            && stays_big(&n, running, why, stand_in));
     // A chat's ask is the person's own word: it skips the cooldown, the wait
     // for a quiet chat and the app's own background requests, but never
     // swaps a model mid-reply. Entering or leaving the 18+ specialist, an
-    // explicit ladder pick, a forced pick switch, or replacing a
-    // surface-forbidden running model swaps right away too.
+    // explicit ladder pick, a forced pick switch, a complex-task override or
+    // drop-back, or replacing a surface-forbidden running model swaps right
+    // away too.
     let asked = n.chat.is_some();
     let leaving_adult =
         why == Some(StandIn::BestFor(TaskKind::Adult)) && n.task != Some(TaskKind::Adult);
@@ -717,8 +779,16 @@ pub fn plan(n: Now<'_>) -> Plan {
         || leaving_light
         || leaving_held
         || leaving_reasoner
-        || forced_mismatch;
-    let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
+        || forced_mismatch
+        || complex_override
+        || drop_back;
+    let busy = if asked
+        || n.explicit_pick
+        || running_forbidden
+        || forced_mismatch
+        || complex_override
+        || drop_back
+    {
         replies_in_flight(&n)
     } else {
         n.in_flight
@@ -954,14 +1024,22 @@ fn surface_fallback_target(n: &Now<'_>, home_path: PathBuf) -> (PathBuf, Option<
 
 /// The model this request should run on, and why when it isn't the pick.
 fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
+    target_with(n, false)
+}
+
+fn target_with(n: &Now<'_>, allow_vision: bool) -> (PathBuf, Option<StandIn>) {
     let home_path = n.home.to_path_buf();
     if n.forced {
         return (home_path, None);
     }
     // Residency lock: no light_start step-ups, best_for, or Performance.
-    if n.residency_lock && !residency_override(n) {
+    if n.residency_lock && !residency_override_for(n, allow_vision) {
         if let Some((running, why)) = n.loaded {
             return (running.to_path_buf(), why);
+        }
+        if let Some(target_path) = residency_target_path(n) {
+            let why = (target_path != home_path).then_some(StandIn::StartLight);
+            return (target_path, why);
         }
         return (home_path, None);
     }
@@ -1003,6 +1081,14 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         return gaming_below_unrefused(home, n.on_disk, n.refused)
             .map_or((home_path, None), |p| (p, Some(StandIn::Gaming)));
     }
+    // Distinct drop-back action after a complex step-up settles: return to the
+    // recorded base model before any specialist/best_for/start_light selection.
+    if n.chat.is_none() {
+        if let Some(base_path) = drop_back_target_path(n) {
+            let why = (base_path != home_path).then_some(StandIn::StartLight);
+            return (base_path, why);
+        }
+    }
     // From here a code task only moves to models whose tool calls hold up;
     // the step-down for a pick that doesn't fit may still use any of them.
     let everything = n.on_disk;
@@ -1032,10 +1118,56 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 return p;
             }
         }
+        // ComplexTask residency override: step up to the strongest fitting
+        // installed model by catalog skill + measured speed/fit (no hardcodes).
+        if matches!(
+            specialist_override(),
+            Some(super::sticky::SwapTrigger::ComplexTask)
+        ) {
+            if let Some(p) = best_for(n, home, TaskKind::Reason, resident) {
+                return p;
+            }
+            if let Some(room) = n.scale.room {
+                if local_scale::performance_ready(&room) {
+                    let bigger = n
+                        .on_disk
+                        .iter()
+                        .filter(|(m, p)| {
+                            m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p)
+                        })
+                        .filter(|(m, _)| within_tier(n, m))
+                        .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
+                        .filter(|(m, _)| {
+                            speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
+                        })
+                        .max_by(|(a, _), (b, _)| {
+                            task_score(n, a, TaskKind::Reason)
+                                .cmp(&task_score(n, b, TaskKind::Reason))
+                                .then(b.run_mb.cmp(&a.run_mb))
+                        });
+                    if let Some((_, p)) = bigger {
+                        return (p.clone(), Some(StandIn::Performance));
+                    }
+                }
+            }
+        }
     }
     if auto && n.dynamic {
-        if let Some(p) = start_light(n, home, &smallest) {
-            return (p, Some(StandIn::StartLight));
+        // Specialist overrides never fall through to StartLight during their
+        // own selection path, but a declined vision swap (allow_vision = false)
+        // preserves StartLight instead of reloading a larger blind home.
+        let skip_start_light = matches!(
+            specialist_override(),
+            Some(super::sticky::SwapTrigger::ComplexTask)
+        ) || (allow_vision
+            && matches!(
+                specialist_override(),
+                Some(super::sticky::SwapTrigger::VisionRequired)
+            ));
+        if !skip_start_light {
+            if let Some(p) = start_light(n, home, &smallest) {
+                return (p, Some(StandIn::StartLight));
+            }
         }
     }
     if let Some(room) = n.scale.room {
@@ -1315,6 +1447,11 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if n.in_flight > 0 && n.loaded.is_some() {
         return None;
     }
+    // Residency lock blocks vision swaps unless VisionRequired (or another
+    // hard override) is armed for this turn.
+    if n.residency_lock && !residency_override_for(n, true) {
+        return None;
+    }
     let sees = |p: &Path| catalog_for(p).is_some_and(|m| seeing.contains(&m.id));
     let load = |model: PathBuf, stand_in: Option<StandIn>| Some(Plan::Load { model, stand_in });
     if n.kept_loaded || n.forced {
@@ -1324,7 +1461,7 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
             None
         };
     }
-    let (target, why) = target(n);
+    let (target, why) = target_with(n, true);
     let free_to_load = |p: &Path| !n.refused.iter().any(|r| r == p);
     if n.low_battery || n.scale.gaming {
         return if sees(&target) && free_to_load(&target) {
@@ -1347,17 +1484,21 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if sees(&target) && free_to_load(&target) && fits(t) {
         return load(target, why);
     }
+    // Best vision-capable installed model by catalog capability + fit + speed
+    // (lighter preferred on a score tie). No hardcoded model ids.
     let (m, p) = n
         .on_disk
         .iter()
-        .filter(|(m, p)| {
-            m.run_mb < t.run_mb
-                && seeing.contains(&m.id)
-                && free_to_load(p)
-                && coding_ok_for(m, only_coding)
-        })
+        .filter(|(m, p)| seeing.contains(&m.id) && free_to_load(p) && coding_ok_for(m, only_coding))
         .filter(|(m, _)| fits(m))
-        .max_by_key(|(m, _)| m.run_mb)?;
+        .max_by(|(a, _), (b, _)| {
+            let room = n.scale.room.as_ref();
+            let sa = room.map_or(0, |r| speed(a, r, resident));
+            let sb = room.map_or(0, |r| speed(b, r, resident));
+            sa.cmp(&sb)
+                .then(a.run_mb.cmp(&b.run_mb))
+                .then(b.id.cmp(a.id))
+        })?;
     let home = catalog_for(n.home).map(|h| h.id);
     load(p.clone(), (home != Some(m.id)).then_some(StandIn::Vision))
 }

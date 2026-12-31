@@ -32,6 +32,32 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+const pairingApi = vi.hoisted(() => ({
+  getChannelPairingRequests: vi.fn(async () => [] as Array<{
+    id: string;
+    channel: "telegram" | "discord" | "slack";
+    channelName: string;
+    label: string;
+    expiresMs: number;
+    notified: boolean;
+  }>),
+  markChannelPairingNotified: vi.fn(async () => null),
+  approveChannelPairing: vi.fn(),
+  ignoreChannelPairing: vi.fn(),
+}));
+vi.mock("./channelsApi", async () => {
+  const actual = await vi.importActual<typeof import("./channelsApi")>("./channelsApi");
+  return { ...actual, ...pairingApi };
+});
+const transportMock = vi.hoisted(() => ({
+  inShell: vi.fn(() => true),
+  subscribe: vi.fn(async () => () => {}),
+}));
+vi.mock("./transport", async () => {
+  const actual = await vi.importActual<typeof import("./transport")>("./transport");
+  return { ...actual, inShell: () => transportMock.inShell(), subscribe: transportMock.subscribe };
+});
+
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
 import {
   clearHomeSnapshotCache,
@@ -39,6 +65,7 @@ import {
   writeCachedHomePage,
 } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
+import { resetPendingPairsForTest } from "./features/channel-pairing/pairingStore";
 import homeTilesCss from "./features/home-tiles/home-tiles-visuals.css?raw";
 
 const XP: Xp = {
@@ -185,6 +212,11 @@ const tile = (name: string) => screen.getByRole("gridcell", { name });
 describe("Home", () => {
   beforeEach(() => {
     clearHomeSnapshotCache();
+    // Default off so remote openExternal still uses window.open in this file.
+    transportMock.inShell.mockReset().mockReturnValue(false);
+    transportMock.subscribe.mockReset().mockImplementation(async () => () => {});
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
+    pairingApi.markChannelPairingNotified.mockReset().mockResolvedValue(null);
     let lastPage: HomePage | null = null;
     api.getHome.mockReset();
     api.getHomeLayout.mockReset().mockImplementation(async (conversationId?: string) => {
@@ -212,6 +244,8 @@ describe("Home", () => {
     api.homeSetup.mockReset().mockResolvedValue("Frame Rate is set up and counting frames.");
     api.homeSetupSteps.mockReset().mockResolvedValue("sudo setcap cap_perfmon+ep /usr/local/lib/loadout/fps-probe");
     api.openUrl.mockReset().mockResolvedValue();
+    resetPendingPairsForTest();
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
   });
 
   it("renders the layout's tiles in order from the fixture", async () => {
@@ -733,6 +767,74 @@ describe("Home", () => {
     await screen.findByRole("grid", { name: "Tiles" });
     expect(screen.queryByRole("button", { name: "Message me from my phone" })).toBeNull();
     expect(screen.queryByText(/Telegram connected/)).not.toBeInTheDocument();
+  });
+
+  it("shows a pending-pair badge on the phone tile even when nobody is paired yet", async () => {
+    transportMock.inShell.mockReturnValue(true);
+    api.getHome.mockResolvedValue(PAGE);
+    pairingApi.getChannelPairingRequests.mockResolvedValue([
+      {
+        id: "r1",
+        channel: "telegram",
+        channelName: "Telegram",
+        label: "@one",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+      {
+        id: "r2",
+        channel: "discord",
+        channelName: "Discord",
+        label: "@two",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+    ]);
+    render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+    const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+    await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("2 waiting to pair")));
+    expect(phoneBtn).toHaveTextContent("2");
+    expect(phoneBtn).toHaveTextContent("2 waiting to pair");
+  });
+
+  it("drops the Home phone badge from 1 to 0 when a pending request expires without busy polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      transportMock.inShell.mockReturnValue(true);
+      api.getHome.mockResolvedValue(PAGE);
+      const start = Date.now();
+      pairingApi.getChannelPairingRequests.mockResolvedValue([
+        {
+          id: "r-exp",
+          channel: "telegram",
+          channelName: "Telegram",
+          label: "@soon",
+          expiresMs: start + 60_000,
+          notified: true,
+        },
+      ]);
+      render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+      const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+      await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("1 waiting to pair")));
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(59_000);
+      });
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      pairingApi.getChannelPairingRequests.mockResolvedValue([]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      await waitFor(() => expect(phoneBtn.querySelector(".home-phone-badge")).toBeNull());
+      expect(phoneBtn).not.toHaveTextContent("waiting to pair");
+      expect(phoneBtn.getAttribute("aria-description") ?? "").not.toContain("waiting to pair");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

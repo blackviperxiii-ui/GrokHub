@@ -22,6 +22,10 @@ pub const MIN_DWELL_TURNS: u32 = 2;
 /// [`SwapTrigger::TaskClassSustained`] swap. Structural signals swap at once.
 pub const KEYWORD_SHIFT_TURNS: u32 = 2;
 
+/// Calm casual turns after a complex step-up before dropping back to the
+/// resident light model (one step-down per task; no flapping).
+pub const COMPLEX_DROP_BACK_TURNS: u32 = 2;
+
 /// Cap on remembered residency rows (conversation ids only; never text).
 const RESIDENCY_CAP: usize = 256;
 
@@ -44,6 +48,10 @@ pub enum SwitchReason {
     LeaveReasoner,
     /// Conversation / task start (first pick, not a mid-flight flap).
     TaskStart,
+    /// Picture / vision needs a model that can see.
+    Vision,
+    /// Genuinely complex multi-step / agentic work needs a stronger model.
+    Complex,
 }
 
 impl SwitchReason {
@@ -57,6 +65,8 @@ impl SwitchReason {
             Self::Unavailable => "sticky:switch:unavailable",
             Self::LeaveReasoner => "sticky:switch:leave_reasoner",
             Self::TaskStart => "sticky:switch:task_start",
+            Self::Vision => "sticky:switch:vision",
+            Self::Complex => "sticky:switch:complex",
         }
     }
 
@@ -70,6 +80,12 @@ impl SwitchReason {
             Self::Unavailable => "Switched because the previous model is unavailable.",
             Self::LeaveReasoner => "Switched back to the everyday chat model.",
             Self::TaskStart => "Picked a model for this conversation or task.",
+            Self::Vision => {
+                "Switched because this ask has a picture the previous model can't read."
+            }
+            Self::Complex => {
+                "Switched because this ask needs a stronger model for multi-step work."
+            }
         }
     }
 }
@@ -268,6 +284,10 @@ pub enum SwapTrigger {
     HardwareContention,
     /// User named a model, retried on Frontier, forced a Settings pick, or asked for a chat tier.
     UserPick,
+    /// Picture attachment needs a vision-capable installed local model (same turn).
+    VisionRequired,
+    /// Genuinely complex multi-step / agentic work needs a stronger model (same turn).
+    ComplexTask,
 }
 
 impl SwapTrigger {
@@ -278,6 +298,8 @@ impl SwapTrigger {
             Self::ContextOverflow => "residency:swap:context",
             Self::HardwareContention => "residency:swap:hardware",
             Self::UserPick => "residency:swap:user_pick",
+            Self::VisionRequired => "residency:swap:vision",
+            Self::ComplexTask => "residency:swap:complex",
         }
     }
 
@@ -289,6 +311,8 @@ impl SwapTrigger {
             Self::ContextOverflow => SwitchReason::ContextOverflow,
             Self::HardwareContention => SwitchReason::Hardware,
             Self::UserPick => SwitchReason::UserPick,
+            Self::VisionRequired => SwitchReason::Vision,
+            Self::ComplexTask => SwitchReason::Complex,
         }
     }
 
@@ -306,8 +330,18 @@ impl SwapTrigger {
     pub fn overrides_lock(self) -> bool {
         matches!(
             self,
-            Self::RealFailure | Self::ContextOverflow | Self::HardwareContention | Self::UserPick
+            Self::RealFailure
+                | Self::ContextOverflow
+                | Self::HardwareContention
+                | Self::UserPick
+                | Self::VisionRequired
+                | Self::ComplexTask
         )
+    }
+
+    /// Specialist capability overrides (vision / complex): same-turn, no 2-turn wait.
+    pub fn is_specialist(self) -> bool {
+        matches!(self, Self::VisionRequired | Self::ComplexTask)
     }
 }
 
@@ -321,6 +355,26 @@ pub struct ResidencyState {
     /// Keyword-only pending lane shift and consecutive count.
     pub pending_shift: Option<(ResidencyLane, u32)>,
     pub last_activity_ms: u64,
+    /// Light / casual model id before a complex step-up (drop-back target).
+    pub base_model: Option<String>,
+    /// Consecutive calm casual turns after a complex step-up.
+    pub calm_after_specialist: u32,
+}
+
+/// Evidence code emitted on the calm turn that drops back from a complex step-up.
+pub const EVIDENCE_COMPLEX_DROP_BACK: &str = "complex_drop_back";
+
+/// Distinct action the sidecar planner takes for a residency decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResidencyPlannerAction {
+    /// Hold the currently resident model.
+    Hold,
+    /// No residency hold (e.g. structural task-class shift).
+    Allow,
+    /// Break the lock for a hard or specialist trigger.
+    Override(SwapTrigger),
+    /// Return to the recorded base model after a complex step-up settles.
+    DropBack(String),
 }
 
 /// One-turn decision from [`evaluate_residency`].
@@ -334,15 +388,34 @@ pub struct ResidencyDecision {
 }
 
 impl ResidencyDecision {
+    /// True when this decision returns from a complex step-up to the recorded base model.
+    pub fn is_drop_back(&self) -> bool {
+        self.evidence == EVIDENCE_COMPLEX_DROP_BACK && !self.target_model.is_empty()
+    }
+
+    /// Classified planner action so drop-back is never confused with a complex step-up.
+    pub fn planner_action(&self) -> ResidencyPlannerAction {
+        if self.is_drop_back() {
+            ResidencyPlannerAction::DropBack(self.target_model.clone())
+        } else if let Some(trigger) = self.swap_trigger.filter(|t| t.overrides_lock()) {
+            ResidencyPlannerAction::Override(trigger)
+        } else if self.keep_loaded {
+            ResidencyPlannerAction::Hold
+        } else {
+            ResidencyPlannerAction::Allow
+        }
+    }
+
     /// True when the sidecar planner must consult residency this turn.
     ///
-    /// Keep-loaded decisions hold the lock. Hard overrides
+    /// Keep-loaded decisions hold the lock. Drop-back and hard overrides
     /// ([`SwapTrigger::overrides_lock`]) also keep the lock flag so
-    /// [`super::local_swap::plan`] can see [`residency_lock_override`] and
-    /// break Keep for the right reason — without letting light_start /
-    /// best_for step-ups sneak in first.
+    /// [`super::local_swap::plan`] sees the exact planner action — without
+    /// letting light_start / best_for step-ups sneak in first.
     pub fn locks_sidecar(&self) -> bool {
-        self.keep_loaded || self.swap_trigger.is_some_and(|t| t.overrides_lock())
+        self.keep_loaded
+            || self.is_drop_back()
+            || self.swap_trigger.is_some_and(|t| t.overrides_lock())
     }
 }
 
@@ -366,6 +439,45 @@ pub struct ResidencyInput<'a> {
     pub user_pick: bool,
     /// Loaded model can answer casual chat (`local_ladder::fits_casual`).
     pub loaded_fits_casual: bool,
+    /// Newest user turn carries an image attachment.
+    pub vision_required: bool,
+    /// Conservative complex / multi-step / agentic signal (never length alone).
+    pub complex_task: bool,
+}
+
+/// Conservative complexity gate used by [`evaluate_residency`] and live routing.
+///
+/// True only for explicit multi-step / agentic work, several planned tools, a
+/// structural hard ask (Plan / Design / CodeMulti) above a difficulty floor, or
+/// a real weak-answer escalation. Greetings, short chat, and length alone never
+/// qualify.
+pub fn complex_task_signal(
+    agentic: bool,
+    planned_tools: u32,
+    kind: Option<AskKind>,
+    structural: bool,
+    difficulty: f64,
+    escalated: bool,
+) -> bool {
+    if agentic {
+        return true;
+    }
+    if planned_tools >= 3 {
+        return true;
+    }
+    if escalated {
+        return true;
+    }
+    if structural
+        && difficulty >= 0.55
+        && matches!(
+            kind,
+            Some(AskKind::Plan | AskKind::Design | AskKind::CodeMulti)
+        )
+    {
+        return true;
+    }
+    false
 }
 
 static RESIDENCY: Mutex<Option<BTreeMap<String, ResidencyState>>> = Mutex::new(None);
@@ -543,6 +655,52 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
         return decision;
     }
 
+    // Specialist: vision / complex override on the same turn (no 2-turn wait),
+    // even when the residency lane is still Casual.
+    if input.vision_required {
+        let target = if !proposed.is_empty() {
+            proposed.to_string()
+        } else {
+            prior
+                .as_ref()
+                .map(|p| p.model_id.clone())
+                .unwrap_or_default()
+        };
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::VisionRequired),
+            evidence: "vision_required",
+        };
+        commit_swap_specialist(input, prior.as_ref(), &target, input.lane, &decision, false);
+        return decision;
+    }
+    if input.complex_task {
+        let target = if !proposed.is_empty() {
+            proposed.to_string()
+        } else {
+            prior
+                .as_ref()
+                .map(|p| p.model_id.clone())
+                .unwrap_or_default()
+        };
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::ComplexTask),
+            evidence: "complex_task",
+        };
+        commit_swap_specialist(
+            input,
+            prior.as_ref(),
+            &target,
+            ResidencyLane::Reasoning,
+            &decision,
+            true,
+        );
+        return decision;
+    }
+
     let Some(prev) = prior else {
         // Cold start / first turn: adopt the proposed (or loaded casual) model.
         let target = if !proposed.is_empty() {
@@ -557,6 +715,8 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
             turns_on_model: 1,
             pending_shift: None,
             last_activity_ms: input.now_ms,
+            base_model: None,
+            calm_after_specialist: 0,
         };
         if !input.conversation_id.is_empty() && !target.is_empty() {
             store_residency(input.conversation_id, state);
@@ -568,6 +728,45 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
             evidence: "cold_start",
         };
     };
+
+    // Drop back to the light resident after a complex step-up completes.
+    if let Some(base) = prev.base_model.as_ref() {
+        if input.lane == ResidencyLane::Casual && !input.structural {
+            let calm = prev.calm_after_specialist.saturating_add(1);
+            if calm >= COMPLEX_DROP_BACK_TURNS {
+                let target = base.clone();
+                let decision = ResidencyDecision {
+                    target_model: target.clone(),
+                    keep_loaded: false,
+                    swap_trigger: Some(SwapTrigger::ComplexTask),
+                    evidence: EVIDENCE_COMPLEX_DROP_BACK,
+                };
+                commit_swap_drop_back(input, &prev, &target, &decision);
+                return decision;
+            }
+            let mut next = prev.clone();
+            if let Some(m) = input
+                .resident_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                next.model_id = m.to_string();
+            }
+            next.turn_index = next.turn_index.saturating_add(1);
+            next.turns_on_model = next.turns_on_model.saturating_add(1);
+            next.calm_after_specialist = calm;
+            next.pending_shift = None;
+            next.last_activity_ms = input.now_ms;
+            next.lane = ResidencyLane::Casual;
+            store_residency(input.conversation_id, next.clone());
+            return ResidencyDecision {
+                target_model: next.model_id,
+                keep_loaded: true,
+                swap_trigger: None,
+                evidence: "complex_calm",
+            };
+        }
+    }
 
     let same_lane = prev.lane == input.lane;
 
@@ -583,6 +782,9 @@ fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
         };
         next.pending_shift = None;
         next.last_activity_ms = input.now_ms;
+        if input.lane != ResidencyLane::Casual {
+            next.calm_after_specialist = 0;
+        }
         // A warm casual-capable model stays whatever stand-in loaded it.
         if input.loaded_fits_casual && input.lane == ResidencyLane::Casual {
             if let Some(m) = input
@@ -707,31 +909,182 @@ fn commit_swap(
         },
         pending_shift: None,
         last_activity_ms: input.now_ms,
+        base_model: prior.and_then(|p| p.base_model.clone()),
+        calm_after_specialist: 0,
     };
     store_residency(input.conversation_id, state);
+}
+
+/// Specialist step-up: optionally remember the light resident for drop-back.
+fn commit_swap_specialist(
+    input: ResidencyInput<'_>,
+    prior: Option<&ResidencyState>,
+    target: &str,
+    lane: ResidencyLane,
+    decision: &ResidencyDecision,
+    remember_base: bool,
+) {
+    if input.conversation_id.is_empty() {
+        return;
+    }
+    if let (Some(from), Some(trigger)) = (prior, decision.swap_trigger) {
+        if !from.model_id.is_empty() && from.model_id != target {
+            note_switch(&from.model_id, target, trigger.switch_reason());
+        }
+    }
+    let same = prior.is_some_and(|p| p.model_id == target);
+    let base_model = if remember_base {
+        prior
+            .and_then(|p| {
+                p.base_model
+                    .clone()
+                    .or_else(|| (!p.model_id.is_empty()).then(|| p.model_id.clone()))
+            })
+            .or_else(|| {
+                input
+                    .resident_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    } else {
+        prior.and_then(|p| p.base_model.clone())
+    };
+    let state = ResidencyState {
+        model_id: target.to_string(),
+        lane,
+        turn_index: prior.map(|p| p.turn_index.saturating_add(1)).unwrap_or(1),
+        turns_on_model: if same {
+            prior
+                .map(|p| p.turns_on_model.saturating_add(1))
+                .unwrap_or(1)
+        } else {
+            1
+        },
+        pending_shift: None,
+        last_activity_ms: input.now_ms,
+        base_model,
+        calm_after_specialist: 0,
+    };
+    store_residency(input.conversation_id, state);
+}
+
+fn commit_swap_drop_back(
+    input: ResidencyInput<'_>,
+    prior: &ResidencyState,
+    target: &str,
+    decision: &ResidencyDecision,
+) {
+    if input.conversation_id.is_empty() {
+        return;
+    }
+    if let Some(trigger) = decision.swap_trigger {
+        if !prior.model_id.is_empty() && prior.model_id != target {
+            note_switch(&prior.model_id, target, trigger.switch_reason());
+        }
+    }
+    let state = ResidencyState {
+        model_id: target.to_string(),
+        lane: ResidencyLane::Casual,
+        turn_index: prior.turn_index.saturating_add(1),
+        turns_on_model: 1,
+        pending_shift: None,
+        last_activity_ms: input.now_ms,
+        base_model: None,
+        calm_after_specialist: 0,
+    };
+    store_residency(input.conversation_id, state);
+}
+
+/// After Quiet Hours unloads a stepped-up specialist, restore the light
+/// resident so the next casual turn reloads the same base model — not another.
+pub fn quiet_hours_restore_base(conversation_id: &str, now_ms: u64) -> Option<String> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    let prev = residency(conversation_id)?;
+    let Some(base) = prev.base_model.clone() else {
+        return Some(prev.model_id);
+    };
+    let state = ResidencyState {
+        model_id: base.clone(),
+        lane: ResidencyLane::Casual,
+        turn_index: prev.turn_index,
+        turns_on_model: 1,
+        pending_shift: None,
+        last_activity_ms: now_ms,
+        base_model: None,
+        calm_after_specialist: 0,
+    };
+    store_residency(conversation_id, state);
+    Some(base)
+}
+
+/// Restore every conversation that had a complex step-up back to its light
+/// resident after a Quiet Hours idle unload.
+pub fn quiet_hours_restore_all_bases(now_ms: u64) {
+    let ids: Vec<String> = {
+        let g = residency_map();
+        g.as_ref()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, s)| s.base_model.is_some())
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for id in ids {
+        let _ = quiet_hours_restore_base(&id, now_ms);
+    }
 }
 
 thread_local! {
     static LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOCK_OVERRIDE: std::cell::Cell<Option<SwapTrigger>> =
         const { std::cell::Cell::new(None) };
+    static DROP_BACK_TARGET: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static LOCK_TARGET: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Arms the per-thread residency lock for the local serve path until dropped.
 pub struct ResidencyLockGuard {
     prev_lock: bool,
     prev_override: Option<SwapTrigger>,
+    prev_drop_back: Option<String>,
+    prev_target: Option<String>,
 }
 
 impl ResidencyLockGuard {
     /// Hold the sidecar on the resident model for this request thread.
     pub fn arm(decision: &ResidencyDecision) -> Self {
-        let prev_lock = LOCK.with(|c| c.replace(decision.locks_sidecar()));
-        let prev_override =
-            LOCK_OVERRIDE.with(|c| c.replace(decision.swap_trigger.filter(|t| t.overrides_lock())));
+        let (lock, ov, drop_back, target) = if decision.is_drop_back() {
+            (
+                true,
+                None,
+                Some(decision.target_model.clone()),
+                Some(decision.target_model.clone()),
+            )
+        } else {
+            (
+                decision.locks_sidecar(),
+                decision.swap_trigger.filter(|t| t.overrides_lock()),
+                None,
+                (decision.keep_loaded && !decision.target_model.is_empty())
+                    .then(|| decision.target_model.clone()),
+            )
+        };
+        let prev_lock = LOCK.with(|c| c.replace(lock));
+        let prev_override = LOCK_OVERRIDE.with(|c| c.replace(ov));
+        let prev_drop_back = DROP_BACK_TARGET.with(|c| c.replace(drop_back));
+        let prev_target = LOCK_TARGET.with(|c| c.replace(target));
         Self {
             prev_lock,
             prev_override,
+            prev_drop_back,
+            prev_target,
         }
     }
 
@@ -739,9 +1092,13 @@ impl ResidencyLockGuard {
     pub fn clear() -> Self {
         let prev_lock = LOCK.with(|c| c.replace(false));
         let prev_override = LOCK_OVERRIDE.with(|c| c.replace(None));
+        let prev_drop_back = DROP_BACK_TARGET.with(|c| c.replace(None));
+        let prev_target = LOCK_TARGET.with(|c| c.replace(None));
         Self {
             prev_lock,
             prev_override,
+            prev_drop_back,
+            prev_target,
         }
     }
 }
@@ -750,6 +1107,8 @@ impl Drop for ResidencyLockGuard {
     fn drop(&mut self) {
         LOCK.with(|c| c.set(self.prev_lock));
         LOCK_OVERRIDE.with(|c| c.set(self.prev_override));
+        DROP_BACK_TARGET.with(|c| c.replace(self.prev_drop_back.take()));
+        LOCK_TARGET.with(|c| c.replace(self.prev_target.take()));
     }
 }
 
@@ -761,6 +1120,29 @@ pub fn residency_locked() -> bool {
 /// Override that may break the lock this turn, when set.
 pub fn residency_lock_override() -> Option<SwapTrigger> {
     LOCK_OVERRIDE.with(std::cell::Cell::get)
+}
+
+/// Base model id to reload when this turn drops back from a complex step-up.
+pub fn residency_drop_back_target() -> Option<String> {
+    DROP_BACK_TARGET.with(|c| c.borrow().clone())
+}
+
+/// Resident model id held (or to reload after Quiet Hours unload) for this turn.
+pub fn residency_target() -> Option<String> {
+    LOCK_TARGET.with(|c| c.borrow().clone())
+}
+
+/// Planner action currently armed on this thread.
+pub fn residency_planner_action() -> ResidencyPlannerAction {
+    if let Some(base) = residency_drop_back_target() {
+        ResidencyPlannerAction::DropBack(base)
+    } else if let Some(trigger) = residency_lock_override() {
+        ResidencyPlannerAction::Override(trigger)
+    } else if residency_locked() {
+        ResidencyPlannerAction::Hold
+    } else {
+        ResidencyPlannerAction::Allow
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +1259,8 @@ mod tests {
             hardware_contention: false,
             user_pick: false,
             loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
         }
     }
 
@@ -956,7 +1340,9 @@ mod tests {
                 SwapTrigger::ContextOverflow => next.context_overflow = true,
                 SwapTrigger::HardwareContention => next.hardware_contention = true,
                 SwapTrigger::UserPick => next.user_pick = true,
-                SwapTrigger::TaskClassSustained => unreachable!(),
+                SwapTrigger::TaskClassSustained
+                | SwapTrigger::VisionRequired
+                | SwapTrigger::ComplexTask => unreachable!(),
             }
             let d = evaluate_residency(next);
             assert_eq!(d.swap_trigger, Some(trigger), "{evidence}");
@@ -1038,6 +1424,16 @@ mod tests {
                 "sticky:switch:user_pick",
                 "Switched because you picked a model or retried on Frontier.",
             ),
+            (
+                SwapTrigger::VisionRequired,
+                "sticky:switch:vision",
+                "Switched because this ask has a picture the previous model can't read.",
+            ),
+            (
+                SwapTrigger::ComplexTask,
+                "sticky:switch:complex",
+                "Switched because this ask needs a stronger model for multi-step work.",
+            ),
         ];
         for (trigger, sticky, plain) in cases {
             assert_eq!(trigger.sticky_code(), sticky, "{trigger:?}");
@@ -1051,5 +1447,104 @@ mod tests {
                 trigger.code()
             );
         }
+    }
+
+    #[test]
+    fn vision_required_swaps_on_first_turn_under_casual_residency() {
+        clear_all_residency();
+        let _ = evaluate_residency(base_input("res-vision"));
+        let mut next = base_input("res-vision");
+        next.now_ms = 2_000;
+        next.vision_required = true;
+        next.proposed_model = Some("vision-capable");
+        let d = evaluate_residency(next);
+        assert!(!d.keep_loaded);
+        assert_eq!(d.swap_trigger, Some(SwapTrigger::VisionRequired));
+        assert_eq!(d.evidence, "vision_required");
+        assert_eq!(d.target_model, "vision-capable");
+        assert!(SwapTrigger::VisionRequired.overrides_lock());
+    }
+
+    #[test]
+    fn complex_task_steps_up_then_drops_back_without_flapping() {
+        clear_all_residency();
+        let _ = evaluate_residency(base_input("res-complex"));
+        let mut up = base_input("res-complex");
+        up.now_ms = 2_000;
+        up.complex_task = true;
+        up.proposed_model = Some("strong-reasoner");
+        let d1 = evaluate_residency(up);
+        assert_eq!(d1.swap_trigger, Some(SwapTrigger::ComplexTask));
+        assert_eq!(d1.evidence, "complex_task");
+        assert_eq!(
+            residency("res-complex").and_then(|s| s.base_model),
+            Some("gemma-light".into())
+        );
+
+        // First calm casual turn: hold specialist, no drop yet.
+        let mut calm1 = base_input("res-complex");
+        calm1.now_ms = 3_000;
+        calm1.resident_model = Some("strong-reasoner");
+        calm1.proposed_model = Some("strong-reasoner");
+        let d2 = evaluate_residency(calm1);
+        assert!(d2.keep_loaded);
+        assert_eq!(d2.evidence, "complex_calm");
+        assert_eq!(d2.target_model, "strong-reasoner");
+
+        // Second calm turn: one drop-back to the light resident.
+        let mut calm2 = calm1;
+        calm2.now_ms = 4_000;
+        let d3 = evaluate_residency(calm2);
+        assert_eq!(d3.swap_trigger, Some(SwapTrigger::ComplexTask));
+        assert_eq!(d3.evidence, "complex_drop_back");
+        assert_eq!(d3.target_model, "gemma-light");
+        assert!(residency("res-complex")
+            .is_some_and(|s| s.base_model.is_none() && s.model_id == "gemma-light"));
+
+        // Further casual turns stay put (no flap).
+        let mut calm3 = base_input("res-complex");
+        calm3.now_ms = 5_000;
+        let d4 = evaluate_residency(calm3);
+        assert!(d4.keep_loaded);
+        assert_eq!(d4.target_model, "gemma-light");
+        assert!(d4.swap_trigger.is_none());
+    }
+
+    #[test]
+    fn long_casual_text_alone_never_marks_complex() {
+        assert!(!complex_task_signal(
+            false,
+            0,
+            Some(AskKind::Chat),
+            false,
+            0.3,
+            false
+        ));
+        assert!(!complex_task_signal(
+            false,
+            1,
+            Some(AskKind::Chat),
+            false,
+            0.9,
+            false
+        ));
+        assert!(complex_task_signal(true, 0, None, false, 0.0, false));
+        assert!(complex_task_signal(false, 3, None, false, 0.0, false));
+        assert!(complex_task_signal(
+            false,
+            0,
+            Some(AskKind::Plan),
+            true,
+            0.55,
+            false
+        ));
+        assert!(!complex_task_signal(
+            false,
+            0,
+            Some(AskKind::Plan),
+            false,
+            0.9,
+            false
+        ));
     }
 }

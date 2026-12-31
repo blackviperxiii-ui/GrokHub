@@ -2564,6 +2564,8 @@ mod residency_serve_tests {
             hardware_contention: false,
             user_pick: false,
             loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
         });
         let overflow = evaluate_residency(ResidencyInput {
             conversation_id: id,
@@ -2578,6 +2580,8 @@ mod residency_serve_tests {
             hardware_contention: false,
             user_pick: false,
             loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
         });
         assert_eq!(overflow.swap_trigger, Some(SwapTrigger::ContextOverflow));
         assert!(!overflow.keep_loaded);

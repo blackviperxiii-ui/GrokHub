@@ -974,6 +974,12 @@ export function initScript(theme = "ops-dark") {
           // Settings → Account (#2324). Default off; null here blew ui-shots
           // with "Cannot read properties of null (reading 'on')".
           return { on: false };
+        case "get_notification_status":
+          return { dnd: false, quiet: false, gaming: false };
+        case "get_channel_pairing_requests":
+          return [];
+        case "mark_channel_pairing_notified":
+          return null;
         case "get_settings":
           return { ...fix.settings, theme: fix.theme };
         case "get_profile":

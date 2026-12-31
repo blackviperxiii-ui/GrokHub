@@ -124,6 +124,52 @@ describe("ToastStack", () => {
     expect(screen.queryByText("board failed")).toBeNull();
   });
 
+  it("pairing toast text opens channels; Pair and Ignore do not also navigate", async () => {
+    const onAction = vi.fn();
+    const notices = pushNotice(NO_NOTICES, "info", "@user on Discord wants to message Nyx", 0, {
+      priority: "high",
+      action: { kind: "channelPair", label: "Pair", id: "req-9" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-9" },
+      ...TOAST,
+    });
+    render(<ToastStack notices={notices} onAction={onAction} />);
+    await userEvent.click(screen.getByText("@user on Discord wants to message Nyx"));
+    expect(onAction.mock.calls.map(([, action]) => action)).toEqual([{ kind: "channels", label: "Open" }]);
+    onAction.mockClear();
+    const again = pushNotice(NO_NOTICES, "info", "@user on Discord wants to message Nyx", 1, {
+      priority: "high",
+      action: { kind: "channelPair", label: "Pair", id: "req-9" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-9" },
+      ...TOAST,
+    });
+    render(<ToastStack notices={again} onAction={onAction} />);
+    await userEvent.click(screen.getByRole("button", { name: "Pair" }));
+    expect(onAction.mock.calls.map(([, action]) => action)).toEqual([
+      { kind: "channelPair", label: "Pair", id: "req-9" },
+    ]);
+  });
+
+  it("holds startup pairing notices while ready is false and suppresses them when hush arrives", () => {
+    const onAction = vi.fn();
+    const notices = pushNotice(NO_NOTICES, "info", "@alice on Telegram wants to message Nyx", 0, {
+      priority: "high",
+      category: "system",
+      dedupKey: "channel-pair:req-1",
+      action: { kind: "channelPair", label: "Pair", id: "req-1" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-1" },
+      ...TOAST,
+    });
+    const { rerender } = render(
+      <ToastStack notices={notices} onAction={onAction} ready={false} allowToast={() => true} />,
+    );
+    expect(screen.queryByText("@alice on Telegram wants to message Nyx")).toBeNull();
+
+    rerender(
+      <ToastStack notices={notices} onAction={onAction} ready={true} allowToast={() => false} />,
+    );
+    expect(screen.queryByText("@alice on Telegram wants to message Nyx")).toBeNull();
+  });
+
   it("runs Undo from the toast, dismisses it, and the action is spent", async () => {
     const onAction = vi.fn();
     let notices: Notices = pushToastOnly(NO_NOTICES, "info", "Tidied 3 cards.", 0, { action: undoAction, from: "Home" });

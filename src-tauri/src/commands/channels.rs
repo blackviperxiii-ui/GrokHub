@@ -77,6 +77,51 @@ pub(crate) async fn approve_channel_code(
         .await?
 }
 
+/// Live pending pairing requests with no pairing codes.
+#[tauri::command]
+pub(crate) async fn get_channel_pairing_requests(
+    state: State<'_, ShellState>,
+) -> Result<Vec<crate::channel_pairing::PairingRequest>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || Ok(crate::channel_pairing::pending_requests(&dir))).await?
+}
+
+/// Pair by the stable request id from a notification or inline Pair button.
+#[tauri::command]
+pub(crate) async fn approve_channel_pairing(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<channels::ChannelsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        channels::approve_pending(&dir, &nyx_agent::channels_net::os_keychain(), &id)
+    })
+    .await?
+}
+
+/// Ignore a pending pairing request by id.
+#[tauri::command]
+pub(crate) async fn ignore_channel_pairing(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<channels::ChannelsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        channels::ignore_pending(&dir, &nyx_agent::channels_net::os_keychain(), &id)
+    })
+    .await?
+}
+
+/// Mark request ids notified after the page raised their notices.
+#[tauri::command]
+pub(crate) async fn mark_channel_pairing_notified(
+    state: State<'_, ShellState>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    off_main(move || crate::channel_pairing::mark_notified(&dir, &ids)).await?
+}
+
 /// A signed webhook with a fresh secret, shown in this answer only.
 #[tauri::command]
 pub(crate) async fn add_channel_webhook(

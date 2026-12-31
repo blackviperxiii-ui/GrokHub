@@ -37,6 +37,14 @@ const FILTERS: readonly { id: NoticeFilter; label: string; empty: string }[] = [
   { id: "attention", label: "Needs attention", empty: "Nothing needs your attention." },
 ];
 
+/** Body click / Enter target for a pairing notice: open Phone and chat apps. */
+function bodyAction(notice: Notice): NoticeAction | undefined {
+  if (notice.action?.kind === "channelPair" || notice.secondary?.kind === "channelIgnore") {
+    return { kind: "channels", label: "Open" };
+  }
+  return undefined;
+}
+
 /** How often "5 min ago" is read again while the panel is open (ms). */
 const CLOCK_MS = 30_000;
 /** How much of a row must be inside the list to count as shown. */
@@ -297,7 +305,11 @@ function NoticePanel({
       if (!event.repeat) onDismiss(notice);
     } else if (event.key === "Enter") {
       take();
-      onRead(notice.id);
+      const open = bodyAction(notice);
+      if (open) {
+        onClose();
+        onAction(notice, open);
+      } else onRead(notice.id);
     } else if (isLetter(event.nativeEvent, "u")) {
       take();
       if (!event.repeat) toggleRead(notice);
@@ -380,7 +392,13 @@ function NoticePanel({
                   lastRow.current = n.id;
                   setFocusedId(n.id);
                 }}
-                onRead={() => onRead(n.id)}
+                onRead={() => {
+                  const open = bodyAction(n);
+                  if (open) {
+                    onClose();
+                    onAction(n, open);
+                  } else onRead(n.id);
+                }}
                 onToggleRead={() => toggleRead(n)}
                 onDismiss={() => onDismiss(n)}
                 onAction={(action) => {

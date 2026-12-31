@@ -110,6 +110,8 @@ pub enum DeepLink {
     Automations,
     Workboard,
     Pulse,
+    /// Connectors → Phone and chat apps.
+    Channels,
 }
 
 /// Delivery urgency tier for desktop notifications.
@@ -141,6 +143,8 @@ pub enum NotificationKind {
     PrintFailure,
     /// A print finished or another non-critical Print Lab status.
     PrintStatus,
+    /// Someone asked to pair on Telegram, Discord or Slack.
+    ChannelPairing,
 }
 
 /// Settings category for a notification kind. App updates are UI-only today
@@ -162,7 +166,8 @@ pub const fn notify_category(kind: NotificationKind) -> NotifyCategory {
     match kind {
         NotificationKind::PermissionAsk
         | NotificationKind::ReplyFinished
-        | NotificationKind::WorkboardBlocked => NotifyCategory::Replies,
+        | NotificationKind::WorkboardBlocked
+        | NotificationKind::ChannelPairing => NotifyCategory::Replies,
         NotificationKind::PrintFailure | NotificationKind::PrintStatus => NotifyCategory::PrintLab,
         NotificationKind::AutomationFinished => NotifyCategory::Automations,
         NotificationKind::GameLaunch | NotificationKind::ProactiveReminder => {
@@ -177,9 +182,9 @@ pub const fn tier(kind: NotificationKind) -> NotificationTier {
         NotificationKind::PermissionAsk | NotificationKind::PrintFailure => {
             NotificationTier::Critical
         }
-        NotificationKind::ReplyFinished | NotificationKind::WorkboardBlocked => {
-            NotificationTier::Urgent
-        }
+        NotificationKind::ReplyFinished
+        | NotificationKind::WorkboardBlocked
+        | NotificationKind::ChannelPairing => NotificationTier::Urgent,
         NotificationKind::AutomationFinished | NotificationKind::PrintStatus => {
             NotificationTier::Standard
         }
@@ -819,6 +824,23 @@ pub fn answered_in_window(
     if let Some(id) = state.notified.answer_window(conversation_id, call_id, send) {
         let _ = app.notification().remove_active(vec![id]);
     }
+}
+
+/// Someone asked to pair on a messaging channel. Urgent: DND, Quiet Hours and
+/// gaming suppress it. Never Critical — it must not break through hush.
+pub fn notify_channel_pairing(app: &AppHandle, title: &str, link: DeepLink) {
+    deliver(
+        app,
+        Note {
+            kind: NotificationKind::ChannelPairing,
+            conversation_id: None,
+            link,
+            title,
+            body: "Open Nyx to Pair or Ignore.",
+            ask: false,
+        },
+        || app.state::<ShellState>().notified.fresh_id(),
+    );
 }
 
 /// An automation run ended while the window was in the background: a Run
@@ -1757,6 +1779,7 @@ mod tests {
             (PrintFailure, NotificationTier::Critical),
             (ReplyFinished, NotificationTier::Urgent),
             (WorkboardBlocked, NotificationTier::Urgent),
+            (ChannelPairing, NotificationTier::Urgent),
             (AutomationFinished, NotificationTier::Standard),
             (PrintStatus, NotificationTier::Standard),
             (GameLaunch, NotificationTier::Quiet),
@@ -1792,6 +1815,36 @@ mod tests {
         os_toast: false,
         chime: false,
     };
+
+    #[test]
+    fn channel_pairing_is_urgent_and_hushed_by_dnd() {
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::ChannelPairing,
+                ..BASE
+            }),
+            SHOWN
+        );
+        for hush in [
+            DeliveryInput {
+                kind: NotificationKind::ChannelPairing,
+                dnd: true,
+                ..BASE
+            },
+            DeliveryInput {
+                kind: NotificationKind::ChannelPairing,
+                quiet: true,
+                ..BASE
+            },
+            DeliveryInput {
+                kind: NotificationKind::ChannelPairing,
+                gaming: true,
+                ..BASE
+            },
+        ] {
+            assert_eq!(decide_delivery(hush), NOTHING);
+        }
+    }
 
     #[test]
     fn deliver_gate_suppresses_when_focused_and_enforces_tier_rules() {
@@ -2136,6 +2189,10 @@ mod tests {
         assert_eq!(
             json(DeepLink::Pulse),
             serde_json::json!({ "kind": "pulse" })
+        );
+        assert_eq!(
+            json(DeepLink::Channels),
+            serde_json::json!({ "kind": "channels" })
         );
     }
 
