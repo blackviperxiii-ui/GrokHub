@@ -1,0 +1,1 @@
++- Auto routing: Chat decides local first, then free cloud, then paid on the live path (`live::decide` / `cost_aware::choose`). While a game or busy GPU blocks local, a small ask takes a free cloud model when one is connected. The unused `auto_route()` decision table is removed so there is only one router.
