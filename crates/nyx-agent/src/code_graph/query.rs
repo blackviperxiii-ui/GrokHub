@@ -68,6 +68,24 @@ struct Hit {
     end_line: i64,
     exported: bool,
     callers: i64,
+    bm25: Option<f64>,
+}
+
+/// FTS5 BM25 column weights for `(name, qualified, signature, path_tokens)`.
+/// Path carries a modest weight: above signature-only matches, below name/qualified.
+const FTS_CALLER_WEIGHT: f64 = 0.15;
+const FTS_EXPORTED_BONUS: f64 = 0.05;
+
+/// Lower is better (SQLite FTS5 `bm25()` returns negative scores).
+fn fts_rank(hit: &Hit) -> f64 {
+    let bm25 = hit.bm25.unwrap_or(0.0);
+    let caller_bonus = FTS_CALLER_WEIGHT * (hit.callers.max(0) as f64).ln_1p();
+    let exported_bonus = if hit.exported {
+        FTS_EXPORTED_BONUS
+    } else {
+        0.0
+    };
+    bm25 - caller_bonus - exported_bonus
 }
 
 pub fn render(
@@ -113,12 +131,21 @@ pub fn render(
         ));
         return Ok(clip(out, budget));
     }
-    hits.sort_by(|a, b| {
-        b.callers
+    hits.sort_by(|a, b| match (a.bm25, b.bm25) {
+        (Some(_), Some(_)) => fts_rank(a)
+            .total_cmp(&fts_rank(b))
+            .then(b.callers.cmp(&a.callers))
+            .then(b.exported.cmp(&a.exported))
+            .then(a.path.cmp(&b.path))
+            .then(a.start_line.cmp(&b.start_line)),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, None) => b
+            .callers
             .cmp(&a.callers)
             .then(b.exported.cmp(&a.exported))
             .then(a.path.cmp(&b.path))
-            .then(a.start_line.cmp(&b.start_line))
+            .then(a.start_line.cmp(&b.start_line)),
     });
 
     out.push_str("Matches:\n");
@@ -249,7 +276,9 @@ fn lookup_exact(conn: &Connection, q: &str) -> Result<Vec<Hit>, String> {
              ORDER BY caller_count DESC, s.exported DESC, f.path, s.start_line",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([q], row_hit).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([q], row_hit_exact)
+        .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
@@ -257,21 +286,31 @@ fn query_fts(conn: &Connection, match_q: &str) -> Result<Vec<Hit>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT s.id, f.path, s.kind, s.name, s.qualified, s.signature, s.start_line, s.end_line, s.exported,
-                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls') AS caller_count
+                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls') AS caller_count,
+                    bm25(symbols_fts, 4.0, 2.0, 0.5, 1.0) AS rank_score
              FROM symbols_fts
              JOIN symbols s ON s.id = symbols_fts.rowid
              JOIN files f ON f.id = s.file_id
              WHERE symbols_fts MATCH ?1
-             ORDER BY caller_count DESC, s.exported DESC, bm25(symbols_fts), f.path, s.start_line",
+             ORDER BY rank_score, caller_count DESC, s.exported DESC, f.path, s.start_line",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([match_q], row_hit)
+        .query_map([match_q], row_hit_fts)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-fn row_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+fn row_hit_exact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    row_hit_with_bm25(r, None)
+}
+
+fn row_hit_fts(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    let score: f64 = r.get(10)?;
+    row_hit_with_bm25(r, Some(score))
+}
+
+fn row_hit_with_bm25(r: &rusqlite::Row<'_>, bm25: Option<f64>) -> rusqlite::Result<Hit> {
     Ok(Hit {
         id: r.get(0)?,
         path: r.get(1)?,
@@ -283,6 +322,7 @@ fn row_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
         end_line: r.get(7)?,
         exported: r.get::<_, i64>(8)? != 0,
         callers: r.get(9)?,
+        bm25,
     })
 }
 
