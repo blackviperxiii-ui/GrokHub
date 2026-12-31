@@ -275,18 +275,12 @@ pub(crate) async fn chat_tab_pin(state: State<'_, ShellState>, id: String) -> Re
 /// Opt a regular chat out of (or back into) mesh and manual `/sync`. Desktop only.
 #[tauri::command]
 pub(crate) async fn chat_tab_set_sync(
-    app: AppHandle,
     state: State<'_, ShellState>,
     id: String,
     sync_disabled: bool,
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
-    let tab = off_main(move || chat_tabs::set_tab_sync(&dir, &id, sync_disabled)).await??;
-    #[cfg(desktop)]
-    if let Some(share) = app.try_state::<std::sync::Arc<crate::hub_share::HubShare>>() {
-        let _ = share.prune_excluded_threads();
-    }
-    Ok(tab)
+    off_main(move || chat_tabs::set_tab_sync(&dir, &id, sync_disabled)).await?
 }
 
 #[tauri::command]

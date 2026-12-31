@@ -231,6 +231,26 @@ impl AmrStore {
         self
     }
 
+    /// Seal `plain` with the store's sealer when configured (returns `(ciphertext, true)`),
+    /// otherwise returns `(plain, false)` for test stores without a sealer.
+    pub fn seal_optional(&self, aad: &str, plain: &str) -> Result<(String, bool), AmrError> {
+        match &self.sealer {
+            Some(sealer) => Ok((sealer.seal(aad, plain).map_err(AmrError::Paused)?, true)),
+            None => Ok((plain.to_string(), false)),
+        }
+    }
+
+    /// Open a value produced by [`Self::seal_optional`].
+    pub fn open_optional(&self, aad: &str, stored: &str, sealed: bool) -> Result<String, AmrError> {
+        if !sealed {
+            return Ok(stored.to_string());
+        }
+        let Some(sealer) = &self.sealer else {
+            return Err(AmrError::Paused("private memory sealer unavailable".into()));
+        };
+        sealer.open(aad, stored).map_err(AmrError::Paused)
+    }
+
     /// The store's directory, `{config}/amr`.
     pub fn root(&self) -> &Path {
         &self.root

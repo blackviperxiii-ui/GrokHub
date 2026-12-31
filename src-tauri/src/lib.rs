@@ -3292,7 +3292,20 @@ fn hub_slash(
         .filter(|_| !remote)
         .and_then(|app| app.try_state::<Arc<hub_share::HubShare>>())
         .ok_or_else(|| "That works on your computer.".to_string())?;
-    hub_send::check(config_dir, &share, send)
+    match send {
+        slash::HubSend::Sync => {
+            let local_id = share.fleet().0;
+            let snap = hub_join::sync_all_now(config_dir, &local_id)?;
+            let peers = snap.peers.len();
+            let text = match peers {
+                0 => "Open Devices to pair another computer, then sync.".to_string(),
+                1 => "Encrypted sync finished with your paired computer.".to_string(),
+                n => format!("Encrypted sync finished with your {n} paired computers."),
+            };
+            Ok(slash::Effect::Notice { text })
+        }
+        slash::HubSend::Inhabit { .. } => hub_send::check(config_dir, &share, send),
+    }
 }
 
 #[cfg(not(desktop))]
@@ -5592,6 +5605,11 @@ pub fn run() {
                     &shell_update::version(),
                 ));
                 app.manage(Arc::new(hub_share::HubShare::open(&config, door)));
+                let _ = hub_send::retire_legacy_sync_grants(&config);
+                let docs_handle = app.handle().clone();
+                nyx_agent::set_memory_docs_change_hook(Arc::new(move || {
+                    let _ = docs_handle.emit("memory-docs-changed", ());
+                }));
                 fleet_service::start_shell_lease(config.clone());
                 let share_for_resume = Arc::clone(&app.state::<Arc<hub_share::HubShare>>());
                 std::thread::spawn(move || {
@@ -6396,6 +6414,7 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
             #[cfg(desktop)]
+            fleet_service::retry_snapshot_cleanup,
             fleet_service::get_sync_personal_locations,
             #[cfg(desktop)]
             fleet_service::set_sync_personal_locations,
@@ -6409,12 +6428,6 @@ pub fn run() {
             commands::fleet::get_fleet_rows,
             #[cfg(desktop)]
             commands::fleet::set_fleet_row,
-            #[cfg(desktop)]
-            commands::fleet::get_hub_send_grant,
-            #[cfg(desktop)]
-            commands::fleet::allow_hub_send_every_time,
-            #[cfg(desktop)]
-            commands::fleet::ask_hub_send_each_time,
             #[cfg(desktop)]
             commands::fleet::get_sync_status,
             #[cfg(desktop)]
@@ -6731,6 +6744,7 @@ pub fn run() {
             print_lab::camera::print_lab_camera_save_snapshot,
             clipboard::copy_clipboard_image,
             print_lab::vision::print_lab_vision_models,
+            print_lab::vision::print_lab_vision_probe,
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,

@@ -310,6 +310,10 @@ struct PeerSyncMeta {
     /// True while a staged snapshot sync from cursor 0 is still paging.
     #[serde(default)]
     snapshot_in_progress: bool,
+    /// True once a SOUL.md/USER.md baseline has been pushed to a peer that
+    /// advertised `memory_docs`.
+    #[serde(default)]
+    memory_docs_baseline_sent: bool,
 }
 
 fn sync_cursors_path(config_dir: &Path) -> PathBuf {
@@ -1765,6 +1769,7 @@ fn sync_peer_at_endpoint(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1781,6 +1786,7 @@ fn sync_peer_at_endpoint(
         pushed_items_log_id: meta.local_pushed_items_log_id.clone(),
         legacy_peer: meta.legacy_peer,
         snapshot_in_progress: meta.snapshot_in_progress,
+        memory_docs_baseline_sent: meta.memory_docs_baseline_sent,
     };
     let replay_active = meta.replay_in_progress;
     // Collection capability negotiation: when a peer has an entry in
@@ -1796,6 +1802,7 @@ fn sync_peer_at_endpoint(
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
     let mut chats_touched = false;
+    let mut memory_docs_touched = false;
     {
         let mut s = sends();
         s.phases.insert(record.hub_id.clone(), "syncing".into());
@@ -1812,6 +1819,9 @@ fn sync_peer_at_endpoint(
                 || report.skills_archived > 0
                 || !report.quarantined_skills.is_empty();
             chats_touched |= report.chats_applied > 0 || report.chats_deleted > 0;
+            memory_docs_touched |= report.memory_docs_applied > 0
+                || report.memory_docs_deleted > 0
+                || report.memory_docs_conflicts > 0;
             for name in &report.quarantined_skills {
                 if !quarantined.contains(name) {
                     quarantined.push(name.clone());
@@ -1828,6 +1838,7 @@ fn sync_peer_at_endpoint(
                 m.local_pushed_items_log_id = c.pushed_items_log_id.clone();
                 m.legacy_peer = c.legacy_peer;
                 m.snapshot_in_progress = c.snapshot_in_progress;
+                m.memory_docs_baseline_sent = c.memory_docs_baseline_sent;
                 m.quarantined_skills = quarantined.clone();
                 if m.local_device_id.is_empty() {
                     m.local_device_id = device_id.clone();
@@ -1850,6 +1861,9 @@ fn sync_peer_at_endpoint(
     }
     if chats_touched {
         nyx_agent::notify_history_changed();
+    }
+    if memory_docs_touched {
+        nyx_agent::notify_memory_docs_changed();
     }
     quarantined
         .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
@@ -4484,4 +4498,129 @@ mod tests {
         assert!(entry.snapshot_in_progress);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn sync_all_now_pulls_memory_docs_over_e2ee_mesh() {
+        let base = temp("sync-cmd-e2ee");
+        let hub_cfg = base.join("hub");
+        let peer_cfg = base.join("peer");
+        std::fs::create_dir_all(hub_cfg.join("memory")).unwrap();
+        std::fs::create_dir_all(peer_cfg.join("memory")).unwrap();
+        std::fs::write(hub_cfg.join("memory/SOUL.md"), "Hub soul via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/USER.md"), "Hub user via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/MEMORY.md"), "Local-only memory.").unwrap();
+        let hub_store = open_local_sync_store(&hub_cfg).unwrap();
+        let _peer_store = open_local_sync_store(&peer_cfg).unwrap();
+        hub_store
+            .remember(&nyx_core::amr::NodeDraft {
+                id: "sync-cmd-fact".into(),
+                node_type: nyx_core::amr::NodeType::Fact,
+                created: "2026-12-20T00:00:00Z".into(),
+                updated: "2026-12-20T00:00:00Z".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec!["mesh".into()],
+                body: "Synced via /sync command.".into(),
+                sensitivity: nyx_core::amr::Sensitivity::Plain,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+
+        let hub_keys = Arc::new(HubKeyStore::default());
+        let mut st = HubState::empty();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let hub_id = st.device_id.clone();
+        let state = Arc::new(Mutex::new(st));
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync(
+            state,
+            0,
+            None,
+            cert,
+            hub_keys,
+            Some(hub_store),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        join(
+            &peer_cfg,
+            &addr,
+            &code,
+            ("d-peer-cmd", "PeerCmd"),
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+
+        let snap = sync_all_now(&peer_cfg, "d-peer-cmd").unwrap();
+        assert_eq!(snap.peers.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/SOUL.md")).unwrap(),
+            "Hub soul via /sync."
+        );
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/USER.md")).unwrap(),
+            "Hub user via /sync."
+        );
+        assert!(!peer_cfg.join("memory/MEMORY.md").exists());
+        assert!(load_sync_cursors(&peer_cfg).contains_key(&hub_id));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_all_now_skips_paused_and_survives_empty_fleet() {
+        let dir = temp("sync-cmd-offline");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let none = sync_all_now(&dir, "d-me").unwrap();
+        assert!(none.peers.is_empty());
+
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-offline".into(),
+                hub_name: "Away".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19999".into(),
+                lan_addresses: vec!["127.0.0.1:19999".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                os: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-paused".into(),
+                hub_name: "Paused".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19998".into(),
+                lan_addresses: vec!["127.0.0.1:19998".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                os: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        nyx_core::sync_settings::set_peer_paused(&dir, "d-paused", true).unwrap();
+
+        let snap = sync_all_now(&dir, "d-me").unwrap();
+        assert_eq!(snap.peers.len(), 2);
+        let paused = snap
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "d-paused")
+            .expect("paused peer");
+        assert!(paused.paused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

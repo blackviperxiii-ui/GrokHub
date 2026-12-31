@@ -12,8 +12,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-use crate::hub_sync::HubMemoryFile;
-
 use super::schema::{Category, EdgeRel, Node, NodeDraft, NodeType, Sensitivity};
 use super::store::AmrStore;
 use super::write::line_id;
@@ -1383,29 +1381,22 @@ pub fn undo_forget_node(store: &AmrStore, id: &str) -> Result<(), AmrError> {
     Ok(())
 }
 
-/// Drop every line that repeats a forgotten node from the memory files that
-/// go into a hub snapshot. Bullets and case don't matter.
-pub fn strip_forgotten(store: &AmrStore, files: Vec<HubMemoryFile>) -> Vec<HubMemoryFile> {
+/// Drop every line that repeats a forgotten node from a memory document body.
+/// Bullets and case don't matter.
+pub fn strip_forgotten(store: &AmrStore, content: &str) -> String {
     let forgotten = forgotten_lines(store);
     if forgotten.is_empty() {
-        return files;
+        return content.to_string();
     }
-    files
-        .into_iter()
-        .map(|mut file| {
-            let kept: Vec<&str> = file
-                .content
-                .lines()
-                .filter(|l| !forgotten.contains(&norm_line(l)))
-                .collect();
-            let mut content = kept.join("\n");
-            if file.content.ends_with('\n') && !content.is_empty() {
-                content.push('\n');
-            }
-            file.content = content;
-            file
-        })
-        .collect()
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|l| !forgotten.contains(&norm_line(l)))
+        .collect();
+    let mut out = kept.join("\n");
+    if content.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// Lines of forgotten nodes that no live node still holds: a dream merge

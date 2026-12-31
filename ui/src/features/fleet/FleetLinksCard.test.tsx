@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  retrySnapshotCleanup: vi.fn<() => Promise<FleetServiceView>>(),
   onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
   getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
   setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
@@ -44,6 +45,7 @@ describe("FleetLinksCard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.retrySnapshotCleanup.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
     api.getSyncPersonalLocations.mockResolvedValue(false);
     api.setSyncPersonalLocations.mockImplementation(async (on) => on);
     syncApi.setFleetPeerPaused.mockResolvedValue(undefined);
@@ -306,6 +308,33 @@ describe("FleetLinksCard", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(45);
     expect(screen.getByText("Peer 44")).toBeInTheDocument();
+  });
+
+  it("shows nothing extra when cleanup succeeded and retries inline when cleanup failed", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getFleetService.mockResolvedValueOnce({ serviceInstalled: false, closeToTray: true });
+    const first = render(<FleetLinksCard />);
+    expect(await screen.findByLabelText("Fleet background service")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    first.unmount();
+
+    api.getFleetService.mockResolvedValueOnce({
+      serviceInstalled: false,
+      closeToTray: true,
+      snapshotCleanupError: "Could not remove legacy hub snapshot data.",
+    });
+    api.retrySnapshotCleanup.mockResolvedValueOnce({
+      serviceInstalled: false,
+      closeToTray: true,
+      snapshotCleanupError: null,
+    });
+    render(<FleetLinksCard />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not remove legacy hub snapshot data.");
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(api.retrySnapshotCleanup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("toggles saved personal location sync with Yes and No", async () => {

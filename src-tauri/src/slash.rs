@@ -398,7 +398,7 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         desktop_only: true,
         ..row(
             "/sync",
-            "Share chats and memory with paired computers",
+            "Sync with paired devices over encrypted mesh",
             "/sync",
         )
     },
@@ -2111,7 +2111,7 @@ mod tests {
                 "{cmd}"
             );
         }
-        assert!(help().contains("/sync — Share chats and memory with paired computers"));
+        assert!(help().contains("/sync — Sync with paired devices over encrypted mesh"));
         assert!(help().contains("/inhabit — Hand your soul, skills and goal to a paired computer"));
         assert_eq!(
             apply(Action::Hub(HubSend::Sync), std::path::Path::new(".")),

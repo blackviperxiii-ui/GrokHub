@@ -17,7 +17,9 @@ use nyx_core::fleet_reconnect::{
 use nyx_core::fleet_sync_crypto::{SyncChunkAad, SyncEnvelope, SyncRootKey};
 use nyx_core::hub_sync::{BlobChunk, AMR_DELTA_CHUNK_ID};
 use nyx_core::mesh_chat::{blob_chunk_id, open_sealed_blob_chunk, seal_blob_chunk};
-use nyx_core::mesh_sync::{MeshError, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage};
+use nyx_core::mesh_sync::{
+    MeshError, PeerCapabilities, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage,
+};
 use nyx_core::state::Peer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -150,6 +152,9 @@ pub struct HttpPeerLink<'a> {
     /// Caps the peer advertised on the last pull. Push withholds opt-in data
     /// until the peer has named them.
     pub peer_caps: std::sync::Mutex<nyx_core::hub_sync::SyncCaps>,
+    /// Capability tokens (e.g. memory_docs) advertised by the peer.
+    pub peer_capabilities: nyx_core::mesh_sync::PeerCapabilities,
+
 }
 
 fn read_capped(resp: nyx_core::http::Response) -> Result<(u16, Option<String>, String), String> {
@@ -175,6 +180,18 @@ fn refusal(status: u16, raw: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| format!("The other computer answered {status}."))
+}
+
+fn parse_capabilities(body: &Value) -> PeerCapabilities {
+    let Some(arr) = body.get("capabilities").and_then(Value::as_array) else {
+        return PeerCapabilities::default();
+    };
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    PeerCapabilities::from_list(&list)
 }
 
 impl HttpPeerLink<'_> {
@@ -277,6 +294,10 @@ impl PeerLink for HttpPeerLink<'_> {
             .clone()
     }
 
+    fn peer_capabilities(&self) -> nyx_core::mesh_sync::PeerCapabilities {
+        self.peer_capabilities
+    }
+
     fn pull(
         &mut self,
         since: SyncCursor,
@@ -315,6 +336,13 @@ impl PeerLink for HttpPeerLink<'_> {
         {
             url.push_str(&format!("&itemsLogId={}", url_encode_query(id)));
         }
+        {
+            let caps_csv = nyx_core::mesh_sync::PeerCapabilities::local().to_csv();
+            if !caps_csv.is_empty() {
+                url.push_str(&format!("&caps={}", url_encode_query(&caps_csv)));
+            }
+        }
+
         let resp = self
             .request(self.agent.get(&url))
             .call()
@@ -335,6 +363,8 @@ impl PeerLink for HttpPeerLink<'_> {
         }
         let body: Value = serde_json::from_str(&raw)
             .map_err(|_| MeshError::Failed("Malformed sync reply from peer.".into()))?;
+        let caps = parse_capabilities(&body);
+        self.peer_capabilities.memory_docs |= caps.memory_docs;
         let min_epoch = self.min_epoch.max(1);
         let claimed = body["syncEpoch"].as_u64();
         if let Some(epoch) = claimed
@@ -408,8 +438,13 @@ impl PeerLink for HttpPeerLink<'_> {
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
-        let missing_blobs = serde_json::from_str::<Value>(&raw)
-            .ok()
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        if let Some(ref v) = parsed {
+            let caps = parse_capabilities(v);
+            self.peer_capabilities.memory_docs |= caps.memory_docs;
+        }
+        let missing_blobs = parsed
+            .as_ref()
             .and_then(|v| {
                 v.get("missingBlobs").and_then(Value::as_array).map(|arr| {
                     arr.iter()
