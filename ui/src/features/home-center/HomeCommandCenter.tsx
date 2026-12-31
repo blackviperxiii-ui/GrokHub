@@ -133,6 +133,10 @@ function visibleAttentionActions(item: AttentionItem, hasLink: boolean): ItemAct
   if (item.source === "open_loop") {
     return usable.slice(0, 4);
   }
+  // Agent Inbox keeps Open chat beside Resume / Dismiss (not title-only).
+  if (item.source === "agent_inbox") {
+    return usable.slice(0, 3);
+  }
   const nonNav = usable.filter((a) => !isNavAction(a) || isConfirmAction(a));
   const list = nonNav.length > 0 ? nonNav : usable;
   return list.slice(0, 3);
@@ -472,7 +476,9 @@ export function HomeCommandCenter({
             ? "Denied"
             : action.kind === "cancel"
               ? "Cancelled"
-              : "Dismissed";
+              : action.kind === "resume"
+                ? "Resumed"
+                : "Dismissed";
       scheduleReversible(
         `${verb}: ${item.title}`,
         () => commitLowRiskAttentionAction(item, action),

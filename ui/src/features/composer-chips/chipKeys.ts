@@ -14,8 +14,15 @@ export type ChipTap = {
 };
 
 /** The row's key for Alt+1, Alt+2 and Alt+3; layouts that type a symbol
- * with Alt still report the digit key. */
-export function chipSlotOf(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; code: string }): number | null {
+ * with Alt still report the digit key. Shift is allowed: Alt alone sends,
+ * Alt+Shift inserts (see `useSlotKeys`). Ctrl/Meta (incl. AltGr) still no-ops. */
+export function chipSlotOf(event: {
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  code: string;
+  shiftKey?: boolean;
+}): number | null {
   if (!event.altKey || event.ctrlKey || event.metaKey) return null;
   const m = /^Digit([1-9])$/.exec(event.code);
   if (!m) return null;

@@ -35,7 +35,10 @@ export function ChipItem({
 }) {
   const hide = chip.hideable === false ? undefined : onHide;
   const why = chip.title ?? chip.label;
-  const tip = slot !== null && slot < CHIP_ROW_MAX ? `${why}  (Alt+${slot + 1})` : why;
+  const tip =
+    slot !== null && slot < CHIP_ROW_MAX
+      ? `${why}  (Alt+${slot + 1} · Shift+Click to edit)`
+      : `${why}  (Shift+Click to edit)`;
   return (
     <span
       className="quick-chip-item"

@@ -748,6 +748,23 @@ fn group(run: &StoredRun) -> (u8, &'static str) {
     }
 }
 
+fn to_inbox_run(run: StoredRun) -> InboxRun {
+    InboxRun {
+        id: run.id,
+        group: group(&run).1,
+        title: run.title,
+        conversation_id: run.conversation_id,
+        status: run.status,
+        result: run.result,
+        progress: run.checkpoint.entries,
+        delivered: run.delivery == Delivery::Delivered,
+        chat_deleted: run.delivery == Delivery::ChatDeleted,
+        reviewed: run.reviewed,
+        resumes: run.resumes,
+        updated_at: run.updated_at,
+    }
+}
+
 pub(crate) fn inbox(config: &Path) -> Result<Vec<InboxRun>, String> {
     let Some(store) = existing(config)? else {
         return Ok(Vec::new());
@@ -761,23 +778,38 @@ pub(crate) fn inbox(config: &Path) -> Result<Vec<InboxRun>, String> {
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| b.id.cmp(&a.id))
     });
-    Ok(list
+    Ok(list.into_iter().map(to_inbox_run).collect())
+}
+
+/// Paused and failed unreviewed runs for Home Needs attention. Read-only: does
+/// not deliver results or create the store when it is missing.
+pub(crate) fn home_attention_runs(config: &Path) -> Vec<InboxRun> {
+    let Ok(Some(store)) = existing(config) else {
+        return Vec::new();
+    };
+    let Ok(list) = store.list() else {
+        return Vec::new();
+    };
+    let mut out: Vec<InboxRun> = list
         .into_iter()
-        .map(|run| InboxRun {
-            id: run.id,
-            group: group(&run).1,
-            title: run.title,
-            conversation_id: run.conversation_id,
-            status: run.status,
-            result: run.result,
-            progress: run.checkpoint.entries,
-            delivered: run.delivery == Delivery::Delivered,
-            chat_deleted: run.delivery == Delivery::ChatDeleted,
-            reviewed: run.reviewed,
-            resumes: run.resumes,
-            updated_at: run.updated_at,
+        .filter(|r| {
+            !r.reviewed && matches!(r.status, Status::Paused | Status::Failed)
         })
-        .collect())
+        .map(to_inbox_run)
+        .collect();
+    out.sort_by(|a, b| {
+        // Paused (waiting) before failed, then newest first.
+        let rank = |s: Status| match s {
+            Status::Paused => 0u8,
+            Status::Failed => 1,
+            _ => 2,
+        };
+        rank(a.status)
+            .cmp(&rank(b.status))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    out
 }
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
@@ -829,8 +861,10 @@ pub(crate) fn act(config: &Path, id: u64, action: Action) -> Result<(), String> 
         }
         Action::Review => store
             .update(id, |r| {
-                if !r.status.finished() {
-                    return Err("This background task has not ended.".into());
+                // Finished tasks and paused ones (waiting on you) can be cleared
+                // from Needs attention / the inbox without removing the row.
+                if r.status.active() {
+                    return Err("This background task is still running.".into());
                 }
                 r.reviewed = true;
                 Ok(())

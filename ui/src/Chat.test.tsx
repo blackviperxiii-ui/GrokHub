@@ -525,6 +525,20 @@ describe("Chat", () => {
     expect(document.querySelector(".composer-ghost-sug")).toBeNull();
   });
 
+  it("Tab inserts the top follow-up chip as ghost text when the composer is empty", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    await screen.findByRole("button", { name: "Explain it" });
+    await waitFor(() =>
+      expect(document.querySelector(".composer-ghost-sug")?.textContent).toBe("Explain it"),
+    );
+    fireEvent.keyDown(box, { key: "Tab" });
+    expect(box).toHaveValue("Explain the error.");
+    expect(api.chipOutcome).toHaveBeenCalledWith("composer", "pred-1", true);
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
   it("lights the composer while a reply runs only with Composer glow on", async () => {
     const form = () => document.querySelector("form.composer")!;
     let finish = holdTurn();
@@ -2147,7 +2161,10 @@ describe("Chat", () => {
       "Explain it",
       "Fourth",
     ]);
-    expect(taps()[0]).toHaveAttribute("title", "Why this? Suggested in the reply  (Alt+1)");
+    expect(taps()[0]).toHaveAttribute(
+      "title",
+      "Why this? Suggested in the reply  (Alt+1 · Shift+Click to edit)",
+    );
     finish = holdTurn();
     await userEvent.click(within(row).getByRole("button", { name: "Fix the cause" }));
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "reply-0", true);
