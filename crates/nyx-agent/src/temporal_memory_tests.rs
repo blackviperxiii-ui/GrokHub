@@ -531,7 +531,16 @@ fn tier_a_rejected_even_explicit_and_tier_b_tagged_private_and_excluded_from_amb
         )
         .unwrap();
     assert!(due_followups(dir, now).is_empty());
-    let recalled = injection("therapy");
+    // Ordinary keyword match must not inject private:sensitive into the prompt.
+    let ambient = injection("therapy tips for focus today");
+    assert!(
+        ambient
+            .iter()
+            .all(|line| !line.to_lowercase().contains("therapy")),
+        "{ambient:?}"
+    );
+    // Explicit recall ask may surface the private memory.
+    let recalled = injection("What do you remember about my therapy schedule?");
     assert!(
         recalled.iter().any(|line| line.contains("therapy")),
         "{recalled:?}"

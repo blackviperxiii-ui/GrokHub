@@ -1046,8 +1046,20 @@ fn amr_injection_lines(user_text: &str) -> Vec<String> {
             only_cap: SEMANTIC_ONLY_CAP,
         }),
     };
+    let allow_private = nyx_core::text_quality::explicit_private_recall_ask(user_text);
     let mut out: Vec<String> = Vec::new();
     for hit in store.recall_hybrid(&words, &opts) {
+        let private = store
+            .live_node(&hit.id)
+            .as_ref()
+            .map(nyx_core::amr::node_is_private_sensitive)
+            .unwrap_or_else(|| {
+                nyx_core::text_quality::classify_sensitivity(&hit.line)
+                    == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            });
+        if private && !allow_private {
+            continue;
+        }
         if !out.contains(&hit.line) {
             out.push(hit.line);
         }
@@ -3791,6 +3803,72 @@ mod tests {
                 "Kestrel duo partner ranked".to_string(),
                 "ranked mode off".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn amr_injection_keeps_private_sensitive_out_unless_explicit_recall() {
+        use nyx_core::amr::{remember_line, LineWrite, NodeDraft, NodeType, PRIVATE_SENSITIVE_TAG};
+        let (cfg, ws, _guard) = temp_pair("amr-private");
+        fs::write(cfg.join("app.json"), r#"{"memory_backend":"amr"}"#).unwrap();
+        let store = amr_store();
+        store.init().unwrap();
+        remember_line(
+            &store,
+            &LineWrite {
+                text: "Uses K2 Plus calibration for PLA",
+                source: "user",
+                tags: Vec::new(),
+                confidence: 0.9,
+                revive: false,
+            },
+            1,
+        )
+        .unwrap();
+        store
+            .remember(&NodeDraft {
+                id: "private-therapy".into(),
+                node_type: NodeType::Fact,
+                body: "Attends therapy on Tuesdays\n".into(),
+                source: "user".into(),
+                tags: vec![PRIVATE_SENSITIVE_TAG.into()],
+                confidence: 0.95,
+                ..NodeDraft::default()
+            })
+            .unwrap();
+        // Legacy untagged Tier B is classified on read.
+        remember_line(
+            &store,
+            &LineWrite {
+                text: "Takes insulin for diabetes daily",
+                source: "user",
+                tags: Vec::new(),
+                confidence: 0.9,
+                revive: false,
+            },
+            2,
+        )
+        .unwrap();
+
+        let ordinary = amr_injection_lines("therapy and insulin tips");
+        assert!(
+            ordinary
+                .iter()
+                .all(|line| !line.to_lowercase().contains("therapy")
+                    && !line.to_lowercase().contains("insulin")),
+            "{ordinary:?}"
+        );
+        let pack = first_turn_injection(&ws, "what's the weather and my printer setup")
+            .unwrap_or_default();
+        assert!(
+            !pack.to_lowercase().contains("therapy") && !pack.to_lowercase().contains("insulin"),
+            "{pack}"
+        );
+
+        let recalled = amr_injection_lines("What do you remember about my therapy schedule?");
+        assert!(
+            recalled.iter().any(|line| line.contains("therapy")),
+            "{recalled:?}"
         );
     }
 
