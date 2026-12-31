@@ -50,6 +50,13 @@ import {
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
+import {
+  VirtualList,
+  shouldVirtualize,
+  usePageShellScroll,
+  type FlatRow,
+  type VirtualListHandle,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { reducedMotion } from "./rubberBand";
 import { Shortcuts } from "./Shortcuts";
@@ -245,7 +252,65 @@ function Instructions({
 
 /** Watch feed rows and send a quiet dwell after 8 s at ≥60% visible.
  * Nothing while the document is hidden, and nothing without IntersectionObserver. */
-function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: string, enabled: boolean) {
+type PulseVirtualCell =
+  | { kind: "marker"; marker: PulseDayMarker }
+  | { kind: "post"; post: PulsePost; feedIndex: number };
+
+function buildPulseFeedRows(
+  visibleFeed: readonly PulsePost[],
+  markers: readonly PulseDayMarker[],
+  total: number,
+  more: boolean,
+): FlatRow<PulseVirtualCell>[] {
+  const rows: FlatRow<PulseVirtualCell>[] = [];
+  for (let i = 0; i < visibleFeed.length; i++) {
+    for (const marker of markers) {
+      if (marker.at === i) {
+        rows.push({
+          type: "item",
+          key: `pulse-marker-${marker.kind}-${marker.at}${
+            marker.kind === "heading" ? `-${marker.key}` : ""
+          }`,
+          item: { kind: "marker", marker },
+          itemIndex: rows.length,
+          setSize: visibleFeed.length,
+          posInSet: rows.length + 1,
+        });
+      }
+    }
+    const post = visibleFeed[i]!;
+    rows.push({
+      type: "item",
+      key: post.id,
+      item: { kind: "post", post, feedIndex: i },
+      itemIndex: rows.length,
+      setSize: visibleFeed.length,
+      posInSet: rows.length + 1,
+    });
+  }
+  if (!more && total > 0) {
+    for (const marker of markers) {
+      if (marker.at === total) {
+        rows.push({
+          type: "item",
+          key: `pulse-marker-trail-${marker.kind}-${marker.at}`,
+          item: { kind: "marker", marker },
+          itemIndex: rows.length,
+          setSize: visibleFeed.length,
+          posInSet: rows.length + 1,
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+function useFeedDwell(
+  listRef: { current: HTMLElement | null },
+  idsKey: string,
+  enabled: boolean,
+  layoutVirtual: boolean,
+) {
   const sent = useRef(new Set<string>());
   useEffect(() => {
     const root = listRef.current;
@@ -302,7 +367,7 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
       seen.disconnect();
       for (const t of timers.values()) clearTimeout(t);
     };
-  }, [idsKey, enabled, listRef]);
+  }, [idsKey, enabled, listRef, layoutVirtual]);
 }
 
 /** The cabin's Pulse: Feed first, Ideas second. `onRun` puts text in the
@@ -358,6 +423,10 @@ export function Pulse({
   const tidyBox = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLLIElement>(null);
   const feedList = useRef<HTMLUListElement>(null);
+  const feedVirtualRef = useRef<VirtualListHandle>(null);
+  const feedListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: feedScrollParent, scrollMargin: feedScrollMargin } =
+    usePageShellScroll(feedListAnchor);
   const polls = useRef<ReturnType<typeof setTimeout>[]>([]);
   /** Pulse has closed: a look still out must not start another. */
   const closed = useRef(false);
@@ -493,6 +562,12 @@ export function Pulse({
   }, [more, shown]);
 
   const visibleFeed = days.ordered.slice(0, shown);
+  const virtualizeFeed = shouldVirtualize(visibleFeed.length);
+  const pulseFlatRows = useMemo(
+    () => buildPulseFeedRows(visibleFeed, markers, total, more),
+    [visibleFeed, markers, total, more],
+  );
+  const feedDwellRoot = virtualizeFeed ? feedListAnchor : feedList;
   const activeIndex = (() => {
     if (!selected || visibleFeed.length === 0) return -1;
     const exact = visibleFeed.findIndex((p) => p.id === selected.id);
@@ -503,20 +578,22 @@ export function Pulse({
   const tabStopIndex = activeIndex >= 0 ? activeIndex : 0;
 
   const dwellIds = visibleFeed.map((p) => p.id).join(",");
-  useFeedDwell(feedList, dwellIds, tab === "feed" && page !== null);
+  useFeedDwell(feedDwellRoot, dwellIds, tab === "feed" && page !== null, virtualizeFeed);
 
-  function focusCard(id: string) {
-    const list = feedList.current;
-    if (!list) return;
-    const el = Array.from(list.children).find(
-      (child): child is HTMLElement => child instanceof HTMLElement && child.dataset.cardId === id,
-    );
+  const focusCard = useEffectEvent((id: string) => {
+    if (virtualizeFeed) {
+      feedVirtualRef.current?.scrollToItemKey(id);
+    }
+    const root = virtualizeFeed ? feedListAnchor.current : feedList.current;
+    if (!root) return;
+    const safeId = typeof CSS !== "undefined" && "escape" in CSS ? CSS.escape(id) : id;
+    const el = root.querySelector<HTMLElement>(`[data-card-id="${safeId}"]`);
     if (!el) return;
     el.focus({ preventScroll: true });
-    if (typeof el.scrollIntoView === "function") {
+    if (!virtualizeFeed && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
     }
-  }
+  });
 
   const handledFocus = useRef<{ id: string; n: number } | null>(null);
   const refreshedFocus = useRef<{ id: string; n: number } | null>(null);
@@ -588,6 +665,52 @@ export function Pulse({
       onOpenModel(post.model);
       void pulseAct(post.id, "opened").catch(() => {});
     }
+  }
+
+  function renderFeedPost(post: PulsePost, i: number) {
+    return (
+      <FeedCard
+        post={post}
+        busy={busy}
+        tabIndex={i === tabStopIndex ? 0 : -1}
+        selected={i === activeIndex}
+        open={openById[post.id] ?? Boolean(post.review)}
+        onToggleOpen={() => togglePostOpen(post)}
+        onSelect={() => setSelected({ id: post.id, index: i })}
+        onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
+        onDiscuss={() => void discuss(post.id)}
+        onDismiss={() => void act(post.id, "dismiss")}
+        onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
+        onOpenFailed={fail}
+        onOpenModel={
+          onOpenModel &&
+          (() => {
+            onOpenModel(post.model);
+            void pulseAct(post.id, "opened").catch(() => {});
+          })
+        }
+        onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
+        onLess={() => {
+          void act(post.id, "less", LESS_NOTE).then((okAct) => {
+            if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+          });
+        }}
+        onMute={() => {
+          void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+            if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+          });
+        }}
+        onWhy={() => pulseWhy(post.id)}
+        onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
+        onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
+        onMoreLike={() => void act(post.id, "moreLike", MORE_LIKE_POST_NOTE)}
+        onChip={(c) => void chip(post.id, c)}
+        onReview={() => void review(post.id)}
+        onIssue={() => copyIssue(post.id)}
+        onUndo={() => void apply(() => pulseDoneUndo(post.id))}
+        onStop={() => void apply(() => pulseDoneStop())}
+      />
+    );
   }
 
   async function act(id: string, what: PulseAct, done?: string) {
@@ -781,7 +904,7 @@ export function Pulse({
 
   const onFeedKey = useEffectEvent((event: KeyboardEvent) => {
     if (tab !== "feed") return;
-    const list = feedList.current;
+    const list = virtualizeFeed ? feedListAnchor.current : feedList.current;
     if (!list || list.closest("[hidden]")) return;
     if (event.defaultPrevented) return;
     if (event.isComposing || event.keyCode === 229) return;
@@ -823,6 +946,7 @@ export function Pulse({
         setPaged(shown + PAGE_SIZE);
       }
       setSelected({ id: nextPost.id, index: nextIndex });
+      if (virtualizeFeed) feedVirtualRef.current?.scrollToItemKey(nextPost.id);
       focusCard(nextPost.id);
       return;
     }
@@ -996,77 +1120,84 @@ export function Pulse({
         )
       )}
       {tab === "feed" && (
-        <ul
-          className="rows feed"
-          aria-label="Pulse feed"
-          aria-busy={page === null && !loadFailed}
-          ref={feedList}
-        >
-          {page === null && !note && !loadFailed && <SkeletonRows />}
-          {visibleFeed.map((post, i) => (
-            <Fragment key={post.id}>
-              {markers.map(
-                (marker) =>
-                  marker.at === i && <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />,
+        <>
+          {virtualizeFeed ? (
+            <>
+              <div
+                ref={feedListAnchor}
+                className="pulse-feed-virtual"
+                role="list"
+                aria-label="Pulse feed"
+                aria-busy={page === null && !loadFailed}
+              >
+                {page === null && !note && !loadFailed && <SkeletonRows />}
+                {page !== null && (
+                  <VirtualList
+                    ref={feedVirtualRef}
+                    rows={pulseFlatRows}
+                    getScrollElement={() => feedScrollParent}
+                    scrollMargin={feedScrollMargin}
+                    stickyHeader={false}
+                    estimateSize={(_index, row) =>
+                      row?.type === "item" && row.item.kind === "marker" ? 48 : 220
+                    }
+                    renderRow={(row) => {
+                      if (row.type !== "item") return null;
+                      if (row.item.kind === "marker") {
+                        return <DayMarker marker={row.item.marker} />;
+                      }
+                      return renderFeedPost(row.item.post, row.item.feedIndex);
+                    }}
+                    className="rows feed"
+                    role="presentation"
+                  />
+                )}
+              </div>
+              {more && (
+                <ul className="rows feed" aria-hidden="true">
+                  <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
+                    <span className="skeleton-line wide" />
+                    <span className="skeleton-line short" />
+                  </li>
+                </ul>
               )}
-              <FeedCard
-                post={post}
-                busy={busy}
-                tabIndex={i === tabStopIndex ? 0 : -1}
-                selected={i === activeIndex}
-                open={openById[post.id] ?? Boolean(post.review)}
-                onToggleOpen={() => togglePostOpen(post)}
-                onSelect={() => setSelected({ id: post.id, index: i })}
-                onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
-                onDiscuss={() => void discuss(post.id)}
-                onDismiss={() => void act(post.id, "dismiss")}
-                // Opening the source counts as engagement for card taste; quietly.
-                onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
-                onOpenFailed={fail}
-                onOpenModel={
-                  onOpenModel &&
-                  (() => {
-                    onOpenModel(post.model);
-                    void pulseAct(post.id, "opened").catch(() => {});
-                  })
-                }
-                onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
-                onLess={() => {
-                  void act(post.id, "less", LESS_NOTE).then((okAct) => {
-                    if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
-                  });
-                }}
-                onMute={() => {
-                  void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
-                    if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
-                  });
-                }}
-                onWhy={() => pulseWhy(post.id)}
-                onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
-                onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
-                onMoreLike={() => void act(post.id, "moreLike", MORE_LIKE_POST_NOTE)}
-                onChip={(c) => void chip(post.id, c)}
-                onReview={() => void review(post.id)}
-                onIssue={() => copyIssue(post.id)}
-                onUndo={() => void apply(() => pulseDoneUndo(post.id))}
-                onStop={() => void apply(() => pulseDoneStop())}
-              />
-            </Fragment>
-          ))}
-          {/* A marker past the last post shows once every post does. */}
-          {!more &&
-            total > 0 &&
-            markers.map(
-              (marker) =>
-                marker.at === total && <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />,
-            )}
-          {more && (
-            <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
-              <span className="skeleton-line wide" />
-              <span className="skeleton-line short" />
-            </li>
+            </>
+          ) : (
+            <ul
+              className="rows feed"
+              aria-label="Pulse feed"
+              aria-busy={page === null && !loadFailed}
+              ref={feedList}
+            >
+              {page === null && !note && !loadFailed && <SkeletonRows />}
+              {visibleFeed.map((post, i) => (
+                <Fragment key={post.id}>
+                  {markers.map(
+                    (marker) =>
+                      marker.at === i && (
+                        <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />
+                      ),
+                  )}
+                  {renderFeedPost(post, i)}
+                </Fragment>
+              ))}
+              {!more &&
+                total > 0 &&
+                markers.map(
+                  (marker) =>
+                    marker.at === total && (
+                      <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />
+                    ),
+                )}
+              {more && (
+                <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
+                  <span className="skeleton-line wide" />
+                  <span className="skeleton-line short" />
+                </li>
+              )}
+            </ul>
           )}
-        </ul>
+        </>
       )}
       {page && tab === "feed" && total === 0 && (
         <div className="feed-empty">

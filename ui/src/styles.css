@@ -7401,7 +7401,8 @@ button.primary:not(.quick-chip) {
 
 /* History: saved chats grouped by when they were last used, each group under
    a heading whose rule runs the width of its grid. */
-.history-group h3 {
+.history-group h3,
+.history-virtual-heading {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -7410,10 +7411,15 @@ button.primary:not(.quick-chip) {
   color: var(--text);
 }
 
-.history-group h3::after {
+.history-group h3::after,
+.history-virtual-heading::after {
   content: "";
   flex: 1;
   border-top: 1px solid var(--border);
+}
+
+.history-virtual {
+  min-width: 0;
 }
 
 .history-group > .empty {
@@ -8037,6 +8043,15 @@ button.trace-row:hover {
   gap: var(--space-12);
   align-content: start;
   overflow-y: auto;
+}
+
+.library.page-shell .library-grid-scroller {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.library-grid-scroller .library-grid--virtual {
+  overflow: visible;
 }
 
 .library-tile {
@@ -12478,6 +12493,7 @@ fieldset.channel label {
 
 .chat-frame.page-shell .log,
 .library.page-shell .library-grid,
+.library.page-shell .library-grid-scroller,
 .mods.page-shell .mods-rail,
 .mods.page-shell .mods-main {
   min-height: 0;
@@ -12639,6 +12655,7 @@ fieldset.channel label {
   }
 
   .library.page-shell .library-grid.fluid-grid,
+  .library.page-shell .library-grid-scroller,
   .library.page-shell .library-detail {
     max-height: none;
     overflow: visible;
