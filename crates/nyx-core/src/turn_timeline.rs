@@ -507,6 +507,17 @@ fn is_fence(line: &str) -> bool {
 /// alone. When there is nothing but thought, the thought is the reply, so an
 /// answer never vanishes. Text with no label comes back unchanged.
 pub fn strip_turn_labels(text: &str) -> String {
+    strip_turn_labels_inner(text, true)
+}
+
+/// Like [`strip_turn_labels`], but never promotes thought-only text into the
+/// visible reply. Used by [`crate::visible_reply`] so leaked reasoning cannot
+/// become the answer when nothing else remains.
+pub fn strip_turn_labels_keep_blank(text: &str) -> String {
+    strip_turn_labels_inner(text, false)
+}
+
+fn strip_turn_labels_inner(text: &str, promote_thought: bool) -> String {
     if !has_turn_label(text) {
         return text.to_string();
     }
@@ -615,7 +626,7 @@ pub fn strip_turn_labels(text: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    if reply.is_empty() && !saw_tool {
+    if reply.is_empty() && !saw_tool && promote_thought {
         return thoughts.join("\n").trim().to_string();
     }
     reply

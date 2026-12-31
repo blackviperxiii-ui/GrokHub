@@ -5559,6 +5559,7 @@ pub fn run() {
             }
             #[cfg(desktop)]
             {
+                hub_join::bind_app(app.handle().clone());
                 hub_join::register_app_handle(app.handle().clone());
                 hub_join::start(
                     app.state::<ShellState>().config_dir.clone(),
@@ -6337,6 +6338,8 @@ pub fn run() {
             fleet_service::unpair_fleet_peer,
             #[cfg(desktop)]
             fleet_service::sync_fleet_peer,
+            fleet_service::ensure_chat_attachment,
+            fleet_service::list_chat_deferred_attachments,
             #[cfg(desktop)]
             fleet_service::unpair_share_peer,
             #[cfg(desktop)]

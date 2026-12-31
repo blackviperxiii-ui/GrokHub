@@ -261,7 +261,7 @@ fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = nyx_core::proc_util::command(exe);
         cmd.arg(AUTOMATIONS_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -35,12 +35,98 @@ use serde_json::{json, Value};
 
 /// How often the card goes out while joined.
 pub const SEND_EVERY: Duration = Duration::from_secs(60);
-/// How often background sync runs per connected peer.
+/// How often background sync runs per connected peer under normal conditions.
 pub const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// Fallback poll when event-driven wakes are quiet (missed local signals).
+pub const SYNC_FALLBACK: Duration = Duration::from_secs(5 * 60);
+/// Debounce window after a local write before waking sync.
+pub const SYNC_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Maximum wait before a debounced wake still fires under continuous writes.
+pub const SYNC_WAKE_MAX_WAIT: Duration = Duration::from_secs(10);
+/// Background sync interval while battery/gaming/metered throttling is on.
+pub const SYNC_THROTTLED: Duration = Duration::from_secs(7 * 60);
+/// How many peers may sync in parallel when the OS is not throttling.
+pub const SYNC_PEER_CONCURRENCY: usize = 2;
+/// How many peers may sync in parallel while battery/gaming throttling is on.
+pub const SYNC_PEER_CONCURRENCY_THROTTLED: usize = 1;
+/// Coalesced UI event when a peer's applied data should refresh Settings/theme/memory.
+pub const SYNC_APPLIED_EVENT: &str = "sync://applied";
 const FILE: &str = "hub-join.json";
 const SYNC_CURSORS_FILE: &str = "fleet-sync-cursors.json";
 const KEYRING_ACCOUNT: &str = "hub-join-token";
 const KEYRING_CERT_ACCOUNT: &str = "hub-join-cert-fingerprint";
+
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+static CATCHUP_SUPPRESS: AtomicBool = AtomicBool::new(false);
+static APPLIED_PENDING: Mutex<nyx_core::sync_signal::Applied> =
+    Mutex::new(nyx_core::sync_signal::Applied {
+        prefs: false,
+        memory: false,
+        chats: false,
+        skills: false,
+    });
+
+/// Give the background worker an app handle so it can emit live UI reloads.
+pub fn bind_app(app: tauri::AppHandle) {
+    let _ = APP.set(app);
+}
+
+/// True while a catch-up sync is applying: suppress per-item toasts, OS
+/// notifications, badge bursts, and routine triggers.
+pub fn catchup_suppressing() -> bool {
+    CATCHUP_SUPPRESS.load(Ordering::Relaxed) || nyx_core::mesh_sync_pass::catchup_active()
+}
+
+fn on_remote_applied(kinds: nyx_core::sync_signal::Applied, catchup: bool) {
+    if catchup {
+        CATCHUP_SUPPRESS.store(true, Ordering::Relaxed);
+    } else if !nyx_core::mesh_sync_pass::catchup_active() {
+        CATCHUP_SUPPRESS.store(false, Ordering::Relaxed);
+    }
+    if !kinds.any() {
+        return;
+    }
+    {
+        let mut pending = APPLIED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.merge(kinds);
+    }
+    // Coalesce: flush on a short timer so a multi-page catch-up emits once.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(250));
+        flush_applied_event();
+    });
+}
+
+fn flush_applied_event() {
+    let kinds = {
+        let mut pending = APPLIED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let out = *pending;
+        *pending = nyx_core::sync_signal::Applied::default();
+        out
+    };
+    if !kinds.any() {
+        return;
+    }
+    let Some(app) = APP.get() else {
+        return;
+    };
+    use tauri::Emitter;
+    let payload = json!({
+        "prefs": kinds.prefs,
+        "memory": kinds.memory,
+        "chats": kinds.chats,
+        "skills": kinds.skills,
+        "catchup": catchup_suppressing(),
+    });
+    let _ = app.emit(SYNC_APPLIED_EVENT, payload);
+    if kinds.memory {
+        // Same in-process channel Personal already listens on.
+        // The UI also hears the Tauri event.
+    }
+    if !nyx_core::mesh_sync_pass::catchup_active() {
+        CATCHUP_SUPPRESS.store(false, Ordering::Relaxed);
+    }
+}
 
 /// The hub this computer joined, as the file keeps it. The token is in the
 /// keychain.
@@ -145,7 +231,7 @@ pub struct FleetLinkView {
     pub using_host_gpu: bool,
     pub last_sync_at: Option<u64>,
     pub last_sync_error: Option<String>,
-    /// `"idle"`, `"synced"`, `"offline_queued"`, `"paused"`, or `"error"`.
+    /// `"idle"`, `"syncing"`, `"synced"`, `"offline_queued"`, `"paused"`, or `"error"`.
     pub sync_state: String,
     pub quarantined_skills: Vec<String>,
     /// This row is the other computer's hub opened back to this one after it
@@ -286,6 +372,21 @@ fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
     WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
 }
 
+struct WakeDebounce {
+    first_request_ms: u64,
+    last_request_ms: u64,
+}
+
+fn wake_debounce() -> &'static Mutex<WakeDebounce> {
+    static D: OnceLock<Mutex<WakeDebounce>> = OnceLock::new();
+    D.get_or_init(|| {
+        Mutex::new(WakeDebounce {
+            first_request_ms: 0,
+            last_request_ms: 0,
+        })
+    })
+}
+
 /// Wake the background reconnect worker immediately (e.g. after pairing,
 /// unpairing, or network/wake notifications).
 pub fn notify_wake() {
@@ -293,6 +394,48 @@ pub fn notify_wake() {
     let mut signaled = lock.lock().unwrap_or_else(|e| e.into_inner());
     *signaled = true;
     cvar.notify_all();
+}
+
+/// Schedule a debounced sync wake after a local write (2–3s, max 10s).
+pub fn request_sync_wake() {
+    let now = nyx_core::now_ms();
+    let mut d = wake_debounce().lock().unwrap_or_else(|e| e.into_inner());
+    if d.first_request_ms == 0 {
+        d.first_request_ms = now;
+    }
+    d.last_request_ms = now;
+    let due_debounce =
+        now.saturating_sub(d.last_request_ms) >= SYNC_WAKE_DEBOUNCE.as_millis() as u64;
+    let due_max = now.saturating_sub(d.first_request_ms) >= SYNC_WAKE_MAX_WAIT.as_millis() as u64;
+    // Always arm a delayed wake via notify; the worker checks readiness.
+    drop(d);
+    let _ = (due_debounce, due_max);
+    // Spawn a short timer thread so continuous writes still flush within max wait.
+    std::thread::spawn(|| {
+        std::thread::sleep(SYNC_WAKE_DEBOUNCE);
+        let now = nyx_core::now_ms();
+        let mut d = wake_debounce().lock().unwrap_or_else(|e| e.into_inner());
+        if d.last_request_ms == 0 {
+            return;
+        }
+        let since_last = now.saturating_sub(d.last_request_ms);
+        let since_first = now.saturating_sub(d.first_request_ms);
+        if since_last >= SYNC_WAKE_DEBOUNCE.as_millis() as u64
+            || since_first >= SYNC_WAKE_MAX_WAIT.as_millis() as u64
+        {
+            d.first_request_ms = 0;
+            d.last_request_ms = 0;
+            drop(d);
+            notify_wake();
+        }
+    });
+}
+
+/// OS-detected throttle: stretch background sync and defer large auto blobs.
+pub fn sync_throttled() -> bool {
+    // Prefer learn/now signals when available; missing signals → normal.
+    let snap = nyx_core::learn::hub::now();
+    snap.on_battery || snap.gaming
 }
 
 fn sends() -> std::sync::MutexGuard<'static, Sends> {
@@ -1206,6 +1349,12 @@ pub fn reconnect_pass_with(
                 .or_insert_with(|| PeerReconnectState::new(r, now));
         }
     }
+    let sync_cap = if sync_throttled() {
+        SYNC_PEER_CONCURRENCY_THROTTLED
+    } else {
+        SYNC_PEER_CONCURRENCY
+    };
+    let mut syncs_this_pass = 0usize;
     for mut rec in records {
         let peer_lock = peer_op_lock(&rec.hub_id);
         let Ok(_peer_guard) = peer_lock.try_lock() else {
@@ -1215,11 +1364,20 @@ pub fn reconnect_pass_with(
             .get(&rec.hub_id)
             .cloned()
             .unwrap_or_default();
+        let sync_interval = if sync_meta.sync_state == "syncing" {
+            // more_pending continuation: retry promptly
+            Duration::from_millis(500)
+        } else if sync_throttled() {
+            SYNC_THROTTLED
+        } else {
+            SYNC_FALLBACK
+        };
         let sync_due = sync_meta.sync_state == "offline_queued"
+            || sync_meta.sync_state == "syncing"
             || sync_meta
                 .last_sync_at
-                .is_none_or(|at| now.saturating_sub(at) >= SYNC_EVERY.as_millis() as u64);
-        let (due, need_card, connected) = {
+                .is_none_or(|at| now.saturating_sub(at) >= sync_interval.as_millis() as u64);
+        let (due, need_card, connected, upgrade, active_address, active_transport) = {
             let s = sends();
             let Some(st) = s.states.get(&rec.hub_id) else {
                 continue;
@@ -1232,9 +1390,13 @@ pub fn reconnect_pass_with(
                 due,
                 card_due,
                 st.status == nyx_core::fleet_reconnect::LinkStatus::Connected,
+                st.upgrade_due(now),
+                st.active_address.clone(),
+                st.active_transport,
             )
         };
-        if !due && !(sync_due && connected) {
+        // Heartbeat due, transport upgrade check, or connected sync.
+        if !due && !upgrade && !(sync_due && connected) {
             continue;
         }
         let Some(token) = peer_token(&rec, &card.id) else {
@@ -1248,7 +1410,26 @@ pub fn reconnect_pass_with(
             }
             continue;
         };
-        let candidates = resolve_candidates(&rec, mdns_hits, tailscale_peers);
+        if upgrade {
+            let mut s = sends();
+            if let Some(st) = s.states.get_mut(&rec.hub_id) {
+                st.note_upgrade_check(now);
+            }
+        }
+        // Sticky active path while connected, unless an upgrade rediscovery is due
+        // or the link needs a fresh reconnect pass.
+        let candidates = if connected && !upgrade && !due {
+            match nyx_core::fleet_reconnect::validate_peer_endpoint(&active_address) {
+                Ok((norm, _)) => vec![nyx_core::fleet_reconnect::ResolvedCandidate {
+                    address: norm,
+                    transport: active_transport,
+                    from_identity_match: false,
+                }],
+                Err(_) => resolve_candidates(&rec, mdns_hits, tailscale_peers),
+            }
+        } else {
+            resolve_candidates(&rec, mdns_hits, tailscale_peers)
+        };
         let mut succeeded: Option<(String, TransportPath)> = None;
         let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
         for cand in candidates {
@@ -1283,9 +1464,18 @@ pub fn reconnect_pass_with(
                         sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     }
                     let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
-                    if sync_due && !paused {
+                    if sync_due && !paused && syncs_this_pass < sync_cap {
+                        syncs_this_pass += 1;
                         match sync_peer_at_endpoint(
-                            config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
+                            config_dir,
+                            &rec,
+                            &base,
+                            &token,
+                            &card.id,
+                            is_cf,
+                            cf_ref,
+                            now,
+                            /* defer_large_blobs */ sync_throttled(),
                         ) {
                             Ok(SyncOutcome::Synced(meta)) => {
                                 update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
@@ -1356,6 +1546,21 @@ pub fn reconnect_pass_with(
             }
         }
     }
+    // Periodic blob GC (24h grace; never deletes active/deferred partials).
+    maybe_gc_blobs(config_dir, now);
+}
+
+/// How often reconnect passes run blob GC (cheap no-op when empty).
+const BLOB_GC_EVERY_MS: u64 = 60 * 60 * 1000;
+
+fn maybe_gc_blobs(config_dir: &Path, now: u64) {
+    static LAST_GC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prev = LAST_GC_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < BLOB_GC_EVERY_MS {
+        return;
+    }
+    LAST_GC_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    let _ = nyx_core::mesh_blob_index::gc_blobs(config_dir, now);
 }
 
 #[cfg(test)]
@@ -1438,6 +1643,8 @@ fn cf_header_list(is_cloudflare: bool, cf_access: Option<(&str, &str)>) -> Vec<(
 
 /// One mesh sync with the peer at `base_url`: pull its pages, then push this
 /// computer's, each page E2EE-sealed and its cursors saved as it lands.
+/// When `defer_large_blobs` is true (throttled background), attachments over
+/// the lazy auto-pull size wait until opened or Sync now.
 #[allow(clippy::too_many_arguments)]
 fn sync_peer_at_endpoint(
     config_dir: &Path,
@@ -1448,6 +1655,7 @@ fn sync_peer_at_endpoint(
     is_cloudflare: bool,
     cf_access: Option<(&str, &str)>,
     now_ms: u64,
+    defer_large_blobs: bool,
 ) -> Result<SyncOutcome, String> {
     use nyx_core::mesh_sync::{MeshError, PeerCursors, Replica, SyncCursor};
     let Some(root_key) = load_sync_root_key(&record.hub_id) else {
@@ -1498,6 +1706,10 @@ fn sync_peer_at_endpoint(
         headers: &headers,
         min_epoch: meta.sync_epoch,
         epoch: meta.sync_epoch.max(1),
+        // Throttled background sync defers large auto blobs; Sync now pulls full size.
+        max_auto_blob: defer_large_blobs
+            .then_some(nyx_core::mesh_blob_index::LAZY_AUTO_PULL_MAX_BYTES),
+        fault: None,
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
@@ -1529,7 +1741,7 @@ fn sync_peer_at_endpoint(
         s.phases.insert(record.hub_id.clone(), "syncing".into());
     }
     emit_sync_status(config_dir, false);
-    let result = nyx_core::mesh_sync::sync_with_peer(
+    let result = nyx_core::mesh_sync::sync_with_peer_opts(
         &replica,
         &mut link,
         &mut cursors,
@@ -1556,12 +1768,18 @@ fn sync_peer_at_endpoint(
                 }
             });
         },
+        // Sync now and on-demand open pull deferred large attachments; background
+        // throttled passes leave them until requested.
+        /* include_lazy */
+        !defer_large_blobs,
     );
     {
         let mut s = sends();
         s.phases.remove(&record.hub_id);
     }
     if skills_touched {
+        // Cache drop after a peer's skills must not count as a local write.
+        let _remote = nyx_core::sync_signal::remote_apply();
         nyx_agent::invalidate_discover_cache();
     }
     if chats_touched {
@@ -1591,11 +1809,15 @@ fn sync_peer_at_endpoint(
             } else {
                 None
             };
-            meta.sync_state = if run.paused {
-                "paused".to_string()
+            if run.paused {
+                meta.sync_state = "paused".to_string();
+            } else if run.more_pending {
+                meta.sync_state = "syncing".to_string();
+                // Continue after a brief yield; do not report synced yet.
+                notify_wake();
             } else {
-                "synced".to_string()
-            };
+                meta.sync_state = "synced".to_string();
+            }
             if replay_active && !run.more_pending {
                 meta.last_replayed_resume_generation = meta.replay_target_generation;
                 meta.replay_in_progress = false;
@@ -1686,6 +1908,67 @@ fn sync_peer_at_endpoint(
     }
 }
 
+/// True when any paired peer is currently Connected.
+pub fn any_peer_online() -> bool {
+    sends()
+        .states
+        .values()
+        .any(|st| st.status == LinkStatus::Connected)
+}
+
+/// Request bytes for a deferred chat attachment and wake sync when a peer is online.
+pub fn ensure_chat_attachment(
+    config_dir: &Path,
+    session_id: &str,
+    name: &str,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let status = nyx_core::mesh_chat::ensure_attachment_bytes(
+        config_dir,
+        session_id,
+        name,
+        any_peer_online(),
+    )?;
+    if matches!(
+        status,
+        nyx_core::mesh_chat::BlobFetchStatus::Pulling
+            | nyx_core::mesh_chat::BlobFetchStatus::UnavailableOffline
+    ) {
+        // Even offline, keep the request so Retry / Sync now can finish it.
+        notify_wake();
+    }
+    // When a peer is online, pull deferred blobs immediately across connected links.
+    if status == nyx_core::mesh_chat::BlobFetchStatus::Pulling {
+        let local_id = {
+            let cursors = load_sync_cursors(config_dir);
+            cursors
+                .values()
+                .find(|m| !m.local_device_id.trim().is_empty())
+                .map(|m| m.local_device_id.clone())
+                .unwrap_or_default()
+        };
+        if !local_id.is_empty() {
+            let online: Vec<String> = sends()
+                .states
+                .iter()
+                .filter(|(_, st)| st.status == LinkStatus::Connected)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for hub_id in online {
+                let _ = sync_now(config_dir, &hub_id, &local_id);
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Deferred large attachments waiting in one chat (for inline Retry UI).
+pub fn list_chat_deferred_attachments(
+    config_dir: &Path,
+    session_id: &str,
+) -> Vec<nyx_core::mesh_chat::DeferredAttachment> {
+    nyx_core::mesh_chat::list_deferred_attachments(config_dir, session_id)
+}
+
 /// Trigger immediate encrypted mesh sync with paired peer `hub_id`: memory,
 /// verified skills, supported settings, chats and eligible attachments.
 pub fn sync_now(
@@ -1714,7 +1997,8 @@ pub fn sync_now(
         } else {
             Vec::new()
         };
-    let candidates = resolve_candidates(&rec, &[], &ts_peers);
+    let mdns_hits = nyx_core::browse_nearby(Duration::from_millis(800)).unwrap_or_default();
+    let candidates = resolve_candidates(&rec, &mdns_hits, &ts_peers);
     let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
     let mut outcome_ok: Option<(String, TransportPath, PeerSyncMeta)> = None;
     let mut locked_err: Option<String> = None;
@@ -1745,6 +2029,7 @@ pub fn sync_now(
             is_cf,
             cf_ref,
             now,
+            /* defer_large_blobs */ false,
         ) {
             Ok(SyncOutcome::Synced(meta)) => {
                 outcome_ok = Some((cand.address, cand.transport, meta));
@@ -1815,6 +2100,8 @@ pub fn start_with_stop(
     share: Arc<crate::hub_share::HubShare>,
     stop: Arc<AtomicBool>,
 ) {
+    nyx_core::sync_signal::set_local_write_observer(request_sync_wake);
+    nyx_core::sync_signal::set_remote_apply_observer(on_remote_applied);
     std::thread::spawn(move || {
         let mut last_net = network_fingerprint(&live_ifaces_passive());
         let mut last_wall_ms = nyx_core::now_ms();
@@ -2037,6 +2324,8 @@ pub fn mesh_links_pass(config_dir: &Path, share: &crate::hub_share::HubShare, no
             cert_fingerprint: fp.clone(),
             addresses: addrs,
             tailscale_dns_name: dns,
+            // Authenticated tunnel URL when this computer is sharing one.
+            cloudflare_url: share.view().tunnel_url.clone(),
         };
         if nyx_hub::mesh_link::advertise(&ag, &base, &join_token, &headers, &advert).is_ok() {
             update_peer_sync_meta(config_dir, &rec.hub_id, |m| {

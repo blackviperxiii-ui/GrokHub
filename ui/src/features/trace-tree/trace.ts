@@ -3,6 +3,7 @@
 // says. TraceTree.tsx draws it.
 import type { ChatEvent, ThoughtSource, TranscriptLine } from "../../api";
 import type { Item } from "../../Chat";
+import { hasLeakSignal, isLeakedAssistantText, visibleReplyText } from "../chat/visibleReply";
 
 /** A tree's fold, once the person chose one. */
 export type Fold = "expanded" | "minimized";
@@ -375,7 +376,11 @@ export function tracePreview(items: readonly TraceEntry[]): string {
       return line || `Running ${node.tool.title}…`;
     }
     if (node.kind === "commentary" || node.kind === "thought") {
-      const lines = node.text.split("\n").map(plain).filter(Boolean);
+      if (hasLeakSignal(node.text) || isLeakedAssistantText(node.text)) {
+        continue;
+      }
+      const body = visibleReplyText(node.text);
+      const lines = body.split("\n").map(plain).filter(Boolean);
       if (lines.length > 0) return lines[lines.length - 1];
     }
   }

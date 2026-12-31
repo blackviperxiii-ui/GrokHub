@@ -3,6 +3,7 @@ import {
   getFleetLinks,
   getFleetService,
   getSyncPersonalLocations,
+  onSyncApplied,
   setFleetService,
   setSyncPersonalLocations,
   syncFleetPeer,
@@ -28,6 +29,7 @@ export const LINK_STATUS_LABELS: Record<FleetLink["status"], string> = {
 
 export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, string> = {
   idle: "Waiting to sync",
+  syncing: "Syncing…",
   synced: "Synced",
   offline_queued: "Queued offline",
   paused: "Paused",
@@ -180,7 +182,22 @@ export function FleetLinksCard({
       getFleetService().then(setService, () => setService(null));
       getSyncPersonalLocations().then(setSyncLocations, () => setSyncLocations(false));
     }
-    return startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    const stopPoll = startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    let stopListen: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied(() => {
+      refresh();
+    })
+      .then((unlisten) => {
+        if (dropped) unlisten();
+        else stopListen = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      dropped = true;
+      stopPoll();
+      stopListen?.();
+    };
   }, [refresh, refreshKey, shown, showSettingsCards]);
 
   const filtered = useMemo(() => {

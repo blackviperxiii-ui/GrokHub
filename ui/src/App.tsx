@@ -38,6 +38,7 @@ import {
   onLocalEngineEvent,
   onRemoteAlert,
   onSkillInstallOffer,
+  onSyncApplied,
   onUpdateAvailable,
   saveDockLayout,
   shareSchedulerClock,
@@ -470,6 +471,26 @@ export function App() {
       },
       () => {},
     );
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      getSettings().then(
+        (s) => {
+          applyTheme(s.theme);
+          setDockPanels(s.dockPanels ?? false);
+          if (s.dockLayout) setDockLayout(s.dockLayout);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stopSync?.();
+    };
   }, [noteSweep]);
   // Settings may have turned desktop control on or off; read it again when
   // the view changes (leaving Settings included).

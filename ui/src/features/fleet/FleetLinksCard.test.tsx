@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
   getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
   setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
 }));
@@ -37,6 +38,7 @@ describe("FleetLinksCard", () => {
     api.getSyncPersonalLocations.mockResolvedValue(false);
     api.setSyncPersonalLocations.mockImplementation(async (on) => on);
     syncApi.setFleetPeerPaused.mockResolvedValue(undefined);
+    api.onSyncApplied.mockResolvedValue(() => {});
   });
 
   it("renders quiet status dots, sync state, and revokes cleanly with no prompts", async () => {
