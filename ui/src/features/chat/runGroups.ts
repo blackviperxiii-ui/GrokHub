@@ -7,7 +7,23 @@ import {
   type Fold,
   type TraceEntry,
 } from "../trace-tree/trace";
+import {
+  hasLeakSignal,
+  isLeakedAssistantText,
+  userRequestedWriting,
+  visibleReplyText,
+} from "./visibleReply";
 import type { VirtualLogRow } from "./VirtualizedTranscript";
+
+function writingMeta(items: readonly Item[], before: number): { requestedWriting: boolean } {
+  for (let i = before - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item?.kind === "user") {
+      return { requestedWriting: userRequestedWriting(item.text) };
+    }
+  }
+  return { requestedWriting: false };
+}
 
 export type ProjectRunRowsInput = {
   items: readonly Item[];
@@ -97,7 +113,16 @@ function emitUngroupedSegment(
     const item = items[i];
     if (!isTraceItem(item)) {
       if (!hidden.has(i)) {
-        emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, item, rowMsgIds[i]);
+        if (item.kind === "assistant" && isLeakedAssistantText(item.text, writingMeta(items, i))) {
+          const shown = visibleReplyText(item.text, writingMeta(items, i)).trim();
+          if (!shown) {
+            i += 1;
+            continue;
+          }
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, { ...item, text: shown }, rowMsgIds[i]);
+        } else {
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, i, item, rowMsgIds[i]);
+        }
       }
       i += 1;
       continue;
@@ -235,9 +260,15 @@ export function projectRunRows({
     // minimal row behavior instead of creating an empty activity wrapper.
     if (density === "hide-all" || density === "zen") {
       for (let k = segStart; k <= segEnd; k++) {
-        if (!hidden.has(k)) {
-          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, items[k], rowMsgIds[k]);
+        if (hidden.has(k)) continue;
+        const part = items[k];
+        if (part.kind === "assistant" && isLeakedAssistantText(part.text, writingMeta(items, k))) {
+          const shown = visibleReplyText(part.text, writingMeta(items, k)).trim();
+          if (!shown) continue;
+          emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, { ...part, text: shown }, rowMsgIds[k]);
+          continue;
         }
+        emitSingle(out.rows, out.itemToRow, out.msgIdToRow, k, part, rowMsgIds[k]);
       }
       continue;
     }
@@ -253,7 +284,13 @@ export function projectRunRows({
     for (let k = segStart; k <= segEnd; k++) {
       const part = items[k];
       if (part.kind === "assistant") {
-        if (segmentIsLive || k < lastToolIdx) commentaryCandidates.push(k);
+        const meta = writingMeta(items, k);
+        const leaked = isLeakedAssistantText(part.text, meta);
+        const liveLeak =
+          segmentIsLive &&
+          (leaked ||
+            (part.streaming && hasLeakSignal(part.text, meta) && !visibleReplyText(part.text, meta).trim()));
+        if (leaked || liveLeak || segmentIsLive || k < lastToolIdx) commentaryCandidates.push(k);
         else finalAssistants.push(k);
       } else if (part.kind === "retry") {
         if (!hidden.has(k)) retries.push(k);
@@ -266,8 +303,15 @@ export function projectRunRows({
     // latest commentary as a closing/partial reply below the group rather than
     // burying it or inventing a summary.
     if (!segmentIsLive && finalAssistants.length === 0 && commentaryCandidates.length > 0 && endedByTerminal) {
-      const lastCommentary = commentaryCandidates.pop();
-      if (lastCommentary !== undefined) finalAssistants.push(lastCommentary);
+      while (commentaryCandidates.length > 0) {
+        const lastCommentary = commentaryCandidates.pop();
+        if (lastCommentary === undefined) break;
+        const line = items[lastCommentary];
+        if (line.kind === "assistant" && !isLeakedAssistantText(line.text, writingMeta(items, lastCommentary))) {
+          finalAssistants.push(lastCommentary);
+          break;
+        }
+      }
     }
 
     const commentarySet = new Set(commentaryCandidates);
@@ -290,13 +334,16 @@ export function projectRunRows({
         traceIndices.push(k);
       } else if (part.kind === "assistant" && commentarySet.has(k)) {
         if (hidden.has(k)) continue;
-        if (!part.text.trim() && !part.unverified?.length) continue;
+        const meta = writingMeta(items, k);
+        const commentaryText = visibleReplyText(part.text, meta);
+        if (!commentaryText.trim() && !part.unverified?.length) continue;
+        if (isLeakedAssistantText(part.text, meta) && !commentaryText.trim()) continue;
         const msgId = rowMsgIds[k];
         shownEntries.push({
           kind: "commentary",
           itemIndex: k,
           ...(msgId ? { msgId } : {}),
-          text: part.text,
+          text: commentaryText,
           ...(part.streaming ? { streaming: true } : {}),
           ...(part.unverified?.length ? { unverified: part.unverified } : {}),
         });

@@ -125,6 +125,7 @@ BASIC_SETTINGS.splice(2, 0, {
 
 /** The studio's panes. Without them the form shows every part in its own place. */
 export interface StudioPanes {
+  showPlate?: () => void;
   header: HTMLElement | null;
   link: HTMLElement | null;
   canvas: HTMLElement | null;
@@ -165,6 +166,7 @@ interface FilamentRow {
 }
 
 interface RunProps {
+  slicing: boolean;
   /** Nothing can slice here now. */
   blocked: boolean;
   /** Why. */
@@ -185,7 +187,7 @@ interface RunProps {
   onSlice: (job: Job, key: string) => void;
 }
 
-function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
+function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -199,6 +201,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const [presetSettings, setPresetSettings] = useState<SliceOverrides>({});
   const [draft, setDraft] = useState(() => draftOf({}));
   const [calibration, setCalibration] = useState<boolean | null>(null);
+  const [orientationSlot, setOrientationSlot] = useState<HTMLDivElement | null>(null);
   const [report, setReport] = useState<PlateReport>({ kind: "as-saved" });
   const [preview, setPreview] = useState<OrientationPreview | null>(null);
   const [oriented, setOriented] = useState<OrientationPreview | null>(null);
@@ -542,6 +545,9 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         {volume ? (
           <Suspense fallback={<p role="status">Loading the build plate…</p>}>
             <SlicePlate
+              orientationSlot={orientationSlot}
+              onOrient={panes?.showPlate}
+              orientationDisabled={flow !== null || slicing}
               plate={board.plate}
               dispatch={board.dispatch}
               models={board.models}
@@ -551,7 +557,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
               bands={bands}
               onReport={setReport}
               orientation={orientation}
-              onPreview={setPreview}
+              onAnalysisPreview={setPreview}
               onReset={layoutNeeded ? board.onReset : undefined}
             />
           </Suspense>
@@ -560,7 +566,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         )}
       </Place>
 
-      <AutoTuneCard settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
+      <AutoTuneCard orientation={<div ref={setOrientationSlot} />} settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
         tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced} nozzleMm={nozzle}
         onOrient={orient} onUndoOrientation={undoOrientation}
         onTune={(to) => void live.tune(to)}>
@@ -937,6 +943,7 @@ export function SliceForm({
         printer={printer?.model ?? current}
         waste={waste ?? DEFAULT_WASTE_REDUCTION}
         board={board}
+        slicing={busy}
         blocked={busy || catalog.slicerProblem !== null}
         blockedBy={busy ? "A model is slicing. Wait for it to finish, or stop it." : catalog.slicerProblem}
         panes={panes}

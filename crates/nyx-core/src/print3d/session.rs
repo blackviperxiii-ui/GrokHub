@@ -295,6 +295,13 @@ impl Session {
     }
 
     /// The presets with every layer over them, as they would slice.
+    pub fn orientation_profiles(
+        &self,
+        registry: &ProfileRegistry,
+    ) -> Result<ResolvedProfiles, String> {
+        self.effective(&self.base(registry)?)
+    }
+
     fn effective(&self, base: &ResolvedProfiles) -> Result<ResolvedProfiles, String> {
         let mut chosen: BTreeMap<SettingKey, SettingValue> = self
             .ai
@@ -411,16 +418,36 @@ impl Session {
                 next.filaments.extend(more);
             }
         }
+        // Compare materials and model geometry, not full filament records, so
+        // CFS slot/color/loaded sync does not wipe ColorChanges and other AI picks.
+        let materials = |s: &Selection| -> Vec<Option<String>> {
+            s.filaments
+                .iter()
+                .map(|f| registry.material(&f.name).map(Into::into))
+                .collect()
+        };
+        let models = |s: &Selection| -> Vec<(String, Option<PlateMatrix>)> {
+            if s.plate.is_empty() {
+                s.model.iter().map(|m| (m.clone(), None)).collect()
+            } else {
+                s.plate
+                    .iter()
+                    .map(|p| (p.model.clone(), Some(p.matrix)))
+                    .collect()
+            }
+        };
         let before = &self.selection;
         let same_geometry = before.machine == next.machine
-            && before.model == next.model
-            && before.plate == next.plate
+            && models(before) == models(&next)
+            && before
+                .plate
+                .iter()
+                .map(|p| p.matrix)
+                .eq(next.plate.iter().map(|p| p.matrix))
             && before.selected_plate == next.selected_plate;
         let same_job = same_geometry
             && before.printer == next.printer
-            && before.plate == next.plate
-            && before.filaments == next.filaments
-            && before.model == next.model;
+            && materials(before) == materials(&next);
         let mut changed = self.clone();
         changed.selection = next;
         changed.picked = true;

@@ -72,7 +72,7 @@ function formatAnalysisError(reason: string): string {
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onOrient, onUndoOrientation, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onOrient, onUndoOrientation, orientation, children }: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -90,9 +90,11 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   /** Nozzle diameter in mm, used for thin-wall threshold matching the backend. */
   nozzleMm?: number;
   onTune: (goal: TuneGoal) => void;
+  /** Apply the measured overhang orientation when the reduction is large enough. */
   onOrient?: () => void;
   onUndoOrientation?: () => void;
-  /** The changes and warnings, one by one. */
+  /** Portal host for the interactive OrientationSuggestion on the plate. */
+  orientation?: ReactNode;
   children?: ReactNode;
 }) {
   const id = useId();
@@ -141,6 +143,7 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
           <span className="slice-note" id={`${id}-orient`}>{Math.round(suggestion.reductionPct)}% less unsupported area</span>
         </div>
       )}
+      {orientation}
       {children}
       {skipped.length > 0 && (
         <details className="auto-tune-skipped">

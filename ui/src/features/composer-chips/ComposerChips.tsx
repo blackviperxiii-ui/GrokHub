@@ -1,6 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { flushSync } from "react-dom";
-import type { StripChip } from "../../Chips";
+import type { RowHold, StripChip } from "../../Chips";
 import { reducedMotion } from "../../rubberBand";
 import { ChipItem } from "./ChipItem";
 import { ComposerChipOverflow } from "./ComposerChipOverflow";
@@ -71,6 +71,7 @@ export function ComposerChips({
   chips,
   label,
   busy,
+  hold,
   onKeyDown,
   onTap,
   onHide,
@@ -78,6 +79,8 @@ export function ComposerChips({
   chips: readonly StripChip[];
   label: string;
   busy: boolean;
+  /** Says when the pointer or the keyboard is on the row. */
+  hold: RowHold;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   onTap: (chip: StripChip) => void;
   onHide?: (chip: StripChip) => void;
@@ -189,6 +192,7 @@ export function ComposerChips({
       data-layout={plan.layout}
       data-align={plan.align}
       style={{ paddingLeft: plan.padStart, paddingRight: plan.padEnd }}
+      {...hold}
     >
       <div className="quick-chips-items" onKeyDown={onKeyDown}>
         {chips.map((chip, slot) => (

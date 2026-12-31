@@ -33,6 +33,12 @@ pub const WAKE_JUMP_THRESHOLD_MS: u64 = 15_000;
 pub const PEERS_FILE: &str = "fleet-peers.json";
 const PEERS_CAP: u64 = 2 * 1024 * 1024;
 
+/// How often a link on a slower path looks for a faster one.
+pub const UPGRADE_CHECK_EVERY_MS: u64 = 60_000;
+/// A link stays on a new path at least this long before trying to move up,
+/// so a flaky LAN doesn't bounce it back and forth.
+pub const TRANSPORT_HOLD_MS: u64 = 120_000;
+
 /// How a fleet link reaches a remote paired peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +161,10 @@ pub struct PeerReconnectState {
     pub last_error: Option<String>,
     pub active_address: String,
     pub active_transport: TransportPath,
+    /// When the link last moved to a different kind of path. `None` after a
+    /// wake or network change, so a faster path is tried at once.
+    pub transport_since_ms: Option<u64>,
+    pub last_upgrade_check_ms: Option<u64>,
 }
 
 impl PeerReconnectState {
@@ -171,11 +181,27 @@ impl PeerReconnectState {
             last_error: None,
             active_address: record.last_address.clone(),
             active_transport,
+            transport_since_ms: None,
+            last_upgrade_check_ms: None,
         }
     }
 
     pub fn is_due(&self, now_ms: u64) -> bool {
         now_ms >= self.next_due_ms
+    }
+
+    /// True when a connected link on a slower path should try faster ones.
+    pub fn upgrade_due(&self, now_ms: u64) -> bool {
+        let older = |at: Option<u64>, by: u64| at.is_none_or(|at| now_ms.saturating_sub(at) >= by);
+        self.status == LinkStatus::Connected
+            && transport_rank(self.active_transport) > 0
+            && older(self.transport_since_ms, TRANSPORT_HOLD_MS)
+            && older(self.last_upgrade_check_ms, UPGRADE_CHECK_EVERY_MS)
+    }
+
+    /// Mark that an upgrade rediscovery just ran (success or not).
+    pub fn note_upgrade_check(&mut self, now_ms: u64) {
+        self.last_upgrade_check_ms = Some(now_ms);
     }
 
     /// Record a successful heartbeat/card exchange and schedule the next keepalive.
@@ -195,6 +221,12 @@ impl PeerReconnectState {
         }
         self.last_error = None;
         self.active_address = address;
+        if self.transport_since_ms.is_none()
+            || transport_rank(transport) != transport_rank(self.active_transport)
+        {
+            self.transport_since_ms = Some(now_ms);
+            self.last_upgrade_check_ms = Some(now_ms);
+        }
         self.active_transport = transport;
     }
 
@@ -217,6 +249,8 @@ impl PeerReconnectState {
     pub fn on_wake_or_network_change(&mut self, now_ms: u64) {
         self.attempt = 0;
         self.next_due_ms = now_ms;
+        self.transport_since_ms = None;
+        self.last_upgrade_check_ms = None;
         if self.status != LinkStatus::Connected {
             self.status = LinkStatus::Reconnecting;
         }
@@ -329,10 +363,22 @@ pub fn is_tailscale_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Private, loopback or link-local, IPv4 or IPv6 (`fc00::/7`, `fe80::/10`).
+/// Tailscale's IPv6 range sits inside `fc00::/7`, so ask
+/// [`is_tailscale_ip`] first when the two must be told apart.
 pub fn is_lan_or_loopback(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Preference between paths: LAN first, then Tailscale, then the relay.
+pub fn transport_rank(path: TransportPath) -> u8 {
+    match path {
+        TransportPath::LanMdns | TransportPath::LanDirect => 0,
+        TransportPath::Tailscale => 1,
+        TransportPath::Cloudflare => 2,
     }
 }
 
@@ -369,18 +415,18 @@ pub fn validate_peer_endpoint(raw: &str) -> Result<(String, TransportPath), Stri
             .trim_end_matches(']')
             .parse::<IpAddr>()
         {
-            if is_lan_or_loopback(&ip) {
-                let port = parsed.port().unwrap_or(DEFAULT_PORT);
-                return Ok((
-                    format!("{}:{port}", format_host_ip(ip)),
-                    TransportPath::LanDirect,
-                ));
-            }
             if is_tailscale_ip(&ip) {
                 let port = parsed.port().unwrap_or(DEFAULT_PORT);
                 return Ok((
                     format!("{}:{port}", format_host_ip(ip)),
                     TransportPath::Tailscale,
+                ));
+            }
+            if is_lan_or_loopback(&ip) {
+                let port = parsed.port().unwrap_or(DEFAULT_PORT);
+                return Ok((
+                    format!("{}:{port}", format_host_ip(ip)),
+                    TransportPath::LanDirect,
                 ));
             }
             return Err("HTTPS endpoints must use a hostname, not a bare IP.".into());
@@ -449,11 +495,11 @@ fn format_host_ip(ip: IpAddr) -> String {
 }
 
 fn classify_ip_socket(addr: SocketAddr) -> Result<(String, TransportPath), String> {
-    if is_lan_or_loopback(&addr.ip()) {
-        return Ok((addr.to_string(), TransportPath::LanDirect));
-    }
     if is_tailscale_ip(&addr.ip()) {
         return Ok((addr.to_string(), TransportPath::Tailscale));
+    }
+    if is_lan_or_loopback(&addr.ip()) {
+        return Ok((addr.to_string(), TransportPath::LanDirect));
     }
     Err("Only LAN, Tailscale, or HTTPS Cloudflare tunnel addresses are allowed.".into())
 }
@@ -589,6 +635,8 @@ pub fn resolve_candidates(
         push_unique(cf, Some(TransportPath::Cloudflare), true);
     }
 
+    // Stable, so each path keeps the order above.
+    out.sort_by_key(|c| transport_rank(c.transport));
     out
 }
 
@@ -873,6 +921,82 @@ mod tests {
                 ("https://desk.example.com", TransportPath::Cloudflare, true),
             ]
         );
+    }
+
+    #[test]
+    fn sync_transport_prefers_lan_then_tailscale_then_relay() {
+        let peer = PeerIdentityRecord {
+            hub_id: "d-desk".into(),
+            hub_name: "Desk".into(),
+            public_key: None,
+            key_fingerprint: None,
+            // Last reached over the relay: LAN and Tailscale still go first.
+            last_address: "https://desk.example.com".into(),
+            lan_addresses: vec!["[fd00::20]:18766".into()],
+            tailscale_addresses: vec!["[fd7a:115c:a1e0::5]:18766".into()],
+            tailscale_dns_name: None,
+            cloudflare_url: Some("https://desk.example.com".into()),
+            joined_at: 1,
+            mesh_link: false,
+        };
+        let order: Vec<(String, TransportPath)> = resolve_candidates(&peer, &[], &[])
+            .into_iter()
+            .map(|c| (c.address, c.transport))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("[fd00::20]:18766".to_string(), TransportPath::LanDirect),
+                (
+                    "[fd7a:115c:a1e0::5]:18766".to_string(),
+                    TransportPath::Tailscale
+                ),
+                (
+                    "https://desk.example.com".to_string(),
+                    TransportPath::Cloudflare
+                ),
+            ]
+        );
+        assert_eq!(
+            validate_peer_endpoint("[fe80::1]:18766"),
+            Ok(("[fe80::1]:18766".into(), TransportPath::LanDirect))
+        );
+        assert!(validate_peer_endpoint("[2001:db8::1]:18766").is_err());
+
+        let mut st = PeerReconnectState::new(&peer, 0);
+        st.on_success(
+            1_000,
+            "https://desk.example.com".into(),
+            TransportPath::Cloudflare,
+            false,
+        );
+        // Held on the new path, then a faster one is tried once a minute.
+        assert!(!st.upgrade_due(1_000 + TRANSPORT_HOLD_MS - 1));
+        assert!(st.upgrade_due(1_000 + TRANSPORT_HOLD_MS));
+        st.last_upgrade_check_ms = Some(121_000);
+        assert!(!st.upgrade_due(121_000 + UPGRADE_CHECK_EVERY_MS - 1));
+        assert!(st.upgrade_due(121_000 + UPGRADE_CHECK_EVERY_MS));
+        st.on_success(
+            200_000,
+            "[fd00::20]:18766".into(),
+            TransportPath::LanDirect,
+            false,
+        );
+        assert!(!st.upgrade_due(10_000_000));
+        // A network change drops the hold.
+        st.on_success(
+            300_000,
+            "[fd7a:115c:a1e0::5]:18766".into(),
+            TransportPath::Tailscale,
+            false,
+        );
+        assert!(!st.upgrade_due(300_001));
+        st.on_wake_or_network_change(300_002);
+        assert!(st.upgrade_due(300_002));
+        // A check that finds no faster path still backs off until the next window.
+        st.note_upgrade_check(300_002);
+        assert!(!st.upgrade_due(300_002 + UPGRADE_CHECK_EVERY_MS - 1));
+        assert!(st.upgrade_due(300_002 + UPGRADE_CHECK_EVERY_MS));
     }
 
     #[test]

@@ -467,7 +467,11 @@ fn tick_live(
         &mut preflight,
     )?;
     // Routines' timer and file triggers, under the same lease.
-    fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    // Catch-up sync suppresses routine triggers so a flood of applied items
+    // does not fire automations mid-import.
+    if !crate::hub_join::catchup_suppressing() {
+        fired.extend(crate::routine_runs::tick(owner, config_dir, clock(), route));
+    }
     Ok(fired)
 }
 
