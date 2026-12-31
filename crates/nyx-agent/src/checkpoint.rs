@@ -1018,6 +1018,11 @@ impl Fresh {
     pub fn note_findings(&mut self) {
         self.findings = true;
     }
+
+    /// Whether a findings card was posted this run.
+    pub fn posted_findings(&self) -> bool {
+        self.findings
+    }
 }
 
 /// A careful or critical repair or research run that did tool work ends with
