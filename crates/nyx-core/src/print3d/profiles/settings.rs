@@ -389,11 +389,11 @@ impl SettingKey {
 
     /// Whether the given slicer engine accepts this setting key at all.
     pub fn supported_by_engine(self, engine: super::super::engines::EngineId) -> bool {
-        match engine {
-            super::super::engines::EngineId::PrusaSlicer
-            | super::super::engines::EngineId::CuraEngine => self.spec().every_engine,
-            _ => true,
-        }
+        use super::engine_keys::{resolve, EngineKeySupport, EngineTarget};
+        matches!(
+            resolve(EngineTarget::pinned(engine), self, None),
+            EngineKeySupport::Supported(_)
+        )
     }
 
     /// Whether PrusaSlicer and CuraEngine get this value too (routed through `engine_keys`).

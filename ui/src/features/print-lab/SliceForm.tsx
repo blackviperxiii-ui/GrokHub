@@ -307,6 +307,9 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const settling = live.session !== null && !live.current;
   // What was measured is of the model the app last answered for. Another one is measured first.
   const [measuredOf, setMeasuredOf] = useState<string | null>(null);
+  const [intentState, setIntentState] = useState<{ about: string; value: string }>({ about: source, value: "" });
+  const intent = intentState.about === source ? intentState.value : "";
+  const pendingReviewId = useRef<string | null>(null);
   if (live.synced && measuredOf !== model) setMeasuredOf(model);
   const shape = measuredOf === model ? live.session : null;
   const others = Object.fromEntries((live.session?.settings ?? [])
@@ -371,10 +374,6 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     return null;
   }
   const why = whyNot();
-
-  const [intentState, setIntentState] = useState<{ about: string; value: string }>({ about: source, value: "" });
-  const intent = intentState.about === source ? intentState.value : "";
-  const pendingReviewId = useRef<string | null>(null);
 
   function updateIntent(next: string) {
     setIntentState({ about: source, value: next });

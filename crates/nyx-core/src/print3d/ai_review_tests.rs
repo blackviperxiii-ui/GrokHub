@@ -30,8 +30,10 @@ fn plain_analysis() -> ModelAnalysis {
     ModelAnalysis {
         size_mm: [40.0, 40.0, 30.0],
         fits_bed: Some(true),
+        fits_bed_rotated: Some(true),
         triangles: 120,
         bodies: 1,
+        floating_bodies: 0,
         filaments: 1,
         overhangs: Overhangs::default(),
         flat_undersides: FlatUndersides::default(),
@@ -46,7 +48,9 @@ fn plain_analysis() -> ModelAnalysis {
         },
         thin: Thin::default(),
         joints: Joints::default(),
+        mesh_issues: Default::default(),
         sloped_top_area_mm2: 0.0,
+        per_plate: Vec::new(),
     }
 }
 
@@ -95,10 +99,12 @@ fn schema_excludes_unsupported_engine_and_pinned_keys_and_returns_none_when_empt
     assert!(!prusa_keys.contains(&SettingKey::Walls));
     assert!(!prusa_keys.contains(&SettingKey::Infill));
     assert!(!prusa_keys.contains(&SettingKey::ColorChanges));
-    assert!(!prusa_keys.contains(&SettingKey::ScarfSeam));
-    assert!(!prusa_keys.contains(&SettingKey::WallOrder));
+    // Beta's engine_keys map: PrusaSlicer still lacks these Orca/Bambu-family keys.
+    assert!(!prusa_keys.contains(&SettingKey::PreciseOuterWall));
+    assert!(!prusa_keys.contains(&SettingKey::SmallAreaFlow));
 
     let cura_keys = allowed_keys_for_job(EngineId::CuraEngine, &caps, &user, &pinned, 1);
+    assert!(!cura_keys.contains(&SettingKey::ScarfSeam));
     assert!(!cura_keys.contains(&SettingKey::Ironing));
 
     let schema = build_review_json_schema(&prusa_keys, MAX_CHANGES_CAPABLE).unwrap();
@@ -117,7 +123,8 @@ fn schema_excludes_unsupported_engine_and_pinned_keys_and_returns_none_when_empt
         .collect();
     assert!(!enum_vals.contains(&"walls"));
     assert!(!enum_vals.contains(&"infill"));
-    assert!(!enum_vals.contains(&"scarfSeam"));
+    assert!(!enum_vals.contains(&"preciseOuterWall"));
+    assert!(!enum_vals.contains(&"smallAreaFlow"));
 
     let small_schema = build_review_json_schema(&prusa_keys, MAX_CHANGES_SMALL).unwrap();
     assert_eq!(small_schema["properties"]["changes"]["maxItems"], 4);

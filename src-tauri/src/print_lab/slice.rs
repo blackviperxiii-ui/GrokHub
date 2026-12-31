@@ -360,7 +360,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         &request.overrides,
         &filaments,
         has_measured_pa,
-        analysis.as_ref(),
+        cached.as_ref(),
         request.brim,
     )?;
 
