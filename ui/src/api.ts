@@ -5512,6 +5512,8 @@ export interface UpdateView {
   available: string | null;
   /** Set when the last update was rolled back because it didn't stay up. */
   rolledBack: string | null;
+  /** Lasting previous signed version kept for go-back (Windows / macOS). */
+  previousVersion: string | null;
   /** Why the newest update check failed, until one works. */
   checkFailed: string | null;
 }
@@ -5551,6 +5553,11 @@ export function getShellUpdatePhase(): Promise<ShellUpdatePhase> {
 /** Installs the staged update and restarts into it. */
 export function restartShellUpdate(): Promise<void> {
   return invoke<void>("restart_shell_update");
+}
+
+/** Restores the lasting previous signed version and restarts into it. */
+export function goBackShellUpdate(): Promise<void> {
+  return invoke<void>("go_back_shell_update");
 }
 
 export function onUpdateAvailable(

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -30,6 +31,12 @@ import { StatusTracker, TodoProgress, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
+import {
+  VirtualList,
+  shouldVirtualize,
+  usePageShellScroll,
+  type FlatRow,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { errorText } from "./errorText";
 import { Menu, MenuItem } from "./Menu";
@@ -194,6 +201,9 @@ export function Workboard({
   const localUndoRef = useRef(new Map<string, () => void>());
   const localUndoSeqRef = useRef(0);
   const titleInput = useRef<HTMLInputElement>(null);
+  const archivedListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: archivedScrollParent, scrollMargin: archivedScrollMargin } =
+    usePageShellScroll(archivedListAnchor);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
   const [now, setNow] = useState(() => Date.now());
@@ -507,6 +517,23 @@ export function Workboard({
   const shown = filteredColumns.filter(
     (col) => col.lane !== "followUp" || col.cards.length > 0 || dragging,
   );
+  const archivedFiltered = useMemo(
+    () => (page ? findCards(page.archived, query) : []),
+    [page, query],
+  );
+  const virtualizeArchived = shouldVirtualize(archivedFiltered.length);
+  const archivedFlatRows = useMemo(
+    (): FlatRow<BoardCard>[] =>
+      archivedFiltered.map((item, i) => ({
+        type: "item",
+        key: item.id,
+        item,
+        itemIndex: i,
+        setSize: archivedFiltered.length,
+        posInSet: i + 1,
+      })),
+    [archivedFiltered],
+  );
   const visibleTotal = shown.reduce((n, c) => n + c.cards.length, 0);
   // Keyboard drag walks these in reading order. Follow up's own cards are not
   // drop spots, so only its lane is.
@@ -781,18 +808,47 @@ export function Workboard({
                     setBulk(null);
                 }}
               />
-              <ul className="rows" aria-label="Archived cards">
-                {findCards(page.archived, query).map((card) => (
-                  <ArchivedRow
-                    key={card.id}
-                    card={card}
-                    busy={busy}
-                    now={now}
-                    onAct={(what, done) => act(card, what, done)}
+              {virtualizeArchived ? (
+                <div
+                  ref={archivedListAnchor}
+                  className="board-archived-virtual"
+                  role="list"
+                  aria-label="Archived cards"
+                >
+                  <VirtualList
+                    rows={archivedFlatRows}
+                    getScrollElement={() => archivedScrollParent}
+                    scrollMargin={archivedScrollMargin}
+                    stickyHeader={false}
+                    estimateSize={() => 120}
+                    renderRow={(row) =>
+                      row.type === "item" ? (
+                        <ArchivedRow
+                          card={row.item}
+                          busy={busy}
+                          now={now}
+                          onAct={(what, done) => act(row.item, what, done)}
+                        />
+                      ) : null
+                    }
+                    className="rows board-archived-list"
+                    role="presentation"
                   />
-                ))}
-              </ul>
-              {findCards(page.archived, query).length === 0 && (
+                </div>
+              ) : (
+                <ul className="rows" aria-label="Archived cards">
+                  {archivedFiltered.map((card) => (
+                    <ArchivedRow
+                      key={card.id}
+                      card={card}
+                      busy={busy}
+                      now={now}
+                      onAct={(what, done) => act(card, what, done)}
+                    />
+                  ))}
+                </ul>
+              )}
+              {archivedFiltered.length === 0 && (
                 <p className="card-status">No archived card matches.</p>
               )}
             </>

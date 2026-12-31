@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   checkShellUpdate: vi.fn<() => Promise<UpdateView>>(),
   installShellUpdate: vi.fn<() => Promise<void>>(),
   restartShellUpdate: vi.fn<() => Promise<void>>(),
+  goBackShellUpdate: vi.fn<() => Promise<void>>(),
   getShellUpdatePhase: vi.fn<() => Promise<ShellUpdatePhase>>(),
   onUpdateAvailable: vi.fn<(handler: (view: UpdateView) => void) => Promise<() => void>>(),
   onShellUpdateProgress: vi.fn<(handler: (phase: ShellUpdatePhase) => void) => Promise<() => void>>(),
@@ -19,7 +20,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { UP_TO_DATE, Updates } from "./Updates";
+import { GO_BACK, UP_TO_DATE, Updates } from "./Updates";
 
 const STABLE: UpdateView = {
   version: "3.5.0",
@@ -28,6 +29,7 @@ const STABLE: UpdateView = {
   note: null,
   available: null,
   rolledBack: null,
+  previousVersion: null,
   checkFailed: null,
 };
 const BETA: UpdateView = { ...STABLE, version: "3.5.0-beta.47", channel: "beta" };
@@ -40,6 +42,7 @@ describe("Updates", () => {
       api.checkShellUpdate,
       api.installShellUpdate,
       api.restartShellUpdate,
+      api.goBackShellUpdate,
       api.getShellUpdatePhase,
       api.onUpdateAvailable,
       api.onShellUpdateProgress,
@@ -139,6 +142,26 @@ describe("Updates", () => {
         "3.5.0-beta.48 didn't stay running after the update, so 3.5.0-beta.47 was put back.",
       ),
     ).toBeTruthy();
+  });
+
+  it("shows the previous version and goes back in one click", async () => {
+    api.getUpdateStatus.mockResolvedValue({
+      ...BETA,
+      previousVersion: "3.5.0-beta.46",
+    });
+    api.goBackShellUpdate.mockResolvedValue();
+    render(<Updates />);
+    expect(await screen.findByText("Previous version: 3.5.0-beta.46")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: GO_BACK }));
+    expect(api.goBackShellUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides go-back when no previous version is kept", async () => {
+    api.getUpdateStatus.mockResolvedValue(BETA);
+    render(<Updates />);
+    await screen.findByRole("button", { name: "Check now" });
+    expect(screen.queryByText(/Previous version:/)).toBeNull();
+    expect(screen.queryByRole("button", { name: GO_BACK })).toBeNull();
   });
 
   it("a copy that updates outside the app says how and offers no button", async () => {
