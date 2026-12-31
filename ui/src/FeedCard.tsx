@@ -863,7 +863,12 @@ export function IdeaRow({
                 {idea.verdict.line}
               </span>
             )}
-            {idea.summary && <span className="idea-summary">{idea.summary}</span>}
+            {idea.evidence && <span className="idea-evidence">{idea.evidence}</span>}
+            {idea.summary && (
+              <span className={idea.evidence ? "idea-summary idea-preview" : "idea-summary"}>
+                {idea.summary}
+              </span>
+            )}
           </span>
         </button>
         <CardCorner
@@ -874,6 +879,11 @@ export function IdeaRow({
           onCloseMenu={() => setMenu(false)}
           onDismiss={onDismiss}
         >
+          {idea.evidence && idea.summary && (
+            <div className="idea-more-preview" role="note">
+              {idea.summary}
+            </div>
+          )}
           {overflowChips.map((chip) => (
             <MenuItem
               key={`${chip.act}-${chip.index}`}

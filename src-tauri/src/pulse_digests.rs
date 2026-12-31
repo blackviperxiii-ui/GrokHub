@@ -104,10 +104,20 @@ fn local_day(now_ms: u64, offset_min: i32) -> String {
     day_key(local.div_euclid(1440))
 }
 
-fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
-    let offset = crate::pulse_feed::state(config_dir)
+fn local_utc_offset(config_dir: &Path) -> i32 {
+    // Prefer the live window/OS offset (learning hub) over a stale Pulse
+    // file, so ask offers use local time before Pulse is ever opened.
+    if nyx_core::learn::hub::offset_known() {
+        return nyx_core::learn::hub::utc_offset_min();
+    }
+    crate::pulse_feed::state(config_dir)
         .utc_offset_min
-        .unwrap_or(0);
+        .or_else(crate::scheduler::utc_offset)
+        .unwrap_or_else(crate::scheduler::os_offset)
+}
+
+fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
+    let offset = local_utc_offset(config_dir);
     let clock = nyx_core::LocalClock::at_offset(now, offset);
     let day = local_day(now, offset);
     let behavior = crate::settings::load(config_dir).behavior;
@@ -689,6 +699,8 @@ fn hobby_paths(ctx: &Ctx, sw: &Switches) -> usize {
 // ---------------------------------------------------------------------------
 // Repeated-ask automate offers.
 
+const ASK_OFFER_SURFACE: &str = "pulse_ask_offer";
+
 fn load_ask_ledger(config_dir: &Path) -> AskOfferLedger {
     std::fs::read_to_string(config_dir.join(ao::LEDGER_FILE))
         .ok()
@@ -702,30 +714,207 @@ fn save_ask_ledger(config_dir: &Path, ledger: &AskOfferLedger) {
     }
 }
 
-/// Log a typed user ask locally (intent + hour), the shell's half of the
-/// cabin's `note_ask_offer`. Called next to `pulse_feed::note_chat`.
+fn surface_dedup_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(nyx_core::surface_dedup::FILE_NAME)
+}
+
+fn load_surface_dedup(config_dir: &Path) -> nyx_core::surface_dedup::SurfaceDedupLedger {
+    nyx_core::surface_dedup::SurfaceDedupLedger::load(&surface_dedup_path(config_dir))
+}
+
+fn save_surface_dedup(config_dir: &Path, ledger: &nyx_core::surface_dedup::SurfaceDedupLedger) {
+    let _ = ledger.save(&surface_dedup_path(config_dir));
+}
+
+/// Record a dismissal in the shared cross-surface dedup ledger so other
+/// surfaces (such as routine offers) stay quiet on the same topic.
+pub fn record_surface_dismissed(config_dir: &Path, text: &str, extra: Option<&str>, now_ms: u64) {
+    let mut dedup = load_surface_dedup(config_dir);
+    dedup.note_dismissed(
+        text,
+        now_ms,
+        nyx_core::surface_dedup::DEFAULT_DISMISS_TTL_MS,
+    );
+    if let Some(other) = extra.map(str::trim).filter(|s| !s.is_empty()) {
+        dedup.note_dismissed(
+            other,
+            now_ms,
+            nyx_core::surface_dedup::DEFAULT_DISMISS_TTL_MS,
+        );
+    }
+    save_surface_dedup(config_dir, &dedup);
+}
+
+/// Record a Dismiss on an `askoffer:` card: suppress the topic for 30 days in
+/// `ask-offers.json` and share the dismissal via `surface-dedup.json`.
+pub fn dismiss_ask_offer(config_dir: &Path, card: &UpdateCard, now_ms: u64) {
+    if let Some(key) = ao::cluster_key_from_source(&card.source_id) {
+        let mut ledger = load_ask_ledger(config_dir);
+        ao::dismiss_cluster_at(&mut ledger, key, now_ms);
+        save_ask_ledger(config_dir, &ledger);
+    }
+    record_surface_dismissed(config_dir, &card.title, card.prompt.as_deref(), now_ms);
+}
+
+/// Record "Not interested" on an `askoffer:` card: suppress the topic for 30
+/// days AND pause all routine offers for 14 days.
+pub fn not_interested_ask_offer(config_dir: &Path, card: &UpdateCard, now_ms: u64) {
+    let mut ledger = load_ask_ledger(config_dir);
+    if let Some(key) = ao::cluster_key_from_source(&card.source_id) {
+        ao::dismiss_cluster_at(&mut ledger, key, now_ms);
+    }
+    ao::suppress_all_until(&mut ledger, now_ms);
+    save_ask_ledger(config_dir, &ledger);
+    record_surface_dismissed(config_dir, &card.title, card.prompt.as_deref(), now_ms);
+}
+
+/// Clean legacy/untyped/template/chatter ledger entries and remove any live
+/// `askoffer:` card that no longer passes the current bar. Returns the number
+/// of cards removed.
+pub fn cleanup_ask_offers(config_dir: &Path, cards: &mut Vec<UpdateCard>, now_ms: u64) -> usize {
+    let mut ledger = load_ask_ledger(config_dir);
+    if ao::cleanup_ledger(&mut ledger, now_ms) {
+        save_ask_ledger(config_dir, &ledger);
+    }
+    ao::prune_invalid_offer_cards(cards, &ledger, now_ms)
+}
+
+/// Log a typed user ask locally (origin, local clock, local day). Empty text
+/// is skipped so untyped turns never enter the ledger.
 pub fn note_ask(config_dir: &Path, text: &str, now_ms: u64) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     let sw = switches(config_dir);
     if !sw.ask_offers.enabled {
         return;
     }
-    // Prefer the live window/OS offset (learning hub) over a stale Pulse
-    // file, so ask offers use local time before Pulse is ever opened.
-    let offset = if nyx_core::learn::hub::offset_known() {
-        nyx_core::learn::hub::utc_offset_min()
-    } else {
-        crate::pulse_feed::state(config_dir)
-            .utc_offset_min
-            .unwrap_or(chrono::Local::now().offset().local_minus_utc() / 60)
-    };
+    let offset = local_utc_offset(config_dir);
     let clock = nyx_core::LocalClock::at_offset(now_ms, offset);
+    let day = local_day(now_ms, offset);
     let mut ledger = load_ask_ledger(config_dir);
-    ao::append_ask(&mut ledger, text, clock.hour, clock.weekday, now_ms);
+    ao::append_ask_with_origin(
+        &mut ledger,
+        trimmed,
+        ao::AskOrigin::Typed,
+        clock.hour,
+        clock.minute,
+        clock.weekday,
+        Some(day),
+        now_ms,
+    );
     save_ask_ledger(config_dir, &ledger);
+}
+
+type SurfaceTopicTexts = Vec<String>;
+type SurfaceTopicWords = Vec<Vec<String>>;
+
+fn collect_surface_topics(
+    config_dir: &Path,
+    all_cards: &[UpdateCard],
+    now_ms: u64,
+) -> (
+    SurfaceTopicTexts,
+    SurfaceTopicTexts,
+    SurfaceTopicWords,
+    SurfaceTopicWords,
+) {
+    let mut active = Vec::new();
+    for card in all_cards {
+        if card.status == UpdateStatus::Dismissed || ao::is_ask_offer_card(card) {
+            continue;
+        }
+        if !card.title.trim().is_empty() {
+            active.push(card.title.clone());
+        }
+        if let Some(prompt) = card.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            active.push(prompt.to_string());
+        }
+    }
+
+    // Active goal follow-ups on Home / Objectives.
+    let objectives = nyx_core::objectives::load(config_dir);
+    if let Some(f) = nyx_core::objectives::shown_follow_up(&objectives, now_ms) {
+        active.push(f.title);
+        active.push(f.line);
+        if !f.prompt.is_empty() {
+            active.push(f.prompt);
+        }
+    }
+    for f in nyx_core::objectives::due_follow_ups(&objectives, now_ms) {
+        active.push(f.title);
+        active.push(f.line);
+        if !f.prompt.is_empty() {
+            active.push(f.prompt);
+        }
+    }
+
+    // Proactive queued outreach.
+    let budget = crate::proactive::load_budget(config_dir);
+    for c in budget.queue {
+        if !c.topic.trim().is_empty() {
+            active.push(c.topic);
+        }
+        if !c.action.trim().is_empty() {
+            active.push(c.action);
+        }
+    }
+
+    // Saved follow-up chips (when present).
+    if let Ok(raw) = std::fs::read_to_string(config_dir.join("shell_follow_ups.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(map) = val.as_object() {
+                for entry in map.values() {
+                    if let Some(chips) = entry.get("chips").and_then(|c| c.as_array()) {
+                        for chip in chips {
+                            for field in ["label", "value"] {
+                                if let Some(s) = chip.get(field).and_then(|v| v.as_str()) {
+                                    if !s.trim().is_empty() {
+                                        active.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Shared surface-dedup ledger: keep already-stemmed topic words as vectors
+    // so matching never runs `topic_words` a second time (double-stem bug).
+    let mut dedup = load_surface_dedup(config_dir);
+    dedup.prune(now_ms);
+    let active_words: Vec<Vec<String>> = dedup
+        .live
+        .iter()
+        .filter(|e| e.surface != ASK_OFFER_SURFACE && !e.topic_words.is_empty())
+        .map(|e| e.topic_words.clone())
+        .collect();
+    let dismissed_words: Vec<Vec<String>> = dedup
+        .dismissed
+        .iter()
+        .filter(|e| !e.topic_words.is_empty())
+        .map(|e| e.topic_words.clone())
+        .collect();
+
+    (active, Vec::new(), active_words, dismissed_words)
 }
 
 fn ask_offers(ctx: &Ctx, sw: &Switches) -> usize {
     let mut ledger = load_ask_ledger(&ctx.config_dir);
+    let cleaned = ao::cleanup_ledger(&mut ledger, ctx.now);
+    if cleaned {
+        save_ask_ledger(&ctx.config_dir, &ledger);
+    }
+    let all_cards = cards(ctx);
+    let has_live_offer = all_cards
+        .iter()
+        .any(|c| ao::is_ask_offer_card(c) && c.status != UpdateStatus::Dismissed);
+    if cleaned || has_live_offer {
+        let _ = crate::pulse::prune_ask_offers(&ctx.config_dir, ctx.now);
+    }
     if ctx.now.saturating_sub(ledger.last_tick_ms) < ao::TICK_EVERY_MS {
         return 0;
     }
@@ -739,24 +928,58 @@ fn ask_offers(ctx: &Ctx, sw: &Switches) -> usize {
         .iter()
         .flat_map(|a| [a.name.clone(), a.instructions.clone()])
         .collect();
-    let live: Vec<String> = cards(ctx)
+    let all_cards = cards(ctx);
+    let live: Vec<String> = all_cards
         .iter()
         .filter(|c| c.status != UpdateStatus::Dismissed)
         .map(|c| c.source_id.clone())
         .filter(|s| !s.is_empty())
         .collect();
+    let (
+        active_surface_topics,
+        dismissed_surface_topics,
+        active_surface_topic_words,
+        dismissed_surface_topic_words,
+    ) = collect_surface_topics(&ctx.config_dir, &all_cards, ctx.now);
     let out = ao::tick(ao::TickInput {
         settings: &sw.ask_offers,
         ledger: &mut ledger,
         existing_autos: &existing,
         live_sources: &live,
+        active_surface_topics: &active_surface_topics,
+        dismissed_surface_topics: &dismissed_surface_topics,
+        active_surface_topic_words: &active_surface_topic_words,
+        dismissed_surface_topic_words: &dismissed_surface_topic_words,
         today: &ctx.day,
         now_ms: ctx.now,
     });
     save_ask_ledger(&ctx.config_dir, &ledger);
     let mut posted = 0;
+    let mut dedup = if out.cards.is_empty() {
+        None
+    } else {
+        Some(load_surface_dedup(&ctx.config_dir))
+    };
     for card in out.cards {
-        posted += post(ctx, card) as usize;
+        let title = card.title.clone();
+        let prompt = card.prompt.clone();
+        let ok = post(ctx, card);
+        if ok {
+            posted += 1;
+            if let Some(d) = dedup.as_mut() {
+                d.note_live(
+                    ASK_OFFER_SURFACE,
+                    prompt.as_deref().unwrap_or(&title),
+                    ctx.now,
+                    nyx_core::surface_dedup::DEFAULT_LIVE_TTL_MS,
+                );
+            }
+        }
+    }
+    if let Some(d) = dedup {
+        if posted > 0 {
+            save_surface_dedup(&ctx.config_dir, &d);
+        }
     }
     posted
 }

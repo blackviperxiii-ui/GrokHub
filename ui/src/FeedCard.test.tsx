@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PulsePost } from "./api";
+import type { PulseIdea, PulsePost } from "./api";
 
 const api = vi.hoisted(() => ({ pulseImage: vi.fn<(name: string) => Promise<string>>() }));
 const ext = vi.hoisted(() => ({ openExternal: vi.fn<(url: string) => Promise<void>>() }));
@@ -15,7 +15,14 @@ vi.mock("./external", async (importOriginal) => ({
   ...ext,
 }));
 
-import { CardButtons, FeedCard, Lightbox, lightboxAlt, type FeedCardProps } from "./FeedCard";
+import {
+  CardButtons,
+  FeedCard,
+  IdeaRow,
+  Lightbox,
+  lightboxAlt,
+  type FeedCardProps,
+} from "./FeedCard";
 
 beforeEach(() => {
   api.pulseImage.mockReset();
@@ -382,5 +389,58 @@ describe("Lightbox zoom, pan, keyboard, alt text, and Reduce motion", () => {
     } finally {
       delete document.documentElement.dataset.reduceMotion;
     }
+  });
+});
+
+describe("IdeaRow routine offer card", () => {
+  it("shows title, evidence line, clamped preview, full text in More, and single-click actions", async () => {
+    const onDo = vi.fn();
+    const onMoreLike = vi.fn();
+    const onDismiss = vi.fn();
+    const onNotInterested = vi.fn();
+    const idea: PulseIdea = {
+      id: "ask-1",
+      title: "You've asked for this 3 times on Mon, Wed and Fri, around 11 AM. Want me to do it automatically?",
+      icon: "⏰",
+      summary: "Preview: every weekday at 11 AM, check greenhouse humidity readings",
+      evidence: "You asked this on Mon, Wed and Fri around 11 AM.",
+      kind: "Automate",
+      action: "every weekday at 11 AM, check greenhouse humidity readings",
+      verdict: null,
+      fix: "",
+      more: "",
+      chips: [],
+      loved: false,
+      skill: false,
+    };
+    const { container } = render(
+      <ul>
+        <IdeaRow
+          idea={idea}
+          busy={false}
+          onDo={onDo}
+          onMoreLike={onMoreLike}
+          onDismiss={onDismiss}
+          onNotInterested={onNotInterested}
+        />
+      </ul>,
+    );
+
+    expect(screen.getByText(idea.title)).toBeVisible();
+    expect(screen.getByText(idea.evidence!)).toHaveClass("idea-evidence");
+    expect(container.querySelector(".idea-summary")).toHaveClass("idea-preview");
+
+    await userEvent.click(screen.getByRole("button", { name: "Like" }));
+    expect(onMoreLike).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Let's do it" }));
+    expect(onDo).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("note")).toHaveTextContent(idea.summary);
+    await userEvent.click(screen.getByRole("menuitem", { name: "Not interested" }));
+    expect(onNotInterested).toHaveBeenCalledTimes(1);
   });
 });
