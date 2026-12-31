@@ -392,7 +392,10 @@ fn git_inspection(command: &str) -> bool {
         return false;
     }
     let words: Vec<&str> = command.split_whitespace().collect();
-    let Some(at) = words.iter().position(|w| *w == "git") else {
+    let Some(at) = words.iter().position(|w| {
+        let lower = w.to_ascii_lowercase();
+        lower == "git" || lower == "git.exe"
+    }) else {
         return false;
     };
     if at > 0 {
@@ -432,6 +435,36 @@ fn git_inspection(command: &str) -> bool {
     let Some(verb) = words.get(i) else {
         return false;
     };
+    if matches!(
+        *verb,
+        "version" | "--version" | "-v" | "help" | "--help" | "-h"
+    ) {
+        return words[i + 1..].is_empty()
+            || (*verb == "help"
+                && !words[i + 1..].iter().any(|w| {
+                    let lower = w.to_ascii_lowercase();
+                    lower == "git" || lower == "push" || lower == "send-pack"
+                }));
+    }
+    if *verb == "branch" {
+        return words[i + 1..].iter().all(|w| {
+            matches!(
+                *w,
+                "--show-current"
+                    | "-a"
+                    | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-l"
+                    | "--list"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--no-color"
+            ) || w.starts_with("--sort=")
+                || w.starts_with("--format=")
+        });
+    }
     if !matches!(
         *verb,
         "status"
@@ -1021,5 +1054,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn git_inspection_and_hard_classify_handle_readonly_and_ship_commands() {
+        for cmd in [
+            "git --version",
+            "git.exe --version",
+            "GIT.EXE status",
+            "git log -n 5",
+            "git branch --show-current",
+            "git branch -a --no-color",
+            "git help status",
+        ] {
+            assert!(git_inspection(cmd), "should allow read-only: {cmd}");
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                crate::harness::classify("run_terminal_command", &args),
+                crate::harness::HardHit::None,
+                "{cmd}"
+            );
+        }
+        assert!(!git_inspection("git branch -D feature"));
+        assert!(!git_inspection("git branch new-branch"));
+        assert!(!git_inspection("git push origin main"));
+        for cmd in [
+            "git push origin main",
+            r#"powershell -NoProfile -Command "git push origin main""#,
+            "powershell -Command git push",
+            "gh pr create --title x --body y",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            assert_eq!(
+                crate::harness::classify("run_terminal_command", &args),
+                crate::harness::HardHit::Class(HardClass::Ship),
+                "{cmd}"
+            );
+        }
     }
 }

@@ -1,0 +1,1 @@
+- Chat no longer shows slow-model or drafter no-room advisories under replies; those stay in the health log and Settings Slow rating.

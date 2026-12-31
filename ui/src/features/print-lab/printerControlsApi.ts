@@ -2,6 +2,7 @@ import { call } from "../../transport";
 import type { TelemetryView } from "./api";
 
 export type HomeAxes = "all" | "xy" | "z";
+export type FanKind = "part" | "aux" | "case";
 
 export type PrinterControl =
   | { kind: "pause" }
@@ -9,6 +10,9 @@ export type PrinterControl =
   | { kind: "cancel" }
   | { kind: "temps"; nozzle: number | null; bed: number | null; chamber: number | null }
   | { kind: "light"; on: boolean }
+  | { kind: "fan"; fan: FanKind; percent: number }
+  | { kind: "speed"; percent: number }
+  | { kind: "flow"; percent: number }
   | { kind: "home"; axes: HomeAxes }
   | { kind: "exclude_object"; name: string };
 

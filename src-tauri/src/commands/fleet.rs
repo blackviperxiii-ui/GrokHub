@@ -431,6 +431,30 @@ pub(crate) async fn set_sync_category(
     off_main(move || {
         let cat = parse_sync_category(&category)?;
         let next = nyx_core::sync_settings::set_category_enabled(&dir, cat, on)?;
+        // Keep Sync 05 mesh-collection gates in lockstep with Devices → What syncs.
+        if let Some(mesh_cat) = match cat {
+            nyx_core::sync_settings::SyncCategory::Workboard => {
+                Some(nyx_core::mesh_collections::SyncCategory::Workboard)
+            }
+            nyx_core::sync_settings::SyncCategory::Notifications => {
+                Some(nyx_core::mesh_collections::SyncCategory::Notices)
+            }
+            nyx_core::sync_settings::SyncCategory::PrintLab => {
+                Some(nyx_core::mesh_collections::SyncCategory::PrintLab)
+            }
+            nyx_core::sync_settings::SyncCategory::Learning => {
+                Some(nyx_core::mesh_collections::SyncCategory::Learning)
+            }
+            nyx_core::sync_settings::SyncCategory::Routines => {
+                Some(nyx_core::mesh_collections::SyncCategory::Routines)
+            }
+            nyx_core::sync_settings::SyncCategory::Chats => {
+                Some(nyx_core::mesh_collections::SyncCategory::ChatOrg)
+            }
+            _ => None,
+        } {
+            let _ = nyx_core::mesh_collections::set_category(&dir, mesh_cat, on);
+        }
         if on {
             hub_join::notify_wake();
         }

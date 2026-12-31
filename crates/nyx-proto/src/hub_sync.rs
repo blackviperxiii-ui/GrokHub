@@ -366,6 +366,33 @@ pub struct EditableItemRecord {
     pub deleted_at_ms: u64,
 }
 
+/// One allowlisted collection item or tombstone inside an E2EE sync delta.
+///
+/// Payloads are explicit allowlists per kind — never a raw local store dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionSyncRecord {
+    /// Kind token without trailing colon (`work`, `loop`, `chatpin`, …).
+    pub kind: String,
+    /// Stable item id without the kind prefix.
+    pub id: String,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<SyncHlc>,
+    #[serde(default)]
+    pub origin_device: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+    /// Allowlisted payload; absent on tombstones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
 /// A synced E2EE conflict copy created when concurrent differing edits collide.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -430,6 +457,9 @@ pub struct AmrDelta {
     pub conflict_copies: Vec<SyncConflictCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<SyncCaps>,
+    /// Workboard, open loops, pins, notices, Print Lab, learning, routines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<CollectionSyncRecord>,
     #[serde(default)]
     pub cursor_expired: bool,
 }
@@ -447,6 +477,7 @@ impl AmrDelta {
             && self.edge_tombstones.is_empty()
             && self.editable_items.is_empty()
             && self.conflict_copies.is_empty()
+            && self.collections.is_empty()
     }
 }
 

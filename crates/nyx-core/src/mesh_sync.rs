@@ -33,10 +33,11 @@ use serde::{Deserialize, Serialize};
 use crate::amr::{AmrError, AmrStore};
 use crate::hub_sync::{
     AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, CausalOrder, ChatSyncMessage,
-    ChatSyncRecord, EditableItemRecord, SkillSyncRecord, SyncCaps, SyncConflictCopy, SyncHlc,
-    SyncPrefEntry, VersionVector,
+    ChatSyncRecord, CollectionSyncRecord, EditableItemRecord, SkillSyncRecord, SyncCaps,
+    SyncConflictCopy, SyncHlc, SyncPrefEntry, VersionVector,
 };
 use crate::mesh_chat::{self, ParsedChat};
+use crate::mesh_collections;
 
 /// Legacy item-log file (migrated to SQLite on first open).
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
@@ -108,6 +109,15 @@ pub enum ItemKind {
     ChatState,
     EditableDoc,
     ConflictCopy,
+    WorkCard,
+    OpenLoop,
+    ChatPin,
+    NotificationState,
+    PrintLab,
+    LearningBelief,
+    LearningHabit,
+    Routine,
+    Automation,
 }
 
 impl ItemKind {
@@ -121,6 +131,15 @@ impl ItemKind {
             Self::ChatState => "chatstate:",
             Self::EditableDoc => "doc:",
             Self::ConflictCopy => "conflict:",
+            Self::WorkCard => "work:",
+            Self::OpenLoop => "loop:",
+            Self::ChatPin => "chatpin:",
+            Self::NotificationState => "notice:",
+            Self::PrintLab => "print:",
+            Self::LearningBelief => "learnbelief:",
+            Self::LearningHabit => "learnhabit:",
+            Self::Routine => "routine:",
+            Self::Automation => "automation:",
         }
     }
 
@@ -128,19 +147,44 @@ impl ItemKind {
         format!("{}{name}", self.prefix())
     }
 
-    fn parse(key: &str) -> Option<(Self, &str)> {
+    pub(crate) fn parse(key: &str) -> Option<(Self, &str)> {
+        // Longer / more specific prefixes first where needed.
         [
+            Self::LearningBelief,
+            Self::LearningHabit,
+            Self::NotificationState,
+            Self::ChatState,
+            Self::ChatPin,
+            Self::ChatMsg,
+            Self::Attachment,
+            Self::WorkCard,
+            Self::OpenLoop,
+            Self::PrintLab,
+            Self::Routine,
+            Self::Automation,
             Self::Skill,
             Self::Pref,
             Self::Chat,
-            Self::ChatMsg,
-            Self::Attachment,
-            Self::ChatState,
             Self::EditableDoc,
             Self::ConflictCopy,
         ]
         .into_iter()
         .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
+    }
+
+    fn is_collection(self) -> bool {
+        matches!(
+            self,
+            Self::WorkCard
+                | Self::OpenLoop
+                | Self::ChatPin
+                | Self::NotificationState
+                | Self::PrintLab
+                | Self::LearningBelief
+                | Self::LearningHabit
+                | Self::Routine
+                | Self::Automation
+        )
     }
 }
 
@@ -216,6 +260,7 @@ struct LiveItems {
     gone_prefs: BTreeMap<String, crate::hub_sync::GonePref>,
     editable_docs: BTreeMap<String, EditableItemRecord>,
     conflict_copies: BTreeMap<String, SyncConflictCopy>,
+    collections: BTreeMap<String, CollectionSyncRecord>,
 }
 
 static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -393,7 +438,8 @@ pub fn count_pending_items_for(config_dir: &Path, peer_id: &str, since_items: u6
     let settings = crate::sync_settings::load_sync_settings(config_dir);
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     let now_ms = crate::now_ms();
-    let Ok((log, _)) = refresh_items(config_dir, now_ms) else {
+    let device_id = mesh_collections::local_hub_device_id(config_dir).unwrap_or_default();
+    let Ok((log, _)) = refresh_items(config_dir, &device_id, now_ms) else {
         return 0;
     };
     let peer = if peer_id.trim().is_empty() {
@@ -432,6 +478,23 @@ pub fn count_pending_items_for(config_dir: &Path, peer_id: &str, since_items: u6
                     settings.categories.is_enabled(editable_doc_category(kind))
                 }
                 Some((ItemKind::ConflictCopy, _)) => true,
+                Some((
+                    kind @ (ItemKind::WorkCard
+                    | ItemKind::OpenLoop
+                    | ItemKind::ChatPin
+                    | ItemKind::NotificationState
+                    | ItemKind::PrintLab
+                    | ItemKind::LearningBelief
+                    | ItemKind::LearningHabit
+                    | ItemKind::Routine
+                    | ItemKind::Automation),
+                    _,
+                )) => {
+                    let token = kind.prefix().trim_end_matches(':');
+                    mesh_collections::category_for_kind_token(token)
+                        .map(|c| mesh_collections::category_enabled(config_dir, c))
+                        .unwrap_or(false)
+                }
                 None => false,
             }
         })
@@ -498,6 +561,10 @@ fn mark_page_held_by(config_dir: &Path, page: &SyncPage, peer: &str) {
         );
         dirty = true;
     }
+    for rec in &page.delta.collections {
+        mark_held_by(&mut log, &format!("{}:{}", rec.kind, rec.id), peer);
+        dirty = true;
+    }
     if dirty {
         let _ = write_item_log(config_dir, &log);
     }
@@ -511,6 +578,7 @@ fn skip_echo(meta: &ItemMeta, for_peer: Option<&str>) -> bool {
 fn excluded_session_for_key(key: &str) -> Option<&str> {
     match ItemKind::parse(key) {
         Some((ItemKind::Chat, id)) => Some(id),
+        Some((ItemKind::ChatPin, id)) => Some(id),
         Some((ItemKind::ChatMsg, rest)) => rest.split_once('/').map(|(sid, _)| sid),
         Some((ItemKind::Attachment, rel)) => rel.split_once('/').map(|(sid, _)| sid),
         _ => None,
@@ -686,7 +754,11 @@ fn write_editable_doc(config_dir: &Path, rec: &EditableItemRecord) -> Result<(),
 ///
 /// Lock order: [`crate::chat_sync_policy`] gate (inside `load_policy`), then
 /// [`ITEM_LOG_LOCK`]. Never hold the policy gate across network I/O.
-fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems), String> {
+fn refresh_items(
+    config_dir: &Path,
+    device_id: &str,
+    now_ms: u64,
+) -> Result<(ItemLog, LiveItems), String> {
     let policy = crate::chat_sync_policy::load_policy(config_dir);
     let settings = crate::sync_settings::load_sync_settings(config_dir);
     let node_id = crate::sync_clock::local_vv_node_id(config_dir, "");
@@ -703,6 +775,7 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
         gone_prefs: BTreeMap::new(),
         editable_docs: BTreeMap::new(),
         conflict_copies: BTreeMap::new(),
+        collections: BTreeMap::new(),
     };
     if settings.categories.skills {
         for rec in crate::skill::export_sync_skills(&skills_dir) {
@@ -727,7 +800,8 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
         }
     }
     // Excluded or disabled-category chats stay in `present_*` so stopping sync
-    // never tombstones peers.
+    // never tombstones peers. Corrupt policy pauses chat/attachment export while
+    // memory/skills/prefs continue.
     let (mut present_chats, parsed_chats) = mesh_chat::scan_live_chats(config_dir);
     for id in policy.retained_excluded_ids() {
         present_chats.insert(id);
@@ -861,6 +935,16 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
     for (key, rec) in &live.editable_docs {
         dirty |= bump_item_for(&mut log, key, rec.content_hash.clone(), None, &node_id);
     }
+    live.collections = mesh_collections::scan_live_collections(config_dir, device_id, now_ms);
+    for (key, rec) in &live.collections {
+        dirty |= bump_item_for(
+            &mut log,
+            key,
+            mesh_collections::collection_digest(rec),
+            None,
+            &node_id,
+        );
+    }
     for (key, copy) in &live.conflict_copies {
         let flag = if copy.resolved { "resolved" } else { "open" };
         let res_ts = copy.resolved_hlc.as_ref().map_or(0, |h| h.physical_ms);
@@ -956,6 +1040,27 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
             dirty |= bump_item_for(&mut log, &key, String::new(), Some(now_ms), &node_id);
             let _ = mesh_chat::remove_pending_attachment(config_dir, &sid, &name);
         }
+    }
+
+    let log_keys: std::collections::BTreeSet<String> = log.items.keys().cloned().collect();
+    let retained = mesh_collections::retained_present_keys(config_dir, &log_keys);
+    let gone_collections: Vec<String> = log
+        .items
+        .iter()
+        .filter(|(_, meta)| meta.gone_at_ms.is_none())
+        .filter_map(|(key, _)| match ItemKind::parse(key) {
+            Some((kind, _)) if kind.is_collection() => {
+                if live.collections.contains_key(key) || retained.contains(key) {
+                    None
+                } else {
+                    Some(key.clone())
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    for key in gone_collections {
+        dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
     }
     if dirty {
         write_item_log(config_dir, &log)?;
@@ -1505,7 +1610,8 @@ fn export_page_in_gated(
             more: true,
         });
     }
-    let (log, mut live) = refresh_items(config_dir, now_ms).map_err(MeshError::Failed)?;
+    let (log, mut live) =
+        refresh_items(config_dir, device_id, now_ms).map_err(MeshError::Failed)?;
     // Persist pref HLCs only when building an outbound page (refresh scans
     // without stamping so inbound apply is not beaten by a fresh local stamp).
     for entry in crate::app_json::export_safe_app_prefs(config_dir, now_ms)
@@ -1550,7 +1656,9 @@ fn export_page_in_gated(
             || !delta.chats.is_empty()
             || !delta.attachments.is_empty()
             || !delta.editable_items.is_empty()
-            || !delta.conflict_copies.is_empty();
+            || !delta.conflict_copies.is_empty()
+            || !delta.chat_states.is_empty()
+            || !delta.collections.is_empty();
         let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
         match ItemKind::parse(key) {
             Some((ItemKind::Skill, name)) => {
@@ -1804,6 +1912,59 @@ fn export_page_in_gated(
                 used = used.saturating_add(len);
                 delta.attachments.push(rec);
             }
+            Some((
+                ItemKind::WorkCard
+                | ItemKind::OpenLoop
+                | ItemKind::ChatPin
+                | ItemKind::NotificationState
+                | ItemKind::PrintLab
+                | ItemKind::LearningBelief
+                | ItemKind::LearningHabit
+                | ItemKind::Routine
+                | ItemKind::Automation,
+                _,
+            )) => {
+                // Legacy peers (newest_first) never receive collection kinds.
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let rec = match (&meta.gone_at_ms, live.collections.get(key)) {
+                    (None, Some(rec)) => rec.clone(),
+                    (Some(at), _) => {
+                        let (kind_token, id) = key
+                            .split_once(':')
+                            .map(|(k, i)| (k.to_string(), i.to_string()))
+                            .unwrap_or_else(|| ("unknown".into(), key.clone()));
+                        CollectionSyncRecord {
+                            kind: kind_token,
+                            id,
+                            schema_version: mesh_collections::SCHEMA_VERSION,
+                            hlc: crate::hub_sync::SyncHlc {
+                                physical_ms: *at,
+                                logical: 0,
+                                node_id: device_id.to_string(),
+                            },
+                            parents: Vec::new(),
+                            origin_device: device_id.to_string(),
+                            deleted: true,
+                            deleted_at_ms: *at,
+                            payload: None,
+                        }
+                    }
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                };
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
+                delta.collections.push(rec);
+            }
             Some((ItemKind::EditableDoc, rest)) => {
                 if newest_first {
                     last_rev = meta.rev;
@@ -1870,7 +2031,9 @@ fn export_page_in_gated(
         let taken = !delta.skills.is_empty()
             || !delta.prefs.is_empty()
             || !delta.chats.is_empty()
-            || !delta.attachments.is_empty();
+            || !delta.attachments.is_empty()
+            || !delta.chat_states.is_empty()
+            || !delta.collections.is_empty();
         if !taken || used.saturating_add(len) <= max_bytes {
             delta.prefs.push(entry.clone());
         } else {
@@ -1916,6 +2079,7 @@ pub struct ApplyReport {
     pub chats_deleted: usize,
     pub attachments_applied: usize,
     pub attachments_deleted: usize,
+    pub collections_applied: usize,
     pub missing_blobs: Vec<String>,
     pub paused: bool,
     pub conflicts_created: usize,
@@ -2648,12 +2812,51 @@ pub fn apply_page_from(
                 );
                 dirty = true;
             }
+            for rec in &delta.collections {
+                mark_from_peer(&mut log, &format!("{}:{}", rec.kind, rec.id), peer_id);
+                dirty = true;
+            }
             if dirty {
                 let _ = write_item_log(config_dir, &log);
             }
         }
     }
-    let _ = refresh_items(config_dir, now_ms);
+
+    if !delta.collections.is_empty() {
+        let applied = mesh_collections::apply_collections(
+            config_dir,
+            &delta.source_device_id,
+            &delta.collections,
+            now_ms,
+        )
+        .map_err(MeshError::Failed)?;
+        report.collections_applied = applied;
+        if applied > 0 {
+            let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+            let mut dirty = false;
+            for rec in &delta.collections {
+                let key = format!("{}:{}", rec.kind, rec.id);
+                if rec.deleted {
+                    dirty |= bump_tombstone(&mut log, &key, rec.deleted_at_ms.max(1));
+                } else {
+                    dirty |= bump_item(
+                        &mut log,
+                        &key,
+                        mesh_collections::collection_digest(rec),
+                        None,
+                    );
+                }
+            }
+            if dirty {
+                write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+            }
+        }
+    }
+
+    // Never pass the literal "local" — that would lock unassigned routines.
+    let refresh_id = mesh_collections::local_hub_device_id(config_dir).unwrap_or_default();
+    let _ = refresh_items(config_dir, &refresh_id, now_ms);
     if !peer_id.is_empty() || !merged_item_meta.is_empty() {
         let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut log) = read_item_log(config_dir) {
@@ -2700,6 +2903,9 @@ pub fn apply_page_from(
                         peer_id,
                     );
                 }
+            }
+            for rec in &delta.collections {
+                mark_from_peer(&mut log, &format!("{}:{}", rec.kind, rec.id), peer_id);
             }
             let _ = write_item_log(config_dir, &log);
         }
@@ -2999,7 +3205,7 @@ pub fn sync_with_peer_opts(
     let pass = crate::mesh_sync_pass::SyncPassGuard::begin(me.config_dir, catchup);
     // One scan at the start of the pass; later export_page calls reuse the
     // on-disk item log without a full attachment re-hash when the scan cache hits.
-    let _ = refresh_items(me.config_dir, now_ms).map_err(MeshError::Failed)?;
+    let _ = refresh_items(me.config_dir, me.device_id, now_ms).map_err(MeshError::Failed)?;
     pass.mark_refresh_done();
     let mut run = SyncRun::default();
     let settings = crate::sync_settings::load_sync_settings(me.config_dir);
@@ -3117,6 +3323,11 @@ pub fn sync_with_peer_opts(
         // Recheck immediately before push: if any included chat became
         // excluded since export started, strip those records.
         strip_excluded_from_page(me.config_dir, &mut page);
+        mesh_collections::strip_unsupported_collections(
+            &mut page.delta,
+            me.config_dir,
+            link.peer_id(),
+        );
         if page.delta.is_empty() {
             cursors.pushed = page.next;
             save(cursors, &ApplyReport::default());

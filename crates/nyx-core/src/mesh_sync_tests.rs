@@ -713,8 +713,8 @@ fn item_log_survives_a_restart_and_only_bumps_on_change() {
     let now = crate::now_ms();
     let a = Device::new("a");
     a.write_skill("alpha", "Say alpha.");
-    let (first, _) = refresh_items(&a.dir, now).unwrap();
-    let (again, _) = refresh_items(&a.dir, now).unwrap();
+    let (first, _) = refresh_items(&a.dir, &a.id, now).unwrap();
+    let (again, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(first, again);
     assert_eq!(first.cursor, 1);
     let page = export_page(
@@ -749,7 +749,7 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         "---\nname: My Helper\ndescription: helper\n---\nSay hi.\n",
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(
         live.skills.contains_key("skill:my-helper"),
         "{:?}",
@@ -766,14 +766,14 @@ fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() 
         ),
     )
     .unwrap();
-    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    let (log, live) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert!(!live.skills.contains_key("skill:my-helper"));
     let meta = &log.items["skill:my-helper"];
     assert_eq!(meta.gone_at_ms, None);
     assert_eq!(meta.rev, rev);
     // Only a missing folder is a tombstone.
     fs::remove_dir_all(&dir).unwrap();
-    let (log, _) = refresh_items(&a.dir, now).unwrap();
+    let (log, _) = refresh_items(&a.dir, &a.id, now).unwrap();
     assert_eq!(log.items["skill:my-helper"].gone_at_ms, Some(now));
 }
 
@@ -784,7 +784,7 @@ fn an_older_peer_gets_the_newest_item_changes_that_fit_one_legacy_page() {
     let body = "Step. ".repeat(1200);
     for i in 0..12 {
         a.write_skill(&format!("bulk-{i:02}"), &body);
-        refresh_items(&a.dir, now).unwrap();
+        refresh_items(&a.dir, &a.id, now).unwrap();
     }
     a.write_skill("fresh-edit", "Say fresh.");
     let page = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
@@ -1474,7 +1474,7 @@ fn reenabled_chat_syncs_missed_changes_both_ways() {
     assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
 
     let before = read_item_log(&a.dir).unwrap().cursor;
-    refresh_items(&a.dir, now + 30).unwrap();
+    refresh_items(&a.dir, &a.id, now + 30).unwrap();
     let after = read_item_log(&a.dir).unwrap().cursor;
     assert_eq!(before, after, "quiet refresh must not re-bump resume");
 }

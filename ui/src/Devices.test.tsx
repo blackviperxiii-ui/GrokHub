@@ -9,7 +9,9 @@ import type {
   HubJoin,
   RemoteFleetView,
   Share,
+  SyncCategoryRow,
 } from "./api";
+import type { SyncCategoryKey, SyncSettings } from "./features/sync/syncApi";
 
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
@@ -44,31 +46,65 @@ const api = vi.hoisted(() => ({
   approveCompanion: vi.fn<(id: string, allowed: string[]) => Promise<Companions>>(),
   setCompanionAllowed: vi.fn<(id: string, allowed: string[]) => Promise<Companions>>(),
   removeCompanion: vi.fn<(id: string) => Promise<Companions>>(),
+  getSyncCategories: vi.fn<() => Promise<SyncCategoryRow[]>>(),
+  setSyncCategory: vi.fn<(id: SyncCategoryRow["id"], enabled: boolean) => Promise<SyncCategoryRow[]>>(),
 }));
 
 vi.mock("./api", () => api);
 
-const syncApi = vi.hoisted(() => ({
-  getSyncStatus: vi.fn(async () => null),
-  subscribeSyncStatus: vi.fn(async () => () => {}),
-  syncAllFleetPeers: vi.fn(async () => null),
-  setFleetPeerPaused: vi.fn(async () => null),
-  getSyncSettings: vi.fn(async () => null),
-  setSyncCategory: vi.fn(async () => null),
-  setSyncAttachmentMaxMb: vi.fn(async () => null),
-  setSyncAutoDownloadAttachments: vi.fn(async () => null),
-  getSyncActivity: vi.fn(async () => ({ entries: [], total: 0, hasMore: false })),
-  clearSyncActivity: vi.fn(async () => undefined),
-  getSyncConflicts: vi.fn(async () => []),
-  resolveSyncConflict: vi.fn(async () => []),
-  getShareQr: vi.fn(async () => null),
-  parsePairQr: vi.fn(async () => null),
-  startVerifiedJoin: vi.fn(async () => null),
-  confirmVerifiedJoin: vi.fn(async () => null),
-  pollVerifiedJoin: vi.fn(async () => null),
-  getSharePendingPair: vi.fn(async () => null),
-  confirmSharePair: vi.fn(async () => null),
-}));
+const syncApi = vi.hoisted(() => {
+  const defaults: SyncSettings = {
+    pausedPeers: [],
+    categories: {
+      chats: true,
+      attachments: true,
+      memory: true,
+      skills: true,
+      preferences: true,
+      workboard: true,
+      notifications: true,
+      printLab: true,
+      learning: false,
+      routines: false,
+      savedLocations: false,
+    },
+    attachmentMaxMb: 8,
+    autoDownloadAttachments: true,
+  };
+  return {
+    defaults,
+    getSyncStatus: vi.fn(async () => null),
+    subscribeSyncStatus: vi.fn(async () => () => {}),
+    syncAllFleetPeers: vi.fn(async () => null),
+    setFleetPeerPaused: vi.fn(async () => null),
+    getSyncSettings: vi.fn<() => Promise<SyncSettings>>(async () => defaults),
+    setSyncCategory: vi.fn<(key: SyncCategoryKey, on: boolean) => Promise<SyncSettings>>(
+      async (key, on) => ({
+        ...defaults,
+        categories: { ...defaults.categories, [key]: on },
+      }),
+    ),
+    setSyncAttachmentMaxMb: vi.fn<(mb: number) => Promise<SyncSettings>>(async (mb) => ({
+      ...defaults,
+      attachmentMaxMb: mb,
+    })),
+    setSyncAutoDownloadAttachments: vi.fn<(on: boolean) => Promise<SyncSettings>>(async (on) => ({
+      ...defaults,
+      autoDownloadAttachments: on,
+    })),
+    getSyncActivity: vi.fn(async () => ({ entries: [], total: 0, hasMore: false })),
+    clearSyncActivity: vi.fn(async () => undefined),
+    getSyncConflicts: vi.fn(async () => []),
+    resolveSyncConflict: vi.fn(async () => []),
+    getShareQr: vi.fn(async () => null),
+    parsePairQr: vi.fn(async () => null),
+    startVerifiedJoin: vi.fn(async () => null),
+    confirmVerifiedJoin: vi.fn(async () => null),
+    pollVerifiedJoin: vi.fn(async () => null),
+    getSharePendingPair: vi.fn(async () => null),
+    confirmSharePair: vi.fn(async () => null),
+  };
+});
 
 vi.mock("./features/sync/syncApi", async (orig) => {
   const actual = await orig<typeof import("./features/sync/syncApi")>();
@@ -144,6 +180,27 @@ const JOINED: HubJoin = {
   lastSentAt: NOW - 2 * MINUTE,
   lastError: null,
 };
+
+const SYNC_CATEGORIES: SyncCategoryRow[] = [
+  { id: "workboard", enabled: true, optIn: false, label: "Workboard & Open Loops", note: "" },
+  { id: "chatOrg", enabled: true, optIn: false, label: "Chat pins & folders", note: "" },
+  { id: "notices", enabled: true, optIn: false, label: "Notification read state", note: "" },
+  { id: "printLab", enabled: true, optIn: false, label: "Print Lab filament & calibration", note: "" },
+  {
+    id: "learning",
+    enabled: false,
+    optIn: true,
+    label: "Adaptive Learning",
+    note: "Shares portable preferences and habits across paired computers. Sensitive, health, and location details stay on this computer.",
+  },
+  {
+    id: "routines",
+    enabled: false,
+    optIn: true,
+    label: "Routines & automations",
+    note: "Shares portable definitions. Each routine runs only on its owner device.",
+  },
+];
 
 const COMPANIONS_OFF_VIEW: Companions = { on: false, port: 18767, code: "", address: "", companions: [] };
 const COMPANIONS_ON: Companions = { on: true, port: 18767, code: "ABC-123", address: "192.168.1.20", companions: [] };
@@ -252,6 +309,13 @@ describe("Devices", () => {
     api.getRemoteFleetStatus.mockResolvedValue(null);
     api.setAwayFromHome.mockReset();
     api.setCloudflareTunnel.mockReset();
+    api.getSyncCategories.mockReset();
+    api.setSyncCategory.mockReset();
+    api.getSyncCategories.mockResolvedValue(SYNC_CATEGORIES);
+    api.getSyncPersonalLocations.mockReset();
+    api.setSyncPersonalLocations.mockReset();
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
   });
 
   it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {
@@ -260,10 +324,12 @@ describe("Devices", () => {
 
     const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
     const joinSection = screen.getByRole("region", { name: "Join another computer" });
+    const syncSection = screen.getByRole("region", { name: "What syncs" });
     const moreDetails = screen.getByLabelText("Background service details");
 
     expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(joinSection.compareDocumentPosition(syncSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(syncSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // Pairing guidance must describe the data sync, not just Fleet telemetry.
     expect(joinSection).toHaveTextContent("sync both ways");
     expect(joinSection).toHaveTextContent("memory, verified skills, supported settings, chats and eligible attachments");
@@ -276,6 +342,25 @@ describe("Devices", () => {
     expect(moreDetails).toHaveAttribute("open");
     expect(screen.getByRole("generic", { name: "Companions" })).toBeVisible();
     expect(screen.getByLabelText("Task for this PC")).toBeVisible();
+  });
+
+  it("loads sync categories off by default for learning and routines, and toggles without confirm", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    syncApi.getSyncSettings.mockResolvedValue(syncApi.defaults);
+    syncApi.setSyncCategory.mockImplementation(async (key, on) => ({
+      ...syncApi.defaults,
+      categories: { ...syncApi.defaults.categories, [key]: on },
+    }));
+    const user = userEvent.setup();
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const syncCard = await screen.findByRole("group", { name: "Sync categories" });
+    const learning = within(syncCard).getByRole("switch", { name: "Sync Learning" });
+    const routines = within(syncCard).getByRole("switch", { name: "Sync Routines" });
+    expect(learning).toHaveAttribute("aria-checked", "false");
+    expect(routines).toHaveAttribute("aria-checked", "false");
+    await user.click(learning);
+    expect(syncApi.setSyncCategory).toHaveBeenCalledWith("learning", true);
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
   });
 
   it("starts companions and shows the code and the command to type on the companion", async () => {

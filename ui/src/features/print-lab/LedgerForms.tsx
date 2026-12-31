@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { errorText } from "../../errorText";
-import type { Resin, ResinEdit, SlotAt, Spool, SpoolEdit, UntrackedSlot } from "./ledgerApi";
+import { CalibrationFields } from "./CalibrationFields";
+import type { Measurement, Resin, ResinEdit, SlotAt, Spool, SpoolEdit, UntrackedSlot } from "./ledgerApi";
 
 const MATERIALS = ["PLA", "PETG", "ABS", "ASA", "TPU", "PET", "PLA-CF", "PC", "PA"];
 const RESINS = ["Standard", "Water washable", "ABS-like", "Tough", "Flexible", "Castable"];
@@ -116,7 +117,9 @@ export function SpoolForm({ spool, printers, slots, onSave, onCancel }: {
   const [printer, setPrinter] = useState(spool.printer ?? "");
   const [slot, setSlot] = useState<SlotAt | null>(spool.slot ?? null);
   const materials = useId();
+  const [measurements, setMeasurements] = useState<Measurement[]>([]);
 
+  const current = measurements.filter((entry) => entry.material.toLowerCase() === material.trim().toLowerCase());
   const here = slots.filter((s) => s.printer === printer).map((s) => s.at);
   const choices = slot && !here.some((at) => slotKey(at) === slotKey(slot)) ? [slot, ...here] : here;
 
@@ -128,6 +131,7 @@ export function SpoolForm({ spool, printers, slots, onSave, onCancel }: {
       capacity: amount(capacity) ?? 0,
     };
     if (spool.id) edit.id = spool.id;
+    if (current.length) edit.measurements = current;
     // Grams count as a new weighing, so they go only when typed: a print may
     // have come off the spool since this form opened.
     if (!spool.id || grams !== startGrams) edit.grams = left;
@@ -176,6 +180,11 @@ export function SpoolForm({ spool, printers, slots, onSave, onCancel }: {
           </select>
         </label>
       )}
+      {current.length !== measurements.length && (
+        <p role="note">Only measurements for the current material will be saved.</p>
+      )}
+      <CalibrationFields printer={printer} material={material} records={spool.calibrations ?? []}
+        edits={current} onEdit={setMeasurements} />
     </EditForm>
   );
 }

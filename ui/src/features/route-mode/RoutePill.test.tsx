@@ -24,6 +24,29 @@ describe("RoutePill", () => {
     expect(getComputedStyle(tip).position).toBe("absolute");
   });
 
+  it("a local reply without a warning shows no slow-model advisory", () => {
+    render(
+      <RoutePill text="Gemma 4 E2B" place="local" cloudReady frontierReady />,
+    );
+    expect(screen.queryByRole("paragraph")).toBeNull();
+    expect(document.querySelector('[data-role="model-warning"]')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/answering slowly|smaller model/i);
+  });
+
+  it("still shows a genuine warning under the pill", () => {
+    render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        warning="The picture wasn't read: the model that answered on this computer can't see pictures."
+        cloudReady
+        frontierReady
+      />,
+    );
+    expect(screen.getByRole("paragraph")).toHaveTextContent(/picture wasn't read/);
+    expect(document.querySelector('[data-role="model-warning"]')).toBeTruthy();
+  });
+
   it("shows the reason on hover without moving Retry", async () => {
     const { container } = render(
       <RoutePill

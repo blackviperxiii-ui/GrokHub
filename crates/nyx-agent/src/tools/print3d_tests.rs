@@ -260,7 +260,7 @@ fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
         "• Printer: 127.0.0.1",
         "• Material: filament 1 (PLA, #ff0000) from box 1 slot 1: PLA #ff0000",
         "• You confirm: The plate is on, clean and empty.",
-        "• It levels and calibrates first.",
+        "• Calibration: Printer calibration requested",
     ] {
         assert!(card.contains(shown), "{shown:?} is not in {card}");
     }

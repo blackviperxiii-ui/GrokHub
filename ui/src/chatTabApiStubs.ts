@@ -63,6 +63,7 @@ export function chatTabApiStubs() {
     codeProjects: () => Promise.resolve({ bound: "", projects: [] }),
     onRemoteAlert: () => Promise.resolve(() => {}),
     setViewedChat: () => Promise.resolve(),
+    setTrayUnread: () => Promise.resolve(),
     // Held follow-ups and Steer/Queue stay empty unless a suite drives them.
     loadHeldFollowups: () => Promise.resolve([] as string[]),
     saveHeldFollowups: () => Promise.resolve(),
