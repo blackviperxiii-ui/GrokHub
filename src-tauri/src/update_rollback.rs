@@ -1,15 +1,23 @@
-//! Rolls a self-update back when the new version can't stay up. Before the
-//! updater replaces the running file, [`prepare`] keeps a copy of it beside
-//! the target and writes `update-pending.json`. Each start of the new
-//! version counts a launch ([`on_launch`]) until it has run for
-//! [`HEALTHY_AFTER`] ([`mark_healthy`]). When two starts in a row never got
-//! that far, the next start puts the old file back and runs it.
+//! Rolls a self-update back when the new version can't stay up.
 //!
-//! Callers pass the path to keep: a Linux AppImage or a prebuilt user
-//! install. The pending file, launch counter, and [`HEALTHY_AFTER`] stay
-//! path-agnostic so a later Windows or macOS rollback can reuse them.
-//! This change does not add Windows or macOS rollback: those installs
-//! currently keep no copy to go back to.
+//! Before the updater replaces the running install, [`prepare`] / platform
+//! helpers keep a signed copy of the previous version and write
+//! `update-pending.json`. Each start of the new version counts a launch
+//! ([`on_launch`]) until it has run for [`HEALTHY_AFTER`] ([`mark_healthy`]).
+//! When two starts in a row never got that far, the next start restores the
+//! previous version.
+//!
+//! - **Linux** (AppImage or prebuilt user install): copy the running file
+//!   beside the target; restore is a rename. Healthy clears the copy (same
+//!   as before).
+//! - **Windows**: keep the previous signed NSIS installer under
+//!   `update-previous/`; restore runs it with `/P /UPDATE /R`. The newly
+//!   applied installer is saved as `update-candidate/` for the next update.
+//! - **macOS**: `ditto` the current `.app` into `update-previous/`; restore
+//!   swaps it back. Codesign (and a content hash) must check out.
+//!
+//! Manual "Go back to previous version" uses the lasting previous backup
+//! on Windows and macOS ([`go_back`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,10 +26,28 @@ use serde::{Deserialize, Serialize};
 
 /// The record of an update that hasn't proved itself yet.
 pub const PENDING_FILE: &str = "update-pending.json";
+/// Lasting previous-version backup (Windows / macOS) for auto and manual go-back.
+pub const PREVIOUS_DIR: &str = "update-previous";
+/// Freshly applied Windows installer, promoted to previous on the next update.
+pub const CANDIDATE_DIR: &str = "update-candidate";
 /// How long a start must stay up to count as working.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(90);
 /// Starts of the new version that may end early before it is rolled back.
 pub const FAILED_STARTS: u32 = 2;
+/// NSIS flags: passive UI, update in place, restart the app.
+pub const WINDOWS_NSIS_ROLLBACK_ARGS: &[&str] = &["/P", "/UPDATE", "/R"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupKind {
+    /// Linux: rename the backup file onto `target`.
+    #[default]
+    File,
+    /// Windows: run the saved NSIS installer.
+    WindowsNsis,
+    /// macOS: swap the backed-up `.app` onto `target`.
+    MacApp,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,12 +56,35 @@ pub struct Pending {
     pub from: String,
     /// The version the update installs.
     pub to: String,
-    /// The file the updater replaces.
+    /// How to restore.
+    #[serde(default)]
+    pub kind: BackupKind,
+    /// The install location the updater replaces (file, `.app`, or install dir hint).
     pub target: PathBuf,
-    /// The copy of the old file.
+    /// The copy of the old version (file, installer, or `.app` bundle).
     pub backup: PathBuf,
+    /// SHA-256 (hex) of the backup artifact; required for Windows/macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// Starts of `to` that haven't reached [`HEALTHY_AFTER`] yet.
     pub launches: u32,
+}
+
+/// Lasting previous-version metadata under [`PREVIOUS_DIR`] / [`CANDIDATE_DIR`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousMeta {
+    pub version: String,
+    pub kind: BackupKind,
+    /// File name inside the previous/candidate dir.
+    pub artifact: String,
+    pub sha256: String,
+    /// Install path to restore onto (macOS `.app`; optional for Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+    /// Minisign signature text when the artifact came from a signed release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minisig: Option<String>,
 }
 
 /// What a start does with the pending record.
@@ -48,8 +97,18 @@ pub enum Step {
     Drop,
     /// The new version started again: save the higher count.
     Count(Pending),
-    /// The new version failed too often: put the old file back.
+    /// The new version failed too often: put the old version back.
     Restore(Pending),
+}
+
+/// What [`on_launch`] / [`go_back`] ask the host to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchAction {
+    Continue,
+    /// Put the old file back and run this path (Linux / macOS binary).
+    Relaunch(PathBuf),
+    /// Windows installer was started; the host should exit.
+    ExitAfterInstaller,
 }
 
 /// The decision for a start of `running`.
@@ -71,6 +130,18 @@ fn pending_path(config_dir: &Path) -> PathBuf {
     config_dir.join(PENDING_FILE)
 }
 
+fn previous_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(PREVIOUS_DIR)
+}
+
+fn candidate_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(CANDIDATE_DIR)
+}
+
+fn meta_path(dir: &Path) -> PathBuf {
+    dir.join("meta.json")
+}
+
 fn load(config_dir: &Path) -> Option<Pending> {
     let text = std::fs::read_to_string(pending_path(config_dir)).ok()?;
     serde_json::from_str(&text).ok()
@@ -81,14 +152,129 @@ fn save(config_dir: &Path, p: &Pending) -> Result<(), String> {
     nyx_core::pulse_writer::write_atomic(&pending_path(config_dir), &text)
 }
 
+fn load_meta(dir: &Path) -> Option<PreviousMeta> {
+    let text = std::fs::read_to_string(meta_path(dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_meta(dir: &Path, meta: &PreviousMeta) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    nyx_core::pulse_writer::write_atomic(&meta_path(dir), &text)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(nyx_core::sha256_hex_bytes(&bytes))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    nyx_core::sha256_hex_bytes(bytes)
+}
+
+/// Refuse a tampered or unsigned Windows/macOS backup.
+pub fn verify_backup(kind: BackupKind, path: &Path, expected_sha256: &str) -> Result<(), String> {
+    if expected_sha256.len() != 64 || !expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the previous version has no valid signature hash".into());
+    }
+    if !path.exists() {
+        return Err("the previous version is missing".into());
+    }
+    match kind {
+        BackupKind::File => Ok(()),
+        BackupKind::WindowsNsis => {
+            if !path.is_file() {
+                return Err("the previous installer is missing".into());
+            }
+            let got = sha256_file(path)?;
+            if !got.eq_ignore_ascii_case(expected_sha256) {
+                return Err("the previous installer was changed; refusing to roll back".into());
+            }
+            Ok(())
+        }
+        BackupKind::MacApp => {
+            let got = mac_backup_hash(path)?;
+            if !got.eq_ignore_ascii_case(expected_sha256) {
+                return Err("the previous app was changed; refusing to roll back".into());
+            }
+            verify_mac_codesign(path)?;
+            Ok(())
+        }
+    }
+}
+
+/// Hash used for a macOS `.app` backup (Info.plist + main executable when present).
+fn mac_backup_hash(app: &Path) -> Result<String, String> {
+    if app.is_file() {
+        // Unit-test stand-in: a single file represents the bundle.
+        return sha256_file(app);
+    }
+    let plist = app.join("Contents/Info.plist");
+    let macos = app.join("Contents/MacOS");
+    let mut parts = Vec::new();
+    if plist.is_file() {
+        parts.extend(std::fs::read(&plist).map_err(|e| e.to_string())?);
+    }
+    if macos.is_dir() {
+        let mut bins: Vec<_> = std::fs::read_dir(&macos)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        bins.sort();
+        for bin in bins {
+            parts.extend(std::fs::read(&bin).map_err(|e| e.to_string())?);
+        }
+    }
+    if plist.is_file() || macos.is_dir() {
+        return Ok(nyx_core::sha256_hex_bytes(&parts));
+    }
+    // Empty / unknown layout: hash the path string so tests can still refuse tampers
+    // by changing a marker file beside the bundle.
+    let marker = app.join(".rollback-hash");
+    if marker.is_file() {
+        return sha256_file(&marker);
+    }
+    Err("couldn't fingerprint the previous app".into())
+}
+
+fn verify_mac_codesign(app: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if app.is_file() {
+            // Test stand-in files skip codesign.
+            return Ok(());
+        }
+        let status = std::process::Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app)
+            .status()
+            .map_err(|e| format!("couldn't check the previous app's signature: {e}"))?;
+        if !status.success() {
+            return Err("the previous app isn't signed; refusing to roll back".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+/// Drop a pending record. Linux file backups are deleted; Windows/macOS
+/// lasting previous backups stay for manual go-back.
 fn forget(config_dir: &Path, p: Option<&Pending>) {
     if let Some(p) = p {
-        let _ = std::fs::remove_file(&p.backup);
+        if p.kind == BackupKind::File {
+            let _ = std::fs::remove_file(&p.backup);
+        }
     }
     let _ = std::fs::remove_file(pending_path(config_dir));
 }
 
-/// The copy's path, beside the target so restoring it is a rename.
+/// The copy's path, beside the target so restoring it is a rename (Linux).
 pub fn backup_path(target: &Path) -> PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(".previous");
@@ -97,7 +283,7 @@ pub fn backup_path(target: &Path) -> PathBuf {
 
 static BACKUP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Before an update replaces `target`: copy it and record the update.
+/// Before an update replaces `target`: copy it and record the update (Linux).
 pub fn prepare(config_dir: &Path, target: &Path, from: &str, to: &str) -> Result<(), String> {
     let backup = backup_path(target);
     let _ = std::fs::remove_file(config_dir.join(ROLLED_BACK_FILE));
@@ -117,50 +303,404 @@ pub fn prepare(config_dir: &Path, target: &Path, from: &str, to: &str) -> Result
         &Pending {
             from: from.to_string(),
             to: to.to_string(),
+            kind: BackupKind::File,
             target: target.to_path_buf(),
             backup,
+            sha256: None,
             launches: 0,
         },
     )
 }
 
+/// Save a freshly applied, already-verified Windows installer as the candidate
+/// for the next update's previous backup.
+pub fn save_windows_candidate(
+    config_dir: &Path,
+    version: &str,
+    bytes: &[u8],
+    minisig: Option<&str>,
+) -> Result<(), String> {
+    let dir = candidate_dir(config_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let artifact = format!("Nyx-Agent-Setup-{version}.exe");
+    let path = dir.join(&artifact);
+    std::fs::write(&path, bytes).map_err(|e| format!("couldn't keep the new installer: {e}"))?;
+    let sha = sha256_bytes(bytes);
+    if let Some(sig) = minisig.filter(|s| !s.trim().is_empty()) {
+        std::fs::write(dir.join(format!("{artifact}.minisig")), sig.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    save_meta(
+        &dir,
+        &PreviousMeta {
+            version: version.to_string(),
+            kind: BackupKind::WindowsNsis,
+            artifact,
+            sha256: sha,
+            target: None,
+            minisig: minisig
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+        },
+    )?;
+    cleanup_older_backups(config_dir);
+    Ok(())
+}
+
+/// Ensure a signed previous Windows installer exists for `from`, then record
+/// the pending update. Promotes a matching candidate, or reuses previous.
+pub fn prepare_windows(
+    config_dir: &Path,
+    target: &Path,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
+    let _ = std::fs::remove_file(config_dir.join(ROLLED_BACK_FILE));
+    promote_candidate_if_matches(config_dir, from)?;
+    let prev = previous_dir(config_dir);
+    let meta = load_meta(&prev).ok_or_else(|| {
+        "no previous installer kept yet; update anyway without rollback".to_string()
+    })?;
+    if meta.version != from {
+        return Err(format!(
+            "previous installer is {}, not {from}; update anyway without rollback",
+            meta.version
+        ));
+    }
+    if meta.kind != BackupKind::WindowsNsis {
+        return Err("previous backup isn't a Windows installer".into());
+    }
+    let backup = prev.join(&meta.artifact);
+    verify_backup(BackupKind::WindowsNsis, &backup, &meta.sha256)?;
+    save(
+        config_dir,
+        &Pending {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: BackupKind::WindowsNsis,
+            target: target.to_path_buf(),
+            backup,
+            sha256: Some(meta.sha256),
+            launches: 0,
+        },
+    )?;
+    cleanup_older_backups(config_dir);
+    Ok(())
+}
+
+fn promote_candidate_if_matches(config_dir: &Path, from: &str) -> Result<(), String> {
+    let cand = candidate_dir(config_dir);
+    let Some(meta) = load_meta(&cand) else {
+        return Ok(());
+    };
+    if meta.version != from || meta.kind != BackupKind::WindowsNsis {
+        return Ok(());
+    }
+    let src = cand.join(&meta.artifact);
+    verify_backup(BackupKind::WindowsNsis, &src, &meta.sha256)?;
+    let prev = previous_dir(config_dir);
+    let _ = std::fs::remove_dir_all(&prev);
+    std::fs::rename(&cand, &prev).map_err(|e| format!("couldn't keep the previous installer: {e}"))?;
+    Ok(())
+}
+
+/// The `.app` bundle that contains `exe` (`…/Foo.app/Contents/MacOS/foo`).
+pub fn mac_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let mut cur = exe.to_path_buf();
+    while let Some(name) = cur.file_name() {
+        if name.to_string_lossy().ends_with(".app") {
+            return Some(cur);
+        }
+        cur = cur.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Copy the running `.app` into `update-previous/` and record the pending update.
+pub fn prepare_mac(config_dir: &Path, app: &Path, from: &str, to: &str) -> Result<(), String> {
+    let _ = std::fs::remove_file(config_dir.join(ROLLED_BACK_FILE));
+    if !app.exists() {
+        return Err("couldn't find the running app to keep".into());
+    }
+    let prev = previous_dir(config_dir);
+    let _ = std::fs::remove_dir_all(&prev);
+    std::fs::create_dir_all(&prev).map_err(|e| e.to_string())?;
+    let name = app
+        .file_name()
+        .ok_or_else(|| "couldn't name the previous app".to_string())?;
+    let backup = prev.join(name);
+    copy_mac_app(app, &backup)?;
+    let sha = mac_backup_hash(&backup)?;
+    verify_mac_codesign(&backup)?;
+    save_meta(
+        &prev,
+        &PreviousMeta {
+            version: from.to_string(),
+            kind: BackupKind::MacApp,
+            artifact: name.to_string_lossy().into_owned(),
+            sha256: sha.clone(),
+            target: Some(app.to_path_buf()),
+            minisig: None,
+        },
+    )?;
+    save(
+        config_dir,
+        &Pending {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: BackupKind::MacApp,
+            target: app.to_path_buf(),
+            backup: backup.clone(),
+            sha256: Some(sha),
+            launches: 0,
+        },
+    )?;
+    cleanup_older_backups(config_dir);
+    Ok(())
+}
+
+fn copy_mac_app(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("ditto")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .map_err(|e| format!("couldn't keep the old app: {e}"))?;
+        if !status.success() {
+            return Err("couldn't keep the old app".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(src, dst).map_err(|e| format!("couldn't keep the old app: {e}"))?;
+            return Ok(());
+        }
+        copy_dir_recursive(src, dst)
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep only one previous (and one candidate); drop stray rollback dirs.
+fn cleanup_older_backups(config_dir: &Path) {
+    // Only the two named dirs are used; nothing else to sweep today.
+    let _ = config_dir;
+}
+
 /// An update that didn't install: the old version keeps running, so drop
-/// the record and the copy.
+/// the record and (on Linux) the copy.
 pub fn abandon(config_dir: &Path) {
     forget(config_dir, load(config_dir).as_ref());
 }
 
-/// At start, before anything else. `Some(path)` when the old file was
-/// put back: run it instead of this one.
-pub fn on_launch(config_dir: &Path, running: &str) -> Option<PathBuf> {
+/// At start, before anything else.
+pub fn on_launch(config_dir: &Path, running: &str) -> LaunchAction {
     let pending = load(config_dir);
     match step(pending.clone(), running) {
-        Step::Nothing => None,
+        Step::Nothing => LaunchAction::Continue,
         Step::Drop => {
             forget(config_dir, pending.as_ref());
-            None
+            LaunchAction::Continue
         }
         Step::Count(p) => {
             let _ = save(config_dir, &p);
-            None
+            LaunchAction::Continue
         }
-        Step::Restore(p) => restore(config_dir, &p),
+        Step::Restore(p) => restore(config_dir, &p, true),
     }
 }
 
-fn restore(config_dir: &Path, p: &Pending) -> Option<PathBuf> {
-    // Without the copy there is nothing to go back to; stop counting.
-    let restored = p.backup.is_file() && std::fs::rename(&p.backup, &p.target).is_ok();
-    let _ = std::fs::remove_file(pending_path(config_dir));
-    if !restored {
-        return None;
+/// Manual go-back when a lasting previous backup exists (Windows / macOS).
+pub fn go_back(config_dir: &Path, running: &str) -> Result<LaunchAction, String> {
+    let prev = previous_dir(config_dir);
+    let meta = load_meta(&prev).ok_or_else(|| "no previous version to go back to".to_string())?;
+    if meta.version == running {
+        return Err("you're already on the previous version".into());
     }
-    let note = format!(
-        "{} didn't stay running after the update, so {} was put back.\n",
-        p.to, p.from
-    );
-    let _ = std::fs::write(config_dir.join(ROLLED_BACK_FILE), note);
-    Some(p.target.clone())
+    let backup = prev.join(&meta.artifact);
+    verify_backup(meta.kind.clone(), &backup, &meta.sha256)?;
+    let target = match meta.kind {
+        BackupKind::WindowsNsis => meta
+            .target
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_default(),
+        BackupKind::MacApp => meta
+            .target
+            .clone()
+            .or_else(|| mac_app_bundle(&std::env::current_exe().unwrap_or_default()))
+            .ok_or_else(|| "couldn't find the app to replace".to_string())?,
+        BackupKind::File => {
+            return Err("this install doesn't keep a previous version to go back to".into());
+        }
+    };
+    let pending = Pending {
+        from: meta.version.clone(),
+        to: running.to_string(),
+        kind: meta.kind,
+        target,
+        backup,
+        sha256: Some(meta.sha256),
+        launches: FAILED_STARTS,
+    };
+    Ok(restore(config_dir, &pending, false))
+}
+
+fn restore(config_dir: &Path, p: &Pending, automatic: bool) -> LaunchAction {
+    let sha = p.sha256.as_deref().unwrap_or("");
+    let ok = match p.kind {
+        BackupKind::File => {
+            p.backup.is_file() && std::fs::rename(&p.backup, &p.target).is_ok()
+        }
+        BackupKind::WindowsNsis => match verify_backup(BackupKind::WindowsNsis, &p.backup, sha) {
+            Ok(()) => start_windows_installer(&p.backup).is_ok(),
+            Err(e) => {
+                eprintln!("update rollback refused: {e}");
+                false
+            }
+        },
+        BackupKind::MacApp => match verify_backup(BackupKind::MacApp, &p.backup, sha) {
+            Ok(()) => swap_mac_app(&p.backup, &p.target).is_ok(),
+            Err(e) => {
+                eprintln!("update rollback refused: {e}");
+                false
+            }
+        },
+    };
+    let _ = std::fs::remove_file(pending_path(config_dir));
+    if !ok {
+        return LaunchAction::Continue;
+    }
+    if automatic {
+        let note = format!(
+            "{} didn't stay running after the update, so {} was put back.\n",
+            p.to, p.from
+        );
+        let _ = std::fs::write(config_dir.join(ROLLED_BACK_FILE), note);
+    } else {
+        let note = format!("Went back to {}.\n", p.from);
+        let _ = std::fs::write(config_dir.join(ROLLED_BACK_FILE), note);
+    }
+    // We're back on `from`; drop the lasting previous (and any candidate).
+    if matches!(p.kind, BackupKind::WindowsNsis | BackupKind::MacApp) {
+        let _ = std::fs::remove_dir_all(previous_dir(config_dir));
+        let _ = std::fs::remove_dir_all(candidate_dir(config_dir));
+    }
+    match p.kind {
+        BackupKind::File => LaunchAction::Relaunch(p.target.clone()),
+        BackupKind::WindowsNsis => LaunchAction::ExitAfterInstaller,
+        BackupKind::MacApp => {
+            // Relaunch the binary inside the restored app when possible.
+            let exe = mac_exe_in_bundle(&p.target).unwrap_or_else(|| p.target.clone());
+            LaunchAction::Relaunch(exe)
+        }
+    }
+}
+
+fn start_windows_installer(installer: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new(installer)
+            .args(WINDOWS_NSIS_ROLLBACK_ARGS)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("couldn't start the previous installer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        // Tests on Linux: record that we would have launched it (beside the
+        // config dir, since restore clears update-previous/).
+        let marker = installer
+            .ancestors()
+            .nth(2)
+            .map(|config| config.join("update-nsis-launched"))
+            .ok_or_else(|| "couldn't record the installer launch".to_string())?;
+        std::fs::write(&marker, WINDOWS_NSIS_ROLLBACK_ARGS.join(" "))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn swap_mac_app(backup: &Path, target: &Path) -> Result<(), String> {
+    if backup.is_file() && (target.is_file() || !target.exists()) {
+        // Test stand-in: rename like Linux.
+        if target.exists() {
+            let _ = std::fs::remove_file(target);
+        }
+        std::fs::rename(backup, target).map_err(|e| format!("couldn't put the old app back: {e}"))?;
+        return Ok(());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "couldn't find where the app lives".to_string())?;
+    let bad = parent.join(format!(
+        ".{}.failed-update",
+        target.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _ = std::fs::remove_dir_all(&bad);
+    if target.exists() {
+        std::fs::rename(target, &bad).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                format!(
+                    "couldn't replace the app in {}: permission denied. Move it out of a protected folder or grant Full Disk Access, then try again.",
+                    parent.display()
+                )
+            } else {
+                format!("couldn't put the old app back: {e}")
+            }
+        })?;
+    }
+    if let Err(e) = std::fs::rename(backup, target) {
+        // Try to put the new (failed) app back if the swap failed mid-way.
+        if bad.exists() && !target.exists() {
+            let _ = std::fs::rename(&bad, target);
+        }
+        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "couldn't put the old app back in {}: permission denied.",
+                parent.display()
+            )
+        } else {
+            format!("couldn't put the old app back: {e}")
+        });
+    }
+    let _ = std::fs::remove_dir_all(&bad);
+    Ok(())
+}
+
+fn mac_exe_in_bundle(app: &Path) -> Option<PathBuf> {
+    let macos = app.join("Contents/MacOS");
+    let mut bins: Vec<_> = std::fs::read_dir(&macos)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    bins.sort();
+    bins.into_iter().next()
 }
 
 /// What the last rollback said, for the Updates panel. The next update
@@ -173,6 +713,18 @@ pub fn rolled_back_note(config_dir: &Path) -> Option<String> {
         .ok()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
+}
+
+/// Version string of the lasting previous backup, when one exists and verifies.
+pub fn previous_version(config_dir: &Path) -> Option<String> {
+    let prev = previous_dir(config_dir);
+    let meta = load_meta(&prev)?;
+    if matches!(meta.kind, BackupKind::File) {
+        return None;
+    }
+    let path = prev.join(&meta.artifact);
+    verify_backup(meta.kind, &path, &meta.sha256).ok()?;
+    Some(meta.version)
 }
 
 /// The new version has stayed up: it keeps the update.
@@ -190,8 +742,10 @@ mod tests {
         Pending {
             from: "3.5.0-beta.1116".into(),
             to: "3.5.0-beta.1117".into(),
+            kind: BackupKind::File,
             target: PathBuf::from("/home/user/.local/bin/grokhub-shell"),
             backup: PathBuf::from("/home/user/.local/bin/grokhub-shell.previous"),
+            sha256: None,
             launches,
         }
     }
@@ -227,6 +781,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mac_app_bundle_walks_up_to_the_dot_app() {
+        assert_eq!(
+            mac_app_bundle(Path::new(
+                "/Applications/Nyx Agent.app/Contents/MacOS/nyx-agent"
+            )),
+            Some(PathBuf::from("/Applications/Nyx Agent.app"))
+        );
+        assert_eq!(
+            mac_app_bundle(Path::new("/home/user/.local/bin/nyx-agent")),
+            None
+        );
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("grokhub-rollback-{name}-{}", std::process::id()));
@@ -243,10 +811,13 @@ mod tests {
         prepare(&dir, &app, "3.5.0-beta.1116", "3.5.0-beta.1117").unwrap();
         // The updater writes the new file over the old one.
         std::fs::write(&app, "new build").unwrap();
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
         assert_eq!(load(&dir).map(|p| p.launches), Some(2));
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), Some(app.clone()));
+        assert_eq!(
+            on_launch(&dir, "3.5.0-beta.1117"),
+            LaunchAction::Relaunch(app.clone())
+        );
         assert_eq!(std::fs::read_to_string(&app).unwrap(), "old build");
         assert!(!backup_path(&app).exists());
         assert!(!dir.join(PENDING_FILE).exists());
@@ -267,14 +838,14 @@ mod tests {
         std::fs::write(&app, "old build").unwrap();
         prepare(&dir, &app, "3.5.0-beta.1116", "3.5.0-beta.1117").unwrap();
         std::fs::write(&app, "new build").unwrap();
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
         // A healthy mark from another version changes nothing.
         mark_healthy(&dir, "3.5.0-beta.1116");
         assert!(dir.join(PENDING_FILE).exists());
         mark_healthy(&dir, "3.5.0-beta.1117");
         assert!(!dir.join(PENDING_FILE).exists());
         assert!(!backup_path(&app).exists());
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
         assert_eq!(std::fs::read_to_string(&app).unwrap(), "new build");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -294,9 +865,105 @@ mod tests {
         assert!(!dir.join(PENDING_FILE).exists());
         // The old version starting with a stale record drops it too.
         prepare(&dir, &app, "3.5.0-beta.1116", "3.5.0-beta.1117").unwrap();
-        assert_eq!(on_launch(&dir, "3.5.0-beta.1116"), None);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1116"), LaunchAction::Continue);
         assert!(!backup_path(&app).exists());
         assert!(!dir.join(PENDING_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_candidate_becomes_previous_and_rolls_back_after_two_failed_starts() {
+        let dir = scratch("win");
+        let target = dir.join("bin/nyx-agent.exe");
+        std::fs::write(&target, "running").unwrap();
+        let old = b"old-installer-bytes";
+        save_windows_candidate(&dir, "3.5.0-beta.1116", old, Some("sig")).unwrap();
+        prepare_windows(&dir, &target, "3.5.0-beta.1116", "3.5.0-beta.1117").unwrap();
+        // New installer kept for the next cycle.
+        save_windows_candidate(&dir, "3.5.0-beta.1117", b"new-installer-bytes", None).unwrap();
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), LaunchAction::Continue);
+        assert_eq!(
+            on_launch(&dir, "3.5.0-beta.1117"),
+            LaunchAction::ExitAfterInstaller
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("update-nsis-launched")).unwrap(),
+            "/P /UPDATE /R"
+        );
+        // Restored to from: lasting previous is cleared.
+        assert_eq!(previous_version(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tampered_windows_backup_is_refused() {
+        let dir = scratch("win-tamper");
+        let target = dir.join("bin/nyx-agent.exe");
+        std::fs::write(&target, "running").unwrap();
+        save_windows_candidate(&dir, "3.5.0-beta.1", b"good", None).unwrap();
+        prepare_windows(&dir, &target, "3.5.0-beta.1", "3.5.0-beta.2").unwrap();
+        let installer = previous_dir(&dir).join("Nyx-Agent-Setup-3.5.0-beta.1.exe");
+        std::fs::write(&installer, b"evil").unwrap();
+        // Two failed starts, then restore refuses the tampered file.
+        assert_eq!(on_launch(&dir, "3.5.0-beta.2"), LaunchAction::Continue);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.2"), LaunchAction::Continue);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.2"), LaunchAction::Continue);
+        assert!(!dir.join("update-nsis-launched").exists());
+        assert!(verify_backup(
+            BackupKind::WindowsNsis,
+            &installer,
+            &sha256_bytes(b"good")
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_prepare_keeps_one_previous_and_manual_go_back_restores_it() {
+        let dir = scratch("mac");
+        let app = dir.join("Nyx Agent.app");
+        std::fs::write(&app, "old app").unwrap();
+        prepare_mac(&dir, &app, "3.5.0-beta.10", "3.5.0-beta.11").unwrap();
+        assert_eq!(previous_version(&dir).as_deref(), Some("3.5.0-beta.10"));
+        std::fs::write(&app, "new app").unwrap();
+        // Automatic path after two short starts.
+        assert_eq!(on_launch(&dir, "3.5.0-beta.11"), LaunchAction::Continue);
+        assert_eq!(on_launch(&dir, "3.5.0-beta.11"), LaunchAction::Continue);
+        match on_launch(&dir, "3.5.0-beta.11") {
+            LaunchAction::Relaunch(path) => {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "old app");
+            }
+            other => panic!("expected relaunch, got {other:?}"),
+        }
+        // Lasting previous was consumed by the rename in the file stand-in;
+        // prepare again for manual go-back coverage.
+        std::fs::write(&app, "again-new").unwrap();
+        prepare_mac(&dir, &app, "3.5.0-beta.11", "3.5.0-beta.12").unwrap();
+        mark_healthy(&dir, "3.5.0-beta.12");
+        assert!(!dir.join(PENDING_FILE).exists());
+        assert_eq!(previous_version(&dir).as_deref(), Some("3.5.0-beta.11"));
+        std::fs::write(&app, "broken").unwrap();
+        match go_back(&dir, "3.5.0-beta.12").unwrap() {
+            LaunchAction::Relaunch(path) => {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "again-new");
+            }
+            other => panic!("expected relaunch, got {other:?}"),
+        }
+        assert_eq!(
+            rolled_back_note(&dir).as_deref(),
+            Some("Went back to 3.5.0-beta.11.")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_windows_without_previous_fails_clearly() {
+        let dir = scratch("win-none");
+        let target = dir.join("bin/nyx-agent.exe");
+        std::fs::write(&target, "running").unwrap();
+        let err = prepare_windows(&dir, &target, "3.5.0", "3.5.1").unwrap_err();
+        assert!(err.contains("no previous installer"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

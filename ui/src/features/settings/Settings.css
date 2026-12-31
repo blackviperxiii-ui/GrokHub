@@ -861,6 +861,21 @@ span.profile-avatar {
   margin: 0;
 }
 
+.updates .previous-version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+  width: 100%;
+  min-width: 0;
+}
+
+.updates .previous-version .note {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
 /* Storage & Backups lists (moved from inline styles) */
 .storage-section,
 .backups-section {

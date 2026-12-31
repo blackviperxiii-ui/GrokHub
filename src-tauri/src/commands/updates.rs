@@ -111,6 +111,35 @@ pub(crate) async fn restart_shell_update(
     }
 }
 
+/// One-click go-back to the lasting previous signed version (Windows / macOS).
+#[tauri::command]
+pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use crate::update_rollback::{self, LaunchAction};
+        let dir = state.config_dir.clone();
+        let running = shell_update::version();
+        match update_rollback::go_back(&dir, &running)? {
+            LaunchAction::Continue => Err("Couldn't go back to the previous version.".into()),
+            LaunchAction::Relaunch(old) => {
+                let mut cmd = nyx_core::proc_util::command(&old);
+                cmd.args(std::env::args_os().skip(1));
+                cmd.spawn()
+                    .map_err(|e| format!("Couldn't start the previous version: {e}"))?;
+                std::process::exit(0);
+            }
+            LaunchAction::ExitAfterInstaller => {
+                std::process::exit(0);
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        Err("Going back isn't available on this device.".into())
+    }
+}
+
 /// Look for an update now and then while the shell runs; tell the UI, never
 /// install without a click.
 #[cfg(desktop)]
