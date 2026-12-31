@@ -57,7 +57,7 @@ pub(super) fn maybe_compact_before_step(
             trim_window,
             state.prompt_mark,
             config_dir,
-            input.workspace,
+            state.workspace(input.workspace),
             input.conversation_id,
         );
         trimmed = changed > 0;

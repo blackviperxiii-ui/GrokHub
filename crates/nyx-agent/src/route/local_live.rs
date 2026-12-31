@@ -391,8 +391,40 @@ pub fn take_reason_code(conversation_id: &str) -> Option<String> {
     LAST_CODE.lock().ok()?.remove(conversation_id)
 }
 
+pub fn note_why(conversation_id: &str, why: &str) {
+    if let Ok(mut map) = LAST_WHY.lock() {
+        map.insert(conversation_id.to_string(), why.to_string());
+    }
+}
+
 pub fn take_why(conversation_id: &str) -> Option<String> {
     LAST_WHY.lock().ok()?.remove(conversation_id)
+}
+
+/// Friendly display name for the local model last used by `conversation_id`
+/// (or currently loaded on the sidecar).
+pub fn current_local_display_name(conversation_id: &str) -> Option<String> {
+    if let Some(id) = LAST_MODEL
+        .lock()
+        .ok()
+        .and_then(|map| map.get(conversation_id).cloned())
+        .filter(|id| !id.trim().is_empty())
+    {
+        let bare = id.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(&id);
+        if let Some(m) = local_setup::model_by_id(bare) {
+            return Some(m.name.to_string());
+        }
+        return Some(id);
+    }
+    let loaded = local_sidecar::loaded()?;
+    if let Some(m) = super::local_swap::catalog_for(&loaded.model) {
+        return Some(m.name.to_string());
+    }
+    loaded
+        .model
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Mark that this chat's on-device reply ran a heavy skill under the 30B bar

@@ -155,7 +155,7 @@ fn normalize(text: &str) -> String {
         .replace(" - ", " — ")
 }
 
-fn is_internal_user_note(text: &str) -> bool {
+pub(super) fn is_internal_user_note(text: &str) -> bool {
     const TAGS: [&str; 6] = [
         "<cabin-note>",
         "<background-notice>",

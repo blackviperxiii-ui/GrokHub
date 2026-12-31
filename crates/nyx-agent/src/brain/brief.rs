@@ -2194,12 +2194,34 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
     }
     let t = input.text.trim().to_lowercase();
     let ws = words(&t);
+    if !input.background && only_goes_on(&t, input) {
+        if let Some(prior) = last_real_ask(input) {
+            let prior_input = BriefInput {
+                text: prior,
+                recent: &[],
+                ..*input
+            };
+            if let Some(b) = rules(&prior_input) {
+                return b;
+            }
+        }
+        return Brief {
+            intent: Intent::Task,
+            care: Care::Careful,
+            mood: "calm".into(),
+            done: done_for(Intent::Task, "general"),
+            domain: "general".into(),
+            by: "rules".into(),
+            confidence: 100,
+        };
+    }
     let destructive = destructive(&t, &ws);
     let sorted = super::local_sort::sort(&t);
     let confidence = sorted.map_or(0, |s| s.confidence);
     if let Some(s) = sorted.filter(|s| s.confidence >= LOCAL_SURE) {
         let domain = match domain_of(&t, &ws, input, s.intent, false) {
-            "general" => s.domain,
+            "general" if guessed_domain_fits(s.domain, &t, &ws) => s.domain,
+            "general" => "general",
             named => named,
         };
         return Brief {
@@ -2251,6 +2273,9 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
 /// the ask. Each brings a fixed done list, so a guess alone is not enough.
 fn guessed_domain_fits(domain: &str, t: &str, ws: &[&str]) -> bool {
     match domain {
+        "pc-health" => {
+            is_pc_health(t, ws) || (wants_pc_health_apply(t, ws) && any_word(ws, MACHINE_WORDS))
+        }
         "gaming" => is_gaming(t, ws) || tuning_beside_game(t, ws),
         "game-help" => {
             !is_scheduling(t, ws)
@@ -3794,5 +3819,40 @@ mod pc_health_tests {
             assert!(!is_video_ask(not), "{not}");
             assert!(!is_picture_ask(not), "{not}");
         }
+    }
+
+    #[test]
+    fn keep_going_does_not_misclassify_as_pc_health() {
+        let alone = classify(
+            &BriefInput {
+                text: "keep going",
+                ..Default::default()
+            },
+            None,
+        );
+        assert_ne!(alone.domain, "pc-health", "{alone:?}");
+        assert_eq!(alone.domain, "general");
+
+        let after_code = classify(
+            &BriefInput {
+                text: "keep going",
+                recent: &["Fix the failing unit test in src/lib.rs.".to_string()],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_ne!(after_code.domain, "pc-health", "{after_code:?}");
+
+        let after_pc = classify(
+            &BriefInput {
+                text: "keep going",
+                recent: &["Check this PC and suggest a tune-up.".to_string()],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(after_pc.intent, Intent::Repair);
+        assert_eq!(after_pc.domain, "pc-health");
+        assert_eq!(after_pc.care, Care::Critical);
     }
 }
