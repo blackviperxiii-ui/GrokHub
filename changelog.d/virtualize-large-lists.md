@@ -1,0 +1,1 @@
+- UI: shared `virtual-list` feature module (flatten helpers, VirtualList, VirtualGrid) for upcoming History, Memory, Pulse, Library, and Workboard virtualization.
