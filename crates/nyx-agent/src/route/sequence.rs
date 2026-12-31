@@ -481,8 +481,11 @@ mod tests {
 
     #[test]
     fn sequence_must_not_rewrite_live_route_until_ramp_promoted() {
-        assert!(!SEQUENCE_RAMP_LIVE);
+        // Gate is a named API so promotion flips one function, not every call site.
         assert!(!may_rewrite_live_route());
+        const {
+            assert!(!SEQUENCE_RAMP_LIVE);
+        }
         // Fail-streak pressure still only feeds shadow scoring.
         note_settled("seq-live-guard", "chat:default", false, true, true, true, 1, 1_000);
         note_settled("seq-live-guard", "chat:default", false, true, true, true, 1, 2_000);
