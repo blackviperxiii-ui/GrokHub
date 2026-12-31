@@ -1649,6 +1649,7 @@ fn apply_print(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, St
                     reading: None,
                     since: rec.hlc.physical_ms,
                     placed: rec.hlc.physical_ms,
+                    calibrations: Vec::new(),
                 });
             }
             Ok(())
