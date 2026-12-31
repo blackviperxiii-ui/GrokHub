@@ -693,7 +693,7 @@ export function Settings({
                 </div>
               )}
               {section === "permissions" && <Permissions />}
-              {section === "privacy" && <Privacy />}
+              {section === "privacy" && <Privacy onOpenLocalAi={caps.localAi ? () => open("localAi") : undefined} />}
               {section === "privacy" && <Learned />}
               {section === "background" && (
                 <div className="settings-cards">
