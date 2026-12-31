@@ -236,6 +236,8 @@ fn ac1_thirty_casual_turns_cause_zero_swaps_through_live_decide_and_plan() {
         hardware_contention: false,
         user_pick: false,
         loaded_fits_casual: true,
+        vision_required: false,
+        complex_task: false,
     });
     assert!(seeded.keep_loaded);
     assert_eq!(seeded.target_model, LIGHT);
@@ -468,6 +470,8 @@ fn ac2_saved_log_casual_general_sequence_keeps_light_without_code_best_for() {
             hardware_contention: false,
             user_pick: false,
             loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
         });
         let last = sticky::last_decision(conv).unwrap();
         let _lock = ResidencyLockGuard::arm(&last);
@@ -527,6 +531,8 @@ fn one_trigger_swap(
         hardware_contention: false,
         user_pick: false,
         loaded_fits_casual: true,
+        vision_required: false,
+        complex_task: false,
     });
 
     let mut next = ResidencyInput {
@@ -542,6 +548,8 @@ fn one_trigger_swap(
         hardware_contention: false,
         user_pick: false,
         loaded_fits_casual: true,
+        vision_required: matches!(trigger, SwapTrigger::VisionRequired),
+        complex_task: matches!(trigger, SwapTrigger::ComplexTask),
     };
     mutate(&mut next);
     let d = evaluate_residency(next);
@@ -615,6 +623,24 @@ fn ac3_trigger_hardware_contention_writes_one_swap_record() {
 fn ac3_trigger_user_pick_writes_one_swap_record() {
     one_trigger_swap(SwapTrigger::UserPick, "user_pick", |n| {
         n.user_pick = true;
+        n.structural = false;
+        n.lane = ResidencyLane::Casual;
+    });
+}
+
+#[test]
+fn ac3_trigger_vision_required_writes_one_swap_record() {
+    one_trigger_swap(SwapTrigger::VisionRequired, "vision_required", |n| {
+        n.vision_required = true;
+        n.structural = false;
+        n.lane = ResidencyLane::Casual;
+    });
+}
+
+#[test]
+fn ac3_trigger_complex_task_writes_one_swap_record() {
+    one_trigger_swap(SwapTrigger::ComplexTask, "complex_task", |n| {
+        n.complex_task = true;
         n.structural = false;
         n.lane = ResidencyLane::Casual;
     });
