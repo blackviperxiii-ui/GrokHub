@@ -114,6 +114,7 @@ export function ToastStack({
   onDismiss,
   suppressed = false,
   bellOpen = false,
+  canToast,
 }: {
   notices: Notices;
   /** `action` is the button pressed: the notice's `action` or its `secondary`. */
@@ -124,9 +125,11 @@ export function ToastStack({
   suppressed?: boolean;
   /** The bell is open: it shows everything, so the toasts go for good. */
   bellOpen?: boolean;
+  /** Category / DND / Quiet Hours gate; omitted means every toast-eligible notice shows. */
+  canToast?: (notice: Notice) => boolean;
 }) {
   const [state, setState] = useState(NO_TOASTS);
-  const next = syncToasts(state, notices, bellOpen);
+  const next = syncToasts(state, notices, bellOpen, canToast);
   if (next !== state) setState(next);
   const shown = visibleToasts(next, notices);
   const lastShownRef = useRef<Notice[]>([]);

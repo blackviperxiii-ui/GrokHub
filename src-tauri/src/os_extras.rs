@@ -161,6 +161,35 @@ pub const fn tier(kind: NotificationKind) -> NotificationTier {
     }
 }
 
+/// Preference category for a notification kind (Settings Yes/No toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyCategory {
+    Replies,
+    PrintLab,
+    Automations,
+    /// App update notices (UI Bell / toasts; no dedicated OS NotificationKind yet).
+    #[allow(dead_code)]
+    Updates,
+    Proactive,
+    /// Permission asks and other system kinds: master + DND/Quiet Hours only.
+    System,
+}
+
+/// Maps every OS notification kind onto one preference category.
+pub const fn notify_category(kind: NotificationKind) -> NotifyCategory {
+    match kind {
+        NotificationKind::ReplyFinished | NotificationKind::WorkboardBlocked => {
+            NotifyCategory::Replies
+        }
+        NotificationKind::PrintFailure | NotificationKind::PrintStatus => NotifyCategory::PrintLab,
+        NotificationKind::AutomationFinished => NotifyCategory::Automations,
+        NotificationKind::GameLaunch | NotificationKind::ProactiveReminder => {
+            NotifyCategory::Proactive
+        }
+        NotificationKind::PermissionAsk => NotifyCategory::System,
+    }
+}
+
 /// Inputs evaluated by the pure `decide_delivery` notification gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryInput {
@@ -170,10 +199,14 @@ pub struct DeliveryInput {
     pub focused: bool,
     pub quiet: bool,
     pub gaming: bool,
+    /// Settings → General → Do Not Disturb.
+    pub dnd: bool,
     pub remote_owned: bool,
-    /// Settings → General: a failing print alerts in quiet hours and mid-game.
+    /// Whether this kind's category toggle is on.
+    pub category_on: bool,
+    /// Settings → General: critical Print Lab alerts may break through hush.
     pub critical_prints: bool,
-    /// Settings → General: Print Lab alerts play the chime.
+    /// Settings → General: play the chime for critical Print Lab failures.
     pub chime: bool,
 }
 
@@ -183,25 +216,30 @@ pub struct DeliveryInput {
 pub struct DeliveryDecision {
     /// The OS notification, only while the window is not the one in front.
     pub os_toast: bool,
-    /// The chime, for a Print Lab alert that may interrupt now.
+    /// The chime, for a critical Print Lab alert that may interrupt now.
     pub chime: bool,
 }
 
 /// Pure notification gate deciding the OS toast and the chime.
 pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
+    // Master desktop-notifications off always blocks OS + chime (including critical).
     if !input.enabled || input.remote_owned {
         return DeliveryDecision {
             os_toast: false,
             chime: false,
         };
     }
-    let hushed = input.quiet || input.gaming;
-    let print = matches!(
-        input.kind,
-        NotificationKind::PrintFailure | NotificationKind::PrintStatus
-    );
-    // With the bypass switched off a failing print waits like a finished reply.
-    let tier = if input.kind == NotificationKind::PrintFailure && !input.critical_prints {
+    // Category off → Bell only (including critical Print Lab when Print Lab is off).
+    if !input.category_on {
+        return DeliveryDecision {
+            os_toast: false,
+            chime: false,
+        };
+    }
+    let hushed = input.quiet || input.gaming || input.dnd;
+    let print_critical = input.kind == NotificationKind::PrintFailure;
+    // With the override off a safety-critical print waits like a finished reply.
+    let tier = if print_critical && !input.critical_prints {
         NotificationTier::Urgent
     } else {
         tier(input.kind)
@@ -211,13 +249,26 @@ pub fn decide_delivery(input: DeliveryInput) -> DeliveryDecision {
         NotificationTier::Urgent => !hushed,
         NotificationTier::Standard => !input.notify_important && !hushed,
         NotificationTier::Quiet => match input.kind {
-            NotificationKind::GameLaunch => !input.quiet,
+            NotificationKind::GameLaunch => !(input.quiet || input.dnd),
             _ => !hushed,
         },
     };
     DeliveryDecision {
         os_toast: allowed && !input.focused,
-        chime: allowed && print && input.chime,
+        // One chime per delivered critical Print Lab event; never for routine status.
+        chime: allowed && print_critical && input.chime,
+    }
+}
+
+/// Whether a category toggle is on for `kind` given the saved settings.
+pub fn category_enabled(settings: &settings::ShellSettings, kind: NotificationKind) -> bool {
+    match notify_category(kind) {
+        NotifyCategory::Replies => settings.notify_replies,
+        NotifyCategory::PrintLab => settings.notify_print_lab,
+        NotifyCategory::Automations => settings.notify_automations,
+        NotifyCategory::Updates => settings.notify_updates,
+        NotifyCategory::Proactive => settings.notify_proactive,
+        NotifyCategory::System => true,
     }
 }
 
@@ -601,7 +652,9 @@ fn gate(
         },
         quiet,
         gaming,
+        dnd: settings.dnd,
         remote_owned,
+        category_on: category_enabled(&settings, kind),
         critical_prints: settings.print_critical_alerts,
         chime: settings.alert_chime,
     })
@@ -865,7 +918,9 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         focused: app_focused(app),
         quiet,
         gaming,
+        dnd: settings.dnd,
         remote_owned: false,
+        category_on: category_enabled(&settings, NotificationKind::ProactiveReminder),
         critical_prints: settings.print_critical_alerts,
         chime: settings.alert_chime,
     });
@@ -1321,6 +1376,72 @@ pub async fn set_alert_chime(app: AppHandle, on: bool) -> Result<SettingsView, S
     .await
 }
 
+/// Settings → General / Bell: Do Not Disturb.
+#[tauri::command]
+pub async fn set_dnd(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    capabilities::needs(capabilities::current().notifications, "Notifications")?;
+    save_and_view(app, move |now| Ok(ShellSettings { dnd: on, ..now })).await
+}
+
+/// Settings → General: Important only.
+#[tauri::command]
+pub async fn set_notify_important(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+    capabilities::needs(capabilities::current().notifications, "Notifications")?;
+    save_and_view(app, move |now| {
+        Ok(ShellSettings {
+            notify_important: on,
+            ..now
+        })
+    })
+    .await
+}
+
+macro_rules! set_notify_category {
+    ($name:ident, $field:ident) => {
+        #[tauri::command]
+        pub async fn $name(app: AppHandle, on: bool) -> Result<SettingsView, String> {
+            capabilities::needs(capabilities::current().notifications, "Notifications")?;
+            save_and_view(app, move |now| {
+                Ok(ShellSettings {
+                    $field: on,
+                    ..now
+                })
+            })
+            .await
+        }
+    };
+}
+
+set_notify_category!(set_notify_replies, notify_replies);
+set_notify_category!(set_notify_print_lab, notify_print_lab);
+set_notify_category!(set_notify_automations, notify_automations);
+set_notify_category!(set_notify_updates, notify_updates);
+set_notify_category!(set_notify_proactive, notify_proactive);
+
+/// Live hush state for the Bell muted indicator (DND, Quiet Hours, gaming).
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyStatus {
+    pub dnd: bool,
+    pub quiet: bool,
+    pub gaming: bool,
+}
+
+#[tauri::command]
+pub async fn get_notify_status(app: AppHandle) -> Result<NotifyStatus, String> {
+    capabilities::needs(capabilities::current().notifications, "Notifications")?;
+    off_main(move || {
+        let state = app.state::<ShellState>();
+        let settings = crate::current(&state);
+        NotifyStatus {
+            dnd: settings.dnd,
+            quiet: quiet_now(&state.config_dir, nyx_core::now_ms()),
+            gaming: nyx_desktop::game_guard::peek().gaming,
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1591,7 +1712,9 @@ mod tests {
         focused: false,
         quiet: false,
         gaming: false,
+        dnd: false,
         remote_owned: false,
+        category_on: true,
         critical_prints: true,
         chime: false,
     };
@@ -1757,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chime_is_for_print_lab_alerts_that_may_interrupt_now() {
+    fn the_chime_is_for_critical_print_failures_that_may_interrupt_now() {
         let on = DeliveryInput {
             chime: true,
             ..BASE
@@ -1767,7 +1890,8 @@ mod tests {
             kind: NotificationKind::PrintFailure,
             ..on
         }));
-        assert!(chimes(DeliveryInput {
+        // Routine Print Lab status never chimes.
+        assert!(!chimes(DeliveryInput {
             kind: NotificationKind::PrintStatus,
             ..on
         }));
@@ -1801,6 +1925,86 @@ mod tests {
             kind: NotificationKind::PrintFailure,
             ..BASE
         }));
+    }
+
+    #[test]
+    fn dnd_and_a_disabled_category_hold_non_critical_and_print_off_holds_critical() {
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                dnd: true,
+                ..BASE
+            }),
+            NOTHING,
+            "DND holds automations"
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                dnd: true,
+                quiet: true,
+                gaming: true,
+                ..BASE
+            }),
+            SHOWN,
+            "critical print breaks through DND with the override on"
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                dnd: true,
+                critical_prints: false,
+                ..BASE
+            }),
+            NOTHING,
+            "override off → critical print waits out DND"
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::PrintFailure,
+                category_on: false,
+                dnd: true,
+                chime: true,
+                ..BASE
+            }),
+            NOTHING,
+            "Print Lab category off → Bell only, even for critical"
+        );
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::ReplyFinished,
+                category_on: false,
+                ..BASE
+            }),
+            NOTHING
+        );
+        // Another category still delivers.
+        assert_eq!(
+            decide_delivery(DeliveryInput {
+                kind: NotificationKind::AutomationFinished,
+                category_on: true,
+                ..BASE
+            }),
+            SHOWN
+        );
+    }
+
+    #[test]
+    fn notify_category_maps_every_kind() {
+        use NotificationKind::*;
+        assert_eq!(notify_category(ReplyFinished), NotifyCategory::Replies);
+        assert_eq!(notify_category(WorkboardBlocked), NotifyCategory::Replies);
+        assert_eq!(notify_category(PrintFailure), NotifyCategory::PrintLab);
+        assert_eq!(notify_category(PrintStatus), NotifyCategory::PrintLab);
+        assert_eq!(
+            notify_category(AutomationFinished),
+            NotifyCategory::Automations
+        );
+        assert_eq!(notify_category(GameLaunch), NotifyCategory::Proactive);
+        assert_eq!(
+            notify_category(ProactiveReminder),
+            NotifyCategory::Proactive
+        );
+        assert_eq!(notify_category(PermissionAsk), NotifyCategory::System);
     }
 
     #[test]

@@ -11,8 +11,8 @@ const base: PrintLabNotice = {
 };
 
 describe("printNoticeEntry", () => {
-  it("a failure, a vision alert and a runout are critical errors that open the printer", () => {
-    for (const alert of ["failed", "vision", "filament"] as const) {
+  it("a failure, vision, runout and stalled print are critical errors that open the printer", () => {
+    for (const alert of ["failed", "vision", "filament", "paused"] as const) {
       expect(printNoticeEntry({ ...base, alert })).toEqual({
         kind: "error",
         text: "42% · benchy.gcode",
@@ -22,7 +22,7 @@ describe("printNoticeEntry", () => {
     }
   });
 
-  it("a finished print is a success and a stalled one is info, both high", () => {
+  it("a finished print is a success and routine status stays high", () => {
     const high = { ...base, priority: "high" as const, body: "" };
     expect(printNoticeEntry({ ...high, alert: "finished", title: "voron finished a print" })).toEqual({
       kind: "success",
@@ -30,7 +30,6 @@ describe("printNoticeEntry", () => {
       action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
       extras: { priority: "high", category: "printLab" },
     });
-    expect(printNoticeEntry({ ...high, alert: "paused" }).kind).toBe("info");
     expect(printNoticeEntry({ ...high, alert: "bedCooled", title: "voron: bed cooled to 30 °C" })).toEqual({
       kind: "success",
       text: "voron: bed cooled to 30 °C",

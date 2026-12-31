@@ -55,9 +55,23 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
-  /** Settings → General → a failing print alerts in quiet hours and mid-game. */
+  /** Settings → General → Important only. */
+  notifyImportant?: boolean;
+  /** Settings → General / Bell → Do Not Disturb. */
+  dnd?: boolean;
+  /** Settings → General → Replies & agent runs. */
+  notifyReplies?: boolean;
+  /** Settings → General → Print Lab alerts. */
+  notifyPrintLab?: boolean;
+  /** Settings → General → Automations. */
+  notifyAutomations?: boolean;
+  /** Settings → General → App updates. */
+  notifyUpdates?: boolean;
+  /** Settings → General → Pulse & proactive. */
+  notifyProactive?: boolean;
+  /** Settings → General → critical Print Lab alerts through Nyx DND / Quiet Hours. */
   printCriticalAlerts?: boolean;
-  /** Settings → General → Print Lab alerts play a chime. */
+  /** Settings → General → chime for critical Print Lab failures. */
   alertChime?: boolean;
   /** Settings → Appearance → Objectives beside chat. Missing from an older
    * desktop, which reads as off. */
@@ -588,14 +602,55 @@ export function setNotifications(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_notifications", { on });
 }
 
-/** Settings → General: a failing print alerts in quiet hours and mid-game. */
+/** Settings → General: critical Print Lab alerts through Nyx DND / Quiet Hours. */
 export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_print_critical_alerts", { on });
 }
 
-/** Settings → General: Print Lab alerts play a chime. */
+/** Settings → General: chime for critical Print Lab failures. */
 export function setAlertChime(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_alert_chime", { on });
+}
+
+/** Settings → General / Bell: Do Not Disturb. */
+export function setDnd(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_dnd", { on });
+}
+
+/** Settings → General: Important only. */
+export function setNotifyImportant(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_important", { on });
+}
+
+export function setNotifyReplies(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_replies", { on });
+}
+
+export function setNotifyPrintLab(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_print_lab", { on });
+}
+
+export function setNotifyAutomations(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_automations", { on });
+}
+
+export function setNotifyUpdates(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_updates", { on });
+}
+
+export function setNotifyProactive(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_proactive", { on });
+}
+
+/** Live hush state for the Bell muted indicator. */
+export interface NotifyStatus {
+  dnd: boolean;
+  quiet: boolean;
+  gaming: boolean;
+}
+
+export function getNotifyStatus(): Promise<NotifyStatus> {
+  return invoke<NotifyStatus>("get_notify_status");
 }
 
 export function setDockPanels(on: boolean): Promise<Settings> {

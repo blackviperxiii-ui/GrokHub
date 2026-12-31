@@ -6518,6 +6518,54 @@ a.feed-title:focus-visible {
   white-space: nowrap;
 }
 
+.notice-toggle.muted {
+  color: var(--muted);
+}
+
+.notice-muted-dot {
+  position: absolute;
+  bottom: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  border: 1.5px solid var(--panel);
+}
+
+.notice-dnd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  white-space: nowrap;
+  flex: none;
+}
+
+.notice-dnd.on {
+  color: var(--text);
+  border-color: var(--text);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.notice-dnd-label {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+@media (max-width: 1280px) {
+  .notice-menu-tools {
+    flex-wrap: wrap;
+  }
+}
+
+
 .notice-tabs {
   flex: none;
   display: flex;

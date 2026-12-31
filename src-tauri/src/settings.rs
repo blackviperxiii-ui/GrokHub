@@ -126,12 +126,31 @@ pub struct ShellSettings {
     /// Notifications only for what needs you: an OK to give or a reply, not
     /// a finished automation (auto setup's "only important").
     pub notify_important: bool,
-    /// Settings → General → a failing print alerts in quiet hours and
-    /// mid-game. On until the person turns it off.
+    /// Settings → General → Do Not Disturb: pause toasts and non-critical OS
+    /// notifications while still recording them in the Bell. Off by default.
+    #[serde(default)]
+    pub dnd: bool,
+    /// Settings → General → Replies & agent runs. On until turned off.
+    #[serde(default = "on")]
+    pub notify_replies: bool,
+    /// Settings → General → Print Lab alerts. On until turned off.
+    #[serde(default = "on")]
+    pub notify_print_lab: bool,
+    /// Settings → General → Automations. On until turned off.
+    #[serde(default = "on")]
+    pub notify_automations: bool,
+    /// Settings → General → App updates. On until turned off.
+    #[serde(default = "on")]
+    pub notify_updates: bool,
+    /// Settings → General → Pulse & proactive. On until turned off.
+    #[serde(default = "on")]
+    pub notify_proactive: bool,
+    /// Settings → General → allow critical Print Lab alerts through Nyx's
+    /// Do Not Disturb, Quiet Hours and game mode. On until turned off.
     #[serde(default = "on")]
     pub print_critical_alerts: bool,
-    /// Settings → General → Print Lab alerts play a chime. Off until the
-    /// person turns it on.
+    /// Settings → General → play a chime for critical Print Lab failures.
+    /// Off until the person turns it on.
     #[serde(default)]
     pub alert_chime: bool,
     /// Settings → Code → Pushes and PRs. An unreadable block loads as Ask.
@@ -417,6 +436,12 @@ impl Default for ShellSettings {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            dnd: false,
+            notify_replies: true,
+            notify_print_lab: true,
+            notify_automations: true,
+            notify_updates: true,
+            notify_proactive: true,
             print_critical_alerts: true,
             alert_chime: false,
             code_ship: crate::code_ship::CodeShip::default(),
@@ -635,6 +660,12 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
                 print_critical_alerts: true,
                 alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
@@ -706,6 +737,12 @@ mod tests {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            dnd: false,
+            notify_replies: true,
+            notify_print_lab: true,
+            notify_automations: true,
+            notify_updates: true,
+            notify_proactive: true,
             print_critical_alerts: false,
             alert_chime: true,
             code_ship: crate::code_ship::CodeShip::default(),
@@ -846,6 +883,12 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
                 print_critical_alerts: true,
                 alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
@@ -961,6 +1004,12 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
                 print_critical_alerts: true,
                 alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
@@ -1139,6 +1188,31 @@ mod tests {
             .expect("write");
         let set = load(&dir);
         assert_eq!((set.summon_hotkey, set.notifications), (true, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_prefs_default_when_an_old_shell_json_omits_them() {
+        let fresh = ShellSettings::default();
+        assert!(!fresh.dnd);
+        assert!(fresh.notify_replies);
+        assert!(fresh.notify_print_lab);
+        assert!(fresh.notify_automations);
+        assert!(fresh.notify_updates);
+        assert!(fresh.notify_proactive);
+        assert!(fresh.print_critical_alerts);
+        assert!(!fresh.alert_chime);
+        let dir = temp_dir("notify-prefs");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(path(&dir), r#"{"notifications":true,"notifyImportant":true}"#).expect("write");
+        let old = load(&dir);
+        assert!(old.notifications);
+        assert!(old.notify_important);
+        assert!(!old.dnd);
+        assert!(old.notify_replies && old.notify_print_lab && old.notify_automations);
+        assert!(old.notify_updates && old.notify_proactive);
+        assert!(old.print_critical_alerts);
+        assert!(!old.alert_chime);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

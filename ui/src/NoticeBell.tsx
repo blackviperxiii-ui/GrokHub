@@ -9,7 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
-import { Check, Circle, X } from "lucide-react";
+import { BellOff, Check, Circle, X } from "lucide-react";
 import { Tooltip } from "./features/floating/Tooltip";
 import { isEditableTarget } from "./features/home-center/useRovingGrid";
 import { usePoll } from "./features/poll/usePoll";
@@ -66,6 +66,12 @@ interface PanelProps {
   /** `action` is the button pressed: the notice's `action`, `secondary` or
    * `decline`. The app marks the entry read, as it does for a toast's button. */
   onAction: (notice: Notice, action: NoticeAction) => void;
+  /** Do Not Disturb on. */
+  dnd?: boolean;
+  /** Quiet Hours or gaming hush (muted indicator without requiring DND). */
+  hushActive?: boolean;
+  /** Flip Do Not Disturb from the Bell header. */
+  onDndChange?: (on: boolean) => void;
   /** Tests pin the clock. */
   now?: number;
 }
@@ -112,7 +118,7 @@ export function NoticeBell({
         <button
           ref={toggleRef}
           type="button"
-          className="notice-toggle"
+          className={`notice-toggle${panel.dnd || panel.hushActive ? " muted" : ""}`}
           aria-label={label}
           aria-expanded={open}
           aria-controls={menuId}
@@ -134,6 +140,9 @@ export function NoticeBell({
               {badge}
             </span>
           )}
+          {(panel.dnd || panel.hushActive) && (
+            <span className="notice-muted-dot" aria-hidden="true" title="Notifications paused" />
+          )}
         </button>
       </Tooltip>
       {open && <NoticePanel {...panel} id={menuId} menuRef={menuRef} onClose={close} />}
@@ -154,6 +163,8 @@ function NoticePanel({
   onDismiss,
   onClear,
   onAction,
+  dnd = false,
+  onDndChange,
   now: fixedNow,
 }: PanelProps & { id: string; menuRef: RefObject<HTMLDivElement | null>; onClose: () => void }) {
   const [filter, setFilter] = useState<NoticeFilter>("all");
@@ -287,6 +298,18 @@ function NoticePanel({
           Notifications
         </h2>
         <span className="notice-menu-tools">
+          {onDndChange && (
+            <button
+              type="button"
+              className={`notice-dnd${dnd ? " on" : ""}`}
+              aria-pressed={dnd}
+              aria-label={dnd ? "Do Not Disturb on" : "Do Not Disturb off"}
+              onClick={() => onDndChange(!dnd)}
+            >
+              <BellOff size={14} strokeWidth={1.8} aria-hidden focusable={false} />
+              <span className="notice-dnd-label">DND</span>
+            </button>
+          )}
           {items.some((n) => !n.read) && (
             <button type="button" className="link" onClick={() => leaving(onMarkAllRead)}>
               Mark all read

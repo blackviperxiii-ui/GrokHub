@@ -18,6 +18,13 @@ import {
   setNotifications,
   setPrintCriticalAlerts,
   setAlertChime,
+  setDnd,
+  setNotifyImportant,
+  setNotifyReplies,
+  setNotifyPrintLab,
+  setNotifyAutomations,
+  setNotifyUpdates,
+  setNotifyProactive,
   setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
@@ -836,24 +843,82 @@ export function Settings({
           </Toggle>
         )}
         {caps.notifications && (
-          <Toggle
-            checked={loaded.notifications}
-            onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
-          >
-            Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
-          </Toggle>
-        )}
-        {caps.notifications && caps.printLab && (
           <>
             <Toggle
-              checked={loaded.printCriticalAlerts !== false}
-              onChange={(on) => void flip(() => setPrintCriticalAlerts(on))}
+              checked={loaded.notifications}
+              onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
             >
-              Alert me about a failing print even in quiet hours or during a game
+              Desktop notifications
             </Toggle>
-            <Toggle checked={loaded.alertChime === true} onChange={(on) => void flip(() => setAlertChime(on))}>
-              Play a chime with Print Lab alerts
-            </Toggle>
+            <p className="note">
+              OS banners appear when {PRODUCT_NAME} is in the background. Critical alerts can bypass{" "}
+              {PRODUCT_NAME}&apos;s Do Not Disturb and Quiet Hours; OS banners and sound still follow the
+              operating system&apos;s Focus / Do Not Disturb settings.
+            </p>
+            <div className="settings-notify-grid" role="group" aria-label="Notification categories">
+              <Toggle
+                checked={loaded.notifyImportant === true}
+                onChange={(on) => void flip(() => setNotifyImportant(on))}
+              >
+                Important only
+              </Toggle>
+              <Toggle checked={loaded.dnd === true} onChange={(on) => void flip(() => setDnd(on))}>
+                Do Not Disturb
+              </Toggle>
+              <Toggle
+                checked={loaded.notifyReplies !== false}
+                onChange={(on) => void flip(() => setNotifyReplies(on))}
+              >
+                Replies &amp; agent runs
+              </Toggle>
+              <Toggle
+                checked={loaded.notifyAutomations !== false}
+                onChange={(on) => void flip(() => setNotifyAutomations(on))}
+              >
+                Automations
+              </Toggle>
+              <Toggle
+                checked={loaded.notifyUpdates !== false}
+                onChange={(on) => void flip(() => setNotifyUpdates(on))}
+              >
+                App updates
+              </Toggle>
+              <Toggle
+                checked={loaded.notifyProactive !== false}
+                onChange={(on) => void flip(() => setNotifyProactive(on))}
+              >
+                Pulse &amp; proactive
+              </Toggle>
+              {caps.printLab && (
+                <>
+                  <Toggle
+                    checked={loaded.notifyPrintLab !== false}
+                    onChange={(on) => void flip(() => setNotifyPrintLab(on))}
+                  >
+                    Print Lab alerts
+                  </Toggle>
+                  <Toggle
+                    checked={loaded.printCriticalAlerts !== false}
+                    onChange={(on) => void flip(() => setPrintCriticalAlerts(on))}
+                  >
+                    Allow critical print alerts during Do Not Disturb
+                  </Toggle>
+                  <Toggle
+                    checked={loaded.alertChime === true}
+                    onChange={(on) => void flip(() => setAlertChime(on))}
+                  >
+                    Play alert chime for critical failures
+                  </Toggle>
+                </>
+              )}
+            </div>
+            {caps.printLab && (
+              <p className="note">
+                Turning off Print Lab alerts also keeps critical print failures in the Bell only. Critical
+                alerts bypass {PRODUCT_NAME}&apos;s Do Not Disturb and Quiet Hours when allowed above; they
+                never bypass the operating system&apos;s own Focus settings.
+              </p>
+            )}
           </>
         )}
       </div>

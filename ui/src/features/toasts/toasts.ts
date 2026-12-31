@@ -41,7 +41,13 @@ export function toastDuration(notice: Notice): number | null {
     notice (low or normal news, a Yes / No question) never pops up over the
     page. While the bell is open nothing shows, and what arrived meanwhile
     stays in the bell: toasts resume with the next new notice after it closes. */
-export function syncToasts(state: ToastState, notices: Notices, bellOpen = false): ToastState {
+export function syncToasts(
+  state: ToastState,
+  notices: Notices,
+  bellOpen = false,
+  /** When false, the notice is still consumed (no replay) but raises no toast. */
+  canToast?: (notice: Notice) => boolean,
+): ToastState {
   const lastSeenId = notices.next - 1;
   if (bellOpen) {
     return state.ids.length === 0 && state.lastSeenId === lastSeenId ? state : { ...state, ids: [], lastSeenId };
@@ -52,6 +58,7 @@ export function syncToasts(state: ToastState, notices: Notices, bellOpen = false
     .sort((a, b) => a.id - b.id);
   let { ids, raisedAt } = state;
   for (const notice of fresh) {
+    if (canToast && !canToast(notice)) continue;
     // The echo of a click is nowhere but its toast, so the burst guard never drops it.
     if (!notice.toastOnly) {
       const recent = raisedAt.filter((at) => notice.at - at < TOAST_BURST_MS);

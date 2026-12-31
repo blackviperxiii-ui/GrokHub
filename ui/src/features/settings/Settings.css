@@ -451,6 +451,24 @@
   align-items: flex-start;
 }
 
+/* Notification category toggles: one column on laptop, two when space allows. */
+.settings-notify-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  max-width: 720px;
+}
+
+@container page (min-width: 720px) {
+  .settings-notify-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+}
+
+
 /* Every section's groups share one grid of equal cards: as many columns as fit,
    stretched to fill the row. Notes and disclosures that span the page sit
    outside it, because a spanning child would hold empty columns open. */

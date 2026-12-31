@@ -582,3 +582,59 @@ describe("axe", () => {
     expect(await check()).toEqual([]);
   });
 });
+
+describe("Do Not Disturb", () => {
+  it("toggles DND from the Bell header without a confirmation", async () => {
+    const onDndChange = vi.fn();
+    render(
+      <NoticeBell
+        notices={NO_NOTICES}
+        onSeen={() => {}}
+        onRead={() => {}}
+        onUnread={() => {}}
+        onMarkAllRead={() => {}}
+        onDismiss={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        dnd={false}
+        onDndChange={onDndChange}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    const dnd = screen.getByRole("button", { name: "Do Not Disturb off" });
+    expect(dnd).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(dnd);
+    expect(onDndChange).toHaveBeenCalledWith(true);
+  });
+
+  it("marks the bell muted when DND or hush is active", () => {
+    const { rerender } = render(
+      <NoticeBell
+        notices={NO_NOTICES}
+        onSeen={() => {}}
+        onRead={() => {}}
+        onUnread={() => {}}
+        onMarkAllRead={() => {}}
+        onDismiss={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        dnd
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Notifications" })).toHaveClass("muted");
+    rerender(
+      <NoticeBell
+        notices={NO_NOTICES}
+        onSeen={() => {}}
+        onRead={() => {}}
+        onUnread={() => {}}
+        onMarkAllRead={() => {}}
+        onDismiss={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        hushActive
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Notifications" })).toHaveClass("muted");
+  });
+});

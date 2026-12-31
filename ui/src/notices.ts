@@ -45,7 +45,14 @@ export type NoticePriority = "critical" | "high" | "normal" | "low";
 export type NoticeDelivery = "bell" | "toast+bell" | "toastOnly";
 
 /** The part of the app an entry is about, shown as a small label on its row. */
-export type NoticeCategory = "chat" | "printLab" | "automations" | "workboard" | "system";
+export type NoticeCategory =
+  | "chat"
+  | "printLab"
+  | "automations"
+  | "workboard"
+  | "system"
+  | "updates"
+  | "proactive";
 
 const CATEGORY_LABELS: Record<NoticeCategory, string> = {
   chat: "Chat",
@@ -53,6 +60,8 @@ const CATEGORY_LABELS: Record<NoticeCategory, string> = {
   automations: "Automations",
   workboard: "Workboard",
   system: "System",
+  updates: "Updates",
+  proactive: "Pulse",
 };
 
 /** The bell's three views of its entries. */
@@ -277,7 +286,7 @@ export function pushUpdateNotice(notices: Notices, version: string, now: number)
     from: "Settings › About",
     dedupKey,
     priority: "low",
-    category: "system",
+    category: "updates",
   });
   const saved = notices.savedUpdate;
   if (saved?.version !== version) return added;

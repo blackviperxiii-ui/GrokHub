@@ -32,8 +32,10 @@ import {
   getCapabilities,
   getProfile,
   getSettings,
+  getNotifyStatus,
   getWorkboard,
   haltDesktop,
+  setDnd,
   listChats,
   onAutomationRan,
   onChatEvent,
@@ -78,6 +80,7 @@ import { CreativeMomentsPrompt } from "./features/creative-moments/CreativeMomen
 import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
+import { toastAllowed, type NotifyPrefs, type HushState } from "./features/notices/notifyDelivery";
 import { SyncStatusChip } from "./features/sync/SyncStatusChip";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { printLabChat } from "./features/print-lab/chatStore";
@@ -362,6 +365,18 @@ export function App() {
   // always have; on (desktop shell only), they sit in the dock's panes.
   const [dockPanels, setDockPanels] = useState(false);
   const [dockLayout, setDockLayout] = useState<DockLayout>(emptyLayout);
+  const [notifyPrefs, setNotifyPrefs] = useState<NotifyPrefs>({
+    notifications: true,
+    notifyImportant: false,
+    dnd: false,
+    notifyReplies: true,
+    notifyPrintLab: true,
+    notifyAutomations: true,
+    notifyUpdates: true,
+    notifyProactive: true,
+    printCriticalAlerts: true,
+  });
+  const [hush, setHush] = useState<HushState>({ dnd: false, quiet: false, gaming: false });
   const dockOn = dockPanels && inShell() && !caps.remote;
   // Derived layout & opened set: keeps the focused pane synced to the active
   // dockable page and ensures every mounted dock tab is marked opened.
@@ -532,6 +547,32 @@ export function App() {
     const timer = window.setTimeout(preloadViews, 1500);
     return () => window.clearTimeout(timer);
   }, []);
+
+  const applyNotifyFromSettings = useCallback((s: {
+    notifications: boolean;
+    notifyImportant?: boolean;
+    dnd?: boolean;
+    notifyReplies?: boolean;
+    notifyPrintLab?: boolean;
+    notifyAutomations?: boolean;
+    notifyUpdates?: boolean;
+    notifyProactive?: boolean;
+    printCriticalAlerts?: boolean;
+  }) => {
+    setNotifyPrefs({
+      notifications: s.notifications,
+      notifyImportant: s.notifyImportant,
+      dnd: s.dnd,
+      notifyReplies: s.notifyReplies,
+      notifyPrintLab: s.notifyPrintLab,
+      notifyAutomations: s.notifyAutomations,
+      notifyUpdates: s.notifyUpdates,
+      notifyProactive: s.notifyProactive,
+      printCriticalAlerts: s.printCriticalAlerts,
+    });
+    setHush((now) => ({ ...now, dnd: s.dnd === true }));
+  }, []);
+
   useEffect(() => {
     getCapabilities()
       .catch(() => CORE_ONLY)
@@ -539,11 +580,13 @@ export function App() {
         setCaps(next);
         setCapsLoaded(true);
       });
+
     getSettings().then(
       (s) => {
         applyTheme(s.theme);
         setDockPanels(s.dockPanels ?? false);
         if (s.dockLayout) setDockLayout(s.dockLayout);
+        applyNotifyFromSettings(s);
       },
       () => {},
     );
@@ -564,6 +607,7 @@ export function App() {
           applyTheme(s.theme);
           setDockPanels(s.dockPanels ?? false);
           if (s.dockLayout) setDockLayout(s.dockLayout);
+          applyNotifyFromSettings(s);
         },
         () => {},
       );
@@ -575,7 +619,7 @@ export function App() {
       dropped = true;
       stopSync?.();
     };
-  }, [noteSweep]);
+  }, [noteSweep, applyNotifyFromSettings]);
   // Settings may have turned desktop control on or off; read it again when
   // the view changes (leaving Settings included).
   useEffect(() => {
@@ -591,6 +635,27 @@ export function App() {
     getProfile().then(setProfile, () => setProfile(null));
   }, []);
   useEffect(readProfile, [readProfile, view]);
+
+  // Keep Bell muted indicator and toast gate in sync with Quiet Hours / DND / gaming.
+  useEffect(() => {
+    if (!caps.notifications || caps.remote) return;
+    let dropped = false;
+    const tick = () => {
+      void getNotifyStatus().then(
+        (status) => {
+          if (!dropped) setHush(status);
+        },
+        () => {},
+      );
+    };
+    tick();
+    const id = window.setInterval(tick, 30_000);
+    return () => {
+      dropped = true;
+      window.clearInterval(id);
+    };
+  }, [caps.notifications, caps.remote]);
+
   // The tray's Halt and Super+Shift+Esc land here too.
   useEffect(() => {
     if (!canHalt) return;
@@ -782,7 +847,7 @@ export function App() {
     let stop: (() => void) | undefined;
     let dropped = false;
     void onGameCompanionNotice((line) =>
-      notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse", { priority: "low", category: "system" }),
+      notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse", { priority: "low", category: "proactive" }),
     ).then(
       (unlisten) => {
         if (dropped) unlisten();
@@ -1594,6 +1659,17 @@ export function App() {
             onDismiss={dismissNotice}
             onClear={clearBell}
             onAction={noticeAction}
+            dnd={notifyPrefs.dnd === true}
+            hushActive={hush.quiet || hush.gaming}
+            onDndChange={
+              caps.notifications && !caps.remote
+                ? (on) => {
+                    setNotifyPrefs((now) => ({ ...now, dnd: on }));
+                    setHush((now) => ({ ...now, dnd: on }));
+                    void setDnd(on).then(applyNotifyFromSettings, () => {});
+                  }
+                : undefined
+            }
           />
           <button
             type="button"
@@ -1742,6 +1818,7 @@ export function App() {
         onDismiss={forgetHomeUndo}
         suppressed={modalOpen || activityOpen}
         bellOpen={noticeOpen}
+        canToast={(notice) => toastAllowed(notice, notifyPrefs, hush)}
       />
     </div>
   );
