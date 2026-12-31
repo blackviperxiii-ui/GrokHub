@@ -67,6 +67,9 @@ pub struct AttentionCounts {
     pub open_loops: usize,
     pub helper_questions: usize,
     pub printer_alerts: usize,
+    /// Paused or failed unreviewed Agent Inbox tasks.
+    #[serde(default)]
+    pub agent_inbox: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +552,41 @@ fn build_needs_attention(
                 });
             }
         }
+    }
+
+    for run in bg_runs::durable::home_attention_runs(config_dir) {
+        counts.agent_inbox += 1;
+        let paused = run.status == nyx_core::bg_runs::Status::Paused;
+        let title = run.title.clone();
+        active_dedup_keys.insert(text_quality::dedup_key(&title));
+        let mut actions = Vec::new();
+        if paused {
+            actions.push(action("resume", "Resume", "resume", "low"));
+        }
+        if run.conversation_id.is_some() && !run.chat_deleted {
+            actions.push(action("open_chat", "Open chat", "openChat", "low"));
+        }
+        actions.push(action("dismiss", "Dismiss", "dismiss", "low"));
+        items.push(AttentionItem {
+            id: format!("agent_inbox:{}", run.id),
+            source: "agent_inbox".to_string(),
+            title,
+            detail: Some(if paused {
+                "Paused".to_string()
+            } else {
+                "Failed".to_string()
+            }),
+            why_now: None,
+            target_artifact: None,
+            pinned: false,
+            severity: if paused { "high" } else { "normal" }.to_string(),
+            // Agent Inbox lives above Chat; open the originating chat when known.
+            target_view: "chat".to_string(),
+            target_id: run.conversation_id.clone(),
+            control_printer: None,
+            created_at_ms: Some(run.updated_at),
+            actions,
+        });
     }
 
     let store = anticipation::load(config_dir);
@@ -2368,5 +2406,108 @@ mod tests {
         assert!(read_snapshot(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Paused and failed unreviewed Agent Inbox runs surface in Needs attention;
+    /// reviewed or still-running ones stay out so Home's "All clear" stays honest.
+    #[test]
+    fn agent_inbox_paused_and_failed_join_needs_attention() {
+        use nyx_core::bg_runs::{NewRun, Status, Store};
+
+        let dir = tmp_dir("agent-inbox-attention");
+        let ws = tmp_dir("agent-inbox-ws");
+        let store = Store::open(&dir).unwrap();
+        let seed = |task: &str, chat: &str| {
+            store
+                .create(
+                    NewRun {
+                        idempotency_key: None,
+                        conversation_id: Some(chat.into()),
+                        task: task.into(),
+                        model: "grok-4.7".into(),
+                        workspace: ws.clone(),
+                        scratch: false,
+                        browser: false,
+                    },
+                    |_, id, key| format!("bg-{id}-{key}"),
+                )
+                .unwrap()
+                .0
+                .id
+        };
+        let paused = seed("find the ferry time", "shell-paused");
+        let failed = seed("count the bolts", "shell-failed");
+        let running = seed("still going", "shell-running");
+        let reviewed = seed("already seen", "shell-reviewed");
+        store
+            .update(paused, |r| {
+                r.status = Status::Paused;
+                r.result = "Paused — the AI model isn't reachable right now.".into();
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(failed, |r| {
+                r.status = Status::Failed;
+                r.result = "The model returned an error.".into();
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(reviewed, |r| {
+                r.status = Status::Failed;
+                r.reviewed = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.get(running).unwrap().status, Status::Running);
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            1_750_000_000_000,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        let att = &snap.payload.needs_attention;
+        assert_eq!(att.counts.agent_inbox, 2);
+        assert_eq!(att.total, 2);
+        assert!(!att.items.iter().any(|i| i.title == "still going"));
+        assert!(!att.items.iter().any(|i| i.title == "already seen"));
+
+        let paused_row = att
+            .items
+            .iter()
+            .find(|i| i.id == format!("agent_inbox:{paused}"))
+            .expect("paused run");
+        assert_eq!(paused_row.source, "agent_inbox");
+        assert_eq!(paused_row.title, "find the ferry time");
+        assert_eq!(paused_row.detail.as_deref(), Some("Paused"));
+        assert_eq!(paused_row.severity, "high");
+        assert_eq!(paused_row.target_view, "chat");
+        assert_eq!(paused_row.target_id.as_deref(), Some("shell-paused"));
+        let paused_actions: Vec<&str> = paused_row.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(paused_actions, vec!["resume", "open_chat", "dismiss"]);
+
+        let failed_row = att
+            .items
+            .iter()
+            .find(|i| i.id == format!("agent_inbox:{failed}"))
+            .expect("failed run");
+        assert_eq!(failed_row.detail.as_deref(), Some("Failed"));
+        assert_eq!(failed_row.severity, "normal");
+        let failed_actions: Vec<&str> = failed_row.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(failed_actions, vec!["open_chat", "dismiss"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

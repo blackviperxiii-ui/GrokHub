@@ -142,8 +142,14 @@ describe("quick chips in the composer", () => {
   it("keeps a cut label whole in the tip and the name", async () => {
     const label = "Summarize every message in this very long conversation";
     render(<Composer start={[{ id: "long", label, title: "Why this? You often do" }, ...THREE]} />);
-    expect(button(label)).toHaveAttribute("title", `${label}. Why this? You often do  (Alt+1)`);
-    expect(button("Alpha chip ab")).toHaveAttribute("title", "Alpha chip ab  (Alt+2)");
+    expect(button(label)).toHaveAttribute(
+      "title",
+      `${label}. Why this? You often do  (Alt+1 · Shift+Click to edit)`,
+    );
+    expect(button("Alpha chip ab")).toHaveAttribute(
+      "title",
+      "Alpha chip ab  (Alt+2 · Shift+Click to edit)",
+    );
     // 256 of label and 40 of frame shrink to the 180 px left beside +3.
     await resizeTo(150 + 250 + 16 + 230);
     expect(inline()).toEqual(["long"]);
@@ -347,7 +353,7 @@ describe("quick chips in the composer", () => {
     fireEvent.keyDown(window, { code: "Digit3", altKey: true });
     expect(onTap).not.toHaveBeenCalled();
     await userEvent.click(more(1));
-    expect(button("Charlie chips")).toHaveAttribute("title", "Charlie chips");
+    expect(button("Charlie chips")).toHaveAttribute("title", "Charlie chips  (Shift+Click to edit)");
     fireEvent.keyDown(window, { code: "Digit3", altKey: true });
     expect(onTap).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { code: "Digit2", altKey: true });

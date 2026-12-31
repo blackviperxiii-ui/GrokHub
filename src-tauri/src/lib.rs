@@ -339,6 +339,20 @@ pub struct SettingsView {
     pub summon_hotkey: bool,
     /// Settings → General → notifications while the window is in the background.
     pub notifications: bool,
+    /// Settings → General → Important only.
+    pub notify_important: bool,
+    /// Settings → General / Bell → Do Not Disturb.
+    pub dnd: bool,
+    /// Settings → General → Replies & agent runs.
+    pub notify_replies: bool,
+    /// Settings → General → Print Lab alerts.
+    pub notify_print_lab: bool,
+    /// Settings → General → Automations.
+    pub notify_automations: bool,
+    /// Settings → General → App updates.
+    pub notify_updates: bool,
+    /// Settings → General → Pulse & proactive.
+    pub notify_proactive: bool,
     /// Settings → General → a failing print alerts in quiet hours and mid-game.
     pub print_critical_alerts: bool,
     /// Settings → General → Print Lab alerts play a chime.
@@ -441,6 +455,13 @@ fn view(settings: &ShellSettings) -> SettingsView {
         version: shell_update::version(),
         summon_hotkey: settings.summon_hotkey,
         notifications: settings.notifications,
+        notify_important: settings.notify_important,
+        dnd: settings.dnd,
+        notify_replies: settings.notify_replies,
+        notify_print_lab: settings.notify_print_lab,
+        notify_automations: settings.notify_automations,
+        notify_updates: settings.notify_updates,
+        notify_proactive: settings.notify_proactive,
         print_critical_alerts: settings.print_critical_alerts,
         alert_chime: settings.alert_chime,
         chat_objectives: settings.chat_objectives,
@@ -5428,15 +5449,21 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let running = shell_update::version();
-                if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
-                    let mut cmd = nyx_core::proc_util::command(&old);
-                    let visible_update = shell_update::take_update_restart(&config_dir);
-                    cmd.args(std::env::args_os().skip(1).filter(|arg| {
-                        !(visible_update
-                            && os_extras::at_login([arg.to_string_lossy().into_owned()]))
-                    }));
-                    let _ = cmd.spawn();
-                    std::process::exit(0);
+                match update_rollback::on_launch(&config_dir, &running) {
+                    update_rollback::LaunchAction::Continue => {}
+                    update_rollback::LaunchAction::Relaunch(old) => {
+                        let mut cmd = nyx_core::proc_util::command(&old);
+                        let visible_update = shell_update::take_update_restart(&config_dir);
+                        cmd.args(std::env::args_os().skip(1).filter(|arg| {
+                            !(visible_update
+                                && os_extras::at_login([arg.to_string_lossy().into_owned()]))
+                        }));
+                        let _ = cmd.spawn();
+                        std::process::exit(0);
+                    }
+                    update_rollback::LaunchAction::ExitAfterInstaller => {
+                        std::process::exit(0);
+                    }
                 }
                 let dir = config_dir.clone();
                 std::thread::spawn(move || {
@@ -5905,6 +5932,8 @@ pub fn run() {
             quick_chips,
             chip_outcome,
             chips::settle_hidden_chip,
+            chips::get_custom_chips,
+            chips::set_custom_chips,
             commands::connectors::get_capabilities,
             get_settings,
             get_profile,
@@ -6482,6 +6511,7 @@ pub fn run() {
             commands::updates::install_shell_update,
             commands::updates::get_shell_update_phase,
             commands::updates::restart_shell_update,
+            commands::updates::go_back_shell_update,
             #[cfg(desktop)]
             os_extras::get_autostart,
             #[cfg(desktop)]
@@ -6511,6 +6541,22 @@ pub fn run() {
             os_extras::set_print_critical_alerts,
             #[cfg(desktop)]
             os_extras::set_alert_chime,
+            #[cfg(desktop)]
+            os_extras::set_dnd,
+            #[cfg(desktop)]
+            os_extras::set_notify_important,
+            #[cfg(desktop)]
+            os_extras::set_notify_replies,
+            #[cfg(desktop)]
+            os_extras::set_notify_print_lab,
+            #[cfg(desktop)]
+            os_extras::set_notify_automations,
+            #[cfg(desktop)]
+            os_extras::set_notify_updates,
+            #[cfg(desktop)]
+            os_extras::set_notify_proactive,
+            #[cfg(desktop)]
+            os_extras::get_notification_status,
             #[cfg(desktop)]
             os_extras::set_tray_unread,
             commands::personalities::nyx_look,

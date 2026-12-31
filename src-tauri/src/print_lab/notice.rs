@@ -38,14 +38,19 @@ pub enum Priority {
 impl PrintAlert {
     pub fn priority(self) -> Priority {
         match self {
-            Self::Failed | Self::Vision | Self::Filament => Priority::Critical,
-            Self::Finished | Self::Paused | Self::BedCooled | Self::LowFilament => Priority::High,
+            Self::Failed | Self::Vision | Self::Filament | Self::Paused => Priority::Critical,
+            Self::Finished | Self::BedCooled | Self::LowFilament => Priority::High,
         }
     }
 
-    /// A failing print is the one alert that may break through quiet hours.
+    /// Safety-critical Print Lab alerts that may break through Quiet Hours,
+    /// Do Not Disturb and game mode when the bypass is on: failed print,
+    /// Vision Guard, filament runout, and a stalled (paused) print.
     pub fn is_failure(self) -> bool {
-        matches!(self, Self::Failed | Self::Vision)
+        matches!(
+            self,
+            Self::Failed | Self::Vision | Self::Filament | Self::Paused
+        )
     }
 }
 
@@ -201,19 +206,20 @@ mod tests {
     }
 
     #[test]
-    fn finished_and_paused_are_high_and_runout_is_critical_but_not_a_failure() {
+    fn finished_stays_high_while_paused_and_runout_are_critical_failures() {
         let pick = |kind, state| PrintNotice::from_alert(&result(kind, state, None));
         let finished = pick(AlertKind::Finished, PrintState::Complete);
         assert_eq!(finished.title, "voron finished a print");
         assert_eq!(finished.priority, Priority::High);
         assert!(!finished.alert.is_failure());
         let paused = pick(AlertKind::Paused, PrintState::Paused);
-        assert_eq!(paused.priority, Priority::High);
+        assert_eq!(paused.priority, Priority::Critical);
         assert_eq!(paused.key, "192.168.1.50:7125:paused");
+        assert!(paused.alert.is_failure());
         let runout = pick(AlertKind::Filament, PrintState::Filament);
         assert_eq!(runout.title, "voron needs filament");
         assert_eq!(runout.priority, Priority::Critical);
-        assert!(!runout.alert.is_failure());
+        assert!(runout.alert.is_failure());
     }
 
     #[test]

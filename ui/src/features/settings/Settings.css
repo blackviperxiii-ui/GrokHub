@@ -717,6 +717,16 @@
   width: 100%;
 }
 
+/* Notification category toggles: one column on laptop, two when the Settings
+   card is wide enough; capped so ultrawide stays readable. */
+.settings .settings-notify-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-8) var(--space-16);
+  width: 100%;
+  max-width: 720px;
+}
+
 /* Profile avatar: never squish on narrow viewports */
 .profile-avatar {
   flex: none;
@@ -859,6 +869,21 @@ span.profile-avatar {
 .updates .channel input[type="radio"] {
   accent-color: var(--red);
   margin: 0;
+}
+
+.updates .previous-version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+  width: 100%;
+  min-width: 0;
+}
+
+.updates .previous-version .note {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 
 /* Storage & Backups lists (moved from inline styles) */

@@ -11,6 +11,7 @@
 - `src-tauri/build.rs`: sets the shell's base version, channel and beta N (GROKHUB_SHELL_BASE, GROKHUB_SHELL_CHANNEL, GROKHUB_SHELL_BETA_N) from `VERSION`, git and `GROKHUB_CHANNEL`; the version function in `src-tauri/src/shell_update.rs` builds the label from them.
 - `crates/nyx-core/src/channel.rs`: `Channel`, `CHANNEL_RECEIPT`, `CHANNEL_BETA_SINCE`.
 - `src-tauri/src/shell_update.rs`: the app's Stable/Beta switch (`set_channel` writes the receipt) and its self-update. Download runs in the background (`update://progress`); Restart is a separate tap and never force-restarts mid-task.
+- `src-tauri/src/update_rollback.rs`: failed-start rollback after a self-update. Linux copies the running file; Windows keeps a signed NSIS installer under `update-previous/`; macOS dittos the `.app`. Updates can also offer a one-click go-back when a previous backup exists.
 - `xtask/src/main.rs` + `changelog.d/README.md`: release ownership; feature PRs add fragments, bump folds them.
 - `CHANGELOG.md`: dated sections; leftover `## Unreleased` is folded by `xtask bump`.
 ## Change recipe

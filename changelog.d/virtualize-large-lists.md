@@ -1,0 +1,1 @@
+- UI: virtualize large History, Memory, Pulse, Library, and Workboard Archived lists with TanStack Virtual (sticky group headers, measured grid lanes, in-app search over filtered data).

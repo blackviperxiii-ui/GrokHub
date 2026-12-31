@@ -2273,6 +2273,11 @@ function ChatInner({
     ghostFor && ghostFor.draft === draft && autocomplete && shouldRequest(draft, slashOpen, busyHere)
       ? ghostFor.text
       : "";
+  /** Empty composer: top follow-up chip as ghost text; Tab inserts without sending. */
+  const chipGhostChip =
+    !draft.trim() && !slashOpen && !mentionOpen && !busyHere && !hideChips ? (row.chips[0] ?? null) : null;
+  const chipGhost = chipGhostChip?.label ?? "";
+  const ghostText = ghost || chipGhost;
   useEffect(() => {
     if (ghostTimer.current) {
       clearTimeout(ghostTimer.current);
@@ -4416,6 +4421,10 @@ function ChatInner({
       setGhostFor(null);
       ghostGen.current += 1;
       return;
+    } else if (event.key === "Tab" && !event.shiftKey && chipGhostChip) {
+      event.preventDefault();
+      tapChip(chipGhostChip, true);
+      return;
     } else if (event.key === "Escape" && ghost) {
       event.preventDefault();
       setGhostFor(null);
@@ -5075,10 +5084,10 @@ function ChatInner({
           </ul>
         )}
         <div className="composer-ghost-wrap">
-          {ghost ? (
+          {ghostText ? (
             <div className="composer-ghost" aria-hidden="true">
               <span className="composer-ghost-draft">{draft}</span>
-              <span className="composer-ghost-sug">{ghost}</span>
+              <span className="composer-ghost-sug">{ghostText}</span>
             </div>
           ) : null}
           <textarea

@@ -379,3 +379,79 @@ fn saved_bundle_path_can_be_registered_for_reveal_saved() {
         PathBuf::from(&saved.path)
     );
 }
+
+#[test]
+fn diagnostics_page_reports_chip_health_even_when_mode_is_off() {
+    let config = temp_dir("chip-health-empty");
+    let empty_page = page(&config);
+    assert!(!empty_page.mode);
+    assert!(!empty_page.chip_health.has_data);
+    assert!(empty_page.chip_health.metrics.is_empty());
+
+    let mut mem = nyx_core::ChipMemory::default();
+    let chip = nyx_core::QuickChip {
+        id: "pred-brief".into(),
+        label: "Brief".into(),
+        value: "Brief".into(),
+        kind: nyx_core::ChipKind::Chat,
+        score: 1.0,
+        hint: String::new(),
+        primary: true,
+    };
+    nyx_core::log_chips_shown(
+        &mut mem,
+        "composer",
+        nyx_core::ChipClient::App,
+        std::slice::from_ref(&chip),
+        1_000,
+    );
+    nyx_core::log_chip_outcome(
+        &mut mem,
+        "composer",
+        nyx_core::ChipClient::App,
+        &chip,
+        true,
+        3_000,
+    );
+    mem.events.push(nyx_core::ChipEvent {
+        at: 10_000,
+        surface: "composer".into(),
+        client: nyx_core::ChipClient::App,
+        holdout: true,
+        next_at: Some(15_000),
+        ..Default::default()
+    });
+    nyx_core::save_chip_memory(&config, &mem).unwrap();
+
+    let loaded = page(&config);
+    assert!(
+        !loaded.mode,
+        "viewing chip health must not require diagnostics mode"
+    );
+    assert!(loaded.chip_health.has_data);
+    let find = |label: &str| {
+        loaded
+            .chip_health
+            .metrics
+            .iter()
+            .find(|m| m.label == label)
+            .map(|m| m.value.as_str())
+    };
+    assert_eq!(find("Rows shown"), Some("1"));
+    assert_eq!(find("Held back (5% holdout)"), Some("1"));
+    assert_eq!(find("Picked rate"), Some("100%"));
+    assert_eq!(find("Next step (with chips)"), Some("2.0 s"));
+    assert_eq!(find("Next step (without chips)"), Some("5.0 s"));
+    assert_eq!(find("Top sources"), Some("pred 100%"));
+    assert!(loaded
+        .chip_health
+        .lines
+        .iter()
+        .any(|l| l.contains("1 rows shown, 1 held back")));
+
+    // Saved/previewed bundles must not automatically include chip health data.
+    let export = build(&config, "1.0.0", false, None, Some(HOME)).unwrap();
+    let bundle_text = every_text(&export);
+    assert!(!bundle_text.contains("Held back (5% holdout)"));
+    assert!(!bundle_text.contains("Top sources"));
+}

@@ -11,6 +11,7 @@ import {
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
+import { CustomChipsEditor } from "./features/settings/CustomChips";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
 import { saveStayOpen, useStayOpen } from "./features/trace-tree/prefs";
 import { ToastStack } from "./features/toasts/ToastStack";
@@ -35,7 +36,7 @@ const LANES: { value: Lane; label: string }[] = [
 const laneLabel = (lane: Lane) => LANES.find((l) => l.value === lane)?.label ?? "Coding";
 export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE =
-  "Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead.";
+  "Quiet hours pause in-app toasts and non-critical OS notifications, and hold back Pulse digests and suggestions. Safety-critical Print Lab failures can still break through when that setting is on. Scheduled automations still run.";
 export const DOCK_NOTE =
   "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. Your layout is saved on this computer.";
 
@@ -136,6 +137,7 @@ export function Behavior({
             <dd>{b.sendReplyChips ? "On" : "Off"}</dd>
             <dt>Suggestions lean toward</dt>
             <dd>{laneLabel(b.lane)}</dd>
+            <CustomChipsEditor readOnly />
           </>
         )}
         <dt>Sentence autocomplete</dt>
@@ -222,6 +224,7 @@ export function Behavior({
               </select>
             </label>
             <p className="note">{LANE_NOTE}</p>
+            <CustomChipsEditor onSaved={(msg) => notifySaved(msg)} />
           </>
         )}
         <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on }, "Sentence autocomplete saved")}>

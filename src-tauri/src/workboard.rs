@@ -289,6 +289,10 @@ pub enum Act {
     Cancel,
     /// Unlink the card from its conversation, leaving both copies intact.
     Unlink,
+    /// Restore a chat link cleared by Unlink (the Undo toast).
+    Relink {
+        chat: String,
+    },
     /// Into `to`, just above `before` (a card there), or at its end.
     Place {
         to: Lane,
@@ -838,6 +842,17 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             c.run = false;
             had
         }
+        Act::Relink { chat } => {
+            let chat = chat.trim();
+            if chat.is_empty() {
+                false
+            } else {
+                let c = &mut cards[i];
+                let changed = c.thread_id.as_deref() != Some(chat);
+                c.thread_id = Some(chat.to_string());
+                changed
+            }
+        }
         Act::Due { due_at } => {
             let changed = cards[i].due_at != *due_at;
             cards[i].due_at = *due_at;
@@ -899,6 +914,7 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             | Act::ToggleStep { .. }
             | Act::Cancel
             | Act::Unlink
+            | Act::Relink { .. }
             | Act::Due { .. }
     );
     if changed && yours {
@@ -3003,6 +3019,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(nyx_agent::todos_for(&conv)[4].status, "pending");
+
+        let page = act(
+            &dir,
+            &card_id,
+            Act::Relink {
+                chat: conv.clone(),
+            },
+        )
+        .unwrap();
+        let card = lane(&page, Lane::Todo)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert_eq!(card.chat.as_deref(), Some(conv.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3000,6 +3000,59 @@ button.md-copy {
   align-items: flex-start;
 }
 
+.settings .custom-chips-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 36rem;
+}
+
+.settings .custom-chips-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings .custom-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  width: 100%;
+}
+
+.settings .custom-chips-label {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.settings .custom-chips-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.settings .custom-chips-add label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.settings .settings-subhead {
+  margin: 8px 0 0;
+  font-size: var(--font-ui);
+  font-weight: 600;
+}
+
 /* Settings → Your browser: the allowed sites, each with Remove. */
 .settings .attach-sites {
   list-style: none;
@@ -4410,6 +4463,27 @@ button.danger:not(:disabled)::before {
   margin: 0;
   padding-left: 16px;
   overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.web-access-link-row,
+.web-access-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.web-access-link-row code,
+.web-access-code-row code {
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .web-access .fingerprint {
@@ -4621,6 +4695,55 @@ textarea.code {
 @media (max-width: 480px) {
   .labs dl.plugin-parts {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Read-only Quick Chips health in Settings → Labs → Diagnostics.
+   Stacked label/value on laptops; tidy two-column grid on wide screens. */
+.labs .diag-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.labs .diag-chips h4 {
+  font-size: var(--font-prose);
+  margin: 0;
+}
+
+.labs dl.diag-chip-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.labs .diag-chip-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.labs dl.diag-chip-metrics dt {
+  color: var(--muted);
+  font-size: var(--font-small, 0.875rem);
+  overflow-wrap: anywhere;
+}
+
+.labs dl.diag-chip-metrics dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 1400px) {
+  .labs dl.diag-chip-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 24px;
   }
 }
 
@@ -6393,6 +6516,30 @@ a.feed-title:focus-visible {
   flex: none;
 }
 
+.notice-bell--muted .notice-toggle {
+  opacity: 0.72;
+}
+
+.notice-dnd {
+  flex: none;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-small, 0.8125rem);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.notice-dnd.is-on {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
 .activity-dock + .notice-bell,
 .notice-bell + .palette-open {
   margin-left: 8px;
@@ -7230,7 +7377,8 @@ button.primary:not(.quick-chip) {
 
 /* History: saved chats grouped by when they were last used, each group under
    a heading whose rule runs the width of its grid. */
-.history-group h3 {
+.history-group h3,
+.history-virtual-heading {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -7239,10 +7387,15 @@ button.primary:not(.quick-chip) {
   color: var(--text);
 }
 
-.history-group h3::after {
+.history-group h3::after,
+.history-virtual-heading::after {
   content: "";
   flex: 1;
   border-top: 1px solid var(--border);
+}
+
+.history-virtual {
+  min-width: 0;
 }
 
 .history-group > .empty {
@@ -7866,6 +8019,15 @@ button.trace-row:hover {
   gap: var(--space-12);
   align-content: start;
   overflow-y: auto;
+}
+
+.library.page-shell .library-grid-scroller {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.library-grid-scroller .library-grid--virtual {
+  overflow: visible;
 }
 
 .library-tile {
@@ -12307,6 +12469,7 @@ fieldset.channel label {
 
 .chat-frame.page-shell .log,
 .library.page-shell .library-grid,
+.library.page-shell .library-grid-scroller,
 .mods.page-shell .mods-rail,
 .mods.page-shell .mods-main {
   min-height: 0;
@@ -12468,6 +12631,7 @@ fieldset.channel label {
   }
 
   .library.page-shell .library-grid.fluid-grid,
+  .library.page-shell .library-grid-scroller,
   .library.page-shell .library-detail {
     max-height: none;
     overflow: visible;

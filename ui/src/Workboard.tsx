@@ -1,5 +1,7 @@
 import {
+  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -29,6 +31,12 @@ import { StatusTracker, TodoProgress, statusFromLane } from "./Progress";
 import { SessionsBoard } from "./SessionsBoard";
 import { CardChat, ownChat } from "./WorkboardChat";
 import { CardTriage, dueLocalValue, priorityChip } from "./WorkboardTriage";
+import {
+  VirtualList,
+  shouldVirtualize,
+  usePageShellScroll,
+  type FlatRow,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { errorText } from "./errorText";
 import { Menu, MenuItem } from "./Menu";
@@ -64,7 +72,12 @@ import {
   laneOf,
   type DragTarget,
 } from "./features/workboard-drag/dragTargets";
+import { ToastStack } from "./features/toasts/ToastStack";
+import { NO_NOTICES, pushToastOnly, spendAction, type Notice, type Notices } from "./notices";
 import "./features/workboard/Workboard.css";
+
+/** How long the Unlink Undo toast stays, matching Home triage Undo. */
+const UNLINK_UNDO_MS = 6_000;
 
 export type WorkboardKind = "cards" | "sessions";
 
@@ -134,6 +147,7 @@ export function Workboard({
   onSwept,
   openCard,
   onOpenChat,
+  onUndoToast,
 }: {
   onWork: (prompt: string) => void;
   onResume?: (resume: { conversationId: string; prompt: string }) => void;
@@ -148,6 +162,8 @@ export function Workboard({
   openCard?: { id: string; n: number };
   /** Opens a Sessions tile's conversation in Chat. */
   onOpenChat?: (id: string) => void;
+  /** App-wide Undo toast for Unlink; without it, a local toastOnly Undo shows. */
+  onUndoToast?: (message: string, onUndo: () => void, durationMs: number) => void;
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
   const kindOrder: WorkboardKind[] = ["cards", "sessions"];
@@ -181,7 +197,13 @@ export function Workboard({
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [blockDrafts, setBlockDrafts] = useState<Record<string, string | null>>({});
   const [stepsDrafts, setStepsDrafts] = useState<Record<string, string | null>>({});
+  const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
+  const localUndoRef = useRef(new Map<string, () => void>());
+  const localUndoSeqRef = useRef(0);
   const titleInput = useRef<HTMLInputElement>(null);
+  const archivedListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: archivedScrollParent, scrollMargin: archivedScrollMargin } =
+    usePageShellScroll(archivedListAnchor);
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
   const [now, setNow] = useState(() => Date.now());
@@ -379,6 +401,50 @@ export function Workboard({
     return run(() => workboardAct(card.id, what), done, card.id);
   }
 
+  const showUnlinkUndo = useCallback(
+    (message: string, onUndo: () => void) => {
+      if (onUndoToast) {
+        onUndoToast(message, onUndo, UNLINK_UNDO_MS);
+        return;
+      }
+      const undoId = `local:${++localUndoSeqRef.current}`;
+      localUndoRef.current.set(undoId, onUndo);
+      setLocalNotices((cur) =>
+        pushToastOnly(cur, "info", message, Date.now(), {
+          action: { kind: "undoHomeTriage", label: "Undo", id: undoId },
+          from: "Workboard",
+          durationMs: UNLINK_UNDO_MS,
+        }),
+      );
+    },
+    [onUndoToast],
+  );
+
+  function unlinkCard(card: BoardCard) {
+    const chat = card.chat;
+    if (!chat) return;
+    void act(card, { kind: "unlink" }).then((ok) => {
+      if (!ok) return;
+      showUnlinkUndo(`Unlinked ${card.title}.`, () => {
+        void act(card, { kind: "relink", chat }, `Restored chat link on ${card.title}.`);
+      });
+    });
+  }
+
+  function handleLocalNoticeAction(notice: Notice) {
+    const action = notice.action;
+    if (!action || action.kind !== "undoHomeTriage") return;
+    setLocalNotices((cur) => spendAction(cur, notice.id));
+    const undo = localUndoRef.current.get(action.id);
+    if (!undo) return;
+    localUndoRef.current.delete(action.id);
+    undo();
+  }
+
+  function forgetLocalUndo(gone: Notice) {
+    if (gone.action?.kind === "undoHomeTriage") localUndoRef.current.delete(gone.action.id);
+  }
+
   function work(card: BoardCard) {
     return startWork(() => workboardWork(card.id), card.id);
   }
@@ -450,6 +516,23 @@ export function Workboard({
     : [];
   const shown = filteredColumns.filter(
     (col) => col.lane !== "followUp" || col.cards.length > 0 || dragging,
+  );
+  const archivedFiltered = useMemo(
+    () => (page ? findCards(page.archived, query) : []),
+    [page, query],
+  );
+  const virtualizeArchived = shouldVirtualize(archivedFiltered.length);
+  const archivedFlatRows = useMemo(
+    (): FlatRow<BoardCard>[] =>
+      archivedFiltered.map((item, i) => ({
+        type: "item",
+        key: item.id,
+        item,
+        itemIndex: i,
+        setSize: archivedFiltered.length,
+        posInSet: i + 1,
+      })),
+    [archivedFiltered],
   );
   const visibleTotal = shown.reduce((n, c) => n + c.cards.length, 0);
   // Keyboard drag walks these in reading order. Follow up's own cards are not
@@ -663,6 +746,7 @@ export function Workboard({
                       onToggle={() => setOpen(open === card.id ? null : card.id)}
                       onAct={(what, done) => act(card, what, done)}
                       onCommit={(what, done) => commit(() => workboardAct(card.id, what), done, card.id)}
+                      onUnlink={() => unlinkCard(card)}
                       onWork={() => void work(card)}
                       onResume={() => void resume(card)}
                       onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name), card.id)}
@@ -724,18 +808,47 @@ export function Workboard({
                     setBulk(null);
                 }}
               />
-              <ul className="rows" aria-label="Archived cards">
-                {findCards(page.archived, query).map((card) => (
-                  <ArchivedRow
-                    key={card.id}
-                    card={card}
-                    busy={busy}
-                    now={now}
-                    onAct={(what, done) => act(card, what, done)}
+              {virtualizeArchived ? (
+                <div
+                  ref={archivedListAnchor}
+                  className="board-archived-virtual"
+                  role="list"
+                  aria-label="Archived cards"
+                >
+                  <VirtualList
+                    rows={archivedFlatRows}
+                    getScrollElement={() => archivedScrollParent}
+                    scrollMargin={archivedScrollMargin}
+                    stickyHeader={false}
+                    estimateSize={() => 120}
+                    renderRow={(row) =>
+                      row.type === "item" ? (
+                        <ArchivedRow
+                          card={row.item}
+                          busy={busy}
+                          now={now}
+                          onAct={(what, done) => act(row.item, what, done)}
+                        />
+                      ) : null
+                    }
+                    className="rows board-archived-list"
+                    role="presentation"
                   />
-                ))}
-              </ul>
-              {findCards(page.archived, query).length === 0 && (
+                </div>
+              ) : (
+                <ul className="rows" aria-label="Archived cards">
+                  {archivedFiltered.map((card) => (
+                    <ArchivedRow
+                      key={card.id}
+                      card={card}
+                      busy={busy}
+                      now={now}
+                      onAct={(what, done) => act(card, what, done)}
+                    />
+                  ))}
+                </ul>
+              )}
+              {archivedFiltered.length === 0 && (
                 <p className="card-status">No archived card matches.</p>
               )}
             </>
@@ -743,6 +856,9 @@ export function Workboard({
         </div>
       )}
         </>
+      )}
+      {!onUndoToast && (
+        <ToastStack notices={localNotices} onAction={handleLocalNoticeAction} onDismiss={forgetLocalUndo} />
       )}
     </PageShell>
   );
@@ -1237,6 +1353,7 @@ function BoardCardRow({
   onToggle,
   onAct,
   onCommit,
+  onUnlink,
   onWork,
   onResume,
   onPlaybook,
@@ -1268,6 +1385,8 @@ function BoardCardRow({
   onAct: OnAct;
   /** `onAct` that throws the reason when the change wasn't saved. */
   onCommit: (what: BoardAct, done?: string) => Promise<void>;
+  /** One-click unlink with Undo toast (no confirmation). */
+  onUnlink: () => void;
   onWork: () => void;
   onResume: () => void;
   onPlaybook: (id: string, name: string) => void;
@@ -1280,7 +1399,7 @@ function BoardCardRow({
   const [notes, setNotes] = useState<{ text: string; base: string } | null>(null);
   const [editPick, setEditPick] = useState<WorkflowPick>(null);
   const [checking, setChecking] = useState<number | null>(null);
-  const [confirmAction, setConfirmAction] = useState<null | "stop" | "unlink" | "delete">(null);
+  const [confirmAction, setConfirmAction] = useState<null | "stop" | "delete">(null);
   const [done, total] = card.progress;
   const canDrag = !filtered && editing === null && notes === null;
   const canStop =
@@ -1539,18 +1658,6 @@ function BoardCardRow({
           </button>
         </span>
       )}
-      {editing === null && notes === null && confirmAction === "unlink" && (
-        <ConfirmRow
-          question={`Unlink ${card.title}?`}
-          action="Unlink"
-          busy={busy}
-          onConfirm={() => {
-            setConfirmAction(null);
-            void onAct({ kind: "unlink" }, `Unlinked ${card.title}.`);
-          }}
-          onCancel={() => setConfirmAction(null)}
-        />
-      )}
       {editing === null && notes === null && confirmAction === "stop" && (
         <ConfirmRow
           question={`Stop running ${card.title}?`}
@@ -1588,7 +1695,7 @@ function BoardCardRow({
               setEditing({ ...base, base });
             }}
             onMove={(to) => void onAct({ kind: "move", to })}
-            onUnlink={() => setConfirmAction("unlink")}
+            onUnlink={onUnlink}
             onStop={() => setConfirmAction("stop")}
             onArchive={() => void onAct({ kind: "archive" }, `Archived ${card.title}.`)}
             onDelete={() => setConfirmAction("delete")}

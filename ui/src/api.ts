@@ -55,6 +55,20 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
+  /** Settings → General → Important only. Missing from an older desktop → off. */
+  notifyImportant?: boolean;
+  /** Settings → General / Bell → Do Not Disturb. Missing → off. */
+  dnd?: boolean;
+  /** Settings → General → Replies & agent runs. Missing → on. */
+  notifyReplies?: boolean;
+  /** Settings → General → Print Lab alerts. Missing → on. */
+  notifyPrintLab?: boolean;
+  /** Settings → General → Automations. Missing → on. */
+  notifyAutomations?: boolean;
+  /** Settings → General → App updates. Missing → on. */
+  notifyUpdates?: boolean;
+  /** Settings → General → Pulse & proactive. Missing → on. */
+  notifyProactive?: boolean;
   /** Settings → General → a failing print alerts in quiet hours and mid-game. */
   printCriticalAlerts?: boolean;
   /** Settings → General → Print Lab alerts play a chime. */
@@ -482,6 +496,22 @@ export function settleHiddenChip(surface: ChipSurface, id: string, answer: Hidde
   return invoke<boolean>("settle_hidden_chip", { surface, id, answer, clock: wallClock() });
 }
 
+/** A chip the person wrote in Settings → Behavior. */
+export type CustomChip = {
+  id: string;
+  label: string;
+  value: string;
+  pinned: boolean;
+};
+
+export function getCustomChips(): Promise<CustomChip[]> {
+  return invoke<CustomChip[]>("get_custom_chips");
+}
+
+export function setCustomChips(chips: CustomChip[]): Promise<CustomChip[]> {
+  return invoke<CustomChip[]>("set_custom_chips", { chips });
+}
+
 /** One answer on a question card; the label is what gets sent. */
 export type ElicitChoice = {
   label: string;
@@ -596,6 +626,47 @@ export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
 /** Settings → General: Print Lab alerts play a chime. */
 export function setAlertChime(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_alert_chime", { on });
+}
+
+/** Settings → General / Bell header: Do Not Disturb. */
+export function setDnd(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_dnd", { on });
+}
+
+/** Settings → General: Important only. */
+export function setNotifyImportant(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_important", { on });
+}
+
+export function setNotifyReplies(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_replies", { on });
+}
+
+export function setNotifyPrintLab(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_print_lab", { on });
+}
+
+export function setNotifyAutomations(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_automations", { on });
+}
+
+export function setNotifyUpdates(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_updates", { on });
+}
+
+export function setNotifyProactive(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_proactive", { on });
+}
+
+/** Live DND / Quiet Hours / gaming for the Bell muted mark and toast gate. */
+export interface NotificationStatus {
+  dnd: boolean;
+  quiet: boolean;
+  gaming: boolean;
+}
+
+export function getNotificationStatus(): Promise<NotificationStatus> {
+  return invoke<NotificationStatus>("get_notification_status");
 }
 
 export function setDockPanels(on: boolean): Promise<Settings> {
@@ -2981,6 +3052,8 @@ export type BoardAct =
   | { kind: "toggleStep"; index: number; done: boolean }
   | { kind: "cancel" }
   | { kind: "unlink" }
+  /** Restore a chat link cleared by Unlink (Undo toast). */
+  | { kind: "relink"; chat: string }
   | { kind: "place"; to: BoardLane; before: string | null }
   | { kind: "due"; dueAt: number | null };
 
@@ -4731,11 +4804,24 @@ export interface PluginMarket {
   read: boolean;
 }
 
+export interface ChipHealthMetric {
+  label: string;
+  value: string;
+}
+
+export interface ChipHealthView {
+  hasData: boolean;
+  metrics: ChipHealthMetric[];
+  lines: string[];
+}
+
 export interface DiagnosticsPage {
   mode: boolean;
   includeLogs: boolean;
   /** What each Save includes, the cabin's own lines. */
   preview: string[];
+  /** Read-only locally collected Quick Chips holdout health. */
+  chipHealth?: ChipHealthView;
 }
 
 export interface DiagnosticsPreview {
@@ -5426,6 +5512,8 @@ export interface UpdateView {
   available: string | null;
   /** Set when the last update was rolled back because it didn't stay up. */
   rolledBack: string | null;
+  /** Lasting previous signed version kept for go-back (Windows / macOS). */
+  previousVersion: string | null;
   /** Why the newest update check failed, until one works. */
   checkFailed: string | null;
 }
@@ -5465,6 +5553,11 @@ export function getShellUpdatePhase(): Promise<ShellUpdatePhase> {
 /** Installs the staged update and restarts into it. */
 export function restartShellUpdate(): Promise<void> {
   return invoke<void>("restart_shell_update");
+}
+
+/** Restores the lasting previous signed version and restarts into it. */
+export function goBackShellUpdate(): Promise<void> {
+  return invoke<void>("go_back_shell_update");
 }
 
 export function onUpdateAvailable(

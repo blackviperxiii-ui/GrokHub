@@ -5,12 +5,14 @@ import {
   type GithubReadiness,
   type GithubReadinessItem,
 } from "../../api";
+import { errorText } from "../../errorText";
 import { openExternal } from "../../external";
 import { subscribe } from "../../transport";
 
 export const CHANGED_EVENT = "github-readiness://changed";
 
 export const CHECK_FIX_LABEL = "Check / Fix Git readiness";
+export const CHECKING_LABEL = "Checking…";
 
 const GIT_DOWNLOAD = "https://git-scm.com/downloads";
 const GH_DOWNLOAD = "https://cli.github.com/";
@@ -40,22 +42,28 @@ export function GitReadiness() {
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     let live = true;
     let stop: (() => void) | undefined;
     void getGithubReadiness().then(
       (next) => {
-        if (live) setView(next);
+        if (!live) return;
+        setView(next);
+        setLoaded(true);
       },
       (err) => {
-        if (live) setError(String(err));
+        if (!live) return;
+        setError(errorText(err));
+        setLoaded(true);
       },
     );
     void subscribe<GithubReadiness>(CHANGED_EVENT, (payload) => {
       if (!live) return;
       setView(payload);
       setError(null);
+      setLoaded(true);
     }).then(
       (unlisten) => {
         if (live) stop = unlisten;
@@ -76,14 +84,14 @@ export function GitReadiness() {
       const next = await ensureGithubReadiness();
       setView(next);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
   }
 
-  const checking = busy || view?.checking === true;
-  const summary = view?.summary ?? (checking ? "Checking Git readiness…" : "Git readiness");
+  const checking = !loaded || busy || view?.checking === true;
+  const summary = view?.summary ?? (checking ? CHECKING_LABEL : "Git readiness");
 
   return (
     <div className="github-readiness" aria-label="Git readiness">
@@ -92,10 +100,14 @@ export function GitReadiness() {
           {summary}
         </p>
         <button type="button" className="quiet" disabled={checking} onClick={() => void checkFix()}>
-          {checking ? "Checking…" : CHECK_FIX_LABEL}
+          {checking ? CHECKING_LABEL : CHECK_FIX_LABEL}
         </button>
       </div>
-      {error && <p className="github-readiness-error">{error}</p>}
+      {error && (
+        <p className="github-readiness-error" role="alert">
+          {error}
+        </p>
+      )}
       {view && (
         <div className="github-readiness-links">
           {view.git.state === "missing" && (

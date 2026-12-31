@@ -1,0 +1,1 @@
+- Settings: Yes/No notification categories, Do Not Disturb (Bell + Settings), and Quiet Hours that gate toasts and OS alerts together; critical Print Lab failures can still break through.

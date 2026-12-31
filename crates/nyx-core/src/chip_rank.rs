@@ -50,8 +50,91 @@ const FATIGUE_WINDOW_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 const GATE_MIN_SHOWS: u32 = 50;
 /// Draws used to estimate each chip's propensity.
 const PROPENSITY_DRAWS: u64 = 32;
-/// Weight of the "this row was passed over" signal on its first chip.
-const IGNORED_WEIGHT: f32 = 0.25;
+/// Weight of a whole ignored visible row (one weak negative per row).
+pub const IGNORED_ROW_WEIGHT: f32 = 0.1;
+/// Share of shown rows whose slot order is shuffled for examination estimates.
+pub const SHUFFLE_PERCENT: u64 = 8;
+/// Shuffled rows needed before IPS weights leave 1.0 (warm-up).
+pub const SHUFFLE_WARMUP: u32 = 20;
+/// Laplace add-one for θ_k = (picks + a) / (shows + a + b).
+const EXAM_A: f32 = 1.0;
+const EXAM_B: f32 = 1.0;
+/// Clipped inverse-propensity bounds for pick updates.
+pub const IPS_W_MIN: f32 = 0.25;
+pub const IPS_W_MAX: f32 = 4.0;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Running examination counts from shuffled rows only (outside `CHIP_LOG_MAX`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotExam {
+    /// Shuffled rows that exposed each slot.
+    #[serde(default)]
+    pub shows: [u32; CHIP_ROW_MAX],
+    /// Picks in each slot on shuffled rows.
+    #[serde(default)]
+    pub picks: [u32; CHIP_ROW_MAX],
+    /// Total shuffled rows recorded.
+    #[serde(default)]
+    pub rows: u32,
+}
+
+impl SlotExam {
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+            && self.shows.iter().all(|&n| n == 0)
+            && self.picks.iter().all(|&n| n == 0)
+    }
+
+    /// A shuffled row of `n` chips was shown: each occupied slot counts once.
+    pub fn note_shown(&mut self, n: usize) {
+        self.rows = self.rows.saturating_add(1);
+        for show in self.shows.iter_mut().take(n.min(CHIP_ROW_MAX)) {
+            *show = show.saturating_add(1);
+        }
+    }
+
+    /// A pick landed in `slot` on a shuffled row.
+    pub fn note_pick(&mut self, slot: u8) {
+        let i = slot as usize;
+        if i < CHIP_ROW_MAX {
+            self.picks[i] = self.picks[i].saturating_add(1);
+        }
+    }
+
+    /// θ_k with Laplace smoothing.
+    pub fn theta(&self, slot: usize) -> f32 {
+        if slot >= CHIP_ROW_MAX {
+            return 0.5;
+        }
+        let shows = self.shows[slot] as f32;
+        let picks = self.picks[slot] as f32;
+        (picks + EXAM_A) / (shows + EXAM_A + EXAM_B)
+    }
+
+    /// Clipped IPS weight for a pick in `slot`; 1.0 while warming up.
+    pub fn ips_weight(&self, slot: u8) -> f32 {
+        if self.rows < SHUFFLE_WARMUP {
+            return 1.0;
+        }
+        let k = slot as usize;
+        if k >= CHIP_ROW_MAX {
+            return 1.0;
+        }
+        let theta_k = self.theta(k);
+        if theta_k <= 0.0 || !theta_k.is_finite() {
+            return 1.0;
+        }
+        let w = self.theta(0) / theta_k;
+        if !w.is_finite() {
+            return 1.0;
+        }
+        w.clamp(IPS_W_MIN, IPS_W_MAX)
+    }
+}
 
 /// What each feature means, in [`features`] order.
 const FEATURE_NAMES: [&str; DIMS] = [
@@ -82,10 +165,16 @@ pub struct ChipRanker {
     /// Rows shown and rows with a pick, for the gate.
     pub rows: u32,
     pub picks: u32,
+    /// Label policy version the stored weights were trained under.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub label_policy: u8,
     /// The last ranked rows, per surface: what the log writes when the row is
     /// shown. Rebuilt every boundary, never saved.
     #[serde(skip)]
     pub last: Vec<RankedChip>,
+    /// Whether the last ranked row's display order was shuffled. Never saved.
+    #[serde(skip)]
+    pub last_shuffled: bool,
 }
 
 /// A ranked chip's features and propensity, waiting for its row to be shown.
@@ -113,7 +202,9 @@ impl Default for ChipRanker {
             learned: 0,
             rows: 0,
             picks: 0,
+            label_policy: crate::chip_store::CHIP_LABEL_POLICY_VERSION,
             last: Vec::new(),
+            last_shuffled: false,
         }
     }
 }
@@ -262,19 +353,31 @@ struct Field {
 
 impl Field {
     fn new(mem: &ChipMemory, pool: Vec<QuickChip>, known: Vec<Heard>, ctx: RankCtx<'_>) -> Self {
-        let (pool, known): (Vec<QuickChip>, Vec<Heard>) = pool
+        let pinned_custom: std::collections::HashSet<String> = mem
+            .custom
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| format!("custom:{}", c.id))
+            .collect();
+        let (pool, mut known): (Vec<QuickChip>, Vec<Heard>) = pool
             .into_iter()
             .zip(known)
             .filter(|(c, h)| !h.wrong && !fatigued(mem, c, ctx.now_ms))
             .unzip();
+        for (c, h) in pool.iter().zip(known.iter_mut()) {
+            if pinned_custom.contains(&c.id) {
+                h.pinned = true;
+            }
+        }
         let (mut habits, base): (Vec<usize>, Vec<usize>) =
             (0..pool.len()).partition(|&i| pool[i].id.starts_with(habit::CHIP_PREFIX));
         habits.truncate(habit::CHIPS_MAX);
         let top = base.iter().map(|&i| pool[i].score).fold(f32::MIN, f32::max);
+        let candidate_keys: Vec<String> = pool.iter().map(chip_memory_key).collect();
         let xs = pool
             .iter()
             .zip(&known)
-            .map(|(c, h)| features(mem, c, *h, top, ctx))
+            .map(|(c, h)| features(mem, c, *h, top, &candidate_keys, ctx))
             .collect();
         Self {
             pool,
@@ -308,6 +411,30 @@ impl Field {
         }
         row
     }
+
+    /// Put the person's pinned custom chips at the front of the row.
+    fn with_user_pins(&self, mut row: Vec<usize>) -> Vec<usize> {
+        let pins: Vec<usize> = (0..self.pool.len())
+            .filter(|&i| self.known[i].pinned && self.pool[i].id.starts_with("custom:"))
+            .collect();
+        for &i in pins.iter().rev() {
+            if let Some(pos) = row.iter().position(|&j| j == i) {
+                row.remove(pos);
+            }
+            if row.len() >= self.max {
+                let Some(slot) = (0..row.len())
+                    .rev()
+                    .find(|&s| !self.known[row[s]].pinned)
+                else {
+                    break;
+                };
+                row.remove(slot);
+            }
+            row.insert(0, i);
+        }
+        row.truncate(self.max);
+        row
+    }
 }
 
 /// [`rank_quick_chips`] over `beliefs` in place of the running engine's.
@@ -332,6 +459,7 @@ fn rank(
     mem.ranker
         .last
         .retain(|r| !(r.surface == ctx.surface && r.client == ctx.client));
+    mem.ranker.last_shuffled = false;
     let field = Field::new(mem, pool, known, ctx);
     if field.pool.is_empty() {
         return Vec::new();
@@ -344,14 +472,15 @@ fn rank(
         crate::chip_health::log_holdout(mem, ctx.surface, ctx.client, ctx.now_ms);
         return Vec::new();
     }
-    let row = field.with_habits(drawn);
+    let mut row = field.with_user_pins(field.with_habits(drawn));
     let Field { pool, xs, .. } = &field;
-    // Propensity: share of draws that put the same chip in the same slot.
+    // Propensity: share of draws that put the same chip in the same policy slot
+    // (pre-shuffle). Thompson p is not an IPS weight for position bias.
     let mut hits = vec![0u32; row.len()];
     if mem.ranker.spread() > 0.0 {
         for d in 1..=PROPENSITY_DRAWS {
             let seed = ctx.seed ^ d.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let other = field.with_habits(field.draw(&mem.ranker, seed));
+            let other = field.with_user_pins(field.with_habits(field.draw(&mem.ranker, seed)));
             for (slot, &i) in row.iter().enumerate() {
                 if other.get(slot) == Some(&i) {
                     hits[slot] += 1;
@@ -359,19 +488,30 @@ fn rank(
             }
         }
     }
+    // Carry each chip's policy propensity with it through a display shuffle.
+    let mut props: Vec<f32> = row
+        .iter()
+        .enumerate()
+        .map(|(slot, _)| {
+            if mem.ranker.spread() > 0.0 {
+                (hits[slot] + 1) as f32 / (PROPENSITY_DRAWS + 1) as f32
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let shuffled = should_shuffle(ctx.seed, row.len());
+    if shuffled {
+        shuffle_row(&mut row, &mut props, ctx.seed);
+        mem.ranker.last_shuffled = true;
+    }
     let mut out = Vec::with_capacity(row.len());
     for (slot, &i) in row.iter().enumerate() {
-        let p = if mem.ranker.spread() > 0.0 {
-            // The shown draw counts too, so p is never 0.
-            (hits[slot] + 1) as f32 / (PROPENSITY_DRAWS + 1) as f32
-        } else {
-            1.0
-        };
         mem.ranker.last.push(RankedChip {
             surface: ctx.surface.to_string(),
             client: ctx.client,
             key: chip_log_key(&pool[i]),
-            p,
+            p: props[slot],
             x: xs[i].iter().map(|v| (v * 100.0).round() / 100.0).collect(),
         });
         let mut c = pool[i].clone();
@@ -379,6 +519,21 @@ fn rank(
         out.push(c);
     }
     out
+}
+
+/// Whether this boundary shuffles the already-selected row for examination.
+fn should_shuffle(seed: u64, n: usize) -> bool {
+    n > 1 && (SplitMix(seed ^ 0x5eed_5a17).next_u64() % 100) < SHUFFLE_PERCENT
+}
+
+/// Fisher–Yates on `row` (and matching `props`) with the boundary seed.
+fn shuffle_row(row: &mut [usize], props: &mut [f32], seed: u64) {
+    let mut rng = SplitMix(seed ^ 0x5eed_5a17);
+    for i in (1..row.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        row.swap(i, j);
+        props.swap(i, j);
+    }
 }
 
 /// One draw over `among`: sampled scores, then MMR with one chip per intent.
@@ -490,6 +645,7 @@ fn features(
     chip: &QuickChip,
     heard: Heard,
     top: f32,
+    candidate_keys: &[String],
     ctx: RankCtx<'_>,
 ) -> Vec<f32> {
     let key = chip_memory_key(chip);
@@ -499,16 +655,7 @@ fn features(
     } else {
         0.0
     };
-    let next = mem
-        .last_chip_key
-        .as_ref()
-        .and_then(|from| mem.transitions.get(from))
-        .map_or(0.0, |dests| {
-            let total: u32 = dests.values().sum();
-            dests
-                .get(&key)
-                .map_or(0.0, |n| *n as f32 / total.max(1) as f32)
-        });
+    let next = crate::chips::transition_next_step_odds(mem, &key, candidate_keys, ctx.now_ms);
     let at_hour = hit.map_or(0.0, |h| {
         let peak = h.hour_hits.iter().copied().max().unwrap_or(0);
         let now = h.hour_hits.get(usize::from(ctx.hour)).copied().unwrap_or(0);
@@ -554,23 +701,31 @@ pub(crate) fn ranked_note(
         .cloned()
 }
 
-/// Learn from a closed row: the picked chip is a yes, chips before it and a
-/// hidden chip are a no. A row passed over teaches a weak no on its first chip.
+/// Learn from a closed row: the picked chip is a yes and other shown chips are
+/// unobserved; an explicit hide is a full no; an ignored visible row teaches
+/// one weak no across the row with no position bias. Pick updates use clipped
+/// IPS weights from [`SlotExam`] once enough shuffled rows exist.
 pub(crate) fn learn_from_row(
     ranker: &mut ChipRanker,
+    exam: &mut SlotExam,
     shown: &[crate::chip_store::ShownChip],
     outcome: Option<&ChipOutcome>,
+    shuffled: bool,
 ) {
+    if shown.is_empty() {
+        return;
+    }
     ranker.rows = ranker.rows.saturating_add(1);
     match outcome {
         Some(ChipOutcome::Picked { slot, .. }) => {
             ranker.picks = ranker.picks.saturating_add(1);
-            for s in shown {
-                if s.slot < *slot {
-                    ranker.learn(&s.x, false, 1.0);
-                } else if s.slot == *slot {
-                    ranker.learn(&s.x, true, 1.0);
-                }
+            // Weight from the exam as it stood when the row was shown; then count.
+            let weight = exam.ips_weight(*slot);
+            if shuffled {
+                exam.note_pick(*slot);
+            }
+            if let Some(s) = shown.iter().find(|s| s.slot == *slot) {
+                ranker.learn(&s.x, true, weight);
             }
         }
         Some(ChipOutcome::Dismissed { slot, .. }) => {
@@ -579,11 +734,78 @@ pub(crate) fn learn_from_row(
             }
         }
         None => {
-            if let Some(s) = shown.iter().find(|s| s.slot == 0) {
-                ranker.learn(&s.x, false, IGNORED_WEIGHT);
-            }
+            ranker.learn_ignored_row(shown, IGNORED_ROW_WEIGHT);
         }
     }
+}
+
+impl ChipRanker {
+    /// Apply one weak negative update across all visible chips in an ignored
+    /// row simultaneously from the pre-update weights so chip order never
+    /// biases the gradient.
+    fn learn_ignored_row(&mut self, shown: &[crate::chip_store::ShownChip], weight: f32) {
+        self.fit();
+        let valid: Vec<&[f32]> = shown
+            .iter()
+            .filter(|s| s.x.len() == DIMS)
+            .map(|s| s.x.as_slice())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let w_each = weight / valid.len() as f32;
+        let mut grad = [0.0f32; DIMS];
+        let mut hess = [0.0f32; DIMS];
+        for x in valid {
+            let p = sigmoid(dot(&self.mean, x));
+            let pq = p * (1.0 - p);
+            for (i, &xi) in x.iter().enumerate() {
+                hess[i] += w_each * xi * xi * pq;
+                grad[i] += w_each * (0.0 - p) * xi;
+            }
+        }
+        for i in 0..DIMS {
+            self.precision[i] += hess[i];
+            self.mean[i] += grad[i] / self.precision[i];
+        }
+        self.learned = self.learned.saturating_add(1);
+    }
+}
+
+/// Rebuild derived ranker weights from retained logs under the current label
+/// policy without mutating historical `mem.events`. Only retained non-holdout
+/// rows with `DIMS`-length features and an explicit outcome or `ignored` mark
+/// are replayed; otherwise the ranker resets toward its prior while preserving
+/// explicit dismissals and snoozes in `mem.hits`/`mem.snoozed`.
+pub(crate) fn migrate_ranker_label_policy(mem: &mut ChipMemory) {
+    let last = std::mem::take(&mut mem.ranker.last);
+    mem.ranker = ChipRanker::default();
+    for e in &mem.events {
+        if e.holdout || e.shown.is_empty() || !e.shown.iter().any(|s| s.x.len() == DIMS) {
+            continue;
+        }
+        // Replay with a fresh exam so migration never double-counts slot_exam
+        // picks; warm-up keeps weights at 1.0 for the rebuild.
+        let mut replay_exam = SlotExam::default();
+        if let Some(outcome) = &e.outcome {
+            learn_from_row(
+                &mut mem.ranker,
+                &mut replay_exam,
+                &e.shown,
+                Some(outcome),
+                false,
+            );
+        } else if e.ignored {
+            learn_from_row(
+                &mut mem.ranker,
+                &mut replay_exam,
+                &e.shown,
+                None,
+                false,
+            );
+        }
+    }
+    mem.ranker.last = last;
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -951,8 +1173,25 @@ mod tests {
             now_ms: t + FATIGUE_WINDOW_MS + 24 * 60 * 60 * 1000,
             ..ctx(12345)
         };
+        // Check the learned posterior mean directly (zero Thompson noise).
+        let learned = mem.ranker.learned;
+        mem.ranker.learned = 0;
         let row = rank_quick_chips_from(&beliefs, &mut mem, pool.clone(), at);
         assert_eq!(ids(&row), ["b", "a"], "{:?}", mem.ranker.weights());
+        // With Thompson sampling active, the picked chip leads most draws.
+        mem.ranker.learned = learned;
+        let b_first = (10_000u64..10_050)
+            .filter(|&seed| {
+                let row =
+                    rank_quick_chips_from(&beliefs, &mut mem, pool.clone(), RankCtx { seed, ..at });
+                row.first().is_some_and(|c| c.id == "b")
+            })
+            .count();
+        assert!(
+            b_first > 25,
+            "expected b to lead majority of Thompson draws, got {b_first}/50 ({:?})",
+            mem.ranker.weights()
+        );
         // Same learned weights, nothing held about the chips ("Forget
         // everything"): the engine's own score decides again.
         mem.ranker.learned = 0;
@@ -1019,5 +1258,369 @@ mod tests {
         let _ = rank_quick_chips(&mut mem, vec![chip("a", "Brief me", 1.0)], ctx(1));
         assert_eq!(mem.ranker.mean.len(), DIMS);
         assert_eq!(mem.ranker.rows, 9);
+        assert_eq!(
+            mem.ranker.label_policy,
+            crate::chip_store::CHIP_LABEL_POLICY_VERSION
+        );
+    }
+
+    fn shown_with_x(key: &str, slot: u8, x: Vec<f32>) -> crate::chip_store::ShownChip {
+        crate::chip_store::ShownChip {
+            key: key.into(),
+            source: "pred".into(),
+            slot,
+            p: 1.0,
+            x,
+        }
+    }
+
+    #[test]
+    fn picking_chip_updates_only_the_picked_chip_regardless_of_position() {
+        let x0 = vec![1.0, 0.9, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0];
+        let x1 = vec![1.0, 0.7, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.4, 0.0, 0.0, 0.0];
+        let x2 = vec![1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.6, 1.0, 0.0, 0.0];
+        let x3 = vec![1.0, 0.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.8, 0.0, 1.0, 0.0];
+
+        // Control: trained ONLY on x2 positive.
+        let mut control = ChipRanker {
+            rows: 1,
+            picks: 1,
+            ..Default::default()
+        };
+        control.learn(&x2, true, 1.0);
+
+        // Picking slot 2 (3rd chip) must NOT penalize slots 0, 1, or 3.
+        let row = [
+            shown_with_x("k0", 0, x0.clone()),
+            shown_with_x("k1", 1, x1.clone()),
+            shown_with_x("k2", 2, x2.clone()),
+            shown_with_x("k3", 3, x3.clone()),
+        ];
+        let mut actual = ChipRanker::default();
+        learn_from_row(
+            &mut actual,
+            &mut SlotExam::default(),
+            &row,
+            Some(&ChipOutcome::Picked {
+                key: "k2".into(),
+                slot: 2,
+                at: 100,
+            }),
+            false,
+        );
+        assert_eq!(
+            actual, control,
+            "pre-click and post-click chips must be unobserved"
+        );
+
+        // Same chip x2 picked in slot 0, slot 1, and slot 3 gives identical weights.
+        let rows_by_slot: [Vec<crate::chip_store::ShownChip>; 4] = [
+            vec![
+                shown_with_x("k2", 0, x2.clone()),
+                shown_with_x("k0", 1, x0.clone()),
+                shown_with_x("k1", 2, x1.clone()),
+                shown_with_x("k3", 3, x3.clone()),
+            ],
+            vec![
+                shown_with_x("k0", 0, x0.clone()),
+                shown_with_x("k2", 1, x2.clone()),
+                shown_with_x("k1", 2, x1.clone()),
+                shown_with_x("k3", 3, x3.clone()),
+            ],
+            row.to_vec(),
+            vec![
+                shown_with_x("k0", 0, x0),
+                shown_with_x("k1", 1, x1),
+                shown_with_x("k3", 2, x3),
+                shown_with_x("k2", 3, x2),
+            ],
+        ];
+        for (slot, shown) in rows_by_slot.iter().enumerate() {
+            let mut r = ChipRanker::default();
+            learn_from_row(
+                &mut r,
+                &mut SlotExam::default(),
+                shown,
+                Some(&ChipOutcome::Picked {
+                    key: "k2".into(),
+                    slot: slot as u8,
+                    at: 100,
+                }),
+                false,
+            );
+            assert_eq!(r, control, "slot {slot} pick must be position-invariant");
+        }
+    }
+
+    #[test]
+    fn explicit_dismiss_is_full_negative_undo_leaves_none_and_ignored_row_is_order_independent() {
+        let xa = vec![1.0, 0.8, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let xb = vec![1.0, 0.4, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.0];
+        let row_ab = vec![
+            shown_with_x("a", 0, xa.clone()),
+            shown_with_x("b", 1, xb.clone()),
+        ];
+        let row_ba = vec![
+            shown_with_x("b", 0, xb.clone()),
+            shown_with_x("a", 1, xa.clone()),
+        ];
+
+        // Explicit dismiss is a full negative (weight 1.0) on that chip only.
+        let mut expected_dismiss = ChipRanker {
+            rows: 1,
+            ..Default::default()
+        };
+        expected_dismiss.learn(&xb, false, 1.0);
+        let mut got_dismiss = ChipRanker::default();
+        learn_from_row(
+            &mut got_dismiss,
+            &mut SlotExam::default(),
+            &row_ab,
+            Some(&ChipOutcome::Dismissed {
+                key: "b".into(),
+                slot: 1,
+                at: 10,
+            }),
+            false,
+        );
+        assert_eq!(got_dismiss, expected_dismiss);
+
+        // Temporary dismiss then Undo leaves zero negative update.
+        let mut mem = ChipMemory::default();
+        let c = chip("pred-a", "Brief me", 8.0);
+        log_chips_shown(
+            &mut mem,
+            "composer",
+            ChipClient::App,
+            std::slice::from_ref(&c),
+            1_000,
+        );
+        crate::chip_store::snooze_chip(&mut mem, &c, 1_001);
+        crate::chip_store::set_row_aside(&mut mem, "composer", ChipClient::App);
+        crate::chip_store::unsnooze_chip(&mut mem, &c);
+        assert_eq!(mem.ranker.rows, 0);
+        assert_eq!(mem.ranker.learned, 0);
+        assert!(!crate::chip_store::chip_snoozed(&mem, &c, 1_002));
+
+        // Ignored visible row teaches one weak update (0.1), identical regardless of order.
+        let mut ign_ab = ChipRanker::default();
+        learn_from_row(&mut ign_ab, &mut SlotExam::default(), &row_ab, None, false);
+        let mut ign_ba = ChipRanker::default();
+        learn_from_row(&mut ign_ba, &mut SlotExam::default(), &row_ba, None, false);
+        assert_eq!(ign_ab.learned, 1);
+        assert_eq!(ign_ab.rows, 1);
+        for i in 0..DIMS {
+            assert!((ign_ab.mean[i] - ign_ba.mean[i]).abs() < 1e-6);
+            assert!((ign_ab.precision[i] - ign_ba.precision[i]).abs() < 1e-6);
+        }
+
+        // Empty/hidden row and expiry boundary checks.
+        let mut empty_r = ChipRanker::default();
+        learn_from_row(&mut empty_r, &mut SlotExam::default(), &[], None, false);
+        assert_eq!((empty_r.rows, empty_r.learned), (0, 0));
+
+        let mut exp_mem = ChipMemory::default();
+        log_chips_shown(&mut exp_mem, "composer", ChipClient::App, &[c], 1_000);
+        crate::chip_store::expire_chip_row(
+            &mut exp_mem,
+            "composer",
+            ChipClient::App,
+            1_000 + crate::chip_store::CHIP_ROW_EXPIRY_MS - 1,
+        );
+        assert_eq!(exp_mem.ranker.rows, 0, "not yet expired");
+        crate::chip_store::expire_chip_row(
+            &mut exp_mem,
+            "composer",
+            ChipClient::App,
+            1_000 + crate::chip_store::CHIP_ROW_EXPIRY_MS,
+        );
+        assert_eq!(exp_mem.ranker.rows, 1, "expired once");
+        crate::chip_store::expire_chip_row(
+            &mut exp_mem,
+            "composer",
+            ChipClient::App,
+            1_000 + crate::chip_store::CHIP_ROW_EXPIRY_MS * 2,
+        );
+        assert_eq!(exp_mem.ranker.rows, 1, "never double-counts");
+    }
+
+    #[test]
+    fn label_policy_migration_rebuilds_from_labeled_events_or_resets_to_prior_without_touching_events(
+    ) {
+        let xa = vec![1.0, 0.8, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let xb = vec![1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut mem = ChipMemory {
+            version: 3,
+            ..Default::default()
+        };
+        mem.ranker.label_policy = 0;
+        mem.ranker.mean[0] = -99.0; // polluted legacy weights
+        mem.events = vec![
+            crate::chip_store::ChipEvent {
+                at: 100,
+                surface: "composer".into(),
+                client: ChipClient::App,
+                shown: vec![
+                    shown_with_x("a", 0, xa.clone()),
+                    shown_with_x("b", 1, xb.clone()),
+                ],
+                outcome: Some(ChipOutcome::Picked {
+                    key: "b".into(),
+                    slot: 1,
+                    at: 110,
+                }),
+                ..Default::default()
+            },
+            // Unlabeled legacy event: must NOT be treated as ignored.
+            crate::chip_store::ChipEvent {
+                at: 200,
+                surface: "composer".into(),
+                client: ChipClient::App,
+                shown: vec![shown_with_x("a", 0, xa)],
+                ..Default::default()
+            },
+        ];
+        // Preserve explicit dismissal in hits.
+        mem.hits.push(crate::chips::ChipHit {
+            key: "id:muted".into(),
+            label: "Muted".into(),
+            value: "Muted".into(),
+            kind: ChipKind::Chat,
+            uses: 0,
+            typed_uses: 0,
+            picks: 0,
+            last_used_at: 0,
+            hour_hits: vec![],
+            successes: 0,
+            failures: 0,
+            context_tags: vec![],
+            dismisses: 1,
+            dismiss_hours: vec![],
+            last_dismissed_at: 50,
+        });
+        let events_before = mem.events.clone();
+        assert!(crate::chip_store::migrate_chip_memory_at(&mut mem, 9_000));
+        assert_eq!(
+            mem.events, events_before,
+            "historical events must not be rewritten"
+        );
+        assert_eq!(
+            mem.ranker.label_policy,
+            crate::chip_store::CHIP_LABEL_POLICY_VERSION
+        );
+        assert_eq!(mem.ranker.rows, 1);
+        assert_eq!(mem.ranker.picks, 1);
+        assert_eq!(mem.hits[0].dismisses, 1);
+
+        let mut expected = ChipRanker {
+            rows: 1,
+            picks: 1,
+            ..Default::default()
+        };
+        expected.learn(&xb, true, 1.0);
+        assert_eq!(mem.ranker, expected);
+        assert!(
+            !crate::chip_store::migrate_chip_memory_at(&mut mem, 9_001),
+            "migration is idempotent"
+        );
+
+        // Without any retained labeled feature events, ranker resets cleanly to prior.
+        let mut no_logs = ChipMemory {
+            version: 3,
+            ..Default::default()
+        };
+        no_logs.ranker.label_policy = 0;
+        no_logs.ranker.mean[0] = -42.0;
+        no_logs.hits = mem.hits.clone();
+        assert!(crate::chip_store::migrate_chip_memory_at(
+            &mut no_logs,
+            9_000
+        ));
+        assert_eq!(no_logs.ranker, ChipRanker::default());
+        assert_eq!(no_logs.hits[0].dismisses, 1);
+    }
+
+    #[test]
+    fn shuffle_is_seeded_and_deterministic() {
+        let mut a = vec![0usize, 1, 2];
+        let mut pa = vec![0.1f32, 0.2, 0.3];
+        let mut b = a.clone();
+        let mut pb = pa.clone();
+        shuffle_row(&mut a, &mut pa, 42);
+        shuffle_row(&mut b, &mut pb, 42);
+        assert_eq!(a, b);
+        assert_eq!(pa, pb);
+        // Same seed always decides the same way for a 3-chip row.
+        assert_eq!(should_shuffle(7, 3), should_shuffle(7, 3));
+        assert!(!should_shuffle(7, 1), "a single chip never shuffles");
+    }
+
+    #[test]
+    fn slot_exam_theta_and_ips_clip_after_warmup() {
+        let mut exam = SlotExam::default();
+        assert_eq!(exam.ips_weight(0), 1.0);
+        assert_eq!(exam.ips_weight(2), 1.0);
+        for _ in 0..SHUFFLE_WARMUP {
+            exam.note_shown(3);
+            exam.note_pick(0); // slot 0 always picked → high θ_0
+        }
+        // Extra picks in slot 0, almost none in slot 2.
+        for _ in 0..10 {
+            exam.note_shown(3);
+            exam.note_pick(0);
+        }
+        let t0 = exam.theta(0);
+        let t2 = exam.theta(2);
+        assert!(t0 > t2, "θ_0={t0} should exceed θ_2={t2}");
+        let w2 = exam.ips_weight(2);
+        assert!((IPS_W_MIN..=IPS_W_MAX).contains(&w2));
+        assert!(w2 > 1.0, "later slot needs upweight, got {w2}");
+        assert!((exam.ips_weight(0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn learn_from_row_applies_ips_weight_once_warm() {
+        let x = vec![1.0, 0.9, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0];
+        let shown = [shown_with_x("k", 2, x.clone())];
+        let mut exam = SlotExam {
+            rows: SHUFFLE_WARMUP,
+            shows: [SHUFFLE_WARMUP, SHUFFLE_WARMUP, SHUFFLE_WARMUP],
+            picks: [SHUFFLE_WARMUP, 0, 0],
+        };
+        let w = exam.ips_weight(2);
+        assert!(w > 1.0);
+
+        let mut expected = ChipRanker {
+            rows: 1,
+            picks: 1,
+            ..Default::default()
+        };
+        expected.learn(&x, true, w);
+
+        let mut actual = ChipRanker::default();
+        learn_from_row(
+            &mut actual,
+            &mut exam,
+            &shown,
+            Some(&ChipOutcome::Picked {
+                key: "k".into(),
+                slot: 2,
+                at: 1,
+            }),
+            true,
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(exam.picks[2], 1);
+    }
+
+    #[test]
+    fn holdout_percent_is_unchanged_and_separate_from_shuffle() {
+        assert_eq!(crate::chip_health::HOLDOUT_PERCENT, 5);
+        assert_eq!(SHUFFLE_PERCENT, 8);
+        assert_ne!(
+            SHUFFLE_PERCENT,
+            crate::chip_health::HOLDOUT_PERCENT,
+            "shuffle slice must not reuse the no-chip holdout"
+        );
     }
 }

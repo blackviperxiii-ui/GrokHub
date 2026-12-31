@@ -33,6 +33,13 @@ const api = vi.hoisted(() => ({
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
   setPrintCriticalAlerts: vi.fn<(on: boolean) => Promise<Shape>>(),
   setAlertChime: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setDnd: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyImportant: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyReplies: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyPrintLab: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyAutomations: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyUpdates: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyProactive: vi.fn<(on: boolean) => Promise<Shape>>(),
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
@@ -40,6 +47,7 @@ const api = vi.hoisted(() => ({
   codeProjects: vi.fn<() => Promise<CodeProjects>>(),
   getLibrary: vi.fn(() => Promise.resolve({ steamFound: true, games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }] })),
   getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./api", () => api);
@@ -560,7 +568,7 @@ describe("Settings", () => {
     render(<Settings caps={BASICS} />);
 
     const hotkey = await screen.findByLabelText(/from anywhere with Ctrl\+Shift\+Space/);
-    const notify = screen.getByLabelText(/Notify me when the agent finishes or is blocked/);
+    const notify = screen.getByLabelText("Desktop notifications");
     expect(hotkey).not.toBeChecked();
     expect(notify).toBeChecked();
 
@@ -573,33 +581,47 @@ describe("Settings", () => {
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
-  it("Print Lab alerts get two plain switches: the failure bypass starts on, the chime off", async () => {
+  it("category, DND and Print Lab switches are plain Yes/No with no confirmation", async () => {
+    api.setDnd.mockResolvedValue(shape({ dnd: true }));
+    api.setNotifyImportant.mockResolvedValue(shape({ dnd: true, notifyImportant: true }));
+    api.setNotifyProactive.mockResolvedValue(shape({ dnd: true, notifyImportant: true, notifyProactive: false }));
     api.setPrintCriticalAlerts.mockResolvedValue(shape({ printCriticalAlerts: false }));
     api.setAlertChime.mockResolvedValue(shape({ printCriticalAlerts: false, alertChime: true }));
     render(<Settings caps={{ ...BASICS, printLab: true }} />);
 
-    const bypass = await screen.findByLabelText("Alert me about a failing print even in quiet hours or during a game");
-    const chime = screen.getByLabelText("Play a chime with Print Lab alerts");
+    const dnd = await screen.findByLabelText("Do Not Disturb");
+    const important = screen.getByLabelText("Important only");
+    const proactive = screen.getByLabelText("Pulse & proactive");
+    const bypass = screen.getByLabelText("Allow critical print alerts during Do Not Disturb");
+    const chime = screen.getByLabelText("Play alert chime for critical failures");
+    expect(dnd).not.toBeChecked();
+    expect(important).not.toBeChecked();
+    expect(proactive).toBeChecked();
     expect(bypass).toBeChecked();
     expect(chime).not.toBeChecked();
 
+    await userEvent.click(dnd);
+    expect(api.setDnd).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(dnd).toBeChecked());
+    await userEvent.click(important);
+    expect(api.setNotifyImportant).toHaveBeenCalledWith(true);
+    await userEvent.click(proactive);
+    expect(api.setNotifyProactive).toHaveBeenCalledWith(false);
     await userEvent.click(bypass);
     expect(api.setPrintCriticalAlerts).toHaveBeenCalledWith(false);
-    await waitFor(() => expect(bypass).not.toBeChecked());
     await userEvent.click(chime);
     expect(api.setAlertChime).toHaveBeenCalledWith(true);
-    await waitFor(() => expect(chime).toBeChecked());
-    // One press each: no confirmation, and no form asking for a limit.
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("spinbutton")).toBeNull();
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
-  it("without Print Lab the Print Lab alert switches are not offered", async () => {
+  it("without Print Lab the critical print switches are not offered", async () => {
     render(<Settings caps={BASICS} />);
-    await screen.findByLabelText(/Notify me when the agent finishes or is blocked/);
-    expect(screen.queryByLabelText(/failing print/)).toBeNull();
-    expect(screen.queryByLabelText(/chime/)).toBeNull();
+    await screen.findByLabelText("Desktop notifications");
+    expect(screen.queryByLabelText(/critical print alerts/)).toBeNull();
+    expect(screen.queryByLabelText(/alert chime/)).toBeNull();
+    expect(screen.getByLabelText("Print Lab alerts")).toBeChecked();
   });
 
   it("says why the hotkey couldn't be set and leaves it off", async () => {
@@ -612,7 +634,7 @@ describe("Settings", () => {
   });
 
   it("names no OK the agent waits for in its notify label or anywhere else on the page", () => {
-    expect(settingsSource).toContain("Notify me when the agent finishes or is blocked while");
+    expect(settingsSource).toContain("Desktop notifications");
     expect(settingsSource).not.toContain("needs an OK");
   });
 
@@ -620,7 +642,7 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, summonHotkey: false }} />);
     expect(await screen.findByLabelText("Start Nyx Agent when you sign in")).toBeInTheDocument();
     expect(screen.queryByLabelText(/from anywhere with/)).toBeNull();
-    expect(screen.getByLabelText(/Notify me when the agent finishes or is blocked/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Desktop notifications")).toBeInTheDocument();
   });
 
   it("shows a keychain error instead of hanging", async () => {

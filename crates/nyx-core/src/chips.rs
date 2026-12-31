@@ -14,7 +14,16 @@ pub const CHIP_VISIBLE_MAX: usize = 5;
 pub const CHIP_HARD_MAX: usize = 8;
 /// On-disk `chips.json` schema. v1 embedded raw chat in keys; v2 uses opaque hashes.
 /// 3: retired mode kind dropped, replay-unsafe text scrubbed, local chip log.
-pub const CHIP_MEMORY_VERSION: u32 = 3;
+/// 4: decayed transition rows with timestamps and Laplace smoothing, label-policy v2.
+pub const CHIP_MEMORY_VERSION: u32 = 5;
+/// Half-life for chip transition weights (30 days, matching `learn::belief::HALF_LIFE_MS`).
+pub const TRANSITION_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+/// Minimum decayed outgoing transition weight before the next-step feature activates.
+pub const TRANSITION_MIN_OUTGOING: f32 = 5.0;
+/// Transition weights decayed below this threshold are pruned.
+pub const TRANSITION_PRUNE_MIN: f32 = 0.01;
+/// Laplace add-one smoothing constant (alpha = 1).
+pub const TRANSITION_LAPLACE_ALPHA: f32 = 1.0;
 const CHIP_SCAN_CAP: usize = 4096;
 const MAX_HITS: usize = 80;
 const MAX_TRANSITIONS: usize = 12;
@@ -197,6 +206,202 @@ pub struct ChipHit {
     pub last_dismissed_at: u64,
 }
 
+/// Exponential decay factor for chip transitions over `from_ms..to_ms`.
+/// Clock rollbacks (`to_ms <= from_ms`) return `1.0` so weights never grow.
+pub fn transition_decay_factor(from_ms: u64, to_ms: u64) -> f32 {
+    if from_ms == 0 || to_ms <= from_ms {
+        return 1.0;
+    }
+    let elapsed = to_ms.saturating_sub(from_ms);
+    0.5f64.powf(elapsed as f64 / TRANSITION_HALF_LIFE_MS as f64) as f32
+}
+
+/// Outgoing transition weights from one chip key, decaying lazily with a
+/// 30-day half-life. One shared `updated_at_ms` per source key guarantees every
+/// destination weight and the outgoing total always decay by the same factor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionRow {
+    pub updated_at_ms: u64,
+    pub weights: BTreeMap<String, f32>,
+}
+
+impl<'de> Deserialize<'de> for TransitionRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct V4Row {
+            #[serde(default)]
+            updated_at_ms: u64,
+            #[serde(default)]
+            weights: BTreeMap<String, f32>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RowWire {
+            V4(V4Row),
+            Legacy(BTreeMap<String, u32>),
+        }
+
+        match RowWire::deserialize(deserializer)? {
+            RowWire::V4(v4) => Ok(TransitionRow {
+                updated_at_ms: v4.updated_at_ms,
+                weights: v4.weights,
+            }),
+            RowWire::Legacy(old) => Ok(TransitionRow {
+                updated_at_ms: 0,
+                weights: old
+                    .into_iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(k, n)| (k, n as f32))
+                    .collect(),
+            }),
+        }
+    }
+}
+
+impl TransitionRow {
+    /// Decay all outgoing weights to `now_ms`, prune negligible/non-finite
+    /// entries, and advance `updated_at_ms` monotonically (never backwards).
+    pub fn decay_in_place(&mut self, now_ms: u64) {
+        if self.updated_at_ms == 0 {
+            self.updated_at_ms = now_ms;
+        } else if now_ms > self.updated_at_ms {
+            let factor = transition_decay_factor(self.updated_at_ms, now_ms);
+            for w in self.weights.values_mut() {
+                *w *= factor;
+            }
+            self.updated_at_ms = now_ms;
+        }
+        self.weights
+            .retain(|_, w| w.is_finite() && *w >= TRANSITION_PRUNE_MIN);
+    }
+
+    /// Lazily decayed weight for destination `to` at `now_ms`.
+    pub fn decayed_weight(&self, to: &str, now_ms: u64) -> f32 {
+        let Some(&raw) = self.weights.get(to) else {
+            return 0.0;
+        };
+        if !raw.is_finite() {
+            return 0.0;
+        }
+        let w = raw * transition_decay_factor(self.updated_at_ms, now_ms);
+        if w.is_finite() && w >= TRANSITION_PRUNE_MIN {
+            w
+        } else {
+            0.0
+        }
+    }
+
+    /// Sum of lazily decayed weights for all active destinations at `now_ms`.
+    pub fn decayed_total(&self, now_ms: u64) -> f32 {
+        let factor = transition_decay_factor(self.updated_at_ms, now_ms);
+        self.weights
+            .values()
+            .filter(|w| w.is_finite())
+            .map(|w| *w * factor)
+            .filter(|w| w.is_finite() && *w >= TRANSITION_PRUNE_MIN)
+            .sum()
+    }
+}
+
+/// Vocabulary size `V` for Laplace smoothing: the union of active observed
+/// destination keys (decayed weight >= [`TRANSITION_PRUNE_MIN`]), all
+/// `candidate_keys`, and `to` (if non-empty), plus 1 reserved `"other"` bucket
+/// for unseen chips.
+pub fn transition_vocabulary_size(
+    row: &TransitionRow,
+    to: &str,
+    candidate_keys: &[String],
+    now_ms: u64,
+) -> usize {
+    let mut vocab = std::collections::HashSet::<&str>::new();
+    let factor = transition_decay_factor(row.updated_at_ms, now_ms);
+    for (k, &raw) in &row.weights {
+        if raw.is_finite() {
+            let w = raw * factor;
+            if w.is_finite() && w >= TRANSITION_PRUNE_MIN {
+                vocab.insert(k.as_str());
+            }
+        }
+    }
+    for k in candidate_keys {
+        if !k.is_empty() {
+            vocab.insert(k.as_str());
+        }
+    }
+    if !to.is_empty() {
+        vocab.insert(to);
+    }
+    vocab.len() + 1
+}
+
+/// Laplace-smoothed (add-one) transition probability `P(to | row)` using lazy
+/// exponential decay at `now_ms` and the vocabulary from
+/// [`transition_vocabulary_size`].
+pub fn transition_probability(
+    row: &TransitionRow,
+    to: &str,
+    candidate_keys: &[String],
+    now_ms: u64,
+) -> f32 {
+    let total = row.decayed_total(now_ms);
+    let w = row.decayed_weight(to, now_ms);
+    let v = transition_vocabulary_size(row, to, candidate_keys, now_ms) as f32;
+    (w + TRANSITION_LAPLACE_ALPHA) / (total + TRANSITION_LAPLACE_ALPHA * v)
+}
+
+/// Learned next-step odds feature for `to` given `mem.last_chip_key`.
+/// Returns `0.0` (neutral) when the previous key has fewer than
+/// [`TRANSITION_MIN_OUTGOING`] decayed outgoing transitions.
+pub fn transition_next_step_odds(
+    mem: &ChipMemory,
+    to: &str,
+    candidate_keys: &[String],
+    now_ms: u64,
+) -> f32 {
+    let Some(row) = mem
+        .last_chip_key
+        .as_ref()
+        .and_then(|from| mem.transitions.get(from))
+    else {
+        return 0.0;
+    };
+    if row.decayed_total(now_ms) < TRANSITION_MIN_OUTGOING {
+        return 0.0;
+    }
+    transition_probability(row, to, candidate_keys, now_ms)
+}
+
+/// Stamp legacy transition rows (`updated_at_ms == 0`) at migration time
+/// without inventing older timestamps, prune negligible/non-finite entries, and
+/// drop empty rows. Returns `true` when anything changed.
+pub(crate) fn migrate_transitions(mem: &mut ChipMemory, now_ms: u64) -> bool {
+    let mut changed = false;
+    let before_rows = mem.transitions.len();
+    mem.transitions.retain(|_, row| {
+        if row.updated_at_ms == 0 {
+            row.updated_at_ms = now_ms;
+            changed = true;
+        }
+        let before = row.weights.len();
+        row.weights
+            .retain(|_, w| w.is_finite() && *w >= TRANSITION_PRUNE_MIN);
+        if row.weights.len() != before {
+            changed = true;
+        }
+        !row.weights.is_empty()
+    });
+    if mem.transitions.len() != before_rows {
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChipMemory {
@@ -205,7 +410,7 @@ pub struct ChipMemory {
     #[serde(default)]
     pub hits: Vec<ChipHit>,
     #[serde(default)]
-    pub transitions: BTreeMap<String, BTreeMap<String, u32>>,
+    pub transitions: BTreeMap<String, TransitionRow>,
     #[serde(default)]
     pub last_chip_key: Option<String>,
     #[serde(default)]
@@ -239,6 +444,27 @@ pub struct ChipMemory {
     /// when it may show again (Unix ms). See [`crate::chip_store::snooze_chip`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub snoozed: BTreeMap<String, u64>,
+    /// User-defined chips from Settings (label + value), some pinned to the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<UserChip>,
+    /// Running per-slot examination counts from shuffled rows only (outside the
+    /// 400-row event log). See [`crate::chip_rank::SlotExam`].
+    #[serde(default, skip_serializing_if = "crate::chip_rank::SlotExam::is_empty")]
+    pub slot_exam: crate::chip_rank::SlotExam,
+}
+
+/// A chip the person wrote in Settings → Behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserChip {
+    /// Stable id (never the label): `custom` chips use this after the prefix.
+    pub id: String,
+    pub label: String,
+    /// What tapping the chip puts in the box or sends.
+    pub value: String,
+    /// When true, the chip always takes a row slot (habits never displace it).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// How often one intent was used, by local hour and weekday.
@@ -278,6 +504,8 @@ impl Default for ChipMemory {
             trailer_off_at: 0,
             reply_picks: BTreeMap::new(),
             snoozed: BTreeMap::new(),
+            custom: Vec::new(),
+            slot_exam: crate::chip_rank::SlotExam::default(),
         }
     }
 }
@@ -1265,6 +1493,62 @@ pub fn top_intent_label(intents: &BTreeMap<PredictedIntent, f32>) -> Option<&'st
     })
 }
 
+/// Custom chips the person wrote in Settings, as pool candidates.
+pub fn custom_chips_from_memory(memory: &ChipMemory) -> Vec<QuickChip> {
+    memory
+        .custom
+        .iter()
+        .filter(|c| !c.label.trim().is_empty() && !c.value.trim().is_empty())
+        .map(|c| {
+            chip(
+                &format!("custom:{}", c.id),
+                c.label.trim(),
+                c.value.trim(),
+                ChipKind::Chat,
+                if c.pinned { 100.0 } else { 55.0 },
+                if c.pinned {
+                    "Pinned by you"
+                } else {
+                    "Your custom chip"
+                },
+            )
+        })
+        .collect()
+}
+
+/// Replace the person's custom chips (Settings). Empty labels/values are dropped.
+pub fn set_custom_chips(mem: &mut ChipMemory, chips: Vec<UserChip>) {
+    mem.custom = chips
+        .into_iter()
+        .filter_map(|mut c| {
+            c.label = c.label.trim().to_string();
+            c.value = c.value.trim().to_string();
+            c.id = c.id.trim().to_string();
+            if c.label.is_empty() || c.value.is_empty() {
+                return None;
+            }
+            if c.id.is_empty() {
+                c.id = format!("{:x}", crate::now_ms());
+            }
+            // Ids stay alphanumeric plus dash/underscore so the pool key is stable.
+            c.id = c
+                .id
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            Some(c)
+        })
+        .take(24)
+        .collect();
+    mem.updated_at = crate::now_ms();
+}
+
 fn chip(id: &str, label: &str, value: &str, kind: ChipKind, score: f32, hint: &str) -> QuickChip {
     QuickChip {
         id: id.into(),
@@ -1922,19 +2206,21 @@ fn upsert_hit(
     memory.updated_at = now_ms;
 }
 
-fn record_transition(memory: &mut ChipMemory, from: Option<String>, to: String) {
+fn record_transition(memory: &mut ChipMemory, from: Option<String>, to: String, now_ms: u64) {
     if let Some(from) = from {
         if from != to {
-            let row = memory.transitions.entry(from).or_default();
-            *row.entry(to.clone()).or_insert(0) += 1;
-            if row.len() > MAX_TRANSITIONS {
-                let mut pairs: Vec<_> = row.iter().map(|(k, v)| (k.clone(), *v)).collect();
-                pairs.sort_by_key(|p| std::cmp::Reverse(p.1));
-                row.clear();
+            let row = memory.transitions.entry(from.clone()).or_default();
+            row.decay_in_place(now_ms);
+            *row.weights.entry(to.clone()).or_insert(0.0) += 1.0;
+            if row.weights.len() > MAX_TRANSITIONS {
+                let mut pairs: Vec<_> = row.weights.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                row.weights.clear();
                 for (k, v) in pairs.into_iter().take(MAX_TRANSITIONS) {
-                    row.insert(k, v);
+                    row.weights.insert(k, v);
                 }
             }
+            crate::learn::hub::note_all(crate::learn::sources::chip_transition(&from, &to, now_ms));
         }
     }
     memory.last_chip_key = Some(to);
@@ -2060,7 +2346,7 @@ pub fn remember_chip_click(
         now_ms,
         hour,
     );
-    record_transition(memory, from, key);
+    record_transition(memory, from, key, now_ms);
 }
 
 /// One "Don't suggest again" is enough. The chip stays out of later rows, including after a restart.
@@ -2124,7 +2410,7 @@ pub fn remember_typed_prompt(memory: &mut ChipMemory, text: &str, now_ms: u64, h
         now_ms,
         hour,
     );
-    record_transition(memory, from, key);
+    record_transition(memory, from, key, now_ms);
     boost_matching(memory, raw, now_ms);
 }
 
@@ -2473,8 +2759,11 @@ fn memory_boost_for_chip(memory: &ChipMemory, chip: &QuickChip, now_ms: u64, hou
             boost -= (hit.dismisses as f32 * 12.0).min(40.0);
         }
         if let Some(last) = &memory.last_chip_key {
-            if let Some(n) = memory.transitions.get(last).and_then(|r| r.get(&hit.key)) {
-                boost += (*n as f32 * 4.0).min(18.0);
+            if let Some(row) = memory.transitions.get(last) {
+                let w = row.decayed_weight(&hit.key, now_ms);
+                if w > 0.0 {
+                    boost += (w * 4.0).min(18.0);
+                }
             }
         }
     }
@@ -2907,8 +3196,8 @@ fn prune_retired_mode_hits(mem: &mut ChipMemory) -> bool {
     mem.hits
         .retain(|h| !gone(&h.key) && !retired_mode_value(&h.value));
     mem.transitions.retain(|from, dests| {
-        dests.retain(|to, _| !gone(to));
-        !gone(from) && !dests.is_empty()
+        dests.weights.retain(|to, _| !gone(to));
+        !gone(from) && !dests.weights.is_empty()
     });
     if mem.last_chip_key.as_deref().is_some_and(gone) {
         mem.last_chip_key = None;
@@ -2925,8 +3214,10 @@ fn prune_retired_host_hits(mem: &mut ChipMemory) -> bool {
         if !keys.contains(from) && retired_host_copy(from, "", "") {
             return false;
         }
-        dests.retain(|to, _| keys.contains(to) || !retired_host_copy(to, "", ""));
-        !dests.is_empty()
+        dests
+            .weights
+            .retain(|to, _| keys.contains(to) || !retired_host_copy(to, "", ""));
+        !dests.weights.is_empty()
     });
     if mem
         .last_chip_key
@@ -2970,8 +3261,10 @@ pub fn scrub_chat_text_chip_keys(mem: &mut ChipMemory) -> bool {
         if embeds(from) {
             return false;
         }
-        dests.retain(|to, _| keys.contains(to) && !embeds(to));
-        !dests.is_empty()
+        dests
+            .weights
+            .retain(|to, _| keys.contains(to) && !embeds(to));
+        !dests.weights.is_empty()
     });
     if mem.last_chip_key.as_deref().is_some_and(embeds) {
         mem.last_chip_key = None;
@@ -3092,6 +3385,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     }
     // Feature offers come first so a plain chip with the same text yields.
     chips.extend(input.extra.iter().cloned());
+    chips.extend(custom_chips_from_memory(input.memory));
     chips.extend(home_signal_chips(&input));
     chips.extend(signal_chips(&input));
     chips.extend(draft_prediction_chips(input.draft));
@@ -3112,23 +3406,26 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
     );
     if let Some(last) = &input.memory.last_chip_key {
         if let Some(row) = input.memory.transitions.get(last) {
-            let mut ranked: Vec<_> = row.iter().collect();
-            ranked.sort_by(|a, b| b.1.cmp(a.1));
-            for (key, n) in ranked.into_iter().take(4) {
-                if *n < 1 {
-                    continue;
-                }
+            let mut ranked: Vec<_> = row
+                .weights
+                .keys()
+                .map(|key| (key, row.decayed_weight(key, input.now_ms)))
+                .filter(|(_, w)| *w >= 1.0)
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (key, w) in ranked.into_iter().take(4) {
                 if let Some(hit) = input.memory.hits.iter().find(|h| &h.key == key) {
                     if hit.dismisses >= 1 || hit.value.is_empty() {
                         continue;
                     }
+                    let count = w.round() as u32;
                     chips.push(chip(
                         &format!("pred-tx-{}", key.chars().take(24).collect::<String>()),
                         &hit.label,
                         &hit.value,
                         hit.kind,
-                        70.0 + (*n as f32 * 8.0).min(30.0),
-                        &format!("Usually next after your last action (×{n})"),
+                        70.0 + (w * 8.0).min(30.0),
+                        &format!("Usually next after your last action (×{count})"),
                     ));
                 }
             }
@@ -4309,11 +4606,13 @@ mod tests {
         mem.transitions
             .entry(dirty.clone())
             .or_default()
-            .insert("id:ctx-connect".into(), 1);
+            .weights
+            .insert("id:ctx-connect".into(), 1.0);
         mem.transitions
             .entry("id:ctx-connect".into())
             .or_default()
-            .insert(dirty, 1);
+            .weights
+            .insert(dirty, 1.0);
 
         assert!(scrub_chat_text_chip_keys(&mut mem));
         assert_eq!(mem.hits.len(), 1);
@@ -4323,7 +4622,7 @@ mod tests {
         assert!(mem
             .transitions
             .values()
-            .all(|d| d.keys().all(|k| !chip_key_embeds_chat_text(k))));
+            .all(|d| d.weights.keys().all(|k| !chip_key_embeds_chat_text(k))));
         assert_eq!(mem.version, CHIP_MEMORY_VERSION);
         assert!(!scrub_chat_text_chip_keys(&mut mem), "idempotent");
     }
@@ -4412,11 +4711,14 @@ mod tests {
             ),
         ];
         let row = mem.transitions.entry("id:ctx-connect".into()).or_default();
-        row.insert("id:empty-brief".into(), 2);
-        row.insert("chat:fix the harbor parser".into(), 1);
+        row.weights.insert("id:empty-brief".into(), 2.0);
+        row.weights.insert("chat:fix the harbor parser".into(), 1.0);
         assert!(scrub_chat_text_chip_keys(&mut mem), "inner row change");
         assert_eq!(
-            mem.transitions["id:ctx-connect"].keys().collect::<Vec<_>>(),
+            mem.transitions["id:ctx-connect"]
+                .weights
+                .keys()
+                .collect::<Vec<_>>(),
             vec!["id:empty-brief"]
         );
         assert!(!scrub_chat_text_chip_keys(&mut mem), "idempotent");
@@ -6091,5 +6393,177 @@ mod tests {
         i.extra = &extra;
         assert_eq!(cabin_pace(&i), CabinPace::Guide);
         assert!(ids(&build_quick_chips(i)).contains(&"focus:coding:cursor"));
+    }
+
+    #[test]
+    fn transition_laplace_smoothing_sums_to_one_and_matches_hand_calculation() {
+        let t0 = 1_000_000;
+        let mut row = TransitionRow {
+            updated_at_ms: t0,
+            weights: BTreeMap::new(),
+        };
+        row.weights.insert("id:b".into(), 3.0);
+        row.weights.insert("id:c".into(), 2.0);
+        let candidates = vec!["id:b".to_string(), "id:d".to_string()];
+        // Vocabulary: {id:b, id:c, id:d} + 1 "other" bucket => V = 4.
+        assert_eq!(transition_vocabulary_size(&row, "id:b", &candidates, t0), 4);
+        let pb = transition_probability(&row, "id:b", &candidates, t0);
+        let pc = transition_probability(&row, "id:c", &candidates, t0);
+        let pd = transition_probability(&row, "id:d", &candidates, t0);
+        // "other" bucket probability for V = 4 and total = 5 is (0 + 1) / (5 + 4).
+        let p_unseen = 1.0f32 / (5.0 + 4.0);
+        assert!((pb - 4.0 / 9.0).abs() < 1e-6, "got {pb}");
+        assert!((pc - 3.0 / 9.0).abs() < 1e-6, "got {pc}");
+        assert!((pd - 1.0 / 9.0).abs() < 1e-6, "got {pd}");
+        assert!((pb + pc + pd + p_unseen - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn transition_decay_halves_after_half_life_prunes_tiny_handles_floor_and_rollback() {
+        let t0 = 1_000_000;
+        let mut row = TransitionRow {
+            updated_at_ms: t0,
+            weights: BTreeMap::new(),
+        };
+        row.weights.insert("id:b".into(), 4.0);
+        row.weights.insert("id:tiny".into(), 0.015);
+        // After one 30-day half-life: 4.0 -> 2.0, 0.015 -> 0.0075 (pruned < 0.01).
+        let t1 = t0 + TRANSITION_HALF_LIFE_MS;
+        assert!((row.decayed_weight("id:b", t1) - 2.0).abs() < 1e-5);
+        assert_eq!(row.decayed_weight("id:tiny", t1), 0.0);
+        assert!((row.decayed_total(t1) - 2.0).abs() < 1e-5);
+        row.decay_in_place(t1);
+        assert!((row.weights["id:b"] - 2.0).abs() < 1e-5);
+        assert!(!row.weights.contains_key("id:tiny"));
+        assert_eq!(row.updated_at_ms, t1);
+
+        // Clock moving backwards must never increase weights or move timestamp back.
+        let earlier = t1 - TRANSITION_HALF_LIFE_MS;
+        assert!((row.decayed_weight("id:b", earlier) - 2.0).abs() < 1e-5);
+        row.decay_in_place(earlier);
+        assert!((row.weights["id:b"] - 2.0).abs() < 1e-5);
+        assert_eq!(row.updated_at_ms, t1);
+
+        // Floor: 4.0 outgoing -> 0.0 neutral; 5.0 outgoing -> smoothed probability > 0.
+        let mut mem = ChipMemory {
+            last_chip_key: Some("id:a".into()),
+            ..Default::default()
+        };
+        mem.transitions.insert(
+            "id:a".into(),
+            TransitionRow {
+                updated_at_ms: t0,
+                weights: BTreeMap::from([("id:b".into(), 4.0)]),
+            },
+        );
+        let cands = vec!["id:b".to_string()];
+        assert_eq!(transition_next_step_odds(&mem, "id:b", &cands, t0), 0.0);
+        mem.transitions
+            .get_mut("id:a")
+            .unwrap()
+            .weights
+            .insert("id:b".into(), 5.0);
+        let odds = transition_next_step_odds(&mem, "id:b", &cands, t0);
+        assert!((odds - (6.0 / 7.0)).abs() < 1e-6, "got {odds}");
+    }
+
+    #[test]
+    fn legacy_v3_transitions_migrate_at_migration_time_and_reload_idempotently() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-tx-mig-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{
+          "version": 3,
+          "hits": [
+            {"key":"id:a","label":"A","value":"A","kind":"chat","uses":1},
+            {"key":"id:b","label":"B","value":"B","kind":"chat","uses":4},
+            {"key":"id:c","label":"C","value":"C","kind":"chat","uses":2}
+          ],
+          "transitions": {
+            "id:a": { "id:b": 4, "id:c": 2 }
+          },
+          "lastChipKey": "id:a"
+        }"#;
+        let path = crate::chip_store::chip_store_path(&dir);
+        std::fs::write(&path, legacy).unwrap();
+        let mut mem: ChipMemory = serde_json::from_str(legacy).unwrap();
+        assert_eq!(mem.transitions["id:a"].updated_at_ms, 0);
+        let mig_ms = 1_700_000_000_000;
+        assert!(crate::chip_store::migrate_chip_memory_at(&mut mem, mig_ms));
+        assert_eq!(mem.version, CHIP_MEMORY_VERSION);
+        assert_eq!(mem.transitions["id:a"].updated_at_ms, mig_ms);
+        assert_eq!(mem.transitions["id:a"].weights["id:b"], 4.0);
+        assert_eq!(mem.transitions["id:a"].weights["id:c"], 2.0);
+        crate::chip_store::save_chip_memory(&dir, &mem).unwrap();
+        let mut reloaded = crate::chip_store::load_chip_memory(&dir);
+        assert_eq!(reloaded.transitions["id:a"].updated_at_ms, mig_ms);
+        assert!(!crate::chip_store::migrate_chip_memory_at(
+            &mut reloaded,
+            mig_ms + 50_000
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chip_transition_signal_hashes_keys_and_forget_clears_transitions() {
+        let sigs = crate::learn::sources::chip_transition(
+            "id:secret-from-chip",
+            "id:secret-to-chip",
+            1234,
+        );
+        assert_eq!(sigs.len(), 1);
+        let s = sigs[0].subject.as_str();
+        assert!(s.starts_with("chip-tx:"), "{s}");
+        assert!(!s.contains("secret"), "{s}");
+        assert_eq!(s.len(), "chip-tx:".len() + 12 + 1 + 12);
+
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-tx-forget-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut mem = ChipMemory {
+            last_chip_key: Some("id:a".into()),
+            ..Default::default()
+        };
+        mem.transitions.insert(
+            "id:a".into(),
+            TransitionRow {
+                updated_at_ms: 1000,
+                weights: BTreeMap::from([("id:b".into(), 6.0)]),
+            },
+        );
+        mem.hits.push(ChipHit {
+            key: "id:muted".into(),
+            label: "Muted".into(),
+            value: "Muted".into(),
+            kind: ChipKind::Chat,
+            uses: 0,
+            typed_uses: 0,
+            picks: 0,
+            last_used_at: 0,
+            hour_hits: vec![],
+            successes: 0,
+            failures: 0,
+            context_tags: vec![],
+            dismisses: 1,
+            dismiss_hours: vec![],
+            last_dismissed_at: 10,
+        });
+        mem.ranker.mean[0] = -12.0;
+        crate::chip_store::save_chip_memory(&dir, &mem).unwrap();
+        crate::chip_store::forget_chip_learning(&dir).unwrap();
+        let after = crate::chip_store::load_chip_memory(&dir);
+        assert!(after.transitions.is_empty());
+        assert!(after.last_chip_key.is_none());
+        assert_eq!(after.ranker, crate::chip_rank::ChipRanker::default());
+        assert_eq!(after.hits[0].dismisses, 1, "explicit dismissal preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

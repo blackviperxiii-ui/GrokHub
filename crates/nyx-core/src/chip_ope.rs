@@ -478,6 +478,7 @@ mod tests {
             holdout,
             next_at: None,
             set_aside: false,
+            ..ChipEvent::default()
         }
     }
 

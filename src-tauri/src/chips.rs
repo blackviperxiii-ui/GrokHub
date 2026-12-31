@@ -749,6 +749,74 @@ pub fn settle_hidden(
     nyx_core::save_chip_memory(dir, &mem).is_ok()
 }
 
+/// Custom chips the person wrote in Settings → Behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomChipDto {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    pub pinned: bool,
+}
+
+/// List custom/pinned chips for Settings.
+#[tauri::command]
+pub(crate) async fn get_custom_chips(app: tauri::AppHandle) -> Result<Vec<CustomChipDto>, String> {
+    crate::off_main(move || {
+        use tauri::Manager;
+        let state = app.state::<crate::ShellState>();
+        let mem = nyx_core::load_chip_memory(&state.config_dir);
+        Ok(mem
+            .custom
+            .into_iter()
+            .map(|c| CustomChipDto {
+                id: c.id,
+                label: c.label,
+                value: c.value,
+                pinned: c.pinned,
+            })
+            .collect())
+    })
+    .await?
+}
+
+/// Replace custom/pinned chips from Settings. Empty labels/values are dropped.
+#[tauri::command]
+pub(crate) async fn set_custom_chips(
+    app: tauri::AppHandle,
+    chips: Vec<CustomChipDto>,
+) -> Result<Vec<CustomChipDto>, String> {
+    crate::off_main(move || {
+        use tauri::Manager;
+        let state = app.state::<crate::ShellState>();
+        let mut mem = nyx_core::load_chip_memory(&state.config_dir);
+        nyx_core::set_custom_chips(
+            &mut mem,
+            chips
+                .into_iter()
+                .map(|c| nyx_core::UserChip {
+                    id: c.id,
+                    label: c.label,
+                    value: c.value,
+                    pinned: c.pinned,
+                })
+                .collect(),
+        );
+        nyx_core::save_chip_memory(&state.config_dir, &mem)?;
+        Ok(mem
+            .custom
+            .into_iter()
+            .map(|c| CustomChipDto {
+                id: c.id,
+                label: c.label,
+                value: c.value,
+                pinned: c.pinned,
+            })
+            .collect())
+    })
+    .await?
+}
+
 /// Undo or "Don't suggest again" on the chip `surface` just hid.
 #[tauri::command]
 pub(crate) async fn settle_hidden_chip(

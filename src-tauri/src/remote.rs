@@ -1926,6 +1926,7 @@ mod tests {
             "install_shell_update",
             "get_shell_update_phase",
             "restart_shell_update",
+            "go_back_shell_update",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
@@ -2199,6 +2200,16 @@ mod tests {
             "save_browser_attach",
             "set_summon_hotkey",
             "set_notifications",
+            "set_print_critical_alerts",
+            "set_alert_chime",
+            "set_dnd",
+            "set_notify_important",
+            "set_notify_replies",
+            "set_notify_print_lab",
+            "set_notify_automations",
+            "set_notify_updates",
+            "set_notify_proactive",
+            "get_notification_status",
             "nyx_tiles",
             "get_library",
             "library_cover",
