@@ -581,6 +581,38 @@ describe("Chat", () => {
     expect(api.composerGhostSuggest).not.toHaveBeenCalled();
   });
 
+  it(
+    "AC-2 visible suggestion replaced with whitespace-only (spaces, newline, tab) hides ghost and skips requests",
+    async () => {
+      enableAutocomplete();
+      api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+      api.composerGhostSuggest.mockResolvedValue(" world");
+      render(<Chat onOpenSettings={() => {}} />);
+      const box = await screen.findByRole("textbox", { name: "Message" });
+      await screen.findByRole("button", { name: "Explain it" });
+      await waitFor(() => expect(api.getBehavior).toHaveBeenCalled());
+
+      for (const value of ["   ", "\n", "\t"]) {
+        api.composerGhostSuggest.mockClear();
+        fireEvent.change(box, { target: { value: "hello" } });
+        await waitFor(() => expect(api.composerGhostSuggest).toHaveBeenCalledWith("hello"), {
+          timeout: 1000,
+        });
+        await waitFor(() => expect(document.querySelector(".composer-ghost-sug")?.textContent).toBe(" world"));
+        api.composerGhostSuggest.mockClear();
+        fireEvent.change(box, { target: { value } });
+        expect(box).toHaveValue(value);
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        });
+        expect(document.querySelector(".composer-ghost")).toBeNull();
+        expect(document.querySelector(".composer-ghost-sug")).toBeNull();
+        expect(api.composerGhostSuggest).not.toHaveBeenCalled();
+      }
+    },
+    15_000,
+  );
+
   it("AC-3 typing hello then Tab accepts the ghost without sending", async () => {
     enableAutocomplete();
     api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
@@ -640,6 +672,47 @@ describe("Chat", () => {
       await new Promise((resolve) => setTimeout(resolve, 500));
     });
     expect(document.querySelector(".composer-ghost")).toBeNull();
+  });
+
+  it("AC-4 clearing a visible suggestion drops it so re-entering the same text does not show the old ghost", async () => {
+    enableAutocomplete();
+    let resolveSecond: (value: string) => void = () => {};
+    api.composerGhostSuggest.mockResolvedValueOnce(" world").mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    await waitFor(() => expect(api.getBehavior).toHaveBeenCalled());
+
+    await userEvent.type(box, "hello");
+    await waitFor(() => expect(api.composerGhostSuggest).toHaveBeenCalledWith("hello"), {
+      timeout: 1000,
+    });
+    await waitFor(() => expect(document.querySelector(".composer-ghost-sug")?.textContent).toBe(" world"));
+
+    fireEvent.change(box, { target: { value: "" } });
+    expect(document.querySelector(".composer-ghost")).toBeNull();
+    expect(document.querySelector(".composer-ghost-sug")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "hello" } });
+    expect(document.querySelector(".composer-ghost")).toBeNull();
+    expect(document.querySelector(".composer-ghost-sug")).toBeNull();
+
+    await waitFor(() => expect(api.composerGhostSuggest).toHaveBeenCalledTimes(2), {
+      timeout: 1000,
+    });
+    expect(api.composerGhostSuggest).toHaveBeenLastCalledWith("hello");
+    expect(document.querySelector(".composer-ghost")).toBeNull();
+    expect(document.querySelector(".composer-ghost-sug")).toBeNull();
+
+    await act(async () => {
+      resolveSecond(" again");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    await waitFor(() => expect(document.querySelector(".composer-ghost-sug")?.textContent).toBe(" again"));
   });
 
   it("AC-5 a restored draft shows no ghost until the user edits it", async () => {
