@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::HUB_KIND;
 
+/// Capability flag advertised by peers that support E2EE `SOUL.md` / `USER.md` sync.
+pub const CAP_MEMORY_DOCS: &str = "memory_docs";
+
 /// Wire version for incremental encrypted AMR delta sync payloads.
 pub const AMR_DELTA_VERSION: u8 = 1;
 /// Chunk identifier bound in [`SyncChunkAad`] for AMR delta payloads.
@@ -456,6 +459,28 @@ pub struct SyncConflictCopy {
     pub resolved_vv: Option<VersionVector>,
 }
 
+/// Synced memory document record (`SOUL.md` or `USER.md`) or explicit deletion tombstone.
+/// `MEMORY.md` is intentionally excluded because structured facts sync via AMR CRDT
+/// and project `MEMORY.md` files are workspace-local.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDocSyncRecord {
+    pub name: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub content_hash: String,
+    pub hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_rev: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+}
+
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -499,6 +524,8 @@ pub struct AmrDelta {
     pub collections: Vec<CollectionSyncRecord>,
     #[serde(default)]
     pub cursor_expired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_docs: Vec<MemoryDocSyncRecord>,
 }
 
 impl AmrDelta {
@@ -515,6 +542,7 @@ impl AmrDelta {
             && self.editable_items.is_empty()
             && self.conflict_copies.is_empty()
             && self.collections.is_empty()
+            && self.memory_docs.is_empty()
     }
 }
 
@@ -544,6 +572,12 @@ pub struct AmrMergeSummary {
     pub attachments_synced: usize,
     #[serde(default)]
     pub attachments_deleted: usize,
+    #[serde(default)]
+    pub memory_docs_synced: usize,
+    #[serde(default)]
+    pub memory_docs_deleted: usize,
+    #[serde(default)]
+    pub memory_docs_conflicts: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

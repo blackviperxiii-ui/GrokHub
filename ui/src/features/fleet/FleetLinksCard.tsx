@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  retrySnapshotCleanup,
   getSyncPersonalLocations,
   getSyncRecoveryStatus,
   onSyncApplied,
@@ -351,6 +352,20 @@ export function FleetLinksCard({
     }
   }
 
+  async function handleRetryCleanup() {
+    if (settingsBusy) return;
+    setSettingsBusy(true);
+    try {
+      const next = await retrySnapshotCleanup();
+      setService(next);
+      clear();
+    } catch (err) {
+      reportGlobalError(err);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
   const showRecovery = recovery !== null && recovery.phase !== "healthy";
 
   if (
@@ -541,6 +556,19 @@ export function FleetLinksCard({
             {BACKGROUND_SERVICE_LABEL}
           </Toggle>
           <p className="note">{BACKGROUND_SERVICE_HELP}</p>
+          {service.snapshotCleanupError && (
+            <div className="card-detail-line" role="alert">
+              <span>{service.snapshotCleanupError}</span>{" "}
+              <button
+                type="button"
+                className="quiet"
+                disabled={settingsBusy}
+                onClick={() => void handleRetryCleanup()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {!onGlobalError && links && links.length > 0 && <StatusLine note={note} />}
         </div>
       )}

@@ -514,6 +514,40 @@ fn bump_history() {
     nyx_core::sync_signal::local_write();
 }
 
+fn memory_docs_gen() -> &'static AtomicU64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    &GEN
+}
+
+type MemoryDocsChangeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn memory_docs_hook() -> &'static Mutex<Option<MemoryDocsChangeHook>> {
+    static HOOK: OnceLock<Mutex<Option<MemoryDocsChangeHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Bumps when `SOUL.md` or `USER.md` changes via mesh sync.
+pub fn memory_docs_generation() -> u64 {
+    memory_docs_gen().load(Ordering::Relaxed)
+}
+
+/// Register a callback fired when synced memory docs change on disk.
+pub fn set_memory_docs_change_hook(cb: MemoryDocsChangeHook) {
+    *memory_docs_hook().lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Notify UI views and caches that `SOUL.md` or `USER.md` changed via mesh sync.
+pub fn notify_memory_docs_changed() {
+    memory_docs_gen().fetch_add(1, Ordering::Relaxed);
+    let cb = memory_docs_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn tombstoned(id: &str) -> bool {
     tombs()
         .lock()

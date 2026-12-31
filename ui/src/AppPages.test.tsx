@@ -68,6 +68,7 @@ vi.mock("./api", async () => {
       rawLines: [],
       rawTidyDone: true,
     }),
+  onMemoryDocsChanged: () => Promise.resolve(() => {}),
   PERSONAL_ADD_GROUPS: [["about", "About you"]],
   getWorkboard: () => Promise.resolve({ followUp: [], columns: [], archived: [], stamp: 0 }),
   onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
