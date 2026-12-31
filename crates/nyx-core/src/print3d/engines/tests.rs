@@ -137,6 +137,46 @@ fn an_unasked_orca_or_creality_default_becomes_creality_print() {
 }
 
 #[test]
+fn a_silent_orca_chosen_migrates_to_creality_print_once() {
+    let t = Tmp::new("silent-orca");
+    let config = t.config();
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("slicer-engines.json");
+    // Old builds wrote OrcaSlicer into `chosen` when nobody asked.
+    fs::write(
+        &file,
+        r#"{"chosen":"orca-slicer","custom":{},"checked":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(default_engine(&config), CrealityPrint);
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        !saved.contains("orca-slicer"),
+        "upgrade clears the silent Orca chosen: {saved}"
+    );
+    assert!(!saved.contains("defaultAsked"));
+    assert_eq!(default_engine(&config), CrealityPrint);
+}
+
+#[test]
+fn an_orca_default_set_after_creality_default_sticks() {
+    let t = Tmp::new("asked-orca");
+    let config = t.config();
+    assert_eq!(default_engine(&config), CrealityPrint);
+
+    set_default(&config, OrcaSlicer).unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+
+    let saved = fs::read_to_string(config.join("slicer-engines.json")).unwrap();
+    assert!(
+        saved.contains("\"defaultAsked\": true") || saved.contains("\"defaultAsked\":true"),
+        "explicit pick is marked so upgrades keep it: {saved}"
+    );
+    assert!(saved.contains("orca-slicer"));
+    assert_eq!(default_engine(&config), OrcaSlicer);
+}
+
+#[test]
 fn choosing_a_default_keeps_the_custom_path() {
     let t = Tmp::new("keep");
     let (config, host) = (t.config(), t.host(Os::Linux));
