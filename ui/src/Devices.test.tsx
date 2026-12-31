@@ -44,6 +44,8 @@ const api = vi.hoisted(() => ({
   removeCompanion: vi.fn<(id: string) => Promise<Companions>>(),
   getSyncCategories: vi.fn<() => Promise<SyncCategoryRow[]>>(),
   setSyncCategory: vi.fn<(id: SyncCategoryRow["id"], enabled: boolean) => Promise<SyncCategoryRow[]>>(),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -243,6 +245,10 @@ describe("Devices", () => {
     api.getSyncCategories.mockReset();
     api.setSyncCategory.mockReset();
     api.getSyncCategories.mockResolvedValue(SYNC_CATEGORIES);
+    api.getSyncPersonalLocations.mockReset();
+    api.setSyncPersonalLocations.mockReset();
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
   });
 
   it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {

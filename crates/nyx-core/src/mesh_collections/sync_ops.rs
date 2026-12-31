@@ -216,7 +216,7 @@ pub fn collection_digest(rec: &CollectionSyncRecord) -> String {
 pub fn category_for_kind_token(kind: &str) -> Option<SyncCategory> {
     match kind {
         "work" | "loop" => Some(SyncCategory::Workboard),
-        "chatstate" => Some(SyncCategory::ChatOrg),
+        "chatpin" => Some(SyncCategory::ChatOrg),
         "notice" => Some(SyncCategory::Notices),
         "print" => Some(SyncCategory::PrintLab),
         "learnbelief" | "learnhabit" => Some(SyncCategory::Learning),
@@ -421,15 +421,15 @@ fn scan_chat_state(
         let rec = finalize(
             config_dir,
             envelope(
-                "chatstate",
+                "chatpin",
                 &id,
                 device_id,
-                now_ms.max(row.pinned_hlc.wall_ms),
+                now_ms.max(row.pinned_hlc.physical_ms),
                 Some(&row.pinned_hlc),
                 value,
             ),
         );
-        out.insert(format!("chatstate:{id}"), rec);
+        out.insert(format!("chatpin:{id}"), rec);
     }
 }
 
@@ -507,7 +507,7 @@ fn scan_notices(
                 "notice",
                 &key,
                 device_id,
-                now_ms.max(row.state_hlc.wall_ms),
+                now_ms.max(row.state_hlc.physical_ms),
                 Some(&row.state_hlc),
                 value,
             ),
@@ -920,7 +920,7 @@ fn apply_loop(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, Str
                 existing.closed_ms = parsed
                     .closed_ms
                     .or(existing.closed_ms)
-                    .or(Some(rec.hlc.wall_ms));
+                    .or(Some(rec.hlc.physical_ms));
             } else if existing.status != crate::anticipation::LoopStatus::Closed {
                 existing.status = status;
             }
@@ -980,7 +980,7 @@ fn apply_chat_state(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<boo
     let row = store.chats.entry(parsed.session_id.clone()).or_default();
     // Explicit pin value with HLC — never toggle.
     if hlc_dominates(&parsed.pinned_hlc, &row.pinned_hlc)
-        || (row.pinned_hlc.wall_ms == 0 && row.pinned_hlc.counter == 0)
+        || (row.pinned_hlc.physical_ms == 0 && row.pinned_hlc.logical == 0)
     {
         row.pinned = parsed.pinned;
         row.pinned_hlc = parsed.pinned_hlc.clone();
@@ -1034,7 +1034,7 @@ fn apply_notice(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, S
     {
         let row = store.notices.entry(parsed.key.clone()).or_default();
         if hlc_dominates(&parsed.state_hlc, &row.state_hlc)
-            || (row.state_hlc.wall_ms == 0 && row.state_hlc.counter == 0)
+            || (row.state_hlc.physical_ms == 0 && row.state_hlc.logical == 0)
         {
             // Monotonic read/dismissed; explicit unread needs newer HLC (already checked).
             row.read = parsed.read;
@@ -1063,7 +1063,7 @@ fn apply_notice(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, S
                 }
                 if merged.dismissed {
                     card["status"] = json!("dismissed");
-                    card["dismissedAt"] = json!(merged.state_hlc.wall_ms);
+                    card["dismissedAt"] = json!(merged.state_hlc.physical_ms);
                 } else if merged.read {
                     card["status"] = json!("opened");
                 }
@@ -1131,7 +1131,7 @@ fn apply_print(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, St
                     job_id: parsed.job_id.clone().unwrap_or_default(),
                     spool_id: parsed.spool_id.clone().unwrap_or_default(),
                     grams_delta: parsed.grams_delta.unwrap_or(0.0),
-                    at_ms: rec.hlc.wall_ms,
+                    at_ms: rec.hlc.physical_ms,
                 },
             );
             write_json(&config_dir.join(PRINT_USAGE_FILE), &usage)?;
@@ -1182,8 +1182,8 @@ fn apply_print(config_dir: &Path, rec: &CollectionSyncRecord) -> Result<bool, St
                     printer: String::new(),
                     slot: None,
                     reading: None,
-                    since: rec.hlc.wall_ms,
-                    placed: rec.hlc.wall_ms,
+                    since: rec.hlc.physical_ms,
+                    placed: rec.hlc.physical_ms,
                 });
             }
             Ok(())
@@ -1357,7 +1357,7 @@ pub fn apply_collections(
         let ok = match rec.kind.as_str() {
             "work" => apply_work(config_dir, rec)?,
             "loop" => apply_loop(config_dir, rec)?,
-            "chatstate" => apply_chat_state(config_dir, rec)?,
+            "chatpin" => apply_chat_state(config_dir, rec)?,
             "notice" => apply_notice(config_dir, rec)?,
             "print" => apply_print(config_dir, rec)?,
             "learnbelief" | "learnhabit" => apply_learning(config_dir, rec)?,

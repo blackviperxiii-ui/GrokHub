@@ -4486,6 +4486,14 @@ export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
 }
 
+export function getSyncPersonalLocations(): Promise<boolean> {
+  return invoke<boolean>("get_sync_personal_locations");
+}
+
+export function setSyncPersonalLocations(on: boolean): Promise<boolean> {
+  return invoke<boolean>("set_sync_personal_locations", { on });
+}
+
 export type TailscaleLinkState =
   | "notInstalled"
   | "serviceUnreachable"

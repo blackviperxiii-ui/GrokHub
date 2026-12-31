@@ -45,7 +45,7 @@ impl SyncCategory {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "workboard" | "work" | "loops" => Some(Self::Workboard),
-            "chatOrg" | "chat_org" | "chatorg" | "pins" => Some(Self::ChatOrg),
+            "chatOrg" | "chat_org" | "chatorg" | "pins" | "chatstate" | "chatpin" => Some(Self::ChatOrg),
             "notices" | "notice" => Some(Self::Notices),
             "printLab" | "print_lab" | "printlab" | "print" => Some(Self::PrintLab),
             "learning" | "learn" => Some(Self::Learning),
@@ -154,7 +154,7 @@ pub fn advertise_local_kinds() -> Vec<&'static str> {
     vec![
         "work",
         "loop",
-        "chatstate",
+        "chatpin", // was chatstate; Sync 02 owns chatstate: archive/trash
         "notice",
         "print",
         "learnbelief",

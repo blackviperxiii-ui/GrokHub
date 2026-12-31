@@ -330,6 +330,7 @@ pub fn archive_tab(config_dir: &Path, id: &str, now_ms: u64) -> Result<ChatTab, 
     }
     store.tabs.entry(id.to_string()).or_default().archived_at = Some(now_ms);
     save_store(config_dir, &store)?;
+    let _ = nyx_core::chat_state::stamp_local(config_dir, id, now_ms, "local");
     let row = history::list(config_dir)
         .into_iter()
         .find(|r| r.id == id)
@@ -350,6 +351,7 @@ pub fn unarchive_tab(config_dir: &Path, id: &str) -> Result<ChatTab, String> {
     }
     tidy_meta(&mut store, id);
     save_store(config_dir, &store)?;
+    let _ = nyx_core::chat_state::stamp_local(config_dir, id, now_ms(), "local");
     let row = history::list(config_dir)
         .into_iter()
         .find(|r| r.id == id)
@@ -372,6 +374,7 @@ pub fn soft_delete_tab(config_dir: &Path, id: &str, now_ms: u64) -> Result<ChatT
     meta.archived_at = None;
     meta.deleted_at = Some(now_ms);
     save_store(config_dir, &store)?;
+    let _ = nyx_core::chat_state::stamp_local(config_dir, id, now_ms, "local");
     drop(_lock);
     #[cfg(desktop)]
     crate::proactive::conversations::chats_deleted(config_dir, &[id.to_string()]);
@@ -397,6 +400,7 @@ pub fn restore_deleted_tab(config_dir: &Path, id: &str) -> Result<ChatTab, Strin
     }
     tidy_meta(&mut store, id);
     save_store(config_dir, &store)?;
+    let _ = nyx_core::chat_state::stamp_local(config_dir, id, now_ms(), "local");
     let row = history::list(config_dir)
         .into_iter()
         .find(|r| r.id == id)
@@ -436,10 +440,7 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
             cleared_main = true;
             continue;
         }
-        let keep_exclusion = store
-            .tabs
-            .get(&id)
-            .is_some_and(|m| m.sync_disabled)
+        let keep_exclusion = store.tabs.get(&id).is_some_and(|m| m.sync_disabled)
             || nyx_core::chat_sync_policy::is_main_chat_id(&id);
         if history::delete(config_dir, &id).is_err() {
             continue;
@@ -482,11 +483,7 @@ pub const STORE_UNREADABLE: &str =
 
 /// Set whether a regular chat syncs. Main can never be enabled. Repeating the
 /// same value is success. Unknown ids and a corrupt store return an error.
-pub fn set_tab_sync(
-    config_dir: &Path,
-    id: &str,
-    sync_disabled: bool,
-) -> Result<ChatTab, String> {
+pub fn set_tab_sync(config_dir: &Path, id: &str, sync_disabled: bool) -> Result<ChatTab, String> {
     let id = shell_id(id)?;
     ensure_known(config_dir, id)?;
     nyx_core::chat_sync_policy::with_policy_gate(|| {
@@ -924,7 +921,9 @@ mod tests {
         assert!(row.sync_disabled);
         assert!(!row.sync_locked);
         let listed = list_tabs(&config);
-        assert!(listed.iter().any(|t| t.id == "shell-sync-a" && t.sync_disabled));
+        assert!(listed
+            .iter()
+            .any(|t| t.id == "shell-sync-a" && t.sync_disabled));
         let archived = archive_tab(&config, "shell-sync-a", 9_000).expect("archive");
         assert!(archived.sync_disabled);
         let restored = unarchive_tab(&config, "shell-sync-a").expect("unarchive");
@@ -942,11 +941,7 @@ mod tests {
     fn legacy_chat_tab_store_defaults_to_sync_enabled() {
         let config = temp_dir("sync-legacy");
         write_session(&config, "shell-legacy-a", "Main", 1_000);
-        std::fs::write(
-            store_path(&config),
-            r#"{"tabs":{},"mainId":null}"#,
-        )
-        .expect("legacy store");
+        std::fs::write(store_path(&config), r#"{"tabs":{},"mainId":null}"#).expect("legacy store");
         let tabs = list_tabs(&config);
         let row = tabs.iter().find(|t| t.id == "shell-legacy-a").expect("row");
         assert!(!row.sync_disabled);
@@ -971,7 +966,11 @@ mod tests {
         assert_ne!(fresh, main);
         assert!(nyx_core::chat_sync_policy::is_main_chat_id(&fresh));
         let policy = nyx_core::chat_sync_policy::load_policy(&config);
-        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(&policy, &fresh));
-        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(&policy, &main));
+        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(
+            &policy, &fresh
+        ));
+        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(
+            &policy, &main
+        ));
     }
 }

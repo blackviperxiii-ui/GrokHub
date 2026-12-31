@@ -24,11 +24,11 @@ fn tmp(label: &str) -> PathBuf {
     dir
 }
 
-fn hlc(device: &str, wall: u64, counter: u32) -> SyncHlc {
+fn hlc(device: &str, wall: u64, logical: u32) -> SyncHlc {
     SyncHlc {
-        wall_ms: wall,
-        counter,
-        device_id: device.into(),
+        physical_ms: wall,
+        logical,
+        node_id: device.into(),
     }
 }
 
@@ -210,7 +210,7 @@ fn sync_collection_recovery_rebuilds_all_new_kinds() {
 
     let live = scan_live_collections(&dir, "dev", 3_000);
     assert!(live.keys().any(|k| k.starts_with("work:")));
-    assert!(live.keys().any(|k| k.starts_with("chatstate:")));
+    assert!(live.keys().any(|k| k.starts_with("chatpin:")));
     assert!(matches!(
         ItemKind::parse("work:w-r"),
         Some((ItemKind::WorkCard, "w-r"))
@@ -377,11 +377,11 @@ fn sync_chat_pin_replay_is_idempotent_and_independent_of_archive() {
     set_chat_pin_explicit(&dir, "dev", "shell-chat-pin", true, 100).unwrap();
     set_chat_pin_explicit(&dir, "dev", "shell-chat-pin", true, 101).unwrap();
     let live = scan_live_collections(&dir, "dev", 200);
-    assert!(live.contains_key("chatstate:shell-chat-pin"));
+    assert!(live.contains_key("chatpin:shell-chat-pin"));
     assert!(!live.keys().any(|k| k.contains("shell-main")));
     assert!(!live.keys().any(|k| k.contains("shell-local-only")));
 
-    let rec = live["chatstate:shell-chat-pin"].clone();
+    let rec = live["chatpin:shell-chat-pin"].clone();
     apply_collections(&dir, "dev", &[rec.clone(), rec.clone()], 300).unwrap();
     let pins: Vec<String> =
         serde_json::from_str(&fs::read_to_string(dir.join("shell-pins.json")).unwrap()).unwrap();
@@ -420,7 +420,7 @@ fn sync_notification_read_state_converges_without_new_alerts() {
             "source": "suggestion",
             "read": true,
             "dismissed": false,
-            "stateHlc": {"wallMs": 50, "counter": 0, "deviceId": "a"}
+            "stateHlc": {"physicalMs": 50, "logical": 0, "nodeId": "a"}
         }),
     );
     apply_collections(&dir, "a", &[notice], 50).unwrap();
@@ -443,7 +443,7 @@ fn sync_notification_read_state_converges_without_new_alerts() {
             "source": "permission",
             "read": true,
             "dismissed": true,
-            "stateHlc": {"wallMs": 60, "counter": 0, "deviceId": "a"}
+            "stateHlc": {"physicalMs": 60, "logical": 0, "nodeId": "a"}
         }),
     );
     assert_eq!(apply_collections(&dir, "a", &[inbox], 60).unwrap(), 0);
@@ -661,8 +661,8 @@ fn item_kind_parses_collection_prefixes() {
         Some((ItemKind::WorkCard, "abc"))
     ));
     assert!(matches!(
-        ItemKind::parse("chatstate:shell-1"),
-        Some((ItemKind::ChatState, "shell-1"))
+        ItemKind::parse("chatpin:shell-1"),
+        Some((ItemKind::ChatPin, "shell-1"))
     ));
     assert!(matches!(
         ItemKind::parse("learnbelief:setting:theme"),
