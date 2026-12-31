@@ -1241,6 +1241,13 @@ fn with_service_tier(client: XaiClient, config_dir: &Path) -> XaiClient {
     client.with_service_tier(ServiceTier::from_config(config_dir))
 }
 
+/// Optional xAI client for Print Lab AI pre-slice review (never blocks or prompts).
+pub(crate) fn model_client_for_review(config_dir: &Path) -> Option<XaiClient> {
+    model_client()
+        .ok()
+        .map(|(client, _)| with_service_tier(client, config_dir))
+}
+
 /// [`model_client`] for a chat turn. With no usable sign-in or key and either
 /// Local AI or an added provider ready, the client has no xAI bearer and the
 /// router answers on that route instead.
@@ -1709,8 +1716,11 @@ pub(crate) async fn chat_turn(
     if capabilities::current().pulse && !scratch {
         // What the person says in chat steers the Feed writer's taste note and interest graph.
         pulse_feed::note_chat_in(&config_dir, &conversation_id, &text, nyx_core::now_ms());
-        // Typed asks also feed the repeated-ask automate offers.
-        pulse_digests::note_ask(&config_dir, &text, nyx_core::now_ms());
+        // Only words the person actually typed feed repeated-ask automate offers.
+        let typed_words = typed.as_str().trim();
+        if !typed_words.is_empty() {
+            pulse_digests::note_ask(&config_dir, typed_words, nyx_core::now_ms());
+        }
     }
     // "That was wrong" fails the chat's last task before this turn runs; the
     // turn's own outcome is written when it ends (as the cabin does).
@@ -6740,6 +6750,9 @@ pub fn run() {
             print_lab::state::print_lab_session_sync,
             print_lab::state::print_lab_session_edit,
             print_lab::state::print_lab_session_tune,
+            print_lab::state::print_lab_session_ai_review,
+            print_lab::state::print_lab_session_ai_review_decide,
+            print_lab::state::print_lab_session_ai_review_cancel,
             print_lab::state::print_lab_session_tab,
             print_lab::state::print_lab_session_model,
             print_lab::state::print_lab_session_revert,

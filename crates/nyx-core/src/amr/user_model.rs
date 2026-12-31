@@ -1103,7 +1103,14 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
             && n.node_type.is_user_model()
             && n.category() == category
             && norm_line(&n.body) != new_body
-            && (new_is_user || !node_is_edited_or_pinned(n))
+            // Automatic anti-echo must never supersede edited, pinned, or
+            // explicitly saved memories. Bare source:user seeds may still be
+            // corrected when the user updates the fact in a later chat.
+            && (new_is_user
+                || !(node_is_edited_or_pinned(n)
+                    || n.tags
+                        .iter()
+                        .any(|t| matches!(t.as_str(), "explicit" | "added"))))
             && same_fact(n)
     }) {
         let already = edges

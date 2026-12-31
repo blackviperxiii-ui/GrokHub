@@ -257,16 +257,22 @@ pub fn remember_context(
             .category
             .unwrap_or_else(|| super::lexicon::category_for(&summary).unwrap_or_default());
         let (live, _) = store.recallable();
+        // Equivalent facts (same dedup key) reuse the existing card. Same-topic
+        // updates with a changed value fall through so supersede can replace
+        // unprotected inferred memories; edited/pinned/explicit cards stay.
+        let auto_locked = |n: &super::schema::Node| {
+            super::user_model::node_is_edited_or_pinned(n)
+                || n.tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "explicit" | "added"))
+        };
         if let Some(existing) = live.iter().find(|n| {
             n.node_type.is_user_model()
                 && n.id != draft.id
-                && (crate::text_quality::dedup_key(n.body.lines().next().unwrap_or("").trim())
+                && crate::text_quality::dedup_key(n.body.lines().next().unwrap_or("").trim())
                     == new_dk
-                    || (!new_topic.is_empty()
-                        && n.category() == new_cat
-                        && super::user_model::canonical_topic(&n.body) == new_topic))
         }) {
-            if super::user_model::node_is_edited_or_pinned(existing) {
+            if auto_locked(existing) {
                 return Ok(Remembered::Known(existing.id.clone()));
             }
             if store
@@ -276,6 +282,17 @@ pub fn remember_context(
                 teach_context(store, &existing.id, now_ms);
             }
             return Ok(Remembered::Known(existing.id.clone()));
+        }
+        if !new_topic.is_empty() {
+            if let Some(existing) = live.iter().find(|n| {
+                n.node_type.is_user_model()
+                    && n.id != draft.id
+                    && n.category() == new_cat
+                    && super::user_model::canonical_topic(&n.body) == new_topic
+                    && auto_locked(n)
+            }) {
+                return Ok(Remembered::Known(existing.id.clone()));
+            }
         }
     }
     match store.remember_with_meta(&draft, &profile, &meta) {

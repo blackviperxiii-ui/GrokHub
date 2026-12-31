@@ -380,6 +380,28 @@ impl SettingKey {
         self.spec().label
     }
 
+    /// Display unit for numeric settings, or empty string otherwise.
+    pub fn unit(self) -> &'static str {
+        match self.spec().kind {
+            SettingKind::Number { unit, .. } => unit,
+            _ => "",
+        }
+    }
+
+    /// Settings locked from automatic AI review proposals (design edits).
+    pub fn is_locked_for_ai(self) -> bool {
+        matches!(self, Self::ColorChanges)
+    }
+
+    /// Whether the given slicer engine accepts this setting key at all.
+    pub fn supported_by_engine(self, engine: super::super::engines::EngineId) -> bool {
+        use super::engine_keys::{resolve, EngineKeySupport, EngineTarget};
+        matches!(
+            resolve(EngineTarget::pinned(engine), self, None),
+            EngineKeySupport::Supported(_)
+        )
+    }
+
     /// Whether PrusaSlicer and CuraEngine get this value too (routed through `engine_keys`).
     pub fn carried_by_every_engine(self, value: &SettingValue) -> bool {
         use super::engine_keys::{engine_takes_target, EngineTarget};

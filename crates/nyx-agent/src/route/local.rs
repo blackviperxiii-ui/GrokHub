@@ -193,6 +193,7 @@ pub const LOCAL_CLASSES: &[&str] = &[
     // Routine / scheduled upkeep (preferred pin and Local AI on).
     "background:memory",
     "background:dream",
+    "print_lab:autotune_review",
 ];
 /// Extra classes allowed on-device while offline (chat + summaries + routine
 /// upkeep; not cloud-only). Preferred-model mode sets `offline` so these run
@@ -207,6 +208,7 @@ pub const OFFLINE_CLASSES: &[&str] = &[
     "chat:quick",
     "chat:default",
     "desktop:soft",
+    "print_lab:autotune_review",
 ];
 /// Tiers, strongest first. The downshift ladder moves down this list.
 pub const TIERS: &[&str] = &["local:small", "local:tiny"];
@@ -1528,6 +1530,21 @@ pub trait LocalRuntime: Send + Sync {
         _on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         self.chat_tools(req, cancel)
+    }
+
+    /// Ask for a single grammar-constrained JSON response with low temperature
+    /// and no tool calls. Returns the raw content string.
+    fn structured_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        max_tokens: u32,
+        temperature: f32,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let _ = (system, user, schema, max_tokens, temperature, cancel);
+        Err("structured JSON generation is not available on this runtime".into())
     }
 }
 

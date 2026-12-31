@@ -2034,6 +2034,114 @@ fn notion_attach_blocker(server: &str, tool: &str) -> Option<&'static str> {
     .then_some(NOTION_ATTACH_BLOCKER)
 }
 
+pub(crate) const NOTION_UPLOAD_NOT_ASKED: &str = "Blocked unsolicited Notion file upload: the user did not ask to upload or attach a file to Notion. Do not upload placeholder or unrequested files.";
+
+/// True when a tool call (direct or via `use_tool`) invokes a Notion file-upload or attachment tool.
+pub(crate) fn is_notion_upload_tool(name: &str, arguments: &str) -> bool {
+    let target = if name == "use_tool" {
+        serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        name.to_string()
+    };
+    let Some((server, raw)) = target.split_once("__") else {
+        return false;
+    };
+    if !server.eq_ignore_ascii_case("notion") {
+        return false;
+    }
+    let low = raw.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "notion-create-file-upload"
+            | "create-file-upload"
+            | "notion-send-file-upload"
+            | "send-file-upload"
+            | "notion-complete-file-upload"
+            | "complete-file-upload"
+            | "notion-upload-file"
+            | "upload-file"
+            | "notion-create-attachment"
+            | "create-attachment"
+    ) || low.contains("file-upload")
+        || low.contains("file_upload")
+        || low.contains("create-attachment")
+        || low.contains("create_attachment")
+}
+
+/// True only when the user explicitly asked to upload or attach a file/artifact to Notion.
+/// Excludes folder/project attachment wording so "attach a folder" never unlocks Notion uploads.
+pub(crate) fn user_asked_for_notion_upload(user_text: &str) -> bool {
+    let mut low = user_text.to_ascii_lowercase();
+    for phrase in [
+        "attach a project folder",
+        "attach a working folder",
+        "attach project folder",
+        "attach working folder",
+        "attach a folder",
+        "attach folder",
+        "attach a project",
+        "attach project",
+        "attached project folder",
+        "attached working folder",
+        "attached folder",
+        "attached project",
+        "unattached folder",
+        "unattached project",
+        "attach a repo",
+        "attach repo",
+        "attached repo",
+    ] {
+        low = low.replace(phrase, " ");
+    }
+    let has_verb = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "upload" | "attach" | "attachment"));
+    if !has_verb {
+        return false;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        matches!(
+            w,
+            "notion"
+                | "card"
+                | "page"
+                | "file"
+                | "image"
+                | "pdf"
+                | "screenshot"
+                | "document"
+                | "artifact"
+                | "doc"
+        )
+    }) || [
+        ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".md", ".zip", ".csv", ".json",
+    ]
+    .iter()
+    .any(|ext| low.contains(ext))
+}
+
+/// True when the upload call references a placeholder/dummy/empty filename that the user did not ask for.
+pub(crate) fn is_unsolicited_placeholder_upload(arguments: &str, user_text: &str) -> bool {
+    let user_low = user_text.to_ascii_lowercase();
+    let args_low = arguments.to_ascii_lowercase();
+    for name in [
+        "placeholder.txt",
+        "placeholder",
+        "dummy.txt",
+        "empty.txt",
+        "stub.txt",
+        "temp.txt",
+    ] {
+        if args_low.contains(name) && !user_low.contains(name) {
+            return true;
+        }
+    }
+    false
+}
+
 fn call_qualified_inner(
     rec: &ToolRec,
     args: &Value,
@@ -4991,7 +5099,10 @@ mod tests {
         )
         .expect("refusal");
         assert!(why.contains("empty target"), "{why}");
-        assert!(why.contains("notion__notion-calendar-cancel-events"), "{why}");
+        assert!(
+            why.contains("notion__notion-calendar-cancel-events"),
+            "{why}"
+        );
         assert_eq!(
             super::empty_target_write_refusal(
                 "notion__notion-calendar-cancel-events",
@@ -5043,5 +5154,45 @@ mod tests {
             lines.last().unwrap().contains("calendar-cancel"),
             "calendar cancel last: {lines:?}"
         );
+    }
+
+    #[test]
+    fn notion_upload_guard_blocks_unsolicited_and_placeholder_uploads() {
+        assert!(super::is_notion_upload_tool(
+            "notion__notion-create-file-upload",
+            "{}"
+        ));
+        assert!(super::is_notion_upload_tool(
+            "use_tool",
+            r#"{"name":"notion__notion-create-attachment","arguments":{}}"#
+        ));
+        assert!(!super::is_notion_upload_tool("notion__notion-search", "{}"));
+
+        // Normal card asks or folder-attach phrasing must NOT unlock Notion uploads.
+        assert!(!super::user_asked_for_notion_upload(
+            "Work on my Notion command center card"
+        ));
+        assert!(!super::user_asked_for_notion_upload(
+            "Attach a project folder and read the Notion card"
+        ));
+        assert!(!super::user_asked_for_notion_upload(
+            "There is no attached folder yet"
+        ));
+        assert!(super::user_asked_for_notion_upload(
+            "Upload report.pdf to my Notion page"
+        ));
+        assert!(super::user_asked_for_notion_upload(
+            "Attach the screenshot.png to this Notion card"
+        ));
+
+        // Placeholder files are blocked even if upload words appear unless explicitly named.
+        assert!(super::is_unsolicited_placeholder_upload(
+            r#"{"filename":"placeholder.txt"}"#,
+            "Upload report.pdf to Notion"
+        ));
+        assert!(!super::is_unsolicited_placeholder_upload(
+            r#"{"filename":"placeholder.txt"}"#,
+            "Upload placeholder.txt to Notion"
+        ));
     }
 }

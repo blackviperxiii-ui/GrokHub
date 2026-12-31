@@ -1171,7 +1171,7 @@ fn resolved_waiting_loop_closes_in_anticipation_store() {
             why_now: (!l.why_now.is_empty()).then(|| l.why_now.clone()),
             target_artifact: (!l.target_artifact.is_empty()).then(|| l.target_artifact.clone()),
             status: l.status.clone(),
-            ..Default::default()
+            source_chat: None,
         })
         .collect();
     nyx_core::anticipation::ingest(&mut store, &drafts, &[], T0 + 60_000);

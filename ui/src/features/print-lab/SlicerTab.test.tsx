@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import type { AiReviewReply, SlicerSession } from "./sessionApi";
 import * as sliceApi from "./sliceApi";
 import { SlicerTab } from "./SlicerTab";
 // Loaded ahead, so the lazy plate doesn't spend the test's time.
@@ -476,3 +477,162 @@ describe("SlicerTab", () => {
     expect(screen.getByRole("button", { name: "Close preview" })).toBeVisible();
   });
 });
+
+describe("AI pre-slice review in SlicerTab", () => {
+  it("pauses on proposals, applies accepted subset with reviewId, and handles soft timeout + late discard", async () => {
+    const sessionApi = await import("./sessionApi");
+    const baseState: SlicerSession = {
+      revision: 2,
+      machine: K2,
+      filaments: [{ name: HYPER, pressureAdvance: null, slot: null, loaded: null, color: null }],
+      settings: [
+        { key: "walls", label: "Walls", group: "strength", unit: "", value: 3, source: "ai", preset: 2, rulesValue: 3, why: "Rules baseline." },
+        { key: "infill", label: "Infill", group: "strength", unit: "%", value: 15, source: "preset", preset: 15, rulesValue: 15 },
+      ],
+      warnings: [],
+    };
+    const syncSpy = vi.spyOn(sessionApi, "sessionSync").mockResolvedValue({ state: baseState });
+    const tuneSpy = vi.spyOn(sessionApi, "sessionTune").mockResolvedValue({
+      state: { ...baseState, revision: 3 },
+      tuned: { applied: [{ key: "walls", label: "Walls", why: "Rules baseline." }], keptUser: [], adjusted: [] },
+    });
+    const statusSpy = vi.spyOn(sessionApi, "onAiReviewStatus").mockResolvedValue(() => {});
+    const cancelSpy = vi.spyOn(sessionApi, "sessionAiReviewCancel").mockResolvedValue(undefined);
+    const reviewSpy = vi.spyOn(sessionApi, "sessionAiReview").mockResolvedValue({
+      stale: false,
+      state: { ...baseState, revision: 4 },
+      review: {
+        reviewId: "rev-tab-1",
+        fingerprint: "fp-1",
+        status: "proposals",
+        modelSource: "local",
+        verdict: "changes",
+        proposals: [
+          { key: "walls", label: "Walls", unit: "", from: 3, value: 4, reason: "Extra wall strength.", confidence: "high", source: "local" },
+          { key: "infill", label: "Infill", unit: "%", from: 15, value: 25, reason: "Denser core.", confidence: "medium", source: "local" },
+        ],
+        dropped: [],
+        adjusted: [],
+        cpuOnly: false,
+        softBudgetMs: 8000,
+        hardBudgetMs: 30000,
+        escalated: false,
+      },
+    });
+    const decideSpy = vi.spyOn(sessionApi, "sessionAiReviewDecide").mockResolvedValue({
+      state: {
+        ...baseState,
+        revision: 5,
+        settings: [
+          { key: "walls", label: "Walls", group: "strength", unit: "", value: 4, source: "ai", preset: 2, rulesValue: 3, aiReviewValue: 4, aiReviewWhy: "Extra wall strength." },
+          { key: "infill", label: "Infill", group: "strength", unit: "%", value: 15, source: "preset", preset: 15, rulesValue: 15 },
+        ],
+      },
+    });
+
+    try {
+      const user = userEvent.setup();
+      render(<SlicerTab picked="part.stl" />);
+      const prepare = await screen.findByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" });
+      await waitFor(() => expect(prepare).toBeEnabled(), { timeout: 5000 });
+      await user.click(prepare);
+
+      // Pauses for user review; sliceStart must NOT have been called yet.
+      expect(await screen.findByRole("button", { name: "Slice with these settings (0)" })).toBeVisible();
+      expect(sliceApi.sliceStart).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole("button", { name: "Accept Walls" }));
+      await user.click(screen.getByRole("button", { name: "Reject Infill" }));
+      await user.click(screen.getByRole("button", { name: "Slice with these settings (1)" }));
+
+      await waitFor(() => expect(decideSpy).toHaveBeenCalledWith({
+        action: "apply",
+        reviewId: "rev-tab-1",
+        acceptedKeys: ["walls"],
+        rejectedKeys: ["infill"],
+        pinKeys: [],
+        unpinKeys: [],
+      }));
+      await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({
+        reviewId: "rev-tab-1",
+        overrides: expect.objectContaining({ walls: 4 }),
+      })));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      syncSpy.mockRestore();
+      tuneSpy.mockRestore();
+      statusSpy.mockRestore();
+      cancelSpy.mockRestore();
+      reviewSpy.mockRestore();
+      decideSpy.mockRestore();
+    }
+  });
+
+  it("shows slow state after soft budget and discards late result after Skip AI review", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const sessionApi = await import("./sessionApi");
+    const baseState: SlicerSession = {
+      revision: 2,
+      machine: K2,
+      filaments: [{ name: HYPER, pressureAdvance: null, slot: null, loaded: null, color: null }],
+      settings: [{ key: "walls", label: "Walls", group: "strength", unit: "", value: 3, source: "ai", preset: 2, rulesValue: 3 }],
+      warnings: [],
+    };
+    let resolveLate!: (reply: AiReviewReply) => void;
+    const syncSpy = vi.spyOn(sessionApi, "sessionSync").mockResolvedValue({ state: baseState });
+    const tuneSpy = vi.spyOn(sessionApi, "sessionTune").mockResolvedValue({
+      state: { ...baseState, revision: 3 },
+      tuned: { applied: [{ key: "walls", label: "Walls", why: "Rules baseline." }], keptUser: [], adjusted: [] },
+    });
+    const statusSpy = vi.spyOn(sessionApi, "onAiReviewStatus").mockResolvedValue(() => {});
+    const cancelSpy = vi.spyOn(sessionApi, "sessionAiReviewCancel").mockResolvedValue(undefined);
+    const reviewSpy = vi.spyOn(sessionApi, "sessionAiReview").mockImplementation(
+      () => new Promise<AiReviewReply>((resolve) => { resolveLate = resolve; }),
+    );
+
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      render(<SlicerTab picked="part.stl" />);
+      const tuneBtn = await screen.findByRole("button", { name: "Auto-Tune for Best Print" });
+      await waitFor(() => expect(tuneBtn).toBeEnabled(), { timeout: 5000 });
+      await user.click(tuneBtn);
+
+      expect(await screen.findByText(/AI review in progress/i)).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(8_100));
+      expect(await screen.findByText(/AI review still running/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: "Skip AI review" }));
+      expect(cancelSpy).toHaveBeenCalled();
+
+      // Late arrival after skip must be discarded.
+      await act(async () => {
+        resolveLate({
+          stale: false,
+          state: { ...baseState, revision: 4 },
+          review: {
+            reviewId: "rev-late",
+            fingerprint: "fp-late",
+            status: "proposals",
+            modelSource: "local",
+            verdict: "changes",
+            proposals: [{ key: "walls", label: "Walls", unit: "", from: 3, value: 6, reason: "Late.", confidence: "high", source: "local" }],
+            dropped: [],
+            adjusted: [],
+            cpuOnly: false,
+            softBudgetMs: 8000,
+            hardBudgetMs: 30000,
+            escalated: false,
+          },
+        });
+      });
+      expect(screen.queryByRole("button", { name: "Accept Walls" })).toBeNull();
+    } finally {
+      syncSpy.mockRestore();
+      tuneSpy.mockRestore();
+      statusSpy.mockRestore();
+      cancelSpy.mockRestore();
+      reviewSpy.mockRestore();
+    }
+  });
+});
+

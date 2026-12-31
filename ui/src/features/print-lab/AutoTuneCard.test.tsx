@@ -206,6 +206,33 @@ describe("AutoTuneCard", () => {
     const { region } = card({ analysis: clean, onRepair: vi.fn() });
     expect(within(region).queryByRole("button", { name: "Repair copy" })).toBeNull();
   });
+
+  it("shows Vision Guard learned notes inline and keeps raft/no-analysis skips collapsed after changes", async () => {
+    const user = userEvent.setup();
+    const { region } = card({
+      settings: TUNED,
+      tuned: {
+        ...REPORT,
+        learned: [
+          "Test Spool had spaghetti (detected by Vision Guard) on a recent print, so this tune allows for it.",
+        ],
+        adjusted: [
+          "Skipped Elephant foot compensation: a raft is enabled, so first-layer elephant-foot compensation has no effect.",
+          "Part cooling fan stayed at most 40% (active profile and material fan band) instead of 70% for poor overhangs.",
+        ],
+      },
+      children: <section aria-label="Changed settings"><p>Suggested changes</p></section>,
+    });
+    const visionNote = within(region).getByText(/detected by Vision Guard/);
+    expect(visionNote).toHaveClass("auto-tune-learned");
+    const changes = within(region).getByRole("region", { name: "Changed settings" });
+    const details = region.querySelector<HTMLDetailsElement>("details.auto-tune-skipped")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(changes.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(within(details).getByText("Skipped & adjusted settings (2)"));
+    expect(within(details).getByText(/raft is enabled/)).toBeVisible();
+    expect(within(details).getByText(/at most 40%/)).toBeVisible();
+  });
 });
 
 describe("what the card says", () => {

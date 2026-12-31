@@ -279,12 +279,14 @@ export function SlicerTab({
       setFlow({ kind: "running", id, step: "tune", after: job?.id ?? -1 });
       return id;
     },
-    onStep: (id: number, to: "tune" | "apply" | "slice" | "check") => setFlow((now) => step(now, id, { step: to })),
+    onStep: (id: number, to: import("./flowSteps").FlowStep) => setFlow((now) => step(now, id, { step: to })),
     onStop: (id: number, reason: string) => setFlow((now) => stop(now, id, reason)),
   };
 
   function cancelRun() {
-    if (flow?.kind === "running" && flow.step === "slice") {
+    if (flow?.kind === "running" && flow.step === "review") {
+      form.current?.cancelReview?.();
+    } else if (flow?.kind === "running" && flow.step === "slice") {
       if (job && job.id > flow.after) {
         if (job.state === "running") void slicing.stop(job.id);
       } else canceled.current = flow.id;

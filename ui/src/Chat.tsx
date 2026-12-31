@@ -430,6 +430,9 @@ export interface Prefill {
   /** Send it as a chat message instead of filling the box (the Command
    * line's run); a running reply takes it at its next step. */
   send?: boolean;
+  /** When `send` is true, keep provenance as typed (Devices task box and
+   * other user-entered send paths). Generated prompts stay untyped. */
+  typed?: boolean;
   /** Shorter line shown in chat when `send` is true and `text` carries extra
    * instructions for the model. */
   shown?: string;
@@ -2396,11 +2399,14 @@ function ChatInner({
   }
 
   /** Notes `untyped`, what the window put in message `text` for the app, a
-   * card or a model, as `text` leaves the box. A text with no `@` holds no
-   * reference, so only those with one go with the message. */
+   * card or a model, so the backend never treats it as user-typed text. */
   function noteUntyped(text: string, untyped: readonly string[]) {
-    const kept = untyped.filter((piece) => piece.includes("@"));
+    const kept = untyped.filter((piece) => piece.length > 0);
     if (kept.length > 0) untypedOf.current.set(text, kept);
+    else {
+      untypedOf.current.delete(text);
+      backUntyped.current.delete(text);
+    }
   }
 
   /** Held `lines` go back in the box: what the window put in them stays
@@ -2968,8 +2974,15 @@ function ChatInner({
     }
     if (next.send && next.text) {
       touched.current = true;
-      if (runningChats.current.has(openNow.current)) {
+      if (!next.typed) {
         backUntyped.current.set(next.text, [next.text]);
+        noteUntyped(next.text, [next.text]);
+      } else {
+        // User-entered send (Devices task box): clear any prior untyped mark.
+        backUntyped.current.delete(next.text);
+        noteUntyped(next.text, []);
+      }
+      if (runningChats.current.has(openNow.current)) {
         void steerIn(next.text, next.shown);
       } else {
         // The Command page's line shows as typed, as `/sh` does.

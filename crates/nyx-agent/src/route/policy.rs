@@ -140,6 +140,13 @@ pub const CLASS_TABLE: &[ClassRow] = &[
         "xhigh",
         "a computer check",
     ),
+    row(
+        "print_lab:autotune_review",
+        "low",
+        "low",
+        "high",
+        "reviewing 3D print settings",
+    ),
 ];
 
 static SHOW_THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -208,6 +215,7 @@ pub fn predicted_tokens(class: &str) -> (u64, u64, u64) {
         "code:multi-file" | "debug" => (40_000, 3_000, 80),
         "desktop:soft" => (20_000, 400, 85),
         "prepare:hard" => (6_000, 500, 50),
+        "print_lab:autotune_review" => (3_000, 600, 0),
         _ => (8_000, 800, 60),
     }
 }
@@ -596,7 +604,7 @@ mod tests {
 
     #[test]
     fn every_row_is_on_the_ladder_and_floor_le_start_le_ceiling() {
-        assert_eq!(CLASS_TABLE.len(), 19);
+        assert_eq!(CLASS_TABLE.len(), 20);
         for r in CLASS_TABLE {
             assert!(
                 rung(r.floor) <= rung(r.start) && rung(r.start) <= rung(r.ceiling),
