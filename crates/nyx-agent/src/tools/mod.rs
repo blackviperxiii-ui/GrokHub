@@ -67,7 +67,8 @@ pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
 pub(crate) use schema_check::unsupported_keywords;
 pub(crate) use schema_check::{
-    local_schema_miss, schema_message, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP, SCHEMA_MISS_START,
+    empty_multi_param_call, local_schema_miss, schema_message, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP,
+    SCHEMA_MISS_START,
 };
 pub use set::{chat_code_tool_refusal, is_code_only_tool, is_project_nav_tool, PROJECT_NAV_TOOLS};
 pub use set::{

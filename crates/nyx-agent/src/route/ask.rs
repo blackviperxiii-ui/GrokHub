@@ -209,17 +209,10 @@ impl AskRead {
 }
 
 impl AskKind {
-    /// Research, debugging, multi-file code, plans and designs. The live
-    /// router still keeps a fitting local model first; hard work leaves.
+    /// Only web research strictly requires network access. Debugging,
+    /// multi-file code, plans, and designs flow through hardware-tier scoring.
     pub fn online_only(self) -> bool {
-        matches!(
-            self,
-            AskKind::Research
-                | AskKind::Debug
-                | AskKind::CodeMulti
-                | AskKind::Plan
-                | AskKind::Design
-        )
+        matches!(self, AskKind::Research)
     }
 }
 
@@ -240,7 +233,11 @@ pub fn route_rule(
         (true, _, true) => Some(RULE_LIGHT_CHAT_LOCAL),
         (true, _, false) => Some(RULE_LIGHT_CHAT_ONLINE),
         (false, Some(AskKind::Research), false) => Some(RULE_RESEARCH_ONLINE),
-        (false, Some(k), false) if k.online_only() => Some(RULE_CODE_ONLINE),
+        (
+            false,
+            Some(AskKind::Debug | AskKind::CodeMulti | AskKind::Plan | AskKind::Design),
+            false,
+        ) => Some(RULE_CODE_ONLINE),
         _ => None,
     }
 }
@@ -2571,5 +2568,37 @@ mod tests {
             AskKind::Chat,
             "without priors a bare go-ahead stays casual chat"
         );
+    }
+
+    #[test]
+    fn only_research_is_online_only_while_coding_keeps_code_online_rule() {
+        assert!(AskKind::Research.online_only());
+        for kind in [
+            AskKind::Debug,
+            AskKind::CodeMulti,
+            AskKind::Plan,
+            AskKind::Design,
+            AskKind::CodeSmall,
+            AskKind::Chat,
+        ] {
+            assert!(!kind.online_only(), "{kind:?} must not be online_only");
+        }
+        assert_eq!(
+            route_rule(false, Some(AskKind::Research), false),
+            Some(RULE_RESEARCH_ONLINE)
+        );
+        for kind in [
+            AskKind::Debug,
+            AskKind::CodeMulti,
+            AskKind::Plan,
+            AskKind::Design,
+        ] {
+            assert_eq!(
+                route_rule(false, Some(kind), false),
+                Some(RULE_CODE_ONLINE),
+                "{kind:?} should keep RULE_CODE_ONLINE when routed online"
+            );
+            assert_eq!(route_rule(false, Some(kind), true), None);
+        }
     }
 }

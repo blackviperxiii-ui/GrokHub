@@ -22,6 +22,7 @@ pub mod capabilities;
 pub mod check;
 pub mod cleanup;
 pub mod coaching;
+pub mod coding_tokens;
 mod cold_start;
 pub mod connectivity;
 pub mod contention;
@@ -2442,6 +2443,12 @@ impl Router {
                     || (coding_elig && local::admits_coding(&code_local_gate, id, device_tokens)))
                 && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
+        let engine_build = local_ladder::current_engine_build();
+        let held_for_tools = |id: &str| {
+            (input.needs_tools || surface == local_ladder::LocalSurface::Code)
+                && local_ladder::coding_tool_standing(id, engine_build)
+                    == nyx_core::local_facts::ToolStanding::Held
+        };
         let heavy_local_candidates: Vec<&str> = if input.code_local_only && input.heavy_skill {
             let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
             reg.models
@@ -2452,6 +2459,7 @@ impl Router {
                         && !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
                         && local::is_code_local_candidate(id)
+                        && !held_for_tools(id)
                         && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                 })
                 .collect()
@@ -2494,7 +2502,8 @@ impl Router {
                 || input.class.trim() == "debug");
         let coding_local_candidates: Vec<&str> =
             if surface == local_ladder::LocalSurface::Code && has_named_local_models {
-                reg.models
+                let mut primary: Vec<&str> = reg
+                    .models
                     .keys()
                     .map(String::as_str)
                     .filter(|id| {
@@ -2502,9 +2511,43 @@ impl Router {
                             && !input.user_bench.matches_model(id)
                             && local::is_local_model(reg, id)
                             && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
+                            && !held_for_tools(id)
                             && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                     })
-                    .collect()
+                    .collect();
+                if primary.is_empty() && code_class_elig {
+                    // Prefer any other fitting non-Held local model before going online.
+                    let alt: Vec<&str> = reg
+                        .models
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|id| {
+                            !input.user_bench.matches_model(id)
+                                && local::is_local_model(reg, id)
+                                && !local::TIERS.contains(id)
+                                && local_ladder::can_chat(id)
+                                && !held_for_tools(id)
+                                && policy::fits(
+                                    reg,
+                                    profiles,
+                                    id,
+                                    code_local_fit,
+                                    &input.spend,
+                                    now_ms,
+                                )
+                        })
+                        .collect();
+                    let clear: Vec<&str> = alt
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            local_ladder::coding_tool_standing(id, engine_build)
+                                == nyx_core::local_facts::ToolStanding::Clear
+                        })
+                        .collect();
+                    primary = if clear.is_empty() { alt } else { clear };
+                }
+                primary
             } else {
                 Vec::new()
             };

@@ -1239,16 +1239,24 @@ pub(super) fn after_tool_batch(
         } else {
             None
         };
-        state
+        let switch_note =
+            strikes::note_edit_outcomes(input, state, &replies, denied_in_reply.is_some());
+        let struck_why = state
             .strikes
             .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())
             // A second miss that ends the turn is reason enough to hand it on.
-            .or(batch_schema_plain.then_some(strikes::CALLS))
+            .or(batch_schema_plain.then_some(strikes::CALLS));
+        drop(replies);
+        if let Some(note) = switch_note {
+            history.push(cabin_note(&note));
+        }
+        struck_why
     } else {
         None
     };
     if batch_schema_repair {
         state.schema_repairs = state.schema_repairs.saturating_add(1);
+        state.coding_tokens.tracker.note_retry();
     }
     let handed_off = struck
         .is_some_and(|why| strikes::hand_off(input, history, &kept.modified_paths, why, state));
@@ -1399,7 +1407,7 @@ pub(super) fn after_tool_batch(
                     &current,
                     history,
                 ) {
-                    if input.depth == 0 {
+                    if !input.conversation_id.is_empty() {
                         crate::route::escalate::hold(input.conversation_id, &model);
                     }
                     state.step_model = Some(model);

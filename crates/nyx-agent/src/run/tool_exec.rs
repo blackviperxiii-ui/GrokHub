@@ -151,6 +151,40 @@ pub(super) fn execute_tool_batch(
             call_i += 1;
             continue;
         }
+        if let Some(why) =
+            tools::empty_multi_param_call(&state.last_tools, &call.name, &call.arguments)
+        {
+            if local_turn {
+                crate::route::session_metrics::note_local_tool(
+                    config_dir,
+                    input.conversation_id,
+                    true,
+                    nyx_core::now_ms(),
+                );
+                if state.schema_repairs >= 1 {
+                    batch_schema_plain = true;
+                } else {
+                    batch_schema_repair = true;
+                }
+            }
+            let msg = format!("{}: {why}", tools::SCHEMA_MISS_START);
+            let output = ToolOutput::err_kind(
+                msg.clone(),
+                ToolErrorKind::BadArguments,
+                "supply the required tool arguments and retry",
+            );
+            kept.ran.push(crate::post_check::Ran::new(
+                &call.name,
+                &call.arguments,
+                false,
+                &msg,
+                Some(ToolErrorKind::BadArguments),
+            ));
+            emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
+            push_refusal(history, input.conversation_id, call, output);
+            call_i += 1;
+            continue;
+        }
         if local_turn {
             let malformed =
                 tools::local_schema_miss(&state.last_tools, &call.name, &call.arguments);
@@ -1869,9 +1903,9 @@ fn run_readonly_tool_batch(
     let blocked = match recovery
         .map(|step| escalate_on_stall(stall_tracker, step, input, history, step_model))
     {
-            Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
-            _ => None,
-        };
+        Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
+        _ => None,
+    };
     ReadonlyBatchOutcome::Ran { blocked }
 }
 
@@ -2531,6 +2565,75 @@ mod batch_denial_keeps_readonly_siblings_tests {
         let write_out = out_for("write").expect("write output");
         assert!(write_out.contains(gate::NOT_EXECUTED), "{write_out}");
         assert!(!ws.join("after.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_multi_param_tool_call_executes_nothing_and_records_bad_arguments() {
+        let root = crate::harness::test_dir("empty-multi-param");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let session = format!("empty-multi-param-{}", std::process::id());
+        let client = BatchCalls {
+            calls: vec![call("empty_write", "write", serde_json::json!({}))],
+            requests: std::sync::Mutex::new(0),
+        };
+        let cancel = crate::CancelToken::new();
+        let steer = crate::SteerQueue::new();
+        let permits = crate::gate::ClosedPermits;
+        let input = crate::run::LoopIn {
+            client: &client,
+            workspace: &ws,
+            model: "grok-4.3",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = Vec::new();
+        let out = crate::run_loop(&input, &mut history, "write a file", None, &mut |_| {});
+        let call_out = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == "empty_write" => {
+                    Some(output.as_str())
+                }
+                _ => None,
+            })
+            .expect("empty_write output");
+        assert!(call_out.contains("empty arguments"), "{call_out}");
+        assert!(
+            out.kept.ran.iter().any(|r| r.name == "write"
+                && !r.ok
+                && r.error_kind == Some(ToolErrorKind::BadArguments)),
+            "{:?}",
+            out.kept.ran
+        );
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
