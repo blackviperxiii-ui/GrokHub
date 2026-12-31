@@ -1,1 +1,1 @@
-- Print Lab: Creality Print 8.0 full support — map renamed override keys (`flush_multiplier` → `default_flush_multiplier`), strip unknown vendor keys, parse 8.0 multi-slot G-code headers, write Application `V8.0.0.0` on 8.x, keep Windows `--cli` with no console window.
+- Print Lab: Creality Print 8.0 key map, 3MF Application, and Windows headless spawn — rename `flush_multiplier` → `default_flush_multiplier`, strip unknown vendor keys, write Application `V8.0.0.0` on 8.x, keep `--cli` with no console window.

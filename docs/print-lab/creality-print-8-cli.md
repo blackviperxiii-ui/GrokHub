@@ -96,14 +96,11 @@ Intel in one DMG); there are no separate arm64/x86_64 8.0 DMGs. No fallback to
 | `filament_map_mode` / 3MF | sanitized to `Auto For Flush` | 7.3.4 hardening still applied |
 | Prime-tower-free / CMYW mix | *(out of scope)* | Follow-ups only |
 
-### Per-spool / low-filament
+### Per-slot G-code / per-spool (separate track)
 
-The 8.0 CLI and G-code headers expose **per-slot used grams/mm** (and time /
-version), which Print Lab already feeds into plate estimates, the filament
-ledger, and Vision Guard via `JobFacts` / `PlateEstimate`. They do **not**
-emit remaining spool weight or CFS low-filament alerts in headless mode
-(binary strings show no `low_filament` / `remaining_weight` CLI surface).
-Those stay on the printer / CFS telemetry path, not the slicer.
+Header parse for per-slot grams/mm/time/version into the plate queue, filament
+ledger and Vision Guard, plus any remaining-spool / low-filament CLI surface,
+is tracked separately from this key-map / 3MF / Windows / live-slice work.
 
 ## Detection / Windows
 
@@ -135,7 +132,8 @@ Generic PLA filament presets exited `return_code: 0` and wrote
 
 ## Follow-ups (out of this card)
 
+- Per-slot G-code header parse → plate queue / filament ledger / Vision Guard
+- Per-spool / low-filament alerts from CFS if/when the CLI exposes them
 - Prime-tower-free multicolor / Purge into Object Skeleton UI
 - CMYW / Smart color-mix controls
-- Per-spool / low-filament alerts from CFS if/when the CLI exposes them
 - AI slicing-agent surface in Print Lab
