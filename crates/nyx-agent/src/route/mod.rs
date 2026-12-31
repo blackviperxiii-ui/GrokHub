@@ -154,6 +154,13 @@ use crate::CancelToken;
 
 pub use intent::{read_intent, IntentCtx, UserIntent};
 pub use live::{route_log, RouteCall, RouteDone};
+
+/// Register routing learner reset hooks with the shared `nyx-core` learning hub.
+pub fn register_learn_forget_hooks() {
+    nyx_core::learn::hub::register_forget_hook("route_bandit", bandit::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_knn", knn::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_feedback", feedback::forget_all);
+}
 pub use log::{Chosen, RouteRecord};
 
 /// The provider [`call_model`] knows.

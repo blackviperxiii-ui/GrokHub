@@ -63,7 +63,7 @@ impl SelfTest {
     }
 
     /// `enableSelfTest` on the wire.
-    pub(super) fn wire(self) -> u8 {
+    pub fn wire(self) -> u8 {
         match self {
             Self::On => 1,
             Self::Off => 0,

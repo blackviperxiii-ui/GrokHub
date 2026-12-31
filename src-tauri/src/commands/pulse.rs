@@ -32,6 +32,20 @@ pub(crate) async fn learned_act(
     out
 }
 
+/// Settings → Privacy & data → Forget learned patterns: clears all learned
+/// stores, resets caches, checkpoints WALs, and returns the refreshed view.
+#[tauri::command]
+pub(crate) async fn forget_learned_patterns(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::learn::view::View, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        crate::settings::forget_learned_patterns(&dir)?;
+        Ok(nyx_core::learn::hub::view(nyx_core::now_ms()))
+    })
+    .await?
+}
+
 /// Local-only private learning timeline; not part of paired-web commands.
 #[tauri::command]
 pub(crate) async fn get_growth(

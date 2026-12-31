@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   getLearned: vi.fn<() => Promise<LearnedView>>(),
   learnedAct: vi.fn<(act: LearnedAct) => Promise<LearnedView>>(),
   learnedSay: vi.fn<(line: string) => Promise<string>>(),
+  forgetLearnedPatterns: vi.fn<() => Promise<LearnedView>>(),
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
   editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
@@ -113,11 +114,11 @@ describe("Learned", () => {
     api.getMemory.mockResolvedValue(memNotes());
   });
 
-  it("says so when nothing is learned, with no Forget everything", async () => {
+  it("says so when nothing is learned, while keeping unified Forget learned patterns available", async () => {
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     expect(await screen.findByText(LEARNED_EMPTY)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Clear activity learning…" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Forget learned patterns" })).toBeEnabled();
   });
 
   it("retries the initial learned list without reopening the page", async () => {
@@ -178,16 +179,16 @@ describe("Learned", () => {
 
   it("asks before forgetting everything, and Cancel changes nothing", async () => {
     api.getLearned.mockResolvedValue({ rows: [row()], singleChips: 0, paused: false, trust: trust() });
-    api.learnedAct.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
+    api.forgetLearnedPatterns.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     await screen.findByRole("list", { name: "Learned" });
-    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Forget learned patterns" }));
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(api.learnedAct).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning" }));
-    expect(api.learnedAct).toHaveBeenCalledWith({ kind: "forgetAll" });
-    expect(screen.getByRole("status")).toHaveTextContent("Cleared activity learning.");
+    expect(api.forgetLearnedPatterns).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Forget learned patterns" }));
+    await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Forget" }));
+    expect(api.forgetLearnedPatterns).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Learned patterns forgotten. Learners are back on default rules.");
     expect(screen.getByText(LEARNED_EMPTY)).toBeVisible();
   });
 

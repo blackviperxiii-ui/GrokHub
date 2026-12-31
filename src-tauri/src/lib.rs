@@ -1626,10 +1626,7 @@ pub(crate) async fn chat_turn(
                 text: reply.clone(),
             };
             inbox::note(&conversation_id, &text_ev);
-            let _ = app.emit(
-                CHAT_EVENT,
-                ChatEvent::new(&conversation_id, &text_ev),
-            );
+            let _ = app.emit(CHAT_EVENT, ChatEvent::new(&conversation_id, &text_ev));
             let stop = "end_turn".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
@@ -1637,10 +1634,7 @@ pub(crate) async fn chat_turn(
                 reply: Some(vec![reply]),
             };
             inbox::note(&conversation_id, &done_ev);
-            let _ = app.emit(
-                CHAT_EVENT,
-                ChatEvent::new(&conversation_id, &done_ev),
-            );
+            let _ = app.emit(CHAT_EVENT, ChatEvent::new(&conversation_id, &done_ev));
             return Ok(stop);
         }
     }
@@ -1685,10 +1679,7 @@ pub(crate) async fn chat_turn(
                 prompt: asked.clone(),
             };
             inbox::note(&conversation_id, &confirm_ev);
-            let _ = app.emit(
-                CHAT_EVENT,
-                ChatEvent::new(&conversation_id, &confirm_ev),
-            );
+            let _ = app.emit(CHAT_EVENT, ChatEvent::new(&conversation_id, &confirm_ev));
             let stop = "needs_confirm".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
@@ -1696,10 +1687,7 @@ pub(crate) async fn chat_turn(
                 reply: None,
             };
             inbox::note(&conversation_id, &done_ev);
-            let _ = app.emit(
-                CHAT_EVENT,
-                ChatEvent::new(&conversation_id, &done_ev),
-            );
+            let _ = app.emit(CHAT_EVENT, ChatEvent::new(&conversation_id, &done_ev));
             return Ok(stop);
         }
     }
@@ -5004,6 +4992,7 @@ pub fn run_automations() -> ! {
         nyx_core::paths::user_home().unwrap_or_default(),
         config_dir.clone(),
     );
+    nyx_agent::route::register_learn_forget_hooks();
     nyx_core::learn::hub::start(&config_dir);
     let dir = config_dir.clone();
     scheduler::run_headless(
@@ -5516,6 +5505,7 @@ pub fn run() {
             // The learning engine: chips, cards and runs record to it from
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
+            nyx_agent::route::register_learn_forget_hooks();
             nyx_core::learn::hub::start(&config_dir);
             #[cfg(desktop)]
             situational::start(config_dir.clone());
@@ -6173,6 +6163,7 @@ pub fn run() {
             commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
+            commands::pulse::forget_learned_patterns,
             commands::pulse::learned_say,
             commands::pulse::get_interests,
             commands::pulse::add_interest,

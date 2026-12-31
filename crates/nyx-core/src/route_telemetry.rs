@@ -599,6 +599,37 @@ impl TelemetryStore {
         self.prune(now_ms, RETENTION_MS, MAX_ROWS)
     }
 
+    /// Clear all routing telemetry rows and metadata and truncate the WAL.
+    pub fn clear_all(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM routing_telemetry;
+                 DELETE FROM telemetry_meta;
+                 COMMIT;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(err)
+    }
+}
+
+/// Forget learned routing telemetry and tuned thresholds under `config_dir`.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let db = config_dir.join(DB_FILE);
+    if db.exists() {
+        let store = TelemetryStore::open(&db)?;
+        store.clear_all()?;
+    }
+    let thresholds = config_dir.join(THRESHOLDS_FILE);
+    match std::fs::remove_file(&thresholds) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
+    }
+    Ok(())
+}
+
+impl TelemetryStore {
     pub fn meta_u64(&self, key: &str) -> Result<Option<u64>, String> {
         let val: Option<String> = self
             .conn

@@ -925,6 +925,22 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
         return;
     };
     let Some(line) = settle(&prev, redo, now_ms) else {
+        if nyx_core::learn::events::started() {
+            let did = format!(
+                "bandit:{}:{}",
+                nyx_core::learn::events::hash_subject("ep", key),
+                prev.turn
+            );
+            nyx_core::learn::events::settle_decision(nyx_core::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: None,
+                outcome: None,
+                outcome_kind: nyx_core::learn::events::OutcomeKind::Censored,
+                component: nyx_core::learn::events::AttributionComponent::Router,
+                supersedes: false,
+                recording_gen: prev.generation,
+            });
+        }
         return;
     };
     // Take the log lock before the recording boundary. A queued event must
@@ -933,6 +949,27 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
     let _log = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = nyx_core::learn::hub::record_if_current(prev.generation, || {
         let _ = append_line(&log_path(config_dir), &line);
+        if nyx_core::learn::events::started() {
+            let did = format!(
+                "bandit:{}:{}",
+                nyx_core::learn::events::hash_subject("ep", key),
+                prev.turn
+            );
+            let okind = if prev.copied {
+                nyx_core::learn::events::OutcomeKind::Explicit
+            } else {
+                nyx_core::learn::events::OutcomeKind::Implicit
+            };
+            nyx_core::learn::events::settle_decision(nyx_core::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: Some(now_ms),
+                outcome: Some(line.q),
+                outcome_kind: okind,
+                component: nyx_core::learn::events::AttributionComponent::Router,
+                supersedes: false,
+                recording_gen: prev.generation,
+            });
+        }
         if !line.hold {
             with_state(config_dir, |s| {
                 s.learn(&line.ctx, &line.arm, line.r);
@@ -1046,8 +1083,82 @@ pub fn steer(
     wait.p = c.p;
     wait.explore = c.explore;
     wait.est_cost = arm.cost_usd;
+    if nyx_core::learn::events::started() {
+        let ep_hash = nyx_core::learn::events::hash_subject("ep", s.key);
+        let did = format!("bandit:{ep_hash}:{}", s.turn);
+        let chosen_hash = nyx_core::learn::events::hash_subject("arm", &wait.arm);
+        let cands: Vec<String> = turn
+            .arms
+            .iter()
+            .map(|a| nyx_core::learn::events::hash_subject("arm", &a.id()))
+            .collect();
+        let ctx_hash = nyx_core::learn::hub::context().context_hash();
+        let prop = (c.p.is_finite() && c.p > 0.0 && c.p < 1.0).then_some(c.p);
+        let rec = nyx_core::learn::events::DecisionRecord::new(
+            did.clone(),
+            now_ms,
+            "route_bandit",
+            STATE_SCHEMA,
+            chosen_hash.clone(),
+            cands,
+            prop,
+            c.explore,
+            ctx_hash,
+            nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+            format!(
+                r#"{{"ctx":"{}"}}"#,
+                nyx_core::learn::events::hash_subject("rctx", &s.ctx)
+            ),
+            vec![nyx_core::learn::events::ShadowPick {
+                learner: "route_bandit".into(),
+                action: chosen_hash,
+                p: if c.p.is_finite() {
+                    c.p.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            }],
+            nyx_core::learn::events::EligibilityFlags {
+                guard: s.guard.is_some(),
+                holdout: s.hold,
+                privacy_stage: 0,
+            },
+            generation,
+            true,
+            None,
+        );
+        nyx_core::learn::events::record_decision(rec);
+        nyx_core::learn::events::put_pending_decision(nyx_core::learn::events::PendingDecision {
+            decision_id: did,
+            learner: "route_bandit".into(),
+            scope_key: ep_hash,
+            created_at_ms: now_ms,
+            expires_at_ms: None,
+            shown_or_delivered: true,
+            recording_gen: generation,
+            payload_json: format!(r#"{{"turn":{}}}"#, s.turn),
+        });
+    }
     put(s.key, wait);
     route
+}
+
+/// Clear all bandit learned state, logs, and in-memory caches.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    if let Ok(mut map) = PENDING.lock() {
+        map.clear();
+    }
+    if let Ok(mut st) = STATE.lock() {
+        *st = None;
+    }
+    for path in [state_path(config_dir), log_path(config_dir)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn evict_oldest_if_full(map: &mut BTreeMap<String, Pending>, key: &str) {
