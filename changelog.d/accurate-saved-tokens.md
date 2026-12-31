@@ -1,0 +1,1 @@
+- Chat: show estimated frontier tokens saved only after a turn finishes successfully, persist zero savings in telemetry for failed or cancelled turns, and show "Cloud isn't signed in" only when a local turn wanted or tried cloud.

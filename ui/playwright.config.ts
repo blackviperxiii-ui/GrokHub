@@ -36,6 +36,15 @@ export default defineConfig({
         launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },
       },
     },
+    {
+      name: "route-pill-accuracy",
+      testDir: "./e2e",
+      testMatch: /route-pill-accuracy\.spec\.ts/,
+      use: {
+        ...devices["Desktop Chrome"],
+        launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },
+      },
+    },
   ],
   webServer: {
     command: "node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5188 --strictPort",

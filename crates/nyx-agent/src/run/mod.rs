@@ -488,6 +488,9 @@ pub struct LoopOut {
     /// Absolute history index of the next unsaved item after mid-turn
     /// session appends. `None` when this turn did not checkpoint (helpers).
     pub disk_at: Option<usize>,
+    /// True when the run ended with `EndTurn` after a completion check failed
+    /// (for example `drive_blocked`, `unread_line`, zero-tool blocked, or judge unmet).
+    pub(crate) completion_failed: bool,
 }
 
 /// What a run's own calls did, kept past every way the run ends.
@@ -651,6 +654,8 @@ struct TurnState {
     coding_tokens: CodingTokenSink,
     /// One quiet reply-recovery status line already went out this turn.
     visible_reply_recovery: bool,
+    /// Set by empty-reply finalization when a completion check failed on an `EndTurn` exit.
+    pub(super) completion_failed: bool,
 }
 
 impl TurnState {
@@ -822,6 +827,7 @@ impl TurnState {
                 ),
             },
             visible_reply_recovery: false,
+            completion_failed: false,
         }
     }
 }
@@ -856,6 +862,7 @@ fn finish(
     compacted: Option<TurnKept>,
     disk_at: Option<usize>,
     fire: bool,
+    completion_failed: bool,
 ) -> LoopOut {
     let cause = cause.unwrap_or_else(|| EndCause::from_stop(&stop));
     if fire {
@@ -902,6 +909,7 @@ fn finish(
         turn: compacted,
         kept: Kept::default(),
         disk_at,
+        completion_failed,
     }
 }
 
@@ -1077,6 +1085,11 @@ pub(crate) fn run_loop_from(
     let _replying =
         (input.depth == 0).then(|| crate::session::mark_replying(input.conversation_id));
     let mut skill_track = prepare::SkillTurnTracker::default();
+    let turn_id = (input.depth == 0 && !input.conversation_id.is_empty())
+        .then(crate::route::live::new_user_turn_id);
+    if let Some(id) = turn_id {
+        crate::route::cost_aware::begin_turn(input.conversation_id, id);
+    }
     let mut out = run_turn(
         input,
         history,
@@ -1085,8 +1098,19 @@ pub(crate) fn run_loop_from(
         &mut kept,
         &mut skill_track,
         &thoughts,
+        turn_id,
         on_event,
     );
+    if let Some(id) = turn_id {
+        let succeeded = out.cause.is_finish() && !out.completion_failed;
+        crate::route::cost_aware::finalize_turn(input.conversation_id, id, succeeded);
+        crate::route::telemetry::finalize_turn(
+            &crate::perm::app_config_dir(),
+            input.conversation_id,
+            id,
+            succeeded,
+        );
+    }
     skill_track.flush(&crate::perm::config_dir(), &out);
     if credits_recall(
         input.depth,
@@ -1184,6 +1208,7 @@ fn run_turn(
     kept: &mut Kept,
     skill_track: &mut prepare::SkillTurnTracker,
     thoughts: &TurnThoughts<'_>,
+    turn_id: Option<u64>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let (mut state, _trace, _recall) =
@@ -1198,9 +1223,13 @@ fn run_turn(
                     None,
                     None,
                     true,
+                    false,
                 )
             }
         };
+    if let Some(id) = turn_id {
+        state.router_turn_id = Some(id);
+    }
     // Plain root chats checkpoint the ask (and later each tool batch) so a
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
@@ -1219,6 +1248,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         state.turns = state.turns.saturating_add(1);
@@ -1233,6 +1263,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if events::stop_for_halt(input) {
@@ -1244,6 +1275,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         events::inject_notices(input, history);
@@ -1273,6 +1305,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         // Compaction rewrote history. Prior mid-turn lines stay on disk until
@@ -1291,6 +1324,7 @@ fn run_turn(
                     state.compacted_once,
                     state.disk_at,
                     true,
+                    state.completion_failed,
                 )
             }
         };
@@ -1323,6 +1357,7 @@ fn run_turn(
                     state.compacted_once,
                     state.disk_at,
                     true,
+                    state.completion_failed,
                 );
             }
         };
@@ -1336,6 +1371,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if turn.calls.is_empty() {
@@ -1358,6 +1394,7 @@ fn run_turn(
                         state.compacted_once,
                         state.disk_at,
                         fire,
+                        state.completion_failed,
                     );
                 }
             }
@@ -1418,6 +1455,7 @@ fn run_turn(
                         state.compacted_once,
                         state.disk_at,
                         true,
+                        state.completion_failed,
                     );
                 }
             };
@@ -1431,6 +1469,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if !input.conversation_id.is_empty() {
@@ -1463,6 +1502,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         // Safe point: the batch's calls, results, and any cabin notes are in

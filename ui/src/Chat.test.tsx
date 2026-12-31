@@ -3652,13 +3652,33 @@ describe("Chat", () => {
         text: "Gemma 4 E2B",
         model: "gemma",
         place: "local",
-        reason: "local:no_keys",
+        reason: "local:cloud_wanted_unsigned",
       });
       emit(id, { kind: "done", stop: "end_turn" });
       finish();
       await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
       expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
       expect(await screen.findByText("Cloud isn't signed in")).toBeVisible();
+    });
+
+    it("hides Cloud isn't signed in on an ordinary local reply", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: false, frontierReady: false };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "local:default",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
     });
   });
 

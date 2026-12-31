@@ -187,6 +187,10 @@ pub const CLASS_COMPACT: &str = "background:compact";
 /// Effort for background calls (judge and fold). A constant, not a setting.
 pub const BACKGROUND_EFFORT: &str = "low";
 
+/// Reason code emitted when a non-casual turn wanted or tried cloud and stayed
+/// local only because no cloud sign-in or provider key was configured.
+pub const CLOUD_WANTED_UNSIGNED: &str = "local:cloud_wanted_unsigned";
+
 /// Plain Chat reply when offline/no online route and Code holds the local sidecar.
 pub const CHAT_CODE_HOLDS_LOCAL_MSG: &str =
     "No online model is available and the local model is in use by Code.";
@@ -3014,6 +3018,9 @@ impl Router {
                 // the device keeps the step when it may take it.
                 if let Some(id) = local_id.filter(|_| no_keys_ok) {
                     rules.push("local:no_keys".into());
+                    if !input.light_chat && !local_only_mode {
+                        rules.push(CLOUD_WANTED_UNSIGNED.into());
+                    }
                     pick = ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -3203,6 +3210,29 @@ impl Router {
                         }
                         .into(),
                     );
+                    if !cloud_benched
+                        && no_keys
+                        && !input.light_chat
+                        && !local_only_mode
+                        && !input.adult
+                        && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+                    {
+                        let cloud_wanted = input
+                            .stage
+                            .is_some_and(|v| v.side == stages::Side::Frontier)
+                            || too_hard
+                            || online_ask
+                            || (input.needs_image && !input.local.sees_pictures)
+                            || input.steer == ladder::Steer::Harder
+                            || matches!(
+                                input.local.capacity.level,
+                                nyx_core::local_governor::Level::Throttle
+                            )
+                            || input.named_model.is_some();
+                        if cloud_wanted {
+                            rules.push(CLOUD_WANTED_UNSIGNED.into());
+                        }
+                    }
                     if input.chat_online_first {
                         rules.push("chat:local_fallback".into());
                     }

@@ -2454,9 +2454,11 @@ fn decide_inspect_inner(
                 ask_here.pin_turns = None;
                 let mut picked = Router::choose(&ask_here, &here, &profiles, &table, now_ms);
                 if is_local(&picked) {
-                    picked
-                        .rule_ids
-                        .retain(|r| r != "local:cloud_down" && r != "local:no_keys");
+                    picked.rule_ids.retain(|r| {
+                        r != "local:cloud_down"
+                            && r != "local:no_keys"
+                            && r != super::CLOUD_WANTED_UNSIGNED
+                    });
                     route = picked;
                     stage = Some(fits);
                 }
@@ -2488,6 +2490,32 @@ fn decide_inspect_inner(
             && !route.rule_ids.iter().any(|r| r == code)
         {
             route.rule_ids.push(code.into());
+        }
+        let cloud_unsigned = reg.entitlement.credential
+            == nyx_core::model_registry::Credential::None
+            && spend.providers.is_empty()
+            && !spend.chatgpt_plan;
+        let local_stay_only = casual_chat
+            || private
+            || call.adult
+            || code_local_only
+            || route_steer.force_local
+            || is_offline
+            || input.voice_reply.is_some();
+        let cost_wanted_cloud = !local_stay_only
+            && (reason == Some(Reason::StrongestLocal)
+                || task.hard
+                || matches!(pin, Pin::Paid | Pin::PreferCloud | Pin::LeftLocal)
+                || local.busy);
+        if lane == Lane::Local
+            && cloud_unsigned
+            && cost_wanted_cloud
+            && !route
+                .rule_ids
+                .iter()
+                .any(|r| r == super::CLOUD_WANTED_UNSIGNED)
+        {
+            route.rule_ids.push(super::CLOUD_WANTED_UNSIGNED.into());
         }
         placed = Some(Placed {
             lane,
@@ -2583,6 +2611,16 @@ fn decide_inspect_inner(
             }
             placed = None;
         }
+    }
+    if casual_chat
+        || private
+        || call.adult
+        || code_local_only
+        || route_steer.force_local
+        || is_offline
+        || input.voice_reply.is_some()
+    {
+        route.rule_ids.retain(|r| r != super::CLOUD_WANTED_UNSIGNED);
     }
     if let Some(placed) = &placed {
         super::cost_aware::place(steer_key, turn, placed);

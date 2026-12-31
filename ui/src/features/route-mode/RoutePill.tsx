@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { pillLabel, routeWhy, savedLine } from "./reasons";
+import { pillLabel, routeWhy, savedLine, showCloudUnsignedNote } from "./reasons";
 import "./route-mode.css";
 
 /** Keeps a tip `GAP` px inside the window and the list it scrolls with: moved
@@ -104,7 +104,7 @@ export function RoutePill({
           Retry on Frontier
         </button>
       )}
-      {mayRetry && local && !cloudReady && (
+      {mayRetry && local && !cloudReady && showCloudUnsignedNote(reason) && (
         <span className="note" title="Sign in to the cloud to retry this reply there.">
           Cloud isn't signed in
         </span>
