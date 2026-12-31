@@ -2035,6 +2035,23 @@ fn decide_inspect_inner(
                 hardware_contention,
                 user_pick: named_model.is_some() || heavy_cloud_override.is_some() || call.step_up,
                 loaded_fits_casual,
+                vision_required: call.needs_image || call.images > 0,
+                complex_task: {
+                    let agentic = call.hard_tool
+                        || super::action_intent::classify(call.text, &prior_refs).is_some_and(
+                            |i| matches!(i.kind, super::action_intent::ActionKind::Agentic),
+                        );
+                    let escalated =
+                        call.step_up || prior_escalated || steer == super::ladder::Steer::Harder;
+                    super::sticky::complex_task_signal(
+                        agentic,
+                        call.planned_tools,
+                        next_kind,
+                        ask_structural,
+                        d,
+                        escalated,
+                    )
+                },
             },
         ))
     };

@@ -100,12 +100,20 @@ export const ROUTE_WHY: Record<string, string> = {
   "sticky:switch:unavailable": "Switched because the previous model is unavailable.",
   "sticky:switch:leave_reasoner": "Switched back to the everyday chat model.",
   "sticky:switch:task_start": "Picked a model for this conversation or task.",
+  "sticky:switch:vision":
+    "Switched because this ask has a picture the previous model can't read.",
+  "sticky:switch:complex":
+    "Switched because this ask needs a stronger model for multi-step work.",
   // SwapTrigger codes from the residency lock (card 2) → same route-why text.
   "residency:swap:task_class": "Switched because this ask needs a different kind of model.",
   "residency:swap:failure": "Switched because the previous model failed or timed out.",
   "residency:swap:context": "Switched because this chat outgrew the previous model.",
   "residency:swap:hardware": "Switched because this computer is busy, gaming, or low on memory.",
   "residency:swap:user_pick": "Switched because you picked a model or retried on Frontier.",
+  "residency:swap:vision":
+    "Switched because this ask has a picture the previous model can't read.",
+  "residency:swap:complex":
+    "Switched because this ask needs a stronger model for multi-step work.",
 };
 
 export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.";

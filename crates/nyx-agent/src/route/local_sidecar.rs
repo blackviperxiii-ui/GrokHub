@@ -3596,6 +3596,28 @@ enum PromotedPlan {
     DeferredLater(PathBuf, Option<super::local_swap::StandIn>),
 }
 
+/// Swap-log fields after a deferred / promoted load attempt (AC-13).
+///
+/// `to_model` is written only when the model actually started. A failed start
+/// keeps `to_model` unset and appends `:start_failed` to the evidence so a
+/// successful swap is never claimed for a model that never ran.
+pub(crate) fn swap_log_after_start(
+    started_ok: bool,
+    planned_to: &str,
+    actual_to: Option<&str>,
+    evidence: &str,
+) -> (Option<String>, String) {
+    if started_ok {
+        let to = actual_to
+            .filter(|s| !s.is_empty())
+            .unwrap_or(planned_to)
+            .to_string();
+        (Some(to), evidence.to_string())
+    } else {
+        (None, format!("{evidence}:start_failed"))
+    }
+}
+
 fn promote_later(swap: Plan) -> PromotedPlan {
     match swap {
         Plan::Later {
@@ -3778,15 +3800,20 @@ fn load_for(
         // reload; a request after a quiet spell is a new task and takes it now.
         // A casual/general class or length-only step-up is not armed while a
         // StartLight model is resident — that swap was the logged bug.
-        let swap = match promote_later(swap) {
-            PromotedPlan::Ready(plan) => plan,
+        let was_later = matches!(swap, Plan::Later { .. });
+        let from_before_promote = slot.as_ref().map(|s| routing_model_id(&s.model));
+        let (swap, promoted_later_load) = match promote_later(swap) {
+            PromotedPlan::Ready(plan) => {
+                let promoted = was_later && matches!(plan, Plan::Load { .. });
+                (plan, promoted)
+            }
             PromotedPlan::DeferredLater(model, stand_in) => {
                 if defer_casual_light_step_up(slot.as_ref(), stand_in) {
-                    Plan::Keep
+                    (Plan::Keep, false)
                 } else {
                     *PENDING_STEP_UP.lock().expect("pending step up") =
                         Some((model, stand_in, want_need(want), want_kind(want)));
-                    Plan::Keep
+                    (Plan::Keep, false)
                 }
             }
         };
@@ -3985,6 +4012,36 @@ fn load_for(
                 if let Ok(meta) = std::fs::metadata(&model) {
                     super::switch_cost::note_local_load(meta.len() / (1024 * 1024), ms);
                 }
+                // Later→Load promotion: one swap record after the model actually
+                // started (log_start saw Later and skipped the swap fields).
+                if promoted_later_load {
+                    let to_id = routing_model_id(&side.model);
+                    let pending = super::light_start::pending_swap();
+                    let trigger = pending
+                        .as_ref()
+                        .map(|p| p.trigger.clone())
+                        .unwrap_or_else(|| {
+                            super::sticky::SwapTrigger::TaskClassSustained
+                                .code()
+                                .to_string()
+                        });
+                    let base_evidence = pending
+                        .as_ref()
+                        .map(|p| p.evidence.as_str())
+                        .unwrap_or("later_promoted");
+                    let (to_model, evidence) =
+                        swap_log_after_start(true, &to_id, Some(to_id.as_str()), base_evidence);
+                    super::light_start::log_swap(
+                        &config_dir.join("local"),
+                        unix_ms(),
+                        from_before_promote.as_deref(),
+                        to_model.as_deref(),
+                        &trigger,
+                        &evidence,
+                        pending.as_ref().and_then(|p| p.conversation_hash.as_deref()),
+                        pending.as_ref().map(|p| p.turn_index),
+                    );
+                }
                 super::local_warm::note_loaded();
                 after_kv_load(&side);
                 super::local_bench::spawn_first_load_bench(
@@ -4005,6 +4062,35 @@ fn load_for(
             Err(e) => {
                 local_gov::start_failed(unix_ms());
                 health::log_to(config_dir, health::start_failure(&e), Some(&e), None);
+                // Promoted Later that failed to start: record the failure, never
+                // a successful to_model.
+                if promoted_later_load {
+                    let pending = super::light_start::pending_swap();
+                    let trigger = pending
+                        .as_ref()
+                        .map(|p| p.trigger.clone())
+                        .unwrap_or_else(|| {
+                            super::sticky::SwapTrigger::TaskClassSustained
+                                .code()
+                                .to_string()
+                        });
+                    let base_evidence = pending
+                        .as_ref()
+                        .map(|p| p.evidence.as_str())
+                        .unwrap_or("later_promoted");
+                    let (to_model, evidence) =
+                        swap_log_after_start(false, "", None, base_evidence);
+                    super::light_start::log_swap(
+                        &config_dir.join("local"),
+                        unix_ms(),
+                        from_before_promote.as_deref(),
+                        to_model.as_deref(),
+                        &trigger,
+                        &evidence,
+                        pending.as_ref().and_then(|p| p.conversation_hash.as_deref()),
+                        pending.as_ref().map(|p| p.turn_index),
+                    );
+                }
                 set_last_error(Some(e.clone()));
                 return Err(e);
             }
@@ -5260,6 +5346,11 @@ pub fn tick_scale(config_dir: &Path) {
     } else {
         pending
     };
+    // Quiet Hours: never promote a deferred casual step-up during an idle gap.
+    if quiet_hours() && !after_game {
+        PENDING_STEP_UP.lock().expect("pending step up").take();
+        return;
+    }
     let Some((model, stand_in, need, kind)) = pending.filter(|_| quiet) else {
         return;
     };
@@ -5285,7 +5376,7 @@ pub fn tick_scale(config_dir: &Path) {
         retire(side);
     }
     drop(slot);
-    let to_id = routing_model_id(&model);
+    let planned_to = routing_model_id(&model);
     let (trigger, evidence) = if after_game {
         (
             super::sticky::SwapTrigger::HardwareContention.code(),
@@ -5297,17 +5388,8 @@ pub fn tick_scale(config_dir: &Path) {
             "deferred_step_up",
         )
     };
-    super::light_start::log_swap(
-        &config_dir.join("local"),
-        unix_ms(),
-        from_id.as_deref(),
-        Some(to_id.as_str()),
-        trigger,
-        evidence,
-        None,
-        None,
-    );
     let dir = config_dir.to_path_buf();
+    let log_dir = dir.join("local");
     let generation = WARM_GEN.load(Ordering::SeqCst);
     let why = if after_game {
         "back after the game"
@@ -5316,11 +5398,36 @@ pub fn tick_scale(config_dir: &Path) {
     } else {
         "stepped up for a hard task"
     };
+    let from_owned = from_id;
+    let trigger = trigger.to_string();
+    let evidence = evidence.to_string();
     std::thread::spawn(move || {
         let _warming = warming;
-        if load(&dir, Want::Warm(generation)).is_ok() {
-            health::log_to(&dir, "warm", Some(why), None);
-        }
+        let started = load(&dir, Want::Warm(generation));
+        // Log the model that actually started (or mark a failed start). Never
+        // claim a successful swap to a planned id that never ran.
+        let actual = match &started {
+            Ok(_) => {
+                health::log_to(&dir, "warm", Some(why), None);
+                global_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| routing_model_id(&s.model)))
+            }
+            Err(_) => None,
+        };
+        let (to_model, evidence_line) =
+            swap_log_after_start(started.is_ok(), &planned_to, actual.as_deref(), &evidence);
+        super::light_start::log_swap(
+            &log_dir,
+            unix_ms(),
+            from_owned.as_deref(),
+            to_model.as_deref(),
+            &trigger,
+            &evidence_line,
+            None,
+            None,
+        );
         *WARM_NEED.lock().expect("warm need") = super::local_scale::Need::Normal;
         *WARM_KIND.lock().expect("warm kind") = None;
     });
@@ -5831,6 +5938,10 @@ pub fn tick_quiet_unload() {
         save_kv(&side);
         retire(side);
         health::log("stop", Some("quiet hours"));
+        // A Quiet Hours unload of a stepped-up specialist drops residency
+        // back to the light base model so the next casual turn reloads that
+        // resident — not a different model.
+        super::sticky::quiet_hours_restore_all_bases(unix_ms());
         // Quiet Hours unload: structured record, no destination model.
         super::light_start::log_swap(
             &nyx_core::paths::config_dir().join("local"),

@@ -594,8 +594,9 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
 
 /// True when a residency lock may be broken by a hard override this turn.
 ///
-/// Only RealFailure / ContextOverflow / HardwareContention / UserPick may
-/// break the lock. A request that merely names the already-resident model
+/// RealFailure / ContextOverflow / HardwareContention / UserPick and the
+/// specialist triggers (VisionRequired / ComplexTask) may break the lock.
+/// A request that merely names the already-resident model
 /// (Router::choose → req.model) is not a UserPick. ChatTier alone is not
 /// either.
 fn residency_override(n: &Now<'_>) -> bool {
@@ -634,6 +635,11 @@ fn residency_override(n: &Now<'_>) -> bool {
         }
     }
     false
+}
+
+/// Specialist residency override currently armed for this thread, if any.
+fn specialist_override() -> Option<super::sticky::SwapTrigger> {
+    super::sticky::residency_lock_override().filter(|t| t.is_specialist())
 }
 
 /// The model the next load should run.
@@ -1032,10 +1038,47 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 return p;
             }
         }
+        // ComplexTask residency override: step up to the strongest fitting
+        // installed model by catalog skill + measured speed/fit (no hardcodes).
+        if matches!(
+            specialist_override(),
+            Some(super::sticky::SwapTrigger::ComplexTask)
+        ) {
+            if let Some(p) = best_for(n, home, TaskKind::Reason, resident) {
+                return p;
+            }
+            if let Some(room) = n.scale.room {
+                if local_scale::performance_ready(&room) {
+                    let bigger = n
+                        .on_disk
+                        .iter()
+                        .filter(|(m, p)| {
+                            m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p)
+                        })
+                        .filter(|(m, _)| within_tier(n, m))
+                        .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
+                        .filter(|(m, _)| {
+                            speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
+                        })
+                        .max_by(|(a, _), (b, _)| {
+                            task_score(n, a, TaskKind::Reason)
+                                .cmp(&task_score(n, b, TaskKind::Reason))
+                                .then(b.run_mb.cmp(&a.run_mb))
+                        });
+                    if let Some((_, p)) = bigger {
+                        return (p.clone(), Some(StandIn::Performance));
+                    }
+                }
+            }
+        }
     }
     if auto && n.dynamic {
-        if let Some(p) = start_light(n, home, &smallest) {
-            return (p, Some(StandIn::StartLight));
+        // Specialist overrides never fall through to StartLight (that would
+        // re-pick the resident light model and erase the step-up).
+        if specialist_override().is_none() {
+            if let Some(p) = start_light(n, home, &smallest) {
+                return (p, Some(StandIn::StartLight));
+            }
         }
     }
     if let Some(room) = n.scale.room {
@@ -1315,6 +1358,11 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if n.in_flight > 0 && n.loaded.is_some() {
         return None;
     }
+    // Residency lock blocks vision swaps unless VisionRequired (or another
+    // hard override) is armed for this turn.
+    if n.residency_lock && !residency_override(n) {
+        return None;
+    }
     let sees = |p: &Path| catalog_for(p).is_some_and(|m| seeing.contains(&m.id));
     let load = |model: PathBuf, stand_in: Option<StandIn>| Some(Plan::Load { model, stand_in });
     if n.kept_loaded || n.forced {
@@ -1347,17 +1395,23 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if sees(&target) && free_to_load(&target) && fits(t) {
         return load(target, why);
     }
+    // Best vision-capable installed model by catalog capability + fit + speed
+    // (lighter preferred on a score tie). No hardcoded model ids.
     let (m, p) = n
         .on_disk
         .iter()
         .filter(|(m, p)| {
-            m.run_mb < t.run_mb
-                && seeing.contains(&m.id)
-                && free_to_load(p)
-                && coding_ok_for(m, only_coding)
+            seeing.contains(&m.id) && free_to_load(p) && coding_ok_for(m, only_coding)
         })
         .filter(|(m, _)| fits(m))
-        .max_by_key(|(m, _)| m.run_mb)?;
+        .max_by(|(a, _), (b, _)| {
+            let room = n.scale.room.as_ref();
+            let sa = room.map_or(0, |r| speed(a, r, resident));
+            let sb = room.map_or(0, |r| speed(b, r, resident));
+            sa.cmp(&sb)
+                .then(a.run_mb.cmp(&b.run_mb))
+                .then(b.id.cmp(a.id))
+        })?;
     let home = catalog_for(n.home).map(|h| h.id);
     load(p.clone(), (home != Some(m.id)).then_some(StandIn::Vision))
 }
