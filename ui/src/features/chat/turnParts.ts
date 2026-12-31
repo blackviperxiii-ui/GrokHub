@@ -1,6 +1,7 @@
 import type { TranscriptLine } from "../../api";
 import { savedTraceItems, type TraceItem } from "../trace-tree/trace";
 import { GLUED, STEP_BREAK, type ReplyFold } from "./replyFold";
+import { classifyVisibleReply, isLeakedAssistantText, visibleReplyText } from "./visibleReply";
 
 /** Steps shown before the older ones fold away. */
 export const STEPS_SHOWN = 3;
@@ -72,7 +73,15 @@ const UPDATE_MAX = 600;
 
 /** A short note; a long or laid-out reply is an answer, wherever it came. */
 function isUpdate(text: string): boolean {
-  return text.length <= UPDATE_MAX && !/\n\s*\n|^#{1,6}\s|```/m.test(text);
+  if (isLeakedAssistantText(text)) return true;
+  const visible = visibleReplyText(text);
+  return visible.length <= UPDATE_MAX && !/\n\s*\n|^#{1,6}\s|```/m.test(visible);
+}
+
+function visibleStep(text: string): string {
+  const parts = classifyVisibleReply(text);
+  if (parts.leaked) return parts.answer.trim() || "";
+  return parts.answer.trim() || text.trim();
 }
 
 export type TurnParts = {
@@ -91,7 +100,7 @@ export function turnParts(items: readonly TraceItem[], done: readonly string[], 
   const clock = at && at.startedAt !== undefined ? { startedAt: at.startedAt, endedAt: at.endedAt } : {};
   const trace = dedupeTrace([...items, ...tagged.map((text): TraceItem => ({ kind: "thought", text, ...clock }))]);
   const thoughts = trace.flatMap((item) => (item.kind === "thought" ? [item.text] : []));
-  const clean = (part: string) => withoutEchoes(part, thoughts).trim();
+  const clean = (part: string) => visibleStep(withoutEchoes(part, thoughts)).trim();
   // The last of the parts before an answer with nothing after them is the answer.
   const parts = said.map(clean).filter(Boolean);
   const steps = parts.flatMap(splitGlued);
@@ -105,10 +114,11 @@ export function turnParts(items: readonly TraceItem[], done: readonly string[], 
 
 /** The parts of a streaming reply. */
 export function liveParts(reply: ReplyFold): TurnParts {
+  const raw = reply.raw ?? reply.text;
   const cuts = reply.cuts ?? [];
-  const done = cuts.map((cut, i) => reply.text.slice(i === 0 ? 0 : cuts[i - 1] + STEP_BREAK.length, cut));
+  const done = cuts.map((cut, i) => raw.slice(i === 0 ? 0 : cuts[i - 1] + STEP_BREAK.length, cut));
   const from = cuts.length > 0 ? cuts[cuts.length - 1] + STEP_BREAK.length : 0;
-  const tail = reply.text.slice(from);
+  const tail = raw.slice(from);
   return reply.afterTool ? turnParts(reply.trace, [...done, tail], "") : turnParts(reply.trace, done, tail);
 }
 

@@ -174,7 +174,7 @@ impl Stream {
                     "text_delta" => {
                         self.text_streamed = true;
                         non_empty(str_at(delta, "text"))
-                            .map(AcpEvent::Text)
+                            .map(|t| AcpEvent::Text(nyx_core::visible_reply_text(&t)))
                             .into_iter()
                             .collect()
                     }
@@ -204,7 +204,10 @@ impl Stream {
         for block in blocks(&msg["message"]) {
             match str_at(block, "type") {
                 "text" if main && error.is_none() && !self.text_streamed => {
-                    out.extend(non_empty(str_at(block, "text")).map(AcpEvent::Text));
+                    out.extend(
+                        non_empty(str_at(block, "text"))
+                            .map(|t| AcpEvent::Text(nyx_core::visible_reply_text(&t))),
+                    );
                 }
                 "thinking" if main && !self.thought_streamed => {
                     let model = msg["message"]["model"].as_str();
