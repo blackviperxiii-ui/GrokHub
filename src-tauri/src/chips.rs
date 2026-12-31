@@ -766,8 +766,7 @@ pub(crate) async fn get_custom_chips(app: tauri::AppHandle) -> Result<Vec<Custom
         use tauri::Manager;
         let state = app.state::<crate::ShellState>();
         let mem = nyx_core::load_chip_memory(&state.config_dir);
-        Ok(mem
-            .custom
+        mem.custom
             .into_iter()
             .map(|c| CustomChipDto {
                 id: c.id,
@@ -775,7 +774,7 @@ pub(crate) async fn get_custom_chips(app: tauri::AppHandle) -> Result<Vec<Custom
                 value: c.value,
                 pinned: c.pinned,
             })
-            .collect())
+            .collect()
     })
     .await
 }
@@ -814,7 +813,7 @@ pub(crate) async fn set_custom_chips(
             })
             .collect())
     })
-    .await
+    .await?
 }
 
 /// Undo or "Don't suggest again" on the chip `surface` just hid.
