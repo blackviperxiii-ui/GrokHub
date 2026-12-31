@@ -35,7 +35,7 @@ describe("printNoticeEntry", () => {
       kind: "success",
       text: "voron: bed cooled to 30 °C",
       action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
-      extras: { priority: "high" },
+      extras: { priority: "high", category: "printLab" },
     });
   });
 
