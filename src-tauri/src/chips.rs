@@ -718,15 +718,32 @@ pub fn settle_hidden(
             // An anticipation offer closes in its own store, rating-neutral:
             // it never teaches chip memory or learn::hub.
             if nyx_core::anticipation::is_chip_id(id) {
-                return nyx_core::anticipation::update_store(dir, |store| {
+                let mut dismissed_text = None;
+                let ok = nyx_core::anticipation::update_store(dir, |store| {
+                    let canonical = nyx_core::anticipation::normalize_loop_key(id);
+                    dismissed_text = store
+                        .loops
+                        .iter()
+                        .find(|l| nyx_core::anticipation::normalize_loop_key(&l.key) == canonical)
+                        .map(|l| l.display_text().to_string());
                     nyx_core::anticipation::dismiss_at(store, id, now);
                     Ok(())
                 })
                 .is_ok();
+                drop(_mem_guard);
+                drop(held);
+                let primary = dismissed_text.as_deref().unwrap_or(&chip.label);
+                crate::pulse_digests::record_surface_dismissed(dir, primary, Some(&chip.value), now);
+                return ok;
             }
             mem.ranker.last = held.ranked.clone();
             nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, false, now);
             nyx_core::remember_chip_dismiss(&mut mem, &chip, now, hour);
+            let saved = nyx_core::save_chip_memory(dir, &mem).is_ok();
+            drop(_mem_guard);
+            drop(held);
+            crate::pulse_digests::record_surface_dismissed(dir, &chip.label, Some(&chip.value), now);
+            return saved;
         }
     }
     nyx_core::save_chip_memory(dir, &mem).is_ok()

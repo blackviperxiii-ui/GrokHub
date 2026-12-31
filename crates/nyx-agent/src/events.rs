@@ -802,6 +802,9 @@ impl NativeEngine {
             let _ = crate::session::record_turn_with(
                 &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
             );
+            if !typed.trim().is_empty() {
+                crate::session_title::maybe_spawn_local_upgrade(&session, typed);
+            }
         }
         let _ = crate::session::note_failed_calls(&session, &shown.marks.failed);
         let stop = match out.stop {

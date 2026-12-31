@@ -47,17 +47,35 @@ fn since_touch(g: &Goal) -> impl Iterator<Item = &Nudge> {
     g.nudges.iter().filter(move |n| n.at > g.updated_ms)
 }
 
-fn what(g: &Goal) -> &str {
-    if g.game.name.is_empty() {
-        g.text.as_str()
+fn clean_what(g: &Goal) -> String {
+    if !g.game.name.is_empty() {
+        return g.game.name.trim().to_string();
+    }
+    let concise = crate::text_quality::concise_title(&g.text, 64);
+    if concise.is_empty() {
+        g.text.trim().to_string()
     } else {
-        g.game.name.as_str()
+        concise
     }
 }
 
+fn goal_is_safe(g: &Goal) -> bool {
+    let check = |s: &str| {
+        !crate::text_quality::contains_tier_a(s)
+            && crate::text_quality::classify_sensitivity(s)
+                != crate::text_quality::Sensitivity::PersonalSensitive
+    };
+    check(&g.game.name) && check(&g.text)
+}
+
 fn follow_up(g: &Goal, stop: bool) -> FollowUp {
-    let what = what(g);
+    let what = clean_what(g);
     let has_game = !g.game.name.is_empty();
+    let title = if has_game {
+        goal_title(g)
+    } else {
+        what.clone()
+    };
     let line = if stop {
         format!("I'll stop asking about {what}, just say the word.")
     } else if has_game {
@@ -77,7 +95,7 @@ fn follow_up(g: &Goal, stop: bool) -> FollowUp {
     };
     FollowUp {
         id: g.id.clone(),
-        title: goal_title(g),
+        title,
         line,
         prompt,
         stop,
@@ -98,6 +116,7 @@ pub fn due_follow_ups(o: &Objectives, now: u64) -> Vec<FollowUp> {
         .goals
         .iter()
         .filter(|g| g.state == GoalState::Tracking)
+        .filter(|g| goal_is_safe(g))
         .filter(|g| g.updated_ms + FOLLOW_UP_IDLE_MS <= now)
         .filter(|g| !since_touch(g).any(|n| n.stop))
         .filter(|g| g.nudges.last().is_none_or(|n| n.at + WEEK_MS <= now))
@@ -131,7 +150,7 @@ pub fn followed_up(o: &mut Objectives, id: &str, stop: bool, now: u64) -> bool {
 pub fn shown_follow_up(o: &Objectives, now: u64) -> Option<FollowUp> {
     o.goals
         .iter()
-        .filter(|g| g.state == GoalState::Tracking)
+        .filter(|g| g.state == GoalState::Tracking && goal_is_safe(g))
         .filter_map(|g| {
             let n = g.nudges.last()?;
             (n.at > g.updated_ms && now < n.at + FOLLOW_UP_SHOWN_MS).then_some((n.at, g, n.stop))
@@ -153,7 +172,14 @@ pub fn take_follow_up(o: &mut Objectives, now: u64) -> Option<FollowUp> {
 /// The proactive card for a follow-up: a one-tap question whose tap asks
 /// for help in chat. None for the last line, which is a note, not an offer.
 pub fn follow_up_candidate(f: &FollowUp) -> Option<Candidate> {
-    if f.stop {
+    if f.stop
+        || crate::text_quality::contains_tier_a(&f.title)
+        || crate::text_quality::contains_tier_a(&f.line)
+        || crate::text_quality::classify_sensitivity(&f.title)
+            == crate::text_quality::Sensitivity::PersonalSensitive
+        || crate::text_quality::classify_sensitivity(&f.line)
+            == crate::text_quality::Sensitivity::PersonalSensitive
+    {
         return None;
     }
     let mut c = Candidate::soft(
@@ -361,6 +387,38 @@ mod tests {
         assert_eq!(
             shown_follow_up(&o, last).map(|f| f.line),
             Some("I'll stop asking about Elden Ring, just say the word.".to_string())
+        );
+    }
+
+    #[test]
+    fn non_game_goals_normalize_follow_up_without_mutating_goal_text_and_skip_sensitive() {
+        let mut o = Objectives::default();
+        let raw = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        let id = goal(&mut o, "", raw, NOW);
+        let _sens_id = goal(&mut o, "", "Prep for my therapy appointment tomorrow", NOW);
+        let _tier_a_id = goal(&mut o, "", "Rotate key sk-abcdefghijklmnopqrstuv", NOW);
+
+        let due = due_follow_ups(&o, NOW + 3 * DAY_MS);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, id);
+        assert_eq!(due[0].title, "Why my K2 Plus first layer fused");
+        assert_eq!(
+            due[0].line,
+            "Want to pick a night to work on Why my K2 Plus first layer fused?"
+        );
+        // Stored user goal text is never mutated.
+        assert_eq!(o.goals[0].text, raw);
+
+        // Sensitive follow_up_candidate is also refused directly.
+        assert_eq!(
+            follow_up_candidate(&FollowUp {
+                id: "x".into(),
+                title: "Therapy appointment".into(),
+                line: "Want to pick a night to work on therapy?".into(),
+                prompt: "Help me prep for therapy".into(),
+                stop: false,
+            }),
+            None
         );
     }
 }

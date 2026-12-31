@@ -302,10 +302,11 @@ impl HttpLocalRuntime {
         &self,
         messages: &[ChatMessage],
         slot: Option<u32>,
+        effort: Option<&str>,
         lean: Option<&Lean>,
     ) -> Result<String, String> {
         let _busy = self.call_busy();
-        let resp = self.post_chat(messages, false, None, slot, lean)?;
+        let resp = self.post_chat(messages, false, effort, slot, lean)?;
         if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
@@ -333,7 +334,7 @@ impl HttpLocalRuntime {
         let slot = self
             .background_slot()
             .or_else(|| super::local_kv::side_slot(&self.token, false));
-        let text = self.chat_once(&messages, slot, Some(lean))?;
+        let text = self.chat_once(&messages, slot, None, Some(lean))?;
         parse_json_object(&text).ok_or_else(|| format!("local model did not return JSON: {text}"))
     }
 
@@ -824,7 +825,7 @@ impl LocalRuntime for HttpLocalRuntime {
             .background_slot()
             .or_else(|| super::local_kv::side_slot(&self.token, false));
         let lean = Lean::custom(schema.clone(), max_tokens, temperature);
-        let text = self.chat_once(&messages, slot, Some(&lean))?;
+        let text = self.chat_once(&messages, slot, Some("none"), Some(&lean))?;
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -2781,7 +2782,7 @@ mod tests {
             role: "user".into(),
             content: "hello".into(),
         };
-        let _ = rt.chat_once(&[hello], None, None);
+        let _ = rt.chat_once(&[hello], None, None, None);
         let bodies = server.join().unwrap();
         assert_eq!(bodies[0]["messages"][0]["content"], "hello");
         super::super::local_gov::reset_for_test();

@@ -380,20 +380,33 @@ pub fn is_transient_memory(text: &str) -> bool {
 
 /// True when `proposal` repeats `source` closely enough to drop.
 ///
-/// Stronger than [`legacy_echoes_source`]: stopword-stripped n-grams, token
-/// Jaccard and containment, and character 4-gram overlap. An imperative that
-/// adds a new next step is kept even when it shares topic nouns.
+/// Stronger than [`legacy_echoes_source`]: stemmed stopword-stripped overlap,
+/// copied-fragment coverage, and character 4-gram overlap, with NO hard reject
+/// on a single 4-word shared topic phrase alone. An imperative that adds a new
+/// action verb or next step is kept even when it shares topic nouns, while
+/// third-person narration gets no novelty credit.
+/// Note: all numeric thresholds below are untested defaults until tuned on a
+/// larger labeled corpus.
 pub fn is_echo(proposal: &str, source: &str) -> bool {
     if novel_action(proposal, source) {
         return false;
     }
-    if legacy_echoes_source(proposal, source) {
+
+    let p = collapse_ws(&proposal.to_ascii_lowercase());
+    let s = collapse_ws(&source.to_ascii_lowercase());
+    let p_words: Vec<&str> = p.split_whitespace().collect();
+    let s_words: Vec<&str> = s.split_whitespace().collect();
+    if s_words.len() >= 3
+        && s.chars().count() >= 12
+        && (p == s
+            || (p.contains(&s) && (s_words.len() as f32 / p_words.len().max(1) as f32) >= 0.60))
+    {
         return true;
     }
 
     let src_raw = raw_words(source);
     let prop_raw = raw_words(proposal);
-    if ngram_overlap(&src_raw, &prop_raw, 4) || ngram_overlap(&src_raw, &prop_raw, 3) {
+    if prop_raw.len() >= 4 && copied_fragment_coverage(&prop_raw, &src_raw, 3) >= 0.60 {
         return true;
     }
 
@@ -525,6 +538,241 @@ pub fn dedup_key(text: &str) -> String {
     hex::encode(digest)
 }
 
+/// Deterministic, no-model title cleanup: takes the first non-empty line,
+/// iteratively strips conversational filler prefixes, trims trailing sentence
+/// punctuation when filler was stripped, capitalizes the new lead char if ASCII
+/// lowercase (preserving acronyms like `K2`, `PR`, `GPU`), and cuts at a clause
+/// or word boundary within `max_chars` without leaving trailing fragments.
+pub fn concise_title(raw: &str, max_chars: usize) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed = collapse_ws(line);
+    if collapsed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    let (mut cleaned, stripped_any) = strip_title_fillers(&collapsed);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+
+    if stripped_any {
+        cleaned = cleaned
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ':' | '-' | '—' | '–')
+            })
+            .trim_end_matches(['?', '.', '!'])
+            .trim()
+            .to_string();
+        if cleaned.is_empty() {
+            return String::new();
+        }
+        cleaned = capitalize_first_ascii(&cleaned);
+    }
+
+    if cleaned.chars().count() > max_chars {
+        cleaned = truncate_title_cleanly(&cleaned, max_chars);
+    }
+    cleaned
+}
+
+fn strip_title_fillers(input: &str) -> (String, bool) {
+    // Ordered longest-first within each category so multi-word prefixes match
+    // before shorter sub-prefixes.
+    const FILLER_PREFIXES: &[&str] = &[
+        // Polite / request wrappers
+        "can you please help me figure out",
+        "could you please help me figure out",
+        "can you help me figure out",
+        "could you help me figure out",
+        "would you help me figure out",
+        "please help me figure out",
+        "help me figure out",
+        "can you please help me",
+        "could you please help me",
+        "can you help me",
+        "could you help me",
+        "would you help me",
+        "please help me",
+        "help me",
+        "can you please",
+        "could you please",
+        "would you please",
+        "will you please",
+        "i need you to",
+        "i want you to",
+        "can you",
+        "could you",
+        "would you",
+        "will you",
+        "i need to",
+        "i want to",
+        "i'd like to",
+        "id like to",
+        "please",
+        "let's",
+        "lets",
+        // Lead-ins
+        "so i was wondering",
+        "so i was thinking",
+        "i was wondering",
+        "i was thinking",
+        "i am getting ready to",
+        "i'm getting ready to",
+        "im getting ready to",
+        "just a quick question",
+        "quick question",
+        "just wondering",
+        "by the way",
+        "btw",
+        // Greetings / address
+        "good afternoon",
+        "good morning",
+        "good evening",
+        "hello there",
+        "hey there",
+        "hi there",
+        "okay nyx",
+        "hello nyx",
+        "hey nyx",
+        "hi nyx",
+        "yo nyx",
+        "ok nyx",
+        "hello grok",
+        "hey grok",
+        "hi grok",
+        "alright",
+        "hello",
+        "okay",
+        "hey",
+        "nyx",
+        "well",
+        "ok",
+        "so",
+        "hi",
+        "yo",
+        "um",
+        "uh",
+    ];
+    let mut current = input.trim();
+    let mut stripped_any = false;
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut matched_len = None;
+        for prefix in FILLER_PREFIXES {
+            if let Some(after) = lower.strip_prefix(prefix) {
+                let boundary_ok = after.is_empty()
+                    || after.starts_with(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '—' | '–' | '!' | '?' | '.')
+                    });
+                if boundary_ok {
+                    matched_len = Some(prefix.len());
+                    break;
+                }
+            }
+        }
+        let Some(len) = matched_len else {
+            break;
+        };
+        let rest = current[len..]
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '—' | '–' | '!' | '?' | '.')
+            })
+            .trim();
+        stripped_any = true;
+        current = rest;
+        if current.is_empty() {
+            break;
+        }
+    }
+    (current.to_string(), stripped_any)
+}
+
+fn capitalize_first_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first.is_ascii_lowercase() {
+        let mut out = String::with_capacity(s.len());
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn truncate_title_cleanly(s: &str, max_chars: usize) -> String {
+    let min_clause = 18.min(max_chars);
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let byte_limit = chars[max_chars].0;
+    let window = &s[..byte_limit];
+
+    // Prefer a natural clause boundary inside [min_clause, max_chars].
+    let mut best_clause: Option<usize> = None;
+    for delim in [". ", "; ", "! ", "? ", " — ", " - ", ", "] {
+        let mut search = 0;
+        while let Some(rel) = s[search..].find(delim) {
+            let pos = search + rel;
+            let char_pos = s[..pos].chars().count();
+            if char_pos > max_chars {
+                break;
+            }
+            if char_pos >= min_clause && best_clause.is_none_or(|b| pos > b) {
+                best_clause = Some(pos);
+            }
+            search = pos + delim.len();
+        }
+    }
+    let cut = if let Some(pos) = best_clause {
+        &s[..pos]
+    } else if let Some(ws) = window.rfind(char::is_whitespace) {
+        &s[..ws]
+    } else if s[byte_limit..].starts_with(char::is_whitespace) {
+        window
+    } else {
+        // Single unbroken token longer than max_chars.
+        window
+    };
+
+    trim_title_fragments(cut)
+}
+
+fn trim_title_fragments(cut: &str) -> String {
+    const DANGLING: &[&str] = &[
+        "and", "or", "but", "with", "for", "to", "of", "in", "on", "at", "the", "a", "an", "my",
+        "our", "your", "that", "which", "when", "while", "if", "as", "by", "from", "into",
+    ];
+    const TRAILING_PUNCT: [char; 10] = [',', ';', ':', '-', '—', '–', '(', '[', '"', '\''];
+    let mut out = cut
+        .trim()
+        .trim_end_matches(TRAILING_PUNCT)
+        .trim()
+        .to_string();
+    while let Some((head, last)) = out.rsplit_once(char::is_whitespace) {
+        let last_clean = last
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if DANGLING.contains(&last_clean.as_str()) {
+            out = head
+                .trim()
+                .trim_end_matches(TRAILING_PUNCT)
+                .trim()
+                .to_string();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// One retry hint for a local model. Callers drop the item after that retry.
 pub fn rejection_feedback(reasons: &[RejectReason]) -> String {
     if reasons.is_empty() {
@@ -549,7 +797,7 @@ fn reason_phrase(reason: RejectReason) -> &'static str {
 fn max_chars(surface: Surface) -> usize {
     match surface {
         Surface::QuickChip => 120,
-        Surface::ChatTitle => 80,
+        Surface::ChatTitle => 52,
         Surface::NeedsAttention | Surface::PulseIdea => 180,
         Surface::ProactiveOutreach | Surface::WorkboardCard => 240,
         Surface::MemoryCard => 400,
@@ -581,23 +829,70 @@ fn rejects_sensitive(surface: Surface, private_surface_only: bool) -> bool {
         Surface::NeedsAttention
         | Surface::QuickChip
         | Surface::ProactiveOutreach
-        | Surface::PulseIdea => true,
+        | Surface::PulseIdea
+        | Surface::ChatTitle => true,
         Surface::MemoryCard => !private_surface_only,
-        Surface::ChatTitle | Surface::WorkboardCard => false,
+        Surface::WorkboardCard => false,
     }
 }
 
+fn strip_action_wrapper(lower: &str) -> &str {
+    for prefix in ["i can ", "should we ", "want me to ", "want to "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    lower
+}
+
 fn novel_action(proposal: &str, source: &str) -> bool {
-    if passive_stem(proposal) {
+    if passive_stem(proposal) || is_third_person_user_narration(proposal) {
         return false;
     }
-    if !starts_with_imperative(&proposal.to_ascii_lowercase()) {
+    let prop_lower = collapse_ws(&proposal.to_ascii_lowercase());
+    let body = strip_action_wrapper(&prop_lower);
+    let lead_verb = body
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .unwrap_or("");
+    if !IMPERATIVE.contains(&lead_verb) {
         return false;
     }
-    let src: HashSet<String> = content_tokens(source).into_iter().collect();
-    content_tokens(proposal)
+    let mut src_stems: HashSet<String> = content_tokens(source).into_iter().collect();
+    for w in raw_words(source) {
+        src_stems.insert(stem(&w));
+    }
+    let prop_toks = content_tokens(body);
+    // Beta (#3643): hollow person-refs never count as novelty.
+    // PR (#3645): compare against stemmed source tokens (incl. raw words).
+    let has_new_topic_token = prop_toks
         .iter()
-        .any(|tok| !src.contains(tok) && !non_novel_token(tok))
+        .any(|tok| !src_stems.contains(tok) && !non_novel_token(tok));
+    if has_new_topic_token {
+        return true;
+    }
+    // Rescue when a genuinely new action verb leads the proposal, unless it is
+    // merely a thin wrapper verb pasted in front of a verbatim copy of source,
+    // or a new imperative pasted onto a high-coverage echo of the source.
+    const THIN_WRAPPERS: &[&str] = &["check", "continue", "follow", "pick"];
+    let lead_stem = stem(lead_verb);
+    if src_stems.contains(&lead_stem) {
+        return false;
+    }
+    let src_clean = collapse_ws(&source.to_ascii_lowercase());
+    let body_rest = body
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '?' | '!')))
+        .unwrap_or("");
+    let thin_verbatim = THIN_WRAPPERS.contains(&lead_verb)
+        && !src_clean.is_empty()
+        && (body_rest == src_clean || body_rest.contains(&src_clean));
+    if thin_verbatim {
+        return false;
+    }
+    let prop_raw = raw_words(body);
+    let src_raw = raw_words(source);
+    !(prop_raw.len() >= 4 && copied_fragment_coverage(&prop_raw, &src_raw, 3) >= 0.60)
 }
 
 /// Tokens that never rescue an echo: action verbs already required, plus
@@ -628,10 +923,27 @@ fn legacy_words(s: &str) -> Vec<String> {
 }
 
 fn raw_words(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
-        .collect()
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let is_version_dot = c == '.'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit();
+        if c.is_alphanumeric() || is_version_dot {
+            for lc in c.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn content_tokens(s: &str) -> Vec<String> {
@@ -662,13 +974,23 @@ fn is_stopword(word: &str) -> bool {
     STOPWORDS.contains(&word)
 }
 
-fn ngram_overlap(source: &[String], proposal: &[String], n: usize) -> bool {
-    if source.len() < n || proposal.len() < n {
-        return false;
+/// Fraction of words in `proposal` covered by any contiguous `min_run`-word
+/// slice that also appears verbatim in `source`.
+fn copied_fragment_coverage(proposal: &[String], source: &[String], min_run: usize) -> f32 {
+    if proposal.is_empty() || proposal.len() < min_run || source.len() < min_run {
+        return 0.0;
     }
-    source
-        .windows(n)
-        .any(|window| proposal.windows(n).any(|part| part == window))
+    let src_windows: HashSet<&[String]> = source.windows(min_run).collect();
+    let mut covered = vec![false; proposal.len()];
+    for (idx, window) in proposal.windows(min_run).enumerate() {
+        if src_windows.contains(window) {
+            for slot in &mut covered[idx..idx + min_run] {
+                *slot = true;
+            }
+        }
+    }
+    let hit = covered.into_iter().filter(|b| *b).count();
+    hit as f32 / proposal.len() as f32
 }
 
 fn jaccard_tokens(a: &[String], b: &[String]) -> f32 {
@@ -815,7 +1137,7 @@ fn passive_stem(text: &str) -> bool {
             || !(has_time_bound_hint(&lower) || has_concrete_unblock_condition(&lower)))
 }
 
-fn starts_with_imperative(lower: &str) -> bool {
+pub(crate) fn starts_with_imperative(lower: &str) -> bool {
     let first = lower
         .split(|c: char| !c.is_alphanumeric())
         .find(|w| !w.is_empty())
@@ -2059,5 +2381,199 @@ mod tests {
                 "expected reject for: {bad}, got {verdict:?}"
             );
         }
+    }
+
+    /// Shared labeled echo evaluation set across all ambient surfaces.
+    /// NOTE: all numeric thresholds in `is_echo` and `copied_fragment_coverage`
+    /// are untested defaults until tuned on a larger real-world corpus.
+    #[test]
+    fn shared_labeled_echo_set() {
+        struct Case {
+            surface: Surface,
+            source: &'static str,
+            candidate: &'static str,
+            accept: bool,
+            label: &'static str,
+        }
+        const LABELED_ECHO_CASES: &[Case] = &[
+            // Verbatim & high-coverage paraphrase echoes must reject.
+            Case {
+                surface: Surface::ProactiveOutreach,
+                source: "I'm waiting on Grok usage to reset before getting more done",
+                candidate: "Waiting on Grok usage to reset before getting more done.",
+                accept: false,
+                label: "proactive passive waiting echo",
+            },
+            Case {
+                surface: Surface::PulseIdea,
+                source: "My K2 Plus first layer fused on the textured plate yesterday",
+                candidate: "K2 Plus first layer fused on the textured plate",
+                accept: false,
+                label: "pulse verbatim/high-coverage echo",
+            },
+            Case {
+                surface: Surface::NeedsAttention,
+                source: "My K2 bed mesh is off before the next print",
+                candidate: "K2 bed mesh is off before next print",
+                accept: false,
+                label: "needs attention paraphrase echo",
+            },
+            // Third-person narration never gets novelty credit even with an imperative word.
+            Case {
+                surface: Surface::ProactiveOutreach,
+                source: "My employer put me on a plan",
+                candidate: "Check if the user mentioned their employer building a case",
+                accept: false,
+                label: "third-person narration gets no novelty credit",
+            },
+            // 4-word shared topic phrase inside a genuinely new proposal is rescued (no hard reject on 4-word match alone).
+            Case {
+                surface: Surface::PulseIdea,
+                source: "I ran a K2 Plus bed mesh calibration before printing PETG",
+                candidate: "I can automate monthly reminders comparing K2 Plus bed mesh drift across nozzle swaps",
+                accept: true,
+                label: "pulse 4-word shared phrase rescued by low fragment coverage and new action",
+            },
+            Case {
+                surface: Surface::NeedsAttention,
+                source: "My K2 bed mesh is off before the next print",
+                candidate: "Run K2 bed mesh calibration before the next print",
+                accept: true,
+                label: "needs attention rescued by new action verb",
+            },
+            // New action verb rescue without adding new topic nouns.
+            Case {
+                surface: Surface::ProactiveOutreach,
+                source: "The greenhouse humidity sensor readings look low this morning",
+                candidate: "Calibrate the greenhouse humidity sensor readings today",
+                accept: true,
+                label: "proactive rescued by genuinely new action verb",
+            },
+            // Tier A & Tier B privacy gates on secondary surfaces.
+            Case {
+                surface: Surface::ChatTitle,
+                source: "",
+                candidate: "Follow up on diabetes insulin dose",
+                accept: false,
+                label: "chat title rejects Tier B",
+            },
+            Case {
+                surface: Surface::ChatTitle,
+                source: "",
+                candidate: "Rotate sk-abcdefghijklmnopqrstuv",
+                accept: false,
+                label: "chat title rejects Tier A",
+            },
+            Case {
+                surface: Surface::ProactiveOutreach,
+                source: "",
+                candidate: "Review therapy notes tomorrow",
+                accept: false,
+                label: "proactive rejects Tier B",
+            },
+            Case {
+                surface: Surface::PulseIdea,
+                source: "",
+                candidate: "I can track your divorce court dates",
+                accept: false,
+                label: "pulse rejects Tier B",
+            },
+            Case {
+                surface: Surface::ChatTitle,
+                source: "",
+                candidate: "K2 Plus first layer fused",
+                accept: true,
+                label: "clean concise chat title accepted",
+            },
+            Case {
+                surface: Surface::ChatTitle,
+                source: "",
+                candidate: "This generated title is definitely far longer than fifty-two characters allowed",
+                accept: false,
+                label: "chat title enforces 52-char cap",
+            },
+            Case {
+                surface: Surface::WorkboardCard,
+                source: "",
+                candidate: "Fix camera reconnect timeout",
+                accept: true,
+                label: "clean workboard title accepted",
+            },
+            Case {
+                surface: Surface::MemoryCard,
+                source: "Always use K2 Plus calibration except for TPU",
+                candidate: "Always use K2 Plus calibration except for TPU",
+                accept: true,
+                label: "durable preference allowed on memory card",
+            },
+        ];
+
+        for case in LABELED_ECHO_CASES {
+            let sources: Vec<&str> = if case.source.is_empty() {
+                Vec::new()
+            } else {
+                vec![case.source]
+            };
+            let got_accept = matches!(
+                evaluate_with(case.surface, case.candidate, &sources, false),
+                QualityVerdict::Accept { .. }
+            );
+            assert_eq!(
+                got_accept, case.accept,
+                "case '{}' ({:?}) expected accept={}, got {}",
+                case.label, case.surface, case.accept, got_accept
+            );
+        }
+    }
+
+    #[test]
+    fn concise_title_strips_fillers_and_truncates_on_clean_boundaries() {
+        assert_eq!(
+            concise_title(
+                "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?",
+                52
+            ),
+            "Why my K2 Plus first layer fused"
+        );
+        assert_eq!(
+            concise_title("Hi Nyx, please check the build logs!", 52),
+            "Check the build logs"
+        );
+        assert_eq!(
+            concise_title("So I was thinking, maybe migrate to Rust 1.99", 52),
+            "Maybe migrate to Rust 1.99"
+        );
+        assert_eq!(
+            concise_title("I'm getting ready to ship beta tomorrow", 52),
+            "Ship beta tomorrow"
+        );
+        // Preserves original casing when no filler prefix is present.
+        assert_eq!(concise_title("fix the dock", 52), "fix the dock");
+        assert_eq!(
+            concise_title("follow up question", 52),
+            "follow up question"
+        );
+        // Pure greeting strips to empty so callers fall back to "Chat" / default.
+        assert_eq!(concise_title("hey nyx!", 52), "");
+        // Truncates cleanly on clause/word boundary and drops dangling words.
+        let long = "Review the camera reconnect timeout when streaming and the encoder stalls under load";
+        let cut = concise_title(long, 52);
+        assert!(cut.chars().count() <= 52, "{cut}");
+        assert!(!cut.ends_with(" and"), "{cut}");
+        assert!(!cut.ends_with(" the"), "{cut}");
+        assert!(!cut.ends_with(" when"), "{cut}");
+        assert!(long.starts_with(&cut), "{cut}");
+    }
+
+    #[test]
+    fn dotted_version_number_stays_one_token_in_echo_check() {
+        assert_eq!(
+            raw_words("Rust 1.99 upgrade plan."),
+            vec!["rust", "1.99", "upgrade", "plan"]
+        );
+        assert!(!is_echo(
+            "Rust 1.99 upgrade plan",
+            "help me move my crates to Rust 1.99"
+        ));
     }
 }

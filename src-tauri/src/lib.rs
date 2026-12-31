@@ -2857,7 +2857,10 @@ fn chip_row(
                 }
             }
         }
-        nyx_core::anticipation::chips_excluding(
+        let dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(
+            &dir.join(nyx_core::surface_dedup::FILE_NAME),
+        );
+        let mut found = nyx_core::anticipation::chips_excluding(
             &store,
             nyx_core::anticipation::Gate {
                 quiet,
@@ -2867,7 +2870,12 @@ fn chip_row(
             local.hour,
             local.now_ms,
             &excluded,
-        )
+        );
+        found.retain(|chip| {
+            !dedup.is_dismissed(&chip.label, local.now_ms)
+                && !dedup.is_dismissed(&chip.value, local.now_ms)
+        });
+        found
     } else {
         Vec::new()
     };

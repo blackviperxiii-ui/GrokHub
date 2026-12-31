@@ -636,7 +636,33 @@ pub(crate) fn run_ideas_with_steam(
     with_ideas_state(config_dir, |s| s.last_run_ms = now_ms)?;
     let reply = ask(client, model, &messages)?;
     with_ideas_state(config_dir, |s| s.more_like.clear())?;
-    let written = pi::parse_ideas(&reply, &existing, &ideas.turned_down);
+    let dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(
+        &config_dir.join(nyx_core::surface_dedup::FILE_NAME),
+    );
+    let home_titles: Vec<String> = crate::home_center::read_snapshot(config_dir)
+        .map(|snap| {
+            snap.payload
+                .needs_attention
+                .items
+                .into_iter()
+                .map(|i| i.title)
+                .filter(|t| !t.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let written: Vec<pi::MuseIdea> =
+        pi::parse_ideas_with_sources(&reply, &existing, &ideas.turned_down, &chats)
+            .into_iter()
+            .filter(|idea| {
+                !dedup.is_blocked_for(
+                    nyx_core::surface_dedup::SURFACE_PULSE_IDEA,
+                    &idea.title,
+                    now_ms,
+                ) && !home_titles
+                    .iter()
+                    .any(|t| nyx_core::surface_dedup::matches_text(t, &idea.title))
+            })
+            .collect();
     crate::pulse::add_ideas(config_dir, &written, now_ms)
 }
 

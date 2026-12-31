@@ -1326,23 +1326,44 @@ pub fn conversation_candidates_excluding(
         .iter()
         .filter(|l| is_loop_visible(store, l, now_ms))
         .filter(|l| {
-            let dk = text_quality::dedup_key(l.display_text());
+            let text = l.display_text();
+            let time_sensitive = l.time_bound
+                || text_quality::has_time_bound_hint(text)
+                || l.why_now
+                    .as_deref()
+                    .is_some_and(text_quality::has_time_bound_hint);
+            if !time_sensitive {
+                return false;
+            }
+            if !matches!(
+                text_quality::evaluate(text_quality::Surface::ProactiveOutreach, text),
+                QualityVerdict::Accept { .. }
+            ) {
+                return false;
+            }
+            let dk = text_quality::dedup_key(text);
             !excluded_dedup_keys.contains(&dk) && seen_topics.insert(dk)
         })
         .map(|l| {
             let summary = crate::proactive::outreach::line(l.display_text(), 240);
+            let topic = {
+                let t = text_quality::concise_title(&summary, 60);
+                if t.is_empty() {
+                    summary.clone()
+                } else {
+                    t
+                }
+            };
             let mut c = Candidate::soft(
                 CandidateSource::Anticipation,
-                &format!("continue with {summary}"),
                 &summary,
+                &topic,
                 0.8,
                 0.9,
                 "We left this unfinished.",
             );
-            c.ask = Some(format!(
-                "Want to pick this back up: {}?",
-                summary.trim_end_matches(['.', '?'])
-            ));
+            c.due_at = Some(l.extended_window_start_ms.unwrap_or(l.opened_ms));
+            c.ask = None;
             c
         })
         .collect();
@@ -1352,29 +1373,44 @@ pub fn conversation_candidates_excluding(
             sanitize_key(&pair.trigger),
             sanitize_key(&pair.next_step)
         );
+        let time_sensitive = text_quality::has_time_bound_hint(&pair.next_step)
+            || text_quality::has_time_bound_hint(&pair.trigger);
         if pair.count < ROUTINE_MIN
             || pair.confidence < 0.7
+            || !time_sensitive
             || store.dismissed.contains(&key)
             || store
                 .growth_rejected
                 .contains(&workflow_growth_key(&pair.trigger, &pair.next_step))
             || crate::redact::redact_secrets(&pair.next_step) != pair.next_step
+            || text_quality::contains_tier_a(&pair.trigger)
+            || text_quality::classify_sensitivity(&pair.trigger)
+                == text_quality::Sensitivity::PersonalSensitive
+            || !matches!(
+                text_quality::evaluate(text_quality::Surface::ProactiveOutreach, &pair.next_step),
+                QualityVerdict::Accept { .. }
+            )
         {
             continue;
         }
         let next = crate::proactive::outreach::line(&pair.next_step, 120);
+        let topic = {
+            let t = text_quality::concise_title(&next, 60);
+            if t.is_empty() {
+                next.clone()
+            } else {
+                t
+            }
+        };
         let mut c = Candidate::soft(
             CandidateSource::Anticipation,
             &next,
-            &next,
+            &topic,
             0.7,
             f64::from(pair.confidence),
             "You repeat this workflow in chat.",
         );
-        c.ask = Some(format!(
-            "Want to continue with {}?",
-            next.trim_end_matches(['.', '?'])
-        ));
+        c.ask = None;
         out.push(c);
     }
     out
@@ -2076,6 +2112,79 @@ mod tests {
         assert_eq!(store.loops[0].key, "good-with-secret-why");
         assert!(store.loops[0].why_now.is_none());
         assert_eq!(store.loops[0].target_artifact.as_deref(), Some("PR #3555"));
+    }
+
+    #[test]
+    fn conversation_candidates_skip_sensitive_passive_snoozed_and_non_time_sensitive_loops() {
+        let t0 = 1_800_000_000_000u64;
+        let mut store = OpenLoopsStore::default();
+        store.loops.push(OpenLoop {
+            key: "sens".into(),
+            summary: "Follow up on feeling overwhelmed after therapy".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + EXTENDED_EXPIRE_MS,
+            time_bound: true,
+            ..Default::default()
+        });
+        store.loops.push(OpenLoop {
+            key: "third-person".into(),
+            summary: "Job hunting while employer builds a case to fire them".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + EXTENDED_EXPIRE_MS,
+            time_bound: true,
+            ..Default::default()
+        });
+        store.loops.push(OpenLoop {
+            key: "passive".into(),
+            summary: "Waiting on Grok usage to reset before getting more done.".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + EXTENDED_EXPIRE_MS,
+            time_bound: true,
+            ..Default::default()
+        });
+        store.loops.push(OpenLoop {
+            key: "snoozed".into(),
+            summary: "Review PR #3555 camera reconnect fixes".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + EXTENDED_EXPIRE_MS,
+            time_bound: true,
+            snoozed_until_ms: Some(t0 + 10_000),
+            ..Default::default()
+        });
+        store.loops.push(OpenLoop {
+            key: "not-time-sensitive".into(),
+            summary: "Plan the garden layout".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + UNCONFIRMED_EXPIRE_MS,
+            time_bound: false,
+            ..Default::default()
+        });
+        store.loops.push(OpenLoop {
+            key: "good".into(),
+            summary: "Review PR #3555 camera reconnect fixes before Friday".into(),
+            status: LoopStatus::Open,
+            opened_ms: t0,
+            expires_ms: t0 + EXTENDED_EXPIRE_MS,
+            time_bound: true,
+            ..Default::default()
+        });
+
+        let cands = conversation_candidates(&store, t0 + 1_000);
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(
+            cands[0].action,
+            "Review PR #3555 camera reconnect fixes before Friday"
+        );
+        assert!(cands[0].ask.is_none());
+        assert_eq!(
+            crate::proactive::outreach::opener(&cands[0]),
+            "Should we review PR #3555 camera reconnect fixes before Friday?"
+        );
     }
 
     #[test]
