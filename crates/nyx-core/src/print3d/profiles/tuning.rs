@@ -193,6 +193,8 @@ impl ResolvedProfiles {
             filament.insert("enable_pressure_advance".into(), json!(["1"]));
             filament.insert("pressure_advance".into(), json!([advance.to_string()]));
             // Adaptive pressure advance would override the measured number.
+            // Orca keeps this key; Creality Print 8.0 does not — sanitize strips
+            // it for Creality so the override is not a silent drop at the CLI.
             filament.insert("adaptive_pressure_advance".into(), json!(["0"]));
             filament.insert("filament_notes".into(), json!([MANUAL_PA_NOTE]));
         }

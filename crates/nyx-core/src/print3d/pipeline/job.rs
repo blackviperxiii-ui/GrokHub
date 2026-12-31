@@ -816,6 +816,9 @@ fn project_settings(
             | "enable_pressure_advance"
             | "adaptive_pressure_advance"
             | "filament_max_volumetric_speed" => json!("0"),
+            // Creality Print 8 uses default_flush_multiplier; keep a sane fill
+            // when a multi-slot project copies the key across filaments.
+            "default_flush_multiplier" | "flush_multiplier" => json!("1"),
             "filament_notes" => json!(""),
             "filament_flow_ratio" => json!("1"),
             "filament_shrink" | "filament_shrinkage_compensation_z" => json!("100%"),

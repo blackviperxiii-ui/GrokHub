@@ -836,6 +836,28 @@ fn a_creality_print_8_folder_shows_the_real_build_not_7_3() {
 }
 
 #[test]
+fn finds_creality_print_8_under_program_files_creality() {
+    let t = Tmp::new("creality-8-program-files");
+    let host = Host {
+        os: Os::Windows,
+        arm: false,
+        home: Some(t.0.join("home")),
+        path: vec![],
+        roots: vec![t.0.join("Program Files")],
+        flatpak: vec![],
+        tools: None,
+    };
+    let exe = t.file("Program Files/Creality/Creality Print 8.0/CrealityPrint.exe");
+    fs::write(&exe, b"\0Creality_Print V8.0.0.7738\0\0No CLI command was specified\0").unwrap();
+    assert_eq!(detect(engine(CrealityPrint), &host), Some(exe.clone()));
+    assert_eq!(build::refusal(CrealityPrint, &exe), None);
+    assert_eq!(
+        build::creality_version(&exe).as_deref(),
+        Some("8.0.0.7738")
+    );
+}
+
+#[test]
 fn creality_print_is_judged_by_its_files() {
     let t = Tmp::new("creality-files");
     let (config, host) = (t.config(), t.host(Os::Windows));

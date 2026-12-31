@@ -70,12 +70,40 @@ Intel in one DMG); there are no separate arm64/x86_64 8.0 DMGs. No fallback to
 
 ## Profiles / project format
 
-- Job Application metadata Print Lab writes stays `Creality_Print V7.0.0.0`
-  (older Application names still make Creality Print recenter plates).
-- Process/filament keys Print Lab already maps for ≥7.3.3 (for example list
-  `bridge_speed`) remain valid for 8.0. New 8.0 UI features (prime-tower-free
-  multicolor, CMYW one-click mix, AI slicing agent, GPU paint) are not wired
-  here.
+- Job Application metadata is `Creality_Print V8.0.0.0` on Creality Print 8.x
+  (8.0 rejects `V7.0.0.0` as an unsupported 3MF version) and stays
+  `Creality_Print V7.0.0.0` on 7.3.x so plates are not recentered. Dashed
+  Application names still recenter.
+- Bundled Print Lab presets stay the OrcaSlicer v2.5.4 Creality vendor pack
+  (`profiles.json.gz`); Creality Print 8.0 CLI accepts those keys for K2 Plus /
+  CFS. Override keys are checked against the 8.0 Creality vendor key list in
+  `creality_print_8_vendor_keys.json` so nothing is written that 8.0 drops.
+  Sanitize renames `flush_multiplier` → `default_flush_multiplier` and strips
+  `adaptive_pressure_advance` / `internal_bridge_fan_speed` for Creality.
+
+### Key mapping (Print Lab → Creality Print 8.0)
+
+| Print Lab / Orca key | Creality Print 8.0 | Notes |
+| --- | --- | --- |
+| `flush_multiplier` | `default_flush_multiplier` | Renamed in 8.0 vendor machines |
+| `bridge_speed` | `bridge_speed` (list) | Same as ≥7.3.3 |
+| `enable_pressure_advance` / `pressure_advance` | same | Per-slot filament lists |
+| `adaptive_pressure_advance` | *(not written)* | Absent from Creality 8 vendor; measured PA still sets enable + value |
+| `internal_bridge_fan_speed` | *(skipped)* | Absent from Creality 8 vendor; bridge fan uses `overhang_fan_speed` |
+| `enableSelfTest` / Calibration | Job flag → printer self-test | Not a profile JSON key; stays on except TPU/soft or measured PA |
+| `calibrated_tune` / Auto-Tune | memory → overrides | Same path; keys above |
+| `validate_final_overrides` | AI review whitelist | Uses `allowed_keys(CrealityPrint 8)` |
+| `filament_map_mode` / 3MF | sanitized to `Auto For Flush` | 7.3.4 hardening still applied |
+| Prime-tower-free / CMYW mix | *(out of scope)* | Follow-ups only |
+
+### Per-spool / low-filament
+
+The 8.0 CLI and G-code headers expose **per-slot used grams/mm** (and time /
+version), which Print Lab already feeds into plate estimates, the filament
+ledger, and Vision Guard via `JobFacts` / `PlateEstimate`. They do **not**
+emit remaining spool weight or CFS low-filament alerts in headless mode
+(binary strings show no `low_filament` / `remaining_weight` CLI surface).
+Those stay on the printer / CFS telemetry path, not the slicer.
 
 ## Detection / Windows
 

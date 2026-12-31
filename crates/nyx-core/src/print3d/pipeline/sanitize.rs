@@ -72,6 +72,13 @@ const RANGE_RULES: &[RangeRule] = &[
         unit: "×",
         orca_bambu_only: false,
     },
+    RangeRule {
+        key: "default_flush_multiplier",
+        min: 0.0,
+        max: 10.0,
+        unit: "×",
+        orca_bambu_only: false,
+    },
 ];
 
 struct EnumRule {
@@ -86,7 +93,11 @@ const ENUM_RULES: &[EnumRule] = &[
         key: "filament_map_mode",
         bad: &["AutoForSaving", "Auto For Saving"],
         fallback: "Auto For Flush",
-        engines: &[EngineId::OrcaSlicer, EngineId::BambuStudio],
+        engines: &[
+            EngineId::OrcaSlicer,
+            EngineId::BambuStudio,
+            EngineId::CrealityPrint,
+        ],
     },
     EnumRule {
         key: "curr_bed_type",
@@ -318,6 +329,26 @@ pub fn sanitize_map(
         engine,
         EngineId::OrcaSlicer | EngineId::BambuStudio | EngineId::CrealityPrint
     ) {
+        // Creality Print 8 renamed the process flush multiplier.
+        if engine == EngineId::CrealityPrint {
+            if let Some(value) = map.remove("flush_multiplier") {
+                if !map.contains_key("default_flush_multiplier") {
+                    map.insert("default_flush_multiplier".into(), value);
+                    let (label, _) = setting_label_and_unit("flush_multiplier");
+                    record_repair(
+                        repairs,
+                        SettingRepair {
+                            key: "flush_multiplier".into(),
+                            label,
+                            old_value: "flush_multiplier".into(),
+                            new_value: "default_flush_multiplier".into(),
+                            reason: "renamed for Creality Print 8".into(),
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
         let unknown: Vec<String> = map
             .keys()
             .filter(|k| {
