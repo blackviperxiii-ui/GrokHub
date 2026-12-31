@@ -112,6 +112,9 @@ pub struct StoredRun {
     pub resumes: u32,
     pub delivery: Delivery,
     pub reviewed: bool,
+    /// Set when Try again created this run; cleared when the worker starts.
+    #[serde(default)]
+    pub from_retry: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -149,6 +152,22 @@ impl StoredRun {
         let mut prompt = crate::bg_task_prompt(&self.task);
         prompt.push_str(
             "\n\nThe app restarted before this background task finished. Continue from the saved progress below and give the final result.",
+        );
+        for entry in &self.checkpoint.entries {
+            prompt.push_str("\n- ");
+            prompt.push_str(entry);
+        }
+        prompt
+    }
+
+    /// The prompt for Try again: same task, with any saved progress as context.
+    pub fn retry_prompt(&self) -> String {
+        let mut prompt = crate::bg_task_prompt(&self.task);
+        if self.checkpoint.entries.is_empty() {
+            return prompt;
+        }
+        prompt.push_str(
+            "\n\nThis is a retry of a previous background task. Continue from the saved progress below and give the final result.",
         );
         for entry in &self.checkpoint.entries {
             prompt.push_str("\n- ");
@@ -341,6 +360,7 @@ impl Store {
                 resumes: 0,
                 delivery: Delivery::None,
                 reviewed: false,
+                from_retry: false,
                 created_at: now,
                 updated_at: now,
             };

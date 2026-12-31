@@ -504,3 +504,206 @@ fn halt_stops_running_queued_resumed_and_job_runs() {
     drop(resumed);
     super::clear_for_test();
 }
+
+#[test]
+fn try_again_requeues_a_failed_task_and_marks_the_old_row_reviewed() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *durable::TEST_CLIENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("retry-fail"), Dir::new("retry-fail-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    nyx_agent::ensure_background_chat("shell-retry-fail", "", "grok-4.7", "Chat").unwrap();
+    let id = seed(&store, "shell-retry-fail", "find the ferry time", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Failed;
+            r.result = "Model unavailable".into();
+            r.checkpoint.push("read_file: saved timetable says seven");
+            Ok(())
+        })
+        .unwrap();
+
+    let client = Arc::new(Reader::default());
+    let _reset = Reset;
+    *durable::TEST_CLIENT.lock().unwrap() = Some((cfg.0.clone(), client.clone()));
+
+    durable::act(&cfg.0, id, Action::Retry).unwrap();
+    assert!(store.get(id).unwrap().reviewed);
+    let inbox = durable::inbox(&cfg.0).unwrap();
+    let working = inbox
+        .iter()
+        .find(|r| r.group == "working" && !r.reviewed)
+        .expect("retry should appear under Still working");
+    assert_ne!(working.id, id);
+    assert_eq!(working.title, store.get(id).unwrap().title);
+
+    wait_until(|| {
+        store
+            .get(working.id)
+            .ok()
+            .is_some_and(|r| r.delivery == Delivery::Delivered)
+    });
+    let requests = client.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].contains("saved timetable says seven"),
+        "{requests:?}"
+    );
+    assert!(
+        requests[0].contains("retry of a previous background task"),
+        "{requests:?}"
+    );
+    assert_eq!(
+        messages("shell-retry-fail"),
+        vec![(
+            "assistant".to_string(),
+            "Background task finished · find the ferry time\n\nThe ferry leaves at seven."
+                .to_string()
+        )]
+    );
+    assert!(durable::remote_action(&cfg.0, id, Action::Retry, |_| false).is_err());
+    wait_until(|| !super::any_live());
+    super::clear_for_test();
+}
+
+#[test]
+fn try_again_requeues_a_stopped_task() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *durable::TEST_CLIENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("retry-stop"), Dir::new("retry-stop-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    nyx_agent::ensure_background_chat("shell-retry-stop", "", "grok-4.7", "Chat").unwrap();
+    let id = seed(&store, "shell-retry-stop", "count the docks", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Stopped;
+            r.stop_requested = true;
+            Ok(())
+        })
+        .unwrap();
+
+    let client = Arc::new(Reader::default());
+    let _reset = Reset;
+    *durable::TEST_CLIENT.lock().unwrap() = Some((cfg.0.clone(), client.clone()));
+
+    durable::remote_action(&cfg.0, id, Action::Retry, |chat| chat == "shell-retry-stop")
+        .unwrap();
+    assert!(store.get(id).unwrap().reviewed);
+    let next = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != id)
+        .expect("a new run");
+    wait_until(|| store.get(next.id).unwrap().delivery == Delivery::Delivered);
+    assert_eq!(store.get(next.id).unwrap().status, Status::Done);
+    assert_eq!(messages("shell-retry-stop").len(), 1);
+    wait_until(|| !super::any_live());
+    super::clear_for_test();
+}
+
+#[test]
+fn try_again_refuses_a_running_task() {
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("retry-run"), Dir::new("retry-run-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    let id = seed(&store, "shell-retry-run", "still going", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Running;
+            Ok(())
+        })
+        .unwrap();
+
+    let err = durable::act(&cfg.0, id, Action::Retry).unwrap_err();
+    assert_eq!(
+        err,
+        "Only a failed or stopped background task can try again."
+    );
+    assert!(!store.get(id).unwrap().reviewed);
+    assert_eq!(store.list().unwrap().len(), 1);
+    super::clear_for_test();
+}
+
+#[test]
+fn try_again_keeps_working_when_the_chat_was_deleted() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *durable::TEST_CLIENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("retry-gone"), Dir::new("retry-gone-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    nyx_agent::ensure_background_chat("shell-retry-gone", "", "grok-4.7", "Chat").unwrap();
+    let id = seed(&store, "shell-retry-gone", "find the ferry time", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Failed;
+            r.result = "Model unavailable".into();
+            Ok(())
+        })
+        .unwrap();
+    store.forget_chat("shell-retry-gone").unwrap();
+    assert_eq!(store.get(id).unwrap().delivery, Delivery::ChatDeleted);
+    assert!(store.get(id).unwrap().conversation_id.is_none());
+
+    let client = Arc::new(Reader::default());
+    let _reset = Reset;
+    *durable::TEST_CLIENT.lock().unwrap() = Some((cfg.0.clone(), client.clone()));
+
+    durable::act(&cfg.0, id, Action::Retry).unwrap();
+    assert!(store.get(id).unwrap().reviewed);
+    let next = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != id)
+        .expect("a new run");
+    assert_eq!(next.delivery, Delivery::ChatDeleted);
+    assert!(next.conversation_id.is_none());
+    let inbox = durable::inbox(&cfg.0).unwrap();
+    let row = inbox.iter().find(|r| r.id == next.id).unwrap();
+    assert!(row.chat_deleted);
+    assert_eq!(row.group, "working");
+
+    wait_until(|| store.get(next.id).unwrap().status == Status::Done);
+    assert!(messages("shell-retry-gone").is_empty());
+    wait_until(|| !super::any_live());
+    super::clear_for_test();
+}

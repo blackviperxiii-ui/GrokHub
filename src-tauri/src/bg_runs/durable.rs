@@ -161,12 +161,25 @@ pub(super) fn start(
             id: run.id,
             config: config_dir,
         };
-        launch(&mut all, saved, run, client, false);
+        launch(&mut all, saved, run, client, LaunchPrompt::Fresh);
     }
     Ok(title)
 }
 
-fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, resumed: bool) {
+#[derive(Clone, Copy)]
+enum LaunchPrompt {
+    Fresh,
+    Resume,
+    Retry,
+}
+
+fn launch(
+    all: &mut Vec<Run>,
+    saved: Saved,
+    run: StoredRun,
+    client: ClientRef,
+    prompt: LaunchPrompt,
+) {
     let id = local_id(all);
     let cancel = CancelToken::new();
     all.push(Run {
@@ -188,10 +201,10 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
                     checkpoint(&saved, event)
                 })
             };
-            let prompt = if resumed {
-                run.resume_prompt()
-            } else {
-                bg_task_prompt(&run.task)
+            let prompt = match prompt {
+                LaunchPrompt::Fresh => bg_task_prompt(&run.task),
+                LaunchPrompt::Resume => run.resume_prompt(),
+                LaunchPrompt::Retry => run.retry_prompt(),
             };
             let origin = if run.browser {
                 RunOrigin::Browser
@@ -446,18 +459,25 @@ pub(super) fn pump_with(config: &Path, client: Result<ClientRef, String>) {
                     if r.status != Status::Queued {
                         return Err("This background task is no longer queued.".into());
                     }
+                    let retry = r.from_retry;
+                    r.from_retry = false;
                     r.status = Status::Running;
                     r.result.clear();
-                    Ok(())
+                    Ok(retry)
                 });
                 match started {
-                    Ok((run, ())) => {
+                    Ok((run, retry)) => {
                         let saved = Saved {
                             store: store.clone(),
                             id: run.id,
                             config: config.to_path_buf(),
                         };
-                        launch(&mut all, saved, run, client.clone(), true);
+                        let prompt = if retry {
+                            LaunchPrompt::Retry
+                        } else {
+                            LaunchPrompt::Resume
+                        };
+                        launch(&mut all, saved, run, client.clone(), prompt);
                     }
                     Err(e) => log(&e),
                 }
@@ -799,6 +819,7 @@ pub(crate) enum Action {
     Resume,
     Review,
     Remove,
+    Retry,
 }
 
 pub(crate) fn act(config: &Path, id: u64, action: Action) -> Result<(), String> {
@@ -860,7 +881,74 @@ pub(crate) fn act(config: &Path, id: u64, action: Action) -> Result<(), String> 
             });
             Ok(())
         }
+        Action::Retry => retry(config, &store, id),
     }
+}
+
+/// Re-queues a failed or stopped task in the same chat, marks the old row
+/// reviewed, and keeps any saved progress as context for the new run.
+fn retry(config: &Path, store: &Arc<Store>, id: u64) -> Result<(), String> {
+    let old = store.get(id)?;
+    if !matches!(old.status, Status::Failed | Status::Stopped) {
+        return Err("Only a failed or stopped background task can try again.".into());
+    }
+    let progress = old.checkpoint.entries.clone();
+    let mut conversation_id = old.conversation_id.clone();
+    let mut chat_deleted = old.delivery == Delivery::ChatDeleted;
+    if let Some(chat) = conversation_id.clone() {
+        let _config = nyx_agent::perm::ConfigGuard::set(config);
+        match nyx_agent::ensure_background_chat(
+            &chat,
+            &old.workspace.display().to_string(),
+            &old.model,
+            &old.title,
+        ) {
+            Ok(()) => {}
+            Err(e) if e.contains("deleted") => {
+                chat_deleted = true;
+                conversation_id = None;
+            }
+            Err(e) => return Err(e),
+        }
+    } else if old.delivery == Delivery::ChatDeleted {
+        chat_deleted = true;
+    }
+
+    store.update(id, |r| {
+        r.reviewed = true;
+        Ok(())
+    })?;
+
+    let (created_run, created) = store.create(
+        NewRun {
+            idempotency_key: None,
+            conversation_id: conversation_id.clone(),
+            task: old.task.clone(),
+            model: old.model.clone(),
+            workspace: old.workspace.clone(),
+            scratch: old.scratch,
+            browser: old.browser,
+        },
+        |scratch, id, key| nyx_agent::scratch::shell_id(scratch, &format!("bg-{id}-{key}")),
+    )?;
+    if !created {
+        // An active copy of this task is already in the inbox.
+        return Ok(());
+    }
+
+    store.update(created_run.id, |r| {
+        r.status = Status::Queued;
+        r.checkpoint.entries = progress;
+        r.from_retry = true;
+        if chat_deleted {
+            r.conversation_id = None;
+            r.delivery = Delivery::ChatDeleted;
+        }
+        Ok(())
+    })?;
+    set_active(config);
+    pump(config);
+    Ok(())
 }
 
 #[tauri::command]
