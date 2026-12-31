@@ -11,7 +11,19 @@ vi.mock("./CameraFeed", () => ({
   captureVisionSnapshot: vi.fn(() => Promise.resolve({ dataUrl: "data:image/jpeg;base64,AAAA" })),
 }));
 
-import { startVisionMonitor, stopVisionMonitor, VISION_INTERVAL_MS, type VisionStatus } from "./visionMonitor";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  listSavedVisionSettings,
+  loadVisionSettings,
+  reportVisionStopped,
+  SAVED_PRINTER_CHANGED,
+  saveVisionSettings,
+  startVisionMonitor,
+  stopVisionMonitor,
+  useVisionMonitor,
+  VISION_INTERVAL_MS,
+  type VisionStatus,
+} from "./visionMonitor";
 
 const CONFIG = { enabled: true, obicoPort: 3333, dockerBridge: false, vlm: null };
 
@@ -55,12 +67,14 @@ describe("the vision failure guard's alert", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    localStorage.clear();
     transport.call.mockReset();
     BrowserNotification.mockClear();
     vi.stubGlobal("Notification", BrowserNotification);
   });
 
   afterEach(() => {
+    cleanup();
     stopVisionMonitor("K1 Max");
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -106,5 +120,113 @@ describe("the vision failure guard's alert", () => {
     await vi.advanceTimersByTimeAsync(VISION_INTERVAL_MS);
     const frames = transport.call.mock.calls.filter(([command]) => command === "print_lab_vision_frame");
     expect(frames).toHaveLength(2);
+  });
+
+  it("turns saved enabled off when the backend reports the saved printer changed", async () => {
+    saveVisionSettings("K1 Max", { enabled: true, link: "http://192.168.1.60" });
+    transport.call.mockImplementation((command: string) => {
+      if (command === "print_lab_vision_start") return Promise.resolve("vision-7");
+      if (command === "print_lab_vision_frame") return Promise.reject(new Error(SAVED_PRINTER_CHANGED));
+      return Promise.resolve(undefined);
+    });
+    await startVisionMonitor("K1 Max", "http://192.168.1.60", CONFIG);
+    await settle();
+    expect(loadVisionSettings("K1 Max").enabled).toBe(false);
+    const { result } = renderHook(() => useVisionMonitor("K1 Max"));
+    expect(result.current?.phase).toBe("off");
+    expect(result.current?.error).toBe(SAVED_PRINTER_CHANGED);
+  });
+});
+
+describe("vision guard saved settings", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    stopVisionMonitor("K1 Max");
+    stopVisionMonitor("Other");
+  });
+
+  it("saves and lists enabled and link alongside port and model settings", () => {
+    saveVisionSettings("K1 Max", {
+      enabled: true,
+      link: "http://192.168.1.60",
+      obicoPort: 4444,
+      dockerBridge: true,
+      model: "eyes:8b",
+      modelPort: 11434,
+    });
+    expect(loadVisionSettings("K1 Max")).toEqual({
+      enabled: true,
+      link: "http://192.168.1.60",
+      obicoPort: 4444,
+      dockerBridge: true,
+      model: "eyes:8b",
+      modelPort: 11434,
+    });
+    expect(listSavedVisionSettings()).toEqual([
+      {
+        printer: "K1 Max",
+        settings: {
+          enabled: true,
+          link: "http://192.168.1.60",
+          obicoPort: 4444,
+          dockerBridge: true,
+          model: "eyes:8b",
+          modelPort: 11434,
+        },
+      },
+    ]);
+  });
+
+  it("reads old entries without enabled/link as off while preserving ports and model", () => {
+    localStorage.setItem(
+      "print-lab-vision-guard",
+      JSON.stringify({ "K1 Max": { obicoPort: 4444, dockerBridge: true, model: "eyes:8b", modelPort: 9001 } }),
+    );
+    expect(loadVisionSettings("K1 Max")).toEqual({
+      enabled: false,
+      link: "",
+      obicoPort: 4444,
+      dockerBridge: true,
+      model: "eyes:8b",
+      modelPort: 9001,
+    });
+  });
+
+  it("reads damaged storage and invalid field types as safe off defaults", () => {
+    for (const raw of ["{not json", "[]", "null", JSON.stringify({ "K1 Max": { enabled: "yes", link: 42 } })]) {
+      localStorage.setItem("print-lab-vision-guard", raw);
+      expect(loadVisionSettings("K1 Max")).toEqual({
+        enabled: false,
+        link: "",
+        obicoPort: 3333,
+        dockerBridge: false,
+        model: "",
+        modelPort: 8080,
+      });
+    }
+  });
+
+  it("records a stopped reason without overwriting an active monitor and clears it on stop", async () => {
+    desktop([status(null)]);
+    reportVisionStopped("K1 Max", "http://192.168.1.61", SAVED_PRINTER_CHANGED);
+    const { result, rerender } = renderHook(() => useVisionMonitor("K1 Max"));
+    expect(result.current?.phase).toBe("off");
+    expect(result.current?.error).toBe(SAVED_PRINTER_CHANGED);
+
+    act(() => stopVisionMonitor("K1 Max"));
+    rerender();
+    expect(result.current).toBeNull();
+
+    await act(async () => {
+      await startVisionMonitor("K1 Max", "http://192.168.1.60", CONFIG);
+      reportVisionStopped("K1 Max", "http://192.168.1.61", SAVED_PRINTER_CHANGED);
+    });
+    rerender();
+    expect(result.current?.phase).toBe("on");
+    expect(result.current?.error).toBeNull();
   });
 });
