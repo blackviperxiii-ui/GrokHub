@@ -21,6 +21,8 @@ const api = vi.hoisted(() => ({
   WEB: { desktopControl: false, pulse: true, localAi: false, tray: false, webAccess: false, plugins: false, library: false, remote: true },
   getCapabilities: vi.fn<() => Promise<Capabilities>>(),
   getSettings: vi.fn(() => Promise.resolve({ theme: "light", desktopControl: false })),
+  getNotificationStatus: vi.fn(() => Promise.resolve({ dnd: false, quiet: false, gaming: false })),
+  setDnd: vi.fn((on: boolean) => Promise.resolve({ theme: "light", desktopControl: false, dnd: on })),
   haltDesktop: vi.fn<() => Promise<string[]>>(() => Promise.resolve([])),
   slashHits: vi.fn(async (draft: string) =>
     [

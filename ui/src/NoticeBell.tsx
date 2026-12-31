@@ -66,6 +66,11 @@ interface PanelProps {
   /** `action` is the button pressed: the notice's `action`, `secondary` or
    * `decline`. The app marks the entry read, as it does for a toast's button. */
   onAction: (notice: Notice, action: NoticeAction) => void;
+  /** Do Not Disturb on; flipping it is instant with no confirmation. */
+  dnd?: boolean;
+  onDndChange?: (on: boolean) => void;
+  /** Quiet Hours or gaming is active (muted mark even when DND is off). */
+  hushActive?: boolean;
   /** Tests pin the clock. */
   now?: number;
 }
@@ -75,6 +80,9 @@ interface PanelProps {
  * open panel has not shown yet; an entry keeps its unread dot until it is read. */
 export function NoticeBell({
   onOpenChange,
+  dnd = false,
+  onDndChange,
+  hushActive = false,
   ...panel
 }: PanelProps & {
   /** Whether the menu is open, so the app can keep toasts and banners off it. */
@@ -104,10 +112,15 @@ export function NoticeBell({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const badge = unreadBadge(unreadCount(panel.notices));
-  const label = badge ? `Notifications, ${badge} new` : "Notifications";
+  const muted = dnd || hushActive;
+  const label = badge
+    ? `Notifications, ${badge} new${muted ? ", muted" : ""}`
+    : muted
+      ? "Notifications, muted"
+      : "Notifications";
 
   return (
-    <div ref={bell} className="notice-bell">
+    <div ref={bell} className={`notice-bell${muted ? " notice-bell--muted" : ""}`}>
       <Tooltip label={`${label} (${keyLabel(NOTICE_KEYS)})`} disabled={open}>
         <button
           ref={toggleRef}
@@ -128,6 +141,15 @@ export function NoticeBell({
               strokeLinecap="round"
               strokeLinejoin="round"
             />
+            {muted && (
+              <path
+                d="M4 4l16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+              />
+            )}
           </svg>
           {badge && (
             <span className="notice-badge" aria-hidden="true">
@@ -136,7 +158,16 @@ export function NoticeBell({
           )}
         </button>
       </Tooltip>
-      {open && <NoticePanel {...panel} id={menuId} menuRef={menuRef} onClose={close} />}
+      {open && (
+        <NoticePanel
+          {...panel}
+          id={menuId}
+          menuRef={menuRef}
+          onClose={close}
+          dnd={dnd}
+          onDndChange={onDndChange}
+        />
+      )}
     </div>
   );
 }
@@ -154,6 +185,8 @@ function NoticePanel({
   onDismiss,
   onClear,
   onAction,
+  dnd = false,
+  onDndChange,
   now: fixedNow,
 }: PanelProps & { id: string; menuRef: RefObject<HTMLDivElement | null>; onClose: () => void }) {
   const [filter, setFilter] = useState<NoticeFilter>("all");
@@ -287,6 +320,17 @@ function NoticePanel({
           Notifications
         </h2>
         <span className="notice-menu-tools">
+          {onDndChange && (
+            <button
+              type="button"
+              className={`notice-dnd${dnd ? " is-on" : ""}`}
+              aria-pressed={dnd}
+              aria-label="Do Not Disturb"
+              onClick={() => onDndChange(!dnd)}
+            >
+              DND
+            </button>
+          )}
           {items.some((n) => !n.read) && (
             <button type="button" className="link" onClick={() => leaving(onMarkAllRead)}>
               Mark all read

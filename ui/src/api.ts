@@ -55,6 +55,20 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
+  /** Settings → General → Important only. Missing from an older desktop → off. */
+  notifyImportant?: boolean;
+  /** Settings → General / Bell → Do Not Disturb. Missing → off. */
+  dnd?: boolean;
+  /** Settings → General → Replies & agent runs. Missing → on. */
+  notifyReplies?: boolean;
+  /** Settings → General → Print Lab alerts. Missing → on. */
+  notifyPrintLab?: boolean;
+  /** Settings → General → Automations. Missing → on. */
+  notifyAutomations?: boolean;
+  /** Settings → General → App updates. Missing → on. */
+  notifyUpdates?: boolean;
+  /** Settings → General → Pulse & proactive. Missing → on. */
+  notifyProactive?: boolean;
   /** Settings → General → a failing print alerts in quiet hours and mid-game. */
   printCriticalAlerts?: boolean;
   /** Settings → General → Print Lab alerts play a chime. */
@@ -596,6 +610,47 @@ export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
 /** Settings → General: Print Lab alerts play a chime. */
 export function setAlertChime(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_alert_chime", { on });
+}
+
+/** Settings → General / Bell header: Do Not Disturb. */
+export function setDnd(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_dnd", { on });
+}
+
+/** Settings → General: Important only. */
+export function setNotifyImportant(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_important", { on });
+}
+
+export function setNotifyReplies(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_replies", { on });
+}
+
+export function setNotifyPrintLab(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_print_lab", { on });
+}
+
+export function setNotifyAutomations(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_automations", { on });
+}
+
+export function setNotifyUpdates(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_updates", { on });
+}
+
+export function setNotifyProactive(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_notify_proactive", { on });
+}
+
+/** Live DND / Quiet Hours / gaming for the Bell muted mark and toast gate. */
+export interface NotificationStatus {
+  dnd: boolean;
+  quiet: boolean;
+  gaming: boolean;
+}
+
+export function getNotificationStatus(): Promise<NotificationStatus> {
+  return invoke<NotificationStatus>("get_notification_status");
 }
 
 export function setDockPanels(on: boolean): Promise<Settings> {

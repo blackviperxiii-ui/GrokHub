@@ -18,6 +18,13 @@ import {
   setNotifications,
   setPrintCriticalAlerts,
   setAlertChime,
+  setDnd,
+  setNotifyImportant,
+  setNotifyReplies,
+  setNotifyPrintLab,
+  setNotifyAutomations,
+  setNotifyUpdates,
+  setNotifyProactive,
   setRetryRefusedLocally,
   setSummonHotkey,
   type Capabilities,
@@ -760,12 +767,14 @@ export function Settings({
 
   function general() {
     const onThisComputer = basics();
+    const notifyGroup = notifications();
     const devGroup = developerGroup();
     if (!caps.desktopControl) {
-      if (!onThisComputer && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
+      if (!onThisComputer && !notifyGroup && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
       return (
         <div className="settings-cards">
           {onThisComputer}
+          {notifyGroup}
           {devGroup}
         </div>
       );
@@ -783,6 +792,7 @@ export function Settings({
         {settings?.desktopControl && <BotDesktop />}
         <BrowserAttach />
         {onThisComputer}
+        {notifyGroup}
         {devGroup}
       </div>
     );
@@ -835,24 +845,85 @@ export function Settings({
             Bring up {PRODUCT_NAME} from anywhere with {summonKeys()}
           </Toggle>
         )}
-        {caps.notifications && (
+      </div>
+    );
+  }
+
+  /** Desktop notification categories, DND, and Quiet Hours bypass. */
+  function notifications() {
+    if (!caps.notifications) return null;
+    return (
+      <div className="settings-group settings-notify" role="group" aria-label="Notifications">
+        <h2>Notifications</h2>
+        <Toggle
+          checked={loaded.notifications}
+          onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
+        >
+          Desktop notifications
+        </Toggle>
+        <p className="note">
+          Native OS banners while {PRODUCT_NAME} is in the background. OS Focus / Do Not Disturb still applies.
+        </p>
+        <Toggle checked={loaded.dnd === true} onChange={(on) => void flip(() => setDnd(on))}>
+          Do Not Disturb
+        </Toggle>
+        <p className="note">
+          Pauses in-app toasts and non-critical OS notifications. The Bell still records everything.
+        </p>
+        <Toggle
+          checked={loaded.notifyImportant === true}
+          onChange={(on) => void flip(() => setNotifyImportant(on))}
+        >
+          Important only
+        </Toggle>
+        <p className="note">Replies and things that need you; skip routine finishes.</p>
+        <div className="settings-notify-grid" role="group" aria-label="Notification categories">
           <Toggle
-            checked={loaded.notifications}
-            onChange={(on) => void flip(() => setNotifications(on), "Notifications saved")}
+            checked={loaded.notifyReplies !== false}
+            onChange={(on) => void flip(() => setNotifyReplies(on))}
           >
-            Notify me when the agent finishes or is blocked while {PRODUCT_NAME} is in the background
+            Replies &amp; agent runs
           </Toggle>
-        )}
-        {caps.notifications && caps.printLab && (
+          <Toggle
+            checked={loaded.notifyPrintLab !== false}
+            onChange={(on) => void flip(() => setNotifyPrintLab(on))}
+          >
+            Print Lab alerts
+          </Toggle>
+          <Toggle
+            checked={loaded.notifyAutomations !== false}
+            onChange={(on) => void flip(() => setNotifyAutomations(on))}
+          >
+            Automations
+          </Toggle>
+          <Toggle
+            checked={loaded.notifyUpdates !== false}
+            onChange={(on) => void flip(() => setNotifyUpdates(on))}
+          >
+            App updates
+          </Toggle>
+          <Toggle
+            checked={loaded.notifyProactive !== false}
+            onChange={(on) => void flip(() => setNotifyProactive(on))}
+          >
+            Pulse &amp; proactive
+          </Toggle>
+        </div>
+        <p className="note">Turning off Print Lab alerts also keeps safety-critical print alerts in the Bell only.</p>
+        {caps.printLab && (
           <>
             <Toggle
               checked={loaded.printCriticalAlerts !== false}
               onChange={(on) => void flip(() => setPrintCriticalAlerts(on))}
             >
-              Alert me about a failing print even in quiet hours or during a game
+              Allow critical print alerts during Do Not Disturb
             </Toggle>
+            <p className="note">
+              Vision Guard, print failure, stalled print, filament runout and thermal errors bypass Nyx&apos;s Do Not
+              Disturb, Quiet Hours and game mode. OS banners and sound still depend on the operating system.
+            </p>
             <Toggle checked={loaded.alertChime === true} onChange={(on) => void flip(() => setAlertChime(on))}>
-              Play a chime with Print Lab alerts
+              Play alert chime for critical failures
             </Toggle>
           </>
         )}

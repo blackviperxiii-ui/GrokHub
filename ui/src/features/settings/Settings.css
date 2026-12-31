@@ -717,6 +717,16 @@
   width: 100%;
 }
 
+/* Notification category toggles: one column on laptop, two when the Settings
+   card is wide enough; capped so ultrawide stays readable. */
+.settings .settings-notify-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--space-8) var(--space-16);
+  width: 100%;
+  max-width: 720px;
+}
+
 /* Profile avatar: never squish on narrow viewports */
 .profile-avatar {
   flex: none;

@@ -31,12 +31,14 @@ import {
   CORE_ONLY,
   getCapabilities,
   getProfile,
+  getNotificationStatus,
   getSettings,
   getWorkboard,
   haltDesktop,
   listChats,
   onAutomationRan,
   onChatEvent,
+  setDnd,
   setTrayUnread,
   setViewedChat,
   onCompanionEvent,
@@ -59,9 +61,16 @@ import {
   type MemoryNotes,
   type Profile,
   type RemoteAlert,
+  type Settings as ShellSettings,
   type SkillInstallPreview,
   setFreeCloud,
 } from "./api";
+import {
+  NO_HUSH,
+  toastAllowed,
+  type NotifyHush,
+  type NotifyPrefs,
+} from "./features/notices/notifyDelivery";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
 import { onGameCompanionNotice } from "./gameSession";
 import {
@@ -325,6 +334,18 @@ export function App() {
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(loadNotices);
   const [noticeOpen, setNoticeOpen] = useState(false);
+  const [notifyPrefs, setNotifyPrefs] = useState<NotifyPrefs>({
+    notifications: true,
+    notifyImportant: false,
+    dnd: false,
+    notifyReplies: true,
+    notifyPrintLab: true,
+    notifyAutomations: true,
+    notifyUpdates: true,
+    notifyProactive: true,
+    printCriticalAlerts: true,
+  });
+  const [notifyHush, setNotifyHush] = useState<NotifyHush>(NO_HUSH);
   const [activityOpen, setActivityOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "denied",
@@ -539,11 +560,26 @@ export function App() {
         setCaps(next);
         setCapsLoaded(true);
       });
+    const applyNotify = (s: ShellSettings) => {
+      setNotifyPrefs({
+        notifications: s.notifications,
+        notifyImportant: s.notifyImportant,
+        dnd: s.dnd,
+        notifyReplies: s.notifyReplies,
+        notifyPrintLab: s.notifyPrintLab,
+        notifyAutomations: s.notifyAutomations,
+        notifyUpdates: s.notifyUpdates,
+        notifyProactive: s.notifyProactive,
+        printCriticalAlerts: s.printCriticalAlerts,
+      });
+      setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+    };
     getSettings().then(
       (s) => {
         applyTheme(s.theme);
         setDockPanels(s.dockPanels ?? false);
         if (s.dockLayout) setDockLayout(s.dockLayout);
+        applyNotify(s);
       },
       () => {},
     );
@@ -564,6 +600,7 @@ export function App() {
           applyTheme(s.theme);
           setDockPanels(s.dockPanels ?? false);
           if (s.dockLayout) setDockLayout(s.dockLayout);
+          applyNotify(s);
         },
         () => {},
       );
@@ -581,10 +618,39 @@ export function App() {
   useEffect(() => {
     if (!canHalt) return;
     getSettings().then(
-      (s) => setDesktopOn(s.desktopControl),
+      (s) => {
+        setDesktopOn(s.desktopControl);
+        setNotifyPrefs({
+          notifications: s.notifications,
+          notifyImportant: s.notifyImportant,
+          dnd: s.dnd,
+          notifyReplies: s.notifyReplies,
+          notifyPrintLab: s.notifyPrintLab,
+          notifyAutomations: s.notifyAutomations,
+          notifyUpdates: s.notifyUpdates,
+          notifyProactive: s.notifyProactive,
+          printCriticalAlerts: s.printCriticalAlerts,
+        });
+        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      },
       () => {},
     );
   }, [canHalt, view]);
+  // Quiet Hours / gaming can start or end without a restart; keep the Bell
+  // muted mark and toast gate in sync.
+  useEffect(() => {
+    if (!caps.notifications || caps.remote) return;
+    const read = () =>
+      getNotificationStatus().then(
+        (status) => {
+          setNotifyHush({ dnd: status.dnd, quiet: status.quiet, gaming: status.gaming });
+          setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+        },
+        () => {},
+      );
+    void read();
+    return startPoll(() => void read(), { intervalMs: 30_000 });
+  }, [caps.notifications, caps.remote]);
   // Read the name and picture again with each view, as above; Settings and
   // Get to know you also hand over a change the moment it lands.
   const readProfile = useCallback(() => {
@@ -1594,6 +1660,22 @@ export function App() {
             onDismiss={dismissNotice}
             onClear={clearBell}
             onAction={noticeAction}
+            dnd={notifyPrefs.dnd === true}
+            hushActive={notifyHush.quiet || notifyHush.gaming}
+            onDndChange={(on) => {
+              setNotifyPrefs((now) => ({ ...now, dnd: on }));
+              setNotifyHush((now) => ({ ...now, dnd: on }));
+              void setDnd(on).then(
+                (s) => {
+                  setNotifyPrefs((now) => ({ ...now, dnd: s.dnd === true }));
+                  setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+                },
+                () => {
+                  setNotifyPrefs((now) => ({ ...now, dnd: !on }));
+                  setNotifyHush((now) => ({ ...now, dnd: !on }));
+                },
+              );
+            }}
           />
           <button
             type="button"
@@ -1742,6 +1824,7 @@ export function App() {
         onDismiss={forgetHomeUndo}
         suppressed={modalOpen || activityOpen}
         bellOpen={noticeOpen}
+        allowToast={(n) => toastAllowed(n, notifyPrefs, notifyHush)}
       />
     </div>
   );

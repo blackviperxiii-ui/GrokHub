@@ -6442,6 +6442,30 @@ a.feed-title:focus-visible {
   flex: none;
 }
 
+.notice-bell--muted .notice-toggle {
+  opacity: 0.72;
+}
+
+.notice-dnd {
+  flex: none;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-small, 0.8125rem);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.notice-dnd.is-on {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
 .activity-dock + .notice-bell,
 .notice-bell + .palette-open {
   margin-left: 8px;

@@ -35,7 +35,7 @@ const LANES: { value: Lane; label: string }[] = [
 const laneLabel = (lane: Lane) => LANES.find((l) => l.value === lane)?.label ?? "Coding";
 export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE =
-  "Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead.";
+  "Quiet hours pause in-app toasts and non-critical OS notifications, and hold back Pulse digests and suggestions. Safety-critical Print Lab failures can still break through when that setting is on. Scheduled automations still run.";
 export const DOCK_NOTE =
   "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. Your layout is saved on this computer.";
 
