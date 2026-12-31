@@ -346,10 +346,17 @@ fn any_installed_model_takes_casual_chat() {
         let _cold = cold_device();
         here(&both.route(&both.say(1, HOWS_YOUR_DAY)), GENERAL);
     }
-    // A coder that is already loaded answers rather than swap.
+    // Card 2 residency: turn 1 seeded GENERAL as the resident. A warm coder
+    // loaded beside it must not steal the casual turn — episode:keep holds.
     let _warm = warm_device();
     let _loaded = Loaded::set(CODER);
-    here(&both.route(&both.say(2, HOWS_YOUR_DAY)), CODER);
+    let kept = both.route(&both.say(2, HOWS_YOUR_DAY));
+    here(&kept, GENERAL);
+    assert!(
+        kept.rule_ids.iter().any(|r| r == "episode:keep"),
+        "Card 2: resident GENERAL must stay via episode:keep, got {:?}",
+        kept.rule_ids
+    );
 }
 
 #[test]
@@ -825,77 +832,126 @@ fn retry_on_frontier_still_leaves_a_coding_sticky_session() {
 
 #[test]
 fn ac1_live_decide_and_choose_keep_resident_local_on_casual() {
-    use nyx_core::model_registry::store::load_registry;
-    use std::collections::BTreeMap;
+    // F4: residency → episode_model must keep the resident id specifically.
+    // Seed residency on the heavier chat model; with session cleared and no
+    // sidecar, warm/cold choose picks light GENERAL. Only the residency
+    // episode pin keeps RESIDENT. Must fail if residency→episode_model
+    // (including is_local_model catalog ids) is reverted.
+    use super::sticky::{
+        self, clear_all_residency, evaluate_residency, ResidencyInput, ResidencyLane,
+    };
 
-    use super::sticky::{self, clear_all_residency};
-    use super::{Router, RouteInput};
-
-    let chat = Chat::new("ac1-residency-keep", &[GENERAL]);
-    let _warm = warm_device();
-    let _loaded = Loaded::set(GENERAL);
+    const RESIDENT: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    let chat = Chat::new("ac1-residency-keep", &[GENERAL, RESIDENT]);
     clear_all_residency();
-
-    let d1 = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
-    here(&d1.route, GENERAL);
+    live::clear_session_models_for_test();
+    let _warm = warm_device();
     let key = chat.session.as_str();
-    let res = sticky::residency(key).expect("residency after first casual turn");
-    assert_eq!(res.model_id, GENERAL);
-    let last1 = sticky::last_decision(key).expect("last decision");
-    assert!(last1.keep_loaded, "cold/same-lane keep");
-    assert!(last1.swap_trigger.is_none());
+
+    let seeded = evaluate_residency(ResidencyInput {
+        conversation_id: key,
+        now_ms: NOW,
+        resident_model: Some(RESIDENT),
+        proposed_model: Some(RESIDENT),
+        lane: ResidencyLane::Casual,
+        structural: false,
+        keyword_only_shift: false,
+        real_failure: false,
+        context_overflow: false,
+        hardware_contention: false,
+        user_pick: false,
+        loaded_fits_casual: true,
+    });
+    assert_eq!(seeded.target_model, RESIDENT);
+    assert!(seeded.keep_loaded);
+    assert_eq!(
+        sticky::residency(key).map(|r| r.model_id),
+        Some(RESIDENT.into())
+    );
+
+    // No session sticky, no loaded sidecar → cold-start would pick GENERAL.
+    live::clear_session_models_for_test();
+    assert!(live::session_model(key).is_none());
+    local_sidecar::stop_global();
+    assert!(local_sidecar::loaded().is_none());
 
     let d2 = live::decide(&chat.dir, &chat.say(2, POKING), NOW + 1_000);
-    here(&d2.route, GENERAL);
+    here(&d2.route, RESIDENT);
+    assert!(
+        d2.route.rule_ids.iter().any(|r| r == "episode:keep"),
+        "F4: expected episode:keep from residency pin, got {:?}",
+        d2.route.rule_ids
+    );
+    assert_ne!(
+        d2.route.model.as_str(),
+        GENERAL,
+        "F4: residency episode pin must keep RESIDENT over cold-start GENERAL"
+    );
     let last2 = sticky::last_decision(key).expect("keep decision");
     assert!(last2.keep_loaded);
-    assert_eq!(last2.target_model, GENERAL);
+    assert_eq!(last2.target_model, RESIDENT);
+    assert!(
+        d2.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "episode:keep" || r.starts_with("pin:") || r.contains("local")),
+        "F4: residency must pin episode / local route, got {:?}",
+        d2.route.rule_ids
+    );
+}
+
+#[test]
+fn ac2_start_light_warm_reused_via_live_decide_without_residency_lock() {
+    // F5: StartLight warm reuse through live::decide / chat_may_use_warm.
+    // No residency lock, no session pin, warm model is NOT the resident.
+    // Plant WARM as StandIn::StartLight. With StartLight in chat_may_use_warm
+    // the stage is Fits (warm reuse, no reload). If StartLight is stripped,
+    // the same turn falls to ColdLoad — even when the cold pick happens to
+    // keep the same model id — so stage3:fits uniquely proves the warm path.
+    use super::sticky::{self, clear_all_residency};
+
+    const WARM: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    let chat = Chat::new("ac2-startlight-warm", &[GENERAL, WARM]);
+    clear_all_residency();
+    live::clear_session_models_for_test();
+    let _warm = warm_device();
+    let file = nyx_core::local_setup::model_by_id(WARM)
+        .expect("catalog")
+        .file;
+    local_sidecar::plant_model_for_test_with_stand_in(
+        &Path::new("/home/user/models").join(file),
+        Some(super::local_swap::StandIn::StartLight),
+    );
     assert_eq!(
-        live::session_model(key).map(|(m, _)| m).as_deref(),
-        Some(GENERAL),
-        "episode model kept on the resident"
+        local_sidecar::loaded().and_then(|l| l.stand_in),
+        Some(super::local_swap::StandIn::StartLight)
+    );
+    assert!(
+        sticky::residency(chat.session.as_str()).is_none(),
+        "F5: lock must not be armed"
     );
 
-    // Router::choose with the warm resident loaded (mirrors the light-chat
-    // reuse path after live::decide kept the episode) returns that model.
-    let reg = load_registry(&chat.dir);
-    let profiles = BTreeMap::new();
-    let table = super::table::RoutingTable::default();
-    let mut input = RouteInput {
-        provider: "xai",
-        class: "chat:default",
-        current_model: "grok-4.3",
-        text: "hi",
-        ctx_tokens: 200,
-        needs_tools: false,
-        light_chat: true,
-        chat_online_first: true,
-        local_warm: true,
-        loaded_local_model: Some(GENERAL),
-        local: local::LocalGate {
-            enabled: true,
-            capacity: local::LocalCapacity {
-                ready: true,
-                level: nyx_core::local_governor::Level::Normal,
-            },
-            tier: format!("local:{GENERAL}"),
-            ..local::LocalGate::default()
-        },
-        ..RouteInput::default()
-    };
-    input.ask_kind = Some(super::ask::AskKind::Greeting);
-    input.d = 0.1;
-    input.size = Some(super::sizing::SizeEstimate {
-        size: super::sizing::TaskSize::Tiny,
-        ..Default::default()
-    });
-    let chosen = Router::choose(&input, &reg, &profiles, &table, NOW + 2_000);
-    assert_eq!(
-        (chosen.provider.as_str(), chosen.model.as_str()),
-        ("local", GENERAL),
-        "Router::choose returns the resident: {:?}",
-        chosen.rule_ids
+    let d = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
+    here(&d.route, WARM);
+    assert!(
+        d.route.rule_ids.iter().any(|r| r == "stage3:fits"),
+        "F5: StartLight warm reuse must stage Fits (no reload), got {:?}",
+        d.route.rule_ids
     );
+    assert!(
+        !d.route.rule_ids.iter().any(|r| r == "stage3:cold_load"),
+        "F5: must not ColdLoad when StartLight counts as warm: {:?}",
+        d.route.rule_ids
+    );
+    assert!(
+        d.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "route:light_chat_local" || r.contains("local")),
+        "F5: StartLight warm must stay local via chat_may_use_warm: {:?}",
+        d.route.rule_ids
+    );
+    local_sidecar::stop_global();
 }
 
 #[test]

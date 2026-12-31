@@ -612,6 +612,13 @@ struct SessionPin {
 
 static SESSION_MODELS: Mutex<Option<BTreeMap<String, SessionPin>>> = Mutex::new(None);
 
+/// Forget session sticky pins (tests): warm-path / session_model must not mask
+/// the residency → episode_model keep path.
+#[cfg(test)]
+pub(crate) fn clear_session_models_for_test() {
+    *SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The model a chat's last typed turn went to, and the chat's turns so far.
 pub(super) fn session_model(key: &str) -> Option<(String, u32)> {
     SESSION_MODELS
@@ -2036,7 +2043,8 @@ fn decide_inspect_inner(
         .filter(|d| {
             d.keep_loaded
                 && !d.target_model.is_empty()
-                && super::local::is_local(&d.target_model)
+                // Catalog ids (gemma-…, qwen-…) and `local:` tiers both count.
+                && super::local::is_local_model(&reg, &d.target_model)
                 // Only pin the resident local model when this turn is staying
                 // on-device. Cloud-bound turns (code holds GPU, Prefer Cloud,
                 // non-local sticky) must not be forced local by residency.

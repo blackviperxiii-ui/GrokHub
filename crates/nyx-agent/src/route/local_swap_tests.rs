@@ -3697,14 +3697,14 @@ fn residency_lock_overrides_for_context_overflow() {
 
 #[test]
 fn e2e_resident_model_id_is_not_user_pick_lock_holds_keyword_code() {
-    // Issue 2: naming the already-resident model (Router::choose → req.model)
-    // must not count as UserPick / explicit_pick override. A keyword-Code
-    // casual/general turn still Holds.
+    // F2/F7: card 1 alone must NOT Keep — structural coding would BestFor(Code).
+    // Only the residency lock + differs check (home == loaded is not UserPick)
+    // Holds. Reverting the differs check (any explicit_pick overrides) fails.
     let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
     let light_path = file(SMALL);
     let start = Start {
-        class: TaskClass::General,
-        tier: Tier::Light,
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
         pressure: Pressure::Normal,
         escalated: false,
         weak: false,
@@ -3712,17 +3712,17 @@ fn e2e_resident_model_id_is_not_user_pick_lock_holds_keyword_code() {
         triaged: false,
         grace_secs: 120,
         turn: 2,
-        structural_coding: false,
+        structural_coding: true,
     };
-    let n = Now {
-        // home == loaded: the request named the resident model itself.
+    let locked = Now {
+        // home == loaded: request named the resident model itself.
         home: &light_path,
         loaded: Some((&light_path, Some(StandIn::StartLight))),
         start: Some(start),
         task: Some(TaskKind::Code),
         dynamic: true,
-        // Pre-fix path set explicit_pick for any concrete model id; residency
-        // override must still refuse to break the lock when home == loaded.
+        // resolve_requested_home would set true if differs were reverted; with
+        // the fix, residency_override ignores explicit_pick when home==loaded.
         explicit_pick: true,
         scale: with_room(huge_room()),
         secs_since_swap: u64::MAX,
@@ -3731,10 +3731,20 @@ fn e2e_resident_model_id_is_not_user_pick_lock_holds_keyword_code() {
         ..now(&light_path, &disk)
     };
     assert_eq!(
-        plan(n),
+        plan(locked),
         Plan::Keep,
-        "resident id is not UserPick; lock Holds through keyword-Code"
+        "F2: lock Holds when resident id is requested (not UserPick)"
     );
-    let (_, why) = target(&n);
-    assert_ne!(why, Some(StandIn::BestFor(TaskKind::Code)));
+
+    let unlocked = Now {
+        residency_lock: false,
+        ..locked
+    };
+    match plan(unlocked) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("F2: without lock the same structural turn must swap, got {other:?}"),
+    }
 }

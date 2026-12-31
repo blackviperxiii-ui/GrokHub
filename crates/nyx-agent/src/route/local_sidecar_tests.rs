@@ -3823,14 +3823,18 @@ fn preflight_vram_check_refuses_start_when_another_app_exhausts_vram_and_ram() {
 
 #[test]
 fn ac2_start_light_warm_model_reused_on_light_chat_without_reload() {
+    // F5: no residency lock armed — only StartLight warm reuse (chat_may_use_warm
+    // / sidecar Keep) prevents a reload. Must fail if StartLight is stripped
+    // from chat_may_use_warm (proved via live::decide in local_first_tests).
     use super::super::light_start as ls;
     use super::super::local_task;
-    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard};
+    use super::super::sticky::clear_all_residency;
     use nyx_core::local_skills::TaskKind;
 
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let _turns = ls::TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     stop_global();
+    clear_all_residency();
     let dir = crate::harness::test_dir("ac2-start-light-reuse");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -3839,12 +3843,8 @@ fn ac2_start_light_warm_model_reused_on_light_chat_without_reload() {
     std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
 
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-    let coder =
-        nyx_core::local_setup::model_by_id("qwen2.5-coder-7b-instruct-q4_k_m").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
-    let coder_path = nyx_core::model_download::final_path(&models, coder);
     std::fs::write(&light_path, b"light").unwrap();
-    std::fs::write(&coder_path, b"coder").unwrap();
     nyx_core::model_download::activate(&models, light).unwrap();
     clear_paths_cache();
 
@@ -3868,18 +3868,11 @@ fn ac2_start_light_warm_model_reused_on_light_chat_without_reload() {
         structural_coding: false,
     });
     let _kind = local_task::KindGuard::set(Some(TaskKind::Chat));
-    let keep = ResidencyDecision {
-        target_model: light.id.to_string(),
-        keep_loaded: true,
-        swap_trigger: None,
-        evidence: "same_lane",
-    };
-    let _lock = ResidencyLockGuard::arm(&keep);
+    // Deliberately no ResidencyLockGuard — card 2 warm path alone.
 
-    // Sidecar path: warm StartLight must not reload for light chat.
     assert!(
-        !will_start_or_switch_for(&dir, Some(light.id)),
-        "AC-2: StartLight warm model reused; no reload"
+        !will_start_or_switch_for(&dir, None),
+        "AC-2/F5: StartLight warm reused with no lock and no reload"
     );
     assert_eq!(
         loaded().map(|l| l.model),
@@ -3898,6 +3891,10 @@ fn ac2_start_light_warm_model_reused_on_light_chat_without_reload() {
 
 #[test]
 fn e2e_requested_resident_id_not_user_pick_lock_holds_keyword_code() {
+    // F2/F7 sidecar: structural coding would swap without the lock. Requesting
+    // the resident id must Keep with the lock; without the lock it swaps.
+    // Reverting same_as_running / differs makes resident id an explicit_pick
+    // override and this Keep fails.
     use super::super::light_start as ls;
     use super::super::local_task;
     use super::super::sticky::{ResidencyDecision, ResidencyLockGuard};
@@ -3928,11 +3925,24 @@ fn e2e_requested_resident_id_not_user_pick_lock_holds_keyword_code() {
         Some(super::super::local_swap::StandIn::StartLight),
     );
     LAST_SWAP_SECS.store(0, Ordering::SeqCst); // outside cooldown
+    // Room must fit the larger coder or best_for never leaves the light home
+    // (may_run requires run_mb <= home when room is None).
+    set_keep_loaded(false);
+    super::super::local_scale::set_room(
+        super::super::local_scale::Room {
+            free_vram_mb: Some(48_000),
+            free_ram_mb: 64_000,
+            cpu_busy_pct: Some(10),
+            on_battery: false,
+            unified: false,
+        },
+        unix_ms(),
+    );
 
-    ls::reset_turns();
-    ls::remember(ls::Start {
-        class: ls::TaskClass::General,
-        tier: ls::Tier::Light,
+    // StartGuard (not remember) feeds light_start::current into swap_plan_for.
+    let structural = ls::Start {
+        class: ls::TaskClass::Coding,
+        tier: ls::Tier::Standard,
         pressure: ls::Pressure::Normal,
         escalated: false,
         weak: false,
@@ -3940,9 +3950,9 @@ fn e2e_requested_resident_id_not_user_pick_lock_holds_keyword_code() {
         triaged: false,
         grace_secs: 120,
         turn: 2,
-        structural_coding: false,
-    });
-    // Keyword-only Code task (no structural evidence).
+        structural_coding: true,
+    };
+    let _start = ls::StartGuard::set(Some(structural));
     let _kind = local_task::KindGuard::set(Some(TaskKind::Code));
     let keep = ResidencyDecision {
         target_model: light.id.to_string(),
@@ -3950,20 +3960,25 @@ fn e2e_requested_resident_id_not_user_pick_lock_holds_keyword_code() {
         swap_trigger: None,
         evidence: "same_lane",
     };
-    let _lock = ResidencyLockGuard::arm(&keep);
-
-    // Request names the resident model id (what chat serves after Router::choose).
+    {
+        let _lock = ResidencyLockGuard::arm(&keep);
+        assert!(
+            !will_start_or_switch_for(&dir, Some(light.id)),
+            "F2: resident id is not UserPick; lock Holds through structural Code"
+        );
+    }
+    // Paired: without the lock the same turn swaps off StartLight.
     assert!(
-        !will_start_or_switch_for(&dir, Some(light.id)),
-        "e2e issue 2: resident id is not UserPick; lock Holds through keyword-Code"
+        will_start_or_switch_for(&dir, Some(light.id)),
+        "F2: without residency lock the structural turn must swap"
     );
-    // A genuine different pick still switches.
     assert!(
         will_start_or_switch_for(&dir, Some(coder.id)),
         "a real differing pick still overrides"
     );
 
     stop_global();
+    super::super::local_scale::clear_room();
     clear_paths_cache();
     let _ = std::fs::remove_dir_all(&dir);
 }

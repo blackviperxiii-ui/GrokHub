@@ -1279,41 +1279,4 @@ mod tests {
         clear_measured_tps();
     }
 
-    #[test]
-    fn ac2_router_choose_reuses_start_light_warm_model_on_light_chat() {
-        // Through Router::choose (not only chat_may_use_warm): a warm
-        // StartLight-capable chat model stays selected on light chat.
-        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
-        let reg = catalog_registry(true, true);
-        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
-        let table = RoutingTable::default();
-        let mut inp = base_input(
-            "chat:default",
-            false,
-            "hi there, how is the day going",
-            0.1,
-            LocalGate::now(false, false, false),
-        );
-        inp.light_chat = true;
-        inp.ask_kind = Some(super::super::ask::AskKind::Greeting);
-        inp.local_warm = true;
-        inp.loaded_local_model = Some(CHAT_LIGHT);
-        inp.size = Some(super::super::sizing::SizeEstimate {
-            size: super::super::sizing::TaskSize::Tiny,
-            ..Default::default()
-        });
-        let r = Router::choose(&inp, &reg, &profiles, &table, 10);
-        assert_eq!(
-            (r.provider.as_str(), r.model.as_str()),
-            ("local", CHAT_LIGHT),
-            "AC-2 Router::choose reuses warm StartLight model: {:?}",
-            r.rule_ids
-        );
-        assert!(
-            r.rule_ids.contains(&"route:light_chat_local".into())
-                || r.rule_ids.iter().any(|id| id.contains("local")),
-            "expected a local light-chat rule: {:?}",
-            r.rule_ids
-        );
-    }
 }
