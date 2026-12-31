@@ -479,6 +479,7 @@ export function SlicerTab({
                 onPick?.(name);
               }}
               onModels={onModels}
+              onSaved={onSaved}
               onInputs={setInputs}
               modelsKey={modelsKey}
               busy={slicing.starting || running}

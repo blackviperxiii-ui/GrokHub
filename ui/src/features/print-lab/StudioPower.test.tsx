@@ -18,7 +18,7 @@ import "./SlicePlate";
 
 vi.mock("./api", async (original) => ({
   ...(await original<typeof api>()),
-  printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabFleet: vi.fn(), printLabTelemetry: vi.fn(),
+  printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabFleet: vi.fn(), printLabTelemetry: vi.fn(), printLabRepairMesh: vi.fn(),
 }));
 vi.mock("./sendApi", async (original) => ({
   ...(await original<typeof sendApi>()),
@@ -357,20 +357,20 @@ describe("the Auto-Tune card while the app measures", () => {
     const user = userEvent.setup();
     render(<SlicerTab />);
     await screen.findByRole("region", { name: "AI Auto-Tune" });
-    expect(await card().findByText("Measuring mesh…")).toBeVisible();
-    expect(card().getByText("Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.")).toBeVisible();
+    expect(await card().findByText("Measuring your model…")).toBeVisible();
+    expect(card().getByText("Auto-Tune is ready once your model is measured. Everything else works meanwhile.")).toBeVisible();
     expect(card().getByRole("button", { name: "Auto-Tune for Best Print" })).toBeDisabled();
     // Nothing else waits for the measuring.
     const purpose = screen.getByLabelText("Purpose");
     expect(purpose).toBeEnabled();
     await user.selectOptions(purpose, "Functional");
     expect(purpose).toHaveDisplayValue("Functional");
-    expect(card().getByText("Measuring mesh…")).toBeVisible();
+    expect(card().getByText("Measuring your model…")).toBeVisible();
 
     await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].purpose).toBe("functional"));
     await act(async () => answer());
     expect(await card().findByText("Your model: 20 × 20 × 20 mm and nothing that needs supports.")).toBeVisible();
-    expect(card().queryByText("Measuring mesh…")).toBeNull();
+    expect(card().queryByText("Measuring your model…")).toBeNull();
     expect(card().getByRole("button", { name: "Auto-Tune for Best Print" })).toBeEnabled();
   });
 
@@ -382,7 +382,7 @@ describe("the Auto-Tune card while the app measures", () => {
     expect(card().getByRole("alert")).toHaveTextContent(
       "Model geometry couldn't be measured: This model has no shape to measure. Auto-Tune used material & goal defaults only.",
     );
-    expect(card().queryByText("Measuring mesh…")).toBeNull();
+    expect(card().queryByText("Measuring your model…")).toBeNull();
   });
 
   it("shows no measuring once the app has refused what is picked", async () => {
@@ -390,8 +390,57 @@ describe("the Auto-Tune card while the app measures", () => {
     render(<SlicerTab />);
     await screen.findByRole("button", { name: GO });
     await waitFor(() => expect(sessionApi.sessionSync).toHaveBeenCalled());
-    await waitFor(() => expect(card().queryByText("Measuring mesh…")).toBeNull());
+    await waitFor(() => expect(card().queryByText("Measuring your model…")).toBeNull());
     expect(card().getByText("Syncing the plate and presets…")).toBeVisible();
+  });
+
+  it("repairs a copy from the Auto-Tune hint, refreshes the model list, and switches to the repaired model", async () => {
+    const broken: sessionApi.ModelAnalysis = {
+      ...CUBE,
+      meshIssues: { openEdges: 2, nonManifoldEdges: 1 },
+    };
+    const onSaved = vi.fn();
+    const onPick = vi.fn();
+    vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => Promise.resolve({
+      state: next({ filaments: selection.filaments, analysis: selection.model === "part-repaired.stl" ? CUBE : broken }),
+    }));
+    vi.mocked(api.printLabRepairMesh).mockResolvedValue({ name: "part-repaired.stl", format: "stl" });
+    const user = userEvent.setup();
+    render(<SlicerTab onSaved={onSaved} onPick={onPick} />);
+    await screen.findByRole("region", { name: "AI Auto-Tune" });
+    const repair = await card().findByRole("button", { name: "Repair copy" });
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "part.stl", format: "stl" },
+      { name: "part-repaired.stl", format: "stl" },
+    ]);
+    await user.click(repair);
+    expect(api.printLabRepairMesh).toHaveBeenCalledWith("part.stl", [250, 250, 250]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onPick).toHaveBeenCalledWith("part-repaired.stl"));
+    await waitFor(() => expect(screen.getByLabelText("Model")).toHaveValue("part-repaired.stl"));
+    expect(card().queryByRole("button", { name: "Repair copy" })).toBeNull();
+  });
+
+  it("shows an alert and keeps the current model when Repair copy fails", async () => {
+    const broken: sessionApi.ModelAnalysis = {
+      ...CUBE,
+      meshIssues: { openEdges: 2, nonManifoldEdges: 0 },
+    };
+    vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => Promise.resolve({
+      state: next({ filaments: selection.filaments, analysis: broken }),
+    }));
+    vi.mocked(api.printLabRepairMesh).mockRejectedValueOnce(new Error("The repaired mesh isn't watertight."));
+    const user = userEvent.setup();
+    render(<SlicerTab />);
+    await screen.findByRole("region", { name: "AI Auto-Tune" });
+    const repair = await card().findByRole("button", { name: "Repair copy" });
+    await user.click(repair);
+    const alert = await card().findByRole("alert");
+    expect(alert).toHaveClass("error");
+    expect(alert).toHaveTextContent("The repaired mesh isn't watertight.");
+    expect(screen.getByLabelText("Model")).toHaveValue("part.stl");
   });
 });
 

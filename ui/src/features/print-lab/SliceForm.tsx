@@ -22,6 +22,7 @@ import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
 import type { Flow, FlowStep } from "./flowSteps";
 import { printLabFilament } from "./ledgerApi";
 import { useLoad } from "./useLoad";
+import { useMeshRepair } from "./useMeshRepair";
 import { hasCfsBox, loadedSlots, slotAddresses, slotColors, usePrinterLink } from "./usePrinterLink";
 import { PrinterLinkPills } from "./StudioHeader";
 import { useSlicerSession } from "./useSlicerSession";
@@ -187,10 +188,11 @@ interface RunProps {
   onWaste?: (next: WasteReduction) => void;
   handle?: Ref<SliceFormHandle>;
   run?: FormRun;
+  onRepaired?: (saved: ModelFile, select: boolean) => void;
   onSlice: (job: Job, key: string) => void;
 }
 
-function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
+function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onRepaired, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -311,6 +313,14 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   const model = board.plate.items[0]?.model ?? source;
+  const currentModelRef = useRef(model);
+  useEffect(() => {
+    currentModelRef.current = model;
+  }, [model]);
+  const handleRepaired = useCallback((saved: ModelFile, from: string) => {
+    onRepaired?.(saved, currentModelRef.current === from);
+  }, [onRepaired]);
+  const { repairing, repairError, repair: repairMesh } = useMeshRepair({ onSaved: handleRepaired });
   const live = useSlicerSession(picked ? {
     model,
     plate: layoutNeeded && report.kind === "ready" ? report.layout : [],
@@ -671,6 +681,9 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
         onOrient={orient}
         onUndoOrientation={undoOrientation}
         onTune={(to) => runTuneThenReview(to)}
+        onRepair={onRepaired && model ? () => void repairMesh(model, volume?.size) : undefined}
+        repairing={repairing}
+        repairError={repairError?.model === model ? repairError.text : null}
       >
         <div className={live.reviewStatus !== "idle" ? "auto-tune-columns" : undefined}>
           <AutoTuneReview
@@ -903,7 +916,7 @@ function MachinePresets({ machine, ...rest }: RunProps & {
 
 /** Pick a saved model, a printer and presets, then slice. */
 export function SliceForm({
-  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, onWaste, handle, start = null, panes, sliced, status, next, run, onSlice,
+  candidates, picked = "", onPick, onModels, onSaved, onInputs, modelsKey, busy, ended = null, waste, onWaste, handle, start = null, panes, sliced, status, next, run, onSlice,
 }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
@@ -913,6 +926,8 @@ export function SliceForm({
   onPick?: (model: string) => void;
   /** Every file in the library, each time it is read. Pass a stable function. */
   onModels?: (files: ModelFile[]) => void;
+  /** A new file (such as a repaired copy) was saved into the library. */
+  onSaved?: () => void;
   /** What a slice would be made from now. Pass a stable function. */
   onInputs?: (inputs: SliceInputs) => void;
   /** Changes when the library gets a new file. */
@@ -940,6 +955,8 @@ export function SliceForm({
 }) {
   // The slice that had ended when a download was asked for.
   const [askedInstall, setAskedInstall] = useState<{ after: number | null } | null>(null);
+  // Bumped after saving a repaired copy so the library reloads without flashing Loading.
+  const [repairRefresh, setRepairRefresh] = useState(0);
   // A slice that downloaded the engine may still fail or stop afterwards.
   const installedBy = askedInstall !== null && ended !== askedInstall.after ? ended : null;
   const { state, reload } = useLoad(
@@ -949,9 +966,9 @@ export function SliceForm({
         return files;
       });
       return Promise.all([slicerCatalog(), models]);
-      // `modelsKey` and `installedBy` make a new function, so both are read again.
+      // `modelsKey`, `installedBy`, and `repairRefresh` make a new function, so both are read again.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [modelsKey, installedBy, onModels]),
+    }, [modelsKey, installedBy, repairRefresh, onModels]),
   );
   const [model, setModel] = useState<string | null>(start?.model ?? null);
   const [machine, setMachine] = useState<string | null>(start?.machine ?? null);
@@ -959,6 +976,15 @@ export function SliceForm({
     start ? { source: start.model, plate: startPlate(start.model, start.pose) } : null,
   );
   const [followed, setFollowed] = useState<{ start: PlateStart | null; picked: string | null }>({ start, picked: null });
+  const onRepaired = useCallback((saved: ModelFile, select: boolean) => {
+    onSaved?.();
+    setRepairRefresh((n) => n + 1);
+    if (select) {
+      setModel(saved.name);
+      setEdited(null);
+      onPick?.(saved.name);
+    }
+  }, [onSaved, onPick]);
 
   if (state.kind === "loading") return <p role="status">Loading the slicer…</p>;
   if (state.kind === "failed") {
@@ -1088,6 +1114,7 @@ export function SliceForm({
         onWaste={onWaste}
         handle={handle}
         run={run}
+        onRepaired={onRepaired}
         label={offerDownload ? `Download ${engine} & slice` : "Slice"}
         onSlice={(job, key) => {
           if (offerDownload) setAskedInstall({ after: ended });

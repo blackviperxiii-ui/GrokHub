@@ -391,7 +391,27 @@
 }
 
 .auto-tune-summary .auto-tune-geometry-hint {
-  color: var(--fg, var(--muted));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  color: var(--text);
+}
+
+.auto-tune-repair {
+  flex: none;
+  min-height: 26px;
+  padding: 2px 10px;
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+
+.auto-tune-repair-error {
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
 }
 
 .auto-tune-summary .auto-tune-learned {

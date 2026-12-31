@@ -1,0 +1,1 @@
+- Print Lab: deduplicate Auto-Tune geometry warnings, add an inline Repair copy button using the shared mesh repair flow, unify the "Measuring your model…" label, show plain face names in Auto-Orient's face picker (with raw normals in tooltips), and render Auto-Orient errors as `role="alert"`.

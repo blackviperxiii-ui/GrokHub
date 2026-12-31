@@ -6,7 +6,7 @@ import * as api from "./api";
 import * as sliceApi from "./sliceApi";
 import { goalOf, SliceForm } from "./SliceForm";
 
-vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
+vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabRepairMesh: vi.fn() }));
 vi.mock("./sliceApi", () => ({ slicerCatalog: vi.fn(), slicerOptions: vi.fn() }));
 
 const K2 = "Creality K2 Plus 0.4 nozzle";

@@ -139,7 +139,20 @@ const HOOK = `(() => {
     if (cmd === "print_lab_session_sync" || cmd === "print_lab_session_edit") {
       if (cmd === "print_lab_session_sync" && mode.measures) await new Promise((done) => setTimeout(done, mode.measures));
       const reply = await orig(cmd, args);
-      return mode.blocked ? reply : { ...reply, state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") } };
+      if (mode.blocked) return reply;
+      const analysis = mode.autoTuneOrient ? {
+        sizeMm: [40, 40, 40],
+        fitsBed: true,
+        bodies: 2,
+        floatingBodies: 1,
+        meshIssues: { openEdges: 2, nonManifoldEdges: 1 },
+        overhangs: { steepestDeg: 62, unsupportedAreaMm2: 120 },
+        bridges: { count: 1, longestMm: 18 },
+        stance: { heightToBase: 2 },
+        thin: { thinnestWallMm: null, thinnestPinMm: 0.9 },
+        joints: { printInPlace: false },
+      } : reply.state.analysis;
+      return { ...reply, state: { ...reply.state, analysis, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") } };
     }
     if (cmd === "print_lab_telemetry") {
       const seen = await orig(cmd, args);
@@ -348,9 +361,30 @@ const STATES = [
     const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
     if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
   } },
+  { name: "auto-tune-orient", mode: { autoTuneOrient: true }, async go(page) {
+    const card = page.getByRole("region", { name: "AI Auto-Tune" });
+    await card.getByRole("button", { name: "Repair copy" }).waitFor();
+    await page.getByRole("button", { name: "Auto-Orient", exact: true }).click();
+    await page.getByText("Better orientation found").waitFor();
+    await page.getByRole("button", { name: "Keep this face up", exact: true }).click();
+    const select = page.getByLabel("Decorative face");
+    await select.waitFor();
+    const options = await select.locator("option:not([disabled])").allTextContents();
+    if (!options.length || options.some((t) => /-?\d+\.\d{2},\s*-?\d+\.\d{2}/.test(t))) {
+      throw new Error(`raw normal vector in face picker: ${JSON.stringify(options)}`);
+    }
+    const summaryText = await card.locator(".auto-tune-summary").textContent();
+    if (/need repair/i.test(summaryText || "") || /Measuring mesh/.test(summaryText || "")) {
+      throw new Error(`unexpected summary wording: ${summaryText}`);
+    }
+    await card.evaluate((el) => {
+      const inspector = el.closest(".studio-scroll");
+      if (inspector) inspector.scrollTop = 0;
+    });
+  } },
   { name: "measuring", mode: { measures: 4000 }, async go(page) {
     const card = page.getByRole("region", { name: "AI Auto-Tune" });
-    await card.getByText("Measuring mesh…").waitFor({ timeout: 3000 });
+    await card.getByText("Measuring your model…").waitFor({ timeout: 3000 });
     // The rest of the form works meanwhile.
     await page.getByRole("button", { name: "Quality", exact: true }).click();
     if (await page.getByRole("button", { name: "Quality", exact: true }).getAttribute("aria-pressed") !== "true") throw new Error("the form waits for the measuring");
