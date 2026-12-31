@@ -75,7 +75,26 @@ function ToastItem({
       }}
     >
       <div role={liveRole} className="toast-body">
-        <span className="toast-text">{shownText(notice)}</span>
+        <span
+          className="toast-text"
+          role={notice.action?.kind === "channelPair" ? "button" : undefined}
+          tabIndex={notice.action?.kind === "channelPair" ? 0 : undefined}
+          onClick={() => {
+            if (notice.action?.kind === "channelPair" || notice.secondary?.kind === "channelIgnore") {
+              onDismiss(notice.id, false);
+              onAction(notice, { kind: "channels", label: "Open" });
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            if (notice.action?.kind !== "channelPair" && notice.secondary?.kind !== "channelIgnore") return;
+            event.preventDefault();
+            onDismiss(notice.id, false);
+            onAction(notice, { kind: "channels", label: "Open" });
+          }}
+        >
+          {shownText(notice)}
+        </span>
         {[notice.action, notice.secondary].map(
           (action) =>
             action && (
@@ -83,7 +102,8 @@ function ToastItem({
                 key={action.kind}
                 type="button"
                 className="toast-action"
-                onClick={() => {
+                onClick={(event) => {
+                  event.stopPropagation();
                   onDismiss(notice.id, false);
                   onAction(notice, action);
                 }}
@@ -115,6 +135,7 @@ export function ToastStack({
   suppressed = false,
   bellOpen = false,
   allowToast,
+  ready = true,
 }: {
   notices: Notices;
   /** `action` is the button pressed: the notice's `action` or its `secondary`. */
@@ -128,9 +149,11 @@ export function ToastStack({
   /** Extra interruption gate (DND, Quiet Hours, category). Skipped notices are
    * not replayed when the gate opens again. */
   allowToast?: (notice: Notice) => boolean;
+  /** False while startup notification/hush state is still loading. */
+  ready?: boolean;
 }) {
   const [state, setState] = useState(NO_TOASTS);
-  const next = syncToasts(state, notices, bellOpen, allowToast);
+  const next = syncToasts(state, notices, bellOpen, allowToast, ready);
   if (next !== state) setState(next);
   const shown = visibleToasts(next, notices);
   const lastShownRef = useRef<Notice[]>([]);

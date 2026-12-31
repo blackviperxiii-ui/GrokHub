@@ -42,13 +42,16 @@ export function toastDuration(notice: Notice): number | null {
     page. While the bell is open nothing shows, and what arrived meanwhile
     stays in the bell: toasts resume with the next new notice after it closes.
     `allow` skips interruptions (DND, Quiet Hours, category off) without
-    replaying them later: lastSeenId still advances. */
+    replaying them later: lastSeenId still advances. While `ready` is false
+    (startup hush state still loading), nothing is raised or marked seen. */
 export function syncToasts(
   state: ToastState,
   notices: Notices,
   bellOpen = false,
   allow?: (notice: Notice) => boolean,
+  ready = true,
 ): ToastState {
+  if (!ready) return state;
   const lastSeenId = notices.next - 1;
   if (bellOpen) {
     return state.ids.length === 0 && state.lastSeenId === lastSeenId ? state : { ...state, ids: [], lastSeenId };

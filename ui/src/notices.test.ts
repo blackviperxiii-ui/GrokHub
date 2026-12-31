@@ -425,6 +425,24 @@ describe("the saved bell", () => {
     expect(NOTICES_STORAGE_KEY).toBe("shell.notices.v1");
   });
 
+  it("persists channel Pair and Ignore actions by request id with no pairing code", () => {
+    const store = memoryStore();
+    const n = pushNotice(NO_NOTICES, "info", "@user on Telegram wants to message Nyx", 1, {
+      priority: "high",
+      delivery: "toast+bell",
+      action: { kind: "channelPair", label: "Pair", id: "req-abc" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-abc" },
+      dedupKey: "channel-pair:req-abc",
+      once: true,
+    });
+    saveNotices(n, store);
+    const back = loadNotices(store);
+    expect(back.items[0].action).toEqual({ kind: "channelPair", label: "Pair", id: "req-abc" });
+    expect(back.items[0].secondary).toEqual({ kind: "channelIgnore", label: "Ignore", id: "req-abc" });
+    expect(JSON.stringify(back)).not.toMatch(/[A-Z0-9]{4}-[A-Z0-9]{4}/);
+    expect(JSON.stringify(back)).not.toContain('"code"');
+  });
+
   it("does not keep an update entry: the shell says after a restart whether one still waits", () => {
     const store = memoryStore();
     let n = pushUpdateNotice(NO_NOTICES, "3.18.0", 1);

@@ -91,10 +91,18 @@ fn direct_message(update: &Value) -> Option<Incoming> {
     })
 }
 
-/// The reply to a sender who isn't paired yet.
+/// The reply to a Discord or Slack sender who isn't paired yet (no QR route).
 pub fn pairing_text(code: &str) -> String {
     format!(
-        "This assistant only talks to people its owner paired. To pair this chat, ask the owner to enter the code {code} in the app on their computer. The code lasts an hour."
+        "This assistant only talks to people its owner paired. To pair this chat, ask the owner to open Nyx on their computer and approve it from the notification, or enter code {code} under Connectors → Phone and chat apps. The code lasts an hour."
+    )
+}
+
+/// Telegram reply: same places as [`pairing_text`], plus the in-app start-link
+/// QR (`Pair a phone with a QR code` under Connectors → Phone and chat apps).
+pub fn telegram_pairing_text(code: &str) -> String {
+    format!(
+        "This assistant only talks to people its owner paired. To pair this chat, ask the owner to open Nyx on their computer and approve it from the notification, scan the Telegram QR under Connectors → Phone and chat apps, or enter code {code} there. The code lasts an hour."
     )
 }
 
@@ -149,7 +157,7 @@ pub fn step(trust: &mut DmTrust, msg: Incoming, now_ms: u64) -> Step {
         Inbound::Trusted => Step::Forward(msg),
         Inbound::Pair { code, fresh: true } => Step::Reply {
             chat_id: msg.chat_id,
-            text: pairing_text(&code),
+            text: telegram_pairing_text(&code),
         },
         Inbound::Pair { fresh: false, .. } | Inbound::Busy => Step::Drop,
     }
@@ -249,8 +257,12 @@ mod tests {
         };
         assert_eq!(chat_id, 5001);
         let code = trust.pending[0].code.clone();
-        assert_eq!(text, pairing_text(&code));
+        assert_eq!(text, telegram_pairing_text(&code));
         assert!(text.contains(&code));
+        assert!(text.contains("approve it from the notification"));
+        assert!(text.contains("Connectors → Phone and chat apps"));
+        assert!(text.contains("scan the Telegram QR"));
+        assert!(!pairing_text(&code).contains("Telegram QR"));
         // Asking again doesn't make it repeat.
         assert_eq!(step(&mut trust, msg.clone(), NOW + 1), Step::Drop);
         trust.approve(&code, NOW + 2).unwrap();
@@ -303,7 +315,8 @@ mod tests {
         let Step::Reply { text, .. } = step(&mut trust, msg("/start deadbeef"), NOW) else {
             panic!("a wrong payload gets the normal code");
         };
-        assert_eq!(text, pairing_text(&trust.pending[0].code));
+        assert_eq!(text, telegram_pairing_text(&trust.pending[0].code));
+        assert!(text.contains("scan the Telegram QR"));
         assert_eq!(
             step(&mut trust, msg(&format!("/start {secret}")), NOW + 1),
             Step::Reply {

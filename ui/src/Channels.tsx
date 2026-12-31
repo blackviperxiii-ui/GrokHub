@@ -19,11 +19,14 @@ import {
   type StartQr,
 } from "./channelsApi";
 import { PRODUCT_NAME } from "./brand";
+import { PendingPairs } from "./features/channel-pairing/PendingPairs";
+import { PAIRING_CHANGED_EVENT, refreshPendingPairs } from "./features/channel-pairing/pairingStore";
 import { copyText } from "./features/clipboard/copyText";
 import { startPoll } from "./features/poll/startPoll";
+import { subscribe } from "./transport";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 
-export const CHANNELS_NOTE = `Message ${PRODUCT_NAME} from your phone through a bot you made. Anyone else who messages the bot gets a pairing code and nothing more, until you enter that code here.`;
+export const CHANNELS_NOTE = `Message ${PRODUCT_NAME} from your phone through a bot you made. Anyone else who messages the bot appears under Waiting to pair — tap Pair there, or enter their code in the Pairing code form below as a fallback.`;
 
 export const WEBHOOKS_NOTE = `A service you use (a deploy, a form, a store) can trigger ${PRODUCT_NAME} with a signed POST. It sends X-Webhook-Timestamp (Unix seconds) and X-Webhook-Signature: sha256= then the HMAC-SHA256 of "timestamp.body" with the secret. The hub listens while this computer is shared on the Devices page.`;
 
@@ -81,6 +84,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [copied, setCopied] = useState<"link" | "secret" | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const lastFocusedTrigger = useRef(0);
   const copyTimer = useRef<number | undefined>(undefined);
   const busyRef = useRef(false);
   const telegramPairedAtQr = useRef(0);
@@ -109,9 +113,22 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
         fail(err);
       },
     );
+    void refreshPendingPairs();
   }, [fail]);
 
   useEffect(fetchChannels, [fetchChannels]);
+
+  useEffect(() => {
+    void refreshPendingPairs();
+    let stop: (() => void) | undefined;
+    void subscribe(PAIRING_CHANGED_EVENT, () => {
+      fetchChannels();
+      void refreshPendingPairs();
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, [fetchChannels]);
 
   function retry() {
     setLoadIssue("retrying");
@@ -120,7 +137,8 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   }
 
   useEffect(() => {
-    if (!focusTrigger || !shown) return;
+    if (!focusTrigger || !shown || lastFocusedTrigger.current === focusTrigger) return;
+    lastFocusedTrigger.current = focusTrigger;
     sectionRef.current?.scrollIntoView?.({ block: "start" });
     sectionRef.current?.focus({ preventScroll: true });
   }, [focusTrigger, shown]);
@@ -191,6 +209,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
       setShown(next);
       setSecret(next.newSecret);
       ok(next.status);
+      void refreshPendingPairs();
       return true;
     } catch (err) {
       if (mounted.current) fail(err);
@@ -448,6 +467,15 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
           {REFRESH_LABEL}
         </button>
       </div>
+      <PendingPairs
+        sectionRef={sectionRef}
+        onResolved={(next) => {
+          setShown(next);
+          if (next.status) ok(next.status);
+          void refreshPendingPairs();
+        }}
+        onError={fail}
+      />
       {telegram && (
         <ul className="rows" aria-label="Easiest: Telegram">
           {renderChannel(telegram, true)}
@@ -461,15 +489,6 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
           </ul>
         </>
       )}
-      {shown.pending.length > 0 && (
-        <ul className="rows" aria-label="Waiting to pair">
-          {shown.pending.map((p) => (
-            <li key={`${p.channel}-${p.code}`} className="card-status">
-              {p.label || "Someone"} on {nameOf(p.channel)} was sent a code
-            </li>
-          ))}
-        </ul>
-      )}
       <form className="card-buttons" onSubmit={(e) => void approve(e)}>
         <label>
           Pairing code
@@ -479,6 +498,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
           Pair
         </button>
       </form>
+      <p className="note">Alternative: enter the code the sender was shown if you prefer not to use Pair above.</p>
       {shown.paired.length > 0 && (
         <ul className="rows" aria-label="Paired senders">
           {shown.paired.map((p) => (

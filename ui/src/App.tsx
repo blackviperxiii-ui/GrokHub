@@ -24,6 +24,13 @@ import {
   LOW_FILAMENT_QUESTION,
   useLowFilamentNotice,
 } from "./features/print-lab/useLowFilamentNotice";
+import {
+  clearPairingNotice,
+  ignorePending,
+  pairPending,
+  refreshPendingPairs,
+  useChannelPairingNotices,
+} from "./features/channel-pairing/pairingStore";
 import { setLowFilamentPrefs } from "./features/print-lab/lowFilamentApi";
 import { announceProviders } from "./features/openrouter/providersChanged";
 import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
@@ -346,6 +353,9 @@ export function App() {
     printCriticalAlerts: true,
   });
   const [notifyHush, setNotifyHush] = useState<NotifyHush>(NO_HUSH);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [hushLoaded, setHushLoaded] = useState(false);
+  const hushReady = capsLoaded && settingsLoaded && (!caps.notifications || hushLoaded);
   const [activityOpen, setActivityOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "denied",
@@ -493,6 +503,7 @@ export function App() {
       );
     }, []),
   );
+  useChannelPairingNotices(inShell() && !caps.remote, setNotices, hushReady);
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
     (kind: NoticeKind, conversationId: string, words: (name: string) => string, label: string) => {
@@ -572,7 +583,9 @@ export function App() {
         notifyProactive: s.notifyProactive,
         printCriticalAlerts: s.printCriticalAlerts,
       });
-      setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      if (typeof s.dnd === "boolean") {
+        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      }
     };
     getSettings().then(
       (s) => {
@@ -580,8 +593,11 @@ export function App() {
         setDockPanels(s.dockPanels ?? false);
         if (s.dockLayout) setDockLayout(s.dockLayout);
         applyNotify(s);
+        if (!dropped) setSettingsLoaded(true);
       },
-      () => {},
+      () => {
+        if (!dropped) setSettingsLoaded(true);
+      },
     );
     // A local read, so a chat's dock item can open its work card.
     getWorkboard().then(
@@ -631,7 +647,9 @@ export function App() {
           notifyProactive: s.notifyProactive,
           printCriticalAlerts: s.printCriticalAlerts,
         });
-        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+        if (typeof s.dnd === "boolean") {
+          setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+        }
       },
       () => {},
     );
@@ -640,16 +658,31 @@ export function App() {
   // muted mark and toast gate in sync.
   useEffect(() => {
     if (!caps.notifications || caps.remote) return;
+    let alive = true;
     const read = () =>
       getNotificationStatus().then(
         (status) => {
-          setNotifyHush({ dnd: status.dnd, quiet: status.quiet, gaming: status.gaming });
-          setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          if (!alive) return;
+          if (status && typeof status.dnd === "boolean") {
+            setNotifyHush({
+              dnd: status.dnd,
+              quiet: Boolean(status.quiet),
+              gaming: Boolean(status.gaming),
+            });
+            setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          }
+          setHushLoaded(true);
         },
-        () => {},
+        () => {
+          if (alive) setHushLoaded(true);
+        },
       );
     void read();
-    return startPoll(() => void read(), { intervalMs: 30_000 });
+    const stop = startPoll(() => void read(), { intervalMs: 30_000 });
+    return () => {
+      alive = false;
+      stop();
+    };
   }, [caps.notifications, caps.remote]);
   // Read the name and picture again with each view, as above; Settings and
   // Get to know you also hand over a change the moment it lands.
@@ -1190,6 +1223,10 @@ export function App() {
   }
   /** Opens what a bell button or a clicked desktop notification points at. A
    * page this build doesn't have leaves the view where it is. */
+  function openAndFocusChannels() {
+    setChannelsFocus((n) => n + 1);
+    openView("connectors");
+  }
   function openTarget(target: NavigateTarget | { kind: "chat" } | { kind: "printLab"; printer?: string }) {
     if (target.kind === "chat") {
       if ("id" in target && target.id) openSaved(target.id);
@@ -1198,6 +1235,7 @@ export function App() {
     else if (target.kind === "printLab") openPrintLab("printers", undefined, target.printer || undefined);
     else if (target.kind === "automations") openView("automations");
     else if (target.kind === "workboard") openView("workboard");
+    else if (target.kind === "channels") openAndFocusChannels();
     else openView("pulse");
   }
   useEffect(() => {
@@ -1207,6 +1245,33 @@ export function App() {
     // Used from the bell or from its toast, an entry is read.
     setNotices((now) => markNoticeRead(spendAction(now, picked.id), picked.id));
     if (action.kind === "draft") ask(action.text);
+    else if (action.kind === "channels") {
+      setNoticeOpen(false);
+      openAndFocusChannels();
+    }
+    else if (action.kind === "channelPair" || action.kind === "channelIgnore") {
+      const id = action.id;
+      const run = action.kind === "channelPair" ? pairPending(id) : ignorePending(id);
+      void run.then(
+        () => {
+          setNotices((now) => clearPairingNotice(now, id));
+          void refreshPendingPairs();
+        },
+        (err) => {
+          const text = err instanceof Error ? err.message : String(err);
+          notify(
+            "error",
+            text.toLowerCase().includes("expired")
+              ? "This pairing request expired. Ask the sender to message again."
+              : `Pairing update failed: ${errorText(err)}`,
+            undefined,
+            "Phone and chat apps",
+            { category: "system" },
+          );
+          void refreshPendingPairs();
+        },
+      );
+    }
     else if (
       action.kind === "chat" ||
       action.kind === "printLab" ||
@@ -1361,10 +1426,7 @@ export function App() {
                 if (failure) notify("error", failure, undefined, "Home", { category: "system" });
                 run({ kind: "settings", section });
               }}
-              onOpenChannels={() => {
-                setChannelsFocus((n) => n + 1);
-                openView("connectors");
-              }}
+              onOpenChannels={openAndFocusChannels}
               activity={Object.values(activity)}
               onUndoToast={(message, onUndo, durationMs) => {
                 const id = `home:${++homeUndoSeqRef.current}`;
@@ -1830,6 +1892,7 @@ export function App() {
         suppressed={modalOpen || activityOpen}
         bellOpen={noticeOpen}
         allowToast={(n) => toastAllowed(n, notifyPrefs, notifyHush)}
+        ready={hushReady}
       />
     </div>
   );

@@ -45,8 +45,9 @@ pub struct ChannelView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingView {
+    /// Stable request id for one-tap Pair / Ignore. Never a pairing code.
+    pub id: String,
     pub channel: ChannelKind,
-    pub code: String,
     /// `@username` or the name the sender shows.
     pub label: String,
     pub expires_ms: u64,
@@ -252,15 +253,17 @@ pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> C
             }
         })
         .collect();
-    let trust = DmTrust::load(config_dir);
+    let trust = {
+        let _guard = msg_channels::trust_lock();
+        DmTrust::load_ensured(config_dir)
+    };
     let now = nyx_core::now_ms();
     let pending = trust
-        .pending
-        .iter()
-        .filter(|p| p.expires_ms > now)
+        .live_pending(now)
+        .into_iter()
         .map(|p| PendingView {
+            id: p.id.clone(),
             channel: p.channel,
-            code: p.code.clone(),
             label: p.label.clone(),
             expires_ms: p.expires_ms,
         })
@@ -579,7 +582,8 @@ pub fn connect(
 /// Signal reads only the person's own Note to Self, so their number is
 /// paired with no code: there is nobody else to approve.
 fn pair_owner(config_dir: &Path, account: &str) -> Result<(), String> {
-    let mut trust = DmTrust::load(config_dir);
+    let _guard = msg_channels::trust_lock();
+    let mut trust = DmTrust::load_ensured(config_dir);
     trust.pair(ChannelKind::Signal, account);
     trust.save(config_dir)
 }
@@ -599,23 +603,72 @@ pub fn disconnect(
     ))
 }
 
-/// Approve the code a stranger was sent: from now on their messages count.
-pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
-    let mut trust = DmTrust::load(config_dir);
-    let approved = trust.approve(code, nyx_core::now_ms());
-    // A wrong code still counts toward the limit, so save either way.
-    trust.save(config_dir)?;
-    let pending = approved?;
+fn paired_status(pending: &msg_channels::Pending) -> String {
     let who = if pending.label.is_empty() {
         pending.sender.clone()
     } else {
         pending.label.clone()
     };
+    format!("Paired {who} on {}.", name(pending.channel))
+}
+
+fn emit_pairing_changed(config_dir: &Path) {
+    crate::channel_pairing::emit_changed(config_dir);
+}
+
+/// Approve the code a stranger was sent: from now on their messages count.
+pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
+    let pending = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let approved = trust.approve(code, nyx_core::now_ms());
+        // A wrong code still counts toward the limit, so save either way.
+        trust.save(config_dir)?;
+        approved?
+    };
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
-        Some(format!("Paired {who} on {}.", name(pending.channel))),
+        Some(paired_status(&pending)),
     ))
+}
+
+/// Pair by the stable request id from a notification or inline Pair button.
+pub fn approve_pending(
+    config_dir: &Path,
+    store: &dyn Backend,
+    id: &str,
+) -> Result<ChannelsView, String> {
+    let pending = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let approved = trust.approve_pending(id, nyx_core::now_ms())?;
+        trust.save(config_dir)?;
+        approved
+    };
+    emit_pairing_changed(config_dir);
+    Ok(view(
+        config_dir,
+        store,
+        Some(paired_status(&pending)),
+    ))
+}
+
+/// Ignore a pending pairing request by id without pairing the sender.
+pub fn ignore_pending(
+    config_dir: &Path,
+    store: &dyn Backend,
+    id: &str,
+) -> Result<ChannelsView, String> {
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        trust.reject_pending(id, nyx_core::now_ms())?;
+        trust.save(config_dir)?;
+    }
+    emit_pairing_changed(config_dir);
+    Ok(view(config_dir, store, Some("Ignored that pairing request.".into())))
 }
 
 /// Let mail from `sender` reach the assistant. Email has no pairing code:
@@ -629,9 +682,13 @@ pub fn allow_email_sender(
     if !msg_email::valid_address(&sender) {
         return Err("That isn't an email address.".into());
     }
-    let mut trust = DmTrust::load(config_dir);
-    trust.pair(ChannelKind::Email, &sender);
-    trust.save(config_dir)?;
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        trust.pair(ChannelKind::Email, &sender);
+        trust.save(config_dir)?;
+    }
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
@@ -648,12 +705,16 @@ pub fn unpair(
     kind: ChannelKind,
     sender: &str,
 ) -> Result<ChannelsView, String> {
-    let mut trust = DmTrust::load(config_dir);
-    if !trust.revoke(kind, sender) {
-        return Err("That sender isn't paired.".into());
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        if !trust.revoke(kind, sender) {
+            return Err("That sender isn't paired.".into());
+        }
+        trust.save(config_dir)?;
     }
-    trust.save(config_dir)?;
     crate::channel_asks::set_approver(config_dir, kind, sender, false)?;
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
@@ -687,12 +748,17 @@ pub fn telegram_qr(config_dir: &Path, store: &dyn Backend) -> Result<StartQr, St
 /// The link for `bot` is saved before it is shown, so any QR the page shows
 /// can pair. Each one replaces the last.
 fn start_qr(config_dir: &Path, bot: &str, now_ms: u64) -> Result<StartQr, String> {
-    let mut trust = DmTrust::load(config_dir);
-    let secret = trust.issue_start_link(ChannelKind::Telegram, now_ms);
-    let link = msg_telegram::start_link_url(bot, &secret)
-        .ok_or_else(|| format!("Telegram's bot name {bot} can't make a link."))?;
-    let svg = msg_channels::qr_svg(&link, QR_PX)?;
-    trust.save(config_dir)?;
+    let (link, svg) = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let secret = trust.issue_start_link(ChannelKind::Telegram, now_ms);
+        let link = msg_telegram::start_link_url(bot, &secret)
+            .ok_or_else(|| format!("Telegram's bot name {bot} can't make a link."))?;
+        let svg = msg_channels::qr_svg(&link, QR_PX)?;
+        trust.save(config_dir)?;
+        (link, svg)
+    };
+    emit_pairing_changed(config_dir);
     Ok(StartQr {
         link,
         svg,
@@ -960,12 +1026,15 @@ mod tests {
         assert_eq!(
             before.pending,
             vec![PendingView {
+                id: trust.pending[0].id.clone(),
                 channel: ChannelKind::Telegram,
-                code: code.clone(),
                 label: "@user".into(),
                 expires_ms: trust.pending[0].expires_ms,
             }]
         );
+        let json = serde_json::to_value(&before.pending[0]).unwrap();
+        assert!(json.get("code").is_none());
+        assert!(json.get("id").is_some());
 
         assert_eq!(
             approve(&dir, &store, "WRONG-1").unwrap_err(),
