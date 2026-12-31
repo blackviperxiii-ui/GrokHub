@@ -457,4 +457,30 @@ mod tests {
         assert!(summary.rows.is_empty());
         assert_eq!(summary.total, 0);
     }
+
+    #[test]
+    fn playbook_mismatch_log_is_events_only_not_a_router() {
+        // Mismatch logging must never import or call the Auto Router / bandit.
+        // Strip the test module so this file's own guard strings don't match.
+        let src = include_str!("playbook_log.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in [
+            "nyx_agent::route",
+            "bandit::",
+            "Router::",
+            "choose_planner",
+            "note_switch",
+            "route::",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "playbook_log must stay log-only; found {forbidden}"
+            );
+        }
+        assert!(scheduling_vs_game_tuning_mismatch(
+            "schedule",
+            "personal",
+            "gaming"
+        ));
+    }
 }
