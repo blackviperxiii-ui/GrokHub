@@ -1,0 +1,1 @@
+- Docs: AGENTS.md and CLAUDE.md now document local verification and no hold labels.
