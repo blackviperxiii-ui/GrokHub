@@ -734,6 +734,38 @@ fn four_color_bands_from_the_ai_bring_their_filaments_and_survive_a_goal() {
     assert_eq!(setting(&s, "colorChanges"), json!([[], "preset", null]));
 }
 
+#[test]
+fn cfs_slot_and_color_sync_keeps_ai_color_bands() {
+    let mut s = Session::new(&registry(), K2);
+    let bands =
+        json!([{"z": 5.0, "filament": 2}, {"z": 10.0, "filament": 3}, {"z": 15.0, "filament": 4}]);
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "colorChanges", "value": bands, "why": "Four stripes."}]}),
+    );
+    assert_eq!(s.selection().filaments.len(), 4);
+
+    // The UI assigns CFS slots, loaded materials, and colors after Auto-Tune
+    // adds the band filaments. That routing must not wipe ColorChanges.
+    let mut routed = s.selection().clone();
+    for (i, filament) in routed.filaments.iter_mut().enumerate() {
+        filament.slot = Some(format!("A{}", i + 1));
+        filament.loaded = Some("PLA".into());
+        filament.color = Some(format!("#{:02x}{:02x}{:02x}", i * 40, 80, 120));
+    }
+    routed.keep_slots = true;
+    s.select(&registry(), routed).unwrap();
+    assert_eq!(
+        setting(&s, "colorChanges"),
+        json!([bands, "ai", "Four stripes."])
+    );
+    assert_eq!(
+        s.selection().filaments[0].slot.as_deref(),
+        Some("A1"),
+        "slot sync must stick"
+    );
+}
+
 fn nested_star(gap: f64) -> ModelAnalysis {
     use crate::print3d::model_analysis::{
         Bridges, FlatUndersides, Joints, Overhangs, Stance, Thin,

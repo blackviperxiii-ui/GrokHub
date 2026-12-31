@@ -587,7 +587,7 @@ fn a_job_an_engine_would_get_wrong_is_refused_with_what_to_do() {
     };
     assert_eq!(
         two.refusal(EngineId::CrealityPrint, &job),
-        "invalid slice request: Creality Print can't turn models to print better. Leave orienting off, or choose OrcaSlicer in Settings"
+        "invalid slice request: Creality Print requires an explicit placement. Apply Auto-Orient in Print Lab first"
     );
     let painted = saved_project(&[[40.0, 50.0]], r#" paint_color="8""#, None);
     two.add("painted.3mf", &painted);
@@ -710,22 +710,9 @@ fn orca_takes_the_models_as_they_are_unless_filaments_are_assigned() {
         orient: true,
         ..bench.job()
     };
-    assert_eq!(
-        bench.args(EngineId::OrcaSlicer, &job),
-        [
-            "--slice=0",
-            "--arrange=1",
-            "--orient=1",
-            "--datadir",
-            "DIR/data",
-            "--outputdir",
-            "DIR/out",
-            "--export-3mf",
-            "sliced.gcode.3mf",
-            "--",
-            "DIR/job.3mf"
-        ]
-    );
+    for engine in [EngineId::OrcaSlicer, EngineId::BambuStudio] {
+        assert!(bench.refusal(engine, &job).contains("Auto-Orient"));
+    }
 }
 
 #[test]
@@ -931,6 +918,43 @@ fn measured_sizes_round_trip_through_engine_profiles() {
 }
 
 #[test]
+fn prusaslicer_injects_marlin_linear_advance_when_flavor_is_not_klipper() {
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench.profiles.tune(Tuning::default(), &[Some(0.042)]).unwrap();
+    bench
+        .profiles
+        .machine
+        .insert("gcode_flavor".into(), json!("marlin"));
+    bench.args(EngineId::PrusaSlicer, &bench.job());
+    let ini = fs::read_to_string(bench.scratch.0.join("job/presets.ini")).unwrap();
+    assert!(!ini.contains("pressure_advance ="), "{ini}");
+    let filament = ini
+        .lines()
+        .find(|l| l.starts_with("start_filament_gcode = "))
+        .unwrap();
+    assert!(
+        filament.contains("M900 K0.042"),
+        "Marlin printers need M900 in start_filament_gcode, got {filament}"
+    );
+    assert!(
+        !filament.contains("SET_PRESSURE_ADVANCE"),
+        "{filament}"
+    );
+}
+
+#[test]
+fn orcaslicer_profile_carries_measured_pressure_advance_keys() {
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench.profiles.tune(Tuning::default(), &[Some(0.036)]).unwrap();
+    let project = job::project(&bench.job(), "OrcaSlicer-2.5.4").unwrap();
+    let raw = entry(&project.package, "Metadata/project_settings.config").unwrap();
+    let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(config["pressure_advance"], json!(["0.036"]));
+    assert_eq!(config["enable_pressure_advance"], json!(["1"]));
+    assert_eq!(config["adaptive_pressure_advance"], json!(["0"]));
+}
+
+#[test]
 fn prusa_omits_excessive_compensation_and_unmeasured_pa() {
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
     bench.profiles.tune(Tuning::default(), &[]).unwrap();
@@ -1009,7 +1033,6 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         "support_material_buildplate_only = 1",
         "filament_shrinkage_compensation_xy = 6",
         "filament_shrinkage_compensation_z = 1",
-        "pressure_advance = 0.036",
         "extrusion_multiplier = 0.95",
         "filament_max_volumetric_speed = 23",
         "autoemit_temperature_commands = 0",
@@ -1018,6 +1041,12 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
     ] {
         assert!(lines.contains(&line), "{line} is not in\n{ini}");
     }
+    // PrusaSlicer ignores a pressure_advance INI key; the measured value must
+    // ride in start_filament_gcode as firmware G-code instead.
+    assert!(
+        !ini.contains("pressure_advance ="),
+        "obsolete pressure_advance INI key must not be written:\n{ini}"
+    );
     let start = lines
         .iter()
         .find(|l| l.starts_with("start_gcode = "))
@@ -1031,7 +1060,7 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         .find(|l| l.starts_with("start_filament_gcode = "))
         .unwrap();
     assert!(
-        filament.contains("M104 S220") && !filament.contains("SET_PRESSURE_ADVANCE"),
+        filament.ends_with("M104 S220\\nSET_PRESSURE_ADVANCE ADVANCE=0.036\""),
         "{filament}"
     );
 }
@@ -1668,11 +1697,13 @@ fn live_engines_slice_two_models() {
         assert!(gcode.contains("START_PRINT EXTRUDER_TEMP=220 BED_TEMP=50") || machine != K2);
         if machine == K2 {
             match id {
-                EngineId::PrusaSlicer => assert!(gcode.contains("M572")),
                 EngineId::CuraEngine => {
                     assert!(!gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036"))
                 }
-                _ => assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036")),
+                _ => assert!(
+                    gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036"),
+                    "{id:?} must emit measured PA for Klipper"
+                ),
             }
         }
         // Print Lab turns calibration off for a measured pressure advance.

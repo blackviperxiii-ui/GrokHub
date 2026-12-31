@@ -197,6 +197,20 @@ impl<'a> Settings<'a> {
             .filter(|w| *w > 0.0)
     }
 
+    /// The G-code that sets the filament's pressure advance on this printer.
+    /// PrusaSlicer ignores a `pressure_advance` INI key, so callers inject this
+    /// into start filament G-code instead.
+    pub fn pressure_advance(&self) -> Option<String> {
+        if !self.on("enable_pressure_advance") {
+            return None;
+        }
+        let advance = self.number("pressure_advance")?;
+        Some(match self.text("gcode_flavor").as_deref() {
+            Some("klipper") => format!("SET_PRESSURE_ADVANCE ADVANCE={advance}"),
+            _ => format!("M900 K{advance}"),
+        })
+    }
+
     /// Emit settings shared between the two single-filament engines. Keep
     /// measured percentages in the profiles until this last conversion.
     pub fn translated(&self, id: EngineId, mut set: impl FnMut(&str, String)) {

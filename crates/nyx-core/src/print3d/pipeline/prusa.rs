@@ -397,12 +397,11 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
         escaped(&s.heated(&gcode("machine_start_gcode")?)),
     );
     set("end_gcode", escaped(&gcode("machine_end_gcode")?));
-    let start = gcode("filament_start_gcode")?;
-    if let Some(advance) = s
-        .number("pressure_advance")
-        .filter(|_| s.on("enable_pressure_advance"))
-    {
-        set("pressure_advance", advance.to_string());
+    // PrusaSlicer discards `pressure_advance` as an obsolete INI key. Inject
+    // the flavor-specific firmware command into filament start G-code instead.
+    let mut start = gcode("filament_start_gcode")?;
+    if let Some(advance) = s.pressure_advance() {
+        start = format!("{}\n{advance}", start.trim_end());
     }
     let quoted = |text: &str| format!("\"{}\"", escaped(text).replace('"', "\\\""));
     set("start_filament_gcode", quoted(&start));
