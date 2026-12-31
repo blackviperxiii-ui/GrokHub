@@ -204,6 +204,29 @@ fn a_failed_check_shows_on_the_updates_view_until_one_works() {
 
 #[cfg(desktop)]
 #[test]
+fn the_updates_view_names_a_kept_previous_windows_installer() {
+    let dir = std::env::temp_dir().join(format!("shell-update-prev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("bin")).expect("dir");
+    assert_eq!(UpdateView::now(&dir).previous_version, None);
+    crate::update_rollback::save_windows_candidate(&dir, "3.5.0-beta.9", b"installer", None)
+        .expect("candidate");
+    crate::update_rollback::prepare_windows(
+        &dir,
+        &dir.join("bin/nyx-agent.exe"),
+        "3.5.0-beta.9",
+        "3.5.0-beta.10",
+    )
+    .expect("prepare");
+    assert_eq!(
+        UpdateView::now(&dir).previous_version.as_deref(),
+        Some("3.5.0-beta.9")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(desktop)]
+#[test]
 fn a_release_with_no_entry_for_this_computer_reads_plainly() {
     use tauri_plugin_updater::Error;
     assert_eq!(

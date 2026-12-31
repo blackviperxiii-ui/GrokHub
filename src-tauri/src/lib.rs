@@ -5428,15 +5428,21 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let running = shell_update::version();
-                if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
-                    let mut cmd = nyx_core::proc_util::command(&old);
-                    let visible_update = shell_update::take_update_restart(&config_dir);
-                    cmd.args(std::env::args_os().skip(1).filter(|arg| {
-                        !(visible_update
-                            && os_extras::at_login([arg.to_string_lossy().into_owned()]))
-                    }));
-                    let _ = cmd.spawn();
-                    std::process::exit(0);
+                match update_rollback::on_launch(&config_dir, &running) {
+                    update_rollback::LaunchAction::Continue => {}
+                    update_rollback::LaunchAction::Relaunch(old) => {
+                        let mut cmd = nyx_core::proc_util::command(&old);
+                        let visible_update = shell_update::take_update_restart(&config_dir);
+                        cmd.args(std::env::args_os().skip(1).filter(|arg| {
+                            !(visible_update
+                                && os_extras::at_login([arg.to_string_lossy().into_owned()]))
+                        }));
+                        let _ = cmd.spawn();
+                        std::process::exit(0);
+                    }
+                    update_rollback::LaunchAction::ExitAfterInstaller => {
+                        std::process::exit(0);
+                    }
                 }
                 let dir = config_dir.clone();
                 std::thread::spawn(move || {
@@ -6484,6 +6490,7 @@ pub fn run() {
             commands::updates::install_shell_update,
             commands::updates::get_shell_update_phase,
             commands::updates::restart_shell_update,
+            commands::updates::go_back_shell_update,
             #[cfg(desktop)]
             os_extras::get_autostart,
             #[cfg(desktop)]

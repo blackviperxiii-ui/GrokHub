@@ -372,6 +372,8 @@ pub struct UpdateView {
     pub available: Option<String>,
     /// Set when the last update was rolled back because it didn't stay up.
     pub rolled_back: Option<String>,
+    /// Lasting previous signed version kept for go-back (Windows / macOS).
+    pub previous_version: Option<String>,
     /// Why the newest update check failed, until one works.
     pub check_failed: Option<String>,
 }
@@ -393,6 +395,10 @@ impl UpdateView {
             rolled_back: crate::update_rollback::rolled_back_note(config_dir),
             #[cfg(not(desktop))]
             rolled_back: None,
+            #[cfg(desktop)]
+            previous_version: crate::update_rollback::previous_version(config_dir),
+            #[cfg(not(desktop))]
+            previous_version: None,
             check_failed: last_check_failed(),
         }
     }
@@ -744,18 +750,54 @@ pub mod plugin {
             .take()
             .ok_or_else(|| "no update ready to restart into".to_string())?;
         let remote = staged.update.version.clone();
-        // An AppImage, or a prebuilt user install under `…/bin`, keeps a copy
-        // of itself, so a new version that can't stay up is rolled back
-        // (crate::update_rollback). Without the copy the update still installs.
+        let from = version();
+        // Keep a signed copy of the previous version so a bad update can be
+        // rolled back (crate::update_rollback). Without the copy the update
+        // still installs.
         let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
         let exe = std::env::current_exe().unwrap_or_default();
-        if let Some(target) = rollback_target(appimage.as_deref(), &exe, config_dir) {
-            if let Err(e) =
-                crate::update_rollback::prepare(config_dir, &target, &version(), &remote)
-            {
-                eprintln!("update rollback prepare failed: {e}");
-                crate::update_rollback::abandon(config_dir);
+        let os = std::env::consts::OS;
+        match os {
+            "linux" => {
+                if let Some(target) = rollback_target(appimage.as_deref(), &exe, config_dir) {
+                    if let Err(e) =
+                        crate::update_rollback::prepare(config_dir, &target, &from, &remote)
+                    {
+                        eprintln!("update rollback prepare failed: {e}");
+                        crate::update_rollback::abandon(config_dir);
+                    }
+                }
             }
+            "windows" => {
+                if let Err(e) =
+                    crate::update_rollback::prepare_windows(config_dir, &exe, &from, &remote)
+                {
+                    eprintln!("update rollback prepare failed: {e}");
+                    crate::update_rollback::abandon(config_dir);
+                }
+                // Must save before install: Windows exits inside the installer.
+                if let Err(e) = crate::update_rollback::save_windows_candidate(
+                    config_dir,
+                    &remote,
+                    &staged.bytes,
+                    Some(staged.update.signature.as_str()),
+                ) {
+                    eprintln!("update rollback candidate save failed: {e}");
+                }
+            }
+            "macos" => {
+                if let Some(app_bundle) = crate::update_rollback::mac_app_bundle(&exe) {
+                    if let Err(e) =
+                        crate::update_rollback::prepare_mac(config_dir, &app_bundle, &from, &remote)
+                    {
+                        eprintln!("update rollback prepare failed: {e}");
+                        crate::update_rollback::abandon(config_dir);
+                    }
+                } else {
+                    eprintln!("update rollback prepare failed: not running from a .app");
+                }
+            }
+            _ => {}
         }
         // Windows exits inside install, so record the visible restart first.
         if let Err(e) = mark_update_restart(config_dir) {
