@@ -273,10 +273,12 @@ pub fn parse_ideas(raw: &str, existing: &[String], turned_down: &[String]) -> Ve
         {
             continue;
         }
-        if ![&title, &description, &action]
-            .iter()
-            .all(|s| is_plain_text(s))
-        {
+        if ![&title, &description, &action].iter().all(|s| {
+            is_plain_text(s)
+                && !crate::text_quality::contains_tier_a(s)
+                && crate::text_quality::classify_sensitivity(s)
+                    != crate::text_quality::Sensitivity::PersonalSensitive
+        }) {
             continue;
         }
         let text = format!("{title} {description}");

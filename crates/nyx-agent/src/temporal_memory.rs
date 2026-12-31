@@ -148,6 +148,12 @@ fn mask(text: &str) -> String {
 }
 
 fn memory_json(m: &Memory) -> Value {
+    let private_sensitive = m.is_private_sensitive();
+    let tags: Vec<&str> = if private_sensitive {
+        vec![nyx_core::text_quality::PRIVATE_SENSITIVE_TAG]
+    } else {
+        Vec::new()
+    };
     json!({
         "id": m.id,
         "content": mask(&m.content),
@@ -159,7 +165,9 @@ fn memory_json(m: &Memory) -> Value {
         "recorded_to": m.recorded_to.map(format_time),
         "source_message_ids_json": m.source_message_ids_json,
         "superseded_by": m.superseded_by,
-        "derived": m.derived
+        "derived": m.derived,
+        "private_sensitive": private_sensitive,
+        "tags": tags
     })
 }
 
@@ -365,9 +373,16 @@ pub(crate) fn run(ctx: &SelfCtx<'_>, name: &str, args: &Value) -> Result<String,
                 return Err("Nothing was saved: the user asked not to remember this.".into());
             }
             let content = required(args, "content")?;
+            let topic = opt(args, "topic")?.map(str::to_string);
             let mut draft = Draft::new(content, caller.sources);
             draft.explicit = true;
-            draft.topic = opt(args, "topic")?.map(str::to_string);
+            draft.private_sensitive = nyx_core::text_quality::classify_sensitivity(content)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+                || topic.as_deref().is_some_and(|t| {
+                    nyx_core::text_quality::classify_sensitivity(t)
+                        == nyx_core::text_quality::Sensitivity::PersonalSensitive
+                });
+            draft.topic = topic;
             draft.aspect = opt(args, "aspect_type")?.map(Aspect::parse).transpose()?;
             draft.valid_from = time_arg(args, "valid_from")?;
             draft.valid_to = time_arg(args, "valid_to")?;
@@ -714,6 +729,10 @@ fn best_source(text: &str, session: &str, exchanges: &[Exchange]) -> Option<Stri
 }
 
 fn local_fact(user: &str) -> Option<String> {
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, evaluate_with, is_transient_memory, QualityVerdict,
+        Sensitivity, Surface,
+    };
     let text = user.trim();
     let lower = text.to_lowercase();
     if text.is_empty()
@@ -722,46 +741,46 @@ fn local_fact(user: &str) -> Option<String> {
         || lower.starts_with("please forget ")
         || lower.contains("don't remember")
         || lower.contains("do not remember")
+        || nyx_core::amr::unsafe_to_learn(text).is_some()
+        || contains_tier_a(text)
+        || classify_sensitivity(text) == Sensitivity::PersonalSensitive
+        || is_transient_memory(text)
+        || nyx_core::learn_notes::is_noisy_chat_chatter(text)
     {
         return None;
     }
-    if let Some(note) = nyx_core::learn_notes::note_from_message(text) {
-        if note.file != nyx_core::learn_notes::NoteFile::Soul {
-            // Keep the user's wording when it carries a temporary time bound.
-            if has_time_bound(text) {
-                return Some(text.to_string());
-            }
-            return Some(note.text);
+    let candidate = if let Some(note) = nyx_core::learn_notes::note_from_message(text) {
+        if note.file == nyx_core::learn_notes::NoteFile::Soul {
+            return None;
         }
-        return None;
-    }
-    let first_person = [
-        "i ",
-        "i'm ",
-        "i've ",
-        "my ",
-        "we ",
-        "today ",
-        "tomorrow ",
-        "yesterday ",
-        "this week ",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p));
-    if first_person && text.chars().count() <= 200 && !text.contains('\n') {
+        note.text
+    } else if text.chars().count() <= 200 && !text.contains('\n') {
         let lasting = [
             "i live in ",
             "my favorite ",
             "my favourite ",
             "my timezone is ",
+            "always use ",
+            "never use ",
         ]
         .iter()
         .any(|p| lower.starts_with(p));
-        if lasting || has_time_bound(text) {
-            return Some(text.to_string());
+        if !lasting {
+            return None;
         }
+        text.to_string()
+    } else {
+        return None;
+    };
+    if contains_tier_a(&candidate)
+        || classify_sensitivity(&candidate) == Sensitivity::PersonalSensitive
+    {
+        return None;
     }
-    None
+    match evaluate_with(Surface::MemoryCard, &candidate, &[text], false) {
+        QualityVerdict::Accept { .. } => Some(candidate),
+        QualityVerdict::Reject(_) => None,
+    }
 }
 
 fn has_time_bound(text: &str) -> bool {
@@ -891,6 +910,18 @@ pub(crate) fn reflect_since(
         if sources.iter().any(|s| explicit_sources.contains(s)) {
             continue;
         }
+        let cited_texts: Vec<&str> = fresh
+            .iter()
+            .filter(|(s, _)| sources.contains(s))
+            .map(|(_, e)| e.user.as_str())
+            .collect();
+        if cited_texts.iter().any(|s| {
+            nyx_core::text_quality::contains_tier_a_secret(s)
+                || nyx_core::text_quality::classify_sensitivity(s)
+                    == nyx_core::text_quality::Sensitivity::PersonalSensitive
+        }) {
+            continue;
+        }
         let parse = |v: &Option<String>| -> Result<Option<i64>, String> {
             v.as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -904,6 +935,25 @@ pub(crate) fn reflect_since(
         let Ok(content) = check_text(&item.content) else {
             continue;
         };
+        if nyx_core::text_quality::contains_tier_a(&content)
+            || nyx_core::text_quality::classify_sensitivity(&content)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            || (!item.topic.trim().is_empty()
+                && (nyx_core::text_quality::contains_tier_a(&item.topic)
+                    || nyx_core::text_quality::classify_sensitivity(&item.topic)
+                        == nyx_core::text_quality::Sensitivity::PersonalSensitive))
+            || !matches!(
+                nyx_core::text_quality::evaluate_with(
+                    nyx_core::text_quality::Surface::MemoryCard,
+                    &content,
+                    &cited_texts,
+                    false,
+                ),
+                nyx_core::text_quality::QualityVerdict::Accept { .. }
+            )
+        {
+            continue;
+        }
         let mut draft = Draft::new(content, sources.clone());
         draft.aspect = Aspect::parse(&item.aspect_type).ok();
         draft.topic = (!item.topic.trim().is_empty()).then(|| item.topic.clone());
@@ -912,11 +962,7 @@ pub(crate) fn reflect_since(
         draft.derived_from = item.derived_from.clone();
         // A temporary statement by the user stays temporary even if the model
         // describes it as a permanent fact.
-        let source_text = fresh
-            .iter()
-            .find(|(s, _)| sources.contains(s))
-            .map(|(_, e)| e.user.as_str())
-            .unwrap_or("");
+        let source_text = cited_texts.first().copied().unwrap_or("");
         if draft.aspect != Some(Aspect::Event)
             && draft.valid_to.is_none()
             && has_time_bound(source_text)
@@ -986,6 +1032,29 @@ pub(crate) fn reflect_since(
         if local_fact(&ex.user).is_some() {
             continue;
         }
+        if nyx_core::text_quality::contains_tier_a_secret(&ex.user)
+            || nyx_core::text_quality::classify_sensitivity(&ex.user)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            || nyx_core::text_quality::contains_tier_a(&content)
+            || nyx_core::text_quality::classify_sensitivity(&content)
+                == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            || topic.as_deref().is_some_and(|t| {
+                nyx_core::text_quality::contains_tier_a(t)
+                    || nyx_core::text_quality::classify_sensitivity(t)
+                        == nyx_core::text_quality::Sensitivity::PersonalSensitive
+            })
+            || !matches!(
+                nyx_core::text_quality::evaluate_with(
+                    nyx_core::text_quality::Surface::MemoryCard,
+                    &content,
+                    &[ex.user.as_str()],
+                    false,
+                ),
+                nyx_core::text_quality::QualityVerdict::Accept { .. }
+            )
+        {
+            continue;
+        }
         let mut draft = Draft::new(content, vec![source]);
         draft.topic = topic;
         draft.aspect = aspect;
@@ -1016,7 +1085,12 @@ pub fn due_followups(dir: &Path, now: u64) -> Vec<String> {
         .followups(false)
         .unwrap_or_default()
         .into_iter()
-        .filter(|f| f.due_at.is_none_or(|d| d <= now as i64))
+        .filter(|f| {
+            f.due_at.is_none_or(|d| d <= now as i64)
+                && !nyx_core::text_quality::contains_tier_a(&f.text)
+                && nyx_core::text_quality::classify_sensitivity(&f.text)
+                    != nyx_core::text_quality::Sensitivity::PersonalSensitive
+        })
         .map(|f| mask(&f.text))
         .collect()
 }
@@ -1117,7 +1191,9 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
         }
     };
     for f in store.followups(false).unwrap_or_default() {
-        if f.due_at.is_none_or(|d| d <= now) {
+        if f.due_at.is_none_or(|d| d <= now)
+            && !nyx_core::text_quality::contains_tier_a_secret(&f.text)
+        {
             push(format!("Follow-up [{}]: {}", f.id, f.text));
         }
     }
@@ -1131,8 +1207,13 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
             now,
         )
         .unwrap_or_default();
-    let mut chosen: Vec<&Memory> = matching.iter().filter(|m| !m.derived).collect();
-    for m in all.iter().filter(|m| !m.derived && m.explicit) {
+    let mut chosen: Vec<&Memory> = matching
+        .iter()
+        .filter(|m| !m.derived && !nyx_core::text_quality::contains_tier_a_secret(&m.content))
+        .collect();
+    for m in all.iter().filter(|m| {
+        !m.derived && m.explicit && !nyx_core::text_quality::contains_tier_a_secret(&m.content)
+    }) {
         if !chosen.iter().any(|c| c.id == m.id) {
             chosen.push(m);
         }
@@ -1149,10 +1230,12 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
         push(format!("Memory [{}]{}: {}", m.id, bounds, m.content));
     }
     for d in store.local_drafts().unwrap_or_default().into_iter().take(2) {
-        push(format!(
-            "Local draft (not sent): {}",
-            d.content.replace('\n', " ")
-        ));
+        if !nyx_core::text_quality::contains_tier_a_secret(&d.content) {
+            push(format!(
+                "Local draft (not sent): {}",
+                d.content.replace('\n', " ")
+            ));
+        }
     }
     out
 }

@@ -1217,6 +1217,10 @@ impl AmrStore {
                 .live_node(id)
                 .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
             if node.source == "user"
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "edited" | "pinned"))
                 || self.is_paused(id)
                 || self.superseded_ids().contains(id)
                 || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)

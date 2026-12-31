@@ -228,6 +228,8 @@ pub struct MemoryRow {
     pub user_edited: bool,
     /// Rolling summary slot key when this row came from dialogue reflection.
     pub slot_key: Option<String>,
+    /// True when tagged `private:sensitive` or classified as Tier B sensitive on read.
+    pub private_sensitive: bool,
 }
 
 impl MemoryRow {
@@ -344,7 +346,16 @@ pub fn add_fact(
     if text.is_empty() || text.contains(['\n', '\r']) {
         return Err(AmrError::BadFrontmatter("body".into()));
     }
+    if super::signal::unsafe_to_learn(text).is_some() {
+        return Err(AmrError::Refused(super::admit::Reject::TierASecret));
+    }
     let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let mut tags = vec!["added".into()];
+    if crate::text_quality::classify_sensitivity(text)
+        == crate::text_quality::Sensitivity::PersonalSensitive
+    {
+        tags.push(crate::text_quality::PRIVATE_SENSITIVE_TAG.into());
+    }
     let draft = NodeDraft {
         id: line_id(text),
         node_type: group.node_type(),
@@ -352,7 +363,7 @@ pub fn add_fact(
         updated: stamp,
         source: "user".into(),
         confidence: 1.0,
-        tags: vec!["added".into()],
+        tags,
         body: format!("{text}\n"),
         sensitivity: super::write::sensitivity_for(text),
         consent_ref: String::new(),
@@ -417,6 +428,12 @@ pub fn node_is_user_edited(node: &Node) -> bool {
             .any(|t| matches!(t.as_str(), "explicit" | "added" | "edited"))
 }
 
+/// True when the node was explicitly edited by the user or pinned.
+/// Automatic reflection and dedup must never overwrite or supersede these.
+pub fn node_is_edited_or_pinned(node: &Node) -> bool {
+    node.tags.iter().any(|t| t == "edited" || t == PINNED_TAG)
+}
+
 /// True when the node carries the Personal pin tag.
 pub fn node_is_pinned(node: &Node) -> bool {
     node.tags.iter().any(|t| t == PINNED_TAG)
@@ -425,6 +442,38 @@ pub fn node_is_pinned(node: &Node) -> bool {
 /// True when dialogue reflection must leave this node alone.
 pub fn node_is_protected(node: &Node) -> bool {
     node_is_user_edited(node) || node_is_pinned(node)
+}
+
+/// True when a node is tagged `private:sensitive` OR classifies as Tier B
+/// sensitive on read (handling legacy untagged memories without deleting them).
+pub fn node_is_private_sensitive(node: &Node) -> bool {
+    node.tags
+        .iter()
+        .any(|t| t == crate::text_quality::PRIVATE_SENSITIVE_TAG)
+        || [
+            node.body.as_str(),
+            node.why_saved.as_str(),
+            node.learned.as_str(),
+            node.continue_learning.as_str(),
+        ]
+        .into_iter()
+        .any(|field| {
+            crate::text_quality::classify_sensitivity(field)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+        })
+}
+
+/// True when any field of a node holds a Tier A secret (so it must never be
+/// fed into new generated memories, dreams, or ambient surfaces).
+pub fn node_contains_tier_a_secret(node: &Node) -> bool {
+    [
+        node.body.as_str(),
+        node.why_saved.as_str(),
+        node.learned.as_str(),
+        node.continue_learning.as_str(),
+    ]
+    .into_iter()
+    .any(crate::text_quality::contains_tier_a_secret)
 }
 
 /// Slot key from a `slot:` tag, when present.
@@ -835,6 +884,7 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 pinned: node_is_pinned(n),
                 user_edited: node_is_user_edited(n),
                 slot_key: node_slot_key(n),
+                private_sensitive: node_is_private_sensitive(n),
             }
         })
         .collect();
@@ -881,6 +931,9 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
     if text.is_empty() || text.contains(['\n', '\r']) {
         return Err(AmrError::BadFrontmatter("body".into()));
     }
+    if super::signal::unsafe_to_learn(text).is_some() {
+        return Err(AmrError::Refused(super::admit::Reject::TierASecret));
+    }
     let loaded = store.load_live();
     let superseded = store.superseded_ids();
     let old = loaded
@@ -900,6 +953,15 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         ));
     }
     let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let mut tags = super::task_pref::edited_tags(&old.tags);
+    if crate::text_quality::classify_sensitivity(text)
+        == crate::text_quality::Sensitivity::PersonalSensitive
+        && !tags
+            .iter()
+            .any(|t| t == crate::text_quality::PRIVATE_SENSITIVE_TAG)
+    {
+        tags.push(crate::text_quality::PRIVATE_SENSITIVE_TAG.into());
+    }
     let draft = NodeDraft {
         id: line_id(text),
         node_type: old.node_type,
@@ -907,7 +969,7 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         updated: stamp,
         source: "user".into(),
         confidence: 1.0,
-        tags: super::task_pref::edited_tags(&old.tags),
+        tags,
         body: format!("{text}\n"),
         sensitivity: if old.sensitivity.sealed() {
             old.sensitivity
@@ -1020,11 +1082,14 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
     };
     let topic = canonical_topic(&new_node.body);
     let new_body = norm_line(&new_node.body);
+    let new_dk = crate::text_quality::dedup_key(&first_line(&new_node.body));
+    let new_is_user = node_is_user_edited(new_node);
     let category = new_node.category();
     let encode = |text: &str| store.encoder().and_then(|e| e(first_line(text).as_str()));
     let new_vec = encode(&new_node.body);
     let same_fact = |other: &Node| {
         (!topic.is_empty() && canonical_topic(&other.body) == topic)
+            || crate::text_quality::dedup_key(&first_line(&other.body)) == new_dk
             || new_vec.as_ref().is_some_and(|v| {
                 encode(&other.body)
                     .is_some_and(|o| crate::static_embed::cosine(v, &o) >= NEAR_DUP_COSINE)
@@ -1038,6 +1103,7 @@ pub fn supersede_same_topic(store: &AmrStore, new_id: &str) -> Result<Vec<String
             && n.node_type.is_user_model()
             && n.category() == category
             && norm_line(&n.body) != new_body
+            && (new_is_user || !node_is_edited_or_pinned(n))
             && same_fact(n)
     }) {
         let already = edges

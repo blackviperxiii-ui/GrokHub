@@ -60,6 +60,7 @@ mod user_model;
 mod wiki;
 mod write;
 
+pub use crate::text_quality::PRIVATE_SENSITIVE_TAG;
 pub use admit::{is_clean_fact_body, is_explicit, profile_admit, Reject};
 pub use dream::{
     dream_report_path, latest_dream, DreamMerge, DreamOpts, DreamReport, DreamRetire, PruneReport,
@@ -108,7 +109,8 @@ pub use task_pref::{
 pub use user_model::{
     add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
     canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,
-    memory_text, node_is_pinned, node_is_protected, node_is_user_edited, node_slot_key, pause_node,
+    memory_text, node_contains_tier_a_secret, node_is_edited_or_pinned, node_is_pinned,
+    node_is_private_sensitive, node_is_protected, node_is_user_edited, node_slot_key, pause_node,
     personal_export, personal_slot_id, pin_node, purge_raw_chat_noise, reflect_diff,
     reflect_threshold_log, reject_node, search_rows, slot_tag, stale_rows, strip_forgotten,
     supersede_same_topic, topic_slug, undo_forget_node, undo_raw_chat_noise_cleanup,
