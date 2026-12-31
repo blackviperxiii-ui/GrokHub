@@ -1398,7 +1398,7 @@ mod fakes {
         .unwrap_err();
         assert_eq!(
             refused.from_engine(engine(id).name),
-            "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings."
+            "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings."
         );
         assert!(!started.exists());
         assert!(!job.exists());
