@@ -843,6 +843,40 @@ pub(super) fn stream_and_decode_step(
     state.step_ended = Some(std::time::Instant::now());
     state.turns_since_compact = state.turns_since_compact.saturating_add(1);
     state.usage.add(&turn.usage);
+    {
+        let ask_kind = crate::route::ask::read(user_text, &crate::route::ask::AskContext::default()).kind;
+        let is_coding_step = crate::route::hybrid::active_step_for_session(input.conversation_id).is_some()
+            || matches!(
+                ask_kind,
+                crate::route::ask::AskKind::CodeSmall
+                    | crate::route::ask::AskKind::CodeMulti
+                    | crate::route::ask::AskKind::Debug
+                    | crate::route::ask::AskKind::Plan
+                    | crate::route::ask::AskKind::Design
+            );
+        if is_coding_step {
+            let role = if input.gate.readonly_session
+                || matches!(
+                    ask_kind,
+                    crate::route::ask::AskKind::Plan | crate::route::ask::AskKind::Design
+                )
+            {
+                crate::route::coding_tokens::CodingRole::Planner
+            } else {
+                crate::route::coding_tokens::CodingRole::Executor
+            };
+            let active_model = state.step_model.as_deref().unwrap_or(input.model);
+            let lane = crate::route::coding_tokens::lane_of(
+                active_model,
+                state.step_on_device,
+                state.step_on_free,
+            );
+            state
+                .coding_tokens
+                .tracker
+                .record_call(role, active_model, lane, &turn.usage);
+        }
+    }
     emit_usage(on_event, &state.usage, history, input.context_length);
     // Close-check reads this after the reply is stored on the history.
     let mut last_assistant = turn.text.clone();
@@ -1040,6 +1074,7 @@ pub(super) fn stream_and_decode_step(
                 Err(why) => {
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
+                        state.coding_tokens.tracker.note_retry();
                         drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
                         if strikes::counts(state) && state.strikes.note_edit_miss(&why) {
                             let stuck = strikes::EDITS;

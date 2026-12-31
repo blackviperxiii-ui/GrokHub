@@ -85,7 +85,7 @@ fn local(task: &Task, tier: HardwareTier, model: LocalModel) -> Local {
         }),
         ..StageInput::default()
     });
-    Local::read(stage, true, warm, false)
+    Local::read(stage, true, warm, false).with_tier(Some(tier))
 }
 
 fn free(task: &Task, model: &str) -> Option<Free> {
@@ -275,7 +275,7 @@ fn gaming_or_busy_small_ask_takes_free_cloud_before_a_paid_plan() {
 fn hard_ask_with_cloud_takes_frontier_past_free_and_local() {
     let hard = Task {
         hard: true,
-        ..task(TaskClass::Coding)
+        ..task(TaskClass::Chat)
     };
     let warm = local(&hard, HardwareTier::Tier3, LocalModel::Warm);
     assert_eq!(
@@ -285,6 +285,86 @@ fn hard_ask_with_cloud_takes_frontier_past_free_and_local() {
         }),
         Some((Lane::Frontier, "cost:frontier_hard"))
     );
+}
+
+#[test]
+fn hard_coding_tries_local_first_on_tier2_and_tier3_and_escalates_on_tier0_and_tier1() {
+    let hard_coding = Task {
+        hard: true,
+        ..task(TaskClass::Coding)
+    };
+    // Tier 2/3 warm or cold tries Local first when fitting and not busy.
+    for tier in [HardwareTier::Tier2, HardwareTier::Tier3] {
+        for model in [LocalModel::Warm, LocalModel::Cold] {
+            let loc = local(&hard_coding, tier, model);
+            assert!(loc.fits, "{tier:?} {model:?} should fit");
+            assert_eq!(
+                went(Input {
+                    local: loc,
+                    ..input(&hard_coding)
+                }),
+                Some((Lane::Local, "cost:local_warm")),
+                "{tier:?} {model:?} hard coding should try local first"
+            );
+        }
+        // Busy Tier 2/3 still leaves local.
+        let busy = Local {
+            busy: true,
+            ..local(&hard_coding, tier, LocalModel::Warm)
+        };
+        assert_eq!(
+            went(Input {
+                local: busy,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::Frontier, "cost:frontier_hard")),
+            "{tier:?} busy hard coding should escalate"
+        );
+    }
+    // Tier 0/1 hard coding prefers capable FreeCloud -> Frontier online, and Local offline.
+    for tier in [HardwareTier::Tier0, HardwareTier::Tier1] {
+        let loc = local(&hard_coding, tier, LocalModel::Warm);
+        let capable_free = Some(Free {
+            bar: 80,
+            quota: quota(0, 50),
+        });
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: capable_free,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::FreeCloud, "cost:free_local_limit")),
+            "{tier:?} hard coding should prefer free cloud before paid"
+        );
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: None,
+                paid: true,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::Frontier, "cost:frontier_hard")),
+            "{tier:?} hard coding without free cloud goes to paid frontier"
+        );
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: None,
+                paid: false,
+                ..input(&hard_coding)
+            }),
+            Some((
+                Lane::Local,
+                if loc.fits {
+                    "cost:local_warm"
+                } else {
+                    "cost:strongest_local"
+                }
+            )),
+            "{tier:?} hard coding with no cloud stays local"
+        );
+    }
 }
 
 #[test]

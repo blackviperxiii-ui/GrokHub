@@ -132,10 +132,37 @@ pub(crate) fn situational_cloud_required() -> Option<SituationalCloud> {
     None
 }
 
+fn model_fits_memory(id: &str) -> bool {
+    let bare = id.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(id);
+    let Some(meta) = nyx_core::local_setup::model_by_id(bare) else {
+        return true;
+    };
+    let budget_mb = if let Some(p) = super::local_autoconfig::launch_profile() {
+        let mem = crate::local_harness::Memory::of_local(&p);
+        if mem.unified {
+            mem.ram_mb.saturating_mul(3) / 4
+        } else {
+            mem.vram_mb.saturating_add(mem.ram_mb / 2)
+        }
+    } else if let Some(d) = crate::device::current() {
+        let mem = crate::local_harness::Memory::of_device(&d);
+        if mem.unified {
+            mem.ram_mb.saturating_mul(3) / 4
+        } else {
+            mem.vram_mb.saturating_add(mem.ram_mb / 2)
+        }
+    } else {
+        return true;
+    };
+    budget_mb == 0 || meta.run_mb <= budget_mb
+}
+
 /// Pick a stronger installed local model not in `tried`.
 ///
-/// When `prefer_coding` is true, prefers coding-tagged local models before
-/// falling back to any stronger installed local model. Never returns an online
+/// When `prefer_coding` is true, skips models with open blocking tool-call
+/// bugs (`ToolStanding::Held`, e.g. Qwen4 #34529), prefers `Clear` models over
+/// `NotDefault` (e.g. Gemma 4), and prefers coding-tagged local models before
+/// falling back to any stronger fitting local model. Never returns an online
 /// model.
 pub(crate) fn pick_stronger_local(
     current: &str,
@@ -143,12 +170,16 @@ pub(crate) fn pick_stronger_local(
     prefer_coding: bool,
 ) -> Option<String> {
     use super::local::model_params_b;
-    use super::local_ladder::{fits_surface, rank_mb, LocalSurface};
+    use super::local_ladder::{
+        coding_tool_standing, current_engine_build, fits_surface, rank_mb, LocalSurface,
+    };
+    use nyx_core::local_facts::ToolStanding;
 
     let reg = registry();
     let bench = super::user_bench::load(&crate::perm::app_config_dir());
+    let engine_build = current_engine_build();
     let tried_set: HashSet<&str> = tried.iter().map(String::as_str).collect();
-    let locals: Vec<(&str, f64, u64)> = reg
+    let locals: Vec<(&str, f64, u64, ToolStanding)> = reg
         .models
         .keys()
         .map(String::as_str)
@@ -158,7 +189,16 @@ pub(crate) fn pick_stronger_local(
                 .is_some_and(|r| matches!(r.state, ModelState::Live | ModelState::Degraded))
         })
         .filter(|id| !tried_set.contains(id) && *id != current && !bench.matches_model(id))
-        .map(|id| (id, model_params_b(id).unwrap_or(0.0), rank_mb(id)))
+        .filter(|id| model_fits_memory(id))
+        .map(|id| {
+            (
+                id,
+                model_params_b(id).unwrap_or(0.0),
+                rank_mb(id),
+                coding_tool_standing(id, engine_build),
+            )
+        })
+        .filter(|(_, _, _, standing)| !prefer_coding || *standing != ToolStanding::Held)
         .collect();
     if locals.is_empty() {
         return None;
@@ -177,8 +217,9 @@ pub(crate) fn pick_stronger_local(
             .fold(None, |m: Option<f64>, p| Some(m.map_or(p, |m| m.min(p))))
     });
     let cur_mb = rank_mb(current);
-    let cmp_strength = |a: &(&str, f64, u64), b: &(&str, f64, u64)| {
-        a.1.total_cmp(&b.1)
+    let cmp_strength = |a: &(&str, f64, u64, ToolStanding), b: &(&str, f64, u64, ToolStanding)| {
+        a.3.cmp(&b.3)
+            .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| b.0.cmp(a.0))
     };
@@ -190,20 +231,33 @@ pub(crate) fn pick_stronger_local(
     };
 
     if prefer_coding {
-        let coding: Vec<(&str, f64, u64)> = locals
+        let coding: Vec<(&str, f64, u64, ToolStanding)> = locals
             .iter()
             .copied()
-            .filter(|(id, _, _)| fits_surface(LocalSurface::Code, id))
+            .filter(|(id, _, _, _)| fits_surface(LocalSurface::Code, id))
             .collect();
         let current_is_coding =
             super::local::is_local(current) || fits_surface(LocalSurface::Code, current);
         if !current_is_coding {
-            if let Some((id, _, _)) = coding.into_iter().max_by(cmp_strength) {
+            if let Some((id, _, _, _)) = coding.into_iter().max_by(cmp_strength) {
                 return Some(id.to_string());
             }
-        } else if let Some((id, _, _)) = coding
+        } else if let Some((id, _, _, _)) = coding
             .into_iter()
-            .filter(|(_, p, mb)| is_stronger(*p, *mb))
+            .filter(|(_, p, mb, _)| is_stronger(*p, *mb))
+            .max_by(cmp_strength)
+        {
+            return Some(id.to_string());
+        }
+    }
+
+    // If current is Held or NotDefault for coding, any Clear fitting local beats it.
+    let current_standing = coding_tool_standing(current, engine_build);
+    if prefer_coding && current_standing < ToolStanding::Clear {
+        if let Some((id, _, _, _)) = locals
+            .iter()
+            .copied()
+            .filter(|(_, _, _, standing)| *standing > current_standing)
             .max_by(cmp_strength)
         {
             return Some(id.to_string());
@@ -212,9 +266,9 @@ pub(crate) fn pick_stronger_local(
 
     locals
         .into_iter()
-        .filter(|(_, p, mb)| is_stronger(*p, *mb))
+        .filter(|(_, p, mb, _)| is_stronger(*p, *mb))
         .max_by(cmp_strength)
-        .map(|(id, _, _)| id.to_string())
+        .map(|(id, _, _, _)| id.to_string())
 }
 
 /// Next capable model not in `tried`, or `None` when exhausted.
@@ -226,8 +280,8 @@ pub fn pick_next(
     prior_user: &[&str],
 ) -> Option<String> {
     let dir = crate::perm::config_dir();
-    let local_only = escalate::local_only(&dir, conversation_id)
-        || stay_local_for_turn(user_text, prior_user);
+    let local_only =
+        escalate::local_only(&dir, conversation_id) || stay_local_for_turn(user_text, prior_user);
     let tried_set: HashSet<&str> = tried.iter().map(|s| s.as_str()).collect();
     let reg = registry();
 
@@ -332,7 +386,10 @@ mod tests {
 
     #[test]
     fn local_only_never_picks_online() {
-        let r = reg(&[("qwen2.5-coder-7b", SourceKind::Local), ("grok-4", SourceKind::XaiApi)]);
+        let r = reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
         let _guard = RegistryForTests::set(r);
         let _off = nyx_core::offline::force_for_thread(true);
         assert_eq!(
@@ -360,7 +417,9 @@ mod tests {
             None,
             "explicit offline/local-coding request must stay on device"
         );
-        assert!(explicit_stay_local("run local coding tests on this computer"));
+        assert!(explicit_stay_local(
+            "run local coding tests on this computer"
+        ));
         assert!(!explicit_stay_local("fix the typo in main.rs"));
     }
 
@@ -392,5 +451,28 @@ mod tests {
             !stay_local_for_turn("ok get it done", &["Implement the Ready card."]),
             "go-ahead after a plain card ask is not offline-only"
         );
+    }
+
+    #[test]
+    fn coding_escalation_skips_qwen4_and_prefers_clear_local_over_gemma4_and_cloud() {
+        let r = reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen4-35b-a3b-uncensored-q4_k_m", SourceKind::Local),
+            ("gemma-4-26b-a4b-it-abliterated-q4_k", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _guard = RegistryForTests::set(r);
+        let _build = super::super::local_ladder::EngineBuildForTests::set(None);
+        assert_eq!(
+            pick_stronger_local("qwen2.5-coder-7b", &[], true).as_deref(),
+            Some("qwen3-coder-30b-a3b")
+        );
+        // Only Qwen4 left beside cloud -> never picks Qwen4.
+        let tried = vec![
+            "qwen3-coder-30b-a3b".to_string(),
+            "gemma-4-26b-a4b-it-abliterated-q4_k".to_string(),
+        ];
+        assert_eq!(pick_stronger_local("qwen2.5-coder-7b", &tried, true), None);
     }
 }

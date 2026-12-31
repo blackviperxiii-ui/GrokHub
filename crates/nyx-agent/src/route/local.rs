@@ -2129,13 +2129,24 @@ pub(super) fn serve_request_streaming(
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
             if !harness_id.is_empty() {
+                let model_name =
+                    super::local_sidecar::model_name(&crate::perm::app_config_dir());
+                crate::local_harness::with_session(&harness_id, |s| {
+                    s.model_id = model_name.clone();
+                });
+                let prefer_sr = model_name.as_deref().is_some_and(|m| {
+                    crate::local_harness::edit_format::prefer_search_replace(
+                        &crate::perm::app_config_dir(),
+                        m,
+                    )
+                });
                 if coding {
                     disclosure::steady(&harness_id, &mut req.tools);
                 } else if !disclosure::disclose(&mut req, &text, machine, keep, own == Own::NewTurn)
                 {
                     disclosure::release(&harness_id);
                 }
-                if machine.hashline() {
+                if machine.hashline() && !prefer_sr {
                     hashline::describe(&mut req.tools);
                 }
             }

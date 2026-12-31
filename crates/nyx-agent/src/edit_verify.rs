@@ -158,6 +158,31 @@ impl EditVerifyState {
         }
     }
 
+    /// Compact summary of the most recent failed or exhausted `edit_verify` run.
+    pub fn last_failure_summary(&self) -> Option<String> {
+        let (command, output) = match self.last_outcome.as_ref()? {
+            VerifyOutcome::Failed {
+                command, output, ..
+            }
+            | VerifyOutcome::Exhausted {
+                command, output, ..
+            } => (command, output),
+            VerifyOutcome::Passed { .. } => return None,
+        };
+        let trimmed = output.trim();
+        let summary = if trimmed.chars().count() > 400 {
+            let skip = trimmed.chars().count() - 400;
+            format!("…{}", trimmed.chars().skip(skip).collect::<String>())
+        } else {
+            trimmed.to_string()
+        };
+        Some(if summary.is_empty() {
+            command.clone()
+        } else {
+            format!("{command}: {summary}")
+        })
+    }
+
     /// Records a manual shell command executed by the model during the turn.
     /// A passing test/check command satisfies verification for edits made so far.
     pub fn note_manual_command(&mut self, command: &str, ok: bool) {
