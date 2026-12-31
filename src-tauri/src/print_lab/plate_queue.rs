@@ -196,6 +196,28 @@ fn add_plate(config_dir: &Path, request: QueueAddRequest) -> Result<PrinterQueue
             .filter(|secs| secs.is_finite() && *secs >= 0.0)
             .map(|secs| secs.round() as u64)
     });
+    let (estimate_grams, filaments) = match loaded.gcode_bytes.as_deref() {
+        Some(bytes) => {
+            let plate = nyx_core::print3d::estimate_from_gcode(1, bytes);
+            let filaments: Vec<_> = plate
+                .filaments
+                .iter()
+                .map(|f| nyx_core::print3d::plate_queue::PlateFilamentNeed {
+                    tool: f.tool,
+                    material: f.material.clone(),
+                    color: f.color.clone(),
+                    grams: f.grams,
+                })
+                .collect();
+            let grams = filaments
+                .iter()
+                .map(|f| f.grams)
+                .sum::<Option<f32>>()
+                .filter(|g| g.is_finite() && *g >= 0.0);
+            (grams, filaments)
+        }
+        None => (None, Vec::new()),
+    };
     let file = request.file.trim().to_string();
     let display_name = request
         .name
@@ -214,6 +236,8 @@ fn add_plate(config_dir: &Path, request: QueueAddRequest) -> Result<PrinterQueue
         name: display_name,
         printer: request.printer.trim().to_string(),
         estimate_secs,
+        estimate_grams,
+        filaments,
         thumbnail: safe_thumbnail(request.thumbnail),
         mappings: request.mappings,
         use_spool_holder: request.use_spool_holder,
@@ -497,13 +521,25 @@ pub(crate) async fn print_lab_queue_observe(
 
 #[tauri::command]
 pub(crate) async fn print_lab_queue_prepare_start(
+    app: tauri::AppHandle,
     state: State<'_, ShellState>,
     printer: String,
     item_id: String,
 ) -> Result<SendApprovalCard, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || prepare_start(&dir, &printer, &item_id)).await?
+    let card = off_main(move || prepare_start(&dir, &printer, &item_id)).await??;
+    if let Some(line) = card.low_filament.as_deref() {
+        let notice = super::notice::PrintNotice::low_filament(&card.printer, line);
+        #[cfg(desktop)]
+        crate::os_extras::print_notice(&app, &notice);
+        #[cfg(mobile)]
+        {
+            use tauri::Emitter as _;
+            let _ = app.emit(super::notice::PRINT_NOTICE_EVENT, &notice);
+        }
+    }
+    Ok(card)
 }
 
 #[tauri::command]

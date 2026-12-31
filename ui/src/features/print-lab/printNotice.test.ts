@@ -37,6 +37,19 @@ describe("printNoticeEntry", () => {
       action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
       extras: { priority: "high", category: "printLab" },
     });
+    expect(
+      printNoticeEntry({
+        ...high,
+        alert: "lowFilament",
+        title: "voron: low filament",
+        body: "Low filament: filament 1 has about 10 g and needs about 22 g.",
+      }),
+    ).toEqual({
+      kind: "info",
+      text: "Low filament: filament 1 has about 10 g and needs about 22 g.",
+      action: { kind: "printLab", label: "Open Print Lab", printer: "voron" },
+      extras: { priority: "high", category: "printLab", title: "voron: low filament" },
+    });
   });
 
   it("an unnamed printer still opens Print Lab", () => {

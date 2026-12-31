@@ -32,12 +32,21 @@ export interface PlateSlotMapping {
   slotId: number | null;
 }
 
+export interface PlateFilamentNeed {
+  tool: number;
+  material: string | null;
+  color: string | null;
+  grams: number | null;
+}
+
 export interface QueuedPlate {
   id: string;
   file: string;
   name: string;
   printer: string;
   estimateSecs: number | null;
+  estimateGrams?: number | null;
+  filaments?: PlateFilamentNeed[];
   thumbnail: string | null;
   mappings: PlateSlotMapping[];
   useSpoolHolder: boolean;

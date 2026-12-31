@@ -7,7 +7,14 @@ import { subscribe, type UnlistenFn } from "../../transport";
 
 export const PRINT_NOTICE_EVENT = "print-lab://notice";
 
-export type PrintAlert = "failed" | "vision" | "filament" | "finished" | "paused" | "bedCooled";
+export type PrintAlert =
+  | "failed"
+  | "vision"
+  | "filament"
+  | "finished"
+  | "paused"
+  | "bedCooled"
+  | "lowFilament";
 
 export interface PrintLabNotice {
   /** One alert, one key. */
@@ -20,7 +27,15 @@ export interface PrintLabNotice {
   body: string;
 }
 
-const ALERTS: readonly string[] = ["failed", "vision", "filament", "finished", "paused", "bedCooled"];
+const ALERTS: readonly string[] = [
+  "failed",
+  "vision",
+  "filament",
+  "finished",
+  "paused",
+  "bedCooled",
+  "lowFilament",
+];
 
 /** Reads the desktop's payload; anything else is no notice. */
 export function parsePrintNotice(payload: unknown): PrintLabNotice | null {

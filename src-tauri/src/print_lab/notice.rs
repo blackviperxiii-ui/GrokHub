@@ -23,6 +23,8 @@ pub enum PrintAlert {
     Paused,
     /// The bed cooled to the user's threshold for the next queued plate.
     BedCooled,
+    /// Opt-in heads-up: a mapped spool looks short for this slice.
+    LowFilament,
 }
 
 /// How loudly the page shows it.
@@ -37,7 +39,7 @@ impl PrintAlert {
     pub fn priority(self) -> Priority {
         match self {
             Self::Failed | Self::Vision | Self::Filament => Priority::Critical,
-            Self::Finished | Self::Paused | Self::BedCooled => Priority::High,
+            Self::Finished | Self::Paused | Self::BedCooled | Self::LowFilament => Priority::High,
         }
     }
 
@@ -111,6 +113,23 @@ impl PrintNotice {
             title: format!("Possible print failure on {name}"),
             body: "Open Print Lab to check the printer. The print continues until you pause it."
                 .into(),
+            printer,
+        }
+    }
+
+    /// Opt-in heads-up before print start when a mapped spool looks short.
+    pub fn low_filament(printer: &str, body: &str) -> Self {
+        let printer = printer.trim().to_string();
+        Self {
+            key: format!("low-filament:{printer}:{body}"),
+            alert: PrintAlert::LowFilament,
+            priority: PrintAlert::LowFilament.priority(),
+            title: if printer.is_empty() {
+                "Low filament".into()
+            } else {
+                format!("Low filament on {printer}")
+            },
+            body: body.to_string(),
             printer,
         }
     }

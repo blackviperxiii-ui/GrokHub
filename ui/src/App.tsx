@@ -20,6 +20,11 @@ import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
 import { answerPlanNudge, type PlanNudge } from "./features/plan-notice/api";
 import { FREE_CLOUD_QUESTION, useFreeCloudNotice } from "./features/free-cloud/useFreeCloudNotice";
+import {
+  LOW_FILAMENT_QUESTION,
+  useLowFilamentNotice,
+} from "./features/print-lab/useLowFilamentNotice";
+import { setLowFilamentPrefs } from "./features/print-lab/lowFilamentApi";
 import { announceProviders } from "./features/openrouter/providersChanged";
 import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
 import {
@@ -445,6 +450,23 @@ export function App() {
           from: "AI models",
           category: "system",
           dedupKey: "free-cloud",
+          once: true,
+        }),
+      );
+    }, []),
+  );
+  useLowFilamentNotice(
+    inShell() && caps.printLab && !caps.remote,
+    useCallback(() => {
+      const yes: NoticeAction = { kind: "lowFilamentYes", label: "Yes" };
+      const no: NoticeAction = { kind: "lowFilamentNo", label: "No" };
+      setNotices((now) =>
+        pushNotice(now, "info", LOW_FILAMENT_QUESTION, Date.now(), {
+          action: yes,
+          decline: no,
+          from: "Print Lab",
+          category: "printLab",
+          dedupKey: "print-lab-low-filament",
           once: true,
         }),
       );
@@ -1137,6 +1159,18 @@ export function App() {
       setNotices((now) => removeNotice(now, picked.id));
       setFreeCloud(action.kind === "freeCloudYes").then(announceProviders, (err) =>
         notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models", { category: "system" }),
+      );
+    }
+    else if (action.kind === "lowFilamentYes" || action.kind === "lowFilamentNo") {
+      setNotices((now) => removeNotice(now, picked.id));
+      setLowFilamentPrefs(action.kind === "lowFilamentYes").catch((err) =>
+        notify(
+          "error",
+          `Low-filament heads-ups weren't changed: ${errorText(err)}`,
+          undefined,
+          "Print Lab",
+          { category: "printLab" },
+        ),
       );
     }
     else if (action.kind === "undoHomeTriage") {

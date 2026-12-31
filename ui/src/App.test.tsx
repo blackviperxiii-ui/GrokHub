@@ -297,6 +297,11 @@ vi.mock("./Pulse", () => ({
   ),
 }));
 vi.mock("./Imagine", () => ({ Imagine: () => <p>Imagine page</p> }));
+vi.mock("./features/print-lab/lowFilamentApi", () => ({
+  askLowFilament: vi.fn(() => Promise.resolve("never")),
+  setLowFilamentPrefs: vi.fn(() => Promise.resolve({ enabled: false, answered: true })),
+  lowFilamentPrefs: vi.fn(() => Promise.resolve({ enabled: false, answered: true })),
+}));
 vi.mock("./features/print-lab/PrintLab", () => ({
   PrintLab: ({ startTab, focusPrinter }: { startTab?: string; focusPrinter?: string }) => (
     <p>

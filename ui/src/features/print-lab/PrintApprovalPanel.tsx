@@ -160,6 +160,11 @@ export function PrintStartApprovalPanel({
       {card.wasteNotes.length > 0 && (
         <p className="send-muted">{card.wasteNotes.join(" · ")}</p>
       )}
+      {card.lowFilament && (
+        <p className="send-muted" role="status">
+          {card.lowFilament}
+        </p>
+      )}
       {requireBedClearCheck && (
         <label className="send-bed-confirm">
           <input

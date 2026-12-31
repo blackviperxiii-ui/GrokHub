@@ -141,13 +141,14 @@ pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile,
     let lower = file.to_ascii_lowercase();
     let upload_name = gcode_name_for(clone_name(file).unwrap_or(file));
     if lower.ends_with(".gcode") {
+        let estimate = nyx_core::print3d::estimate_from_gcode(1, &raw);
         return Ok(LoadedFile {
             upload_name,
             gcode_bytes: Some(raw),
             summary: None,
             has_paint_color: false,
-            has_slice_info: false,
-            prediction_s: None,
+            has_slice_info: estimate.prediction_s.is_some() || !estimate.filaments.is_empty(),
+            prediction_s: estimate.prediction_s,
         });
     }
     if lower.ends_with(".3mf") {
@@ -168,6 +169,25 @@ pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile,
     Err("Choose a .3mf, .gcode.3mf, or .gcode file.".into())
 }
 
+fn merge_tool_needs(into: &mut Vec<ToolNeed>, extra: &[ToolNeed]) {
+    for s in extra {
+        if let Some(tool) = into.iter_mut().find(|t| t.tool == s.tool) {
+            if tool.material.is_none() {
+                tool.material = s.material.clone();
+            }
+            if tool.color.is_none() {
+                tool.color = s.color.clone();
+            }
+            if tool.grams.is_none() {
+                tool.grams = s.grams;
+            }
+        } else {
+            into.push(s.clone());
+        }
+    }
+    into.sort_by_key(|t| t.tool);
+}
+
 fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
     let from_gcode = loaded
         .gcode_bytes
@@ -178,31 +198,44 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
         .as_ref()
         .map(PaintedSummary::to_tool_needs)
         .filter(|tools| !tools.is_empty());
+    // Creality Print 8.0 idx / estimate comments name every CFS slot even when
+    // a truncated body only shows T0. Prefer the wider per-slot list.
+    let from_estimate = loaded.gcode_bytes.as_deref().map(|bytes| {
+        nyx_core::print3d::estimate_from_gcode(1, bytes)
+            .filaments
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
 
     match (from_gcode, from_summary) {
         (Some(mut facts), Some(extra)) => {
-            for tool in &mut facts.tools {
-                if let Some(s) = extra.iter().find(|e| e.tool == tool.tool) {
-                    if tool.material.is_none() {
-                        tool.material = s.material.clone();
-                    }
-                    if tool.color.is_none() {
-                        tool.color = s.color.clone();
-                    }
-                    if tool.grams.is_none() {
-                        tool.grams = s.grams;
-                    }
-                }
+            merge_tool_needs(&mut facts.tools, &extra);
+            if let Some(est) = from_estimate.as_ref() {
+                merge_tool_needs(&mut facts.tools, est);
             }
             Some(facts)
         }
-        (Some(facts), None) => Some(facts),
-        (None, Some(tools)) => Some(JobFacts {
+        (Some(mut facts), None) => {
+            if let Some(est) = from_estimate.as_ref() {
+                merge_tool_needs(&mut facts.tools, est);
+            }
+            Some(facts)
+        }
+        (None, Some(mut tools)) => {
+            if let Some(est) = from_estimate.as_ref() {
+                merge_tool_needs(&mut tools, est);
+            }
+            Some(JobFacts {
+                tools,
+                bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
+                manual_pa: false,
+            })
+        }
+        (None, None) => from_estimate.filter(|t| !t.is_empty()).map(|tools| JobFacts {
             tools,
             bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
             manual_pa: false,
         }),
-        (None, None) => None,
     }
 }
 
@@ -348,6 +381,9 @@ pub struct SendApprovalCard {
     pub checks: Vec<PreflightCheckView>,
     pub mappings: Vec<SlotMappingSummary>,
     pub waste_notes: Vec<String>,
+    /// Opt-in low-filament heads-up line, when a mapped spool looks short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_filament: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -587,6 +623,9 @@ pub(super) fn prepare_print_with_pace(
         }
     };
 
+    let low_filament =
+        super::low_filament::heads_up(config, &request, job.as_ref()).map(|n| n.line);
+
     let checked = preflight(
         &target,
         PreflightAsk {
@@ -650,6 +689,7 @@ pub(super) fn prepare_print_with_pace(
         checks,
         mappings: summary_mappings,
         waste_notes: waste_notes(request.waste),
+        low_filament,
     })
 }
 
@@ -698,12 +738,24 @@ pub(crate) async fn print_lab_send_upload(
 
 #[tauri::command]
 pub(crate) async fn print_lab_send_prepare_print(
+    app: tauri::AppHandle,
     state: State<'_, ShellState>,
     request: SendPrepareRequest,
 ) -> Result<SendApprovalCard, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || prepare_print_with_pace(&dir, request)).await?
+    let card = off_main(move || prepare_print_with_pace(&dir, request)).await??;
+    if let Some(line) = card.low_filament.as_deref() {
+        let notice = super::notice::PrintNotice::low_filament(&card.printer, line);
+        #[cfg(desktop)]
+        crate::os_extras::print_notice(&app, &notice);
+        #[cfg(mobile)]
+        {
+            use tauri::Emitter as _;
+            let _ = app.emit(super::notice::PRINT_NOTICE_EVENT, &notice);
+        }
+    }
+    Ok(card)
 }
 
 #[tauri::command]

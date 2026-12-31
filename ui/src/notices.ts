@@ -32,7 +32,10 @@ export type NoticeAction =
   | { kind: "planMute"; label: string }
   /** The free cloud question's Yes and No. */
   | { kind: "freeCloudYes"; label: string }
-  | { kind: "freeCloudNo"; label: string };
+  | { kind: "freeCloudNo"; label: string }
+  /** Print Lab low-filament heads-up opt-in. */
+  | { kind: "lowFilamentYes"; label: string }
+  | { kind: "lowFilamentNo"; label: string };
 
 /** How much a notice matters. An error is "high" unless it says otherwise;
  * everything else is "normal". Only "critical" stays on screen until dismissed. */
@@ -360,6 +363,8 @@ function parseAction(raw: unknown): NoticeAction | undefined {
     case "planMute":
     case "freeCloudYes":
     case "freeCloudNo":
+    case "lowFilamentYes":
+    case "lowFilamentNo":
       return { kind, label };
     default:
       return undefined;
