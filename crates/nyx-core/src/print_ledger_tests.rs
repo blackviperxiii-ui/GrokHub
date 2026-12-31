@@ -630,12 +630,368 @@ fn a_rating_outlives_its_job_and_fades_behind_ten_newer_ones() {
     assert!(!now().jobs.iter().any(|j| j.job.key == one(1).key));
     let strings = || now().past_of(&now().spools[0]).times(Outcome::Stringing);
     assert_eq!(strings(), 1);
+    // Archived rating kept its printer name.
+    assert_eq!(now().rated[0].printer.as_deref(), Some("Shop"));
+
+    // Ten newer non-Great prints push the old Stringing outside the RECENT=10 window.
     for hour in 101..=109 {
-        rate(&lab.0, "Shop", &one(hour).key, Some(Outcome::Great), hour).unwrap();
+        rate(
+            &lab.0,
+            "Shop",
+            &one(hour).key,
+            Some(Outcome::Adhesion),
+            hour,
+        )
+        .unwrap();
     }
     assert_eq!(strings(), 1);
-    rate(&lab.0, "Shop", &one(110).key, Some(Outcome::Great), 110).unwrap();
+    rate(&lab.0, "Shop", &one(110).key, Some(Outcome::Adhesion), 110).unwrap();
     assert_eq!(strings(), 0);
+}
+
+#[test]
+fn three_consecutive_great_ratings_resolve_older_failures() {
+    let lab = Lab::new("decay");
+    lab.spool("PLA", "#ff0000");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    lab.count((1..=6).rev().map(one).collect());
+    rate(&lab.0, "Shop", &one(1).key, Some(Outcome::Stringing), 1).unwrap();
+    rate(&lab.0, "Shop", &one(2).key, Some(Outcome::Warping), 2).unwrap();
+    rate(&lab.0, "Shop", &one(3).key, Some(Outcome::Great), 3).unwrap();
+    rate(&lab.0, "Shop", &one(4).key, Some(Outcome::Great), 4).unwrap();
+
+    let past = || {
+        let l = load(&lab.0).unwrap();
+        l.past_of(&l.spools[0])
+    };
+    assert_eq!(past().times(Outcome::Stringing), 1);
+    assert_eq!(past().times(Outcome::Warping), 1);
+
+    // The 3rd consecutive Great resolves prior failures.
+    rate(&lab.0, "Shop", &one(5).key, Some(Outcome::Great), 5).unwrap();
+    assert_eq!(past().times(Outcome::Stringing), 0);
+    assert_eq!(past().times(Outcome::Warping), 0);
+    assert_eq!(past().times(Outcome::Great), 3);
+
+    // A new unrelated failure after the streak stays active, but resolved
+    // failures before the streak cutoff must not reactivate.
+    rate(&lab.0, "Shop", &one(6).key, Some(Outcome::LayerShift), 6).unwrap();
+    assert_eq!(past().times(Outcome::LayerShift), 1);
+    assert_eq!(past().times(Outcome::Stringing), 0);
+    assert_eq!(past().times(Outcome::Warping), 0);
+}
+
+#[test]
+fn new_failure_after_great_streak_does_not_reactivate_older_failures() {
+    let lab = Lab::new("cutoff");
+    lab.spool("PLA", "#ff0000");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    // Stringing → Great → Great → Great → LayerShift
+    lab.count((1..=5).rev().map(one).collect());
+    rate(&lab.0, "Shop", &one(1).key, Some(Outcome::Stringing), 1).unwrap();
+    rate(&lab.0, "Shop", &one(2).key, Some(Outcome::Great), 2).unwrap();
+    rate(&lab.0, "Shop", &one(3).key, Some(Outcome::Great), 3).unwrap();
+    rate(&lab.0, "Shop", &one(4).key, Some(Outcome::Great), 4).unwrap();
+    rate(&lab.0, "Shop", &one(5).key, Some(Outcome::LayerShift), 5).unwrap();
+
+    let past = load(&lab.0)
+        .unwrap()
+        .past_of(&load(&lab.0).unwrap().spools[0]);
+    assert_eq!(past.times(Outcome::LayerShift), 1);
+    assert_eq!(
+        past.times(Outcome::Stringing),
+        0,
+        "Stringing before the Great streak must stay resolved"
+    );
+}
+
+#[test]
+fn printer_scoped_outcomes_isolate_printers_while_warping_carries_weighted() {
+    let lab = Lab::new("scope");
+    let add_spool = |printer: &str| {
+        save_spool(
+            &lab.0,
+            SpoolEdit {
+                material: Some("PLA".into()),
+                color: Some("#00ff00".into()),
+                grams: Some(500.0),
+                printer: Some(printer.into()),
+                ..SpoolEdit::default()
+            },
+            T0 * 1000,
+        )
+        .unwrap()
+        .id
+    };
+    let _a = add_spool("PrinterA");
+    let _b = add_spool("PrinterB");
+    let count_on = |printer: &str, jobs: Vec<PastJob>| {
+        let log = PrinterLog {
+            cfs: None,
+            jobs,
+            totals: None,
+            one_feed: true,
+        };
+        edit(&lab.0, |l| {
+            l.count(printer, &log, NOW);
+            Ok(())
+        })
+        .unwrap();
+    };
+    let scoped = [
+        Outcome::Stringing,
+        Outcome::Adhesion,
+        Outcome::SupportMarks,
+        Outcome::LayerShift,
+        Outcome::UnderExtrusion,
+        Outcome::OverExtrusion,
+        Outcome::Spaghetti,
+    ];
+    let jobs_a: Vec<PastJob> = (1..=10)
+        .map(|h| job(h, &[("PLA", "#00ff00", 5.0)]))
+        .collect();
+    count_on("PrinterA", jobs_a.clone());
+    for (idx, outcome) in scoped.iter().enumerate() {
+        rate(
+            &lab.0,
+            "PrinterA",
+            &jobs_a[idx].key,
+            Some(*outcome),
+            10 + idx as u64,
+        )
+        .unwrap();
+    }
+    rate(
+        &lab.0,
+        "PrinterA",
+        &jobs_a[7].key,
+        Some(Outcome::Warping),
+        30,
+    )
+    .unwrap();
+    rate(
+        &lab.0,
+        "PrinterA",
+        &jobs_a[8].key,
+        Some(Outcome::Warping),
+        31,
+    )
+    .unwrap();
+
+    let ledger = load(&lab.0).unwrap();
+    let on_a = ledger.past_prints(&Wanted {
+        printer: Some("PrinterA"),
+        material: "PLA",
+        color: Some("#00ff00"),
+        ..Wanted::default()
+    });
+    let on_b = ledger.past_prints(&Wanted {
+        printer: Some("PrinterB"),
+        material: "PLA",
+        color: Some("#00ff00"),
+        ..Wanted::default()
+    });
+    for outcome in scoped {
+        assert_eq!(on_a.times(outcome), 1, "PrinterA should see {outcome:?}");
+        assert_eq!(on_b.times(outcome), 0, "PrinterB must not see {outcome:?}");
+    }
+    // Warping carries across printers, weighted higher on the same printer.
+    assert_eq!(on_a.times(Outcome::Warping), 2);
+    assert_eq!(on_a.weight(Outcome::Warping), 4);
+    assert_eq!(on_b.times(Outcome::Warping), 1);
+    assert_eq!(on_b.weight(Outcome::Warping), 2);
+    assert!(on_a.weight(Outcome::Warping) > on_b.weight(Outcome::Warping));
+}
+
+#[test]
+fn expanded_outcomes_round_trip_camel_case_and_legacy_json_defaults() {
+    for (outcome, wire) in [
+        (Outcome::Great, "\"great\""),
+        (Outcome::Stringing, "\"stringing\""),
+        (Outcome::Adhesion, "\"adhesion\""),
+        (Outcome::SupportMarks, "\"supportMarks\""),
+        (Outcome::Warping, "\"warping\""),
+        (Outcome::FusedJoints, "\"fusedJoints\""),
+        (Outcome::PoorOverhangs, "\"poorOverhangs\""),
+        (Outcome::UnderExtrusion, "\"underExtrusion\""),
+        (Outcome::OverExtrusion, "\"overExtrusion\""),
+        (Outcome::LayerShift, "\"layerShift\""),
+        (Outcome::Spaghetti, "\"spaghetti\""),
+    ] {
+        assert_eq!(serde_json::to_string(&outcome).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<Outcome>(wire).unwrap(), outcome);
+    }
+
+    // Legacy JSON without `printer` on `Rated` or `source` on `Rating`.
+    let legacy = r##"{
+        "spools": [{"id": "s1", "material": "PLA", "color": "#ff0000", "grams": 500, "printer": "PrinterA"}],
+        "rated": [{
+            "outcome": "stringing",
+            "atMs": 42,
+            "filaments": [{"spool": "s1", "material": "PLA", "color": "#ff0000"}]
+        }]
+    }"##;
+    let parsed: Ledger = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.rated.len(), 1);
+    assert_eq!(parsed.rated[0].printer, None);
+    assert_eq!(parsed.rated[0].rating.source, RatingSource::User);
+    let past = parsed.past_prints(&Wanted {
+        printer: Some("PrinterA"),
+        material: "PLA",
+        color: Some("#ff0000"),
+        ..Wanted::default()
+    });
+    assert_eq!(past.times(Outcome::Stringing), 1);
+}
+
+#[test]
+fn vision_guard_tags_matching_job_safely_without_overwriting_user_rating() {
+    let lab = Lab::new("vision");
+    lab.spool("PLA", "#ff0000");
+
+    // No job in ledger yet: Pending without crashing.
+    assert_eq!(
+        record_vision_outcome(
+            &lab.0,
+            "Shop",
+            Some("benchy.gcode"),
+            Outcome::Spaghetti,
+            NOW
+        ),
+        Ok(VisionIngest::Pending)
+    );
+
+    let mut running = job(1, &[("PLA", "#ff0000", 12.0)]);
+    running.file = "jobs/benchy.gcode".into();
+    running.name = "benchy.gcode".into();
+    running.end = JobEnd::Running;
+    running.ended = None;
+    lab.count(vec![running.clone()]);
+
+    assert_eq!(
+        record_vision_outcome(
+            &lab.0,
+            "Shop",
+            Some("benchy.gcode"),
+            Outcome::Spaghetti,
+            NOW + 1
+        ),
+        Ok(VisionIngest::Recorded)
+    );
+    let ledger = load(&lab.0).unwrap();
+    assert_eq!(
+        ledger.jobs[0].rating,
+        Some(Rating {
+            outcome: Outcome::Spaghetti,
+            at_ms: NOW + 1,
+            source: RatingSource::Vision,
+        })
+    );
+    let past = ledger.past_prints(&Wanted {
+        printer: Some("Shop"),
+        material: "PLA",
+        color: Some("#ff0000"),
+        ..Wanted::default()
+    });
+    assert_eq!(past.times(Outcome::Spaghetti), 1);
+    assert!(past.vision_outcomes.contains(&Outcome::Spaghetti));
+
+    // Finish job and confirm with user rating: source upgrades to User.
+    // Vision only matches Running jobs, so a finished print is Pending (not
+    // an overwrite of the user rating via an old completed fallback).
+    let mut done = running;
+    done.end = JobEnd::Finished;
+    done.ended = Some(done.started + 600);
+    lab.count(vec![done.clone()]);
+    rate(&lab.0, "Shop", &done.key, Some(Outcome::Spaghetti), NOW + 2).unwrap();
+    assert_eq!(
+        load(&lab.0).unwrap().jobs[0].rating.unwrap().source,
+        RatingSource::User
+    );
+    assert_eq!(
+        record_vision_outcome(
+            &lab.0,
+            "Shop",
+            Some("benchy.gcode"),
+            Outcome::LayerShift,
+            NOW + 3
+        ),
+        Ok(VisionIngest::Pending)
+    );
+    assert_eq!(
+        load(&lab.0).unwrap().jobs[0].rating.unwrap().outcome,
+        Outcome::Spaghetti
+    );
+}
+
+#[test]
+fn vision_guard_does_not_tag_older_completed_print_of_same_file() {
+    let lab = Lab::new("vision-old");
+    lab.spool("PLA", "#ff0000");
+
+    let mut old = job(1, &[("PLA", "#ff0000", 12.0)]);
+    old.file = "benchy.gcode".into();
+    old.name = "benchy.gcode".into();
+    lab.count(vec![old.clone()]);
+    rate(&lab.0, "Shop", &old.key, Some(Outcome::Great), NOW).unwrap();
+
+    // Live Vision Guard alert while the current print is not in the ledger yet
+    // must not fall back to the previous completed print of the same file.
+    assert_eq!(
+        record_vision_outcome(
+            &lab.0,
+            "Shop",
+            Some("benchy.gcode"),
+            Outcome::Spaghetti,
+            NOW + 1
+        ),
+        Ok(VisionIngest::Pending)
+    );
+    let ledger = load(&lab.0).unwrap();
+    assert_eq!(ledger.jobs.len(), 1);
+    assert_eq!(
+        ledger.jobs[0].rating.unwrap().outcome,
+        Outcome::Great,
+        "older completed print must stay untouched"
+    );
+
+    // Once the live running job syncs in, the same alert tags that job.
+    let mut live = job(2, &[("PLA", "#ff0000", 8.0)]);
+    live.file = "jobs/benchy.gcode".into();
+    live.name = "benchy.gcode".into();
+    live.end = JobEnd::Running;
+    live.ended = None;
+    lab.count(vec![old, live]);
+    assert_eq!(
+        record_vision_outcome(
+            &lab.0,
+            "Shop",
+            Some("benchy.gcode"),
+            Outcome::Spaghetti,
+            NOW + 2
+        ),
+        Ok(VisionIngest::Recorded)
+    );
+    let ledger = load(&lab.0).unwrap();
+    let live_job = ledger
+        .jobs
+        .iter()
+        .find(|j| j.job.end == JobEnd::Running)
+        .unwrap();
+    assert_eq!(
+        live_job.rating,
+        Some(Rating {
+            outcome: Outcome::Spaghetti,
+            at_ms: NOW + 2,
+            source: RatingSource::Vision,
+        })
+    );
+    let old_job = ledger
+        .jobs
+        .iter()
+        .find(|j| j.job.end == JobEnd::Finished)
+        .unwrap();
+    assert_eq!(old_job.rating.unwrap().outcome, Outcome::Great);
 }
 
 #[test]
