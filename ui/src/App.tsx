@@ -663,8 +663,14 @@ export function App() {
       getNotificationStatus().then(
         (status) => {
           if (!alive) return;
-          setNotifyHush({ dnd: status.dnd, quiet: status.quiet, gaming: status.gaming });
-          setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          if (status && typeof status.dnd === "boolean") {
+            setNotifyHush({
+              dnd: status.dnd,
+              quiet: Boolean(status.quiet),
+              gaming: Boolean(status.gaming),
+            });
+            setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          }
           setHushLoaded(true);
         },
         () => {

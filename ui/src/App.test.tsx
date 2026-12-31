@@ -55,6 +55,7 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
   onRemoteAlert: vi.fn((handler: (alert: unknown) => void) => {
     remoteHandlers.push(handler);
     return Promise.resolve(() => {});
@@ -391,6 +392,7 @@ describe("App", () => {
     api.listChats.mockReset().mockResolvedValue([
       { id: "shell-c9", title: "Trip plans", created: 1, updated: 2 },
     ]);
+    api.getNotificationStatus.mockReset().mockResolvedValue({ dnd: false, quiet: false, gaming: false });
   });
 
   it("defaults to Core and You, reveals the rest from More, and hands Settings the report", async () => {
@@ -1598,6 +1600,24 @@ describe("App", () => {
       desktopEvent("print-lab://notice", null);
       expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
       expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
+    });
+
+    it("a missing notification status still lets a finished-print toast through", async () => {
+      api.getCapabilities.mockResolvedValue({ ...PRINT_LAB, notifications: true });
+      api.getNotificationStatus.mockResolvedValue(null as never);
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications" });
+      await waitFor(() => expect(api.getNotificationStatus).toHaveBeenCalled());
+      desktopEvent("print-lab://notice", {
+        key: "192.168.1.50:7125:finished",
+        alert: "finished",
+        priority: "high",
+        printer: "",
+        title: "Printer finished a print",
+        body: "",
+      });
+      const toasts = await screen.findByRole("list", { name: "Recent notifications" });
+      expect(within(toasts).getByRole("status")).toHaveTextContent("Printer finished a print");
     });
   });
 
