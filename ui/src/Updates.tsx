@@ -8,6 +8,7 @@ import {
   onShellUpdateProgress,
   onUpdateAvailable,
   restartShellUpdate,
+  rollbackShellUpdate,
   setUpdateChannel,
   type ShellUpdatePhase,
   type UpdateChannel,
@@ -20,15 +21,17 @@ export const CHANNEL_NOTE =
 export const VERIFY_NOTE =
   "Updates come from GitHub and install only after their signature checks out.";
 export const UP_TO_DATE = "You're up to date.";
+export const GO_BACK = "Go back to previous version";
 export const checkFailedNote = (why: string) =>
   `The last update check didn't work: ${why.replace(/\.$/, "")}.`;
+export const previousVersionLabel = (version: string) => `Previous version: ${version}`;
 
 /** Settings → About → Updates: the channel, Check now, Download, Restart. */
 export function Updates() {
   const [view, setView] = useState<UpdateView | null>(null);
   const [loading, setLoading] = useState(true);
   const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"check" | "download" | "restart" | null>(null);
+  const [busy, setBusy] = useState<"check" | "download" | "restart" | "rollback" | null>(null);
   const [phase, setPhase] = useState<ShellUpdatePhase>({ kind: "idle" });
   const loadSeq = useRef(0);
 
@@ -131,6 +134,17 @@ export function Updates() {
     }
   }
 
+  async function goBack() {
+    setBusy("rollback");
+    setNote(null);
+    try {
+      await rollbackShellUpdate();
+    } catch (err) {
+      setNote(errorText(err));
+      setBusy(null);
+    }
+  }
+
   if (!view) {
     return (
       <div className="updates" role="group" aria-label="Updates">
@@ -204,6 +218,14 @@ export function Updates() {
             <button type="button" onClick={() => void check()} disabled={busy !== null}>
               {busy === "check" ? "Checking…" : "Check now"}
             </button>
+          )}
+          {view.previousVersion && (
+            <div className="updates-previous" role="group" aria-label="Previous version">
+              <p className="note">{previousVersionLabel(view.previousVersion)}</p>
+              <button type="button" onClick={() => void goBack()} disabled={busy !== null}>
+                {busy === "rollback" ? "Going back…" : GO_BACK}
+              </button>
+            </div>
           )}
         </>
       ) : (

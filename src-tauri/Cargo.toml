@@ -68,6 +68,9 @@ tauri-plugin-opener = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Compares a release's version with this build's (shell_update.rs).
 semver = "1"
+# Rollback backups: hash the previous installer / macOS app fingerprint.
+sha2 = "0.11"
+hex = "0.4"
 
 [dev-dependencies]
 # Keeps the tests out of the app's real data folder.

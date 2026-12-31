@@ -264,6 +264,190 @@ pub fn rollback_target(appimage: Option<&Path>, exe: &Path, config_dir: &Path) -
     }
 }
 
+/// Keep a signed previous version before install: Linux file copy, Windows
+/// NSIS installer, or macOS `.app` ditto. Returns `Ok(true)` when a backup
+/// was recorded, `Ok(false)` when this install has no rollback path (`.deb`).
+pub fn prepare_rollback(
+    config_dir: &Path,
+    from: &str,
+    to: &str,
+    appimage: Option<&Path>,
+    exe: &Path,
+) -> Result<bool, String> {
+    let os = std::env::consts::OS;
+    if let Some(target) = rollback_target(appimage, exe, config_dir) {
+        crate::update_rollback::prepare_file(config_dir, &target, from, to)?;
+        return Ok(true);
+    }
+    match os {
+        "windows" => {
+            let saved = crate::update_rollback::saved_nsis_installer(config_dir, from);
+            let (path, sha) = if let Some(prev) = saved {
+                (prev.path, prev.sha256)
+            } else {
+                // First update after this feature: download this build's
+                // signed installer from the release feed.
+                fetch_nsis_installer(config_dir, from)?
+            };
+            crate::update_rollback::prepare_nsis(config_dir, &path, from, to, &sha)?;
+            Ok(true)
+        }
+        "macos" => {
+            let app = crate::update_rollback::macos_app_bundle(exe)
+                .ok_or_else(|| "couldn't find the running .app to back up".to_string())?;
+            crate::update_rollback::prepare_mac_app(config_dir, &app, from, to)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Download and minisign-verify `Nyx-Agent-Setup-{version}.exe` from GitHub.
+fn fetch_nsis_installer(config_dir: &Path, version: &str) -> Result<(PathBuf, String), String> {
+    let name = format!("Nyx-Agent-Setup-{version}.exe");
+    let release = find_release_for_version(config_dir, version)?;
+    let asset = release
+        .asset(&name)
+        .ok_or_else(|| format!("{version} has no Windows installer"))?;
+    if !download_url_ok(&asset.url, &name) {
+        return Err(not_ours("installer"));
+    }
+    let sums_url = release
+        .asset(nyx_core::release_verify::SUMS_NAME)
+        .ok_or("the release has no SHA256SUMS")?
+        .url
+        .clone();
+    let sig_url = release
+        .asset(nyx_core::release_verify::SIG_NAME)
+        .ok_or("the release isn't signed")?
+        .url
+        .clone();
+    if !download_url_ok(&sums_url, nyx_core::release_verify::SUMS_NAME)
+        || !download_url_ok(&sig_url, nyx_core::release_verify::SIG_NAME)
+    {
+        return Err(not_ours("signature"));
+    }
+    let sums = download_text(config_dir, &sums_url, 256 * 1024)?;
+    let sig = download_text(config_dir, &sig_url, 16 * 1024)?;
+    let bytes = download_bytes(config_dir, &asset.url, 512 * 1024 * 1024)?;
+    nyx_core::release_verify::verify_asset(
+        RELEASE_PUBKEY,
+        &sums,
+        Some(&sig),
+        &name,
+        &bytes,
+    )
+    .map_err(|r| r.reason())?;
+    let prev = crate::update_rollback::store_nsis_bytes(config_dir, version, &bytes)?;
+    Ok((prev.path, prev.sha256))
+}
+
+/// The release whose version label matches `version` (tag `v{version}`).
+fn find_release_for_version(config_dir: &Path, version: &str) -> Result<Release, String> {
+    let want_tag = format!("v{version}");
+    let urls = releases_apis(channel(config_dir));
+    let mut errors = Vec::new();
+    for url in &urls {
+        match fetch_releases_body(config_dir, url) {
+            Ok(body) => {
+                let releases = nyx_core::release_verify::parse_releases(&body);
+                if let Some(r) = releases.iter().find(|r| r.tag == want_tag || r.version() == version)
+                {
+                    return Ok(r.clone());
+                }
+                errors.push(format!("no {want_tag} in list"));
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    // Stable channel receipt may still need a beta tag, or vice versa: try both.
+    for other in [Channel::Stable, Channel::Beta] {
+        for url in releases_apis(other) {
+            if let Ok(body) = fetch_releases_body(config_dir, &url) {
+                let releases = nyx_core::release_verify::parse_releases(&body);
+                if let Some(r) = releases.iter().find(|r| r.tag == want_tag || r.version() == version)
+                {
+                    return Ok(r.clone());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "couldn't find release {want_tag} ({})",
+        errors.join("; ")
+    ))
+}
+
+fn fetch_releases_body(config_dir: &Path, url: &str) -> Result<String, String> {
+    nyx_agent::harness::guard_quiet(config_dir, &nyx_agent::harness::EgressReq::new(url, &[]))?;
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
+        connect: Duration::from_secs(20),
+        overall: Some(Duration::from_secs(60)),
+        public_only: true,
+        redirects: 0,
+        ..Default::default()
+    });
+    let resp = agent
+        .get(url)
+        .header("user-agent", nyx_agent::USER_AGENT)
+        .header("accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| match e.status() {
+            Some(code) => format!("HTTP {code}"),
+            None => "couldn't reach GitHub".to_string(),
+        })?;
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(LIST_CAP + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() as u64 > LIST_CAP {
+        return Err("the release list is too large".into());
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn download_text(config_dir: &Path, url: &str, cap: u64) -> Result<String, String> {
+    let bytes = download_bytes(config_dir, url, cap)?;
+    String::from_utf8(bytes).map_err(|_| "download wasn't text".into())
+}
+
+fn download_bytes(config_dir: &Path, url: &str, cap: u64) -> Result<Vec<u8>, String> {
+    nyx_agent::harness::guard_quiet(config_dir, &nyx_agent::harness::EgressReq::new(url, &[]))?;
+    let agent = nyx_core::http::agent(nyx_core::http::Opts {
+        connect: Duration::from_secs(20),
+        overall: Some(Duration::from_secs(300)),
+        public_only: true,
+        redirects: 4,
+        ..Default::default()
+    });
+    let resp = agent
+        .get(url)
+        .header("user-agent", nyx_agent::USER_AGENT)
+        .call()
+        .map_err(|e| match e.status() {
+            Some(code) => format!("HTTP {code}"),
+            None => "couldn't download".to_string(),
+        })?;
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(cap + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() as u64 > cap {
+        return Err("the download is too large".into());
+    }
+    Ok(body)
+}
+
 /// Whether Tauri's bundler stamped this binary as the `.deb` build.
 pub fn deb_bundle() -> bool {
     matches!(
@@ -372,6 +556,8 @@ pub struct UpdateView {
     pub available: Option<String>,
     /// Set when the last update was rolled back because it didn't stay up.
     pub rolled_back: Option<String>,
+    /// A previous signed version ready for "Go back to previous version".
+    pub previous_version: Option<String>,
     /// Why the newest update check failed, until one works.
     pub check_failed: Option<String>,
 }
@@ -393,6 +579,10 @@ impl UpdateView {
             rolled_back: crate::update_rollback::rolled_back_note(config_dir),
             #[cfg(not(desktop))]
             rolled_back: None,
+            #[cfg(desktop)]
+            previous_version: crate::update_rollback::previous_version(config_dir),
+            #[cfg(not(desktop))]
+            previous_version: None,
             check_failed: last_check_failed(),
         }
     }
@@ -744,24 +934,51 @@ pub mod plugin {
             .take()
             .ok_or_else(|| "no update ready to restart into".to_string())?;
         let remote = staged.update.version.clone();
-        // An AppImage, or a prebuilt user install under `…/bin`, keeps a copy
-        // of itself, so a new version that can't stay up is rolled back
-        // (crate::update_rollback). Without the copy the update still installs.
         let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
         let exe = std::env::current_exe().unwrap_or_default();
-        if let Some(target) = rollback_target(appimage.as_deref(), &exe, config_dir) {
-            if let Err(e) =
-                crate::update_rollback::prepare(config_dir, &target, &version(), &remote)
-            {
+        let from = version();
+        let dir = config_dir.to_path_buf();
+        let appimage_path = appimage.clone();
+        let exe_path = exe.clone();
+        let remote_for_prep = remote.clone();
+        // Windows/macOS need a signed previous backup before install. Linux
+        // file copy failure is non-fatal (same as before).
+        let prep = tauri::async_runtime::spawn_blocking(move || {
+            prepare_rollback(
+                &dir,
+                &from,
+                &remote_for_prep,
+                appimage_path.as_deref(),
+                &exe_path,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        match prep {
+            Ok(_) => {}
+            Err(e) if std::env::consts::OS == "linux" => {
                 eprintln!("update rollback prepare failed: {e}");
                 crate::update_rollback::abandon(config_dir);
+            }
+            Err(e) => {
+                crate::update_rollback::abandon(config_dir);
+                let note = format!("Couldn't keep the previous version for rollback: {e}");
+                set_phase(
+                    app,
+                    UpdatePhase::Failed {
+                        version: Some(remote),
+                        note: note.clone(),
+                    },
+                );
+                return Err(note);
             }
         }
         // Windows exits inside install, so record the visible restart first.
         if let Err(e) = mark_update_restart(config_dir) {
             eprintln!("update restart marker failed: {e}");
         }
-        if let Err(e) = staged.update.install(staged.bytes) {
+        let bytes = staged.bytes;
+        if let Err(e) = staged.update.install(bytes.clone()) {
             clear_update_restart(config_dir);
             crate::update_rollback::abandon(config_dir);
             let note = format!("Couldn't install the update: {e}");
@@ -773,6 +990,11 @@ pub mod plugin {
                 },
             );
             return Err(note);
+        }
+        // After a successful Windows install, keep this build's installer so
+        // the next update can roll back to it.
+        if std::env::consts::OS == "windows" {
+            let _ = crate::update_rollback::store_nsis_bytes(config_dir, &remote, &bytes);
         }
         set_phase(app, UpdatePhase::Idle);
         app.restart()

@@ -1,0 +1,1 @@
+- Updates: Windows and macOS keep a signed previous version and roll back after two failed starts; Updates offers Go back when a backup exists.

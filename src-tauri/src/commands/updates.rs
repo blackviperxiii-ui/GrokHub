@@ -111,6 +111,42 @@ pub(crate) async fn restart_shell_update(
     }
 }
 
+/// Go back to the previous signed version and restart into it.
+#[tauri::command]
+pub(crate) async fn rollback_shell_update(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    #[cfg(desktop)]
+    {
+        let running = shell_update::version();
+        let action = off_main(move || crate::update_rollback::go_back(&dir, &running)).await??;
+        match action {
+            crate::update_rollback::LaunchAction::Continue => {
+                Err("Couldn't go back to the previous version.".into())
+            }
+            crate::update_rollback::LaunchAction::ExitAfterRestore => {
+                app.exit(0);
+                Ok(())
+            }
+            crate::update_rollback::LaunchAction::Relaunch(old) => {
+                let mut cmd = nyx_core::proc_util::command(&old);
+                cmd.args(std::env::args_os().skip(1));
+                cmd.spawn()
+                    .map_err(|e| format!("Couldn't start the previous version: {e}"))?;
+                app.exit(0);
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, dir);
+        Err("Updates aren't available on this device.".into())
+    }
+}
+
 /// Look for an update now and then while the shell runs; tell the UI, never
 /// install without a click.
 #[cfg(desktop)]

@@ -1926,6 +1926,7 @@ mod tests {
             "install_shell_update",
             "get_shell_update_phase",
             "restart_shell_update",
+            "rollback_shell_update",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
