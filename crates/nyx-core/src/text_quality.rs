@@ -892,10 +892,7 @@ fn novel_action(proposal: &str, source: &str) -> bool {
     }
     let prop_raw = raw_words(body);
     let src_raw = raw_words(source);
-    if prop_raw.len() >= 4 && copied_fragment_coverage(&prop_raw, &src_raw, 3) >= 0.60 {
-        return false;
-    }
-    true
+    !(prop_raw.len() >= 4 && copied_fragment_coverage(&prop_raw, &src_raw, 3) >= 0.60)
 }
 
 /// Tokens that never rescue an echo: action verbs already required, plus
