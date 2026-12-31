@@ -55,6 +55,7 @@ const api = vi.hoisted(() => ({
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
   wipePersonal:
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./features/personal-locations/api", () => ({
