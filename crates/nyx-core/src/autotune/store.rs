@@ -281,8 +281,40 @@ impl AutoStore {
                 self.rules_off.insert(rule.clone());
             }
         }
-        if now_ms.saturating_sub(e.at_ms) <= SURPRISE_MS {
+        let within_surprise = now_ms.saturating_sub(e.at_ms) <= SURPRISE_MS;
+        if within_surprise {
             self.surprise_until_ms = now_ms + SURPRISE_COOLDOWN_MS;
+        }
+        if crate::learn::events::started() {
+            let ctx = crate::learn::events::EventContext::from_live(
+                crate::learn::events::Surface::Settings,
+                crate::learn::events::LaneTag::Unknown,
+                now_ms,
+            );
+            let subj = crate::learn::events::hash_subject("setting", &format!("{key:?}"));
+            let (outcome, outcome_kind, weight) = if within_surprise {
+                (
+                    Some(false),
+                    Some(crate::learn::events::OutcomeKind::Implicit),
+                    crate::learn::sequence::WEIGHT_IMPLICIT_REVERT,
+                )
+            } else {
+                // After 10 min, treat as a neutral user takeover rather than negative feedback.
+                (None, Some(crate::learn::events::OutcomeKind::Censored), 0.0)
+            };
+            crate::learn::events::record_event(crate::learn::events::EventRecord {
+                at_ms: now_ms,
+                kind: crate::learn::events::EventKind::SettingRevert,
+                subject: subj,
+                context: ctx,
+                origin: crate::learn::events::EventOrigin::UserTyped,
+                correlation_id: None,
+                value: if within_surprise { 1.0 } else { 0.0 },
+                outcome,
+                outcome_kind,
+                weight,
+                dedupe_key: Some(format!("setting-revert:{key:?}:{now_ms}")),
+            });
         }
         let line = JournalLine {
             at_ms: now_ms,

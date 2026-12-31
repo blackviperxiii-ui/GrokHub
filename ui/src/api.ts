@@ -5189,6 +5189,10 @@ export function learnedSay(line: LearnedLine): Promise<string> {
   return invoke<string>("learned_say", { line });
 }
 
+export function forgetLearnedPatterns(): Promise<LearnedView> {
+  return invoke<LearnedView>("forget_learned_patterns");
+}
+
 /** Settings → Pulse → Interests (src-tauri/src/interests.rs). */
 export interface InterestTopic {
   topic: string;

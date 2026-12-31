@@ -467,7 +467,9 @@ impl State {
         } else if stored + 1 == utc_today {
             // UTC rolled; keep acts only when that UTC day still maps to
             // today's local calendar day (evening west of UTC).
-            let old_mid_ms = (stored as u64).saturating_mul(DAY_MS).saturating_add(12 * HOUR_MS);
+            let old_mid_ms = (stored as u64)
+                .saturating_mul(DAY_MS)
+                .saturating_add(12 * HOUR_MS);
             let old_local = {
                 let local_min = (old_mid_ms / 60_000) as i64 + i64::from(offset_min);
                 local_min.div_euclid(1440)
@@ -663,6 +665,8 @@ impl State {
     pub fn decide(&mut self, p: &Proposal, now: Situation, now_ms: u64) -> Decision {
         self.score.check(p.area, now_ms);
         let (verdict, reason) = self.settle(p, now, now_ms);
+        let phase = super::calibration::cached_state("decide", p.area.as_str()).phase();
+        let (verdict, reason) = super::invariants::enforce_decision(p, verdict, reason, phase);
         if !self.rules.contains_key(&p.rule) && self.rules.len() >= RULE_CAP {
             let oldest = self
                 .rules
@@ -705,6 +709,71 @@ impl State {
             while self.log.len() > LOG_CAP {
                 self.log.pop_front();
             }
+        }
+        if super::events::started() {
+            let ctx = super::hub::context();
+            let ctx_hash = ctx.context_hash();
+            let rule_hash = super::events::hash_subject("rule", p.rule.as_str());
+            let did = format!("decide:{rule_hash}:{now_ms}");
+            let model_p = if p.confidence.is_finite() {
+                f64::from(p.confidence.clamp(0.0, 1.0))
+            } else {
+                0.0
+            };
+            let action = match verdict {
+                Verdict::Act => "act",
+                Verdict::Offer => "offer",
+                Verdict::Wait => "wait",
+                Verdict::Never => "never",
+            };
+            super::events::log_shadow(super::events::ShadowEntry {
+                at_ms: now_ms,
+                name: format!("decide:{}", p.area.as_str()),
+                rule_choice: action.to_string(),
+                model_choice: if model_p >= f64::from(ACT_AT) {
+                    "act"
+                } else {
+                    "offer"
+                }
+                .to_string(),
+                model_p,
+                actual: None,
+                correlation_id: did.clone(),
+                feature_schema_ver: super::events::CONTEXT_SCHEMA_VERSION,
+                context_hash: ctx_hash,
+            });
+            let rec = super::events::DecisionRecord::new(
+                did,
+                now_ms,
+                "decide",
+                1,
+                action,
+                vec!["act".into(), "offer".into(), "wait".into(), "never".into()],
+                None,
+                false,
+                ctx_hash,
+                super::events::CONTEXT_SCHEMA_VERSION,
+                format!(
+                    r#"{{"area":"{}","tested":{},"hard":{}}}"#,
+                    p.area.as_str(),
+                    p.tested,
+                    p.hard
+                ),
+                vec![super::events::ShadowPick {
+                    learner: format!("decide:{}", p.area.as_str()),
+                    action: action.to_string(),
+                    p: model_p,
+                }],
+                super::events::EligibilityFlags {
+                    guard: p.hard || p.undo == Undo::Never,
+                    holdout: false,
+                    privacy_stage: 0,
+                },
+                super::hub::recording_generation().unwrap_or(0),
+                matches!(verdict, Verdict::Act | Verdict::Offer),
+                None,
+            );
+            super::events::record_decision(rec);
         }
         self.trim(now_ms);
         decision

@@ -243,6 +243,14 @@ impl Beliefs {
         self.forgotten_ms > 0 && at_ms <= self.forgotten_ms
     }
 
+    /// Forget all learned beliefs while preserving user `Pinned` and `Wrong`
+    /// rules. Signals from `at_ms` or before never count again.
+    pub fn forget_learned_keep_pins(&mut self, at_ms: u64) {
+        self.forgotten_ms = self.forgotten_ms.max(at_ms);
+        self.map
+            .retain(|_, b| matches!(b.standing, Standing::Pinned | Standing::Wrong));
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

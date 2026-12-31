@@ -644,3 +644,25 @@ fn pause_or_later_resume_discards_pending_observations() {
     discard_stale(&mut map, Some(4));
     assert_eq!(map.len(), 1);
 }
+
+#[test]
+fn route_forget_hooks_clear_bandit_knn_and_feedback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).expect("models dir");
+    std::fs::write(models.join(STATE_FILE), "{}").expect("bandit state");
+    std::fs::write(models.join(LOG_FILE), "{}\n").expect("bandit log");
+    std::fs::write(models.join(super::super::knn::BANK_FILE), "{}").expect("knn bank");
+    std::fs::write(models.join(super::super::feedback::FEEDBACK_FILE), "{}").expect("feedback");
+
+    super::super::register_learn_forget_hooks();
+    let report = nyx_core::learn::hub::forget_learned_patterns_in(dir.path(), 123_456)
+        .expect("forget_learned_patterns_in");
+    assert!(report
+        .cleared_stores
+        .contains(&"route_learners".to_string()));
+    assert!(!models.join(STATE_FILE).exists());
+    assert!(!models.join(LOG_FILE).exists());
+    assert!(!models.join(super::super::knn::BANK_FILE).exists());
+    assert!(!models.join(super::super::feedback::FEEDBACK_FILE).exists());
+}

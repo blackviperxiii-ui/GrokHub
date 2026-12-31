@@ -377,6 +377,49 @@ pub fn record_cue(
     }
     let wrote = hub::record_if_current(generation, || {
         hub::note_all(signals);
+        if crate::learn::events::started() {
+            let (ev_kind, outcome, weight) = match cue {
+                ChatCue::ReAsk => (
+                    crate::learn::events::EventKind::Reask,
+                    Some(false),
+                    crate::learn::sequence::WEIGHT_IMPLICIT_REASK,
+                ),
+                ChatCue::Accept => (
+                    crate::learn::events::EventKind::ExplicitFeedback,
+                    Some(true),
+                    crate::learn::sequence::WEIGHT_EXPLICIT,
+                ),
+                ChatCue::Correction(_) => (
+                    crate::learn::events::EventKind::ExplicitFeedback,
+                    Some(false),
+                    crate::learn::sequence::WEIGHT_EXPLICIT,
+                ),
+            };
+            let subj =
+                crate::learn::events::hash_subject("turn", &format!("{conversation_id}:{turn_id}"));
+            let ctx = crate::learn::events::EventContext::from_live(
+                crate::learn::events::Surface::Chat,
+                crate::learn::events::LaneTag::Unknown,
+                at_ms,
+            );
+            crate::learn::events::record_event(crate::learn::events::EventRecord {
+                at_ms,
+                kind: ev_kind,
+                subject: subj.clone(),
+                context: ctx,
+                origin: crate::learn::events::EventOrigin::UserTyped,
+                correlation_id: Some(subj.clone()),
+                value: 1.0,
+                outcome,
+                outcome_kind: Some(if matches!(cue, ChatCue::ReAsk) {
+                    crate::learn::events::OutcomeKind::Implicit
+                } else {
+                    crate::learn::events::OutcomeKind::Explicit
+                }),
+                weight,
+                dedupe_key: Some(format!("chat-cue:{subj}:{kind}")),
+            });
+        }
         append_signal(
             config_dir,
             &ChatSignal {
@@ -424,6 +467,51 @@ pub fn record_ui_action(
         if !signals.is_empty() {
             hub::note_all(signals);
         }
+        if crate::learn::events::started() {
+            let (ev_kind, outcome, okind, weight) = match action {
+                UiAction::StopAfterOutput => (
+                    crate::learn::events::EventKind::RunCancel,
+                    Some(false),
+                    crate::learn::events::OutcomeKind::Implicit,
+                    crate::learn::sequence::WEIGHT_IMPLICIT_CANCEL,
+                ),
+                UiAction::Copy => (
+                    crate::learn::events::EventKind::ExplicitFeedback,
+                    Some(true),
+                    crate::learn::events::OutcomeKind::Explicit,
+                    crate::learn::sequence::WEIGHT_EXPLICIT,
+                ),
+                UiAction::Regenerate => (
+                    crate::learn::events::EventKind::ExplicitFeedback,
+                    Some(false),
+                    crate::learn::events::OutcomeKind::Explicit,
+                    crate::learn::sequence::WEIGHT_EXPLICIT,
+                ),
+            };
+            let subj =
+                crate::learn::events::hash_subject("turn", &format!("{conversation_id}:{turn_id}"));
+            let ctx = crate::learn::events::EventContext::from_live(
+                crate::learn::events::Surface::Chat,
+                crate::learn::events::LaneTag::Unknown,
+                at_ms,
+            );
+            crate::learn::events::record_event(crate::learn::events::EventRecord {
+                at_ms,
+                kind: ev_kind,
+                subject: subj.clone(),
+                context: ctx,
+                origin: crate::learn::events::EventOrigin::UserTyped,
+                correlation_id: Some(subj.clone()),
+                value: 1.0,
+                outcome,
+                outcome_kind: Some(okind),
+                weight,
+                dedupe_key: Some(format!(
+                    "chat-ui:{subj}:{kind}:{}",
+                    dir_id.as_deref().unwrap_or("")
+                )),
+            });
+        }
         append_signal(
             config_dir,
             &ChatSignal {
@@ -436,6 +524,45 @@ pub fn record_ui_action(
         );
     });
     wrote.is_some()
+}
+
+/// Record a Nyx-generated prompt with `EventOrigin::NyxGenerated` so it is
+/// never learned as user-typed behavior.
+pub fn record_nyx_prompt(conversation_id: &str, turn_id: &str, at_ms: u64) {
+    if !crate::learn::events::started() {
+        return;
+    }
+    let subj = crate::learn::events::hash_subject("turn", &format!("{conversation_id}:{turn_id}"));
+    let ctx = crate::learn::events::EventContext::from_live(
+        crate::learn::events::Surface::Chat,
+        crate::learn::events::LaneTag::Unknown,
+        at_ms,
+    );
+    crate::learn::events::record_event(crate::learn::events::EventRecord {
+        at_ms,
+        kind: crate::learn::events::EventKind::Ask,
+        subject: subj.clone(),
+        context: ctx,
+        origin: crate::learn::events::EventOrigin::NyxGenerated,
+        correlation_id: Some(subj.clone()),
+        value: 0.0,
+        outcome: None,
+        outcome_kind: Some(crate::learn::events::OutcomeKind::Censored),
+        weight: 0.0,
+        dedupe_key: Some(format!("nyx-prompt:{subj}")),
+    });
+}
+
+/// Delete `chat_signals.jsonl` and `chat_signals.jsonl.1` under `config_dir`.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    for name in ["chat_signals.jsonl", "chat_signals.jsonl.1"] {
+        match fs::remove_file(config_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn cue_signals(cue: ChatCue, at_ms: u64) -> Vec<Signal> {

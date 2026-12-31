@@ -279,6 +279,55 @@ pub(super) fn prepare_turn_context(
         if let Some(wf) = crate::session_tools::match_workflow(&config_dir, user_text)
             .filter(|template| template.id != "default")
         {
+            if nyx_core::learn::events::started() {
+                let now_ms = nyx_core::now_ms();
+                let ep_hash = nyx_core::learn::events::hash_subject("ep", input.conversation_id);
+                let wf_hash = nyx_core::learn::events::hash_subject("playbook", &wf.id);
+                let did = format!("playbook:{ep_hash}:{wf_hash}:{now_ms}");
+                let ctx = nyx_core::learn::events::EventContext::from_live(
+                    nyx_core::learn::events::Surface::Chat,
+                    nyx_core::learn::events::LaneTag::Plan,
+                    now_ms,
+                );
+                let rec_gen = nyx_core::learn::hub::recording_generation().unwrap_or(0);
+                nyx_core::learn::events::record_event(nyx_core::learn::events::EventRecord {
+                    at_ms: now_ms,
+                    kind: nyx_core::learn::events::EventKind::PlaybookSelect,
+                    subject: wf_hash.clone(),
+                    context: ctx,
+                    origin: nyx_core::learn::events::EventOrigin::System,
+                    correlation_id: Some(did.clone()),
+                    value: 1.0,
+                    outcome: None,
+                    outcome_kind: Some(nyx_core::learn::events::OutcomeKind::Censored),
+                    weight: 0.0,
+                    dedupe_key: Some(format!("playbook:{ep_hash}:{wf_hash}")),
+                });
+                nyx_core::learn::events::record_decision(
+                    nyx_core::learn::events::DecisionRecord::new(
+                        did,
+                        now_ms,
+                        "playbook_select",
+                        1,
+                        wf_hash.clone(),
+                        vec![wf_hash.clone()],
+                        None,
+                        false,
+                        ctx.context_hash,
+                        nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+                        r#"{"source":"workflow_match"}"#,
+                        vec![nyx_core::learn::events::ShadowPick {
+                            learner: "playbook_select".into(),
+                            action: wf_hash,
+                            p: 0.0,
+                        }],
+                        nyx_core::learn::events::EligibilityFlags::default(),
+                        rec_gen,
+                        true,
+                        None,
+                    ),
+                );
+            }
             crate::session_tools::seed_session_from_workflow(
                 input.conversation_id,
                 &wf,

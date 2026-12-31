@@ -7,7 +7,7 @@
 
 ## Key files
 - `crates/nyx-core/src/learn/mod.rs`: `Engine` (`record`, `tick`, `flush`, `forget`, `mark_wrong`, `forget_all`), `BELIEF_SAVE_MS`, `UNSAVED_MAX`.
-- `crates/nyx-core/src/learn/hub.rs`, `sources.rs`, `context_log.rs`: `start`, `note_all`, `flush`; async SQLite context-change log (baseline + field diffs; Forget clears it); chip/card/run sources.
+- `crates/nyx-core/src/learn/hub.rs`, `sources.rs`, `context_log.rs`, `events.rs`, `calibration.rs`, `invariants.rs`, `sequence.rs`: `start`, `note_all`, `flush`, `forget_learned_patterns`; unified local-only `learning.sqlite` (WAL, `STRICT`, typed enums, salted hashes, replay `decisions`/`decision_outcomes`/`pending_decisions`, censoring/settlement, one-time `context_changes.sqlite` adoption); `calibration::LearnerCalibration` (Brier/ECE, ramp, drift fallback); `invariants` final safety guard; `sequence` decay/circular time helpers; chip/card/run sources.
 - `crates/nyx-core/src/learn/view.rs`: `view` (beliefs as lines), `text`, `run` (the cabin's `/learned`), `act` (the desktop app's buttons). `ui/src/Learned.tsx` shows them in Settings, Privacy & data.
 - `crates/nyx-core/src/learn/signal.rs`: `Subject`, `Kind`, `Signal`, `Stream`, `FLUSH_AT`, `FLUSH_MS`.
 - `crates/nyx-core/src/learn/belief.rs`: `Beliefs`, `Shape`, `Standing`, `HALF_LIFE_MS`, `BELIEF_CAP`; `BREAK_RUN` votes in a row against a settled belief drop most of its old side.

@@ -744,6 +744,21 @@ pub fn save(config_dir: &Path, taste: &Taste) -> Result<(), String> {
     crate::pulse_writer::write_atomic(&path(config_dir), &text)
 }
 
+/// Clear learned Pulse card taste events and invalidate the in-memory weight cache.
+/// User muted topics live in `interests.json` and are preserved.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let p = path(config_dir);
+    match std::fs::remove_file(&p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Ok(mut guard) = WEIGHTS.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "card_taste_tests.rs"]
 mod tests;

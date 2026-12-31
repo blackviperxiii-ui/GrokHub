@@ -437,6 +437,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     keywords: ["learned", "preferences", "autonomy"],
     targetText: "How far",
   },
+  {
+    id: "privacy-forget-learned-patterns",
+    section: "privacy",
+    label: "Forget learned patterns",
+    help: "Clears learned habits, rankings, routing memory, and offsets while keeping chats, pins, settings, quiet hours, and print history.",
+    keywords: ["forget", "reset", "clear", "learned patterns", "habits", "privacy"],
+    targetText: "Forget learned patterns",
+  },
 
   // Background
   {
