@@ -4377,11 +4377,26 @@ export interface FleetLink {
   usingHostGpu?: boolean;
   lastSyncAt?: number | null;
   lastSyncError?: string | null;
-  syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
+  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "error";
   quarantinedSkills?: string[];
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
   meshLink?: boolean;
+}
+
+/** Categories a peer's applied sync touched (no content). */
+export interface SyncApplied {
+  prefs: boolean;
+  memory: boolean;
+  chats: boolean;
+  skills: boolean;
+  catchup: boolean;
+}
+
+export const SYNC_APPLIED_EVENT = "sync://applied";
+
+export function onSyncApplied(handler: (applied: SyncApplied) => void): Promise<UnlistenFn> {
+  return subscribe<SyncApplied>(SYNC_APPLIED_EVENT, handler);
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
@@ -4396,6 +4411,34 @@ export function getFleetLinks(): Promise<FleetLink[]> {
 
 export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
+}
+
+/** Deferred large attachment waiting for bytes from another device. */
+export interface DeferredAttachment {
+  sessionId: string;
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export type BlobFetchStatus = "ready" | "pulling" | "unavailableOffline";
+
+export function listChatDeferredAttachments(
+  conversationId: string,
+): Promise<DeferredAttachment[]> {
+  return invoke<DeferredAttachment[]>("list_chat_deferred_attachments", {
+    conversationId,
+  });
+}
+
+export function ensureChatAttachment(
+  conversationId: string,
+  name: string,
+): Promise<BlobFetchStatus> {
+  return invoke<BlobFetchStatus>("ensure_chat_attachment", {
+    conversationId,
+    name,
+  });
 }
 
 export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {

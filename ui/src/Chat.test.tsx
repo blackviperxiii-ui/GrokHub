@@ -227,6 +227,9 @@ vi.mock("./api", () => ({
   stageAttachmentPaths: vi.fn(),
   pickAttachments: vi.fn(),
   removeAttachment: vi.fn(),
+  listChatDeferredAttachments: vi.fn(() => Promise.resolve([])),
+  ensureChatAttachment: vi.fn(),
+  onSyncApplied: () => Promise.resolve(() => {}),
   // Chat mounts useShellUpdate; idle keeps the strip quiet in these tests.
   getShellUpdatePhase: () => Promise.resolve({ kind: "idle" as const }),
   onShellUpdateProgress: () => Promise.resolve(() => {}),

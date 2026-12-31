@@ -651,6 +651,10 @@ fn send(
 /// Single desktop notification delivery gate checking focus, settings, quiet hours,
 /// gaming guard, and remote session ownership, and updating the tray unread dot.
 fn deliver(app: &AppHandle, note: Note<'_>, id_fn: impl FnOnce() -> i32) -> bool {
+    // Catch-up sync must not spam OS notifications or badge bursts.
+    if crate::hub_join::catchup_suppressing() {
+        return false;
+    }
     let decision = gate(app, note.kind, note.conversation_id);
     send(app, decision, &note, id_fn)
 }
