@@ -1,0 +1,1 @@
+- Settings: Copy link / Copy code on Web access, visible busy states, a plain Wi-Fi label, and cleaner Git readiness errors.

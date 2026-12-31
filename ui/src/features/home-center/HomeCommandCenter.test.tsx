@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   workboardResume: vi.fn<
     (id: string, chat: string) => Promise<{ conversationId: string; prompt: string; background: boolean }>
   >(),
+  actOnAgentRun: vi.fn<(id: number, action: string) => Promise<unknown[]>>(() => Promise.resolve([])),
   call: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(),
   dismissHomeOpenLoop: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
   pinHomeOpenLoop: vi.fn<(key: string, pinned: boolean) => Promise<boolean>>(() =>
@@ -35,6 +36,14 @@ vi.mock("../../api", () => ({
   pulseAct: mocks.pulseAct,
   workboardResume: mocks.workboardResume,
 }));
+
+vi.mock("../agent-inbox/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../agent-inbox/api")>();
+  return {
+    ...actual,
+    actOnAgentRun: mocks.actOnAgentRun,
+  };
+});
 
 vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
@@ -509,6 +518,102 @@ describe("HomeCommandCenter", () => {
     });
     expect(mocks.pulseAct).toHaveBeenCalledWith("card-p1", "dismiss");
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("Resume and Dismiss Agent Inbox rows via agent_inbox_action with Undo, and Open chat deep-links", async () => {
+    vi.useFakeTimers();
+    const onDeepLink = vi.fn<(link: HomeDeepLink) => void>();
+    const onReload = vi.fn();
+    const paused: AttentionItem = {
+      id: "agent_inbox:7",
+      source: "agent_inbox",
+      title: "find the ferry time",
+      detail: "Paused",
+      severity: "high",
+      targetView: "chat",
+      targetId: "shell-paused",
+      createdAtMs: 1_750_000_000_000,
+      actions: [
+        { id: "resume", label: "Resume", kind: "resume", risk: "low" },
+        { id: "open_chat", label: "Open chat", kind: "openChat", risk: "low" },
+        { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+      ],
+    };
+    const failed: AttentionItem = {
+      id: "agent_inbox:9",
+      source: "agent_inbox",
+      title: "count the bolts",
+      detail: "Failed",
+      severity: "normal",
+      targetView: "chat",
+      targetId: "shell-failed",
+      createdAtMs: 1_750_000_000_000,
+      actions: [
+        { id: "open_chat", label: "Open chat", kind: "openChat", risk: "low" },
+        { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+      ],
+    };
+    const snapshot = sampleSnapshot({
+      needsAttention: {
+        total: 2,
+        counts: {
+          decisions: 0,
+          workboard: 0,
+          openLoops: 0,
+          helperQuestions: 0,
+          printerAlerts: 0,
+          agentInbox: 2,
+        },
+        items: [paused, failed],
+      },
+    });
+
+    render(
+      <HomeCommandCenter
+        snapshot={snapshot}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
+        onReload={onReload}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    expect(within(attention).queryByText(/All clear/i)).toBeNull();
+    const pausedRow = within(attention).getByText("find the ferry time").closest("li")!;
+    expect(pausedRow).toHaveClass("high");
+
+    fireEvent.click(within(pausedRow).getByRole("button", { name: "Open chat" }));
+    expect(onDeepLink).toHaveBeenCalledWith({
+      tab: "chat",
+      entityId: "shell-paused",
+      action: "open",
+    });
+    expect(mocks.actOnAgentRun).not.toHaveBeenCalled();
+
+    fireEvent.click(within(pausedRow).getByRole("button", { name: "Resume" }));
+    expect(within(attention).queryByText("find the ferry time")).toBeNull();
+    expect(mocks.actOnAgentRun).not.toHaveBeenCalled();
+    expect(screen.getByText(/Resumed: find the ferry time/)).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS);
+    });
+    expect(mocks.actOnAgentRun).toHaveBeenCalledWith(7, "resume");
+    expect(onReload).toHaveBeenCalled();
+
+    const failedRow = within(attention).getByText("count the bolts").closest("li")!;
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Dismiss" }));
+    expect(within(attention).queryByText("count the bolts")).toBeNull();
+    expect(mocks.actOnAgentRun).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS);
+    });
+    expect(mocks.actOnAgentRun).toHaveBeenCalledWith(9, "review");
   });
 
   it("open-loop Dismiss, Snooze, Pin/Unpin, and Continue run immediately with zero popups and zero self-action toasts", async () => {

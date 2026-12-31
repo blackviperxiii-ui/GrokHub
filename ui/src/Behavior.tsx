@@ -11,6 +11,7 @@ import {
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
+import { CustomChipsEditor } from "./features/settings/CustomChips";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
 import { saveStayOpen, useStayOpen } from "./features/trace-tree/prefs";
 import { ToastStack } from "./features/toasts/ToastStack";
@@ -136,6 +137,7 @@ export function Behavior({
             <dd>{b.sendReplyChips ? "On" : "Off"}</dd>
             <dt>Suggestions lean toward</dt>
             <dd>{laneLabel(b.lane)}</dd>
+            <CustomChipsEditor readOnly />
           </>
         )}
         <dt>Sentence autocomplete</dt>
@@ -222,6 +224,7 @@ export function Behavior({
               </select>
             </label>
             <p className="note">{LANE_NOTE}</p>
+            <CustomChipsEditor onSaved={(msg) => notifySaved(msg)} />
           </>
         )}
         <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on }, "Sentence autocomplete saved")}>

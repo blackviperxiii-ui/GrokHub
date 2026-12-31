@@ -82,7 +82,13 @@ pub fn log_chip_next_action(mem: &mut ChipMemory, surface: &str, client: ChipCli
         None
     };
     if let Some((event_at, shown)) = ignored {
-        crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
+        crate::chip_rank::learn_from_row(
+            &mut mem.ranker,
+            &mut mem.slot_exam,
+            &shown,
+            None,
+            false,
+        );
         if crate::learn::events::started() {
             let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
             for s in &shown {

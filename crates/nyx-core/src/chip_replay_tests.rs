@@ -250,7 +250,7 @@ fn ranking_two_hundred_chips_fits_in_a_frame_and_memory_stays_small() {
 
 #[test]
 fn fixed_log_replay_unbiased_vs_legacy_labels_with_holdout_and_propensity() {
-    use crate::chip_rank::{learn_from_row, ChipRanker};
+    use crate::chip_rank::{learn_from_row, ChipRanker, SlotExam};
     use crate::chip_store::{ChipEvent, ChipOutcome, ShownChip};
 
     let dot12 = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
@@ -453,10 +453,10 @@ fn fixed_log_replay_unbiased_vs_legacy_labels_with_holdout_and_propensity() {
         }
         if let Some(outcome) = &e.outcome {
             legacy_learn_from_row(&mut legacy, &e.shown, Some(outcome));
-            learn_from_row(&mut unbiased, &e.shown, Some(outcome));
+            learn_from_row(&mut unbiased, &mut SlotExam::default(), &e.shown, Some(outcome), e.shuffled);
         } else if e.ignored {
             legacy_learn_from_row(&mut legacy, &e.shown, None);
-            learn_from_row(&mut unbiased, &e.shown, None);
+            learn_from_row(&mut unbiased, &mut SlotExam::default(), &e.shown, None, e.shuffled);
         }
     }
 
