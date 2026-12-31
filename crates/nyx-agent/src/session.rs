@@ -22,6 +22,27 @@ use crate::{CancelToken, ContentPart, InputItem, Usage};
 
 const ENGINE: &str = "native";
 
+/// Where a session's title came from (`Derived < LocalModel < User`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleProvenance {
+    #[default]
+    Derived,
+    LocalModel,
+    User,
+}
+
 /// A session file's first line: what a list of chats shows, read without
 /// the turns ([`list_session_heads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +53,7 @@ pub struct SessionHead {
     pub cwd: String,
     pub model: String,
     pub renamed: bool,
+    pub title_provenance: TitleProvenance,
     /// Parent session id when this chat was forked. Empty otherwise.
     /// Desktop `/bg` and `/send` start a fresh session; this field remains for
     /// older forked files and for `delete_forks_of` / tests.
@@ -336,6 +358,7 @@ pub struct SessionInfo {
     pub cwd: String,
     pub model: String,
     pub renamed: bool,
+    pub title_provenance: TitleProvenance,
     pub usage: Usage,
     pub meter: String,
     /// The session this one was forked from. Empty when it wasn't.
@@ -572,6 +595,7 @@ fn attach_run_with_hook(
     on_stop: Option<Box<dyn FnOnce() + Send>>,
 ) -> Option<RunGuard> {
     let id = safe_id(id).ok()?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     let stamp = next_stamp();
     runs().lock().unwrap_or_else(|err| err.into_inner()).insert(
         id.clone(),
@@ -653,30 +677,11 @@ fn safe_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
-/// First line of the first user message, capped at 80 characters. No model call.
+/// Instant deterministic chat title, stripped of wrappers and conversational
+/// filler prefixes, capped at 52 characters on a clean boundary, and neutered
+/// to `"Chat"` on Tier A/B or third-person text. No model call.
 pub fn local_title(text: &str) -> String {
-    let mut raw = nyx_core::chat_meta::parse_reply_context(text.trim())
-        .1
-        .trim();
-    if let Some(rest) = raw.strip_prefix("<user_query>") {
-        if let Some((body, _)) = rest.split_once("</user_query>") {
-            raw = nyx_core::chat_meta::parse_reply_context(body.trim())
-                .1
-                .trim();
-        }
-    }
-    let line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title: String = collapsed.chars().take(80).collect();
-    if title.is_empty() {
-        "Chat".to_string()
-    } else {
-        title
-    }
+    crate::session_title::deterministic_title(text)
 }
 
 /// A cost in xAI ticks as dollars. A tick is 1e-10 USD (docs.x.ai cost
@@ -1017,6 +1022,11 @@ pub(crate) fn record_turn_with(
     append_lines(&id, &lines)?;
     drain_pending_after_close(&id);
     if !tombstoned(&id) {
+        if let Ok(info) = load_session(&id) {
+            if user_ask_turn_count(&info) > 1 {
+                crate::session_title::cancel_upgrade(&id);
+            }
+        }
         let _ = note_title(&id, user_text);
     }
     if tombstoned(&id) {
@@ -1099,6 +1109,7 @@ pub(crate) fn append_turn_progress(
     if tombstoned(&id) {
         return Ok(());
     }
+    crate::session_title::cancel_upgrade(&id);
     touch(&id, cwd, model)?;
     let now_ms = nyx_core::now_ms();
     let items = dedupe_assistant_progress(items);
@@ -1633,8 +1644,9 @@ pub fn fork_session(id: &str) -> Result<SessionInfo, String> {
 }
 
 pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
-    let title = local_title(title);
+    let title = crate::session_title::sanitize_user_rename(title);
     let id = safe_id(id)?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     if tombstoned(&id) {
         return Ok(());
     }
@@ -1647,6 +1659,7 @@ pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
             update_header_in_place_locked(&path, |map| {
                 map.insert("title".into(), json!(title));
                 map.insert("renamed".into(), json!(true));
+                map.insert("titleProvenance".into(), json!(TitleProvenance::User));
                 map.insert("titleUpdatedMs".into(), json!(now_ms));
             })?;
             return Ok(());
@@ -1658,6 +1671,7 @@ pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
             cwd: String::new(),
             model: String::new(),
             renamed: true,
+            title_provenance: TitleProvenance::User,
             usage: Usage::default(),
             meter: String::new(),
             forked_from: String::new(),
@@ -1697,6 +1711,7 @@ pub fn live_session_ids() -> HashSet<String> {
 /// Cancel any run bound to this id, then remove the file and its span trace.
 pub fn delete_session(id: &str) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     let path = session_file(&id)?;
     let workspace = read_head(&path, &id)
         .map(|head| {
@@ -2723,13 +2738,73 @@ fn update_header_in_place_locked(
     }
 }
 
+fn user_ask_turn_count(info: &SessionInfo) -> usize {
+    user_lines(info)
+        .into_iter()
+        .filter(|l| l.kind == UserKind::Ask)
+        .count()
+}
+
+pub(crate) fn can_upgrade_title_after_turn_one(id: &str) -> bool {
+    let Ok(id) = safe_id(id) else {
+        return false;
+    };
+    if tombstoned(id) {
+        return false;
+    }
+    with_session_lock(id, || load_locked(id))
+        .map(|info| {
+            !info.renamed
+                && info.title_provenance == TitleProvenance::Derived
+                && user_ask_turn_count(&info) == 1
+        })
+        .unwrap_or(false)
+}
+
+/// Atomically recheck cancel flag, tombstone, provenance, and turn count before
+/// upgrading a session title from `Derived` to `LocalModel`.
+pub(crate) fn apply_local_model_title(
+    id: &str,
+    title: &str,
+    cancel: &CancelToken,
+) -> Result<bool, String> {
+    let id = safe_id(id)?.to_string();
+    let applied = with_session_lock(&id, || {
+        if cancel.is_cancelled() || tombstoned(&id) {
+            return Ok(false);
+        }
+        let info = load_locked(&id)?;
+        if info.renamed
+            || info.title_provenance >= TitleProvenance::LocalModel
+            || user_ask_turn_count(&info) != 1
+        {
+            return Ok(false);
+        }
+        let path = session_file(&id)?;
+        let now_ms = nyx_core::now_ms();
+        update_header_in_place_locked(&path, |map| {
+            map.insert("title".into(), json!(title));
+            map.insert("titleProvenance".into(), json!(TitleProvenance::LocalModel));
+            map.insert("titleUpdatedMs".into(), json!(now_ms));
+        })?;
+        Ok(true)
+    })?;
+    if applied {
+        bump_history();
+    }
+    Ok(applied)
+}
+
 fn note_title(id: &str, user_text: &str) -> Result<(), String> {
     if user_text.trim().is_empty() || tombstoned(id) {
         return Ok(());
     }
     with_session_lock(id, || {
         let info = load_locked(id)?;
-        if info.renamed || !default_title(&info.title, id) {
+        if info.renamed
+            || info.title_provenance > TitleProvenance::Derived
+            || !default_title(&info.title, id)
+        {
             return Ok(());
         }
         let title = local_title(user_text);
@@ -2740,6 +2815,7 @@ fn note_title(id: &str, user_text: &str) -> Result<(), String> {
         let now_ms = nyx_core::now_ms();
         update_header_in_place_locked(&path, |map| {
             map.insert("title".into(), json!(title));
+            map.insert("titleProvenance".into(), json!(TitleProvenance::Derived));
             map.insert("titleUpdatedMs".into(), json!(now_ms));
         })
     })
@@ -2771,6 +2847,7 @@ fn touch(id: &str, cwd: &str, model: &str) -> Result<(), String> {
             cwd: cwd.to_string(),
             model: model.to_string(),
             renamed: false,
+            title_provenance: TitleProvenance::Derived,
             forked_from: String::new(),
         });
         let mut bytes = serde_json::to_vec(&header).map_err(|err| err.to_string())?;
@@ -2854,6 +2931,7 @@ fn write_session(info: &SessionInfo) -> Result<(), String> {
             cwd: info.cwd.clone(),
             model: info.model.clone(),
             renamed: info.renamed,
+            title_provenance: info.title_provenance,
             forked_from: info.forked_from.clone(),
         }),
     )?;
@@ -2949,6 +3027,7 @@ fn assemble(header: SessionHead, records: Vec<Record>) -> SessionInfo {
         cwd: header.cwd,
         model: header.model,
         renamed: header.renamed,
+        title_provenance: header.title_provenance,
         usage,
         meter,
         forked_from: header.forked_from,
@@ -2990,6 +3069,21 @@ fn parse_header(value: &Value, fallback_id: &str) -> Option<SessionHead> {
         id
     };
     let title = string_field(value, "title");
+    let raw_renamed = value
+        .get("renamed")
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let title_provenance = match value
+        .get("titleProvenance")
+        .and_then(Value::as_str)
+    {
+        Some("user") => TitleProvenance::User,
+        Some("local_model") => TitleProvenance::LocalModel,
+        Some("derived") => TitleProvenance::Derived,
+        _ if raw_renamed => TitleProvenance::User,
+        _ => TitleProvenance::Derived,
+    };
+    let renamed = raw_renamed || title_provenance == TitleProvenance::User;
     Some(SessionHead {
         id,
         title: if title.is_empty() {
@@ -3000,10 +3094,8 @@ fn parse_header(value: &Value, fallback_id: &str) -> Option<SessionHead> {
         created: u64_field(value, "created"),
         cwd: string_field(value, "cwd"),
         model: string_field(value, "model"),
-        renamed: value
-            .get("renamed")
-            .and_then(|flag| flag.as_bool())
-            .unwrap_or(false),
+        renamed,
+        title_provenance,
         forked_from: string_field(value, "forkedFrom"),
     })
 }
@@ -3197,6 +3289,7 @@ fn header_json(header: &SessionHead) -> Value {
         "model": header.model,
         "engine": ENGINE,
         "renamed": header.renamed,
+        "titleProvenance": header.title_provenance,
     });
     if !header.forked_from.is_empty() {
         value["forkedFrom"] = json!(header.forked_from);
@@ -5489,6 +5582,7 @@ mod tests {
             cwd: "/work".into(),
             model: "grok-4.7".into(),
             renamed: false,
+            title_provenance: TitleProvenance::Derived,
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 1,
@@ -5881,6 +5975,7 @@ mod tests {
                 cwd: String::new(),
                 model: "grok-4".into(),
                 renamed: false,
+                title_provenance: TitleProvenance::Derived,
                 forked_from: String::new(),
             })
         };
@@ -6755,5 +6850,265 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![clean]
         );
+    }
+
+    struct MockTitleRuntime {
+        warm: bool,
+        reply: Result<String, String>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl crate::route::local::LocalRuntime for MockTitleRuntime {
+        fn classify(&self, _: &str, _: &[&str]) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn difficulty(&self, _: &str) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn warmed(&self) -> bool {
+            self.warm
+        }
+        fn structured_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Value,
+            _: u32,
+            _: f32,
+            _: &CancelToken,
+        ) -> Result<String, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = &self.entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx_mu) = &self.release {
+                let _ = rx_mu.lock().unwrap().recv();
+            }
+            self.reply.clone()
+        }
+    }
+
+    #[test]
+    fn turn_one_deterministic_then_idle_local_upgrade_runs_once_and_ignores_turn_two() {
+        let (_dir, _guard) = isolated("title-upgrade-once");
+        let id = "shell-title-1";
+        crate::session_title::clear_attempted_for_test(id);
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user(opener), assistant("Check bed leveling.")],
+            &Usage::default(),
+            "",
+            opener,
+        )
+        .unwrap();
+
+        let immediate = load_session(id).unwrap();
+        assert_eq!(immediate.title, "Why my K2 Plus first layer fused");
+        assert_eq!(immediate.title_provenance, TitleProvenance::Derived);
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+            std::sync::Arc::new(MockTitleRuntime {
+                warm: true,
+                reply: Ok(r#"{"title":"K2 Plus first layer fused"}"#.into()),
+                calls: calls.clone(),
+                entered: None,
+                release: None,
+            });
+        let upgraded =
+            crate::session_title::upgrade_title_with_runtime(id, opener, rt.clone(), CancelToken::new())
+                .unwrap();
+        assert!(upgraded);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let after = load_session(id).unwrap();
+        assert_eq!(after.title, "K2 Plus first layer fused");
+        assert_eq!(after.title_provenance, TitleProvenance::LocalModel);
+
+        // Turn 2 must NOT trigger another upgrade pass.
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user("Try lower bed temp"), assistant("Sounds good.")],
+            &Usage::default(),
+            "",
+            "Try lower bed temp",
+        )
+        .unwrap();
+        let second = crate::session_title::upgrade_title_with_runtime(
+            id,
+            opener,
+            rt,
+            CancelToken::new(),
+        )
+        .unwrap();
+        assert!(!second);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(load_session(id).unwrap().title, "K2 Plus first layer fused");
+    }
+
+    #[test]
+    fn bad_model_outputs_and_reasoning_never_replace_deterministic_title() {
+        let (_dir, _guard) = isolated("title-bad-model");
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        for (i, reply) in [
+            Err("timeout".to_string()),
+            Ok("not json at all".to_string()),
+            Ok(r#"Sure! {"title":"K2 Plus first layer fused"}"#.to_string()),
+            Ok(r#"{"title":"Sure, here is the answer"}"#.to_string()),
+            Ok(r#"<think>thinking forever {"title":"Bad leak"}"#.to_string()),
+            Ok(r#"{"choices":[{"message":{"content":"","reasoning_content":"{\"title\":\"Leak\"}"}}]}"#.to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("shell-bad-title-{i}");
+            record_turn(
+                &id,
+                "/work",
+                "local:qwen",
+                &[user(opener), assistant("Answer.")],
+                &Usage::default(),
+                "",
+                opener,
+            )
+            .unwrap();
+            let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+                std::sync::Arc::new(MockTitleRuntime {
+                    warm: true,
+                    reply,
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                });
+            let upgraded =
+                crate::session_title::upgrade_title_with_runtime(&id, opener, rt, CancelToken::new())
+                    .unwrap();
+            assert!(!upgraded, "case {i} must not upgrade");
+            let loaded = load_session(&id).unwrap();
+            assert_eq!(loaded.title, "Why my K2 Plus first layer fused");
+            assert_eq!(loaded.title_provenance, TitleProvenance::Derived);
+        }
+    }
+
+    #[test]
+    fn user_rename_survives_inflight_local_pass_and_legacy_renamed_migrates() {
+        let (dir, _guard) = isolated("title-rename-race");
+        let id = "shell-rename-race";
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user(opener), assistant("Check z-offset.")],
+            &Usage::default(),
+            "",
+            opener,
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+            std::sync::Arc::new(MockTitleRuntime {
+                warm: true,
+                reply: Ok(r#"{"title":"K2 Plus first layer fused"}"#.into()),
+                calls: calls.clone(),
+                entered: Some(entered_tx),
+                release: Some(std::sync::Mutex::new(release_rx)),
+            });
+        let cancel = CancelToken::new();
+        let handle = std::thread::spawn({
+            let id = id.to_string();
+            let cancel = cancel.clone();
+            let dir = dir.clone();
+            move || {
+                let _cfg = crate::perm::ConfigGuard::set(&dir);
+                crate::session_title::upgrade_title_with_runtime(&id, opener, rt, cancel).unwrap()
+            }
+        });
+        entered_rx.recv().unwrap();
+        // User renames while local pass is in flight (including a conversational phrase).
+        rename_session(id, "Hey Nyx, keep my exact title").unwrap();
+        release_tx.send(()).unwrap();
+        let upgraded = handle.join().unwrap();
+        assert!(!upgraded);
+        let loaded = load_session(id).unwrap();
+        assert_eq!(loaded.title, "Hey Nyx, keep my exact title");
+        assert_eq!(loaded.title_provenance, TitleProvenance::User);
+        assert!(loaded.renamed);
+
+        // Legacy session header with `renamed: true` and NO `titleProvenance` migrates to User.
+        let legacy_id = "native-legacy-renamed";
+        let legacy_path = session_file(legacy_id).unwrap();
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let legacy_header = json!({
+            "id": legacy_id,
+            "title": "Hey Nyx, my custom legacy title",
+            "created": 1000,
+            "cwd": "/work",
+            "model": "grok-4",
+            "engine": "native",
+            "renamed": true
+        });
+        fs::write(&legacy_path, format!("{legacy_header}\n")).unwrap();
+        let migrated = load_session(legacy_id).unwrap();
+        assert_eq!(migrated.title, "Hey Nyx, my custom legacy title");
+        assert_eq!(migrated.title_provenance, TitleProvenance::User);
+        assert!(migrated.renamed);
+        assert!(!can_upgrade_title_after_turn_one(legacy_id));
+    }
+
+    #[test]
+    fn tier_a_and_tier_b_chats_get_neutral_generated_title_while_user_rename_stays() {
+        let (_dir, _guard) = isolated("title-privacy");
+        for (id, ask) in [
+            ("shell-tier-a", "Rotate my key sk-abcdefghijklmnopqrstuv please"),
+            ("shell-tier-b", "Can you help me prep for my therapy appointment tomorrow?"),
+        ] {
+            record_turn(
+                id,
+                "/work",
+                "local:qwen",
+                &[user(ask), assistant("Okay.")],
+                &Usage::default(),
+                "",
+                ask,
+            )
+            .unwrap();
+            let loaded = load_session(id).unwrap();
+            assert_eq!(loaded.title, "Chat", "{id}");
+            assert_eq!(loaded.title_provenance, TitleProvenance::Derived);
+
+            let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+                std::sync::Arc::new(MockTitleRuntime {
+                    warm: true,
+                    reply: Ok(r#"{"title":"Therapy appointment prep"}"#.into()),
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                });
+            let upgraded =
+                crate::session_title::upgrade_title_with_runtime(id, ask, rt, CancelToken::new())
+                    .unwrap();
+            assert!(!upgraded);
+            assert_eq!(load_session(id).unwrap().title, "Chat");
+        }
+
+        // User rename of a Tier B chat is left verbatim.
+        rename_session("shell-tier-b", "Tuesday therapy notes").unwrap();
+        let renamed = load_session("shell-tier-b").unwrap();
+        assert_eq!(renamed.title, "Tuesday therapy notes");
+        assert_eq!(renamed.title_provenance, TitleProvenance::User);
     }
 }

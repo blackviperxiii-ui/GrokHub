@@ -1597,6 +1597,20 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
         .map(super::local_pair::orchestrator)
 }
 
+/// Already-loaded AND currently idle local runtime for optional background
+/// polish (such as turn-1 chat titles). Never starts, switches, waits for, or
+/// evicts a model, and never touches cloud routes.
+pub fn idle_background_runtime() -> Option<Arc<dyn LocalRuntime>> {
+    if !available() {
+        return None;
+    }
+    if let Some(rt) = test_runtime() {
+        return rt.warmed().then_some(rt);
+    }
+    let busy = super::local_sidecar::try_hybrid_background(|_| true)?;
+    super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
+}
+
 /// The chat should say [`LOCAL_LOADING_NOTE`]: this turn will cold-start the
 /// on-device server, or switch the model file it is serving. A server already
 /// serving that file stays up between turns and the note stays quiet. Idle

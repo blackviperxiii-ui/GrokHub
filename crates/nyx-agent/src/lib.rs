@@ -107,6 +107,7 @@ mod scan;
 pub mod scratch;
 pub mod self_manage;
 mod session;
+pub mod session_title;
 mod session_tools;
 mod shell_redirect;
 pub mod ship_tree;
@@ -268,7 +269,8 @@ pub use session::{
     rename_session, reply_links, resume_input, session_file, session_intact, shown_pairs,
     shown_rows, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted, usage_label,
     user_lines, BackgroundSave, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
-    ShownRow, TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
+    ShownRow, TitleProvenance, TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY,
+    INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, chat_plan_for, chat_projection, mark_plan_done, match_workflow,

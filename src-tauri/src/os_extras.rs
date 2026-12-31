@@ -954,7 +954,13 @@ pub(crate) fn proactive_conversation(
     let now = nyx_core::now_ms();
     let allowed = crate::proactive::conversations::toasts_allowed(&state.config_dir, now)
         && !quiet_now(&state.config_dir, now);
-    let sent = allowed && {
+    let privacy_ok = !nyx_core::text_quality::contains_tier_a(&out.title)
+        && !nyx_core::text_quality::contains_tier_a(&out.text)
+        && nyx_core::text_quality::classify_sensitivity(&out.title)
+            != nyx_core::text_quality::Sensitivity::PersonalSensitive
+        && nyx_core::text_quality::classify_sensitivity(&out.text)
+            != nyx_core::text_quality::Sensitivity::PersonalSensitive;
+    let sent = allowed && privacy_ok && {
         let presence = nyx_desktop::signals::outreach_presence();
         !presence.busy
             && !presence.low_power

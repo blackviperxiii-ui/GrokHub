@@ -864,8 +864,8 @@ pub use stream::{
 };
 pub use task::{HubTask, Receipt};
 pub use text_quality::{
-    classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
-    explicit_private_recall_ask, has_actionable_value, has_time_bound_hint, is_echo,
+    classify_sensitivity, concise_title, contains_tier_a, dedup_key, evaluate, evaluate_open_loop,
+    evaluate_with, explicit_private_recall_ask, has_actionable_value, has_time_bound_hint, is_echo,
     is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
     Surface,
 };

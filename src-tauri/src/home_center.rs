@@ -552,10 +552,16 @@ fn build_needs_attention(
     }
 
     let store = anticipation::load(config_dir);
+    let dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(
+        &config_dir.join(nyx_core::surface_dedup::FILE_NAME),
+    );
     let mut visible_loops: Vec<&anticipation::OpenLoop> = store
         .loops
         .iter()
-        .filter(|open_loop| anticipation::is_loop_visible(&store, open_loop, now_ms))
+        .filter(|open_loop| {
+            anticipation::is_loop_visible(&store, open_loop, now_ms)
+                && !dedup.is_dismissed(open_loop.display_text(), now_ms)
+        })
         .collect();
     visible_loops.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.opened_ms.cmp(&a.opened_ms)));
     for open_loop in visible_loops {
@@ -1247,10 +1253,19 @@ pub fn dismiss_open_loop(config_dir: &Path, key: &str, now_ms: u64) -> Result<()
         return Err("Open loop key is required.".to_string());
     }
     let chip_id = format!("anticipate:loop:{clean}");
+    let mut dismissed_text: Option<String> = None;
     anticipation::update_store(config_dir, |store| {
+        dismissed_text = store
+            .loops
+            .iter()
+            .find(|l| anticipation::normalize_loop_key(&l.key) == clean)
+            .map(|l| l.display_text().to_string());
         anticipation::dismiss_at(store, &chip_id, now_ms);
         Ok(())
-    })
+    })?;
+    let primary = dismissed_text.as_deref().unwrap_or(&clean);
+    crate::pulse_digests::record_surface_dismissed(config_dir, primary, Some(&clean), now_ms);
+    Ok(())
 }
 
 /// Dismiss an open loop surfaced in the Home Command Center Needs Attention zone.

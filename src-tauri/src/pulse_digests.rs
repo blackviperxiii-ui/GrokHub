@@ -743,6 +743,10 @@ pub fn record_surface_dismissed(config_dir: &Path, text: &str, extra: Option<&st
         );
     }
     save_surface_dedup(config_dir, &dedup);
+    crate::proactive::conversations::cancel_pending_for_topic(config_dir, text);
+    if let Some(other) = extra.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::proactive::conversations::cancel_pending_for_topic(config_dir, other);
+    }
 }
 
 /// Record a Dismiss on an `askoffer:` card: suppress the topic for 30 days in

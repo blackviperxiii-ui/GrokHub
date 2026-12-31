@@ -1071,8 +1071,9 @@ pub(crate) fn reflect_since(
     maintain(dir, now as u64)
 }
 
-/// Pending local follow-ups that are due, for proactive conversation starters.
-pub fn due_followups(dir: &Path, now: u64) -> Vec<String> {
+/// Pending local follow-ups that are due and safe for proactive outreach,
+/// along with their stable due timestamp (when set).
+pub fn due_followups_with_due(dir: &Path, now: u64) -> Vec<(String, Option<u64>)> {
     if !background_enabled(dir) {
         return Vec::new();
     }
@@ -1086,12 +1087,25 @@ pub fn due_followups(dir: &Path, now: u64) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|f| {
-            f.due_at.is_none_or(|d| d <= now as i64)
-                && !nyx_core::text_quality::contains_tier_a(&f.text)
-                && nyx_core::text_quality::classify_sensitivity(&f.text)
-                    != nyx_core::text_quality::Sensitivity::PersonalSensitive
+            let due = f.due_at.is_some_and(|d| d <= now as i64)
+                || (f.due_at.is_none() && nyx_core::text_quality::has_time_bound_hint(&f.text));
+            due && matches!(
+                nyx_core::text_quality::evaluate(
+                    nyx_core::text_quality::Surface::ProactiveOutreach,
+                    &f.text,
+                ),
+                nyx_core::text_quality::QualityVerdict::Accept { .. }
+            )
         })
-        .map(|f| mask(&f.text))
+        .map(|f| (mask(&f.text), f.due_at.map(|d| d.max(0) as u64)))
+        .collect()
+}
+
+/// Pending local follow-ups that are due, for proactive conversation starters.
+pub fn due_followups(dir: &Path, now: u64) -> Vec<String> {
+    due_followups_with_due(dir, now)
+        .into_iter()
+        .map(|(text, _)| text)
         .collect()
 }
 

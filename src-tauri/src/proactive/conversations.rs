@@ -49,6 +49,80 @@ fn same(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim()) || nyx_core::ideas::same_topic(a, b)
 }
 
+fn live_home_and_chip_texts(dir: &Path) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let Some(snap) = crate::home_center::read_snapshot(dir) {
+        for item in snap.payload.needs_attention.items {
+            if !item.title.trim().is_empty() {
+                texts.push(item.title);
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join("shell_follow_ups.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(map) = val.as_object() {
+                for entry in map.values() {
+                    if let Some(chips) = entry.get("chips").and_then(|c| c.as_array()) {
+                        for chip in chips {
+                            for field in ["label", "value"] {
+                                if let Some(s) = chip.get(field).and_then(|v| v.as_str()) {
+                                    if !s.trim().is_empty() {
+                                        texts.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    texts
+}
+
+fn propagate_dismissal(dir: &Path, items: &[(String, String)], now: u64) {
+    if items.is_empty() {
+        return;
+    }
+    for (title, text) in items {
+        crate::pulse_digests::record_surface_dismissed(dir, title, Some(text), now);
+        let _ = nyx_core::anticipation::update_store(dir, |store| {
+            let matching_keys: Vec<String> = store
+                .loops
+                .iter()
+                .filter(|l| nyx_core::surface_dedup::matches_text(l.display_text(), title))
+                .map(|l| l.key.clone())
+                .collect();
+            for key in matching_keys {
+                nyx_core::anticipation::dismiss_at(store, &format!("anticipate:loop:{key}"), now);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Drop still-pending proactive outreach entries matching `text`.
+pub(crate) fn cancel_pending_for_topic(dir: &Path, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !dir.join(outreach::FILE_NAME).exists() {
+        return;
+    }
+    let _lock = lock();
+    let Ok(mut state) = load(dir) else {
+        return;
+    };
+    let before = state.pending.len();
+    state.pending.retain(|p| {
+        !nyx_core::surface_dedup::matches_text(&p.title, trimmed)
+            && !nyx_core::surface_dedup::matches_text(&p.text, trimmed)
+    });
+    if state.pending.len() != before {
+        if let Err(e) = save(dir, &state) {
+            eprintln!("proactive conversations: {e}");
+        }
+    }
+}
+
 /// Read every source without changing Objectives or Pulse.
 fn collect(dir: &Path, now: u64) -> Result<Vec<Candidate>, String> {
     let cards = crate::pulse::cards(dir)?;
@@ -79,23 +153,35 @@ fn collect(dir: &Path, now: u64) -> Result<Vec<Candidate>, String> {
             &work_keys,
         ));
     }
-    for text in nyx_agent::temporal_memory::due_followups(dir, now) {
-        if nyx_core::redact::redact_secrets(&text) != text {
+    for (text, due) in nyx_agent::temporal_memory::due_followups_with_due(dir, now) {
+        if !matches!(
+            nyx_core::text_quality::evaluate(
+                nyx_core::text_quality::Surface::ProactiveOutreach,
+                &text,
+            ),
+            nyx_core::text_quality::QualityVerdict::Accept { .. }
+        ) {
             continue;
         }
         let text = outreach::line(&text, 240);
+        let topic = {
+            let t = nyx_core::text_quality::concise_title(&text, 60);
+            if t.is_empty() {
+                text.clone()
+            } else {
+                t
+            }
+        };
         let mut c = Candidate::soft(
             CandidateSource::Anticipation,
             &text,
-            &text,
+            &topic,
             0.8,
             0.9,
             "A follow-up you saved is due.",
         );
-        c.ask = Some(format!(
-            "Want to follow up on this: {}?",
-            text.trim_end_matches(['.', '?'])
-        ));
+        c.due_at = due.or(Some(now));
+        c.ask = None;
         out.push(c);
     }
     let granted = hx::ConsentLedger::load(dir).proactive_scopes();
@@ -142,24 +228,39 @@ fn collect(dir: &Path, now: u64) -> Result<Vec<Candidate>, String> {
     }
     let budget = super::load_budget(dir);
     let mind = Mind::read(dir);
+    let dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(
+        &dir.join(nyx_core::surface_dedup::FILE_NAME),
+    );
+    let higher_surface_texts = live_home_and_chip_texts(dir);
     out.retain(|c| {
-        !budget.muted(&c.topic, now)
+        outreach::safe(c)
+            && !budget.muted(&c.topic, now)
             && !mind.never(&mind_key(&c.topic))
             && !excluded.iter().any(|t| same(t, &c.topic))
+            && !dedup.is_blocked_for(nyx_core::surface_dedup::SURFACE_PROACTIVE, &c.topic, now)
+            && !dedup.is_blocked_for(nyx_core::surface_dedup::SURFACE_PROACTIVE, &c.action, now)
+            && !higher_surface_texts.iter().any(|t| {
+                nyx_core::surface_dedup::matches_text(t, &c.topic)
+                    || nyx_core::surface_dedup::matches_text(t, &c.action)
+            })
     });
     Ok(nyx_core::reactions::load(&dir.join(nyx_core::reactions::FILE_NAME)).weigh(out))
 }
 
 /// A reply is engagement; deleting an unanswered proactive chat is a dismissal.
-/// Old unanswered banners expire without counting as either.
-fn reconcile(state: &mut State, now: u64) {
+/// Old unanswered banners expire without counting as either. Returns any
+/// `(title, text)` pairs dismissed so the caller can propagate after unlocking.
+fn reconcile(state: &mut State, now: u64) -> Vec<(String, String)> {
+    let mut dismissed = Vec::new();
     let pending = state.pending.clone();
     for p in pending {
         let id = p.conversation_id.as_str();
         let exists = nyx_agent::session_file(id).is_ok_and(|path| path.is_file());
         if !exists {
             if p.delivered {
-                state.dismiss(id, now);
+                if state.dismiss(id, now) {
+                    dismissed.push((p.title.clone(), p.text.clone()));
+                }
             } else {
                 state.take(id);
             }
@@ -178,6 +279,7 @@ fn reconcile(state: &mut State, now: u64) {
             state.take(id);
         }
     }
+    dismissed
 }
 
 struct Moment {
@@ -215,13 +317,19 @@ fn tick(
     chat_busy: &dyn Fn() -> bool,
     presence: &dyn Fn() -> Presence,
 ) -> Result<Option<Outreach>, String> {
-    let _lock = lock();
+    let mut guard = lock();
     let _config = nyx_agent::perm::ConfigGuard::set(dir);
     let mut state = load(dir)?;
     let before = state.clone();
-    reconcile(&mut state, m.now);
+    let dismissed = reconcile(&mut state, m.now);
     if state != before {
         save(dir, &state)?;
+    }
+    if !dismissed.is_empty() {
+        drop(guard);
+        propagate_dismissal(dir, &dismissed, m.now);
+        guard = lock();
+        state = load(dir)?;
     }
     if state.dial == Dial::Off {
         return Ok(None);
@@ -279,6 +387,16 @@ fn tick(
         *p = out.clone();
     }
     save(dir, &state)?;
+    let dedup_path = dir.join(nyx_core::surface_dedup::FILE_NAME);
+    let mut dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(&dedup_path);
+    dedup.note_live(
+        nyx_core::surface_dedup::SURFACE_PROACTIVE,
+        &out.title,
+        m.now,
+        nyx_core::surface_dedup::DEFAULT_LIVE_TTL_MS,
+    );
+    let _ = dedup.save(&dedup_path);
+    drop(guard);
     Ok(Some(out))
 }
 
@@ -329,14 +447,16 @@ pub(crate) struct View {
 }
 
 fn view(dir: &Path, now: u64, offset: Option<i32>) -> Result<View, String> {
-    let _lock = lock();
+    let guard = lock();
     let _config = nyx_agent::perm::ConfigGuard::set(dir);
     let mut state = load(dir)?;
     let before = state.clone();
-    reconcile(&mut state, now);
+    let dismissed = reconcile(&mut state, now);
     if state != before {
         save(dir, &state)?;
     }
+    drop(guard);
+    propagate_dismissal(dir, &dismissed, now);
     if !state.dial.allows_toasts() || state.pending.is_empty() {
         return Ok(View {
             dial: state.dial,
@@ -378,15 +498,31 @@ pub(crate) enum Action {
 }
 
 fn act(dir: &Path, id: &str, action: Action, now: u64) -> Result<(), String> {
-    let _lock = lock();
+    let guard = lock();
     let mut state = load(dir)?;
+    let mut dismissed = Vec::new();
     let changed = match action {
         Action::Open => state.engage(id),
-        Action::Dismiss => state.dismiss(id, now),
+        Action::Dismiss => {
+            let meta = state
+                .pending
+                .iter()
+                .find(|p| p.conversation_id == id)
+                .map(|p| (p.title.clone(), p.text.clone()));
+            let ok = state.dismiss(id, now);
+            if ok {
+                if let Some(m) = meta {
+                    dismissed.push(m);
+                }
+            }
+            ok
+        }
     };
     if changed {
         save(dir, &state)?;
     }
+    drop(guard);
+    propagate_dismissal(dir, &dismissed, now);
     Ok(())
 }
 
@@ -402,16 +538,24 @@ pub(crate) fn chats_deleted(dir: &Path, ids: &[String]) {
     if !ids.iter().any(|id| id.starts_with("shell-proactive-")) {
         return;
     }
-    let _lock = lock();
+    let guard = lock();
     let Ok(mut state) = load(dir) else {
         return;
     };
     let before = state.clone();
     let now = nyx_core::now_ms();
+    let mut dismissed = Vec::new();
     for id in ids {
-        if let Some(p) = state.pending.iter().find(|p| &p.conversation_id == id) {
-            if p.delivered {
-                state.dismiss(id, now);
+        if let Some(meta) = state
+            .pending
+            .iter()
+            .find(|p| &p.conversation_id == id)
+            .map(|p| (p.delivered, p.title.clone(), p.text.clone()))
+        {
+            if meta.0 {
+                if state.dismiss(id, now) {
+                    dismissed.push((meta.1, meta.2));
+                }
             } else {
                 state.take(id);
             }
@@ -422,6 +566,8 @@ pub(crate) fn chats_deleted(dir: &Path, ids: &[String]) {
             eprintln!("proactive conversations: {e}");
         }
     }
+    drop(guard);
+    propagate_dismissal(dir, &dismissed, now);
 }
 
 /// Wipe removes the copies of conversation starters kept for the banner,
@@ -526,6 +672,7 @@ mod tests {
             opened_ms: NOW,
             closed_ms: None,
             expires_ms: NOW + 10 * DAY_MS,
+            time_bound: true,
             ..Default::default()
         });
         nyx_core::anticipation::save(dir, &store).unwrap();
@@ -578,7 +725,7 @@ mod tests {
             nyx_agent::message_pairs(&info),
             vec![(
                 "assistant".to_string(),
-                "Want to pick this back up: Plan the garden?\n\nWhy I'm reaching out: an earlier conversation. We left this unfinished.".to_string()
+                "Should we plan the garden?\n\nWhy I'm reaching out: an earlier conversation. We left this unfinished.".to_string()
             )]
         );
         let rows = crate::history::list(d);
@@ -683,5 +830,93 @@ mod tests {
         assert!(run(d, NOW, idle()).is_err());
         assert!(crate::history::list(d).is_empty());
         assert!(!toasts_allowed(d, NOW));
+    }
+
+    #[test]
+    fn sensitive_and_non_time_sensitive_loops_never_create_chat_or_toast() {
+        let dir = Dir::new("privacy");
+        let d = &dir.0;
+        set_dial(d, Dial::Balanced).unwrap();
+        add_loop(d, "Follow up on feeling overwhelmed after therapy");
+        add_loop(d, "Email alice@example.com about deploy");
+        add_loop(d, "Job hunting while employer builds a case to fire them");
+        add_loop(
+            d,
+            "Waiting on Grok usage to reset before getting more done.",
+        );
+        let mut store = nyx_core::anticipation::load(d);
+        store.loops.push(nyx_core::anticipation::OpenLoop {
+            key: "not-due".into(),
+            summary: "Plan the garden layout".into(),
+            status: nyx_core::anticipation::LoopStatus::Open,
+            opened_ms: NOW,
+            expires_ms: NOW + DAY_MS,
+            time_bound: false,
+            ..Default::default()
+        });
+        nyx_core::anticipation::save(d, &store).unwrap();
+
+        assert_eq!(run(d, NOW, idle()).unwrap(), None);
+        assert!(crate::history::list(d).is_empty());
+        assert_eq!(PingGate::load(d).sent_on("2027-01-15"), 0);
+    }
+
+    #[test]
+    fn home_and_chips_suppress_proactive_and_dismiss_cancels_pending() {
+        let dir = Dir::new("dedup");
+        let d = &dir.0;
+        set_dial(d, Dial::Balanced).unwrap();
+        add_loop(d, "Review PR #3555 camera reconnect fixes");
+
+        // Topic live on Home surface suppresses proactive chat & toast.
+        let dedup_path = d.join(nyx_core::surface_dedup::FILE_NAME);
+        let mut dedup = nyx_core::surface_dedup::SurfaceDedupLedger::default();
+        dedup.note_live(
+            nyx_core::surface_dedup::SURFACE_HOME,
+            "Review PR #3555 camera reconnect fixes",
+            NOW,
+            nyx_core::surface_dedup::DEFAULT_LIVE_TTL_MS,
+        );
+        dedup.save(&dedup_path).unwrap();
+        assert_eq!(run(d, NOW, idle()).unwrap(), None);
+
+        // Topic live in shell_follow_ups.json chips also suppresses proactive chat.
+        std::fs::remove_file(&dedup_path).unwrap();
+        let chips_json = serde_json::json!({
+            "chat-1": {
+                "chips": [{ "label": "Review PR #3555 camera reconnect fixes", "value": "review pr 3555 camera reconnect fixes" }]
+            }
+        });
+        std::fs::write(d.join("shell_follow_ups.json"), chips_json.to_string()).unwrap();
+        assert_eq!(run(d, NOW, idle()).unwrap(), None);
+
+        // Clear chips; now proactive chat delivers once.
+        std::fs::remove_file(d.join("shell_follow_ups.json")).unwrap();
+        let out = run(d, NOW, idle()).unwrap().expect("proactive delivered");
+        assert!(!load(d).unwrap().pending.is_empty());
+
+        // Dismissing on another surface cancels still-pending outreach and suppresses elsewhere.
+        crate::pulse_digests::record_surface_dismissed(
+            d,
+            "Review PR #3555 camera reconnect fixes",
+            None,
+            NOW + 100,
+        );
+        assert!(load(d).unwrap().pending.is_empty());
+        let after_dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(&dedup_path);
+        assert!(after_dedup.is_dismissed("Review PR #3555 camera reconnect fixes", NOW + 200));
+
+        // Dismissing a proactive outreach also closes the open loop and writes surface-dedup.
+        add_loop(d, "Ship beta release Friday");
+        let second = run(d, NOW + 4 * HOUR, idle()).unwrap().expect("second");
+        act(d, &second.conversation_id, Action::Dismiss, NOW + 4 * HOUR).unwrap();
+        let loops = nyx_core::anticipation::load(d);
+        let closed = loops
+            .loops
+            .iter()
+            .find(|l| l.summary.contains("Ship beta release Friday"))
+            .unwrap();
+        assert_eq!(closed.status, nyx_core::anticipation::LoopStatus::Closed);
+        let _ = out;
     }
 }

@@ -15,7 +15,40 @@ use crate::text_quality::dedup_key;
 pub const FILE_NAME: &str = "surface-dedup.json";
 pub const DEFAULT_LIVE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 pub const DEFAULT_DISMISS_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+pub const SURFACE_HOME: &str = "home";
+pub const SURFACE_CHIPS: &str = "chips";
+pub const SURFACE_PROACTIVE: &str = "proactive";
+pub const SURFACE_PULSE_IDEA: &str = "pulse_idea";
+pub const SURFACE_WORKBOARD_AUTO: &str = "workboard_auto";
 const ENTRY_CAP: usize = 256;
+
+/// Canonical surface priority (lower rank wins: Home > chips > proactive >
+/// Pulse Ideas > automatic Workboard suggestions).
+pub fn surface_rank(surface: &str) -> u8 {
+    match surface.trim() {
+        SURFACE_HOME | "home_needs_attention" | "home_follow_up" => 1,
+        SURFACE_CHIPS | "quick_chips" => 2,
+        SURFACE_PROACTIVE | "proactive_outreach" => 3,
+        SURFACE_PULSE_IDEA | "pulse_ask_offer" => 4,
+        SURFACE_WORKBOARD_AUTO => 5,
+        _ => 6,
+    }
+}
+
+/// True when two free-text topic strings refer to the same canonical topic.
+pub fn matches_text(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    matches_topic(
+        &dedup_key(a),
+        &topic_words(a),
+        &dedup_key(b),
+        &topic_words(b),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +192,27 @@ impl SurfaceDedupLedger {
             e.expires_ms > now_ms && matches_topic(&key, &words, &e.dedup_key, &e.topic_words)
         })
     }
+
+    /// True when `text` is dismissed anywhere OR already live on a different
+    /// surface with equal or higher priority (`surface_rank`).
+    pub fn is_blocked_for(&self, surface: &str, text: &str, now_ms: u64) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.is_dismissed(trimmed, now_ms) {
+            return true;
+        }
+        let my_rank = surface_rank(surface);
+        let key = dedup_key(trimmed);
+        let words = topic_words(trimmed);
+        self.live.iter().any(|e| {
+            e.expires_ms > now_ms
+                && e.surface != surface
+                && surface_rank(&e.surface) <= my_rank
+                && matches_topic(&key, &words, &e.dedup_key, &e.topic_words)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -212,6 +266,63 @@ mod tests {
         assert!(ledger.is_dismissed("check patch notes", now + 1));
         assert!(ledger.is_dismissed("check patch notes update", now + DEFAULT_DISMISS_TTL_MS - 1));
         assert!(!ledger.is_dismissed("check patch notes", now + DEFAULT_DISMISS_TTL_MS + 1));
+    }
+
+    #[test]
+    fn surface_priority_blocks_lower_surfaces_and_dismiss_blocks_all() {
+        let mut ledger = SurfaceDedupLedger::default();
+        let now = 1_000_000u64;
+        assert!(surface_rank(SURFACE_HOME) < surface_rank(SURFACE_CHIPS));
+        assert!(surface_rank(SURFACE_CHIPS) < surface_rank(SURFACE_PROACTIVE));
+        assert!(surface_rank(SURFACE_PROACTIVE) < surface_rank(SURFACE_PULSE_IDEA));
+        assert!(surface_rank(SURFACE_PULSE_IDEA) < surface_rank(SURFACE_WORKBOARD_AUTO));
+
+        ledger.note_live(
+            SURFACE_CHIPS,
+            "Review PR #3555 camera reconnect fixes",
+            now,
+            DEFAULT_LIVE_TTL_MS,
+        );
+        assert!(ledger.is_blocked_for(
+            SURFACE_PROACTIVE,
+            "review pr 3555 camera reconnect fixes",
+            now + 10
+        ));
+        assert!(ledger.is_blocked_for(
+            SURFACE_PULSE_IDEA,
+            "review pr 3555 camera reconnect fixes",
+            now + 10
+        ));
+        assert!(!ledger.is_blocked_for(
+            SURFACE_HOME,
+            "review pr 3555 camera reconnect fixes",
+            now + 10
+        ));
+        assert!(!ledger.is_blocked_for(
+            SURFACE_CHIPS,
+            "review pr 3555 camera reconnect fixes",
+            now + 10
+        ));
+        assert!(matches_text(
+            "Review PR #3555 camera reconnect fixes",
+            "review pr 3555 camera reconnect fixes"
+        ));
+
+        ledger.note_dismissed(
+            "Review PR #3555 camera reconnect fixes",
+            now + 20,
+            DEFAULT_DISMISS_TTL_MS,
+        );
+        assert!(ledger.is_blocked_for(
+            SURFACE_HOME,
+            "review pr 3555 camera reconnect fixes",
+            now + 30
+        ));
+        assert!(ledger.is_blocked_for(
+            SURFACE_PROACTIVE,
+            "review pr 3555 camera reconnect fixes",
+            now + 30
+        ));
     }
 
     #[test]
