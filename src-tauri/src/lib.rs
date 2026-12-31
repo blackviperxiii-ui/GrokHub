@@ -149,13 +149,13 @@ mod net_watch;
 #[cfg(desktop)]
 mod night;
 mod nudges;
-#[cfg(desktop)]
-mod situational;
 pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
 mod route_mode;
+#[cfg(desktop)]
+mod situational;
 pub use nyx_agent::xai_keychain as oauth;
 pub mod cfs_tray;
 pub mod chatgpt_sign_in;
@@ -6376,6 +6376,10 @@ pub fn run() {
             fleet_service::get_fleet_service,
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
+            #[cfg(desktop)]
+            fleet_service::get_sync_personal_locations,
+            #[cfg(desktop)]
+            fleet_service::set_sync_personal_locations,
             #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]

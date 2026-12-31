@@ -28,7 +28,14 @@ describe("collapseExactRepeat", () => {
     let items: Item[] = [{ kind: "assistant", text: base, streaming: true }];
     items = applyEvent(items, { kind: "text", text: " more words" });
     expect(collapseExactRepeat).not.toHaveBeenCalled();
-    expect(items).toEqual([{ kind: "assistant", text: base + " more words", streaming: true }]);
+    expect(items).toEqual([
+      {
+        kind: "assistant",
+        text: base + " more words",
+        streamBuf: base + " more words",
+        streaming: true,
+      },
+    ]);
   });
 
   it("still collapses an exact repeat that ends in a period", () => {
@@ -37,7 +44,9 @@ describe("collapseExactRepeat", () => {
     let items: Item[] = [{ kind: "assistant", text: "Hey there.Hey th", streaming: true }];
     items = applyEvent(items, { kind: "text", text: "ere." });
     expect(collapseExactRepeat).toHaveBeenCalled();
-    expect(items).toEqual([{ kind: "assistant", text: "Hey there.", streaming: true }]);
+    expect(items).toEqual([
+      { kind: "assistant", text: "Hey there.", streamBuf: "Hey there.", streaming: true },
+    ]);
   });
 
   it("endsForCollapse only matches . ! ? or trailing whitespace", () => {

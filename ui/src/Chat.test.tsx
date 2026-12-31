@@ -1086,6 +1086,27 @@ describe("Chat", () => {
     expect(screen.getByText("read_file")).toBeVisible();
   });
 
+  it("recap keeps a user-requested draft that streaming already showed", () => {
+    const draft =
+      "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    let items: Item[] = [{ kind: "user", text: "Draft an email to the team about the outage." }];
+    items = applyEvent(items, { kind: "text", text: draft });
+    expect(items.some((it) => it.kind === "assistant" && it.text.includes("Dear team"))).toBe(true);
+    items = applyEvent(items, {
+      kind: "recap",
+      body: draft,
+      lines: [],
+      needsYou: [],
+      undo: [],
+      steps: [],
+    });
+    const assistant = items.find((it) => it.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind !== "assistant") return;
+    expect(assistant.text).toContain("Dear team");
+    expect(assistant.text).toContain("Count: ~60 words");
+  });
+
   it("a finished turn does not show an Evidence strip", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -1122,7 +1143,7 @@ describe("Chat", () => {
       { kind: "thought", text: "Need a snapshot." },
       { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" },
       { kind: "thought", text: "Now write." },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 
@@ -1139,7 +1160,12 @@ describe("Chat", () => {
       items = applyEvent(items, event);
     }
     expect(items.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Let me write it. Done.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Let me write it. Done.",
+        streamBuf: "Let me write it. Done.",
+        streaming: true,
+      },
     ]);
     expect(items.map((item) => item.kind)).toEqual(["user", "tool", "thought", "assistant", "recap"]);
     expect(items[2]).toEqual({ kind: "thought", text: "Waiting for the model to come back." });
@@ -3367,7 +3393,7 @@ describe("applyEvent", () => {
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     once = applyEvent(once, { kind: "text", text: "Hey there." });
     expect(once.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: "Hey there.", streaming: true },
+      { kind: "assistant", text: "Hey there.", streamBuf: "Hey there.", streaming: true },
     ]);
     let two: Item[] = [
       { kind: "user", text: "hey, what's up" },
@@ -3384,7 +3410,9 @@ describe("applyEvent", () => {
   it("does not collapse a mid-stream append that lacks . ! ?", () => {
     let items: Item[] = [{ kind: "assistant", text: "haha", streaming: true }];
     items = applyEvent(items, { kind: "text", text: "haha" });
-    expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
+    expect(items).toEqual([
+      { kind: "assistant", text: "hahahaha", streamBuf: "hahahaha", streaming: true },
+    ]);
   });
 
   it("folds a substantial blank-line duplicate in one streaming bubble", () => {
@@ -3394,7 +3422,7 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "text", text: unit });
     items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
     expect(items.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: unit, streaming: true },
+      { kind: "assistant", text: unit, streamBuf: unit, streaming: true },
     ]);
   });
 
@@ -3462,11 +3490,12 @@ describe("applyEvent", () => {
   it("keeps a user-requested repeat when collapsing a streaming bubble", () => {
     const unit =
       "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const kept = `${unit}\n\n${unit}`;
     let items: Item[] = [{ kind: "user", text: "please say it twice" }];
     items = applyEvent(items, { kind: "text", text: unit });
     items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
     expect(items.filter((item) => item.kind === "assistant")).toEqual([
-      { kind: "assistant", text: `${unit}\n\n${unit}`, streaming: true },
+      { kind: "assistant", text: kept, streamBuf: kept, streaming: true },
     ]);
   });
 
@@ -3480,7 +3509,12 @@ describe("applyEvent", () => {
       { kind: "user", text: "what is the card?" },
       { kind: "thought", text: "Draft one: I'll check the card.", draft: true },
       { kind: "thought", text: "Look it up this time." },
-      { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
+      {
+        kind: "assistant",
+        text: "Final answer: the card is 0.09.",
+        streamBuf: "Final answer: the card is 0.09.",
+        streaming: true,
+      },
     ]);
   });
 
@@ -3528,7 +3562,12 @@ describe("applyEvent", () => {
     });
     expect(items).toEqual([
       { kind: "user", text: "be quick: what's DNS?" },
-      { kind: "assistant", text: "It maps names to addresses.", streaming: true },
+      {
+        kind: "assistant",
+        text: "It maps names to addresses.",
+        streamBuf: "It maps names to addresses.",
+        streaming: true,
+      },
       {
         kind: "modelLine",
         text: "Gemma 4 E2B",
@@ -3659,9 +3698,9 @@ describe("applyEvent", () => {
     items = applyEvent(items, { kind: "text", text: "Done." });
     expect(items).toEqual([
       { kind: "user", text: "go" },
-      { kind: "assistant", text: "Looking.", streaming: true },
+      { kind: "assistant", text: "Looking.", streamBuf: "Looking.", streaming: true },
       { kind: "tool", id: "t", title: "read_file", status: "completed", detail: "a.txt" },
-      { kind: "assistant", text: "Done.", streaming: true },
+      { kind: "assistant", text: "Done.", streamBuf: "Done.", streaming: true },
     ]);
   });
 
@@ -4041,6 +4080,24 @@ describe("Chat history", () => {
       { kind: "user", text: "attach the file" },
       { kind: "assistant", text: "switching to Get self", streaming: false },
     ]);
+  });
+
+  it("itemsFrom never restores raw think tags when the filter strips the answer", () => {
+    const thoughtOnly: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "hi" },
+        { role: "assistant", text: "<think>private reasoning</think>" },
+      ],
+    };
+    const items = itemsFrom(thoughtOnly);
+    expect(JSON.stringify(items)).not.toContain("<think>");
+    expect(JSON.stringify(items)).not.toContain("private reasoning</think>");
+    const assistants = items.filter((it) => it.kind === "assistant");
+    expect(assistants).toHaveLength(0);
+    expect(items.some((it) => it.kind === "thought" && it.text.includes("private reasoning"))).toBe(
+      true,
+    );
   });
 
   it("hides compaction summary, ledger and standing rules on reload", () => {

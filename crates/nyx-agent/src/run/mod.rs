@@ -13,6 +13,7 @@ mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod visible_stream;
 mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
@@ -327,6 +328,12 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// Replace the visible reply for `step_id` with `text` (often `""` after a
+    /// pre-tool leak). Does not drop prior attempts across tools.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. What was shown of it stays. `resuming`: the
     /// next free model goes on from there.
     Interrupted {
@@ -626,6 +633,10 @@ struct TurnState {
     /// Partial reply already shown on a prior attempt of this step. The next
     /// stream reconciles against it instead of appending a second copy.
     resume_prefix: Option<String>,
+    /// Last clean answer this turn put on screen (including pre-tool narration
+    /// that history may omit after leak scrub). Later steps RepeatPrior against
+    /// this when history has no assistant row yet.
+    overlap_prior: Option<String>,
     /// When true, collapse must keep deliberate repeats the user asked for.
     keep_repeat: bool,
     zero_tool_guard: ZeroToolGuard,
@@ -636,6 +647,8 @@ struct TurnState {
     /// Mid-turn project folder bind from [`crate::tools::project_folder`].
     /// Preview, prompt, checkpoints, tools, and verification use this when set.
     workspace_live: Option<std::path::PathBuf>,
+    /// One quiet reply-recovery status line already went out this turn.
+    visible_reply_recovery: bool,
 }
 
 impl TurnState {
@@ -792,11 +805,13 @@ impl TurnState {
             retry_attempt: 0,
             retry_open: false,
             resume_prefix: None,
+            overlap_prior: None,
             keep_repeat: nyx_core::user_asked_to_repeat(user_text),
             zero_tool_guard: ZeroToolGuard::default(),
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
             workspace_live: None,
+            visible_reply_recovery: false,
         }
     }
 }
@@ -1312,11 +1327,19 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
-            events::drop_failed_draft(history, on_event, &last_assistant);
+            events::drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;
         }
+        visible_stream::scrub_pretool_assistant(
+            input.conversation_id,
+            state.turns,
+            &state.last_tools,
+            nyx_core::user_requested_writing(user_text),
+            &mut last_assistant,
+            history,
+        );
         let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
             match tool_exec::execute_tool_batch(
                 input,

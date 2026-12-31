@@ -302,7 +302,7 @@ pub fn run_episode(
                 Some(stop) => {
                     let reply = run.end_note.take().unwrap_or(turn.text);
                     if !reply.trim().is_empty() {
-                        on_event(LoopEvent::Text(reply.clone()));
+                        on_event(LoopEvent::Text(nyx_core::visible_reply_text(&reply)));
                     }
                     return run.out(stop, reply);
                 }
@@ -453,7 +453,7 @@ impl Run<'_, '_> {
             "Couldn't finish: {goal} — stopped after {REPLAN_END} re-plans without progress ({why})"
         );
         self.end(EpisodeEnd::Unconfirmed);
-        on_event(LoopEvent::Text(note.clone()));
+        on_event(LoopEvent::Text(nyx_core::visible_reply_text(&note)));
         self.out(EpisodeStop::Ended(EpisodeEnd::Unconfirmed), note)
     }
 

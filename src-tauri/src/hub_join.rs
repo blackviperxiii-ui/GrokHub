@@ -236,6 +236,7 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
     if map.remove(hub_id).is_some() {
         let _ = save_sync_cursors(config_dir, &map);
     }
+    nyx_core::sync_gc::forget_peer(config_dir, hub_id);
 }
 
 fn wake_signal() -> &'static (Mutex<bool>, Condvar) {
@@ -1427,6 +1428,10 @@ fn sync_peer_at_endpoint(
         headers: &headers,
         min_epoch: meta.sync_epoch,
         epoch: meta.sync_epoch.max(1),
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1496,7 +1501,13 @@ fn sync_peer_at_endpoint(
                 .cloned()
                 .unwrap_or_default();
             meta.last_sync_at = Some(now_ms);
-            meta.last_sync_error = None;
+            meta.last_sync_error = if !store.memory_writes() {
+                Some(nyx_core::sync_clock::MEMORY_WRITES_OFF_STATUS.to_string())
+            } else if store.has_sealed_deferred() || run.applied.memory.skipped_locked > 0 {
+                Some(nyx_core::sync_clock::SEALED_LOCKED_STATUS.to_string())
+            } else {
+                None
+            };
             meta.sync_state = "synced".to_string();
             if replay_active && !run.more_pending {
                 // Replay finished: mark generation complete. Keep the advanced

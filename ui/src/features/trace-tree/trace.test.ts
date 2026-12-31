@@ -157,6 +157,13 @@ describe("tracePreview", () => {
     expect(tracePreview([thought, tool("read_file", "completed")])).toBe("Look.");
     expect(tracePreview([tool("read_file", "completed")])).toBe("");
   });
+
+  it("hides leaked rehearsal from collapsed previews", () => {
+    const leaked =
+      "This turn's required elements are checked. Now the reply per the turn's style: warm.";
+    expect(tracePreview([{ kind: "commentary", itemIndex: 0, text: leaked }])).toBe("");
+    expect(tracePreview([{ kind: "thought", text: leaked }])).toBe("");
+  });
 });
 
 describe("argPreview", () => {

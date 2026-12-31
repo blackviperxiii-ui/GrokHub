@@ -249,6 +249,12 @@ import {
   endsForCollapse,
   userAskedToRepeat,
 } from "./features/chat/collapseExactRepeat";
+import {
+  classifyVisibleReply,
+  hasLeakSignal,
+  userRequestedWriting,
+  visibleReplyText,
+} from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
 import {
   clearComposerDrafts,
@@ -258,11 +264,7 @@ import {
   writeComposerDraft,
 } from "./features/chat/composerDrafts";
 
-export {
-  collapseExactRepeat,
-  endsForCollapse,
-  userAskedToRepeat,
-} from "./features/chat/collapseExactRepeat";
+export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 export { scrollLogToBottom } from "./features/chat/VirtualizedTranscript";
 
 export { sentPictureAlt, type SentPicture } from "./features/chat/MessageBubble";
@@ -288,6 +290,8 @@ export type Item =
       kind: "assistant";
       text: string;
       streaming: boolean;
+      /** Full streamed text for leak classification; dropped when the turn settles. */
+      streamBuf?: string;
       picture?: string;
       unverified?: string[];
       localOnly?: true;
@@ -569,55 +573,104 @@ function scrubAssistantText(text: string): string {
   );
 }
 
-/** Latest user ask in a saved transcript before `at` (for keep-repeat on load). */
-function priorUserText(lines: Transcript["lines"], at: number): string {
-  for (let i = at - 1; i >= 0; i--) {
-    if (lines[i].role === "user") return lines[i].text;
+function lastUserAsk(items: Item[]): string {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item?.kind === "user") return item.text;
   }
   return "";
 }
 
+function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
+  const keep = userAskedToRepeat(lastUserAsk(items));
+  const last = items[items.length - 1];
+  let joinedRaw =
+    last?.kind === "assistant" && last.streaming ? `${last.streamBuf ?? last.text}${chunk}` : chunk;
+  if (last?.kind === "assistant" && last.streaming && endsForCollapse(joinedRaw)) {
+    joinedRaw = collapseExactRepeat(joinedRaw, keep);
+  }
+  const scrubbed = scrubAssistantText(joinedRaw);
+  const parts = classifyVisibleReply(scrubbed, {
+    role: "Final",
+    requestedWriting: userRequestedWriting(lastUserAsk(items)),
+  });
+  const visible = parts.answer;
+  const hold =
+    parts.leaked && !visible.trim() && hasLeakSignal(scrubbed);
+  if (hold) {
+    if (last?.kind === "assistant" && last.streaming) {
+      return [...items.slice(0, -1), { ...last, text: "", streamBuf: joinedRaw, streaming: true }];
+    }
+    return items;
+  }
+  if (last?.kind === "assistant" && last.streaming) {
+    if (visible === last.text && endsForCollapse(visible)) return items;
+    const text = endsForCollapse(visible) ? collapseExactRepeat(visible, keep) : visible;
+    return [...items.slice(0, -1), { ...last, text, streamBuf: joinedRaw, streaming: true }];
+  }
+  if (sameTurnReply(items, visible)) return items;
+  if (!visible.trim()) return items;
+  return [...items, { kind: "assistant", text: visible, streamBuf: joinedRaw, streaming: true }];
+}
+
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
-  return transcript.lines.flatMap((line, index): Item[] => {
-    if (hideHarnessLine(line.role, line.text)) return [];
+  let lastAsk = "";
+  const out: Item[] = [];
+  for (const line of transcript.lines) {
+    if (hideHarnessLine(line.role, line.text)) continue;
     if (line.role === "user") {
       const display = displayPromptText(line.text);
-      return [
-        {
-          kind: "user",
-          text: display,
-          ...(display !== line.text ? { sent: line.text } : {}),
-          ...(line.id ? { msgId: line.id } : {}),
-          ...(line.replyTo ? { replyTo: line.replyTo } : {}),
-          ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-        },
-      ];
+      lastAsk = display;
+      out.push({
+        kind: "user",
+        text: display,
+        ...(display !== line.text ? { sent: line.text } : {}),
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      });
+      continue;
     }
-    if (line.role === "tools") return savedTraceItems(line);
+    if (line.role === "tools") {
+      out.push(...savedTraceItems(line));
+      continue;
+    }
     if (line.role === "thought") {
       const scrubbed = {
         ...line,
         text: scrubAssistantText(line.text),
       };
-      if (!scrubbed.text.trim()) return [];
-      return savedTraceItems(scrubbed);
+      if (!scrubbed.text.trim()) continue;
+      out.push(...savedTraceItems(scrubbed));
+      continue;
     }
-    const keep = userAskedToRepeat(priorUserText(transcript.lines, index));
-    const text = collapseExactRepeat(scrubAssistantText(line.text), keep);
-    if (!text.trim()) return [];
-    return [
-      {
-        kind: "assistant",
-        text,
-        streaming: false,
-        ...(line.picture ? { picture: line.picture } : {}),
-        ...(line.unverified?.length ? { unverified: line.unverified } : {}),
-        ...(line.id ? { msgId: line.id } : {}),
-        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-      },
-    ];
-  });
+    const scrubbed = scrubAssistantText(line.text);
+    const parts = classifyVisibleReply(scrubbed, {
+      requestedWriting: userRequestedWriting(lastAsk),
+    });
+    if (!parts.answer.trim()) {
+      // Never fall back to raw scrubbed text: tagged `<think>` / leaked
+      // monologues would reappear verbatim after the filter stripped them.
+      const inner = [parts.thought, parts.commentary].filter((t) => t.trim()).join("\n\n").trim();
+      if (!inner) continue;
+      out.push({ kind: "thought", text: inner, ...(line.id ? { msgId: line.id } : {}) });
+      continue;
+    }
+    const keep = userAskedToRepeat(lastAsk);
+    const text = collapseExactRepeat(parts.answer.trim(), keep);
+    if (!text.trim()) continue;
+    out.push({
+      kind: "assistant",
+      text,
+      streaming: false,
+      ...(line.picture ? { picture: line.picture } : {}),
+      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+      ...(line.id ? { msgId: line.id } : {}),
+      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+    });
+  }
+  return out;
 }
 
 /** How many more older lines each Show earlier loads. */
@@ -666,26 +719,20 @@ function isUnsentChat(conversationId: string, items: Item[]): boolean {
   return !isScratchChat(conversationId) && !items.some((it) => it.kind === "user");
 }
 
-/** Latest user ask in the live log (for keep-repeat while streaming). */
-function lastUserAsk(items: Item[]): string {
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.kind === "user") return item.text;
-  }
-  return "";
-}
-
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
 function sameTurnReply(items: Item[], text: string): boolean {
-  const keep = userAskedToRepeat(lastUserAsk(items));
-  const folded = collapseExactRepeat(text, keep);
-  if (folded === text && !endsForCollapse(text)) return false;
+  if (!endsForCollapse(text)) return false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === "user") return false;
-    if (item.kind === "assistant" && (item.text === text || item.text === folded)) return true;
+    if (item.kind === "assistant" && item.text === text) return true;
   }
   return false;
+}
+
+/** Every reply shows its Local / Cloud pill. */
+export function modelBadgeShows(_items: Item[], _model: string | undefined): boolean {
+  return true;
 }
 
 /** True when this turn already moved a Finished block into a recap card. */
@@ -782,24 +829,30 @@ function eventIdentity(meta: EventMeta | undefined): string | null {
   return `${meta.runId}:${meta.seq}`;
 }
 
-/** Every reply shows its Local / Cloud pill. */
-export function modelBadgeShows(_items: Item[], _model: string | undefined): boolean {
-  return true;
-}
-
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
   switch (event.kind) {
-    case "text": {
-      const keep = userAskedToRepeat(lastUserAsk(items));
-      const last = items[items.length - 1];
-      if (last?.kind === "assistant" && last.streaming) {
-        if (event.text === last.text && endsForCollapse(last.text)) return items;
-        const joined = last.text + event.text;
-        const text = endsForCollapse(joined) ? collapseExactRepeat(joined, keep) : joined;
-        return [...items.slice(0, -1), { ...last, text }];
+    case "text":
+      return pushStreamingAssistant(items, event.text);
+    case "textReplace": {
+      const scrubbed = scrubAssistantText(event.text);
+      const visible = visibleReplyText(scrubbed, {
+        requestedWriting: userRequestedWriting(lastUserAsk(items)),
+      });
+      let at = -1;
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        if (item.kind === "assistant" && item.streaming) {
+          at = i;
+          break;
+        }
+        if (item.kind === "user") break;
       }
-      if (sameTurnReply(items, event.text)) return items;
-      return [...items, { kind: "assistant", text: event.text, streaming: true }];
+      if (at < 0) return pushStreamingAssistant(items, event.text);
+      return items.map((item, i) =>
+        i === at && item.kind === "assistant"
+          ? { ...item, text: visible, streamBuf: event.text, streaming: true }
+          : item,
+      );
     }
     // The next words, if the reply goes on by itself, start their own bubble.
     case "interrupted":
@@ -814,8 +867,9 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
       const item = end >= 0 ? items[end] : undefined;
       if (item?.kind === "assistant" && item.streaming) {
-        if (!item.text.trim()) return items.filter((_, i) => i !== end);
-        const thought: Item = { kind: "thought", text: item.text, draft: true };
+        const body = item.streamBuf ?? item.text;
+        if (!body.trim()) return items.filter((_, i) => i !== end);
+        const thought: Item = { kind: "thought", text: visibleReplyText(scrubAssistantText(body)) || body, draft: true };
         return items.map((it, i) => (i === end ? thought : it));
       }
       return items;
@@ -896,7 +950,17 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
         at < 0
           ? items
           : items.map((item, i) =>
-              i === at && item.kind === "assistant" ? { ...item, text: event.body } : item,
+              i === at && item.kind === "assistant"
+                ? {
+                    ...item,
+                    text: visibleReplyText(scrubAssistantText(event.body), {
+                      requestedWriting: userRequestedWriting(lastUserAsk(items)),
+                    }),
+                    // Keep streamBuf aligned with the bubble after Finished
+                    // moves onto the recap card.
+                    streamBuf: event.body,
+                  }
+                : item,
             );
       return [...swapped, { ...event }];
     }
@@ -989,7 +1053,10 @@ function settle(items: Item[], how: Ended = "ended"): Item[] {
   return items
     .filter((item) => item.kind !== "retry" || item.state !== "retrying")
     .map((item) => {
-      if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
+      if (item.kind === "assistant" && item.streaming) {
+        const { streamBuf: _, ...rest } = item;
+        return { ...rest, streaming: false };
+      }
       if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
       return item;
     });
@@ -1966,6 +2033,10 @@ function ChatInner({
   const nextAs = useRef<SessionMode | undefined>(undefined);
   /** Questions answered beside the running reply. */
   const [sides, setSides] = useState<Side[]>([]);
+  const sidesRef = useRef(sides);
+  sidesRef.current = sides;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const sideN = useRef(0);
   /** Slash lines sent and not yet answered: Enter again starts no second run. */
   const slashing = useRef(new Set<string>());
@@ -2932,7 +3003,7 @@ function ChatInner({
     if (prefill) applyPrefill(prefill);
   }, [prefill]);
 
-  const sideFold = useRef(new Map<string, { text: string; mark: number; afterTool: boolean }>());
+  const sideFold = useRef(new Map<string, { text: string; raw?: string; mark: number; afterTool: boolean }>());
   const noteRunningEvent = useEffectEvent((id: string, on: boolean) => noteRunning(id, on));
   const setTurnSettledEvent = useEffectEvent((id: string, on: boolean) => setTurnSettled(id, on));
 
@@ -2942,9 +3013,11 @@ function ChatInner({
     let stopGap: (() => void) | undefined;
     let pendingText = "";
     let pendingFor = "";
+    let voiceRaw = "";
+    let voiceShown = "";
+    let voiceFor = "";
     let textFrame: number | null = null;
     let textScheduled = false;
-    const seenEvents = new Set<string>();
 
     /** Adds an event as it streams, timed so the thinking tree can say how long it ran. */
     const applyLive = (id: string, event: ChatEvent) => {
@@ -2989,6 +3062,7 @@ function ChatInner({
       });
     };
 
+    const seenEvents = new Set<string>();
     void onChatEvent((envelope: ChatEnvelope) => {
       publishRunEvent(envelope);
       const { conversationId: id, event, helper, meta } = envelope;
@@ -3003,19 +3077,31 @@ function ChatInner({
       if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
         if (!id.startsWith(sidePrefix)) return;
         const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
+        const sideAsk = sidesRef.current.find((s) => s.id === id)?.question ?? "";
+        const sideWriting = { requestedWriting: userRequestedWriting(sideAsk) };
         if (event.kind === "text") {
           if (fold.afterTool) {
-            fold.mark = fold.text.length;
+            fold.mark = (fold.raw ?? fold.text).length;
             fold.afterTool = false;
           }
-          fold.text += event.text;
+          const raw = `${fold.raw ?? fold.text}${event.text}`;
+          fold.raw = raw;
+          fold.text = visibleReplyText(raw, sideWriting);
+          sideFold.current.set(id, fold);
+          setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
+        } else if (event.kind === "textReplace") {
+          fold.raw = event.text;
+          fold.text = visibleReplyText(event.text, sideWriting);
+          fold.afterTool = false;
           sideFold.current.set(id, fold);
           setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
         } else if (event.kind === "tool") {
           fold.afterTool = true;
           sideFold.current.set(id, fold);
         } else if (event.kind === "draftDropped") {
-          fold.text = fold.text.slice(0, fold.mark);
+          const raw = (fold.raw ?? fold.text).slice(0, fold.mark);
+          fold.raw = raw;
+          fold.text = visibleReplyText(raw, sideWriting);
           fold.afterTool = false;
           sideFold.current.set(id, fold);
           setSides((now) => now.map((s) => (s.id === id ? { ...s, answer: fold.text } : s)));
@@ -3083,6 +3169,9 @@ function ChatInner({
         if (onScreen) setGoalAsk({ id: event.id, title: event.title });
       } else if (event.kind === "done") {
         flushPendingText();
+        voiceRaw = "";
+        voiceShown = "";
+        voiceFor = "";
         if (onScreen) {
           replyDone.current = true;
           setError(stillBusy);
@@ -3100,7 +3189,20 @@ function ChatInner({
         setTurnSettledEvent(id, true);
         finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
-        voiceSession.feed(event.text, id);
+        if (voiceFor && voiceFor !== id) {
+          voiceRaw = "";
+          voiceShown = "";
+        }
+        voiceFor = id;
+        voiceRaw += event.text;
+        const voiceAsk =
+          (onScreen ? itemsRef.current : parkedRuns.current.get(id)?.items) ?? [];
+        const visible = visibleReplyText(scrubAssistantText(voiceRaw), {
+          requestedWriting: userRequestedWriting(lastUserAsk(voiceAsk)),
+        });
+        const delta = visible.startsWith(voiceShown) ? visible.slice(voiceShown.length) : visible;
+        if (delta) voiceSession.feed(delta, id);
+        voiceShown = visible;
         queueText(id, event.text);
       }
       // Not a transition: one would hold the page's next updates while the
@@ -3413,13 +3515,15 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply || planCtx
+      stop = await (planCtx
         ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
-        : untyped.length
-          ? sendChat(from, text, runs, paths, untyped)
-          : paths.length
-            ? sendChat(from, text, runs, paths)
-            : sendChat(from, text, runs));
+        : activeReply
+          ? sendChat(from, text, runs, paths, untyped, activeReply)
+          : untyped.length
+            ? sendChat(from, text, runs, paths, untyped)
+            : paths.length
+              ? sendChat(from, text, runs, paths)
+              : sendChat(from, text, runs));
     } catch (err) {
       if (openNow.current === from) setError(errorText(err));
       else {
@@ -3591,7 +3695,14 @@ function ChatInner({
   };
 
   async function copyReply(msgId: string, text: string) {
-    if (!(await copyText(text))) return;
+    if (
+      !(await copyText(
+        visibleReplyText(scrubAssistantText(text), {
+          requestedWriting: userRequestedWriting(lastUserAsk(items)),
+        }),
+      ))
+    )
+      return;
     void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
   }
 

@@ -212,6 +212,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// Replace the streaming reply for one agent step with new `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. The page keeps the words and says so under
     /// them. `resuming`: it goes on by itself.
     Interrupted {
@@ -632,6 +637,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::TextReplace { step_id, text } => UiEvent::TextReplace { step_id, text },
         AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
@@ -1788,6 +1794,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
+        // Later filter passes (desktop deltas / Done / copy) must keep drafts
+        // the user explicitly asked for — same flag as the agent stream.
+        let requested_writing = nyx_core::user_requested_writing(&text);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
@@ -2006,7 +2015,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
-                    *text = nyx_core::scrub_visible_assistant_text(text);
+                    // Keep requested_writing so a draft ask survives this pass.
+                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     if text.is_empty() {
                         return;
                     }
@@ -2015,6 +2025,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::TextReplace { text, .. } => {
+                    // Finish may re-send the full buffer including a trailing
+                    // `<chips>` block. Feed the trailer so follow-ups still
+                    // parse; do not re-run marker/tool-tag filters (those already
+                    // saw the streamed deltas). `correct` keeps the draft mark.
+                    *text = trailer.feed(text);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
+                    let scrubbed =
+                        nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = scrubbed.clone();
+                    reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
@@ -2085,7 +2108,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text(&tail);
+                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
@@ -2099,8 +2122,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         .segments()
                         .into_iter()
                         .map(|seg| {
-                            nyx_core::scrub_visible_assistant_text(
+                            nyx_core::scrub_visible_assistant_text_for(
                                 &nyx_core::collapse_exact_repeat_with(&seg, keep_repeat),
+                                requested_writing,
                             )
                         })
                         .filter(|seg| !seg.trim().is_empty())

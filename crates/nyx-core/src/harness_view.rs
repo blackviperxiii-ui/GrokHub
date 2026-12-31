@@ -214,12 +214,21 @@ pub fn scrub_assistant_tool_ids(text: &str) -> String {
 
 /// Defense in depth for anything about to show as assistant chat text.
 pub fn scrub_visible_assistant_text(text: &str) -> String {
+    scrub_visible_assistant_text_for(text, false)
+}
+
+/// Like [`scrub_visible_assistant_text`], carrying `requested_writing` so a
+/// later pass cannot strip a user-asked draft the first pass kept.
+pub fn scrub_visible_assistant_text_for(text: &str, requested_writing: bool) -> String {
     let stripped = strip_harness_steering(text);
     if is_discarded_attempt_text(&stripped) {
         return String::new();
     }
     let scrubbed = scrub_blocked_harness_instruction(&stripped);
-    scrub_assistant_tool_ids(&scrubbed)
+    let scrubbed = scrub_assistant_tool_ids(&scrubbed);
+    // Untagged reasoning leaks: keep only the clean answer (empty when the
+    // whole block was self-talk). Does not rewrite saved session files.
+    crate::visible_reply::visible_reply_text_for(&scrubbed, requested_writing)
 }
 
 /// True when a transcript line must not be shown, exported, or History-listed.
