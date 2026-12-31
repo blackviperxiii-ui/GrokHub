@@ -1,0 +1,46 @@
+.virtual-list {
+  position: relative;
+  width: 100%;
+}
+
+.virtual-list-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.virtual-list-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.virtual-list-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel, var(--bg));
+}
+
+.virtual-list-static {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.virtual-grid {
+  position: relative;
+  width: 100%;
+}
+
+.virtual-grid-cell {
+  position: absolute;
+  top: 0;
+  box-sizing: border-box;
+}
+
+.virtual-grid-static {
+  display: grid;
+  width: 100%;
+}

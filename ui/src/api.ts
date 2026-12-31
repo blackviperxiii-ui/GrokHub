@@ -2997,6 +2997,8 @@ export type BoardAct =
   | { kind: "toggleStep"; index: number; done: boolean }
   | { kind: "cancel" }
   | { kind: "unlink" }
+  /** Restore a chat link cleared by Unlink (Undo toast). */
+  | { kind: "relink"; chat: string }
   | { kind: "place"; to: BoardLane; before: string | null }
   | { kind: "due"; dueAt: number | null };
 

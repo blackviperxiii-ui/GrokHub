@@ -21,7 +21,7 @@ vi.mock("../../api", () => api);
 vi.mock("../../transport", () => transport);
 vi.mock("../../external", () => external);
 
-import { CHANGED_EVENT, CHECK_FIX_LABEL, GitReadiness } from "./GitReadiness";
+import { CHANGED_EVENT, CHECK_FIX_LABEL, CHECKING_LABEL, GitReadiness } from "./GitReadiness";
 
 function ready(): GithubReadiness {
   return {
@@ -130,5 +130,39 @@ describe("GitReadiness", () => {
     await screen.findByText("GitHub connected · Git identity & push ready");
     unmount();
     expect(stop).toHaveBeenCalled();
+  });
+
+  it("shows Checking… until the first readiness reply", async () => {
+    let resolveReady: ((value: GithubReadiness) => void) | undefined;
+    api.getGithubReadiness.mockImplementation(
+      () =>
+        new Promise<GithubReadiness>((resolve) => {
+          resolveReady = resolve;
+        }),
+    );
+    render(<GitReadiness />);
+    expect(screen.getByRole("button", { name: CHECKING_LABEL })).toBeDisabled();
+    expect(screen.getByLabelText("Git readiness")).toHaveTextContent(CHECKING_LABEL);
+    await act(async () => {
+      resolveReady?.(ready());
+    });
+    expect(await screen.findByText("GitHub connected · Git identity & push ready")).toBeVisible();
+    expect(screen.getByRole("button", { name: CHECK_FIX_LABEL })).toBeEnabled();
+  });
+
+  it("shows a plain error with role=alert instead of String(err)", async () => {
+    api.getGithubReadiness.mockRejectedValue(new Error("Git readiness unavailable"));
+    render(<GitReadiness />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Git readiness unavailable");
+    expect(alert).not.toHaveTextContent(/^Error:/);
+
+    api.ensureGithubReadiness.mockRejectedValue(new Error("Couldn't fix Git readiness"));
+    api.getGithubReadiness.mockResolvedValue(ready());
+    await userEvent.click(screen.getByRole("button", { name: CHECK_FIX_LABEL }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Couldn't fix Git readiness"),
+    );
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/^Error:/);
   });
 });
