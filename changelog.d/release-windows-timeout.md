@@ -1,0 +1,1 @@
+- CI: Windows release bundles now have a 120-minute job timeout, matching macOS; Linux stays at 60 minutes.
