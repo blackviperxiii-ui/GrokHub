@@ -281,6 +281,27 @@ impl SwapTrigger {
         }
     }
 
+    /// The matching [`SwitchReason`] / `sticky:switch:*` code for route-why text.
+    pub fn switch_reason(self) -> SwitchReason {
+        match self {
+            Self::TaskClassSustained => SwitchReason::TaskClass,
+            Self::RealFailure => SwitchReason::Failure,
+            Self::ContextOverflow => SwitchReason::ContextOverflow,
+            Self::HardwareContention => SwitchReason::Hardware,
+            Self::UserPick => SwitchReason::UserPick,
+        }
+    }
+
+    /// `sticky:switch:*` code shared with the Learning log and the UI tooltip.
+    pub fn sticky_code(self) -> &'static str {
+        self.switch_reason().code()
+    }
+
+    /// Plain-English route-why line for this trigger.
+    pub fn plain(self) -> &'static str {
+        self.switch_reason().plain()
+    }
+
     /// Triggers that may override a held residency lock inside the sidecar planner.
     pub fn overrides_lock(self) -> bool {
         matches!(
@@ -433,8 +454,26 @@ fn store_residency(conversation_id: &str, state: ResidencyState) {
 /// Evaluate and update per-conversation residency for this user turn.
 pub fn evaluate_residency(input: ResidencyInput<'_>) -> ResidencyDecision {
     let conversation_id = input.conversation_id;
+    let prior = residency(conversation_id);
     let decision = evaluate_residency_inner(input);
     remember_decision(conversation_id, &decision);
+    // Capture a structured swap context for routing.jsonl (ids + codes only).
+    let trigger = match decision.swap_trigger {
+        Some(t) => t.code(),
+        None if prior.is_none() => "cold_start",
+        None => "none",
+    };
+    let turn_index = residency(conversation_id)
+        .map(|s| s.turn_index)
+        .unwrap_or(1);
+    super::light_start::set_pending_swap(super::light_start::PendingSwap {
+        conversation_hash: super::light_start::conversation_hash(conversation_id),
+        turn_index,
+        from_model: prior.map(|p| p.model_id).filter(|id| !id.is_empty()),
+        to_model: decision.target_model.clone(),
+        trigger: trigger.to_string(),
+        evidence: decision.evidence.to_string(),
+    });
     decision
 }
 
@@ -651,14 +690,7 @@ fn commit_swap(
     }
     if let (Some(from), Some(trigger)) = (prior, decision.swap_trigger) {
         if !from.model_id.is_empty() && from.model_id != target {
-            let reason = match trigger {
-                SwapTrigger::TaskClassSustained => SwitchReason::TaskClass,
-                SwapTrigger::RealFailure => SwitchReason::Failure,
-                SwapTrigger::ContextOverflow => SwitchReason::ContextOverflow,
-                SwapTrigger::HardwareContention => SwitchReason::Hardware,
-                SwapTrigger::UserPick => SwitchReason::UserPick,
-            };
-            note_switch(&from.model_id, target, reason);
+            note_switch(&from.model_id, target, trigger.switch_reason());
         }
     }
     let same = prior.is_some_and(|p| p.model_id == target);
@@ -976,5 +1008,48 @@ mod tests {
         let fail = evaluate_residency(next);
         assert_eq!(fail.swap_trigger, Some(SwapTrigger::RealFailure));
         assert_eq!(last_decision("res-last").as_ref(), Some(&fail));
+    }
+
+    #[test]
+    fn every_swap_trigger_maps_to_sticky_switch_code() {
+        let cases = [
+            (
+                SwapTrigger::TaskClassSustained,
+                "sticky:switch:task_class",
+                "Switched because this ask needs a different kind of model.",
+            ),
+            (
+                SwapTrigger::RealFailure,
+                "sticky:switch:failure",
+                "Switched because the previous model failed or timed out.",
+            ),
+            (
+                SwapTrigger::ContextOverflow,
+                "sticky:switch:context",
+                "Switched because this chat outgrew the previous model.",
+            ),
+            (
+                SwapTrigger::HardwareContention,
+                "sticky:switch:hardware",
+                "Switched because this computer is busy, gaming, or low on memory.",
+            ),
+            (
+                SwapTrigger::UserPick,
+                "sticky:switch:user_pick",
+                "Switched because you picked a model or retried on Frontier.",
+            ),
+        ];
+        for (trigger, sticky, plain) in cases {
+            assert_eq!(trigger.sticky_code(), sticky, "{trigger:?}");
+            assert_eq!(trigger.plain(), plain, "{trigger:?}");
+            assert_eq!(trigger.switch_reason().code(), sticky);
+            assert_eq!(trigger.switch_reason().plain(), plain);
+            // Swap-log trigger field keeps the residency:* code from card 2.
+            assert!(
+                trigger.code().starts_with("residency:swap:"),
+                "{}",
+                trigger.code()
+            );
+        }
     }
 }

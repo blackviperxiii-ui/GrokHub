@@ -1,0 +1,1 @@
+- Local routing.jsonl records every model load/swap with from/to, trigger, evidence and a conversation hash, and a 30-turn casual replay proves zero swaps.

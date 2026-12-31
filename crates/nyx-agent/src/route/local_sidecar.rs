@@ -4928,8 +4928,22 @@ fn swap_plan_for(
     (plan, false, home, deferred_busy)
 }
 
+/// Catalog id (or file name) for a model path on the routing log.
+fn routing_model_id(path: &Path) -> String {
+    super::local_swap::catalog_for(path).map_or_else(
+        || {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("local")
+                .to_string()
+        },
+        |m| m.id.to_string(),
+    )
+}
+
 /// One line in the local routing log for this turn: the class, what was
-/// free, and the model that answers with the reason.
+/// free, and the model that answers with the reason. When the plan loads or
+/// swaps a model, the line also carries structured swap fields.
 fn log_start(
     config_dir: &Path,
     start: super::light_start::Start,
@@ -4949,18 +4963,49 @@ fn log_start(
     let Some(model) = model else {
         return;
     };
-    let id = super::local_swap::catalog_for(model).map_or_else(
-        || {
-            model
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("local")
-                .to_string()
-        },
-        |m| m.id.to_string(),
-    );
+    let id = routing_model_id(model);
     let reason = why.map_or_else(|| "the Settings pick".to_string(), |w| w.reason());
     let room = now.scale.room;
+    let pending = super::light_start::pending_swap();
+    let from_id = loaded.map(|(p, _)| routing_model_id(p));
+    let is_load = matches!(plan, Plan::Load { .. });
+    let swapped = is_load && from_id.as_deref().is_none_or(|from| from != id.as_str());
+    let (conv_hash, turn_index, from_owned, trigger_owned, evidence_owned) = if swapped {
+        let p = pending;
+        let trigger = p.as_ref().map(|p| p.trigger.clone()).unwrap_or_else(|| {
+            if from_id.is_none() {
+                "cold_start".into()
+            } else {
+                super::sticky::SwapTrigger::TaskClassSustained
+                    .code()
+                    .to_string()
+            }
+        });
+        let evidence = p.as_ref().map(|p| p.evidence.clone()).unwrap_or_else(|| {
+            if from_id.is_none() {
+                "cold_start".into()
+            } else {
+                "lane_change".into()
+            }
+        });
+        (
+            p.as_ref().and_then(|p| p.conversation_hash.clone()),
+            p.as_ref().map(|p| p.turn_index),
+            from_id.or_else(|| p.and_then(|p| p.from_model)),
+            trigger,
+            evidence,
+        )
+    } else {
+        (None, None, None, String::new(), String::new())
+    };
+    let swap = swapped.then_some(super::light_start::SwapFields {
+        conversation_hash: conv_hash.as_deref(),
+        turn_index,
+        from_model: from_owned.as_deref(),
+        to_model: Some(id.as_str()),
+        trigger: trigger_owned.as_str(),
+        evidence: evidence_owned.as_str(),
+    });
     super::light_start::log_decision(
         &config_dir.join("local"),
         &super::light_start::Decision {
@@ -4971,6 +5016,7 @@ fn log_start(
             free_mb: room.map(|r| super::local_scale::usable_mb(&r, 0)),
             cpu_pct: room.and_then(|r| r.cpu_busy_pct),
             on_battery: room.is_some_and(|r| r.on_battery),
+            swap,
         },
     );
 }
@@ -5180,6 +5226,7 @@ pub fn tick_scale(config_dir: &Path) {
             } else {
                 "the computer got busy"
             };
+            let from_id = routing_model_id(&side.model);
             health::log_to(
                 config_dir,
                 "swap",
@@ -5188,6 +5235,16 @@ pub fn tick_scale(config_dir: &Path) {
             );
             LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
             retire(side);
+            super::light_start::log_swap(
+                &config_dir.join("local"),
+                unix_ms(),
+                Some(from_id.as_str()),
+                None,
+                super::sticky::SwapTrigger::HardwareContention.code(),
+                if gaming { "game_active" } else { "hardware" },
+                None,
+                None,
+            );
         }
         PENDING_STEP_UP.lock().expect("pending step up").take();
         return;
@@ -5220,6 +5277,7 @@ pub fn tick_scale(config_dir: &Path) {
     PENDING_STEP_UP.lock().expect("pending step up").take();
     *WARM_NEED.lock().expect("warm need") = need;
     *WARM_KIND.lock().expect("warm kind") = kind;
+    let from_id = slot.as_ref().map(|s| routing_model_id(&s.model));
     if let Some(side) = slot.take() {
         health::log_to(config_dir, "swap", Some(&swap_note(&model, stand_in)), None);
         LAST_SWAP_SECS.store(unix_secs(), Ordering::SeqCst);
@@ -5227,6 +5285,28 @@ pub fn tick_scale(config_dir: &Path) {
         retire(side);
     }
     drop(slot);
+    let to_id = routing_model_id(&model);
+    let (trigger, evidence) = if after_game {
+        (
+            super::sticky::SwapTrigger::HardwareContention.code(),
+            "game_active",
+        )
+    } else {
+        (
+            super::sticky::SwapTrigger::TaskClassSustained.code(),
+            "deferred_step_up",
+        )
+    };
+    super::light_start::log_swap(
+        &config_dir.join("local"),
+        unix_ms(),
+        from_id.as_deref(),
+        Some(to_id.as_str()),
+        trigger,
+        evidence,
+        None,
+        None,
+    );
     let dir = config_dir.to_path_buf();
     let generation = WARM_GEN.load(Ordering::SeqCst);
     let why = if after_game {
@@ -5747,9 +5827,21 @@ pub fn tick_quiet_unload() {
         return;
     }
     if let Some(side) = slot.take() {
+        let from_id = routing_model_id(&side.model);
         save_kv(&side);
         retire(side);
         health::log("stop", Some("quiet hours"));
+        // Quiet Hours unload: structured record, no destination model.
+        super::light_start::log_swap(
+            &nyx_core::paths::config_dir().join("local"),
+            unix_ms(),
+            Some(from_id.as_str()),
+            None,
+            "none",
+            "quiet_hours",
+            None,
+            None,
+        );
     }
 }
 
