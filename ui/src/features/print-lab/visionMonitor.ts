@@ -13,8 +13,13 @@ export interface VisionConfig {
   vlm: { model: string; port: number } | null;
 }
 
+export const SAVED_PRINTER_CHANGED =
+  "The saved printer changed. Turn the vision failure guard on again.";
+
 /** What the user last chose for one printer. */
 export interface VisionSettings {
+  enabled: boolean;
+  link: string;
   obicoPort: number;
   dockerBridge: boolean;
   /** An installed model's name, or "" for no second opinion. */
@@ -22,8 +27,20 @@ export interface VisionSettings {
   modelPort: number;
 }
 
+export interface SavedVisionEntry {
+  printer: string;
+  settings: VisionSettings;
+}
+
 const SETTINGS_KEY = "print-lab-vision-guard";
-const DEFAULT_SETTINGS: VisionSettings = { obicoPort: 3333, dockerBridge: false, model: "", modelPort: 8080 };
+const DEFAULT_SETTINGS: VisionSettings = {
+  enabled: false,
+  link: "",
+  obicoPort: 3333,
+  dockerBridge: false,
+  model: "",
+  modelPort: 8080,
+};
 
 export function validPort(port: unknown): port is number {
   return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -39,17 +56,33 @@ function savedSettings(): Record<string, unknown> {
   }
 }
 
-export function loadVisionSettings(printer: string): VisionSettings {
-  const all = savedSettings();
-  const entry = Object.hasOwn(all, printer) ? all[printer] : null;
-  if (typeof entry !== "object" || entry === null) return { ...DEFAULT_SETTINGS };
+function parseVisionSettings(entry: unknown): VisionSettings {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return { ...DEFAULT_SETTINGS };
+  }
   const saved: Partial<Record<keyof VisionSettings, unknown>> = entry;
   return {
+    enabled: saved.enabled === true,
+    link: typeof saved.link === "string" ? saved.link : "",
     obicoPort: validPort(saved.obicoPort) ? saved.obicoPort : DEFAULT_SETTINGS.obicoPort,
     dockerBridge: saved.dockerBridge === true,
     model: typeof saved.model === "string" ? saved.model : "",
     modelPort: validPort(saved.modelPort) ? saved.modelPort : DEFAULT_SETTINGS.modelPort,
   };
+}
+
+export function loadVisionSettings(printer: string): VisionSettings {
+  const all = savedSettings();
+  const entry = Object.hasOwn(all, printer) ? all[printer] : null;
+  return parseVisionSettings(entry);
+}
+
+/** Every printer's saved settings, normalized to safe defaults. */
+export function listSavedVisionSettings(): SavedVisionEntry[] {
+  return Object.entries(savedSettings()).map(([printer, entry]) => ({
+    printer,
+    settings: parseVisionSettings(entry),
+  }));
 }
 
 export function saveVisionSettings(printer: string, change: Partial<VisionSettings>) {
@@ -167,9 +200,29 @@ function endSession(session: string) {
 // Serialize starts per printer so a cancelled start cannot replace a newer session.
 const starting = new Map<string, Promise<void>>();
 
+/** Records why a saved monitor was not resumed without overwriting an active run. */
+export function reportVisionStopped(printer: string, link: string, error: string) {
+  if (runs.has(printer)) return;
+  publish(printer, {
+    phase: "off",
+    printer,
+    link,
+    status: null,
+    printerState: null,
+    error,
+  });
+}
+
 export function stopVisionMonitor(printer: string, error: string | null = null) {
   const run = runs.get(printer);
-  if (!run) return;
+  if (!run) {
+    if (error === null && views.has(printer)) {
+      views.delete(printer);
+      snapshot = [...views.values()];
+      for (const listener of listeners) listener();
+    }
+    return;
+  }
   runs.delete(printer);
   run.controller.abort();
   clearTimeout(run.timer);
@@ -229,12 +282,18 @@ function enqueue(run: Run, work: () => Promise<void>): Promise<void> {
   return next;
 }
 
-function fatal(error: unknown): boolean {
+function handleFatal(printer: string, error: unknown): boolean {
   const text = errorText(error);
-  return (
-    text.includes("The vision failure guard is off.") ||
-    text.includes("The saved printer changed.")
-  );
+  if (text.includes("The saved printer changed.")) {
+    saveVisionSettings(printer, { enabled: false });
+    stopVisionMonitor(printer, text);
+    return true;
+  }
+  if (text.includes("The vision failure guard is off.")) {
+    stopVisionMonitor(printer, text);
+    return true;
+  }
+  return false;
 }
 
 async function tick(run: Run) {
@@ -276,8 +335,9 @@ async function tick(run: Run) {
       update(run, { status, printerState: job.state, error: captureError });
       if (status.alert && status.alert.id !== previous?.id) announce(session);
     } catch (error) {
-      if (fatal(error)) stopVisionMonitor(run.printer, errorText(error));
-      else update(run, { printerState: job.state, error: errorText(error) });
+      if (!handleFatal(run.printer, error)) {
+        update(run, { printerState: job.state, error: errorText(error) });
+      }
     }
   });
   if (active(run)) {
@@ -301,8 +361,9 @@ export async function dismissVisionAlert(printer: string): Promise<void> {
       const status = await call<VisionStatus>("print_lab_vision_dismiss", { session });
       update(run, { status });
     } catch (error) {
-      if (fatal(error)) stopVisionMonitor(printer, errorText(error));
-      else update(run, { error: errorText(error) });
+      if (!handleFatal(printer, error)) {
+        update(run, { error: errorText(error) });
+      }
     }
   });
 }
