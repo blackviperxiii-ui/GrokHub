@@ -56,6 +56,7 @@ nyx-hub routine run <name> [--dry-run] [--set key=value]  a saved routine, no mo
 nyx-hub routine allow|revoke <name>  let its change steps run unattended, or not\n  \
 nyx-hub routine undo <name>  take back its newest save\n  \
 nyx-hub node <pair|offer|run|wake|status|forget>  lend this device to the app on another computer\n  \
+nyx-hub code-task --repo <path> --branch <name> --spec <file> [--local-only] [--json]\n  \
 nyx-hub sync         sync with paired devices over encrypted mesh\n  \
 nyx-hub --askpass <socket>  answer a sudo prompt (the app runs this)\n  \
 nyx-hub --version\n  \
@@ -151,6 +152,12 @@ fn main() {
         Launch::Node => {
             exit_after_flush(nyx_hub::node_client::run_cli(&args[2..]));
         }
+        Launch::CodeTask => {
+            exit_after_flush(nyx_agent::code_task::run_cli(
+                &args[2..],
+                &nyx_core::paths::config_dir(),
+            ));
+        }
         Launch::Sync => {
             exit_after_flush(nyx_hub::sync_cli::run(&nyx_core::paths::config_dir()));
         }
@@ -211,6 +218,7 @@ mod tests {
             "  nyx-hub routine allow|revoke <name>  let its change steps run unattended, or not\n",
             "  nyx-hub routine undo <name>  take back its newest save\n",
             "  nyx-hub node <pair|offer|run|wake|status|forget>  lend this device to the app on another computer\n",
+            "  nyx-hub code-task --repo <path> --branch <name> --spec <file> [--local-only] [--json]\n",
             "  nyx-hub sync         sync with paired devices over encrypted mesh\n",
             "  nyx-hub --askpass <socket>  answer a sudo prompt (the app runs this)\n",
             "  nyx-hub --mcp-desktop  desktop tools on stdin (Settings switch and hard gate)\n",
