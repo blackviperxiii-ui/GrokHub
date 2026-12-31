@@ -643,6 +643,8 @@ pub struct ChipInput<'a> {
     pub now_ms: u64,
     pub max: usize,
     pub other_threads: &'a [ChipThread],
+    /// Topic keys already live on Home / Workboard; other-thread chips skip them.
+    pub excluded_dedup_keys: Option<&'a std::collections::HashSet<String>>,
     pub first_run: bool,
     pub last_slash: &'a str,
     pub last_surface: &'a str,
@@ -1693,10 +1695,65 @@ fn skip_other_thread_title(title: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("chat") || t.eq_ignore_ascii_case("scratch")
 }
 
-fn chips_from_other_threads(threads: &[ChipThread]) -> Vec<QuickChip> {
+/// True when a prior-chat title is safe to surface as a Continue chip.
+fn other_thread_title_ok(title: &str, excluded_dedup_keys: &std::collections::HashSet<String>) -> bool {
+    let t = title.trim();
+    if skip_other_thread_title(t) || !is_plain_text(t) {
+        return false;
+    }
+    if crate::learning::is_greeting_chitchat(t) || crate::small_talk::is_greeting(t) {
+        return false;
+    }
+    if looks_like_raw_chat_title(t) {
+        return false;
+    }
+    if crate::text_quality::contains_tier_a(t)
+        || crate::text_quality::classify_sensitivity(t)
+            == crate::text_quality::Sensitivity::PersonalSensitive
+    {
+        return false;
+    }
+    match crate::text_quality::evaluate(crate::text_quality::Surface::ChatTitle, t) {
+        crate::text_quality::QualityVerdict::Accept { dedup_key, .. } => {
+            !excluded_dedup_keys.contains(&dedup_key)
+        }
+        crate::text_quality::QualityVerdict::Reject(_) => false,
+    }
+}
+
+fn looks_like_raw_chat_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.contains('?') {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "i ",
+        "i'm ",
+        "im ",
+        "can you",
+        "could you",
+        "please ",
+        "help me",
+        "how do",
+        "how can",
+        "what is",
+        "what's",
+        "whats",
+        "why ",
+        "hey ",
+        "hi ",
+        "hello ",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn chips_from_other_threads(
+    threads: &[ChipThread],
+    excluded_dedup_keys: &std::collections::HashSet<String>,
+) -> Vec<QuickChip> {
     let mut out = vec![];
     for (i, t) in threads.iter().enumerate() {
-        if skip_other_thread_title(&t.title) || !is_plain_text(&t.title) {
+        if !other_thread_title_ok(&t.title, excluded_dedup_keys) {
             continue;
         }
         let last_user = t.last_user.trim();
@@ -1704,15 +1761,35 @@ fn chips_from_other_threads(threads: &[ChipThread]) -> Vec<QuickChip> {
         if last_user.is_empty() && last_asst.is_empty() {
             continue;
         }
-        if !last_user.is_empty() && !is_plain_text(last_user) {
+        if !last_user.is_empty()
+            && (!is_plain_text(last_user)
+                || crate::text_quality::classify_sensitivity(last_user)
+                    == crate::text_quality::Sensitivity::PersonalSensitive
+                || crate::text_quality::contains_tier_a_secret(last_user))
+        {
             continue;
         }
-        let label = chip_label(&format!("Continue {}", t.title.trim()));
+        let title = t.title.trim();
+        let label = chip_label(&format!("Continue {title}"));
         let value = format!(
-            "Continue the work from the chat \"{}\". Pick up the unfinished step and act now.",
-            t.title.trim()
+            "Continue the work from the chat \"{title}\". Pick up the unfinished step and act now."
         );
         if !is_plain_text(&value) {
+            continue;
+        }
+        // Drop when the chip copy itself fails Quick Chip quality (echo / Tier B).
+        let sources: Vec<&str> = [last_user, last_asst]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sources
+            .iter()
+            .any(|s| crate::text_quality::is_echo(&label, s) || crate::text_quality::is_echo(&value, s))
+            || crate::text_quality::classify_sensitivity(&label)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+            || crate::text_quality::classify_sensitivity(&value)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+        {
             continue;
         }
         out.push(chip(
@@ -1731,7 +1808,7 @@ fn chips_from_other_threads(threads: &[ChipThread]) -> Vec<QuickChip> {
                 c.score = 84.0 - (i as f32);
                 c.value = format!(
                     "In the previous chat \"{}\", take the next step. {}",
-                    t.title.trim(),
+                    title,
                     c.value
                 );
                 c.hint = format!("From a previous reply in {}", t.title.trim());
@@ -3323,7 +3400,11 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         input.chat,
         finish_tools_reachable,
     ));
-    chips.extend(chips_from_other_threads(input.other_threads));
+    let empty_excluded = std::collections::HashSet::new();
+    chips.extend(chips_from_other_threads(
+        input.other_threads,
+        input.excluded_dedup_keys.unwrap_or(&empty_excluded),
+    ));
     if ctx.incomplete {
         chips.push(chip(
             "ctx-incomplete",
@@ -3393,8 +3474,18 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         if !is_plain_text(&c.value) || !is_plain_text(&c.label) {
             continue;
         }
-        if crate::situation::echoes_source(&c.label, &said)
-            || crate::situation::echoes_source(&c.value, &said)
+        let sources: &[&str] = &[said.as_str(), heard.as_str()];
+        if crate::text_quality::is_echo(&c.label, &said)
+            || crate::text_quality::is_echo(&c.value, &said)
+            || crate::text_quality::is_echo(&c.label, &heard)
+            || crate::text_quality::is_echo(&c.value, &heard)
+            || crate::text_quality::classify_sensitivity(&c.label)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+            || crate::text_quality::classify_sensitivity(&c.value)
+                == crate::text_quality::Sensitivity::PersonalSensitive
+            || sources
+                .iter()
+                .any(|s| crate::text_quality::classify_sensitivity(s) == crate::text_quality::Sensitivity::PersonalSensitive)
         {
             continue;
         }
@@ -3796,6 +3887,7 @@ mod tests {
             now_ms: 1_000_000,
             max: 5,
             other_threads: &[],
+            excluded_dedup_keys: None,
             first_run: false,
             last_slash: "",
             last_surface: "",
@@ -5172,6 +5264,55 @@ mod tests {
             .to_ascii_lowercase();
         assert!(!blob.contains("ignore me"), "{blob}");
         assert!(!blob.contains("also ignore"), "{blob}");
+    }
+
+    #[test]
+    fn other_threads_drop_raw_sensitive_greeting_and_home_dupes() {
+        let mem = ChipMemory::default();
+        let others = [
+            ChipThread {
+                title: "hey can you help with my resume".into(),
+                last_user: "hey can you help with my resume".into(),
+                last_assistant: "Sure.".into(),
+            },
+            ChipThread {
+                title: "Follow up after therapy".into(),
+                last_user: "I need to talk".into(),
+                last_assistant: "I'm here.".into(),
+            },
+            ChipThread {
+                title: "Night cabin".into(),
+                last_user: "paint the wall".into(),
+                last_assistant: "I can sketch the first coat next.".into(),
+            },
+            ChipThread {
+                title: "Review PR 3555 camera reconnect".into(),
+                last_user: "land the camera fix".into(),
+                last_assistant: "On it.".into(),
+            },
+        ];
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(crate::text_quality::dedup_key(
+            "Review PR 3555 camera reconnect",
+        ));
+        let mut inp = input(&[], "", &mem, &[], &[]);
+        inp.usage_messages = 12;
+        inp.other_threads = &others;
+        inp.excluded_dedup_keys = Some(&excluded);
+        let chips = build_quick_chips(inp);
+        let blob = chips
+            .iter()
+            .map(|c| format!("{} {}", c.label, c.value))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+        assert!(!blob.contains("resume"), "{blob}");
+        assert!(!blob.contains("therapy"), "{blob}");
+        assert!(!blob.contains("3555"), "{blob}");
+        assert!(
+            blob.contains("night cabin"),
+            "topic title should still seed a continue chip: {blob}"
+        );
     }
 
     #[test]

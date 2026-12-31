@@ -1,0 +1,2 @@
+- Learning Forget everything also clears the unified local event log so situational context history cannot survive after the learning-foundation migration.
+- Print Lab: keep the send-panel UserTap scan working after plate queue made `approve_print_with_pace` `pub(super)`, and expect `category: printLab` on bed-cooled notices.

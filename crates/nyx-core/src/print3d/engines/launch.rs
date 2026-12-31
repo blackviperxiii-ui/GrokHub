@@ -285,7 +285,7 @@ mod tests {
         let dir = crate::print3d::plate::Scratch::new().unwrap();
         let program = dir.0.join("CrealityPrint");
         fs::write(&program, b"\0Creality_Print V7.2.1.5476\0").unwrap();
-        let why = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+        let why = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings.";
         for id in [EngineId::CrealityPrint, EngineId::OrcaSlicer] {
             assert_eq!(
                 command_for(id, &program, None, &["--slice"]).unwrap_err(),
@@ -307,7 +307,27 @@ mod tests {
         }
         let mut flags = Recorder(None);
         no_window(&mut flags);
+        assert_eq!(flags.0, Some(crate::proc_util::CREATE_NO_WINDOW));
         assert_eq!(flags.0, Some(0x0800_0000));
+    }
+
+    #[test]
+    fn creality_print_cli_always_hides_the_windows_console() {
+        // Every Creality spawn goes through assemble → no_window; the GUI is
+        // never opened because --cli is first.
+        let exe = Path::new(r"C:\Program Files\Creality\Creality Print 8.0\CrealityPrint.exe");
+        let cmd = assemble(EngineId::CrealityPrint, exe, None, &["--slice", "0"]);
+        assert_eq!(
+            parts(&cmd),
+            [
+                r"C:\Program Files\Creality\Creality Print 8.0\CrealityPrint.exe",
+                "--cli",
+                "--slice",
+                "0"
+            ]
+        );
+        let under_orca = assemble(EngineId::OrcaSlicer, exe, None, &["--help"]);
+        assert_eq!(parts(&under_orca)[1], "--cli");
     }
 
     #[test]

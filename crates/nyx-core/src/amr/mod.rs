@@ -2044,12 +2044,7 @@ Glow stays white.
             since_cursor: 0,
             next_cursor: 10,
             nodes: vec![remote_node],
-            edges: vec![],
-            skills: vec![],
-            prefs: vec![],
-            chats: vec![],
-            attachments: vec![],
-            ..nyx_proto::hub_sync::AmrDelta::default()
+            ..Default::default()
         };
         store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
         let exported = store

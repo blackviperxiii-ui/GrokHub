@@ -111,16 +111,31 @@ fn read_creality(program: &Path, code: &Path) -> Creality {
         let inside = unpacked_creality(code).unwrap_or_default();
         return judge(inside, None);
     }
-    judge(contents(code), managed.or(named))
+    // Windows installs put the slicer in CrealityPrint_Slicer.dll beside the
+    // launcher. 8.0 still embeds a stale "Creality_Print V7.3." in one of them
+    // and the real build stamp in the other, so both files are read.
+    let mut inside = contents(code);
+    if code != program {
+        inside.merge(contents(program));
+    }
+    judge(inside, managed.or(named))
 }
 
 fn judge(inside: Contents, fallback: Option<String>) -> Creality {
-    let version = inside.version;
+    // A full version in the files beats the folder name (e.g. DLL says
+    // 7.2.1.5476 under a "Creality Print 7.3" folder). A truncated stamp like
+    // the stale 8.0 "7.3" fragment still combines with the folder / managed tag.
+    let version = match (inside.version, fallback) {
+        (Some(v), _) if version_decisive(&v) => Some(v),
+        (Some(v), Some(b)) => Some(prefer_version(Some(v), b)),
+        (Some(v), None) => Some(v),
+        (None, b) => b,
+    };
     if inside.switch {
         // A build from source may carry the number its sources start with.
-        return Creality::Cli(version.or(fallback).filter(|v| has_cli(v)));
+        return Creality::Cli(version.filter(|v| has_cli(v)));
     }
-    match version.or(fallback) {
+    match version {
         Some(version) => by_version(version),
         None => Creality::Unknown,
     }
@@ -145,19 +160,101 @@ struct Contents {
     switch: bool,
 }
 
+impl Contents {
+    fn merge(&mut self, other: Contents) {
+        self.version = match (self.version.take(), other.version) {
+            (Some(a), Some(b)) => Some(prefer_version(Some(a), b)),
+            (a, b) => a.or(b),
+        };
+        self.switch = self.switch || other.switch;
+    }
+
+    /// Enough to stop scanning a large binary. A bare "7.3" from the stale
+    /// 8.0 `Creality_Print V7.3.` fragment is not — keep looking for the real
+    /// build stamp.
+    fn enough(&self) -> bool {
+        self.version
+            .as_deref()
+            .is_some_and(|v| version_decisive(v) && (self.switch || has_cli(v)))
+    }
+}
+
 fn contents(file: &Path) -> Contents {
     let mut found = Contents::default();
     scan(file, |bytes, limit| {
-        if found.version.is_none() {
-            found.version = after(bytes, CREALITY_VERSION, limit).find_map(dotted);
+        for rest in after(bytes, CREALITY_VERSION, limit) {
+            if let Some(version) = dotted(rest) {
+                found.version = Some(prefer_version(found.version.take(), version));
+            }
+        }
+        // 8.0 embeds the build stamp alone (e.g. "8.0.0.7738"), not glued to
+        // "Creality_Print V", and still carries a stale "Creality_Print V7.3."
+        // fragment. Prefer the highest stamp we can read.
+        if let Some(stamp) = build_stamp(bytes, limit) {
+            found.version = Some(prefer_version(found.version.take(), stamp));
         }
         found.switch = found.switch || after(bytes, CREALITY_SWITCH, limit).next().is_some();
-        found
-            .version
-            .as_deref()
-            .is_some_and(|v| found.switch || has_cli(v))
+        found.enough()
     });
     found
+}
+
+/// A full `major.minor.patch` or `major.minor.patch.build` — not a truncated
+/// `7.3` left in 8.0 binaries.
+fn version_decisive(version: &str) -> bool {
+    version.split('.').filter(|p| !p.is_empty()).count() >= 3
+}
+
+/// `major.minor.patch.build` with a four-digit-or-longer build id, as 8.0
+/// writes next to its crash reporter.
+fn build_stamp(bytes: &[u8], limit: usize) -> Option<String> {
+    let limit = limit.min(bytes.len());
+    let mut best: Option<String> = None;
+    let mut at = 0;
+    while at + 7 < limit {
+        if !bytes[at].is_ascii_digit() {
+            at += 1;
+            continue;
+        }
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+            at += 1;
+            continue;
+        }
+        if let Some(version) = dotted(&bytes[at..]).filter(|v| {
+            let parts: Vec<_> = v.split('.').collect();
+            parts.len() == 4 && parts[3].len() >= 4
+        }) {
+            let end = at + version.len();
+            let next = bytes.get(end).copied().unwrap_or(0);
+            if !next.is_ascii_alphanumeric() && next != b'_' && next != b'.' {
+                best = Some(prefer_version(best.take(), version));
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    best
+}
+
+fn prefer_version(current: Option<String>, candidate: String) -> String {
+    match current {
+        Some(current) if version_parts(&current) >= version_parts(&candidate) => current,
+        _ => candidate,
+    }
+}
+
+/// The higher of two Creality Print version strings (Settings card / health).
+pub(super) fn higher_version(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(prefer_version(Some(a), b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn version_parts(version: &str) -> [u32; 4] {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
 }
 
 /// Look inside an AppImage without starting the program in it.

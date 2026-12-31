@@ -220,7 +220,14 @@ fn a_slow_measured_prompt_read_sends_the_turn_away() {
     };
     let cabin = Cabin::new("stages-prefill", true, slow);
     let _on = warm_device();
-    on_frontier(&cabin.route(&cabin.call(1)), "stage2:prefill");
+    // 600 tokens / 50 tok/s = 12s: fits inside Tier 0 coding's 30s allowance.
+    on_device(&cabin.route(&cabin.call(1)), "stage3:fits");
+    // 2000 tokens / 50 tok/s = 40s: exceeds Tier 0 coding's 30s allowance.
+    let slow_long = RouteCall {
+        ctx_tokens: 2_000,
+        ..cabin.call(2)
+    };
+    on_frontier(&cabin.route(&slow_long), "stage2:prefill");
 }
 
 #[test]
@@ -481,7 +488,7 @@ fn run_turn(cabin: &Cabin, client: &Frontier, history: &mut Vec<InputItem>) -> L
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     run_loop(
         &input,
         history,
@@ -547,4 +554,148 @@ fn two_bad_calls_with_no_cloud_model_end_the_turn_as_before() {
     assert_eq!(steps.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(cloud.seen.lock().unwrap().len(), 0);
     assert_eq!(escalation_notes(&history), Vec::<String>::new());
+}
+
+#[test]
+fn paid_ready_returns_true_when_paid_provider_reachable_even_with_openrouter_configured() {
+    {
+        let cabin = Cabin::new("stages-paid-ready", true, plan(HardwareTier::Tier2));
+        // Even if OpenRouter free-only is enabled or has a pick saved, a reachable
+        // signed-in paid provider (xAI) still allows Free Cloud -> Paid escalation.
+        let _ = std::fs::create_dir_all(cabin.dir.join("models"));
+        std::fs::write(
+            cabin.dir.join("models").join("providers.json"),
+            serde_json::json!([{
+                "id": "openrouter",
+                "kind": "open_ai_compatible",
+                "base_url": "https://openrouter.ai/api/v1",
+                "added_at": 1,
+                "free_only": true,
+                "pick": "google/gemma-4-31b-it:free"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        super::online_availability::invalidate(&cabin.dir);
+        assert!(
+            live::paid_ready(&cabin.dir, &cabin.session, &[]),
+            "paid_ready must return true when xAI paid credential is reachable even with OpenRouter configured"
+        );
+        {
+            let _off = ForceOffline::on();
+            assert!(!live::paid_ready(&cabin.dir, &cabin.session, &[]));
+        }
+    }
+    let no_cloud = Cabin::new("stages-paid-ready-none", false, plan(HardwareTier::Tier2));
+    assert!(!live::paid_ready(&no_cloud.dir, &no_cloud.session, &[]));
+}
+
+struct ColdRt;
+
+impl LocalRuntime for ColdRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.4 }))
+    }
+    fn chat_stream(
+        &self,
+        _m: &[local::ChatMessage],
+        d: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        d("ok");
+        Ok("ok".into())
+    }
+    fn warmed(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn tier2_and_tier3_route_debug_and_code_multi_local_first_even_when_cold_or_hard() {
+    for tier in [HardwareTier::Tier2, HardwareTier::Tier3] {
+        let cabin = Cabin::new(&format!("stages-cold-code-{tier:?}"), true, plan(tier));
+        // Installed local runtime that is not warmed yet.
+        let _on = ForceOn::with(Some(Arc::new(ColdRt)));
+        assert!(local::warm_runtime().is_none() && local::installed());
+        for (turn, text, class) in [
+            (
+                1,
+                "cargo test fails with error[E0502]: cannot borrow x as mutable",
+                "code:edit-small",
+            ),
+            (
+                2,
+                "Rename Config across every file in the repo and update all call sites",
+                "code:multi-file",
+            ),
+        ] {
+            let call = RouteCall {
+                text,
+                class,
+                ..cabin.call(turn)
+            };
+            let route = cabin.route(&call);
+            assert!(
+                !route.no_route && local::is_local(&route.model),
+                "{tier:?} {class}: expected local first, got model={} rules={:?}",
+                route.model,
+                route.rule_ids
+            );
+        }
+    }
+}
+
+#[test]
+fn online_availability_addendum_local_only_no_cloud_and_casual_stays_local() {
+    let _on = warm_device();
+    // (a) No providers configured -> coding stays local with fast non-blocking decision.
+    {
+        let no_cloud = Cabin::new("oa-live-none", false, plan(HardwareTier::Tier0));
+        let started = Instant::now();
+        let route = no_cloud.route(&RouteCall {
+            text: "debug the deadlock across every crate in the repo",
+            class: "code:multi-file",
+            ..no_cloud.call(1)
+        });
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(
+            !route.no_route && local::is_local(&route.model),
+            "{:?}",
+            route.rule_ids
+        );
+    }
+
+    // (e) Casual chat with providers connected stays local.
+    {
+        let dir = setup_env("oa-live-casual", true, false, false, None);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _holder = HolderGuard::set(None);
+        let _plan = PlanForTests::set(plan(HardwareTier::Tier1));
+        let session = non_holdout_session("oa-live-casual");
+        let casual = RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.3",
+            episode: &session,
+            session: &session,
+            turn_id: Some(1),
+            text: "hey how is it going",
+            ctx_tokens: 200,
+            providers: true,
+            ..RouteCall::default()
+        };
+        let casual_route = live::decide(&dir, &casual, NOW).route;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !casual_route.no_route && local::is_local(&casual_route.model),
+            "casual chat must stay local: model={} rules={:?}",
+            casual_route.model,
+            casual_route.rule_ids
+        );
+    }
 }

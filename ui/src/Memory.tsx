@@ -14,6 +14,7 @@ import {
   forgetMemoryRow,
   getMemory,
   getMemoryFiles,
+  onMemoryDocsChanged,
   onSyncApplied,
   pauseMemoryRow,
   pinMemoryRow,
@@ -179,7 +180,7 @@ const SCOPES: Scope[] = ["workspace", "global"];
 
 /** One editor: the text it started from (sent as the save's base) and the edit. */
 type File = { base: string; draft: string };
-type SaveConflict = { diskText: string | null };
+type SaveConflict = { diskText: string | null; fromSync?: boolean };
 
 const EMPTY_TAB_FILES: Record<MemoryTab, File> = {
   "SOUL.md": { base: "", draft: "" },
@@ -425,6 +426,45 @@ export function Memory({
       });
     }
     const unsubscribe = subscribePersonalChanges(refreshNotes);
+    let stopDocs: (() => void) | undefined;
+    const unlistenDocs = onMemoryDocsChanged(() => {
+      if (!live) return;
+      void getMemoryFiles().then(
+        (next) => {
+          if (!live) return;
+          setFilesFailed(false);
+          setMemFiles(next);
+          const current = tabFilesRef.current;
+          setTabFiles((now) => mergeTabFiles(now, next, []));
+          const syncedTabs: MemoryTab[] = ["SOUL.md", "USER.md"];
+          const nextConflicts: Partial<Record<MemoryTab, SaveConflict>> = {};
+          let hasConflict = false;
+          for (const name of syncedTabs) {
+            const entry = current[name];
+            const incoming = tabBody(next, name);
+            if (entry.draft !== entry.base && incoming !== entry.base) {
+              nextConflicts[name] = { diskText: incoming, fromSync: true };
+              hasConflict = true;
+            }
+          }
+          if (hasConflict) {
+            setTabConflicts((now) => ({ ...now, ...nextConflicts }));
+          }
+        },
+        () => {
+          /* Ignore transient background refresh errors. */
+        },
+      );
+    });
+    if (unlistenDocs && typeof unlistenDocs.then === "function") {
+      void unlistenDocs.then(
+        (fn) => {
+          if (!live) fn();
+          else stopDocs = fn;
+        },
+        () => {},
+      );
+    }
     let stopSync: (() => void) | undefined;
     let dropped = false;
     void onSyncApplied((applied) => {
@@ -438,6 +478,7 @@ export function Memory({
       live = false;
       dropped = true;
       unsubscribe();
+      stopDocs?.();
       stopSync?.();
     };
   }, [fail, loadTry]);
@@ -889,9 +930,25 @@ export function Memory({
     );
   }
 
-  const conflictBanner = (label: string, onKeep: () => void, onLoad: () => void) => (
-    <div className="confirm" role="group" aria-label={`Save failed for ${label}`}>
-      <p className="note">Could not save {label}. Keep your edits or load the copy on disk.</p>
+  const conflictBanner = (
+    label: string,
+    onKeep: () => void,
+    onLoad: () => void,
+    conflict?: SaveConflict,
+  ) => (
+    <div
+      className="confirm"
+      role="group"
+      aria-label={conflict?.fromSync ? `Remote update for ${label}` : `Save failed for ${label}`}
+    >
+      <p className="note">
+        {conflict?.fromSync
+          ? `${label} changed on another device. Keep your edits or load the remote copy.`
+          : `Could not save ${label}. Keep your edits or load the copy on disk.`}
+      </p>
+      {conflict?.fromSync && conflict.diskText !== null && (
+        <pre className="card-detail">{conflict.diskText}</pre>
+      )}
       <div className="card-buttons">
         <button type="button" onClick={onKeep}>
           Keep mine
@@ -1586,9 +1643,13 @@ export function Memory({
                 tab,
                 () => keepTabDraft(tab),
                 () => void loadTabFile(tab),
+                tabConflict,
               )}
             <div className="memory-file-foot">
               <code>{tabPath(memFiles, tab)}</code>
+              {(tab === "SOUL.md" || tab === "USER.md") && (
+                <span className="note">Synced across devices</span>
+              )}
               {tab === "MEMORY.md" && (
                 <button type="button" className="quiet" disabled={busy} onClick={() => void runTidyLedger()}>
                   Move Pulse history out of notes

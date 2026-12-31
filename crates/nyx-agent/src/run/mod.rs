@@ -647,6 +647,8 @@ struct TurnState {
     /// Mid-turn project folder bind from [`crate::tools::project_folder`].
     /// Preview, prompt, checkpoints, tools, and verification use this when set.
     workspace_live: Option<std::path::PathBuf>,
+    /// Local-only planner/executor coding task token logger (flushed on drop).
+    coding_tokens: CodingTokenSink,
     /// One quiet reply-recovery status line already went out this turn.
     visible_reply_recovery: bool,
 }
@@ -813,8 +815,28 @@ impl TurnState {
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
             workspace_live: None,
+            coding_tokens: CodingTokenSink {
+                tracker: crate::route::coding_tokens::CodingTaskTracker::new(
+                    input.conversation_id,
+                    format!("{}-d{}", input.conversation_id, input.depth),
+                ),
+            },
             visible_reply_recovery: false,
         }
+    }
+}
+
+struct CodingTokenSink {
+    tracker: crate::route::coding_tokens::CodingTaskTracker,
+}
+
+impl Drop for CodingTokenSink {
+    fn drop(&mut self) {
+        if (cfg!(test) && !crate::perm::config_pinned()) || !self.tracker.has_activity() {
+            return;
+        }
+        let log = std::mem::take(&mut self.tracker).into_log(nyx_core::now_ms());
+        let _ = crate::route::coding_tokens::append(&crate::perm::app_config_dir(), &log);
     }
 }
 
@@ -847,6 +869,24 @@ fn finish(
             input.workspace,
             event,
             cause.as_str(),
+        );
+    }
+    // Append-only playbook outcome (unknown when unresolved; never invent success).
+    if !input.conversation_id.is_empty() && nyx_core::learn::events::started() {
+        use nyx_core::learn::playbook_log::PlaybookRunOutcome;
+        let outcome = match &stop {
+            StopReason::Cancelled | StopReason::Halted => PlaybookRunOutcome::Canceled,
+            StopReason::EndTurn if cause.is_finish() => PlaybookRunOutcome::Unknown,
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+                PlaybookRunOutcome::Abandoned
+            }
+            StopReason::MaxTurns => PlaybookRunOutcome::Unknown,
+            _ => PlaybookRunOutcome::Unknown,
+        };
+        nyx_core::learn::playbook_log::log_outcome_for_session(
+            input.conversation_id,
+            outcome,
+            nyx_core::now_ms(),
         );
     }
     if !cause.is_finish() {
@@ -1031,8 +1071,8 @@ pub(crate) fn run_loop_from(
     }
     // Failover PR 7: a new run starts with a clean hand-off chain.
     crate::route::handoff::begin(input.conversation_id);
-    let _stall_route =
-        (input.depth == 0).then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
+    let _stall_route = (!input.conversation_id.is_empty())
+        .then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
     // Deleting a message from the chat waits until this reply is done.
     let _replying =
         (input.depth == 0).then(|| crate::session::mark_replying(input.conversation_id));

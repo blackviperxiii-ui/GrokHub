@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  retrySnapshotCleanup,
   getSyncPersonalLocations,
+  getSyncRecoveryStatus,
   onSyncApplied,
   setFleetService,
   setSyncPersonalLocations,
@@ -10,6 +12,8 @@ import {
   unpairFleetPeer,
   type FleetLink,
   type FleetServiceView,
+  type SyncRecoveryPhase,
+  type SyncRecoveryStatus,
 } from "../../api";
 import { startPoll } from "../poll/startPoll";
 import { setFleetPeerPaused } from "../sync/syncApi";
@@ -33,7 +37,15 @@ export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, stri
   synced: "Synced",
   offline_queued: "Queued offline",
   paused: "Paused",
+  recovering: "Resyncing",
   error: "Sync error",
+};
+
+export const RECOVERY_PHASE_LABELS: Record<SyncRecoveryPhase, string> = {
+  healthy: "Healthy",
+  recovering: "Recovering",
+  resyncing: "Resyncing",
+  pausedError: "Paused (needs attention)",
 };
 
 export const SYNC_PERSONAL_LOCATIONS_LABEL = "Sync saved personal locations";
@@ -140,6 +152,7 @@ export function FleetLinksCard({
 }) {
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
+  const [recovery, setRecovery] = useState<SyncRecoveryStatus | null>(null);
   const [syncLocations, setSyncLocations] = useState<boolean | null>(null);
   const [peerBusy, setPeerBusy] = useState<Record<string, boolean>>({});
   const [peerErrors, setPeerErrors] = useState<Record<string, string>>({});
@@ -171,6 +184,16 @@ export function FleetLinksCard({
       },
       () => {
         if (seq === seqRef.current) setLinks((prev) => prev ?? []);
+      },
+    );
+    getSyncRecoveryStatus().then(
+      (status) => {
+        if (seq === seqRef.current) {
+          setRecovery(status);
+        }
+      },
+      () => {
+        if (seq === seqRef.current) setRecovery(null);
       },
     );
   }, []);
@@ -329,15 +352,64 @@ export function FleetLinksCard({
     }
   }
 
+  async function handleRetryCleanup() {
+    if (settingsBusy) return;
+    setSettingsBusy(true);
+    try {
+      const next = await retrySnapshotCleanup();
+      setService(next);
+      clear();
+    } catch (err) {
+      reportGlobalError(err);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  const showRecovery = recovery !== null && recovery.phase !== "healthy";
+
   if (
     (links === null || links.length === 0) &&
-    (!showSettingsCards || (service === null && syncLocations === null))
+    (!showSettingsCards || (service === null && syncLocations === null)) &&
+    !showRecovery
   ) {
     return null;
   }
 
   return (
     <div className="fleet-links-panel" aria-label="Persistent fleet links">
+      {showRecovery && recovery && (
+        <div
+          className={`fleet-recovery-banner${recovery.phase === "pausedError" ? " fleet-recovery-banner--error" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          <p className="fleet-recovery-line">
+            {recovery.phase === "pausedError"
+              ? "Sync paused — local data repair needs attention"
+              : "Sync data was repaired; resyncing with your devices"}
+          </p>
+          {recovery.records.length > 0 && (
+            <details className="fleet-recovery-details">
+              <summary>Details</summary>
+              <ul className="fleet-recovery-list">
+                {recovery.records.map((rec, idx) => (
+                  <li key={`${rec.quarantinedName}-${idx}`} className="fleet-recovery-item">
+                    <span className="fleet-recovery-store">{rec.storeName}</span>
+                    <span className="fleet-recovery-state">
+                      {RECOVERY_PHASE_LABELS[rec.phase]}
+                    </span>
+                    <code className="fleet-recovery-file" title={rec.quarantinedName}>
+                      {rec.quarantinedName}
+                    </code>
+                    {rec.detail && <span className="fleet-recovery-detail">{rec.detail}</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
       {links && links.length > 0 && (
         <>
           <div className="fleet-links-toolbar">
@@ -484,6 +556,19 @@ export function FleetLinksCard({
             {BACKGROUND_SERVICE_LABEL}
           </Toggle>
           <p className="note">{BACKGROUND_SERVICE_HELP}</p>
+          {service.snapshotCleanupError && (
+            <div className="card-detail-line" role="alert">
+              <span>{service.snapshotCleanupError}</span>{" "}
+              <button
+                type="button"
+                className="quiet"
+                disabled={settingsBusy}
+                onClick={() => void handleRetryCleanup()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {!onGlobalError && links && links.length > 0 && <StatusLine note={note} />}
         </div>
       )}

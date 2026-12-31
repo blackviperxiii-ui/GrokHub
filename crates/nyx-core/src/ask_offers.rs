@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -165,7 +166,30 @@ pub struct AskOfferLedger {
     pub schema_version: u32,
 }
 
-/// `{topic}@h{hour}` -> `{topic}`; any other key as it is.
+/// Clear learned routine-offer history under `config_dir` while preserving the
+/// user's `dismissed` topic set and `muted_until_ms` cooldown so dismissed
+/// suggestions stay hidden.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let p = config_dir.join(LEDGER_FILE);
+    if !p.exists() {
+        return Ok(());
+    }
+    let mut ledger: AskOfferLedger = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let dismissed = std::mem::take(&mut ledger.dismissed);
+    let muted_until_ms = ledger.muted_until_ms;
+    ledger = AskOfferLedger {
+        dismissed,
+        muted_until_ms,
+        ..AskOfferLedger::default()
+    };
+    let text = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
+    crate::pulse_writer::write_atomic(&p, &text)
+}
+
+/// `{topic}@h{hour}` → `{topic}`; any other key as it is.
 fn strip_hour(key: &str) -> &str {
     match key.rsplit_once("@h") {
         Some((topic, hour))

@@ -279,6 +279,51 @@ pub(super) fn prepare_turn_context(
         if let Some(wf) = crate::session_tools::match_workflow(&config_dir, user_text)
             .filter(|template| template.id != "default")
         {
+            if nyx_core::learn::events::started() {
+                let now_ms = nyx_core::now_ms();
+                let ask_l = user_text.to_ascii_lowercase();
+                let intent = if ask_l.contains("schedul")
+                    || ask_l.contains("night this week")
+                    || ask_l.contains("calendar")
+                    || ask_l.contains("pick a night")
+                {
+                    "schedule"
+                } else {
+                    "task"
+                };
+                let wf_l = format!("{} {}", wf.id, wf.name).to_ascii_lowercase();
+                let pb_domain = if wf_l.contains("game") || wf_l.contains("tuning") {
+                    "gaming"
+                } else {
+                    "general"
+                };
+                let suspected =
+                    nyx_core::learn::playbook_log::scheduling_vs_game_tuning_mismatch(
+                        intent, "personal", pb_domain,
+                    );
+                let pb_hash = nyx_core::learn::playbook_log::hash_playbook_id(&wf.id);
+                let run_hash =
+                    nyx_core::learn::playbook_log::hash_run_id(input.conversation_id);
+                nyx_core::learn::playbook_log::log_injected(
+                    &nyx_core::learn::playbook_log::PlaybookInjected {
+                        playbook_id_hash: pb_hash.clone(),
+                        playbook_name: wf.name.clone(),
+                        intent: intent.into(),
+                        domain: "personal".into(),
+                        origin: "system".into(),
+                        fit_matched: !suspected,
+                        run_id_hash: run_hash,
+                        suspected_mismatch: suspected,
+                    },
+                    now_ms,
+                );
+                nyx_core::learn::playbook_log::remember_session(
+                    input.conversation_id,
+                    &pb_hash,
+                    &wf.name,
+                );
+                let _ = now_ms;
+            }
             crate::session_tools::seed_session_from_workflow(
                 input.conversation_id,
                 &wf,

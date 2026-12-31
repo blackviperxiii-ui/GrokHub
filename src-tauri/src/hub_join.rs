@@ -292,6 +292,28 @@ struct PeerSyncMeta {
     /// Saved items cursor to restore after a resume replay finishes.
     #[serde(default)]
     replay_saved_items_cursor: u64,
+    /// Last-seen `logId` for the peer's AMR log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_amr_log_id: Option<String>,
+    /// Last-seen `logId` for the peer's item log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_items_log_id: Option<String>,
+    /// Local AMR `logId` last pushed to this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_pushed_amr_log_id: Option<String>,
+    /// Local item-log `logId` last pushed to this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_pushed_items_log_id: Option<String>,
+    /// True once this peer replied without `logId` fields (legacy build).
+    #[serde(default)]
+    legacy_peer: bool,
+    /// True while a staged snapshot sync from cursor 0 is still paging.
+    #[serde(default)]
+    snapshot_in_progress: bool,
+    /// True once a SOUL.md/USER.md baseline has been pushed to a peer that
+    /// advertised `memory_docs`.
+    #[serde(default)]
+    memory_docs_baseline_sent: bool,
 }
 
 fn sync_cursors_path(config_dir: &Path) -> PathBuf {
@@ -300,21 +322,41 @@ fn sync_cursors_path(config_dir: &Path) -> PathBuf {
 
 static SYNC_CURSORS_LOCK: Mutex<()> = Mutex::new(());
 
-fn load_sync_cursors_checked(config_dir: &Path) -> Result<BTreeMap<String, PeerSyncMeta>, String> {
-    let raw = match std::fs::read_to_string(sync_cursors_path(config_dir)) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    if raw.trim().is_empty() {
-        return Ok(BTreeMap::new());
+fn load_or_recover_sync_cursors(
+    config_dir: &Path,
+) -> Result<BTreeMap<String, PeerSyncMeta>, String> {
+    let path = sync_cursors_path(config_dir);
+    match nyx_core::sync_recovery::read_json_checked::<BTreeMap<String, PeerSyncMeta>>(&path) {
+        Ok(Some(map)) => Ok(map),
+        Ok(None) => Ok(BTreeMap::new()),
+        Err(nyx_core::sync_recovery::StoreReadError::Io(msg)) => Err(msg.to_string()),
+        Err(nyx_core::sync_recovery::StoreReadError::Corrupt(why)) => {
+            let now_ms = nyx_core::now_ms();
+            let quarantined = nyx_core::sync_recovery::quarantine_file(&path, now_ms)?;
+            let q_name = quarantined
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(SYNC_CURSORS_FILE)
+                .to_string();
+            std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+            nyx_core::work_file::write_private_atomic(&path, b"{}\n").map_err(|e| e.to_string())?;
+            nyx_core::sync_recovery::record_store_repaired(
+                config_dir,
+                "Sync cursors",
+                &q_name,
+                now_ms,
+                nyx_core::sync_recovery::RecoveryPhase::Resyncing,
+                Some(why),
+                false,
+            );
+            Ok(BTreeMap::new())
+        }
     }
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 fn load_sync_cursors(config_dir: &Path) -> BTreeMap<String, PeerSyncMeta> {
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    load_sync_cursors_checked(config_dir).unwrap_or_default()
+    load_or_recover_sync_cursors(config_dir).unwrap_or_default()
 }
 
 fn save_sync_cursors(
@@ -343,7 +385,7 @@ fn update_peer_sync_meta(
         return;
     }
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+    let Ok(mut map) = load_or_recover_sync_cursors(config_dir) else {
         eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
         return;
     };
@@ -357,7 +399,7 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
         return;
     }
     let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+    let Ok(mut map) = load_or_recover_sync_cursors(config_dir) else {
         eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
         return;
     };
@@ -1011,6 +1053,12 @@ pub fn unpair_peer(
 pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
     let records = load_all_records(config_dir);
     let cursors = load_sync_cursors(config_dir);
+    let recovery = nyx_core::sync_recovery::load_recovery_status(config_dir);
+    let recovery_active = matches!(
+        recovery.phase,
+        nyx_core::sync_recovery::RecoveryPhase::Recovering
+            | nyx_core::sync_recovery::RecoveryPhase::Resyncing
+    );
     let sends = sends();
     let active_gpu = current_host_gpu_badge();
     records
@@ -1045,13 +1093,19 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
             let using_host_gpu = status == "connected"
                 && active_gpu.as_ref().is_some_and(|b| b.hub_id == rec.hub_id);
             let paused = nyx_core::sync_settings::is_peer_paused(config_dir, &rec.hub_id);
-            let sync_state = if paused {
+            let mut sync_state = if paused {
                 "paused".to_string()
             } else {
                 sync.map(|m| m.sync_state.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "idle".to_string())
             };
+            if sync_state != "error"
+                && sync_state != "paused"
+                && (recovery_active || sync.is_some_and(|m| m.snapshot_in_progress))
+            {
+                sync_state = "recovering".to_string();
+            }
             let store = nyx_core::amr::AmrStore::at(config_dir.join("amr"));
             let pushed = sync
                 .map(|m| nyx_core::mesh_sync::SyncCursor {
@@ -1479,7 +1533,7 @@ pub fn reconnect_pass_with(
                         ) {
                             Ok(SyncOutcome::Synced(meta)) => {
                                 update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
-                                    *m = meta.clone();
+                                    *m = (*meta).clone();
                                 });
                             }
                             Ok(SyncOutcome::Unavailable) => {}
@@ -1610,7 +1664,7 @@ fn open_local_sync_store(config_dir: &Path) -> Result<nyx_core::amr::AmrStore, S
 }
 
 enum SyncOutcome {
-    Synced(PeerSyncMeta),
+    Synced(Box<PeerSyncMeta>),
     Unavailable,
     Locked(String),
 }
@@ -1715,6 +1769,7 @@ fn sync_peer_at_endpoint(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let mut cursors = PeerCursors {
         pulled: SyncCursor {
@@ -1725,6 +1780,13 @@ fn sync_peer_at_endpoint(
             amr: meta.local_pushed_cursor,
             items: meta.local_pushed_items_cursor,
         },
+        pulled_amr_log_id: meta.remote_amr_log_id.clone(),
+        pulled_items_log_id: meta.remote_items_log_id.clone(),
+        pushed_amr_log_id: meta.local_pushed_amr_log_id.clone(),
+        pushed_items_log_id: meta.local_pushed_items_log_id.clone(),
+        legacy_peer: meta.legacy_peer,
+        snapshot_in_progress: meta.snapshot_in_progress,
+        memory_docs_baseline_sent: meta.memory_docs_baseline_sent,
     };
     let replay_active = meta.replay_in_progress;
     // Collection capability negotiation: when a peer has an entry in
@@ -1740,6 +1802,7 @@ fn sync_peer_at_endpoint(
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
     let mut chats_touched = false;
+    let mut memory_docs_touched = false;
     {
         let mut s = sends();
         s.phases.insert(record.hub_id.clone(), "syncing".into());
@@ -1756,6 +1819,9 @@ fn sync_peer_at_endpoint(
                 || report.skills_archived > 0
                 || !report.quarantined_skills.is_empty();
             chats_touched |= report.chats_applied > 0 || report.chats_deleted > 0;
+            memory_docs_touched |= report.memory_docs_applied > 0
+                || report.memory_docs_deleted > 0
+                || report.memory_docs_conflicts > 0;
             for name in &report.quarantined_skills {
                 if !quarantined.contains(name) {
                     quarantined.push(name.clone());
@@ -1766,6 +1832,13 @@ fn sync_peer_at_endpoint(
                 m.remote_items_cursor = c.pulled.items;
                 m.local_pushed_cursor = c.pushed.amr;
                 m.local_pushed_items_cursor = c.pushed.items;
+                m.remote_amr_log_id = c.pulled_amr_log_id.clone();
+                m.remote_items_log_id = c.pulled_items_log_id.clone();
+                m.local_pushed_amr_log_id = c.pushed_amr_log_id.clone();
+                m.local_pushed_items_log_id = c.pushed_items_log_id.clone();
+                m.legacy_peer = c.legacy_peer;
+                m.snapshot_in_progress = c.snapshot_in_progress;
+                m.memory_docs_baseline_sent = c.memory_docs_baseline_sent;
                 m.quarantined_skills = quarantined.clone();
                 if m.local_device_id.is_empty() {
                     m.local_device_id = device_id.clone();
@@ -1788,6 +1861,9 @@ fn sync_peer_at_endpoint(
     }
     if chats_touched {
         nyx_agent::notify_history_changed();
+    }
+    if memory_docs_touched {
+        nyx_agent::notify_memory_docs_changed();
     }
     quarantined
         .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
@@ -1869,7 +1945,7 @@ fn sync_peer_at_endpoint(
                 now_ms,
             );
             emit_sync_status(config_dir, true);
-            Ok(SyncOutcome::Synced(meta))
+            Ok(SyncOutcome::Synced(Box::new(meta)))
         }
         Err(MeshError::Unavailable(_)) => {
             emit_sync_status(config_dir, true);
@@ -1891,6 +1967,24 @@ fn sync_peer_at_endpoint(
             );
             emit_sync_status(config_dir, true);
             Ok(SyncOutcome::Locked(why))
+        }
+        Err(MeshError::ResetRequired(reset)) => {
+            let why = reset.reason.clone();
+            let _ = nyx_core::sync_activity::record_activity(
+                config_dir,
+                &nyx_core::sync_activity::NewSyncActivity {
+                    peer_id: &record.hub_id,
+                    peer_name: &record.hub_name,
+                    transport: transport_label,
+                    direction: "both",
+                    status: "error",
+                    summary: &why,
+                    ..Default::default()
+                },
+                now_ms,
+            );
+            emit_sync_status(config_dir, true);
+            Err(why)
         }
         Err(MeshError::Failed(why)) => {
             let _ = nyx_core::sync_activity::record_activity(
@@ -2036,7 +2130,7 @@ pub fn sync_now(
             /* defer_large_blobs */ false,
         ) {
             Ok(SyncOutcome::Synced(meta)) => {
-                outcome_ok = Some((cand.address, cand.transport, meta));
+                outcome_ok = Some((cand.address, cand.transport, *meta));
                 break;
             }
             Ok(SyncOutcome::Unavailable) => {
@@ -2107,6 +2201,11 @@ pub fn start_with_stop(
     nyx_core::sync_signal::set_local_write_observer(request_sync_wake);
     nyx_core::sync_signal::set_remote_apply_observer(on_remote_applied);
     std::thread::spawn(move || {
+        // Off-UI startup safety pass: check sync SQLite DBs once before first
+        // export, and drain any chat merges deferred across an interrupted turn.
+        let _ =
+            nyx_core::sqlite_wal::run_startup_sync_db_checks(&config_dir, None, nyx_core::now_ms());
+        let _ = nyx_core::mesh_chat::drain_pending_merges_on_startup(&config_dir);
         let mut last_net = network_fingerprint(&live_ifaces_passive());
         let mut last_wall_ms = nyx_core::now_ms();
         let mut planned_sleep_ms = 0u64;
@@ -4156,10 +4255,18 @@ mod tests {
         update_peer_sync_meta(&dir, "hub-1", |m| {
             m.sync_epoch = 7;
         });
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{SYNC_CURSORS_FILE}.corrupt.")))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
         assert_eq!(
-            std::fs::read_to_string(sync_cursors_path(&dir)).unwrap(),
+            std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
             "{broken"
         );
+        assert_eq!(load_sync_cursors(&dir)["hub-1"].sync_epoch, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4342,4 +4449,178 @@ mod tests {
         assert_eq!(share.mesh_endpoint(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sync_corrupt_cursor_file_rebuilds_and_persists() {
+        let dir = temp("sync-corrupt-cursors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = sync_cursors_path(&dir);
+        let bad_bytes = b"{not valid json!!!";
+        std::fs::write(&path, bad_bytes).unwrap();
+
+        // Loading a corrupt cursor file quarantines it, records recovery, and writes a fresh file.
+        let loaded = load_or_recover_sync_cursors(&dir).expect("should recover corrupt cursors");
+        assert!(loaded.is_empty());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{}");
+
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&format!("{SYNC_CURSORS_FILE}.corrupt.")))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(std::fs::read(dir.join(&quarantined[0])).unwrap(), bad_bytes);
+
+        let status = nyx_core::sync_recovery::load_recovery_status(&dir);
+        assert_eq!(
+            status.phase,
+            nyx_core::sync_recovery::RecoveryPhase::Resyncing
+        );
+        assert_eq!(status.records.len(), 1);
+        assert_eq!(status.records[0].quarantined_name, quarantined[0]);
+
+        // Subsequent updates persist cleanly with the new logId fields.
+        update_peer_sync_meta(&dir, "peer-a", |m| {
+            m.remote_cursor = 7;
+            m.remote_items_cursor = 11;
+            m.remote_amr_log_id = Some("amr-uuid-1".into());
+            m.remote_items_log_id = Some("items-uuid-1".into());
+            m.snapshot_in_progress = true;
+        });
+        let persisted = load_sync_cursors(&dir);
+        let entry = persisted.get("peer-a").expect("entry persisted");
+        assert_eq!(entry.remote_cursor, 7);
+        assert_eq!(entry.remote_items_cursor, 11);
+        assert_eq!(entry.remote_amr_log_id.as_deref(), Some("amr-uuid-1"));
+        assert_eq!(entry.remote_items_log_id.as_deref(), Some("items-uuid-1"));
+        assert!(entry.snapshot_in_progress);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sync_all_now_pulls_memory_docs_over_e2ee_mesh() {
+        let base = temp("sync-cmd-e2ee");
+        let hub_cfg = base.join("hub");
+        let peer_cfg = base.join("peer");
+        std::fs::create_dir_all(hub_cfg.join("memory")).unwrap();
+        std::fs::create_dir_all(peer_cfg.join("memory")).unwrap();
+        std::fs::write(hub_cfg.join("memory/SOUL.md"), "Hub soul via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/USER.md"), "Hub user via /sync.").unwrap();
+        std::fs::write(hub_cfg.join("memory/MEMORY.md"), "Local-only memory.").unwrap();
+        let hub_store = open_local_sync_store(&hub_cfg).unwrap();
+        let _peer_store = open_local_sync_store(&peer_cfg).unwrap();
+        hub_store
+            .remember(&nyx_core::amr::NodeDraft {
+                id: "sync-cmd-fact".into(),
+                node_type: nyx_core::amr::NodeType::Fact,
+                created: "2026-12-20T00:00:00Z".into(),
+                updated: "2026-12-20T00:00:00Z".into(),
+                source: "user".into(),
+                confidence: 0.9,
+                tags: vec!["mesh".into()],
+                body: "Synced via /sync command.".into(),
+                sensitivity: nyx_core::amr::Sensitivity::Plain,
+                consent_ref: String::new(),
+            })
+            .unwrap();
+
+        let hub_keys = Arc::new(HubKeyStore::default());
+        let mut st = HubState::empty();
+        st.sharing = true;
+        let code = st.rotate_pair().code;
+        let hub_id = st.device_id.clone();
+        let state = Arc::new(Mutex::new(st));
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync(
+            state,
+            0,
+            None,
+            cert,
+            hub_keys,
+            Some(hub_store),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        join(
+            &peer_cfg,
+            &addr,
+            &code,
+            ("d-peer-cmd", "PeerCmd"),
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+
+        let snap = sync_all_now(&peer_cfg, "d-peer-cmd").unwrap();
+        assert_eq!(snap.peers.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/SOUL.md")).unwrap(),
+            "Hub soul via /sync."
+        );
+        assert_eq!(
+            std::fs::read_to_string(peer_cfg.join("memory/USER.md")).unwrap(),
+            "Hub user via /sync."
+        );
+        assert!(!peer_cfg.join("memory/MEMORY.md").exists());
+        assert!(load_sync_cursors(&peer_cfg).contains_key(&hub_id));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_all_now_skips_paused_and_survives_empty_fleet() {
+        let dir = temp("sync-cmd-offline");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let none = sync_all_now(&dir, "d-me").unwrap();
+        assert!(none.peers.is_empty());
+
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-offline".into(),
+                hub_name: "Away".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19999".into(),
+                lan_addresses: vec!["127.0.0.1:19999".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                os: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-paused".into(),
+                hub_name: "Paused".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "127.0.0.1:19998".into(),
+                lan_addresses: vec!["127.0.0.1:19998".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                os: None,
+                joined_at: 1,
+                mesh_link: false,
+            },
+        )
+        .unwrap();
+        nyx_core::sync_settings::set_peer_paused(&dir, "d-paused", true).unwrap();
+
+        let snap = sync_all_now(&dir, "d-me").unwrap();
+        assert_eq!(snap.peers.len(), 2);
+        let paused = snap
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "d-paused")
+            .expect("paused peer");
+        assert!(paused.paused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

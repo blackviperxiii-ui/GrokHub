@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::HUB_KIND;
 
+/// Capability flag advertised by peers that support E2EE `SOUL.md` / `USER.md` sync.
+pub const CAP_MEMORY_DOCS: &str = "memory_docs";
+
 /// Wire version for incremental encrypted AMR delta sync payloads.
 pub const AMR_DELTA_VERSION: u8 = 1;
 /// Chunk identifier bound in [`SyncChunkAad`] for AMR delta payloads.
@@ -339,6 +342,37 @@ pub struct BlobChunk {
     pub data_b64: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Generation UUIDs for a peer's two sync logs (`amr/sync-meta` and the item
+/// log). Optional for backwards compatibility with legacy peers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogIds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<String>,
+}
+
+/// Explicit reset directive returned when a peer's `logId` changed or a
+/// requester's cursor is ahead of the sender's current log.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetRequired {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_log_id: Option<String>,
+    #[serde(default)]
+    pub reset_amr: bool,
+    #[serde(default)]
+    pub reset_items: bool,
+}
+
 /// One causal-tracked editable document (`SOUL.md`, `USER.md`, Workboard card, or routine definition).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -425,6 +459,28 @@ pub struct SyncConflictCopy {
     pub resolved_vv: Option<VersionVector>,
 }
 
+/// Synced memory document record (`SOUL.md` or `USER.md`) or explicit deletion tombstone.
+/// `MEMORY.md` is intentionally excluded because structured facts sync via AMR CRDT
+/// and project `MEMORY.md` files are workspace-local.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDocSyncRecord {
+    pub name: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub content_hash: String,
+    pub hlc: SyncHlc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_rev: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+}
+
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -433,6 +489,12 @@ pub struct AmrDelta {
     pub source_device_id: String,
     pub since_cursor: u64,
     pub next_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot: bool,
     #[serde(default)]
     pub nodes: Vec<AmrSyncNode>,
     #[serde(default)]
@@ -462,6 +524,8 @@ pub struct AmrDelta {
     pub collections: Vec<CollectionSyncRecord>,
     #[serde(default)]
     pub cursor_expired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_docs: Vec<MemoryDocSyncRecord>,
 }
 
 impl AmrDelta {
@@ -478,6 +542,7 @@ impl AmrDelta {
             && self.editable_items.is_empty()
             && self.conflict_copies.is_empty()
             && self.collections.is_empty()
+            && self.memory_docs.is_empty()
     }
 }
 
@@ -507,6 +572,12 @@ pub struct AmrMergeSummary {
     pub attachments_synced: usize,
     #[serde(default)]
     pub attachments_deleted: usize,
+    #[serde(default)]
+    pub memory_docs_synced: usize,
+    #[serde(default)]
+    pub memory_docs_deleted: usize,
+    #[serde(default)]
+    pub memory_docs_conflicts: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -688,6 +759,9 @@ mod tests {
             source_device_id: "hub-1".into(),
             since_cursor: 2,
             next_cursor: 5,
+            amr_log_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            items_log_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            snapshot: true,
             nodes: vec![AmrSyncNode {
                 id: "fact-tea".into(),
                 markdown: String::new(),
@@ -731,6 +805,9 @@ mod tests {
             source_device_id: "hub-a".into(),
             since_cursor: 0,
             next_cursor: 3,
+            amr_log_id: None,
+            items_log_id: None,
+            snapshot: false,
             chats: vec![ChatSyncRecord {
                 id: "shell-chat-1".into(),
                 header: Some(ChatSyncHeader {

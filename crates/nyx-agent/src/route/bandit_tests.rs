@@ -231,8 +231,10 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     // The redo turn climbed to its own context; with no reported cost a turn
     // pays the arm's estimate ($0.01042 for medium on this small edit).
     let sum = state.contexts[&log[0].ctx].arms[&base].sum;
+    // 14-day half-life decay between synthetic settle clocks (1s steps) nudges
+    // early rewards slightly; keep the quality composition intact within 1e-5.
     assert!(
-        (sum - (0.8 + 0.0 - 0.01042 + 0.8 - 0.01042)).abs() < 1e-9,
+        (sum - (0.8 + 0.0 - 0.01042 + 0.8 - 0.01042)).abs() < 1e-5,
         "{sum}"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -442,6 +444,7 @@ fn tied_pair() -> (Turn, Ctx) {
         n: 200.0,
         sum: 200.0 * q,
         sumsq: 200.0 * q * q,
+        updated_ms: 0,
     };
     let turn = Turn {
         arms: vec![arm("a"), arm("b")],
@@ -485,6 +488,7 @@ fn bias_never_unlocks_an_unproven_arm() {
             n: 5.0,
             sum: 5.0,
             sumsq: 5.0,
+            updated_ms: 0,
         },
     );
     turn.arms[1] = c.clone();
@@ -643,4 +647,26 @@ fn pause_or_later_resume_discards_pending_observations() {
     let mut map = [("prior".to_string(), previous)].into();
     discard_stale(&mut map, Some(4));
     assert_eq!(map.len(), 1);
+}
+
+#[test]
+fn route_forget_hooks_clear_bandit_knn_and_feedback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).expect("models dir");
+    std::fs::write(models.join(STATE_FILE), "{}").expect("bandit state");
+    std::fs::write(models.join(LOG_FILE), "{}\n").expect("bandit log");
+    std::fs::write(models.join(super::super::knn::BANK_FILE), "{}").expect("knn bank");
+    std::fs::write(models.join(super::super::feedback::FEEDBACK_FILE), "{}").expect("feedback");
+
+    super::super::register_learn_forget_hooks();
+    let report = nyx_core::learn::hub::forget_learned_patterns_in(dir.path(), 123_456)
+        .expect("forget_learned_patterns_in");
+    assert!(report
+        .cleared_stores
+        .contains(&"route_learners".to_string()));
+    assert!(!models.join(STATE_FILE).exists());
+    assert!(!models.join(LOG_FILE).exists());
+    assert!(!models.join(super::super::knn::BANK_FILE).exists());
+    assert!(!models.join(super::super::feedback::FEEDBACK_FILE).exists());
 }

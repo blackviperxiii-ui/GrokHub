@@ -202,6 +202,7 @@ fn sync_as(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     let replica = Replica {
         config_dir: &me.cfg,
@@ -258,6 +259,7 @@ fn link_to<'a>(
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     }
 }
 
@@ -374,7 +376,13 @@ fn sync_transport_pin_mismatch_and_dead_ends_keep_their_reason() {
     let j = join(&b, &a);
     let failure = |agent: &nyx_core::http::Agent, base: &str| {
         let mut link = link_to(agent, base, &j, &a, &b);
-        let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
+        let err = link
+            .pull(
+                SyncCursor::default(),
+                &nyx_core::hub_sync::SyncLogIds::default(),
+                PAGE_BYTES,
+            )
+            .unwrap_err();
         (link.fault, err)
     };
     // Pinned to another computer's certificate.
@@ -654,8 +662,15 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
-    let err = link.pull(SyncCursor::default(), PAGE_BYTES).unwrap_err();
+    let err = link
+        .pull(
+            SyncCursor::default(),
+            &nyx_core::hub_sync::SyncLogIds::default(),
+            PAGE_BYTES,
+        )
+        .unwrap_err();
     assert_eq!(
         err,
         MeshError::Failed("Peer sync epoch 1 cannot downgrade past 5.".into())
@@ -831,6 +846,7 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
             personal_locations: false,
             attachment_max_bytes: None,
         }),
+        peer_capabilities: nyx_core::mesh_sync::PeerCapabilities::default(),
     };
     assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
 
@@ -903,6 +919,165 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
     let run_del_c = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
     assert_eq!(run_del_c.applied.chats_deleted, 1);
     assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1").exists());
+}
+
+#[test]
+fn sync_three_devices_abc_data_safety_reset_and_legacy_peer() {
+    let now = nyx_core::now_ms();
+    let a = Device::start("d-s01-a");
+    let b = Device::start("d-s01-b");
+    let c = Device::start("d-s01-c");
+
+    let mut b_to_a = join(&b, &a);
+    let mut c_to_b = join(&c, &b);
+
+    // Configure Main and syncDisabled exclusions on A (PR #3609 policy must hold).
+    std::fs::write(
+        a.cfg.join(nyx_core::chat_sync_policy::STORE_FILE),
+        serde_json::to_string(&json!({
+            "mainId": "shell-main-a",
+            "tabs": {
+                "shell-paused-a": { "syncDisabled": true }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed normal chat, Main, scratch, and syncDisabled chats on A.
+    write_test_chat(
+        &a.cfg,
+        "shell-shared",
+        "Shared",
+        "hello from a",
+        "ok a",
+        now,
+    );
+    write_test_chat(&a.cfg, "shell-main-a", "Main", "main secret", "local", now);
+    write_test_chat(&a.cfg, "shell-scratch-1", "Scratch", "tmp", "local", now);
+    write_test_chat(&a.cfg, "shell-paused-a", "Paused", "opt out", "local", now);
+    a.remember("fact-s01-a", "alpha");
+
+    // 1. Initial sync A -> B -> C.
+    let r_ba = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(r_ba.applied.chats_applied, 1);
+    assert_eq!(r_ba.applied.memory.added, 1);
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-main-a").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-scratch-1").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-paused-a").exists());
+
+    let r_cb = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(r_cb.applied.chats_applied, 1);
+    assert!(nyx_core::mesh_chat::session_path(&c.cfg, "shell-shared").exists());
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-main-a").exists());
+
+    // 2. Duplicate delivery / idempotent re-sync produces zero duplicates.
+    let r_dup = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(r_dup.applied.chats_applied, 0);
+    assert_eq!(r_dup.applied.memory.added, 0);
+
+    // 3. Bidirectional concurrent edits + disconnect/reconnect catch-up.
+    let b_chat = nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared");
+    let mut b_raw = std::fs::read_to_string(&b_chat).unwrap();
+    b_raw.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "type": "message", "role": "user", "content": "edit from b",
+            "syncId": "b-msg-1", "syncTs": now + 100, "syncTurn": "bt1", "syncSeq": 0
+        }),
+        json!({
+            "type": "usage", "input": 1, "output": 1,
+            "syncId": "b-msg-1-usage", "syncTs": now + 101, "syncTurn": "bt1", "syncSeq": 1
+        })
+    ));
+    std::fs::write(&b_chat, b_raw).unwrap();
+
+    let a_chat = nyx_core::mesh_chat::session_path(&a.cfg, "shell-shared");
+    let mut a_raw = std::fs::read_to_string(&a_chat).unwrap();
+    a_raw.push_str(&format!(
+        "{}\n{}\n",
+        json!({
+            "type": "message", "role": "user", "content": "edit from a",
+            "syncId": "a-msg-2", "syncTs": now + 120, "syncTurn": "at2", "syncSeq": 0
+        }),
+        json!({
+            "type": "usage", "input": 1, "output": 1,
+            "syncId": "a-msg-2-usage", "syncTs": now + 121, "syncTurn": "at2", "syncSeq": 1
+        })
+    ));
+    std::fs::write(&a_chat, a_raw).unwrap();
+
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    for dev in [&a, &b, &c] {
+        let txt =
+            std::fs::read_to_string(nyx_core::mesh_chat::session_path(&dev.cfg, "shell-shared"))
+                .unwrap();
+        assert!(txt.contains("edit from a"), "missing A edit on {}", dev.id);
+        assert!(txt.contains("edit from b"), "missing B edit on {}", dev.id);
+    }
+
+    // 4. Delete a chat so C holds a tombstone, then rotate A's item-log logId + AMR logId.
+    write_test_chat(&a.cfg, "shell-tomb", "Tomb", "bye", "ok", now + 200);
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    nyx_core::mesh_chat::remove_session_files(&a.cfg, "shell-tomb").unwrap();
+    sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-tomb").exists());
+
+    nyx_core::mesh_sync::rotate_item_log_id(&a.cfg).unwrap();
+    a.store.rotate_sync_log_id().unwrap();
+    a.remember("fact-after-reset", "post-reset");
+    let reset_run = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert!(
+        reset_run.snapshot_reset,
+        "rotating A's logIds over HTTPS must return 409 resetRequired and trigger snapshot"
+    );
+    assert!(b.node_ids().contains(&"fact-after-reset".to_string()));
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-shared").exists());
+    // Sync B -> C and verify tombstone + new data converge cleanly.
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(c.node_ids().contains(&"fact-after-reset".to_string()));
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-tomb").exists());
+
+    // 5. Legacy format upgrade (pre-Sync-01 chat without syncId fields) stays valid and syncs.
+    write_test_chat(
+        &c.cfg,
+        "shell-ac70859c",
+        "Legacy",
+        "old format msg",
+        "ok old",
+        now + 400,
+    );
+    sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert!(nyx_core::mesh_chat::session_path(&b.cfg, "shell-ac70859c").exists());
+    let legacy_parsed = nyx_core::mesh_chat::parse_local_session(
+        &nyx_core::mesh_chat::session_path(&b.cfg, "shell-ac70859c"),
+        "shell-ac70859c",
+        &b.cfg,
+    )
+    .unwrap();
+    assert!(legacy_parsed
+        .messages
+        .iter()
+        .any(|m| m.payload.to_string().contains("old format msg")));
+
+    // 6. Legacy peer without logId params (no syncProto=2, no amrLogId/itemsLogId) works without 409 loop.
+    let agent = a.agent();
+    let legacy_url = format!(
+        "{}/v1/sync/delta?since=0&itemsSince=0&maxBytes={PAGE_BYTES}",
+        a.base()
+    );
+    let resp = agent
+        .get(&legacy_url)
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .any_status()
+        .call()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 }
 
 #[test]
@@ -1057,4 +1232,120 @@ fn sync_pairing_sends_no_data_before_verification() {
     };
     let r2 = sync(&p2, &a, &mut p2_to_a, PAGE_BYTES);
     assert_eq!(r2.applied.chats_applied, 2);
+}
+
+#[test]
+fn sync_three_device_mesh_with_legacy_peer_and_upgrade() {
+    let a = Device::start("dev-a");
+    let b = Device::start("dev-b");
+    let c = Device::start("dev-c");
+    let d_legacy = Device::start("dev-d");
+
+    // Simulate an upgraded hub-state.json on A that held a legacy plaintext snapshot.
+    let a_state_path = a.cfg.join("hub-state.json");
+    let mut legacy_json = serde_json::json!({
+        "deviceId": "dev-a",
+        "deviceName": "Computer dev-a",
+        "peers": [],
+        "snapshot": { "threads": [{ "id": "legacy-plaintext-thread" }] }
+    });
+    std::fs::write(
+        &a_state_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let purge = nyx_core::state::purge_legacy_hub_snapshots(&a_state_path);
+    assert!(purge.failed.is_empty());
+    let cleaned = std::fs::read_to_string(&a_state_path).unwrap();
+    assert!(!cleaned.contains("legacy-plaintext-thread"));
+    assert!(!cleaned.contains("\"snapshot\""));
+    let _ = legacy_json.take();
+
+    let mut b_to_a = join(&b, &a);
+    let mut c_to_b = join(&c, &b);
+    let d_to_a = join(&d_legacy, &a);
+
+    // /v1/snapshot returns 410 Gone for authenticated callers.
+    let resp_get = a
+        .agent()
+        .get(&format!("{}/v1/snapshot", a.base()))
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .any_status()
+        .call()
+        .unwrap();
+    assert_eq!(resp_get.status(), 410);
+    let resp_put = a
+        .agent()
+        .put(&format!("{}/v1/snapshot", a.base()))
+        .header("Authorization", &format!("Bearer {}", b_to_a.token))
+        .header("Content-Type", "application/json")
+        .any_status()
+        .send_string(r#"{"snapshot":{"threads":[]}}"#)
+        .unwrap();
+    assert_eq!(resp_put.status(), 410);
+
+    // Populate A with a memory node and SOUL.md / USER.md.
+    a.remember("mesh-fact-1", "upgraded mesh fact");
+    std::fs::create_dir_all(a.cfg.join("memory")).unwrap();
+    std::fs::write(a.cfg.join("memory/SOUL.md"), "Steady and concise.").unwrap();
+    std::fs::write(a.cfg.join("memory/USER.md"), "Likes clear summaries.").unwrap();
+    std::fs::write(a.cfg.join("memory/MEMORY.md"), "stay-local-only").unwrap();
+
+    // A -> B -> C sync encrypted with memory_docs capability.
+    let run_ba = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(run_ba.applied.memory_docs_applied, 2);
+    let run_cb = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(run_cb.applied.memory_docs_applied, 2);
+    for dev in [&b, &c] {
+        assert_eq!(
+            std::fs::read_to_string(dev.cfg.join("memory/SOUL.md")).unwrap(),
+            "Steady and concise."
+        );
+        assert_eq!(
+            std::fs::read_to_string(dev.cfg.join("memory/USER.md")).unwrap(),
+            "Likes clear summaries."
+        );
+        assert!(!dev.cfg.join("memory/MEMORY.md").exists());
+        assert_eq!(dev.node_ids(), vec!["mesh-fact-1"]);
+    }
+
+    // Legacy peer D requests /v1/sync/delta WITHOUT caps=memory_docs.
+    let legacy_resp = a
+        .agent()
+        .get(&format!(
+            "{}/v1/sync/delta?since=0&itemsSince=0&maxBytes={PAGE_BYTES}",
+            a.base()
+        ))
+        .header("Authorization", &format!("Bearer {}", d_to_a.token))
+        .call()
+        .unwrap();
+    assert_eq!(legacy_resp.status(), 200);
+    let legacy_json: serde_json::Value = legacy_resp.into_json().unwrap();
+    let legacy_env: nyx_core::fleet_sync_crypto::SyncEnvelope =
+        serde_json::from_value(legacy_json["envelope"].clone()).unwrap();
+    let legacy_aad = nyx_core::fleet_sync_crypto::SyncChunkAad {
+        hub_id: a.id.clone(),
+        sender_id: a.id.clone(),
+        recipient_id: d_legacy.id.clone(),
+        chunk_id: nyx_core::hub_sync::AMR_DELTA_CHUNK_ID.to_string(),
+        seq: legacy_json["nextCursor"].as_u64().unwrap_or(0),
+    };
+    let legacy_delta = d_legacy
+        .store
+        .open_sealed_delta(&legacy_env, &d_to_a.root, d_to_a.epoch, &legacy_aad)
+        .unwrap();
+    assert!(legacy_delta.memory_docs.is_empty());
+    assert_eq!(legacy_delta.nodes.len(), 1);
+
+    // Now D upgrades and uses HttpPeerLink (advertises caps=memory_docs).
+    let mut d_upgraded = d_to_a;
+    sync(&d_legacy, &a, &mut d_upgraded, PAGE_BYTES);
+    assert_eq!(
+        std::fs::read_to_string(d_legacy.cfg.join("memory/SOUL.md")).unwrap(),
+        "Steady and concise."
+    );
+    assert_eq!(
+        std::fs::read_to_string(d_legacy.cfg.join("memory/USER.md")).unwrap(),
+        "Likes clear summaries."
+    );
 }

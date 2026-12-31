@@ -153,6 +153,14 @@ pub const BAMBU_UNSUPPORTED_KEYS: &[&str] = &[
     "scarf_joint_flow_ratio",
 ];
 
+/// Keys Print Lab may write for Orca that Creality Print 8.0's vendor bundle
+/// does not define. Sanitize strips them (and renames `flush_multiplier`).
+pub const CREALITY_UNSUPPORTED_KEYS: &[&str] = &[
+    "adaptive_pressure_advance",
+    "internal_bridge_fan_speed",
+    "flush_multiplier",
+];
+
 /// Bambu-family scarf seam defaults, which differ between Bambu Studio and Orca/Creality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScarfDefaults {
@@ -329,6 +337,13 @@ fn default_bambu_family(target: EngineTarget, key: SettingKey) -> EngineKeySuppo
             if target.engine == EngineId::BambuStudio {
                 return unsupported(target, key, "Bambu Studio lacks internal bridge fan.");
             }
+            if target.engine == EngineId::CrealityPrint {
+                return unsupported(
+                    target,
+                    key,
+                    "Creality Print 8 has no internal_bridge_fan_speed key.",
+                );
+            }
             if target.engine == EngineId::OrcaSlicer && ver < EngineVersion::new(2, 3, 0) {
                 return unsupported(target, key, "Added in OrcaSlicer 2.3.0.");
             }
@@ -336,6 +351,21 @@ fn default_bambu_family(target: EngineTarget, key: SettingKey) -> EngineKeySuppo
                 KeyScope::Filament,
                 &["internal_bridge_fan_speed"],
                 ValueShape::ListString,
+                ValueTransform::Standard,
+                &[],
+            )
+        }
+        SettingKey::FlushMultiplier => {
+            // Creality Print 8 renamed the process flush multiplier.
+            let keys: &[&str] = if target.engine == EngineId::CrealityPrint {
+                &["default_flush_multiplier"]
+            } else {
+                &["flush_multiplier"]
+            };
+            binding(
+                KeyScope::Process,
+                keys,
+                ValueShape::ScalarString,
                 ValueTransform::Standard,
                 &[],
             )
@@ -1146,6 +1176,7 @@ pub(crate) fn shrinkage(id: EngineId, measured: f64) -> Result<f64, String> {
 pub(crate) fn unsupported_json(id: EngineId, name: &str) -> bool {
     FORBIDDEN_BAMBU_FAMILY_KEYS.contains(&name)
         || (id == EngineId::BambuStudio && BAMBU_UNSUPPORTED_KEYS.contains(&name))
+        || (id == EngineId::CrealityPrint && CREALITY_UNSUPPORTED_KEYS.contains(&name))
 }
 
 #[cfg(test)]
@@ -1246,11 +1277,21 @@ mod tests {
                 K::SmallAreaFlow,
                 Some(&["small_area_infill_flow_compensation"]),
             ),
+            // Creality Print 8.0 has no internal_bridge_fan_speed (nor did the
+            // Creality vendor bundle); skip rather than silently drop.
+            (creality(7, 3, 3), K::InternalBridgeFan, None),
+            (creality(8, 0, 0), K::InternalBridgeFan, None),
+            (
+                creality(8, 0, 0),
+                K::FlushMultiplier,
+                Some(&["default_flush_multiplier"]),
+            ),
             (
                 creality(7, 3, 3),
-                K::InternalBridgeFan,
-                Some(&["internal_bridge_fan_speed"]),
+                K::FlushMultiplier,
+                Some(&["default_flush_multiplier"]),
             ),
+            (orca(2, 5, 4), K::FlushMultiplier, Some(&["flush_multiplier"])),
             (
                 creality(7, 3, 3),
                 K::FilamentShrinkageZ,
@@ -1424,5 +1465,39 @@ mod tests {
         assert!(!prusa_allowed.contains(&SettingKey::PreciseOuterWall));
         assert!(!prusa_allowed.contains(&SettingKey::SmallAreaFlow));
         assert!(prusa_allowed.contains(&SettingKey::BridgeFlow));
+    }
+
+    #[test]
+    fn creality_print_8_override_keys_are_known_to_the_vendor_bundle() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../data/print3d/creality/creality_print_8_vendor_keys.json"
+        ))
+        .unwrap();
+        let known: std::collections::BTreeSet<&str> = fixture["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let target = creality(8, 0, 0);
+        let mut unknown = Vec::new();
+        for key in allowed_keys(target) {
+            let EngineKeySupport::Supported(binding) = resolve(target, key, None) else {
+                continue;
+            };
+            if binding.scope == KeyScope::Job {
+                continue;
+            }
+            for name in binding.keys.iter().chain(binding.companions.iter().map(|(k, _)| k)) {
+                if !known.contains(name) {
+                    unknown.push(format!("{key:?} → {name}"));
+                }
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "Creality Print 8.0 vendor bundle is missing override keys (silent drops):\n{}",
+            unknown.join("\n")
+        );
     }
 }

@@ -15,6 +15,7 @@ use crate::chips::{
     QuickChip,
 };
 use crate::redact::is_plain_text;
+use crate::text_quality::{self, QualityVerdict, Sensitivity, Surface};
 
 /// The rule added to the chat's cached system prompt while the trailer is on.
 pub const CHIP_TRAILER_RULE: &str = "\
@@ -26,9 +27,10 @@ kind|target|label
 </chips>
 kind is ask (target is the whole next message the person would send) or open (target \
 is one of: settings, imagine, history, workboard, pulse, skills, automations, printlab). label \
-is 2 to 5 plain words. Each line is a different next step. Never restate your reply, \
-name only things already in this chat, never offer to send, delete, pay or buy, and \
-write nothing after the block.";
+is 2 to 5 plain words. Each line is a different concrete next step. Never restate the \
+user's message or your reply, never narrate the user in third person, name only things \
+already in this chat, never offer to send, delete, pay or buy, and write nothing after \
+the block.";
 
 const OPEN: &str = "<chips>";
 const CLOSE: &str = "</chips>";
@@ -215,6 +217,74 @@ pub fn parse_chip_trailer(block: &str) -> Vec<QuickChip> {
         });
     }
     out
+}
+
+/// Like [`parse_chip_trailer`], but drops chips whose label or value fails the
+/// shared Quick Chip quality gate against this turn's `said` and `reply`.
+pub fn parse_chip_trailer_for_turn(block: &str, said: &str, reply: &str) -> Vec<QuickChip> {
+    let sources: Vec<&str> = [said, reply]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for chip in parse_chip_trailer(block) {
+        if !trailer_chip_passes_quality(chip.kind, &chip.label, &chip.value, &sources) {
+            continue;
+        }
+        let i = out.len();
+        out.push(QuickChip {
+            id: format!("{REPLY_CHIP_PREFIX}{i}"),
+            label: chip.label,
+            value: chip.value,
+            kind: chip.kind,
+            score: 97.0 - i as f32,
+            hint: chip.hint,
+            primary: chip.primary,
+        });
+    }
+    out
+}
+
+fn trailer_chip_passes_quality(
+    kind: ChipKind,
+    label: &str,
+    value: &str,
+    sources: &[&str],
+) -> bool {
+    // Echo and sensitivity against the turn always apply.
+    if sources.iter().any(|s| text_quality::is_echo(label, s))
+        || (kind == ChipKind::Chat && sources.iter().any(|s| text_quality::is_echo(value, s)))
+    {
+        return false;
+    }
+    if text_quality::is_third_person_user_narration(label)
+        || text_quality::is_third_person_user_narration(value)
+    {
+        return false;
+    }
+    if text_quality::classify_sensitivity(label) == Sensitivity::PersonalSensitive
+        || text_quality::classify_sensitivity(value) == Sensitivity::PersonalSensitive
+        || sources
+            .iter()
+            .any(|s| text_quality::classify_sensitivity(s) == Sensitivity::PersonalSensitive)
+    {
+        return false;
+    }
+    if text_quality::contains_tier_a(label)
+        || text_quality::contains_tier_a(value)
+        || sources.iter().any(|s| text_quality::contains_tier_a_secret(s))
+    {
+        return false;
+    }
+    if kind == ChipKind::Nav {
+        return true;
+    }
+    // Chat chips must stay actionable next steps (no filler / passive restates).
+    matches!(
+        text_quality::evaluate_with(Surface::QuickChip, value, sources, false),
+        QualityVerdict::Accept { .. }
+    )
 }
 
 fn starts_with_banned_verb(s: &str) -> bool {
@@ -507,6 +577,9 @@ mod tests {
     fn the_rule_stays_short_and_names_real_pages() {
         // About 120 tokens: it rides in every cached prompt.
         assert!(CHIP_TRAILER_RULE.len() < 700, "{}", CHIP_TRAILER_RULE.len());
+        assert!(CHIP_TRAILER_RULE.contains("Never restate the user's message"));
+        assert!(CHIP_TRAILER_RULE.contains("third person"));
+        assert!(CHIP_TRAILER_RULE.contains("concrete next step"));
         let pages = CHIP_TRAILER_RULE
             .split("one of: ")
             .nth(1)
@@ -518,5 +591,54 @@ mod tests {
                 "{page}"
             );
         }
+    }
+
+    #[test]
+    fn parse_for_turn_keeps_novel_action_and_drops_echo_or_sensitive() {
+        let said = "my K2 Plus first layer keeps failing";
+        let reply = "Let's recalibrate the first layer.";
+        let good = parse_chip_trailer_for_turn(
+            "ask|Run K2 Plus first layer calibration|Calibrate K2\n",
+            said,
+            reply,
+        );
+        assert_eq!(good.len(), 1, "{good:?}");
+        assert_eq!(good[0].label, "Calibrate K2");
+
+        let paraphrase = parse_chip_trailer_for_turn(
+            "ask|K2 Plus first layer keeps failing|K2 failing\n",
+            said,
+            reply,
+        );
+        assert!(paraphrase.is_empty(), "{paraphrase:?}");
+
+        let user_only = parse_chip_trailer_for_turn(
+            "ask|K2 Plus first layer keeps failing for user|Echo user\n",
+            said,
+            reply,
+        );
+        assert!(user_only.is_empty(), "{user_only:?}");
+
+        let sensitive = parse_chip_trailer_for_turn(
+            "ask|Follow up after therapy this week|Therapy follow\n",
+            "how was your day",
+            "Fine.",
+        );
+        assert!(sensitive.is_empty(), "{sensitive:?}");
+
+        let secret_value = parse_chip_trailer_for_turn(
+            "ask|Rotate key sk-abcdefghijklmnopqrstuv now|Rotate key\n",
+            "keys expired",
+            "I can help rotate.",
+        );
+        assert!(secret_value.is_empty(), "{secret_value:?}");
+
+        let nav = parse_chip_trailer_for_turn(
+            "open|printlab|Open Print Lab\n",
+            said,
+            reply,
+        );
+        assert_eq!(nav.len(), 1, "{nav:?}");
+        assert_eq!(nav[0].kind, ChipKind::Nav);
     }
 }

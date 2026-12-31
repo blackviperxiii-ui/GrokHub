@@ -329,7 +329,12 @@ impl PeerLink for Direct<'_> {
         crate::app_json::local_sync_caps(&self.peer.dir)
     }
 
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &crate::hub_sync::SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError> {
         if self.fail_after_pulls == Some(self.pulled.len()) {
             return Err(MeshError::Failed("link dropped".into()));
         }
@@ -341,21 +346,42 @@ impl PeerLink for Direct<'_> {
         } else {
             Some(self.from_id.as_str())
         };
-        let page = export_page_for(
-            &self.peer.store,
-            &self.peer.dir,
-            since,
-            &self.peer.id,
-            self.now,
-            max_bytes,
-            for_peer,
-            &self.caps,
-        )?;
+        let exp = if expected.amr.is_some() || expected.items.is_some() {
+            Some(expected)
+        } else {
+            None
+        };
+        let page = if let Some(exp) = exp {
+            export_page_with_expected(
+                &self.peer.store,
+                &self.peer.dir,
+                since,
+                Some(exp),
+                &self.peer.id,
+                self.now,
+                max_bytes,
+                for_peer,
+                &self.caps,
+            )?
+        } else {
+            export_page_for(
+                &self.peer.store,
+                &self.peer.dir,
+                since,
+                &self.peer.id,
+                self.now,
+                max_bytes,
+                for_peer,
+                &self.caps,
+            )?
+        };
         self.pulled.push(page.delta.clone());
         Ok(PulledPage {
-            delta: page.delta,
+            delta: page.delta.clone(),
             next: page.next,
             more: page.more,
+            amr_log_id: page.delta.amr_log_id.clone(),
+            items_log_id: page.delta.items_log_id.clone(),
         })
     }
 
@@ -452,8 +478,8 @@ impl Cursors {
         page_bytes: usize,
     ) -> Result<SyncRun, MeshError> {
         let key = (me.id.clone(), peer.id.clone());
-        let mut cursors = self.0.get(&key).copied().unwrap_or_default();
-        let mut saved = cursors;
+        let mut cursors = self.0.get(&key).cloned().unwrap_or_default();
+        let mut saved = cursors.clone();
         if link.from_id.is_empty() {
             link.from_id = me.id.clone();
         }
@@ -465,7 +491,7 @@ impl Cursors {
             &mut cursors,
             now,
             page_bytes,
-            &mut |c, _| saved = *c,
+            &mut |c, _| saved = c.clone(),
         );
         self.0.insert(key, saved);
         out
@@ -1703,7 +1729,7 @@ fn sync_lazy_blob_sync_now_includes_deferred_without_prior_request() {
 
     // Sync now: include_lazy pulls without request_blob_download.
     let key = (b.id.clone(), a.id.clone());
-    let mut cursors = cur.0.get(&key).copied().unwrap_or_default();
+    let mut cursors = cur.0.get(&key).cloned().unwrap_or_default();
     let mut link = Direct::to(&a, now);
     sync_with_peer_opts(
         &b.replica(),
@@ -1866,6 +1892,7 @@ fn item_gone_at(dir: &std::path::Path, key: &str) -> Option<u64> {
 fn load_item_log(dir: &std::path::Path) -> ItemLog {
     let stored = crate::mesh_item_log::read_item_log(dir).unwrap();
     ItemLog {
+        log_id: stored.log_id,
         cursor: stored.cursor,
         items: stored
             .items
@@ -1896,6 +1923,7 @@ fn load_item_log(dir: &std::path::Path) -> ItemLog {
 
 fn save_item_log(dir: &std::path::Path, log: &ItemLog) {
     let converted = crate::mesh_item_log::ItemLog {
+        log_id: log.log_id.clone(),
         cursor: log.cursor,
         items: log
             .items
@@ -2106,8 +2134,8 @@ fn sync_personal_locations_late_opt_in_delivers_with_preserved_cursors() {
         b.app_json().get("personalLocations").is_none(),
         "locations withheld while B has not opted in"
     );
-    let pushed_before = cur.0.get(&(a.id.clone(), b.id.clone())).copied();
-    let pulled_before = cur.0.get(&(b.id.clone(), a.id.clone())).copied();
+    let pushed_before = cur.0.get(&(a.id.clone(), b.id.clone())).cloned();
+    let pulled_before = cur.0.get(&(b.id.clone(), a.id.clone())).cloned();
     assert!(pushed_before.is_some() || pulled_before.is_some());
     // Opt in on B without resetting cursors — previously withheld locations
     // must still arrive.
@@ -2533,7 +2561,7 @@ fn sync_expired_cursor_multipage_preserves_live_items_across_pages() {
 
     // Force an expired pull with a tiny budget so the snapshot spans pages.
     let key = (b.id.clone(), a.id.clone());
-    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    let mut stale = cur.0.get(&key).cloned().unwrap_or_default();
     stale.pulled.items = 1;
     cur.0.insert(key.clone(), stale);
     let mut link = Direct::to(&a, later);
@@ -2611,7 +2639,7 @@ fn sync_expired_cursor_keeps_sync_disabled_chat_on_receiver() {
     save_item_log(&a.dir, &log);
 
     let key = (b.id.clone(), a.id.clone());
-    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    let mut stale = cur.0.get(&key).cloned().unwrap_or_default();
     stale.pulled.items = 1;
     cur.0.insert(key, stale);
     cur.sync(&b, &a, later);
@@ -2671,7 +2699,7 @@ fn sync_expired_cursor_keeps_flag_past_gc_watermark() {
     assert!(watermark > 0, "GC must raise the items watermark");
 
     let key = (b.id.clone(), a.id.clone());
-    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    let mut stale = cur.0.get(&key).cloned().unwrap_or_default();
     stale.pulled.items = 1;
     cur.0.insert(key.clone(), stale);
     let mut link = Direct::to(&a, later);
@@ -2719,7 +2747,7 @@ fn sync_expired_cursor_interrupted_resume_archives_no_live_skills() {
     let later = force_gc_skill(&a, &b.id, "doomed", now);
 
     let key = (b.id.clone(), a.id.clone());
-    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    let mut stale = cur.0.get(&key).cloned().unwrap_or_default();
     stale.pulled.items = 1;
     cur.0.insert(key.clone(), stale);
 
@@ -3139,7 +3167,7 @@ fn sync_vector_concurrent_edits_create_shared_conflict() {
     let ba = cur
         .0
         .get(&(b.id.clone(), a.id.clone()))
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let page_a = export_page_for(
         &a.store,
@@ -3350,7 +3378,7 @@ fn sync_conflict_concurrent_resolutions_converge() {
     let ba = cur
         .0
         .get(&(b.id.clone(), a.id.clone()))
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let pa = export_page_for(
         &a.store,

@@ -63,7 +63,7 @@ pub(crate) fn log_holdout(mem: &mut ChipMemory, surface: &str, client: ChipClien
 /// up: that client's newest row there, shown or held back, notes when. Only
 /// the first step after a row counts.
 pub fn log_chip_next_action(mem: &mut ChipMemory, surface: &str, client: ChipClient, now: u64) {
-    let ignored_shown = if let Some(e) = mem
+    let ignored = if let Some(e) = mem
         .events
         .iter_mut()
         .rev()
@@ -74,15 +74,31 @@ pub fn log_chip_next_action(mem: &mut ChipMemory, surface: &str, client: ChipCli
         e.next_at = Some(now);
         if !e.holdout && !e.shown.is_empty() && e.outcome.is_none() && !e.set_aside && !e.ignored {
             e.ignored = true;
-            Some(e.shown.clone())
+            Some((e.at, e.shown.clone()))
         } else {
             None
         }
     } else {
         None
     };
-    if let Some(shown) = ignored_shown {
+    if let Some((event_at, shown)) = ignored {
         crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
+        if crate::learn::events::started() {
+            let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+            for s in &shown {
+                let subj = crate::learn::events::hash_subject("chip", &s.key);
+                let did = format!("chip:{surface}:{event_at}:{subj}");
+                crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+                    decision_id: did,
+                    settled_at_ms: Some(now),
+                    outcome: Some(0.0),
+                    outcome_kind: crate::learn::events::OutcomeKind::Implicit,
+                    component: crate::learn::events::AttributionComponent::Chips,
+                    supersedes: false,
+                    recording_gen: rec_gen,
+                });
+            }
+        }
         let keys = shown.iter().map(|s| s.key.as_str());
         crate::learn::hub::note_all(crate::learn::sources::chips_passed_over(surface, keys, now));
     }

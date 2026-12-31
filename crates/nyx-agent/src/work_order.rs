@@ -26,6 +26,13 @@ pub struct WorkOrder {
     pub steps: Vec<String>,
     #[serde(default)]
     pub constraints: Vec<String>,
+    /// Concrete invariants the executor must preserve (one WorkOrder per task).
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Primary verify command the local executor runs after edits.
+    /// When empty, the first `acceptance` command check is used.
+    #[serde(default)]
+    pub verify: String,
     pub target: Target,
     pub acceptance: Vec<Check>,
     pub report: Report,
@@ -63,6 +70,9 @@ pub struct Target {
     pub writes: Vec<String>,
     #[serde(default)]
     pub reads: Vec<String>,
+    /// Relevant symbols (functions, types) the planner named for the executor.
+    #[serde(default)]
+    pub symbols: Vec<String>,
 }
 
 /// One done-when check. Each kind is a workflow [`Gate`] under the order's
@@ -206,9 +216,11 @@ pub fn schema() -> Value {
             },
             "steps": list,
             "constraints": list,
+            "invariants": list,
+            "verify": {"type": "string"},
             "target": {
                 "type": "object",
-                "properties": {"writes": list, "reads": list},
+                "properties": {"writes": list, "reads": list, "symbols": list},
                 "additionalProperties": false
             },
             "acceptance": {
@@ -312,6 +324,30 @@ fn bullets(out: &mut Vec<String>, head: &str, items: &[String]) {
 }
 
 impl WorkOrder {
+    /// The verify command for the local executor: explicit `verify`, else the
+    /// first acceptance command check.
+    pub fn verify_command(&self) -> Option<&str> {
+        let explicit = self.verify.trim();
+        if !explicit.is_empty() {
+            return Some(explicit);
+        }
+        self.acceptance.iter().find_map(|check| match check {
+            Check::Command { run, .. } if !run.trim().is_empty() => Some(run.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Target file paths the planner named (writes first, then reads).
+    pub fn target_files(&self) -> Vec<&str> {
+        self.target
+            .writes
+            .iter()
+            .chain(self.target.reads.iter())
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    }
+
     /// The helper's whole task text.
     pub fn render(&self) -> String {
         let mut out = Vec::new();
@@ -341,8 +377,13 @@ impl WorkOrder {
             );
         }
         bullets(&mut out, "Constraints", &self.constraints);
+        bullets(&mut out, "Invariants", &self.invariants);
         bullets(&mut out, "You may change", &self.target.writes);
         bullets(&mut out, "Read only", &self.target.reads);
+        bullets(&mut out, "Symbols", &self.target.symbols);
+        if !self.verify.trim().is_empty() {
+            out.push(format!("Verify with: `{}`", self.verify.trim()));
+        }
         out.push("Done when every check passes:".into());
         out.extend(
             self.acceptance

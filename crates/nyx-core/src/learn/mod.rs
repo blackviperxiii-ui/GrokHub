@@ -25,16 +25,21 @@
 
 pub mod backup;
 pub mod belief;
+pub mod calibration;
 pub mod context_log;
 pub mod decide;
+pub mod events;
 pub mod experiment;
 pub mod habit;
 pub mod head_start;
 pub mod hub;
+pub mod invariants;
 pub mod ladder;
 pub mod now;
+pub mod playbook_log;
 pub mod review;
 pub mod score;
+pub mod sequence;
 pub mod setup;
 pub mod signal;
 pub mod sources;
@@ -164,12 +169,37 @@ impl Engine {
 
     /// The user's Forget everything: the beliefs, the waiting signals and
     /// the files. Signals from `now_ms` or before never count again.
+    ///
+    /// Also clears the unified local event log (and the legacy context-change
+    /// log) so situational history does not survive Forget after the
+    /// learning-foundation migration.
     pub fn forget_all(&mut self, now_ms: u64) -> Result<(), String> {
         self.beliefs = Beliefs::default();
         self.beliefs.forget_before(now_ms);
         self.stream = Stream::default();
         self.unsaved.clear();
         store::forget_all(&self.config_dir, now_ms)?;
+        if events::owns(&self.config_dir) {
+            events::forget()?;
+        } else {
+            events::forget_in(&self.config_dir)?;
+        }
+        context_log::forget_all(&self.config_dir)?;
+        decide::with_state(&self.config_dir, decide::State::forget_learned);
+        Ok(())
+    }
+
+    /// Unified Forget: clear learned beliefs, signals, and decision history
+    /// while preserving user-pinned (`Standing::Pinned`) and `Standing::Wrong`
+    /// beliefs and decision dials/goals.
+    pub fn forget_learned_keep_pins(&mut self, now_ms: u64) -> Result<(), String> {
+        self.beliefs.forget_learned_keep_pins(now_ms);
+        self.stream = Stream::default();
+        self.unsaved.clear();
+        store::forget_all(&self.config_dir, now_ms)?;
+        if !self.beliefs.is_empty() {
+            store::save_beliefs(&self.config_dir, &self.beliefs)?;
+        }
         context_log::forget_all(&self.config_dir)?;
         crate::chip_store::forget_chip_learning(&self.config_dir)?;
         decide::with_state(&self.config_dir, decide::State::forget_learned);

@@ -4479,7 +4479,7 @@ export interface FleetLink {
   usingHostGpu?: boolean;
   lastSyncAt?: number | null;
   lastSyncError?: string | null;
-  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "error";
+  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "recovering" | "error";
   quarantinedSkills?: string[];
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
@@ -4489,6 +4489,23 @@ export interface FleetLink {
   pendingOutbound?: number;
   pendingBlobs?: number;
   currentPhase?: string | null;
+}
+
+export type SyncRecoveryPhase = "healthy" | "recovering" | "resyncing" | "pausedError";
+
+export interface RepairedStoreRecord {
+  storeName: string;
+  quarantinedName: string;
+  detectedAtMs: number;
+  phase: SyncRecoveryPhase;
+  detail?: string;
+}
+
+export interface SyncRecoveryStatus {
+  phase: SyncRecoveryPhase;
+  records: RepairedStoreRecord[];
+  rebuildFailures: number;
+  outboundPaused: boolean;
 }
 
 /** Categories a peer's applied sync touched (no content). */
@@ -4510,10 +4527,15 @@ export function onSyncApplied(handler: (applied: SyncApplied) => void): Promise<
 export interface FleetServiceView {
   serviceInstalled: boolean;
   closeToTray: boolean;
+  snapshotCleanupError?: string | null;
 }
 
 export function getFleetLinks(): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("get_fleet_links");
+}
+
+export function getSyncRecoveryStatus(): Promise<SyncRecoveryStatus> {
+  return invoke<SyncRecoveryStatus>("get_sync_recovery_status");
 }
 
 export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
@@ -4562,6 +4584,10 @@ export function getFleetService(): Promise<FleetServiceView> {
 
 export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export function retrySnapshotCleanup(): Promise<FleetServiceView> {
+  return invoke<FleetServiceView>("retry_snapshot_cleanup");
 }
 
 export function getSyncPersonalLocations(): Promise<boolean> {
@@ -5181,6 +5207,33 @@ export function learnedSay(line: LearnedLine): Promise<string> {
   return invoke<string>("learned_say", { line });
 }
 
+export function forgetLearnedPatterns(): Promise<LearnedView> {
+  return invoke<LearnedView>("forget_learned_patterns");
+}
+
+/** Local playbook mismatch review (developer diagnostic; no prompt text). */
+export interface PlaybookMismatchRow {
+  playbookName: string;
+  playbookIdHash: string;
+  intent: string;
+  injected: number;
+  completed: number;
+  abandonedOrCorrected: number;
+  mismatchRate: number;
+}
+
+export interface PlaybookMismatchSummary {
+  rows: PlaybookMismatchRow[];
+  total: number;
+  hasMore: boolean;
+}
+
+export function playbookMismatchSummary(limit?: number): Promise<PlaybookMismatchSummary> {
+  return invoke<PlaybookMismatchSummary>("playbook_mismatch_summary", {
+    limit: limit ?? null,
+  });
+}
+
 /** Settings → Pulse → Interests (src-tauri/src/interests.rs). */
 export interface InterestTopic {
   topic: string;
@@ -5260,24 +5313,6 @@ export function rememberGrant(command: string): Promise<PermissionPage> {
 
 export function forgetGrant(command: string): Promise<PermissionPage> {
   return invoke<PermissionPage>("forget_grant", { command });
-}
-
-/** Settings → Permissions → Paired computers (src-tauri/src/hub_send.rs). */
-export interface HubSendGrant {
-  everyTime: boolean;
-  status: string;
-}
-
-export function getHubSendGrant(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("get_hub_send_grant");
-}
-
-export function allowHubSendEveryTime(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("allow_hub_send_every_time");
-}
-
-export function askHubSendEachTime(): Promise<HubSendGrant> {
-  return invoke<HubSendGrant>("ask_hub_send_each_time");
 }
 
 /** Connectors → GitHub (src-tauri/src/github.rs). Never holds the token. */
@@ -7726,4 +7761,9 @@ export interface RemoteAlert {
 /** Private local/Tailscale alert stream for Needs-you prompts and finished runs. */
 export function onRemoteAlert(handler: (alert: RemoteAlert) => void): Promise<UnlistenFn> {
   return subscribe<RemoteAlert>("remote://alert", handler);
+}
+
+/** Fired when `SOUL.md` or `USER.md` changes via encrypted mesh sync. */
+export function onMemoryDocsChanged(handler: () => void): Promise<UnlistenFn> {
+  return subscribe<unknown>("memory-docs-changed", () => handler());
 }

@@ -287,7 +287,7 @@ pub struct Session {
     last_review_undo: Option<ReviewUndoSnapshot>,
     /// Staged AI review proposals awaiting per-change user decisions.
     staged_review: Option<StagedReview>,
-    /// The slicer engine and version chosen in Settings (defaults to pinned OrcaSlicer).
+    /// The slicer engine and version chosen in Settings (defaults to pinned Creality Print).
     engine_target: Option<EngineTarget>,
     measured: Option<(MeasureKey, Result<ModelAnalysis, String>)>,
     /// Whether the page has picked a printer yet.
@@ -469,10 +469,10 @@ impl Session {
         Ok(profiles)
     }
 
-    /// Active engine and version target (defaults to pinned OrcaSlicer).
+    /// Active engine and version target (defaults to pinned Creality Print).
     pub fn target(&self) -> EngineTarget {
         self.engine_target
-            .unwrap_or_else(|| EngineTarget::pinned(EngineId::OrcaSlicer))
+            .unwrap_or_else(|| EngineTarget::pinned(EngineId::CrealityPrint))
     }
 
     /// Pin this session to a specific engine and version target.

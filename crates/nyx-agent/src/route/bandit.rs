@@ -175,10 +175,17 @@ pub struct Stats {
     pub n: f64,
     pub sum: f64,
     pub sumsq: f64,
+    /// Last update time (unix ms). Legacy rows deserialize as 0 and are
+    /// stamped on first touch after load.
+    #[serde(default)]
+    pub updated_ms: u64,
 }
 
 impl Stats {
-    pub fn add(&mut self, r: f64) {
+    /// Lazy 14-day half-life decay toward the prior, then add `r`.
+    /// Never increases evidence if `now_ms` moves backward.
+    pub fn add_at(&mut self, r: f64, now_ms: u64) {
+        self.decay_to(now_ms);
         self.n += 1.0;
         self.sum += r;
         self.sumsq += r * r;
@@ -188,6 +195,32 @@ impl Stats {
             self.sum *= k;
             self.sumsq *= k;
         }
+        if now_ms >= self.updated_ms {
+            self.updated_ms = now_ms;
+        }
+    }
+
+    pub fn add(&mut self, r: f64) {
+        self.add_at(r, nyx_core::now_ms());
+    }
+
+    /// Decay accumulated evidence toward zero (the prior is re-applied in
+    /// [`posterior`]) using the routing half-life.
+    pub fn decay_to(&mut self, now_ms: u64) {
+        if self.updated_ms == 0 {
+            self.updated_ms = now_ms;
+            return;
+        }
+        if now_ms <= self.updated_ms {
+            return;
+        }
+        let elapsed = now_ms - self.updated_ms;
+        let hl = nyx_core::learn::sequence::ROUTING_HALF_LIFE_MS;
+        let k = nyx_core::learn::sequence::decay_weight(1.0, elapsed, hl);
+        self.n *= k;
+        self.sum *= k;
+        self.sumsq *= k;
+        self.updated_ms = now_ms;
     }
 
     pub fn mean(&self) -> Option<f64> {
@@ -224,9 +257,17 @@ pub struct State {
 impl State {
     /// One settled turn of `arm` in `ctx` earned `r`.
     pub fn learn(&mut self, ctx: &str, arm: &str, r: f64) {
+        self.learn_at(ctx, arm, r, nyx_core::now_ms());
+    }
+
+    /// [`learn`] with an explicit clock (tests / migration).
+    pub fn learn_at(&mut self, ctx: &str, arm: &str, r: f64, now_ms: u64) {
         let c = self.contexts.entry(ctx.to_string()).or_default();
         c.settled = c.settled.saturating_add(1);
-        c.arms.entry(arm.to_string()).or_default().add(r);
+        c.arms
+            .entry(arm.to_string())
+            .or_default()
+            .add_at(r, now_ms);
     }
 }
 
@@ -456,6 +497,19 @@ pub struct Ope {
     pub ips: f64,
     /// Doubly robust score.
     pub dr: f64,
+    /// Self-normalized IPS (SNIPS).
+    pub snips: f64,
+    /// Effective sample size of importance weights.
+    pub ess: f64,
+    /// Rows whose propensity was clipped to [`P_FLOOR`].
+    pub clipped: u32,
+}
+
+/// Typed OPE result that never presents NaN/Infinity as a score.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpeResult {
+    Ok(Ope),
+    InsufficientData { reason: &'static str },
 }
 
 /// r̂(context, arm): the mean reward logged for the pair, else for the arm,
@@ -501,10 +555,17 @@ impl<'a> RewardModel<'a> {
     }
 }
 
-/// Score shadow candidate `cand` offline: inverse propensity (IPS) and doubly
-/// robust (DR) estimates of its mean reward, next to what the live policy
-/// earned on the same turns. Holdout lines are left out.
+/// Score shadow candidate `cand` offline: IPS, SNIPS, DR, and ESS, next to
+/// what the live policy earned on the same turns. Holdout lines are left out.
 pub fn ope(lines: &[Line], cand: &str) -> Ope {
+    match ope_checked(lines, cand) {
+        OpeResult::Ok(o) => o,
+        OpeResult::InsufficientData { .. } => Ope::default(),
+    }
+}
+
+/// [`ope`] that returns a typed insufficient-data state instead of zeros.
+pub fn ope_checked(lines: &[Line], cand: &str) -> OpeResult {
     let pool: Vec<&Line> = lines.iter().filter(|l| !l.hold).collect();
     let model = RewardModel::fit(&pool);
     let mine: Vec<(&Line, &str)> = pool
@@ -512,25 +573,108 @@ pub fn ope(lines: &[Line], cand: &str) -> Ope {
         .filter_map(|l| l.shadow.get(cand).map(|c| (*l, c.as_str())))
         .collect();
     if mine.is_empty() {
-        return Ope::default();
+        return OpeResult::InsufficientData {
+            reason: "empty_input",
+        };
     }
     let n = mine.len() as f64;
     let mut out = Ope {
         n: mine.len() as u32,
         ..Ope::default()
     };
+    let mut weights = Vec::with_capacity(mine.len());
+    let mut rewards = Vec::with_capacity(mine.len());
     for (l, c) in &mine {
+        let clipped = l.p > 0.0 && l.p < P_FLOOR;
+        if clipped {
+            out.clipped += 1;
+        }
         let w = if l.arm == *c {
             out.matched += 1;
             1.0 / l.p.max(P_FLOOR)
         } else {
             0.0
         };
+        weights.push(w);
+        rewards.push(l.r);
         out.live += l.r / n;
         out.ips += w * l.r / n;
         out.dr += (model.at(&l.ctx, c) + w * (l.r - model.at(&l.ctx, &l.arm))) / n;
     }
-    out
+    match nyx_core::chip_ope::snips(&weights, &rewards) {
+        Some(s) if s.is_finite() => out.snips = s,
+        _ => {
+            return OpeResult::InsufficientData {
+                reason: "zero_total_weight",
+            };
+        }
+    }
+    match nyx_core::chip_ope::ess(&weights) {
+        Some(e) if e.is_finite() => out.ess = e,
+        _ => {
+            return OpeResult::InsufficientData {
+                reason: "zero_ess",
+            };
+        }
+    }
+    if !out.ips.is_finite() || !out.dr.is_finite() || !out.live.is_finite() {
+        return OpeResult::InsufficientData {
+            reason: "non_finite",
+        };
+    }
+    OpeResult::Ok(out)
+}
+
+/// Paired bootstrap 95% CIs for champion vs challenger SNIPS/DR lifts.
+/// Resamples the same row indexes for both policies.
+pub fn ope_bootstrap_lift(
+    lines: &[Line],
+    champion: &str,
+    challenger: &str,
+    draws: usize,
+    seed: u64,
+) -> OpeResult {
+    let pool: Vec<&Line> = lines.iter().filter(|l| !l.hold).collect();
+    if pool.is_empty() {
+        return OpeResult::InsufficientData {
+            reason: "empty_input",
+        };
+    }
+    let mut rng = nyx_core::chip_ope::BootstrapRng::new(seed);
+    let mut snips_lift = Vec::with_capacity(draws);
+    let mut dr_lift = Vec::with_capacity(draws);
+    for _ in 0..draws.max(1) {
+        let mut sample = Vec::with_capacity(pool.len());
+        for _ in 0..pool.len() {
+            sample.push(pool[rng.below(pool.len())].clone());
+        }
+        let a = ope(&sample, champion);
+        let b = ope(&sample, challenger);
+        if a.n == 0 || b.n == 0 {
+            continue;
+        }
+        snips_lift.push(b.snips - a.snips);
+        dr_lift.push(b.dr - a.dr);
+    }
+    if snips_lift.is_empty() || dr_lift.is_empty() {
+        return OpeResult::InsufficientData {
+            reason: "zero_total_weight",
+        };
+    }
+    let snips_ci = nyx_core::chip_ope::percentile_ci(&mut snips_lift, 0.025, 0.975);
+    let dr_ci = nyx_core::chip_ope::percentile_ci(&mut dr_lift, 0.025, 0.975);
+    let (Some((s_lo, _)), Some((d_lo, _))) = (snips_ci, dr_ci) else {
+        return OpeResult::InsufficientData {
+            reason: "non_finite",
+        };
+    };
+    // Encode lower bounds in snips/dr fields for callers that only need the gate.
+    OpeResult::Ok(Ope {
+        n: pool.len() as u32,
+        snips: s_lo,
+        dr: d_lo,
+        ..Ope::default()
+    })
 }
 
 /// The R1 guard on the same rewards: per lane, the live turns against the
@@ -925,6 +1069,22 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
         return;
     };
     let Some(line) = settle(&prev, redo, now_ms) else {
+        if nyx_core::learn::events::started() {
+            let did = format!(
+                "bandit:{}:{}",
+                nyx_core::learn::events::hash_subject("ep", key),
+                prev.turn
+            );
+            nyx_core::learn::events::settle_decision(nyx_core::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: None,
+                outcome: None,
+                outcome_kind: nyx_core::learn::events::OutcomeKind::Censored,
+                component: nyx_core::learn::events::AttributionComponent::Router,
+                supersedes: false,
+                recording_gen: prev.generation,
+            });
+        }
         return;
     };
     // Take the log lock before the recording boundary. A queued event must
@@ -933,11 +1093,36 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
     let _log = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = nyx_core::learn::hub::record_if_current(prev.generation, || {
         let _ = append_line(&log_path(config_dir), &line);
+        if nyx_core::learn::events::started() {
+            let did = format!(
+                "bandit:{}:{}",
+                nyx_core::learn::events::hash_subject("ep", key),
+                prev.turn
+            );
+            let okind = if prev.copied {
+                nyx_core::learn::events::OutcomeKind::Explicit
+            } else {
+                nyx_core::learn::events::OutcomeKind::Implicit
+            };
+            nyx_core::learn::events::settle_decision(nyx_core::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: Some(now_ms),
+                outcome: Some(line.q),
+                outcome_kind: okind,
+                component: nyx_core::learn::events::AttributionComponent::Router,
+                supersedes: false,
+                recording_gen: prev.generation,
+            });
+        }
         if !line.hold {
             with_state(config_dir, |s| {
-                s.learn(&line.ctx, &line.arm, line.r);
+                // Use the settle clock so synthetic test times and production
+                // event times decay consistently (never wall-clock drift mid-batch).
+                s.learn_at(&line.ctx, &line.arm, line.r, now_ms);
                 save_state(config_dir, s);
             });
+            let ok = line.q >= Q_MOVED_ON;
+            super::sequence::note_settled(key, &line.ctx, ok, false, redo, false, 1, now_ms);
         }
     });
 }
@@ -1046,8 +1231,126 @@ pub fn steer(
     wait.p = c.p;
     wait.explore = c.explore;
     wait.est_cost = arm.cost_usd;
+    if nyx_core::learn::events::started() {
+        let ep_hash = nyx_core::learn::events::hash_subject("ep", s.key);
+        let did = format!("bandit:{ep_hash}:{}", s.turn);
+        let chosen_hash = nyx_core::learn::events::hash_subject("arm", &wait.arm);
+        let cands: Vec<String> = turn
+            .arms
+            .iter()
+            .map(|a| nyx_core::learn::events::hash_subject("arm", &a.id()))
+            .collect();
+        let ctx_hash = nyx_core::learn::hub::context().context_hash();
+        let prop = (c.p.is_finite() && c.p > 0.0 && c.p < 1.0).then_some(c.p);
+        let rec = nyx_core::learn::events::DecisionRecord::new(
+            did.clone(),
+            now_ms,
+            "route_bandit",
+            STATE_SCHEMA,
+            chosen_hash.clone(),
+            cands,
+            prop,
+            c.explore,
+            ctx_hash,
+            nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+            format!(
+                r#"{{"ctx":"{}"}}"#,
+                nyx_core::learn::events::hash_subject("rctx", &s.ctx)
+            ),
+            vec![nyx_core::learn::events::ShadowPick {
+                learner: "route_bandit".into(),
+                action: chosen_hash,
+                p: if c.p.is_finite() {
+                    c.p.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            }],
+            nyx_core::learn::events::EligibilityFlags {
+                guard: s.guard.is_some(),
+                holdout: s.hold,
+                privacy_stage: 0,
+            },
+            generation,
+            true,
+            None,
+        );
+        nyx_core::learn::events::record_decision(rec);
+        nyx_core::learn::events::put_pending_decision(nyx_core::learn::events::PendingDecision {
+            decision_id: did.clone(),
+            learner: "route_bandit".into(),
+            scope_key: ep_hash,
+            created_at_ms: now_ms,
+            expires_at_ms: None,
+            shown_or_delivered: true,
+            recording_gen: generation,
+            payload_json: format!(r#"{{"turn":{}}}"#, s.turn),
+        });
+        // Sequence-aware shadow candidate: never changes the live route while
+        // SEQUENCE_RAMP_LIVE is false. Uses a precomputed in-memory snapshot.
+        let snap = super::sequence::snapshot(s.key, &s.ctx, now_ms);
+        let eligible: Vec<usize> = (0..turn.arms.len())
+            .filter(|&i| {
+                stats_ok(&ctx, &turn, i) && (turn.guard.is_none() || turn.up(i) || i == turn.base)
+            })
+            .collect();
+        let means: Vec<f64> = turn
+            .arms
+            .iter()
+            .map(|a| {
+                let st = ctx.arms.get(&a.id()).copied().unwrap_or_default();
+                posterior(st, prior(a, &turn.arms[turn.base])).0
+            })
+            .collect();
+        if let Some((shadow_i, shadow_p)) = super::sequence::shadow_arm(
+            &eligible,
+            &means,
+            &snap,
+            &super::sequence::default_theta(),
+            ctx.settled,
+            true,
+        ) {
+            let shadow_arm_id = turn.arms[shadow_i].id();
+            wait.shadow
+                .insert(super::sequence::LEARNER.into(), shadow_arm_id.clone());
+            super::sequence::log_shadow_prediction(
+                &wait.arm,
+                &shadow_arm_id,
+                shadow_p,
+                &snap,
+                &format!("seq:{did}"),
+                now_ms,
+            );
+        }
+    }
     put(s.key, wait);
     route
+}
+
+fn stats_ok(ctx: &Ctx, turn: &Turn, i: usize) -> bool {
+    i == turn.base
+        || ctx
+            .arms
+            .get(&turn.arms[i].id())
+            .is_some_and(|s| s.n >= MIN_EVIDENCE as f64)
+}
+
+/// Clear all bandit learned state, logs, and in-memory caches.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    if let Ok(mut map) = PENDING.lock() {
+        map.clear();
+    }
+    if let Ok(mut st) = STATE.lock() {
+        *st = None;
+    }
+    for path in [state_path(config_dir), log_path(config_dir)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn evict_oldest_if_full(map: &mut BTreeMap<String, Pending>, key: &str) {

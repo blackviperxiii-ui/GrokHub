@@ -17,7 +17,9 @@ use nyx_core::fleet_reconnect::{
 use nyx_core::fleet_sync_crypto::{SyncChunkAad, SyncEnvelope, SyncRootKey};
 use nyx_core::hub_sync::{BlobChunk, AMR_DELTA_CHUNK_ID};
 use nyx_core::mesh_chat::{blob_chunk_id, open_sealed_blob_chunk, seal_blob_chunk};
-use nyx_core::mesh_sync::{MeshError, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage};
+use nyx_core::mesh_sync::{
+    MeshError, PeerCapabilities, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage,
+};
 use nyx_core::state::Peer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -150,6 +152,9 @@ pub struct HttpPeerLink<'a> {
     /// Caps the peer advertised on the last pull. Push withholds opt-in data
     /// until the peer has named them.
     pub peer_caps: std::sync::Mutex<nyx_core::hub_sync::SyncCaps>,
+    /// Capability tokens (e.g. memory_docs) advertised by the peer.
+    pub peer_capabilities: nyx_core::mesh_sync::PeerCapabilities,
+
 }
 
 fn read_capped(resp: nyx_core::http::Response) -> Result<(u16, Option<String>, String), String> {
@@ -175,6 +180,18 @@ fn refusal(status: u16, raw: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| format!("The other computer answered {status}."))
+}
+
+fn parse_capabilities(body: &Value) -> PeerCapabilities {
+    let Some(arr) = body.get("capabilities").and_then(Value::as_array) else {
+        return PeerCapabilities::default();
+    };
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    PeerCapabilities::from_list(&list)
 }
 
 impl HttpPeerLink<'_> {
@@ -252,6 +269,19 @@ impl HttpPeerLink<'_> {
     }
 }
 
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl PeerLink for HttpPeerLink<'_> {
     fn peer_id(&self) -> &str {
         self.hub_id
@@ -264,7 +294,16 @@ impl PeerLink for HttpPeerLink<'_> {
             .clone()
     }
 
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+    fn peer_capabilities(&self) -> nyx_core::mesh_sync::PeerCapabilities {
+        self.peer_capabilities
+    }
+
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &nyx_core::hub_sync::SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError> {
         let caps = self
             .store
             .root()
@@ -279,24 +318,53 @@ impl PeerLink for HttpPeerLink<'_> {
             .attachment_max_bytes
             .map(|b| format!("&attachmentMaxBytes={b}"))
             .unwrap_or_default();
-        let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}{attach_q}",
+        let mut url = format!(
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&chatState={}&personalLocations={}{attach_q}&syncProto=2",
             self.base_url,
             since.amr,
             since.items,
             u8::from(caps.chat_state),
             u8::from(caps.personal_locations)
         );
+        if let Some(ref id) = expected.amr
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&amrLogId={}", url_encode_query(id)));
+        }
+        if let Some(ref id) = expected.items
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&itemsLogId={}", url_encode_query(id)));
+        }
+        {
+            let caps_csv = nyx_core::mesh_sync::PeerCapabilities::local().to_csv();
+            if !caps_csv.is_empty() {
+                url.push_str(&format!("&caps={}", url_encode_query(&caps_csv)));
+            }
+        }
+
         let resp = self
             .request(self.agent.get(&url))
             .call()
             .map_err(|e| self.unreachable(&e))?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 409 {
+            if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                && let Some(reset_val) = body.get("resetRequired")
+                && let Ok(reset) =
+                    serde_json::from_value::<nyx_core::hub_sync::ResetRequired>(reset_val.clone())
+            {
+                return Err(MeshError::ResetRequired(reset));
+            }
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
         let body: Value = serde_json::from_str(&raw)
             .map_err(|_| MeshError::Failed("Malformed sync reply from peer.".into()))?;
+        let caps = parse_capabilities(&body);
+        self.peer_capabilities.memory_docs |= caps.memory_docs;
         let min_epoch = self.min_epoch.max(1);
         let claimed = body["syncEpoch"].as_u64();
         if let Some(epoch) = claimed
@@ -323,6 +391,18 @@ impl PeerLink for HttpPeerLink<'_> {
         if let Some(caps) = delta.caps.clone() {
             *self.peer_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
         }
+        let amr_log_id = body
+            .get("amrLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.amr_log_id.clone());
+        let items_log_id = body
+            .get("itemsLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.items_log_id.clone());
         // An older hub names no items cursor and sends every item each time.
         let next = SyncCursor {
             amr: body["nextCursor"].as_u64().unwrap_or(since.amr),
@@ -332,6 +412,8 @@ impl PeerLink for HttpPeerLink<'_> {
             delta,
             next,
             more: body["more"].as_bool().unwrap_or(false),
+            amr_log_id,
+            items_log_id,
         })
     }
 
@@ -356,8 +438,13 @@ impl PeerLink for HttpPeerLink<'_> {
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
-        let missing_blobs = serde_json::from_str::<Value>(&raw)
-            .ok()
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        if let Some(ref v) = parsed {
+            let caps = parse_capabilities(v);
+            self.peer_capabilities.memory_docs |= caps.memory_docs;
+        }
+        let missing_blobs = parsed
+            .as_ref()
             .and_then(|v| {
                 v.get("missingBlobs").and_then(Value::as_array).map(|arr| {
                     arr.iter()

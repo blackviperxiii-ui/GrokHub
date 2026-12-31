@@ -92,6 +92,9 @@ impl ItemMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemLog {
+    /// Persistent random UUID identifying this log generation (Sync 01).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log_id: String,
     pub cursor: u64,
     pub items: BTreeMap<String, ItemMeta>,
     #[serde(default)]
@@ -191,6 +194,9 @@ fn write_all_tx(conn: &mut rusqlite::Connection, log: &ItemLog) -> Result<(), St
     tx.execute_batch("DELETE FROM items; DELETE FROM chat_resume; DELETE FROM category_resume;")
         .map_err(|e| e.to_string())?;
     meta_set(&tx, "cursor", &log.cursor.to_string())?;
+    if !log.log_id.trim().is_empty() {
+        meta_set(&tx, "log_id", &log.log_id)?;
+    }
     meta_set(
         &tx,
         "applied_sync_resume_generation",
@@ -299,7 +305,9 @@ fn read_from_db(conn: &rusqlite::Connection) -> Result<ItemLog, String> {
             applied_category_resume_generations.insert(category, generation);
         }
     }
+    let log_id = meta_get(conn, "log_id")?.unwrap_or_default();
     Ok(ItemLog {
+        log_id,
         cursor,
         items,
         applied_sync_resume_generation,
@@ -340,8 +348,21 @@ pub fn ensure_migrated(config_dir: &Path) -> Result<bool, String> {
 pub fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
     let _ = ensure_migrated(config_dir)?;
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_db(config_dir)?;
-    read_from_db(&conn)
+    let mut conn = open_db(config_dir)?;
+    let mut log = read_from_db(&conn)?;
+    if log.log_id.trim().is_empty() {
+        log.log_id = crate::sync_recovery::new_uuid_v4();
+        write_all_tx(&mut conn, &log)?;
+    }
+    Ok(log)
+}
+
+/// Mint a fresh item-log generation UUID (forces peers into a snapshot reset).
+pub fn rotate_item_log_id(config_dir: &Path) -> Result<String, String> {
+    let mut log = read_item_log(config_dir)?;
+    log.log_id = crate::sync_recovery::new_uuid_v4();
+    write_item_log(config_dir, &log)?;
+    Ok(log.log_id)
 }
 
 /// Persist the item log transactionally.

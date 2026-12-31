@@ -96,10 +96,15 @@ pub fn start(config_dir: &Path) {
     if !first {
         return;
     }
-    // Context-change log: baseline the live picture, then only diffs.
-    // Async and off the Chat / routing / printing paths.
-    super::context_log::start(config_dir);
-    super::context_log::observe(context());
+    // Complete any interrupted unified Forget reset before admitting new learning.
+    let _ = resume_pending_reset(config_dir, crate::now_ms());
+    // Unified local event log adopts legacy context_changes.sqlite once.
+    super::events::start(config_dir);
+    super::events::observe_context(context());
+    if !super::events::started() {
+        super::context_log::start(config_dir);
+        super::context_log::observe(context());
+    }
     // The thread lives as long as the app. If it can't start, signals still
     // reach the beliefs in memory and `flush` still writes them.
     let _ = std::thread::Builder::new()
@@ -261,7 +266,11 @@ pub fn set_context_at(ctx: SituationalContext, seq: u64) {
     CONTEXT_WRITTEN.fetch_max(seq, Ordering::AcqRel);
     drop(slot);
     // Non-blocking: full queue or DB failure only bumps a drop counter.
-    super::context_log::observe(ctx);
+    if super::events::started() {
+        super::events::observe_context(ctx);
+    } else {
+        super::context_log::observe(ctx);
+    }
 }
 
 /// Copy of the live context. Defaults until the shell publishes one.
@@ -334,6 +343,7 @@ pub fn flush() {
     if let Some(mut e) = engine() {
         e.flush(crate::now_ms());
     }
+    let _ = super::events::flush();
     let _ = super::context_log::flush();
 }
 
@@ -371,11 +381,258 @@ pub fn mark_wrong(key: &Subject) {
     }
 }
 
-/// The user's Forget everything.
+/// The user's Forget everything (existing activity-learning control).
 pub fn forget_all() -> Result<(), String> {
     match engine() {
         Some(mut e) => e.forget_all(crate::now_ms()),
         None => Ok(()),
+    }
+}
+
+/// Persisted marker written while a cross-store Forget reset is in flight so
+/// an interrupted or partially failed reset finishes on the next startup.
+pub const PENDING_RESET_FILE: &str = "pending_reset.json";
+
+/// Summary of a completed unified Forget operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgetReport {
+    pub reset_at_ms: u64,
+    pub generation: u64,
+    pub cleared_stores: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingReset {
+    reset_at_ms: u64,
+    generation: u64,
+    remaining: Vec<String>,
+}
+
+type ForgetHook = (&'static str, fn(&Path) -> Result<(), String>);
+static FORGET_HOOKS: OnceLock<Mutex<Vec<ForgetHook>>> = OnceLock::new();
+
+fn forget_hooks() -> &'static Mutex<Vec<ForgetHook>> {
+    FORGET_HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register an external learner's reset hook (e.g. `nyx-agent` routing learners).
+/// Duplicate registrations with the same `name` are ignored.
+pub fn register_forget_hook(name: &'static str, hook: fn(&Path) -> Result<(), String>) {
+    let mut hooks = forget_hooks().lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.iter().any(|(n, _)| *n == name) {
+        hooks.push((name, hook));
+    }
+}
+
+fn pending_reset_path(config_dir: &Path) -> std::path::PathBuf {
+    super::store::dir(config_dir).join(PENDING_RESET_FILE)
+}
+
+fn save_pending_reset(config_dir: &Path, marker: &PendingReset) -> Result<(), String> {
+    let dir = super::store::dir(config_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(marker).map_err(|e| e.to_string())?;
+    crate::pulse_writer::write_atomic(&pending_reset_path(config_dir), &text)
+}
+
+fn bump_generation_for_forget() -> u64 {
+    let _writing = PAUSE.writing.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = PAUSE.generation.load(Ordering::Relaxed);
+    // Advance by 2 to preserve paused/unpaused parity while invalidating all
+    // queued/in-flight work from the previous generation.
+    let next = cur.wrapping_add(2);
+    PAUSE.generation.store(next, Ordering::Release);
+    next
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Clear one named store step as part of [`forget_learned_patterns_in`].
+fn clear_store_step(step: &str, config_dir: &Path, now_ms: u64) -> Result<(), String> {
+    match step {
+        "events" => {
+            if super::events::owns(config_dir) {
+                super::events::forget()
+            } else {
+                super::events::forget_in(config_dir)
+            }
+        }
+        "context_log" => super::context_log::forget_all(config_dir),
+        "learn_engine" => {
+            if let Some(mut e) = engine() {
+                if e.config_dir() == config_dir {
+                    e.forget_learned_keep_pins(now_ms)?;
+                    return Ok(());
+                }
+            }
+            let mut beliefs = super::store::load_beliefs(config_dir);
+            beliefs.forget_learned_keep_pins(now_ms);
+            super::store::forget_all(config_dir, now_ms)?;
+            if !beliefs.is_empty() {
+                super::store::save_beliefs(config_dir, &beliefs)?;
+            }
+            decide::with_state(config_dir, decide::State::forget_learned);
+            Ok(())
+        }
+        "calibration" => {
+            super::calibration::clear_cache();
+            Ok(())
+        }
+        "autotune" => crate::autotune::store::forget(config_dir),
+        "route_telemetry" => crate::route_telemetry::forget_learned(config_dir),
+        "route_learners" => {
+            let hooks = forget_hooks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut errs = Vec::new();
+            for (name, hook) in hooks {
+                if let Err(e) = hook(config_dir) {
+                    errs.push(format!("{name}: {e}"));
+                }
+            }
+            // Fallback file cleanup in case hooks were not registered in this process.
+            let models = config_dir.join("models");
+            for file in [
+                "route_bandit.json",
+                "route_bandit.jsonl",
+                "ask_bank.json",
+                "attention_feedback.json",
+            ] {
+                if let Err(e) = remove_if_exists(&models.join(file)) {
+                    errs.push(format!("{file}: {e}"));
+                }
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        }
+        "chips" => crate::chip_store::forget_learned(config_dir),
+        "reactions" => crate::reactions::forget_learned(config_dir),
+        "card_taste" => crate::card_taste::forget_learned(config_dir),
+        "rhythm" => crate::rhythm::forget_learned(config_dir),
+        "ask_offers" => crate::ask_offers::forget_learned(config_dir),
+        "print_learned" => crate::print_ledger::forget_learned_ratings(config_dir),
+        "chat_signals" => crate::chat_signals::forget_all(config_dir),
+        other => Err(format!("unknown reset step: {other}")),
+    }
+}
+
+const ALL_RESET_STEPS: [&str; 14] = [
+    "events",
+    "context_log",
+    "learn_engine",
+    "calibration",
+    "autotune",
+    "route_telemetry",
+    "route_learners",
+    "chips",
+    "reactions",
+    "card_taste",
+    "rhythm",
+    "ask_offers",
+    "print_learned",
+    "chat_signals",
+];
+
+/// Unified "Forget learned patterns" coordinator on the running engine.
+pub fn forget_learned_patterns() -> Result<ForgetReport, String> {
+    let config_dir = engine()
+        .map(|e| e.config_dir().to_path_buf())
+        .ok_or_else(|| NOT_STARTED.to_string())?;
+    forget_learned_patterns_in(&config_dir, crate::now_ms())
+}
+
+/// Unified "Forget learned patterns" coordinator for an explicit `config_dir`.
+///
+/// Clears all learned stores, bumps the recording/reset generation so stale
+/// queued writes are discarded, clears in-memory caches, and checkpoints WALs.
+/// Preserves chat history, projects, Workboards, user pins, user settings,
+/// quiet hours, mutes/dismissals, printer config, and physical print history.
+/// If any step fails, persists `pending_reset.json` so startup finishes it.
+pub fn forget_learned_patterns_in(config_dir: &Path, now_ms: u64) -> Result<ForgetReport, String> {
+    let generation = bump_generation_for_forget();
+    let steps: Vec<String> = ALL_RESET_STEPS.iter().map(|s| (*s).to_string()).collect();
+    run_reset_steps(config_dir, now_ms, generation, steps)
+}
+
+/// Finish a previously interrupted or partially failed reset if
+/// `pending_reset.json` exists.
+pub fn resume_pending_reset(
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<Option<ForgetReport>, String> {
+    let marker_path = pending_reset_path(config_dir);
+    let Ok(text) = std::fs::read_to_string(&marker_path) else {
+        return Ok(None);
+    };
+    let marker: PendingReset = serde_json::from_str(&text).unwrap_or(PendingReset {
+        reset_at_ms: now_ms,
+        generation: bump_generation_for_forget(),
+        remaining: ALL_RESET_STEPS.iter().map(|s| (*s).to_string()).collect(),
+    });
+    if marker.remaining.is_empty() {
+        let _ = remove_if_exists(&marker_path);
+        return Ok(None);
+    }
+    let report = run_reset_steps(config_dir, now_ms, marker.generation, marker.remaining)?;
+    Ok(Some(report))
+}
+
+fn run_reset_steps(
+    config_dir: &Path,
+    now_ms: u64,
+    generation: u64,
+    steps: Vec<String>,
+) -> Result<ForgetReport, String> {
+    let marker = PendingReset {
+        reset_at_ms: now_ms,
+        generation,
+        remaining: steps.clone(),
+    };
+    save_pending_reset(config_dir, &marker)?;
+
+    let mut cleared = Vec::new();
+    let mut remaining = Vec::new();
+    let mut failures = Vec::new();
+
+    for step in steps {
+        match clear_store_step(&step, config_dir, now_ms) {
+            Ok(()) => cleared.push(step),
+            Err(e) => {
+                failures.push(format!("{step}: {e}"));
+                remaining.push(step);
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        remove_if_exists(&pending_reset_path(config_dir))?;
+        Ok(ForgetReport {
+            reset_at_ms: now_ms,
+            generation,
+            cleared_stores: cleared,
+        })
+    } else {
+        let updated = PendingReset {
+            reset_at_ms: now_ms,
+            generation,
+            remaining,
+        };
+        let _ = save_pending_reset(config_dir, &updated);
+        Err(format!(
+            "Could not clear every learned store: {}",
+            failures.join("; ")
+        ))
     }
 }
 

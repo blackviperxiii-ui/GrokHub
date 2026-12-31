@@ -35,13 +35,19 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), SliceError> {
 /// filaments or pack a 3MF, so the job file says all of it.
 pub(super) struct CrealityPrint;
 
-/// The name and version a Creality Print project carries. With any other name
-/// it moves every model to the middle and joins the plates without a word, and
-/// it calls older versions unsupported.
-const CREALITY_PROJECT: &str = "Creality_Print V7.0.0.0";
+/// The Application metadata Creality Print trusts for plate placement.
+/// `V7.0.0.0` keeps 7.3.x from recentering; Creality Print 8.0 rejects that
+/// string as an "unsupported 3MF version", so 8.x uses `V8.0.0.0` (which still
+/// keeps the layout). Dashed names like `Creality_Print-V8…` recenter.
+fn creality_application(program: &Path) -> &'static str {
+    match detect::version_on_disk(program) {
+        Some((major, ..)) if major >= 8 => "Creality_Print V8.0.0.0",
+        _ => "Creality_Print V7.0.0.0",
+    }
+}
 
 impl SliceEngine for CrealityPrint {
-    fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+    fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
         if job.orient {
             return Err(invalid(format!("Creality Print {NO_ORIENT}")));
         }
@@ -58,8 +64,12 @@ impl SliceEngine for CrealityPrint {
             profiles: &profiles,
             ..*job
         };
-        let project =
-            project_for_engine(EngineId::CrealityPrint, job, CREALITY_PROJECT, &mut repairs)?;
+        let project = project_for_engine(
+            EngineId::CrealityPrint,
+            job,
+            creality_application(program),
+            &mut repairs,
+        )?;
         let (input, out) = (dir.join("job.3mf"), dir.join("out"));
         make(&out)?;
         save(&input, &project.package)?;

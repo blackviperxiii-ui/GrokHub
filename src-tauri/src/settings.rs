@@ -554,6 +554,15 @@ pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Unified "Forget learned patterns" entry point for the Settings UI.
+pub(crate) fn forget_learned_patterns(
+    config_dir: &Path,
+) -> Result<nyx_core::learn::hub::ForgetReport, String> {
+    #[cfg(desktop)]
+    crate::situational::bump_generation();
+    nyx_core::learn::hub::forget_learned_patterns_in(config_dir, nyx_core::now_ms())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,6 +1355,26 @@ mod tests {
                 focused: 0,
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_learned_patterns_clears_learned_stores_and_keeps_shell_settings() {
+        let dir = temp_dir("forget-patterns");
+        let shell = ShellSettings {
+            close_to_tray: false,
+            ..ShellSettings::default()
+        };
+        save(&dir, &shell).expect("save shell");
+        std::fs::write(nyx_core::autotune::store::path(&dir), "{}").expect("auto");
+        std::fs::write(dir.join(nyx_core::reactions::FILE_NAME), "{}").expect("reactions");
+        let _store = nyx_core::learn::events::EventStore::open(&dir).expect("events");
+
+        let report = forget_learned_patterns(&dir).expect("forget");
+        assert!(report.cleared_stores.contains(&"events".to_string()));
+        assert!(report.cleared_stores.contains(&"autotune".to_string()));
+        assert!(!nyx_core::autotune::store::path(&dir).exists());
+        assert!(!load(&dir).close_to_tray);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

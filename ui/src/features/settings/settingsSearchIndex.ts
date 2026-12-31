@@ -388,14 +388,6 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Command rules",
   },
   {
-    id: "permissions-paired-computers",
-    section: "permissions",
-    label: "Paired computers",
-    help: "/sync and /inhabit share chats and memory with paired computers only while set to Allow every time.",
-    keywords: ["paired computers", "sync", "inhabit"],
-    targetText: "Paired computers",
-  },
-  {
     id: "permissions-remembered",
     section: "permissions",
     label: "Remembered commands",
@@ -436,6 +428,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     help: "How far it may go, decisions waiting for you, and learned loops.",
     keywords: ["learned", "preferences", "autonomy"],
     targetText: "How far",
+  },
+  {
+    id: "privacy-forget-learned-patterns",
+    section: "privacy",
+    label: "Forget learned patterns",
+    help: "Clears learned habits, rankings, routing memory, and offsets while keeping chats, pins, settings, quiet hours, and print history.",
+    keywords: ["forget", "reset", "clear", "learned patterns", "habits", "privacy"],
+    targetText: "Forget learned patterns",
   },
 
   // Background
