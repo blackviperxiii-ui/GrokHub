@@ -776,7 +776,7 @@ pub(crate) async fn get_custom_chips(app: tauri::AppHandle) -> Result<Vec<Custom
             })
             .collect()
     })
-    .await?
+    .await
 }
 
 /// Replace custom/pinned chips from Settings. Empty labels/values are dropped.
