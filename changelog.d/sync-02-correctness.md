@@ -1,0 +1,1 @@
+- Mesh sync: HLC causality, no echo to the origin peer, sealed AMR deferred until unlock, blob retries, device-local prefs, skill helper manifests, tombstone GC, chat archive/trash state, WritesOff isolation, and AMR edge OR-set.

@@ -5,7 +5,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -213,7 +213,10 @@ impl Runner for RealRunner {
                 },
                 None => {
                     // Distinguish missing vs timeout: try a zero-arg probe spawn.
-                    match Command::new(program).arg("--version").output() {
+                    match nyx_core::proc_util::command(program)
+                        .arg("--version")
+                        .output()
+                    {
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => RunOutcome::Missing,
                         _ => RunOutcome::Timeout,
                     }

@@ -1,0 +1,1 @@
+- Print Lab: Auto-Orient previews local placement suggestions before applying them. Compare bed contact and overhang, protect a decorative face, or undo the change without rewriting the original.

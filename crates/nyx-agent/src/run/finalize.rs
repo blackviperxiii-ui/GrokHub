@@ -8,6 +8,7 @@ use super::events::{
     cabin_note, drop_failed_draft, drop_refused_draft, halted_everywhere, stop_for_halt,
     stop_with_note, take_steers,
 };
+use super::visible_stream;
 use super::{LoopEvent, LoopIn, StopReason};
 
 /// Outcome of handling a model reply that emitted no tool calls.
@@ -103,13 +104,26 @@ pub(super) fn handle_empty_reply(
         }
     }
 
+    if let Some(outcome) = super::zero_tool_guard::handle(
+        input,
+        history,
+        user_text,
+        last_assistant,
+        kept,
+        state,
+        on_event,
+    ) {
+        return outcome;
+    }
+
     if input.depth == 0
         && !state.gate.readonly_session
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         state
             .edit_verify
-            .apply_manual_checks(input.workspace, &kept.modified_paths);
+            .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
     }
 
     if input.depth == 0
@@ -241,9 +255,10 @@ pub(super) fn handle_empty_reply(
         && !state.citation_noted
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         if let Some(note) = citation_note(
             last_assistant,
-            input.workspace,
+            workspace_buf.as_path(),
             &state.read_ledger,
             &kept.modified_paths,
         ) {
@@ -448,33 +463,36 @@ pub(super) fn handle_empty_reply(
             history.push(cabin_note(crate::drive::HANDBACK_NOTE));
             return EmptyReplyOutcome::ContinueStep;
         }
-        if let Some(verb) = crate::drive::announced_not_done(last_assistant, false) {
-            if !state.announced_noted {
-                state.announced_noted = true;
-                crate::route::ladder::note_low_check();
-                drop_failed_draft(history, on_event, last_assistant);
-                history.push(cabin_note(&format!(
-                    "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
-                )));
-                return EmptyReplyOutcome::ContinueStep;
-            }
-            // The line would fire again. One repair first, while the
-            // goal is unfinished, then the existing status line.
-            if !state.announced_repair && announced_goal_unfinished(input.conversation_id, true) {
-                state.announced_repair = true;
-                crate::route::ladder::note_low_check();
-                drop_failed_draft(history, on_event, last_assistant);
-                if crate::route::live::step_on_device()
-                    || crate::route::local::is_local(input.model)
-                {
-                    state.require_tool_next = true;
+        if !super::zero_tool_guard::skips_announced(state) {
+            if let Some(verb) = crate::drive::announced_not_done(last_assistant, false) {
+                if !state.announced_noted {
+                    state.announced_noted = true;
+                    crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, last_assistant);
+                    history.push(cabin_note(&format!(
+                        "You said you'd {verb} but called no tool. Call it now, or say plainly why you can't."
+                    )));
+                    return EmptyReplyOutcome::ContinueStep;
                 }
-                history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
-                return EmptyReplyOutcome::ContinueStep;
+                // The line would fire again. One repair first, while the
+                // goal is unfinished, then the existing status line.
+                if !state.announced_repair && announced_goal_unfinished(input.conversation_id, true)
+                {
+                    state.announced_repair = true;
+                    crate::route::ladder::note_low_check();
+                    drop_failed_draft(history, on_event, last_assistant);
+                    if crate::route::live::step_on_device()
+                        || crate::route::local::is_local(input.model)
+                    {
+                        state.require_tool_next = true;
+                    }
+                    history.push(cabin_note(crate::drive::ANNOUNCED_REPAIR_NOTE));
+                    return EmptyReplyOutcome::ContinueStep;
+                }
+                on_event(LoopEvent::Thought(
+                    crate::drive::UNBACKED_ANNOUNCED_LINE.into(),
+                ));
             }
-            on_event(LoopEvent::Thought(
-                crate::drive::UNBACKED_ANNOUNCED_LINE.into(),
-            ));
         }
     }
     if state.close_continued {
@@ -522,8 +540,9 @@ pub(super) fn handle_empty_reply(
         }
     }
     if !state.stop_hook_active {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         if let Some(reason) =
-            crate::hooks::on_stop(input.conversation_id, input.workspace, "Stop", false)
+            crate::hooks::on_stop(input.conversation_id, workspace_buf.as_path(), "Stop", false)
         {
             state.stop_hook_active = true;
             drop_failed_draft(history, on_event, last_assistant);
@@ -611,9 +630,10 @@ pub(super) fn handle_empty_reply(
             }
             on_event(event);
         };
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         finalize_grounding(
             last_assistant,
-            input.workspace,
+            workspace_buf.as_path(),
             state.heavy_skill_active,
             &state.read_ledger,
             history,
@@ -625,9 +645,10 @@ pub(super) fn handle_empty_reply(
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
         // Include a Chat Test that finished while the closing checks ran.
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         state
             .edit_verify
-            .apply_manual_checks(input.workspace, &kept.modified_paths);
+            .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
         let mut banners = Vec::new();
         let is_code = |p: &String| crate::edit_verify::is_code_path(p);
         let paths = if kept.modified_paths.iter().any(is_code) {
@@ -637,7 +658,7 @@ pub(super) fn handle_empty_reply(
         };
         if state.edit_verify.untested()
             && paths.iter().any(is_code)
-            && crate::edit_verify::detect_command(input.workspace, paths).is_none()
+            && crate::edit_verify::detect_command(workspace_buf.as_path(), paths).is_none()
         {
             banners.push(crate::edit_verify::no_detector_banner(paths));
         }
@@ -646,6 +667,17 @@ pub(super) fn handle_empty_reply(
             prepend_banner(history, on_event, &final_reply, banners.join("\n\n"));
         }
     }
+    visible_stream::polish_final_assistant(
+        input.conversation_id,
+        state.turns,
+        &state.last_tools,
+        nyx_core::user_requested_writing(user_text),
+        kept.fresh.posted_findings(),
+        &mut state.visible_reply_recovery,
+        &mut final_reply,
+        history,
+        on_event,
+    );
     if input.depth == 0 && !drive_blocked && !final_reply.trim().is_empty() {
         crate::session_tools::complete_final_text_step(
             input.conversation_id,
@@ -686,7 +718,8 @@ fn run_judge(
         return None;
     }
     let used = crate::skills::used_skills_in_history(history);
-    let how = crate::skills::how_to_check(input.workspace, &used);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
+    let how = crate::skills::how_to_check(workspace_buf.as_path(), &used);
     let verdict = crate::judge::grade(&mut crate::judge::JudgeIn {
         criteria: &criteria,
         model: input.model,
@@ -804,7 +837,10 @@ fn run_edit_verification(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> VerifyStep {
     // Order 0.13: auto-lint before the test/check step.
-    if let Some(lint) = crate::edit_verify::detect_lint(input.workspace, modified_paths) {
+    // Owned copy so edit_verify can mutably borrow `state` while checks run.
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
+    let workspace = workspace_buf.as_path();
+    if let Some(lint) = crate::edit_verify::detect_lint(workspace, modified_paths) {
         let out = match run_check(input, state, "edit_lint", &lint, on_event) {
             Ok(out) => out,
             Err(stop) => return VerifyStep::Stop(stop),
@@ -849,7 +885,7 @@ fn run_edit_verification(
     }
 
     let mut passed: Option<String> = None;
-    for check in crate::edit_verify::plan_edit_checks(input.workspace, modified_paths) {
+    for check in crate::edit_verify::plan_edit_checks(workspace, modified_paths) {
         let mut cmd = check.command;
         let mut out = match run_check(input, state, "edit_verify", &cmd, on_event) {
             Ok(out) => out,
@@ -958,8 +994,9 @@ fn run_check(
     };
     card("in_progress", &cmd.command);
     let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
     let out = crate::edit_verify::run_verify(
-        input.workspace,
+        workspace_buf.as_path(),
         Some(input.conversation_id),
         cmd,
         (&stop, &|| halted_everywhere(input)),
@@ -1213,8 +1250,9 @@ pub(super) fn attach_post_edit_lsp_diagnostics(
         return;
     }
     let session = (!input.conversation_id.is_empty()).then_some(input.conversation_id);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
     if let Some(note) = crate::tools::lsp::post_edit_diagnostics(
-        input.workspace,
+        workspace_buf.as_path(),
         session,
         &edited,
         crate::tools::lsp::POST_EDIT_DIAGNOSTICS_BUDGET,

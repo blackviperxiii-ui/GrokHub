@@ -1,0 +1,1 @@
+- Shell: pass `prior_user` into `AskContext` so the Tauri workspace builds after the go-ahead inheritance field landed.

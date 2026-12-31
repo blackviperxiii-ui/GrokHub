@@ -1771,6 +1771,7 @@ fn start_for_turn(
     picture: bool,
     conversation_id: &str,
     own: Own,
+    prior_user: &[&str],
 ) -> super::light_start::Start {
     use super::light_start as ls;
     if own != Own::NewTurn {
@@ -1792,6 +1793,7 @@ fn start_for_turn(
         ctx_tokens,
         coding,
         picture,
+        prior_user,
     });
     let own_cpu =
         super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
@@ -1965,6 +1967,8 @@ pub(super) fn serve_request_streaming(
     } else {
         Own::Step
     };
+    let prior_owned = super::action_intent::prior_user_from_input(&req.input);
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let _start = super::light_start::StartGuard::set(Some(start_for_turn(
         class_norm,
         &text,
@@ -1972,6 +1976,7 @@ pub(super) fn serve_request_streaming(
         picture,
         &req.conversation_id,
         own,
+        &prior_refs,
     )));
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.

@@ -133,7 +133,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         filament_profiles: vec![PathBuf::from("/cfg/f1.json"), PathBuf::from("/cfg/f2.json")],
         plate: 0,
         arrange: Some(true),
-        orient: Some(false),
         allow_rotations: Some(false),
         convert_unit: false,
         custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
@@ -151,7 +150,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         vec![
             "--slice=0",
             "--arrange=1",
-            "--orient=0",
             "--strict",
             "--allow-rotations=0",
             "--datadir",

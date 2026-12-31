@@ -274,6 +274,13 @@ impl Session {
     }
 
     /// The presets with every layer over them, as they would slice.
+    pub fn orientation_profiles(
+        &self,
+        registry: &ProfileRegistry,
+    ) -> Result<ResolvedProfiles, String> {
+        self.effective(&self.base(registry)?)
+    }
+
     fn effective(&self, base: &ResolvedProfiles) -> Result<ResolvedProfiles, String> {
         let mut chosen: BTreeMap<SettingKey, SettingValue> = self
             .ai
@@ -402,7 +409,13 @@ impl Session {
             }
         };
         let before = &self.selection;
-        let same_geometry = before.machine == next.machine && models(before) == models(&next);
+        let same_geometry = before.machine == next.machine
+            && models(before) == models(&next)
+            && before
+                .plate
+                .iter()
+                .map(|p| p.matrix)
+                .eq(next.plate.iter().map(|p| p.matrix));
         let same_job = same_geometry && materials(before) == materials(&next);
         let mut changed = self.clone();
         changed.selection = next;

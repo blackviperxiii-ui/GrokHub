@@ -5,6 +5,7 @@ export const MAX_PLATE_MODELS = 64;
 export const RESTING: ModelPose = { rx: 0, ry: 0, rz: 0 };
 
 export interface PlateItem {
+  locked?: boolean;
   id: number;
   model: string;
   pose: ModelPose;

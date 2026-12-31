@@ -587,7 +587,7 @@ fn a_job_an_engine_would_get_wrong_is_refused_with_what_to_do() {
     };
     assert_eq!(
         two.refusal(EngineId::CrealityPrint, &job),
-        "invalid slice request: Creality Print can't turn models to print better. Leave orienting off, or choose OrcaSlicer in Settings"
+        "invalid slice request: Creality Print requires an explicit placement. Apply Auto-Orient in Print Lab first"
     );
     let painted = saved_project(&[[40.0, 50.0]], r#" paint_color="8""#, None);
     two.add("painted.3mf", &painted);
@@ -710,22 +710,9 @@ fn orca_takes_the_models_as_they_are_unless_filaments_are_assigned() {
         orient: true,
         ..bench.job()
     };
-    assert_eq!(
-        bench.args(EngineId::OrcaSlicer, &job),
-        [
-            "--slice=0",
-            "--arrange=1",
-            "--orient=1",
-            "--datadir",
-            "DIR/data",
-            "--outputdir",
-            "DIR/out",
-            "--export-3mf",
-            "sliced.gcode.3mf",
-            "--",
-            "DIR/job.3mf"
-        ]
-    );
+    for engine in [EngineId::OrcaSlicer, EngineId::BambuStudio] {
+        assert!(bench.refusal(engine, &job).contains("Auto-Orient"));
+    }
 }
 
 #[test]

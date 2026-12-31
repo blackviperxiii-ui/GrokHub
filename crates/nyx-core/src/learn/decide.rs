@@ -647,7 +647,19 @@ impl State {
             .map_or((Verdict::Act, Reason::Sure), |(_, v, r)| (v, r))
     }
 
-    /// Weighs one proposal. An `Act` spends one of the day's changes.
+    /// Whether this habit chip already took its place in the row today. Each
+    /// new row weighs it again, but that is still the same one change.
+    fn shown_today(&self, p: &Proposal, now_ms: u64) -> bool {
+        let today = Self::local_budget_day(now_ms);
+        p.area == Area::Chips
+            && self
+                .recent_acts
+                .iter()
+                .any(|(at, rule)| *rule == p.rule && Self::local_budget_day(*at) == today)
+    }
+
+    /// Weighs one proposal. An `Act` spends one of the day's changes; a habit
+    /// chip spends it once a day, however many rows show it.
     pub fn decide(&mut self, p: &Proposal, now: Situation, now_ms: u64) -> Decision {
         self.score.check(p.area, now_ms);
         let (verdict, reason) = self.settle(p, now, now_ms);
@@ -661,6 +673,7 @@ impl State {
                 self.rules.remove(&key);
             }
         }
+        let again = verdict == Verdict::Act && self.shown_today(p, now_ms);
         if verdict == Verdict::Act {
             self.roll_budget_day(now_ms);
         }
@@ -675,8 +688,10 @@ impl State {
             reason,
         };
         if verdict == Verdict::Act {
-            rule.acted += 1;
             rule.yes = false;
+        }
+        if verdict == Verdict::Act && !again {
+            rule.acted += 1;
             // The day's budget is for changes the app made on its own.
             if reason != Reason::YouSaidYes {
                 self.acts_today += 1;
@@ -684,7 +699,7 @@ impl State {
             self.recent_acts.push_back((now_ms, p.rule.clone()));
         }
         // An act is logged every time; any other answer only when it changes.
-        if verdict == Verdict::Act || rule.last != Some((verdict, reason)) {
+        if (verdict == Verdict::Act && !again) || rule.last != Some((verdict, reason)) {
             rule.last = Some((verdict, reason));
             self.log.push_back(decision.clone());
             while self.log.len() > LOG_CAP {

@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  getSyncPersonalLocations,
+  onSyncApplied,
   setFleetService,
+  setSyncPersonalLocations,
   syncFleetPeer,
   unpairFleetPeer,
   type FleetLink,
@@ -25,12 +28,14 @@ export const LINK_STATUS_LABELS: Record<FleetLink["status"], string> = {
 
 export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, string> = {
   idle: "Waiting to sync",
+  syncing: "Syncing…",
   synced: "Synced",
   offline_queued: "Queued offline",
   paused: "Sync paused (memory locked)",
   error: "Sync error",
 };
 
+export const SYNC_PERSONAL_LOCATIONS_LABEL = "Sync saved personal locations";
 export const BACKGROUND_SERVICE_LABEL = "Keep paired links running when app is quit";
 export const BACKGROUND_SERVICE_HELP =
   "Closing the window keeps paired links alive in the tray by default. Turn this on to also keep the links available for background sync after quit or reboot.";
@@ -72,9 +77,16 @@ function syncLine(link: FleetLink, now: number): string {
   return `Sync: ${label}`;
 }
 
+const QUIET_SYNC_STATUS = new Set([
+  "Private memory locked — some memory will sync after unlock",
+  "Memory sync is paused on this device; other data is still syncing.",
+  "clock looks wrong",
+]);
+
 /** True when this peer's last sync failed and Retry should show. */
 export function peerSyncFailed(link: FleetLink): boolean {
-  return (link.syncState ?? "idle") === "error" || Boolean(link.lastSyncError);
+  const quiet = link.lastSyncError != null && QUIET_SYNC_STATUS.has(link.lastSyncError);
+  return (link.syncState ?? "idle") === "error" || (Boolean(link.lastSyncError) && !quiet);
 }
 
 /** Case-insensitive match on name, address, transport, and id. */
@@ -114,6 +126,7 @@ export function FleetLinksCard({
 }) {
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
+  const [syncLocations, setSyncLocations] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FleetLinkFilter>("all");
@@ -143,7 +156,21 @@ export function FleetLinksCard({
     if (!shown) return;
     refresh();
     getFleetService().then(setService, () => setService(null));
-    return startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    getSyncPersonalLocations().then(setSyncLocations, () => setSyncLocations(false));
+    const stopPoll = startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    let stopListen: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied(() => {
+      refresh();
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopListen = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stopPoll();
+      stopListen?.();
+    };
   }, [refresh, refreshKey, shown]);
 
   const filtered = useMemo(() => {
@@ -192,6 +219,22 @@ export function FleetLinksCard({
     }
   }
 
+  async function toggleLocations(on: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const next = await setSyncPersonalLocations(on);
+      setSyncLocations(next);
+      clear();
+    } catch (err) {
+      fail(err);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
   async function toggleService(on: boolean) {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -208,7 +251,7 @@ export function FleetLinksCard({
     }
   }
 
-  if ((links === null || links.length === 0) && service === null) {
+  if ((links === null || links.length === 0) && service === null && syncLocations === null) {
     return null;
   }
 
@@ -309,6 +352,17 @@ export function FleetLinksCard({
         </>
       )}
       {(!service || !(links && links.length > 0)) && <StatusLine note={note} />}
+      {syncLocations !== null && (
+        <div className="card device" aria-label="Saved locations sync">
+          <Toggle
+            checked={syncLocations}
+            disabled={busy}
+            onChange={(on) => void toggleLocations(on)}
+          >
+            {SYNC_PERSONAL_LOCATIONS_LABEL}
+          </Toggle>
+        </div>
+      )}
       {service && (
         <div className="card device" aria-label="Fleet background service">
           <Toggle
