@@ -155,6 +155,13 @@ fn the_engine_beats_frecency_on_a_month_of_steady_habits() {
                     at + 1_000,
                 );
                 hear(&mut beliefs, told);
+            } else {
+                crate::chip_health::log_chip_next_action(
+                    &mut mem,
+                    "composer",
+                    ChipClient::App,
+                    at + 1_000,
+                );
             }
         }
         // The step is done either way: from the row, or another way.
@@ -163,6 +170,13 @@ fn the_engine_beats_frecency_on_a_month_of_steady_habits() {
     }
     assert!(engine.steps >= 120, "too few scored rows: {}", engine.steps);
     assert!(held_back > 0, "the holdout should take a few boundaries");
+    assert!(
+        mem.events
+            .iter()
+            .filter(|e| e.holdout)
+            .all(|e| e.outcome.is_none() && !e.ignored),
+        "no holdout row may ever be labeled"
+    );
     let (r, b) = (engine.recall(), base.recall());
     let (m, bm) = (engine.mrr(), base.mrr());
     assert!(
@@ -232,4 +246,244 @@ fn ranking_two_hundred_chips_fits_in_a_frame_and_memory_stays_small() {
     assert!(p99 < budget, "p99 {p99:?} over {budget:?}");
     let bytes = serde_json::to_vec(&mem).unwrap().len();
     assert!(bytes < 5 * 1024 * 1024, "chip memory {bytes} bytes");
+}
+
+#[test]
+fn fixed_log_replay_unbiased_vs_legacy_labels_with_holdout_and_propensity() {
+    use crate::chip_rank::{learn_from_row, ChipRanker};
+    use crate::chip_store::{ChipEvent, ChipOutcome, ShownChip};
+
+    let dot12 = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+    let sigmoid = |z: f32| -> f32 { 1.0 / (1.0 + (-z).exp()) };
+    let legacy_step = |ranker: &mut ChipRanker, x: &[f32], picked: bool, weight: f32| {
+        let p = sigmoid(dot12(&ranker.mean, x));
+        let y = if picked { 1.0 } else { 0.0 };
+        for ((m, prec), &xi) in ranker
+            .mean
+            .iter_mut()
+            .zip(ranker.precision.iter_mut())
+            .zip(x)
+        {
+            *prec += weight * xi * xi * p * (1.0 - p);
+            *m += weight * (y - p) * xi / *prec;
+        }
+        ranker.learned = ranker.learned.saturating_add(1);
+    };
+    let legacy_learn_from_row =
+        |ranker: &mut ChipRanker, shown: &[ShownChip], outcome: Option<&ChipOutcome>| {
+            if shown.is_empty() {
+                return;
+            }
+            ranker.rows = ranker.rows.saturating_add(1);
+            match outcome {
+                Some(ChipOutcome::Picked { slot, .. }) => {
+                    ranker.picks = ranker.picks.saturating_add(1);
+                    for s in shown {
+                        if s.slot < *slot {
+                            legacy_step(ranker, &s.x, false, 1.0);
+                        } else if s.slot == *slot {
+                            legacy_step(ranker, &s.x, true, 1.0);
+                        }
+                    }
+                }
+                Some(ChipOutcome::Dismissed { slot, .. }) => {
+                    if let Some(s) = shown.iter().find(|s| s.slot == *slot) {
+                        legacy_step(ranker, &s.x, false, 1.0);
+                    }
+                }
+                None => {
+                    if let Some(s) = shown.iter().find(|s| s.slot == 0) {
+                        legacy_step(ranker, &s.x, false, 0.25);
+                    }
+                }
+            }
+        };
+
+    // Three distinct chip archetypes in a 3-slot row (12-dim features).
+    let x_ask = vec![1.0, 0.85, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+    let x_page = vec![1.0, 0.65, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+    let x_cmd = vec![1.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.0];
+
+    // Fixed deterministic log: 160 boundaries including 5% holdouts, picks across
+    // slots 0/1/2 (slot 2 picked often, exposing legacy position bias against slot 0/1),
+    // explicit dismissals, and ignored visible rows.
+    let mut events = Vec::new();
+    let mut holdouts = 0u32;
+    for i in 0..160u64 {
+        let at = 1_000_000 + i * 60_000;
+        if crate::chip_health::in_holdout(i) {
+            holdouts += 1;
+            events.push(ChipEvent {
+                at,
+                surface: "composer".into(),
+                client: ChipClient::App,
+                holdout: true,
+                ..ChipEvent::default()
+            });
+            continue;
+        }
+        let shown = vec![
+            ShownChip {
+                key: "k-ask".into(),
+                source: "pred".into(),
+                slot: 0,
+                p: 0.60,
+                x: x_ask.clone(),
+            },
+            ShownChip {
+                key: "k-page".into(),
+                source: "pred".into(),
+                slot: 1,
+                p: 0.30,
+                x: x_page.clone(),
+            },
+            ShownChip {
+                key: "k-cmd".into(),
+                source: "reply".into(),
+                slot: 2,
+                p: 0.25,
+                x: x_cmd.clone(),
+            },
+        ];
+        // Mix: slot 2 picked 45%, slot 0 picked 30%, slot 1 picked 10%, dismissed 5%, ignored 10%.
+        let bucket = i % 20;
+        let (outcome, ignored) = match bucket {
+            0..=8 => (
+                Some(ChipOutcome::Picked {
+                    key: "k-cmd".into(),
+                    slot: 2,
+                    at: at + 1_000,
+                }),
+                false,
+            ),
+            9..=14 => (
+                Some(ChipOutcome::Picked {
+                    key: "k-ask".into(),
+                    slot: 0,
+                    at: at + 1_000,
+                }),
+                false,
+            ),
+            15..=16 => (
+                Some(ChipOutcome::Picked {
+                    key: "k-page".into(),
+                    slot: 1,
+                    at: at + 1_000,
+                }),
+                false,
+            ),
+            17 => (
+                Some(ChipOutcome::Dismissed {
+                    key: "k-page".into(),
+                    slot: 1,
+                    at: at + 1_000,
+                }),
+                false,
+            ),
+            _ => (None, true),
+        };
+        events.push(ChipEvent {
+            at,
+            surface: "composer".into(),
+            client: ChipClient::App,
+            shown,
+            outcome,
+            ignored,
+            ..ChipEvent::default()
+        });
+    }
+    assert!(holdouts > 0, "fixed log must include holdout boundaries");
+
+    let mut legacy = ChipRanker::default();
+    let mut unbiased = ChipRanker::default();
+    let mut labeled_holdouts = 0u32;
+
+    // Evaluation accumulators on the second half (online prequential ranking before update).
+    let eval_start = events.len() / 2;
+    let mut legacy_r1 = 0.0f64;
+    let mut legacy_mrr = 0.0f64;
+    let mut legacy_ips_r1 = 0.0f64;
+    let mut unbiased_r1 = 0.0f64;
+    let mut unbiased_mrr = 0.0f64;
+    let mut unbiased_ips_r1 = 0.0f64;
+    let mut eval_picks = 0u32;
+    let mut ips_denom = 0.0f64;
+
+    let rank_indices = |ranker: &ChipRanker, shown: &[ShownChip]| -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..shown.len()).collect();
+        idx.sort_by(|&a, &b| {
+            dot12(&ranker.mean, &shown[b].x)
+                .total_cmp(&dot12(&ranker.mean, &shown[a].x))
+                .then(a.cmp(&b))
+        });
+        idx
+    };
+
+    for (idx, e) in events.iter().enumerate() {
+        if e.holdout {
+            if e.outcome.is_some() || e.ignored {
+                labeled_holdouts += 1;
+            }
+            continue;
+        }
+        if idx >= eval_start {
+            if let Some(ChipOutcome::Picked { slot, .. }) = &e.outcome {
+                let target = usize::from(*slot);
+                let p = f64::from(e.shown[target].p.max(0.05));
+                let w = 1.0 / p;
+                eval_picks += 1;
+                ips_denom += w;
+
+                let lo = rank_indices(&legacy, &e.shown);
+                let lr = lo.iter().position(|&k| k == target).unwrap();
+                legacy_mrr += 1.0 / (lr + 1) as f64;
+                if lr == 0 {
+                    legacy_r1 += 1.0;
+                    legacy_ips_r1 += w;
+                }
+
+                let uo = rank_indices(&unbiased, &e.shown);
+                let ur = uo.iter().position(|&k| k == target).unwrap();
+                unbiased_mrr += 1.0 / (ur + 1) as f64;
+                if ur == 0 {
+                    unbiased_r1 += 1.0;
+                    unbiased_ips_r1 += w;
+                }
+            }
+        }
+        if let Some(outcome) = &e.outcome {
+            legacy_learn_from_row(&mut legacy, &e.shown, Some(outcome));
+            learn_from_row(&mut unbiased, &e.shown, Some(outcome));
+        } else if e.ignored {
+            legacy_learn_from_row(&mut legacy, &e.shown, None);
+            learn_from_row(&mut unbiased, &e.shown, None);
+        }
+    }
+
+    assert_eq!(labeled_holdouts, 0, "no holdout row may be labeled");
+    assert!(
+        eval_picks >= 30,
+        "expected >= 30 eval picks, got {eval_picks}"
+    );
+
+    let n = f64::from(eval_picks);
+    let (lr1, lmrr, lips) = (legacy_r1 / n, legacy_mrr / n, legacy_ips_r1 / ips_denom);
+    let (ur1, umrr, uips) = (
+        unbiased_r1 / n,
+        unbiased_mrr / n,
+        unbiased_ips_r1 / ips_denom,
+    );
+    let legacy_ask_score = dot12(&legacy.mean, &x_ask);
+    let unbiased_ask_score = dot12(&unbiased.mean, &x_ask);
+    eprintln!(
+        "fixed-log replay ({eval_picks} picks, {holdouts} holdouts): legacy R@1={lr1:.3} MRR={lmrr:.3} IPS-R@1={lips:.3} ask_logit={legacy_ask_score:.3} | unbiased R@1={ur1:.3} MRR={umrr:.3} IPS-R@1={uips:.3} ask_logit={unbiased_ask_score:.3}"
+    );
+    assert!(
+        unbiased_ask_score > legacy_ask_score,
+        "unbiased labels must not falsely depress slot-0 chip: unbiased={unbiased_ask_score:.3} vs legacy={legacy_ask_score:.3}"
+    );
+    assert!(
+        umrr >= lmrr && uips >= lips,
+        "unbiased policy should match or beat legacy MRR/IPS-R@1: unbiased=({umrr:.3}, {uips:.3}) vs legacy=({lmrr:.3}, {lips:.3})"
+    );
 }

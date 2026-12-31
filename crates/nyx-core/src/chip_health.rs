@@ -45,16 +45,12 @@ pub(crate) fn log_holdout(mem: &mut ChipMemory, surface: &str, client: ChipClien
     if open.is_some_and(|e| e.holdout) {
         return;
     }
-    // The row before was passed over, as when a new row replaces it.
-    if let Some(prev) = open {
-        let shown = prev.shown.clone();
-        crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
-    }
     mem.events.push(ChipEvent {
         at: now,
         surface: surface.to_string(),
         client,
         holdout: true,
+        label_policy: crate::chip_store::CHIP_LABEL_POLICY_VERSION,
         ..ChipEvent::default()
     });
     if mem.events.len() > CHIP_LOG_MAX {
@@ -67,7 +63,7 @@ pub(crate) fn log_holdout(mem: &mut ChipMemory, surface: &str, client: ChipClien
 /// up: that client's newest row there, shown or held back, notes when. Only
 /// the first step after a row counts.
 pub fn log_chip_next_action(mem: &mut ChipMemory, surface: &str, client: ChipClient, now: u64) {
-    if let Some(e) = mem
+    let ignored = if let Some(e) = mem
         .events
         .iter_mut()
         .rev()
@@ -76,6 +72,35 @@ pub fn log_chip_next_action(mem: &mut ChipMemory, surface: &str, client: ChipCli
         && e.at <= now
     {
         e.next_at = Some(now);
+        if !e.holdout && !e.shown.is_empty() && e.outcome.is_none() && !e.set_aside && !e.ignored {
+            e.ignored = true;
+            Some((e.at, e.shown.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((event_at, shown)) = ignored {
+        crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
+        if crate::learn::events::started() {
+            let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+            for s in &shown {
+                let subj = crate::learn::events::hash_subject("chip", &s.key);
+                let did = format!("chip:{surface}:{event_at}:{subj}");
+                crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+                    decision_id: did,
+                    settled_at_ms: Some(now),
+                    outcome: Some(0.0),
+                    outcome_kind: crate::learn::events::OutcomeKind::Implicit,
+                    component: crate::learn::events::AttributionComponent::Chips,
+                    supersedes: false,
+                    recording_gen: rec_gen,
+                });
+            }
+        }
+        let keys = shown.iter().map(|s| s.key.as_str());
+        crate::learn::hub::note_all(crate::learn::sources::chips_passed_over(surface, keys, now));
     }
 }
 
@@ -275,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_back_row_is_logged_once_and_teaches_the_row_before() {
+    fn a_held_back_row_is_logged_once_and_never_penalizes_the_row_before() {
         let mut mem = ChipMemory::default();
         log_chips_shown(
             &mut mem,
@@ -288,8 +313,11 @@ mod tests {
         log_holdout(&mut mem, "composer", ChipClient::App, 2_500);
         assert_eq!(mem.events.len(), 2);
         assert!(mem.events[1].holdout && mem.events[1].shown.is_empty());
-        // A step closes it; the next held-back boundary is a new row.
+        assert_eq!(mem.ranker.rows, 0, "holdout must not penalize prior row");
+        // A step closes the holdout row without teaching any negative label.
         log_chip_next_action(&mut mem, "composer", ChipClient::App, 3_000);
+        assert_eq!(mem.ranker.rows, 0, "holdout next step must not learn");
+        assert!(!mem.events[1].ignored);
         log_holdout(&mut mem, "composer", ChipClient::App, 4_000);
         assert_eq!(mem.events.len(), 3);
     }

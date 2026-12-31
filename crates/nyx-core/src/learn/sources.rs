@@ -138,6 +138,17 @@ pub fn chip_outcome(surface: &str, key: &str, picked: bool, at_ms: u64) -> Vec<S
     out
 }
 
+/// A chip-to-chip transition recorded under hashed ids (`chip-tx:<from>/<to>`),
+/// never raw chip text.
+pub fn chip_transition(from_key: &str, to_key: &str, at_ms: u64) -> Vec<Signal> {
+    use sha2::{Digest, Sha256};
+    let hash12 = |s: &str| hex::encode(Sha256::digest(s.as_bytes()))[..12].to_string();
+    let id = format!("{}/{}", hash12(from_key), hash12(to_key));
+    let mut out = Vec::new();
+    push(&mut out, at_ms, Kind::Used, "chip-tx", &id);
+    out
+}
+
 /// The plan replies every plan card offered. "More on step N" is left out:
 /// it showed only when the plan had steps. No card offers them now; a pick
 /// saved before still reads, so the Learned view can show and forget it.

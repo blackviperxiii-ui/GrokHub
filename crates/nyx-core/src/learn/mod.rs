@@ -201,6 +201,7 @@ impl Engine {
             store::save_beliefs(&self.config_dir, &self.beliefs)?;
         }
         context_log::forget_all(&self.config_dir)?;
+        crate::chip_store::forget_chip_learning(&self.config_dir)?;
         decide::with_state(&self.config_dir, decide::State::forget_learned);
         Ok(())
     }
