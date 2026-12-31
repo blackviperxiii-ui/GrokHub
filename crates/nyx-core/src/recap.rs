@@ -68,12 +68,61 @@ enum Row {
     Undo(String),
 }
 
+fn strip_lead_finished(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let (head, rest) = t.split_once(':')?;
+    let head = head
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches('*')
+        .trim();
+    head.eq_ignore_ascii_case(RECAP_HEAD)
+        .then(|| rest.trim())
+        .filter(|r| !r.is_empty())
+}
+
+fn strip_redundant_prefixes(text: &str) -> String {
+    let mut cur = text.trim();
+    for _ in 0..4 {
+        let stripped = [
+            "finished",
+            "done",
+            "partly done",
+            "partly",
+            "partial",
+            "not done",
+        ]
+        .iter()
+        .find_map(|name| labeled(cur, &[*name]));
+        match stripped {
+            Some(rest) if !rest.is_empty() => cur = rest,
+            _ => break,
+        }
+    }
+    cur.to_string()
+}
+
 fn row(line: &str) -> Option<Row> {
     let line = line.trim();
     let bare = line
         .strip_prefix("- ")
         .or_else(|| line.strip_prefix("* "))
         .unwrap_or(line);
+    let bare = strip_lead_finished(bare)
+        .and_then(|after| {
+            // Only strip leading "Finished:" when followed by a status label.
+            let candidate = after
+                .trim()
+                .trim_start_matches("- ")
+                .trim_start_matches("* ");
+            row_inner(candidate).map(|_| candidate)
+        })
+        .unwrap_or(bare);
+    row_inner(bare)
+}
+
+fn row_inner(bare: &str) -> Option<Row> {
     for (status, names) in [
         (RecapStatus::Done, &["done"][..]),
         (
@@ -83,9 +132,13 @@ fn row(line: &str) -> Option<Row> {
         (RecapStatus::NotDone, &["not done", "failed", "skipped"][..]),
     ] {
         if let Some(text) = labeled(bare, names) {
+            let clean = strip_redundant_prefixes(text);
+            if clean.is_empty() {
+                return None;
+            }
             return Some(Row::Line(RecapLine {
                 status,
-                text: text.to_string(),
+                text: clean,
             }));
         }
     }
@@ -95,13 +148,55 @@ fn row(line: &str) -> Option<Row> {
     labeled(bare, &["undo"]).map(|t| Row::Undo(t.to_string()))
 }
 
+fn inline_head_row(line: &str) -> Option<Row> {
+    let line = line.trim();
+    let bare = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line);
+    let after = strip_lead_finished(bare)?;
+    match row_inner(after) {
+        Some(r @ Row::Line(_)) => Some(r),
+        _ => None,
+    }
+}
+
 /// The reply without its recap, and the recap, when the reply ends with a
 /// `Finished` block whose every line reads as a recap line and at least one
-/// names a task. Anything else stays plain chat.
+/// names a task. Also handles an inline `Finished: Done: ...` opening line
+/// without emitting a duplicate prefix. Anything else stays plain chat.
 pub fn split_recap(reply: &str) -> Option<(String, Recap)> {
     let lines: Vec<&str> = reply.lines().collect();
-    let at = lines.iter().rposition(|l| is_head(l))?;
+    if let Some(at) = lines.iter().rposition(|l| is_head(l)) {
+        let mut recap = Recap::default();
+        let mut ok = true;
+        for line in &lines[at + 1..] {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match row(line) {
+                Some(Row::Line(l)) => recap.lines.push(l),
+                Some(Row::NeedsYou(t)) => recap.needs_you.push(t),
+                Some(Row::Undo(t)) => recap.undo.push(t),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !recap.lines.is_empty() {
+            let body = lines[..at].join("\n").trim_end().to_string();
+            return Some((body, recap));
+        }
+    }
+    // Fallback: inline "Finished: Done: ..." block at the end of the reply.
+    let at = lines.iter().rposition(|l| inline_head_row(l).is_some())?;
     let mut recap = Recap::default();
+    if let Some(Row::Line(l)) = inline_head_row(lines[at]) {
+        recap.lines.push(l);
+    } else {
+        return None;
+    }
     for line in &lines[at + 1..] {
         if line.trim().is_empty() {
             continue;
@@ -111,9 +206,6 @@ pub fn split_recap(reply: &str) -> Option<(String, Recap)> {
             Row::NeedsYou(t) => recap.needs_you.push(t),
             Row::Undo(t) => recap.undo.push(t),
         }
-    }
-    if recap.lines.is_empty() {
-        return None;
     }
     let body = lines[..at].join("\n").trim_end().to_string();
     Some((body, recap))
@@ -178,5 +270,38 @@ mod tests {
             assert_eq!(split_recap(reply), None, "{reply:?}");
         }
         assert_eq!(RecapStatus::Partly.label(), "Partly done");
+    }
+
+    #[test]
+    fn finished_done_double_prefix_is_stripped_without_repeating() {
+        let (body, recap) =
+            split_recap("All checks green.\n\nFinished: Done: Fixed tests").expect("inline recap");
+        assert_eq!(body, "All checks green.");
+        assert_eq!(recap.lines, [line(RecapStatus::Done, "Fixed tests")]);
+
+        let (body, recap) =
+            split_recap("**Finished:** Done: Fixed tests\n- Not done: Skipped docs")
+                .expect("bold inline recap");
+        assert_eq!(body, "");
+        assert_eq!(
+            recap.lines,
+            [
+                line(RecapStatus::Done, "Fixed tests"),
+                line(RecapStatus::NotDone, "Skipped docs"),
+            ]
+        );
+
+        let (body, recap) = split_recap(
+            "Summary.\n\nFinished\n- Finished: Done: Fixed tests\n- Done: Done: Cleaned up",
+        )
+        .expect("nested prefix recap");
+        assert_eq!(body, "Summary.");
+        assert_eq!(
+            recap.lines,
+            [
+                line(RecapStatus::Done, "Fixed tests"),
+                line(RecapStatus::Done, "Cleaned up"),
+            ]
+        );
     }
 }

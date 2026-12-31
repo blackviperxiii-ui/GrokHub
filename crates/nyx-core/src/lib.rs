@@ -295,6 +295,7 @@ pub mod steam_wishlist;
 pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
+pub mod surface_dedup;
 pub mod sync_activity;
 pub mod sync_clock;
 pub mod sync_conflicts;
@@ -352,13 +353,19 @@ pub use amr::{
     NodeHit, NodeId, NodeType, AMR_SCHEMA,
 };
 pub use ask_offers::{
-    append_ask, automate_accept_seed, build_offer_card, clock_token, cluster_asks,
-    cluster_key_from_source, dismiss_cluster, is_ask_offer_card, may_log_ask, offer_preview,
-    suggestion_title, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
-    AskOfferSettings, OfferKind, TickInput as AskOfferTickInput, TickOutput as AskOfferTickOutput,
-    DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX, LEDGER_FILE as ASK_OFFERS_FILE, OFFER_MIN_COUNT,
-    SOURCE_PREFIX as ASK_OFFER_PREFIX, TICK_EVERY_MS as ASK_OFFER_TICK_MS,
-    WINDOW_MS as ASK_OFFER_WINDOW_MS,
+    append_ask, append_ask_with_origin, automate_accept_seed, build_offer_card,
+    circular_mean_minutes, clean_task_phrase, cleanup_ledger, clock_label_hm, clock_token,
+    cluster_asks, cluster_key_from_source, dismiss_cluster, dismiss_cluster_at, evidence_line,
+    is_ask_offer_card, is_casual_chatter, is_nyx_template_prompt, may_log_ask, may_say_most,
+    offer_preview, part_of_day_label, prune_invalid_offer_cards, suggestion_title,
+    suppress_all_until, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
+    AskOfferSettings, AskOrigin, OfferKind, TickInput as AskOfferTickInput,
+    TickOutput as AskOfferTickOutput, DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX,
+    DISMISS_COOLDOWN_MS as ASK_OFFER_DISMISS_COOLDOWN_MS, LEDGER_FILE as ASK_OFFERS_FILE,
+    LEDGER_SCHEMA_VERSION as ASK_OFFER_SCHEMA_VERSION,
+    NOT_INTERESTED_COOLDOWN_MS as ASK_OFFER_MUTE_COOLDOWN_MS, OFFER_BAND_SHARE_PCT, OFFER_MIN_ASKS,
+    OFFER_MIN_COUNT, OFFER_MIN_DAYS, SOURCE_PREFIX as ASK_OFFER_PREFIX,
+    TICK_EVERY_MS as ASK_OFFER_TICK_MS, WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
     attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,
@@ -857,8 +864,9 @@ pub use stream::{
 pub use task::{HubTask, Receipt};
 pub use text_quality::{
     classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
-    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
-    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+    explicit_private_recall_ask, has_actionable_value, has_time_bound_hint, is_echo,
+    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
+    Surface,
 };
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,
@@ -874,15 +882,11 @@ pub use trajectory::{
 };
 pub use turn_timeline::{
     append_say, append_thought, append_tool, chunk_seam, decode_tool_rows, decode_turn,
-    encode_turn, has_turn_label, label_holdback, last_say, live_reply_text, split_at_last_sentence,
-    strip_turn_labels, strip_turn_labels_keep_blank, thought_text, tool_detail_is_status,
-    tool_display_title, tool_group_label, tool_status_failed, tool_status_running,
-    turn_needs_timeline, turn_says, views_up_to_last_user, LiveBlock, LiveKind, ToolRow, TurnPart,
-};
-pub use visible_reply::{
-    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
-    user_requested_writing, visible_reply_text, visible_reply_text_for, VisibleParts,
-    VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
+    encode_turn, has_turn_label, is_expected_test_exit, label_holdback, last_say, live_reply_text,
+    split_at_last_sentence, strip_turn_labels, strip_turn_labels_keep_blank, thought_text,
+    tool_detail_is_status, tool_display_title, tool_group_label, tool_row_failed,
+    tool_status_failed, tool_status_running, turn_needs_timeline, turn_says, views_up_to_last_user,
+    LiveBlock, LiveKind, ToolRow, TurnPart,
 };
 pub use update_feed::{
     archive_digest, archived_digests, audio_check_card, automate_offer_card, automation_done_card,
@@ -916,6 +920,11 @@ pub use usage::{
 pub use verify::{
     can_mark_done, has_goal_complete, has_verify_ok, interpret_verify, verify_ok_after_user_turn,
     verify_script_path, VerifyResult,
+};
+pub use visible_reply::{
+    classify_visible_reply, scrub_leaked_assistant, scrub_leaked_assistant_for,
+    user_requested_writing, visible_reply_text, visible_reply_text_for, StepMeta, StepRole,
+    VisibleParts, VisibleReplyFilter, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
 };
 pub use voice::{
     cabin_eyes_for_turn, dedicated_voice_model, hey_grok_on_press, hey_grok_route,

@@ -31,6 +31,21 @@ pub const HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 pub const BELIEF_CAP: usize = 2_000;
 /// z² for a 95% one-sided interval (z = 1.645).
 const Z2: f32 = 2.706;
+/// z² for a 95% two-sided interval (z = 1.96).
+pub const WILSON_Z2_95_TWO_SIDED: f32 = 3.8416;
+
+/// Lower end of the Wilson score interval for `yes` successes out of `total`
+/// trials with squared critical value `z2`. Returns `0.0` when there are no
+/// positive trials.
+pub fn wilson_lower_bound_z2(yes: f32, total: f32, z2: f32) -> f32 {
+    if total <= 0.0 || yes <= 0.0 {
+        return 0.0;
+    }
+    let p = (yes / total).clamp(0.0, 1.0);
+    let centre = p + z2 / (2.0 * total);
+    let spread = (z2 * (p * (1.0 - p) / total + z2 / (4.0 * total * total))).sqrt();
+    ((centre - spread) / (1.0 + z2 / total)).clamp(0.0, 1.0)
+}
 /// Evidence a belief needs before a run against it counts as a break.
 pub const BREAK_MIN_EVIDENCE: f32 = 6.0;
 /// Votes in a row against the lean that make a break.
@@ -182,9 +197,7 @@ impl Belief {
             Some(r) => r.max(1.0 - r),
             None => 1.0,
         };
-        let centre = p + Z2 / (2.0 * n);
-        let spread = (Z2 * (p * (1.0 - p) / n + Z2 / (4.0 * n * n))).sqrt();
-        ((centre - spread) / (1.0 + Z2 / n)).clamp(0.0, 1.0)
+        wilson_lower_bound_z2(p * n, n, Z2)
     }
 
     /// Fades the counts up to `at_ms`. A signal older than the last update

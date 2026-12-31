@@ -979,6 +979,7 @@ mod auto_tune {
         let past = PastPrints {
             filament: "Hyper PLA".into(),
             seen: [(Outcome::Adhesion, 1), (Outcome::Warping, 1)].into(),
+            ..PastPrints::default()
         };
         let picks = tune(Goal::Balanced, PLA, json!({"brimWidth": 2}), None, past);
         assert_eq!(number(&picks, SettingKey::BrimWidth), Some(8.0));

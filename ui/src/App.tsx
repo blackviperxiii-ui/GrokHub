@@ -980,11 +980,16 @@ export function App() {
   }
 
   /** A task the person typed and ran on another page: Chat opens and sends it. */
-  function askNow(text: string, plan?: import("./api").SendChatPlanCtx) {
+  function askNow(
+    text: string,
+    plan?: import("./api").SendChatPlanCtx,
+    opts?: { typed?: boolean },
+  ) {
     setPrefill((now) => ({
       text,
       n: (now?.n ?? 0) + 1,
       send: true,
+      typed: opts?.typed,
       planOrigin: plan?.planOrigin,
       planTrigger: plan?.planTrigger,
     }));
@@ -1448,7 +1453,7 @@ export function App() {
             <Devices
               shown={shown}
               onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
-              onRun={askNow}
+              onRun={(text) => askNow(text, undefined, { typed: true })}
             />
           </Page>
         ) : null;

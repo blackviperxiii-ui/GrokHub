@@ -81,6 +81,7 @@ pub mod plugins;
 mod post_check;
 pub mod prefix_cache;
 pub mod prefix_guard;
+pub mod print_lab_autotune;
 mod print_lab_chat;
 pub mod temporal_memory;
 pub use print_lab_chat::fence_context as fence_print_lab_context;

@@ -1,0 +1,1 @@
+- Print Lab: restore measured pressure-advance detection in the AI pre-slice gate after calibration-memory `calibrated_tune` replaced the local advance vec.

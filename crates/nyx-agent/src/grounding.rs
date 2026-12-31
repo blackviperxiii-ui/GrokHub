@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -24,16 +24,197 @@ pub struct FailedRead {
     pub error: String,
 }
 
-/// Ledger of files/directories read vs failed during a single agent run.
+/// Ledger of files/directories read, written, touched, vs failed during a single agent run.
 #[derive(Debug, Clone, Default)]
 pub struct ReadLedger {
     pub successful_reads: BTreeSet<String>,
     pub failed_reads: Vec<FailedRead>,
     pub grep_hits: BTreeSet<String>,
+    /// Directories and repo roots touched or created during this run.
+    pub touched_roots: BTreeSet<PathBuf>,
+    /// Files created/written/edited during this run (kept apart from `successful_reads`
+    /// so `has_any_read()` still reflects read lookups only).
+    pub written_paths: BTreeSet<PathBuf>,
+    /// Canonical/normalized paths of files read via `read_file` or hit via `grep`.
+    pub successful_abs: BTreeSet<PathBuf>,
+}
+
+fn canonical_or_norm(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let s = normalize_slashed(&path.to_string_lossy());
+    if s.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+fn repo_root_for(dir: &Path) -> Option<PathBuf> {
+    let mut cur = dir;
+    for _ in 0..6 {
+        if cur.join(".git").exists()
+            || cur.join("Cargo.toml").is_file()
+            || cur.join("package.json").is_file()
+            || cur.join("pyproject.toml").is_file()
+        {
+            return Some(canonical_or_norm(cur));
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn resolve_against(raw: &str, workspace: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        nyx_core::user_home().map_or_else(|| PathBuf::from(trimmed), |h| h.join(rest))
+    } else if trimmed == "~" {
+        nyx_core::user_home().unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() || is_windows_drive_path(trimmed) {
+            p.to_path_buf()
+        } else if !workspace.as_os_str().is_empty() {
+            workspace.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    Some(expanded)
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 impl ReadLedger {
-    /// Record a `read_file`, `grep`, or `list_dir` call outcome.
+    /// Record a directory (or parent of a file) and its detected repo root.
+    pub fn note_root(&mut self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let target = if dir.is_dir() {
+            dir
+        } else if dir.is_file() {
+            match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(parent) => parent,
+                None => return,
+            }
+        } else {
+            return;
+        };
+        let canon = canonical_or_norm(target);
+        if let Some(root) = repo_root_for(&canon) {
+            self.touched_roots.insert(root);
+        }
+        self.touched_roots.insert(canon);
+        self.touched_roots.insert(target.to_path_buf());
+    }
+
+    /// Record a file created, written, or edited during this run.
+    pub fn note_write(&mut self, raw_path: &str, workspace: &Path) {
+        let Some(resolved) = resolve_against(raw_path, workspace) else {
+            return;
+        };
+        let canon = canonical_or_norm(&resolved);
+        self.written_paths.insert(canon.clone());
+        self.written_paths.insert(resolved.clone());
+        if let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.note_root(parent);
+        }
+        if let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.note_root(parent);
+        }
+    }
+
+    /// Scan a shell tool call's arguments for `working_directory`, `cd`, `mkdir`,
+    /// `git init`, `git clone`, and mentioned absolute paths, recording existing roots.
+    pub fn note_shell_command(&mut self, arguments: &str, workspace: &Path) {
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        if let Some(wd) = args
+            .get("working_directory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(resolved) = resolve_against(wd, workspace) {
+                self.note_root(&resolved);
+            }
+        }
+        let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+            return;
+        };
+        self.note_mentioned_paths(cmd);
+        let tokens = split_shell_tokens(cmd);
+        let mut i = 0;
+        while i < tokens.len() {
+            let low = tokens[i].to_ascii_lowercase();
+            let candidate = match low.as_str() {
+                "cd" | "pushd" | "set-location" => tokens.get(i + 1).map(String::as_str),
+                "mkdir" | "md" => {
+                    let mut j = i + 1;
+                    while j < tokens.len() && tokens[j].starts_with('-') {
+                        j += 1;
+                    }
+                    tokens.get(j).map(String::as_str)
+                }
+                "git" => match tokens.get(i + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("init") => {
+                        let mut j = i + 2;
+                        while j < tokens.len() && tokens[j].starts_with('-') {
+                            j += 1;
+                        }
+                        tokens.get(j).map(String::as_str)
+                    }
+                    Some("clone") => {
+                        // Last non-flag argument after `git clone <url> [<dir>]`.
+                        let mut args_after = Vec::new();
+                        let mut j = i + 2;
+                        while j < tokens.len() && !is_shell_sep(&tokens[j]) {
+                            if !tokens[j].starts_with('-') {
+                                args_after.push(tokens[j].as_str());
+                            }
+                            j += 1;
+                        }
+                        if args_after.len() >= 2 {
+                            args_after.last().copied()
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(raw) = candidate {
+                if !is_shell_sep(raw) {
+                    if let Some(resolved) = resolve_against(raw, workspace) {
+                        self.note_root(&resolved);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Record any existing directories (or parents of existing files) mentioned by
+    /// absolute path in `text`.
+    pub fn note_mentioned_paths(&mut self, text: &str) {
+        for root in extract_mentioned_roots(text) {
+            self.note_root(&root);
+        }
+    }
+
+    /// Record a `read_file`, `grep`, `list_dir`, or `glob` call outcome.
     pub fn note_tool_result(
         &mut self,
         tool: &str,
@@ -42,10 +223,25 @@ impl ReadLedger {
         failed: bool,
         output_text: &str,
     ) {
+        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        if tool == "glob" {
+            if !failed {
+                let raw = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if let Some(resolved) = resolve_against(raw, workspace) {
+                    self.note_root(&resolved);
+                } else {
+                    self.note_root(workspace);
+                }
+            }
+            return;
+        }
         if !is_read_lookup_tool(tool) {
             return;
         }
-        let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
         let raw_path = match tool {
             "read_file" => args.get("target_file").and_then(Value::as_str),
             "grep" | "list_dir" => args.get("path").and_then(Value::as_str),
@@ -65,8 +261,18 @@ impl ReadLedger {
             });
             return;
         }
+        let resolved_base = resolve_against(raw_path, workspace);
+        if let Some(ref resolved) = resolved_base {
+            self.note_root(resolved);
+        } else {
+            self.note_root(workspace);
+        }
         if !norm.is_empty() && tool == "read_file" {
             self.successful_reads.insert(norm.clone());
+            if let Some(ref resolved) = resolved_base {
+                self.successful_abs.insert(canonical_or_norm(resolved));
+                self.successful_abs.insert(resolved.clone());
+            }
         } else if matches!(tool, "grep" | "list_dir") {
             let dir = if norm.is_empty() {
                 ".".to_string()
@@ -76,11 +282,26 @@ impl ReadLedger {
             self.grep_hits.insert(format!("dir:{dir}"));
         }
         if tool == "grep" {
+            let search_root = resolved_base
+                .as_deref()
+                .filter(|p| p.is_dir())
+                .unwrap_or(workspace);
             for line in output_text.lines() {
                 if let Some((file_part, _)) = line.split_once(':') {
-                    let fnorm = normalize_rel_path(file_part.trim(), workspace);
+                    let trimmed = file_part.trim();
+                    let fnorm = normalize_rel_path(trimmed, workspace);
                     if !fnorm.is_empty() && !fnorm.contains(' ') {
                         self.grep_hits.insert(fnorm);
+                    }
+                    if !trimmed.is_empty() && !trimmed.contains(' ') {
+                        if let Some(abs) = resolve_against(trimmed, search_root) {
+                            let canon = canonical_or_norm(&abs);
+                            if canon.is_file() {
+                                self.successful_abs.insert(canon.clone());
+                                self.successful_abs.insert(abs);
+                                self.note_root(&canon);
+                            }
+                        }
                     }
                 }
             }
@@ -98,6 +319,80 @@ impl ReadLedger {
     fn covers(&self, rel_path: &str) -> bool {
         self.successful_reads.contains(rel_path) || self.grep_hits.contains(rel_path)
     }
+
+    fn covers_resolved(&self, rel_path: &str, candidate: &Path) -> bool {
+        if self.covers(rel_path) {
+            return true;
+        }
+        let canon = canonical_or_norm(candidate);
+        if self.written_paths.contains(candidate)
+            || self.written_paths.contains(&canon)
+            || self.successful_abs.contains(candidate)
+            || self.successful_abs.contains(&canon)
+        {
+            return true;
+        }
+        for root in &self.touched_roots {
+            if let Ok(stripped) = canon.strip_prefix(root) {
+                let s = normalize_slashed(&stripped.to_string_lossy());
+                if !s.is_empty() && self.covers(&s) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_shell_sep(tok: &str) -> bool {
+    matches!(tok, "&&" | "||" | ";" | "|")
+}
+
+fn split_shell_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(c);
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+            }
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None if c == ';' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                out.push(";".to_string());
+            }
+            None if c == '&' || c == '|' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                if chars.peek() == Some(&c) {
+                    chars.next();
+                    out.push(format!("{c}{c}"));
+                } else {
+                    out.push(c.to_string());
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -147,6 +442,82 @@ fn normalize_rel_path(raw: &str, workspace: &Path) -> String {
     s
 }
 
+fn abs_path_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?x)
+            (?P<win>[A-Za-z]:[\\/][^\s`"'<>|*?]+)
+            |
+            (?:^|[\s`"'(\[])(?P<unix>/[^\s`"'<>|*?\)\]]+)
+            "#,
+        )
+        .expect("valid absolute path regex")
+    })
+}
+
+/// Extract existing directories (or parents of existing files) referenced by
+/// absolute Unix or Windows paths in `text`.
+pub fn extract_mentioned_roots(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for caps in abs_path_regex().captures_iter(text) {
+        let Some(raw_m) = caps.name("win").or_else(|| caps.name("unix")) else {
+            continue;
+        };
+        let raw = raw_m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '`', '"', '\'']);
+        if raw.is_empty() || raw == "/" || raw.starts_with("//") {
+            continue;
+        }
+        // Ignore `:line` suffix on Unix/Windows absolute paths (e.g. `/tmp/a/b.rs:12`).
+        let cleaned = strip_line_suffix(raw);
+        let p = Path::new(cleaned);
+        let dir = if p.is_dir() {
+            Some(p.to_path_buf())
+        } else if p.is_file() {
+            p.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        } else {
+            None
+        };
+        let Some(dir) = dir else {
+            continue;
+        };
+        let canon = canonical_or_norm(&dir);
+        if let Some(root) = repo_root_for(&canon) {
+            if seen.insert(root.clone()) {
+                out.push(root);
+            }
+        }
+        if seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn strip_line_suffix(raw: &str) -> &str {
+    // Strip a trailing `:123` (or `:123:45`) only when it is not the Windows drive colon.
+    let mut s = raw;
+    for _ in 0..2 {
+        let Some((head, tail)) = s.rsplit_once(':') else {
+            break;
+        };
+        if head.len() <= 1 {
+            break;
+        }
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Extract repo file paths and `path:line` citations from `text`.
 pub fn extract_citations(text: &str) -> Vec<(String, String, Option<usize>)> {
     let re = path_ref_regex();
@@ -161,6 +532,15 @@ pub fn extract_citations(text: &str) -> Vec<(String, String, Option<usize>)> {
                 .rsplit([' ', '\n', '\r', '\t', '(', '['])
                 .next()
                 .is_some_and(|tok| tok.contains("://"))
+        {
+            continue;
+        }
+        // Ignore the tail of a Windows absolute path (e.g. `C:\path\to\SPEC.md`).
+        let pb = prefix.as_bytes();
+        if pb.len() >= 2
+            && pb[pb.len() - 1] == b':'
+            && pb[pb.len() - 2].is_ascii_alphabetic()
+            && m.as_str().starts_with(['\\', '/'])
         {
             continue;
         }
@@ -186,7 +566,8 @@ pub fn extract_citations(text: &str) -> Vec<(String, String, Option<usize>)> {
     out
 }
 
-/// Verify cited repo paths and `path:line` refs against `workspace` and optional `ReadLedger`.
+/// Verify cited repo paths and `path:line` refs against `workspace`, every
+/// root touched in `ledger`, and any absolute paths mentioned in `text`.
 pub fn verify_citations(
     text: &str,
     workspace: &Path,
@@ -196,10 +577,40 @@ pub fn verify_citations(
     let mut report = CitationReport::default();
     let enforce_ledger = ledger.is_some_and(|l| l.any_failed() || l.has_any_read());
 
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots = BTreeSet::new();
+    let mut push_root = |r: PathBuf| {
+        if r.as_os_str().is_empty() {
+            return;
+        }
+        if seen_roots.insert(r.clone()) {
+            roots.push(r);
+        }
+    };
+    if !workspace.as_os_str().is_empty() {
+        push_root(workspace.to_path_buf());
+        push_root(canonical_or_norm(workspace));
+    }
+    if let Some(l) = ledger {
+        for r in &l.touched_roots {
+            push_root(r.clone());
+        }
+    }
+    for r in extract_mentioned_roots(text) {
+        push_root(r);
+    }
+
     for (label, rel_path, line) in refs {
         report.cited.push(label.clone());
-        let candidate = workspace.join(&rel_path);
-        let Ok(content) = fs::read_to_string(&candidate) else {
+        let mut found: Option<(PathBuf, String)> = None;
+        for root in &roots {
+            let candidate = root.join(&rel_path);
+            if let Ok(content) = fs::read_to_string(&candidate) {
+                found = Some((candidate, content));
+                break;
+            }
+        }
+        let Some((candidate, content)) = found else {
             report.unverified.push(label);
             continue;
         };
@@ -212,7 +623,7 @@ pub fn verify_citations(
         }
         if enforce_ledger {
             if let Some(l) = ledger {
-                if !l.covers(&rel_path) {
+                if !l.covers_resolved(&rel_path, &candidate) && line.is_some() {
                     report.unread.push(label.clone());
                     report.unverified.push(label);
                 }
@@ -445,5 +856,77 @@ mod tests {
              - src/b.rs:1\n- src/b.rs:2"
         );
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn file_created_in_non_attached_touched_dir_is_grounded_and_missing_file_still_flagged() {
+        let attached = scratch("multi-attached");
+        let external = scratch("multi-external");
+        let spec_path = external.join("SPEC.md");
+        fs::write(&spec_path, "# Spec\n\nDetails here.\n").unwrap();
+
+        let mut ledger = ReadLedger::default();
+        // Record a write in the non-attached working directory.
+        ledger.note_write(&spec_path.to_string_lossy(), &attached);
+        // Simulate another read succeeding in the attached workspace so ledger enforcement is active.
+        fs::write(attached.join("README.md"), "# Home\n").unwrap();
+        ledger.note_tool_result(
+            "read_file",
+            r#"{"target_file":"README.md"}"#,
+            &attached,
+            false,
+            "# Home\n",
+        );
+
+        let reply = "Created `SPEC.md` and `SPEC.md:1`, did not create `GHOST.md`.";
+        let report = verify_citations(reply, &attached, Some(&ledger));
+        assert_eq!(
+            report.unverified,
+            vec!["GHOST.md".to_string()],
+            "SPEC.md in touched external dir must verify; GHOST.md must still be flagged"
+        );
+        assert!(report.unread.is_empty(), "{:?}", report.unread);
+
+        let _ = fs::remove_dir_all(&attached);
+        let _ = fs::remove_dir_all(&external);
+    }
+
+    #[test]
+    fn shell_command_and_mentioned_abs_path_add_candidate_roots() {
+        let attached = scratch("shell-attached");
+        let external = scratch("shell-external");
+        fs::write(external.join("SPEC.md"), "# Spec\n").unwrap();
+
+        // Via shell working_directory / cd.
+        let mut ledger = ReadLedger::default();
+        ledger.note_shell_command(
+            &serde_json::json!({
+                "command": "ls",
+                "working_directory": external.to_string_lossy()
+            })
+            .to_string(),
+            &attached,
+        );
+        let report = verify_citations("Updated `SPEC.md`.", &attached, Some(&ledger));
+        assert!(report.unverified.is_empty(), "{:?}", report.unverified);
+
+        // Via absolute path mentioned in the same turn reply (no ledger root needed).
+        let reply_with_abs = format!(
+            "Created `{}` — see `SPEC.md` (and ignore `MISSING.md`).",
+            external.join("SPEC.md").display()
+        );
+        let abs_report = verify_citations(&reply_with_abs, &attached, None);
+        assert_eq!(abs_report.unverified, vec!["MISSING.md".to_string()]);
+
+        // Windows-style absolute path tail is not misparsed as a relative citation.
+        let win_reply = r"Created `C:\Users\user\Desktop\my-app\SPEC.md`.";
+        let win_cites = extract_citations(win_reply);
+        assert!(
+            win_cites.is_empty(),
+            "Windows absolute path tail should not be extracted as relative citation: {win_cites:?}"
+        );
+
+        let _ = fs::remove_dir_all(&attached);
+        let _ = fs::remove_dir_all(&external);
     }
 }

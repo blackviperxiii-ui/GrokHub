@@ -298,28 +298,29 @@ pub(super) fn prepare_turn_context(
     // Plan→skill wiring: ship/QA, verify-before-done, multi-step follow-through (Code sessions only).
     let chat_only_turn = crate::code_guard::is_chat_only(input.conversation_id);
     let plan_skill_block =
-        (input.depth == 0 && !chat_only_turn && !no_playbook_todos && !topic_switch).then(|| {
-            let todos = crate::session_tools::todos_for(input.conversation_id);
-            let plan_text: String = todos
-                .iter()
-                .map(|t| t.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let pending = todos
-                .iter()
-                .filter(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
-                .count();
-            let ctx = crate::plan_skills::PlanSkillCtx {
-                plan_text: &plan_text,
-                change_text: user_text,
-                pending_steps: pending,
-                // Close-check owns the marking-done gate; the standing reminder
-                // covers verify-before-done for open turns.
-                marking_done: false,
-            };
-            crate::plan_skills::prompt_block(&ctx)
-        })
-        .filter(|block| !block.is_empty());
+        (input.depth == 0 && !chat_only_turn && !no_playbook_todos && !topic_switch)
+            .then(|| {
+                let todos = crate::session_tools::todos_for(input.conversation_id);
+                let plan_text: String = todos
+                    .iter()
+                    .map(|t| t.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let pending = todos
+                    .iter()
+                    .filter(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+                    .count();
+                let ctx = crate::plan_skills::PlanSkillCtx {
+                    plan_text: &plan_text,
+                    change_text: user_text,
+                    pending_steps: pending,
+                    // Close-check owns the marking-done gate; the standing reminder
+                    // covers verify-before-done for open turns.
+                    marking_done: false,
+                };
+                crate::plan_skills::prompt_block(&ctx)
+            })
+            .filter(|block| !block.is_empty());
     tools::begin_deferred_turn(input.conversation_id);
     if input.depth == 0 && !input.conversation_id.is_empty() {
         tools::start_workspace_session(input.conversation_id, input.workspace);
@@ -528,17 +529,17 @@ pub(super) fn build_step_request(
     // boards without a workspace match ask which one. Mid-turn binds use
     // the live workspace from project_folder.
     let live_ws = crate::tools::project_folder::live_workspace(input.conversation_id);
-    let workspace = live_ws
-        .as_deref()
-        .unwrap_or(input.workspace);
+    let workspace = live_ws.as_deref().unwrap_or(input.workspace);
     let board = crate::tools::board_cards::configured_board(workspace);
     let board_ask = board
         .is_none()
         .then(|| crate::tools::board_cards::board_choice_prompt(workspace))
         .flatten();
+    let notion_connected = crate::tools::board_cards::notion_connected();
     if state.turns == 1
         && board.is_none()
         && board_ask.is_none()
+        && !notion_connected
         && crate::tools::board_cards::names_board_card(user_text)
     {
         history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
@@ -595,7 +596,7 @@ pub(super) fn build_step_request(
             },
             &mut wire,
             &mut state.nested_agents,
-            input.workspace,
+            workspace,
             &model_now,
             user_text,
             input.context_length,
@@ -605,6 +606,10 @@ pub(super) fn build_step_request(
     let local_only = nyx_core::offline::enabled()
         || crate::code_panel::app_wide_local_only(&config_dir)
         || crate::code_panel::call_code_local_only(input.conversation_id, &model_now);
+    let unbound_ws = chat_isolated || workspace.as_os_str().is_empty() || !workspace.is_dir();
+    let needs_pf = !state.gate.readonly_session
+        && input.depth == 0
+        && tools::project_folder::wants_project_folder(user_text, turn_brief.as_ref(), unbound_ws);
     let mut tools = if chat_only {
         Vec::new()
     } else {
@@ -617,6 +622,12 @@ pub(super) fn build_step_request(
                 board_connector.as_deref(),
                 state.gate.readonly_session,
             );
+            if needs_pf {
+                tools::registry::remember_loaded(
+                    input.conversation_id,
+                    tools::project_folder::NAME,
+                );
+            }
         }
         let raw_tools = match (
             crate::subagent::fork_tools(input.conversation_id),
@@ -624,10 +635,22 @@ pub(super) fn build_step_request(
         ) {
             (Some(parents), _) => parents,
             (None, Some(set)) => tools::schemas_for_job(&state.gate, &set),
-            (None, None) if lean_coding => crate::slim_profile::coding_tools(
-                &state.gate,
-                &(input.conversation_id, model_now.as_str(), user_text),
-            ),
+            (None, None) if lean_coding => {
+                let mut list = crate::slim_profile::coding_tools(
+                    &state.gate,
+                    &(input.conversation_id, model_now.as_str(), user_text),
+                );
+                if needs_pf
+                    && unbound_ws
+                    && !list.iter().any(|t| {
+                        t.get("name").and_then(serde_json::Value::as_str)
+                            == Some(tools::project_folder::NAME)
+                    })
+                {
+                    list.push(tools::project_folder::schema());
+                }
+                list
+            }
             (None, None) => tools::schemas_for(&state.gate),
         };
         if raw_tools.len() > tools::rank::TOOL_CAP {
@@ -710,7 +733,7 @@ pub(super) fn build_step_request(
             && hosted_for_step(
                 &state.gate,
                 input.perms,
-                input.workspace,
+                workspace,
                 history,
                 input.conversation_id,
                 &mut state.recalled,
@@ -726,11 +749,9 @@ pub(super) fn build_step_request(
         && (board.is_some() || board_ask.is_some())
     {
         let mut card_tools = vec![crate::tools::board_cards::schema()];
-        if !req
-            .tools
-            .iter()
-            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::project_folder::NAME))
-        {
+        if !req.tools.iter().any(|t| {
+            t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::project_folder::NAME)
+        }) {
             // Keep project_folder discoverable on the same first step when
             // the chat still has no folder attached.
             if chat_isolated || input.workspace.as_os_str().is_empty() {

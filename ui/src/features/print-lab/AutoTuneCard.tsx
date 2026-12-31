@@ -10,6 +10,9 @@ const GOAL_WORDS: Record<TuneGoal, string> = {
   articulated: "moving joints",
 };
 
+const INTENT_CHIPS = ["Strong", "Fast", "Pretty"] as const;
+const MAX_INTENT_CHARS = 160;
+
 function listed(parts: string[]): string {
   return parts.length < 2 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
@@ -71,8 +74,26 @@ function formatAnalysisError(reason: string): string {
   return `Model geometry couldn't be measured: ${ended} Auto-Tune used material & goal defaults only.`;
 }
 
-/** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onOrient, onUndoOrientation, orientation, children }: {
+/** One click for a good setup, optional intent, and what the AI looked at and chose. */
+export function AutoTuneCard({
+  settings,
+  hasModel,
+  analysis,
+  analysisError,
+  tuned,
+  tuning,
+  running = false,
+  goal,
+  syncing,
+  nozzleMm = 0.4,
+  intent,
+  onIntentChange,
+  onTune,
+  onOrient,
+  onUndoOrientation,
+  orientation,
+  children,
+}: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -89,12 +110,16 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   syncing: boolean;
   /** Nozzle diameter in mm, used for thin-wall threshold matching the backend. */
   nozzleMm?: number;
+  /** Optional free-text intent for the AI review pass (max 160 chars). */
+  intent?: string;
+  onIntentChange?: (value: string) => void;
   onTune: (goal: TuneGoal) => void;
   /** Apply the measured overhang orientation when the reduction is large enough. */
   onOrient?: () => void;
   onUndoOrientation?: () => void;
   /** Portal host for the interactive OrientationSuggestion on the plate. */
   orientation?: ReactNode;
+  /** The review panel, changes and warnings, one by one. */
   children?: ReactNode;
 }) {
   const id = useId();
@@ -110,8 +135,45 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   const geometryNotes = analysis ? geometryHints(analysis, nozzleMm) : [];
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
-      <button type="button" className="auto-tune-go" disabled={tuning || running || syncing}
-        aria-describedby={`${id}-summary`} onClick={() => onTune(goal)}>
+      {onIntentChange && (
+        <div className="auto-tune-intent">
+          <label className="sr-only" htmlFor={`${id}-intent`}>
+            Optional print intent for AI review
+          </label>
+          <input
+            id={`${id}-intent`}
+            type="text"
+            maxLength={MAX_INTENT_CHARS}
+            value={intent ?? ""}
+            placeholder="Optional: strong, fast, pretty…"
+            onChange={(event) => onIntentChange(event.target.value.slice(0, MAX_INTENT_CHARS))}
+          />
+          <div className="auto-tune-intent-chips" role="group" aria-label="Quick print intents">
+            {INTENT_CHIPS.map((chip) => {
+              const lower = chip.toLowerCase();
+              const active = (intent ?? "").trim().toLowerCase() === lower;
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  className="chip"
+                  aria-pressed={active}
+                  onClick={() => onIntentChange(active ? "" : lower)}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <button
+        type="button"
+        className="auto-tune-go"
+        disabled={tuning || running || syncing}
+        aria-describedby={`${id}-summary`}
+        onClick={() => onTune(goal)}
+      >
         <Sparkles size={16} aria-hidden="true" />
         {tuning ? "Measuring your model…" : "Auto-Tune for Best Print"}
       </button>
@@ -128,7 +190,11 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
         ))}
         {moving && <p>{moving}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
-        {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
+        {tuned?.learned?.map((text) => (
+          <p key={text} className="auto-tune-learned">
+            {text}
+          </p>
+        ))}
       </div>
       {onUndoOrientation ? (
         <button type="button" className="orient-action" disabled={running || tuning} onClick={onUndoOrientation}>
