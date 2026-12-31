@@ -8,6 +8,7 @@ export const ROUTE_WHY: Record<string, string> = {
   "adult:voice_local": "Voice stays on this computer for this chat.",
   "offline:local": "Ran on this computer because you are offline.",
   "local:no_keys": "Ran on this computer because no cloud sign-in is set up.",
+  "local:cloud_wanted_unsigned": "Ran on this computer because no cloud sign-in is set up.",
   "voice:local_only": "Voice replies are set to stay on this computer.",
   "code:local_only": "This project chat is set to local models only.",
   "local:coding_first": "Tried the local coding model first.",
@@ -137,6 +138,11 @@ export function routeWhy(code: string | undefined, why?: string | null): string 
 /** The quiet line under the reason when a turn left a paid model alone. */
 export function savedLine(tokens: number | undefined): string | null {
   return tokens && tokens > 0 ? `Estimated ${tokens.toLocaleString("en-US")} frontier tokens saved` : null;
+}
+
+/** True only when a local turn wanted or tried cloud and had no cloud sign-in. */
+export function showCloudUnsignedNote(reason: string | undefined): boolean {
+  return reason === "local:cloud_wanted_unsigned";
 }
 
 export function pillLabel(place: string | undefined, model: string): string {

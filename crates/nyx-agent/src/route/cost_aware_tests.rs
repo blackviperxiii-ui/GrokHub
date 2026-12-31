@@ -1059,3 +1059,72 @@ fn every_reason_says_what_the_chat_shows() {
         assert_eq!(reason.text(), text);
     }
 }
+
+#[test]
+fn tracked_turn_hides_provisional_savings_until_finalized_and_zeroes_on_failure() {
+    let prices = Prices {
+        prompt: Some(20_000),
+        completion: Some(100_000),
+        ..Prices::default()
+    };
+    let key = "tracked-outcome";
+    begin_turn(key, 10);
+    place(key, 10, &on(Lane::Local, Some(Reason::LocalWarm)));
+    let (_, prov) = settle(key, 10, Lane::Local, true, (1_000, 200), Some(&prices));
+    assert_eq!(prov.tokens, 1_200);
+    assert!(prov.usd > 0.0);
+    assert_eq!(
+        tokens_saved(key),
+        0,
+        "pending turn hides provisional savings"
+    );
+
+    // Helper/side call with a different turn id must not clobber the active pending root turn.
+    place(key, 99, &on(Lane::FreeCloud, Some(Reason::FreeLocalCold)));
+    assert_eq!(
+        placed(key, 10).map(|p| p.lane),
+        Some(Lane::Local),
+        "pending root turn stays intact"
+    );
+    assert_eq!(placed(key, 99), None);
+
+    // Concurrent chat stays isolated.
+    begin_turn("tracked-other", 11);
+    place(
+        "tracked-other",
+        11,
+        &on(Lane::Local, Some(Reason::LocalWarm)),
+    );
+    settle(
+        "tracked-other",
+        11,
+        Lane::Local,
+        true,
+        (500, 100),
+        Some(&prices),
+    );
+    assert_eq!(finalize_turn("tracked-other", 11, false), Saved::default());
+    assert_eq!(tokens_saved("tracked-other"), 0);
+    assert_eq!(tokens_saved(key), 0, "other chat failure does not leak");
+
+    // Finalizing the first chat as succeeded publishes its provisional savings.
+    let kept = finalize_turn(key, 10, true);
+    assert_eq!(kept.tokens, 1_200);
+    assert!(kept.usd > 0.0);
+    assert_eq!(tokens_saved(key), 1_200);
+
+    // A later failed turn in the same chat resets and publishes zero.
+    begin_turn(key, 12);
+    assert_eq!(tokens_saved(key), 0);
+    place(key, 12, &on(Lane::Local, Some(Reason::LocalWarm)));
+    settle(key, 12, Lane::Local, true, (800, 200), Some(&prices));
+    assert_eq!(finalize_turn(key, 12, false), Saved::default());
+    assert_eq!(tokens_saved(key), 0);
+
+    // And a subsequent successful turn starts cleanly with no leaked failure.
+    begin_turn(key, 13);
+    place(key, 13, &on(Lane::Local, Some(Reason::LocalWarm)));
+    settle(key, 13, Lane::Local, true, (400, 100), Some(&prices));
+    assert_eq!(finalize_turn(key, 13, true).tokens, 500);
+    assert_eq!(tokens_saved(key), 500);
+}

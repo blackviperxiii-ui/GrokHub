@@ -70,6 +70,7 @@ pub(super) fn handle_empty_reply(
     state: &mut super::TurnState,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> EmptyReplyOutcome {
+    state.completion_failed = false;
     // The conversation core reads the reply the person sees; the next
     // turn's note names any slip. No model call, no edit.
     if input.depth == 0 {
@@ -113,6 +114,9 @@ pub(super) fn handle_empty_reply(
         state,
         on_event,
     ) {
+        if state.zero_tool_guard == super::ZeroToolGuard::ReportedBlocked {
+            state.completion_failed = true;
+        }
         return outcome;
     }
 
@@ -685,6 +689,9 @@ pub(super) fn handle_empty_reply(
             on_event,
         );
     }
+    if drive_blocked || unread_line {
+        state.completion_failed = true;
+    }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
 }
 
@@ -751,6 +758,7 @@ fn run_judge(
             if state.judge_rounds >= crate::judge::max_rounds(&crate::perm::config_dir()) =>
         {
             state.judge_done = true;
+            state.completion_failed = true;
             let banner = crate::judge::unmet_banner(&unmet, state.judge_rounds);
             prepend_banner(history, on_event, last_assistant, banner, &mut state.overlap_prior);
             None

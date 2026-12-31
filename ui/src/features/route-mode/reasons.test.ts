@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { ROUTE_REASON_CODES, ROUTE_WHY, ROUTE_WHY_FALLBACK, pillLabel, routeWhy, savedLine } from "./reasons";
+import {
+  ROUTE_REASON_CODES,
+  ROUTE_WHY,
+  ROUTE_WHY_FALLBACK,
+  pillLabel,
+  routeWhy,
+  savedLine,
+  showCloudUnsignedNote,
+} from "./reasons";
 
 describe("route why tooltip", () => {
   it.each(ROUTE_REASON_CODES)("maps %s to plain English", (code) => {
@@ -123,5 +131,24 @@ describe("route why tooltip", () => {
     expect(routeWhy("auto:gaming_online", "Moved to cloud because a game is running while Qwen3 Coder 30B was selected.")).toBe(
       "Moved to cloud because a game is running while Qwen3 Coder 30B was selected.",
     );
+  });
+
+  it("enables the cloud unsigned note only for local:cloud_wanted_unsigned", () => {
+    expect(routeWhy("local:cloud_wanted_unsigned")).toBe(ROUTE_WHY["local:no_keys"]);
+    expect(showCloudUnsignedNote("local:cloud_wanted_unsigned")).toBe(true);
+    for (const code of [
+      undefined,
+      "local:no_keys",
+      "local:default",
+      "route:light_chat_local",
+      "cost:local_warm",
+      "privacy:local_only",
+      "adult:local_only",
+      "mode:always_local",
+      "stage0:local_only",
+      "local:cloud_down",
+    ]) {
+      expect(showCloudUnsignedNote(code)).toBe(false);
+    }
   });
 });

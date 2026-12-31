@@ -123,12 +123,12 @@ describe("RoutePill", () => {
     expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
   });
 
-  it("hides Retry behind a one-line hint when cloud is not signed in", () => {
+  it("hides Retry behind a one-line hint when cloud was wanted and not signed in", () => {
     render(
       <RoutePill
         text="Gemma 4 E2B"
         place="local"
-        reason="local:no_keys"
+        reason="local:cloud_wanted_unsigned"
         cloudReady={false}
         frontierReady={false}
         onRetryFrontier={() => {}}
@@ -136,6 +136,74 @@ describe("RoutePill", () => {
     );
     expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
     expect(screen.getByText("Cloud isn't signed in")).toBeVisible();
+  });
+
+  it.each([
+    { label: "generic no_keys", place: "local", reason: "local:no_keys", cloudReady: false, allowRetry: true },
+    { label: "local default", place: "local", reason: "local:default", cloudReady: false, allowRetry: true },
+    { label: "light chat local", place: "local", reason: "route:light_chat_local", cloudReady: false, allowRetry: true },
+    { label: "cost local warm", place: "local", reason: "cost:local_warm", cloudReady: false, allowRetry: true },
+    { label: "missing reason", place: "local", reason: undefined, cloudReady: false, allowRetry: true },
+    { label: "cloud ready", place: "local", reason: "local:cloud_wanted_unsigned", cloudReady: true, allowRetry: true },
+    { label: "privacy local only", place: "local", reason: "privacy:local_only", cloudReady: false, allowRetry: true },
+    { label: "adult local only", place: "local", reason: "adult:local_only", cloudReady: false, allowRetry: true },
+    { label: "always local", place: "local", reason: "mode:always_local", cloudReady: false, allowRetry: true },
+    { label: "stage0 local only", place: "local", reason: "stage0:local_only", cloudReady: false, allowRetry: true },
+    { label: "retry disabled", place: "local", reason: "local:cloud_wanted_unsigned", cloudReady: false, allowRetry: false },
+    { label: "free cloud", place: "free", reason: "local:cloud_wanted_unsigned", cloudReady: false, allowRetry: true },
+    { label: "cloud reply", place: "cloud", reason: "local:cloud_wanted_unsigned", cloudReady: false, allowRetry: true },
+  ])("hides Cloud isn't signed in for $label", (c) => {
+    render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place={c.place}
+        reason={c.reason}
+        cloudReady={c.cloudReady}
+        frontierReady={false}
+        allowRetry={c.allowRetry}
+        onRetryFrontier={() => {}}
+      />,
+    );
+    expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+  });
+
+  it.each([undefined, 0])("omits saved tokens from title, aria-label, and tooltip when savedTokens is %s", async (savedTokens) => {
+    const { container } = render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="cost:local_warm"
+        savedTokens={savedTokens}
+        cloudReady={false}
+        frontierReady={false}
+      />,
+    );
+    const pill = screen.getByRole("button", { name: /Local · Gemma 4 E2B/ });
+    expect(pill.getAttribute("title")).not.toMatch(/tokens saved/i);
+    expect(pill.getAttribute("aria-label")).not.toMatch(/tokens saved/i);
+    await userEvent.click(pill);
+    expect(screen.getByRole("tooltip")).not.toHaveTextContent(/tokens saved/i);
+    expect(container.querySelector(".route-pill-saved")).toBeNull();
+  });
+
+  it("keeps positive saved tokens wording identical in title, aria-label, and tooltip", async () => {
+    const { container } = render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="cost:local_warm"
+        savedTokens={2400}
+        cloudReady={false}
+        frontierReady={false}
+      />,
+    );
+    const pill = screen.getByRole("button", { name: /Local · Gemma 4 E2B/ });
+    const expected = "Estimated 2,400 frontier tokens saved";
+    expect(pill.getAttribute("title")).toContain(expected);
+    expect(pill.getAttribute("aria-label")).toContain(expected);
+    await userEvent.hover(pill);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(expected);
+    expect(container.querySelector(".route-pill-saved")).toHaveTextContent(expected);
   });
 
   it("falls back to a generic why for an unknown reason code", async () => {
