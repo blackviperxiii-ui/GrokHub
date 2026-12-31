@@ -3,12 +3,27 @@
 //!
 //! Casual stickiness from #3651 is a special case of this policy. Exploration
 //! and near-tie score flips are not warrants.
+//!
+//! Per-conversation residency ([`ResidencyState`]) is the single source of
+//! truth for which local model a chat stays on. The upper router and the
+//! sidecar swap planner both honor it so a casual conversation cannot change
+//! models between turns without a warranted trigger.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
 use super::ask::AskKind;
 
 /// Turns a model must serve in a conversation before a score-only swap
 /// (BestFor / bandit / near-tie) is allowed. Hard warrants bypass this.
 pub const MIN_DWELL_TURNS: u32 = 2;
+
+/// Consecutive keyword-only task-class signals required before a
+/// [`SwapTrigger::TaskClassSustained`] swap. Structural signals swap at once.
+pub const KEYWORD_SHIFT_TURNS: u32 = 2;
+
+/// Cap on remembered residency rows (conversation ids only; never text).
+const RESIDENCY_CAP: usize = 256;
 
 /// Stable reason codes for Learning event log + route tips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +214,523 @@ pub fn note_switch(from_id: &str, to_id: &str, reason: SwitchReason) {
     nyx_core::learn::events::record_decision(rec);
 }
 
+// ---------------------------------------------------------------- residency
+
+/// Which work lane a conversation is resident on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResidencyLane {
+    Casual,
+    Coding,
+    Reasoning,
+    Research,
+    Adult,
+    UserPinned,
+}
+
+impl ResidencyLane {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Casual => "casual",
+            Self::Coding => "coding",
+            Self::Reasoning => "reasoning",
+            Self::Research => "research",
+            Self::Adult => "adult",
+            Self::UserPinned => "user_pinned",
+        }
+    }
+
+    /// Map an ask kind onto a residency lane.
+    pub fn from_ask(kind: AskKind) -> Self {
+        if is_casual_kind(kind) {
+            Self::Casual
+        } else if is_coding_kind(kind) {
+            Self::Coding
+        } else if matches!(kind, AskKind::Math) {
+            Self::Reasoning
+        } else if matches!(kind, AskKind::Research) {
+            Self::Research
+        } else {
+            Self::Casual
+        }
+    }
+}
+
+/// Why a local model may change inside an active conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwapTrigger {
+    /// Sustained task-class change (structural at once, or keyword ≥ 2 turns).
+    TaskClassSustained,
+    /// Load error, OOM, crash, timeout, or hard empty/looping output.
+    RealFailure,
+    /// Required tokens above 85% of the loaded model's actual window.
+    ContextOverflow,
+    /// Game, starved memory, battery/thermal step-down, or the model no longer fits.
+    HardwareContention,
+    /// User named a model, retried on Frontier, forced a Settings pick, or asked for a chat tier.
+    UserPick,
+}
+
+impl SwapTrigger {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TaskClassSustained => "residency:swap:task_class",
+            Self::RealFailure => "residency:swap:failure",
+            Self::ContextOverflow => "residency:swap:context",
+            Self::HardwareContention => "residency:swap:hardware",
+            Self::UserPick => "residency:swap:user_pick",
+        }
+    }
+
+    /// Triggers that may override a held residency lock inside the sidecar planner.
+    pub fn overrides_lock(self) -> bool {
+        matches!(
+            self,
+            Self::RealFailure | Self::ContextOverflow | Self::HardwareContention | Self::UserPick
+        )
+    }
+}
+
+/// Per-conversation record of the resident local model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidencyState {
+    pub model_id: String,
+    pub lane: ResidencyLane,
+    pub turn_index: u32,
+    pub turns_on_model: u32,
+    /// Keyword-only pending lane shift and consecutive count.
+    pub pending_shift: Option<(ResidencyLane, u32)>,
+    pub last_activity_ms: u64,
+}
+
+/// One-turn decision from [`evaluate_residency`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidencyDecision {
+    pub target_model: String,
+    pub keep_loaded: bool,
+    pub swap_trigger: Option<SwapTrigger>,
+    /// Stable evidence code (never raw user text).
+    pub evidence: &'static str,
+}
+
+impl ResidencyDecision {
+    /// True when the sidecar planner must consult residency this turn.
+    ///
+    /// Keep-loaded decisions hold the lock. Hard overrides
+    /// ([`SwapTrigger::overrides_lock`]) also keep the lock flag so
+    /// [`super::local_swap::plan`] can see [`residency_lock_override`] and
+    /// break Keep for the right reason — without letting light_start /
+    /// best_for step-ups sneak in first.
+    pub fn locks_sidecar(&self) -> bool {
+        self.keep_loaded || self.swap_trigger.is_some_and(|t| t.overrides_lock())
+    }
+}
+
+/// Inputs for one residency evaluation. Ids and flags only — never user text.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidencyInput<'a> {
+    pub conversation_id: &'a str,
+    pub now_ms: u64,
+    /// Model the chat is already on (sticky / loaded), when known.
+    pub resident_model: Option<&'a str>,
+    /// Model this turn would otherwise pick (cold start or proposed).
+    pub proposed_model: Option<&'a str>,
+    pub lane: ResidencyLane,
+    /// Structural coding / plan / design evidence this turn.
+    pub structural: bool,
+    /// Non-chat kind came from keyword cues only (no structural evidence).
+    pub keyword_only_shift: bool,
+    pub real_failure: bool,
+    pub context_overflow: bool,
+    pub hardware_contention: bool,
+    pub user_pick: bool,
+    /// Loaded model can answer casual chat (`local_ladder::fits_casual`).
+    pub loaded_fits_casual: bool,
+}
+
+static RESIDENCY: Mutex<Option<BTreeMap<String, ResidencyState>>> = Mutex::new(None);
+static LAST_DECISION: Mutex<Option<BTreeMap<String, ResidencyDecision>>> = Mutex::new(None);
+
+fn residency_map() -> MutexGuard<'static, Option<BTreeMap<String, ResidencyState>>> {
+    RESIDENCY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn decision_map() -> MutexGuard<'static, Option<BTreeMap<String, ResidencyDecision>>> {
+    LAST_DECISION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Current residency for a conversation, if any.
+pub fn residency(conversation_id: &str) -> Option<ResidencyState> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    residency_map()
+        .as_ref()
+        .and_then(|m| m.get(conversation_id).cloned())
+}
+
+/// Forget residency for tests / a wiped chat.
+pub fn clear_residency(conversation_id: &str) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    if let Some(m) = residency_map().as_mut() {
+        m.remove(conversation_id);
+    }
+    if let Some(m) = decision_map().as_mut() {
+        m.remove(conversation_id);
+    }
+}
+
+/// Last [`evaluate_residency`] decision for this conversation (this turn).
+pub fn last_decision(conversation_id: &str) -> Option<ResidencyDecision> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    decision_map()
+        .as_ref()
+        .and_then(|m| m.get(conversation_id).cloned())
+}
+
+fn remember_decision(conversation_id: &str, decision: &ResidencyDecision) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let mut g = decision_map();
+    let m = g.get_or_insert_with(BTreeMap::new);
+    if m.len() >= RESIDENCY_CAP && !m.contains_key(conversation_id) {
+        if let Some(old) = m.keys().next().cloned() {
+            m.remove(&old);
+        }
+    }
+    m.insert(conversation_id.to_string(), decision.clone());
+}
+
+#[cfg(test)]
+pub fn clear_all_residency() {
+    *residency_map() = None;
+    *decision_map() = None;
+}
+
+fn store_residency(conversation_id: &str, state: ResidencyState) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let mut g = residency_map();
+    let m = g.get_or_insert_with(BTreeMap::new);
+    if m.len() >= RESIDENCY_CAP && !m.contains_key(conversation_id) {
+        // Drop the oldest by last_activity_ms.
+        if let Some(old) = m
+            .iter()
+            .min_by_key(|(_, s)| s.last_activity_ms)
+            .map(|(k, _)| k.clone())
+        {
+            m.remove(&old);
+        }
+    }
+    m.insert(conversation_id.to_string(), state);
+}
+
+/// Evaluate and update per-conversation residency for this user turn.
+pub fn evaluate_residency(input: ResidencyInput<'_>) -> ResidencyDecision {
+    let conversation_id = input.conversation_id;
+    let decision = evaluate_residency_inner(input);
+    remember_decision(conversation_id, &decision);
+    decision
+}
+
+fn evaluate_residency_inner(input: ResidencyInput<'_>) -> ResidencyDecision {
+    let prior = residency(input.conversation_id);
+    let proposed = input
+        .proposed_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(input
+            .resident_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty()))
+        .unwrap_or("");
+
+    // Hard overrides always win.
+    if input.user_pick {
+        let target = if proposed.is_empty() {
+            prior
+                .as_ref()
+                .map(|p| p.model_id.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            proposed.to_string()
+        };
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::UserPick),
+            evidence: "user_pick",
+        };
+        commit_swap(input, prior.as_ref(), &target, input.lane, &decision);
+        return decision;
+    }
+    if input.real_failure {
+        let target = proposed.to_string();
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::RealFailure),
+            evidence: "real_failure",
+        };
+        commit_swap(input, prior.as_ref(), &target, input.lane, &decision);
+        return decision;
+    }
+    if input.context_overflow {
+        let target = proposed.to_string();
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::ContextOverflow),
+            evidence: "context_overflow",
+        };
+        commit_swap(input, prior.as_ref(), &target, input.lane, &decision);
+        return decision;
+    }
+    if input.hardware_contention {
+        let target = proposed.to_string();
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::HardwareContention),
+            evidence: "hardware",
+        };
+        commit_swap(input, prior.as_ref(), &target, input.lane, &decision);
+        return decision;
+    }
+
+    let Some(prev) = prior else {
+        // Cold start / first turn: adopt the proposed (or loaded casual) model.
+        let target = if !proposed.is_empty() {
+            proposed.to_string()
+        } else {
+            String::new()
+        };
+        let state = ResidencyState {
+            model_id: target.clone(),
+            lane: input.lane,
+            turn_index: 1,
+            turns_on_model: 1,
+            pending_shift: None,
+            last_activity_ms: input.now_ms,
+        };
+        if !input.conversation_id.is_empty() && !target.is_empty() {
+            store_residency(input.conversation_id, state);
+        }
+        return ResidencyDecision {
+            target_model: target,
+            keep_loaded: true,
+            swap_trigger: None,
+            evidence: "cold_start",
+        };
+    };
+
+    let same_lane = prev.lane == input.lane;
+
+    // Same lane, or a return to casual on a casual-capable resident model: keep.
+    if same_lane || (input.lane == ResidencyLane::Casual && input.loaded_fits_casual) {
+        let mut next = prev.clone();
+        next.turn_index = next.turn_index.saturating_add(1);
+        next.turns_on_model = next.turns_on_model.saturating_add(1);
+        next.lane = if input.lane == ResidencyLane::Casual {
+            ResidencyLane::Casual
+        } else {
+            next.lane
+        };
+        next.pending_shift = None;
+        next.last_activity_ms = input.now_ms;
+        // A warm casual-capable model stays whatever stand-in loaded it.
+        if input.loaded_fits_casual && input.lane == ResidencyLane::Casual {
+            if let Some(m) = input
+                .resident_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if next.model_id != m {
+                    next.model_id = m.to_string();
+                    next.turns_on_model = 1;
+                }
+            }
+        }
+        store_residency(input.conversation_id, next.clone());
+        return ResidencyDecision {
+            target_model: next.model_id,
+            keep_loaded: true,
+            swap_trigger: None,
+            evidence: if same_lane {
+                "same_lane"
+            } else {
+                "casual_hold"
+            },
+        };
+    }
+
+    // Lane shift toward non-casual work.
+    if input.structural {
+        let target = if !proposed.is_empty() {
+            proposed.to_string()
+        } else {
+            prev.model_id.clone()
+        };
+        let decision = ResidencyDecision {
+            target_model: target.clone(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::TaskClassSustained),
+            evidence: "structural",
+        };
+        commit_swap(input, Some(&prev), &target, input.lane, &decision);
+        return decision;
+    }
+
+    if input.keyword_only_shift {
+        let count = match prev.pending_shift {
+            Some((lane, n)) if lane == input.lane => n.saturating_add(1),
+            _ => 1,
+        };
+        if count >= KEYWORD_SHIFT_TURNS {
+            let target = if !proposed.is_empty() {
+                proposed.to_string()
+            } else {
+                prev.model_id.clone()
+            };
+            let decision = ResidencyDecision {
+                target_model: target.clone(),
+                keep_loaded: false,
+                swap_trigger: Some(SwapTrigger::TaskClassSustained),
+                evidence: "keyword_sustained",
+            };
+            commit_swap(input, Some(&prev), &target, input.lane, &decision);
+            return decision;
+        }
+        // First keyword-only shift: keep resident, record pending.
+        let mut next = prev.clone();
+        next.turn_index = next.turn_index.saturating_add(1);
+        next.turns_on_model = next.turns_on_model.saturating_add(1);
+        next.pending_shift = Some((input.lane, count));
+        next.last_activity_ms = input.now_ms;
+        store_residency(input.conversation_id, next.clone());
+        return ResidencyDecision {
+            target_model: next.model_id,
+            keep_loaded: true,
+            swap_trigger: None,
+            evidence: "keyword_hysteresis",
+        };
+    }
+
+    // Non-keyword lane change without structural (e.g. Research/Adult already
+    // classified upstream): treat as sustained.
+    let target = if !proposed.is_empty() {
+        proposed.to_string()
+    } else {
+        prev.model_id.clone()
+    };
+    let decision = ResidencyDecision {
+        target_model: target.clone(),
+        keep_loaded: false,
+        swap_trigger: Some(SwapTrigger::TaskClassSustained),
+        evidence: "lane_change",
+    };
+    commit_swap(input, Some(&prev), &target, input.lane, &decision);
+    decision
+}
+
+fn commit_swap(
+    input: ResidencyInput<'_>,
+    prior: Option<&ResidencyState>,
+    target: &str,
+    lane: ResidencyLane,
+    decision: &ResidencyDecision,
+) {
+    if input.conversation_id.is_empty() {
+        return;
+    }
+    if let (Some(from), Some(trigger)) = (prior, decision.swap_trigger) {
+        if !from.model_id.is_empty() && from.model_id != target {
+            let reason = match trigger {
+                SwapTrigger::TaskClassSustained => SwitchReason::TaskClass,
+                SwapTrigger::RealFailure => SwitchReason::Failure,
+                SwapTrigger::ContextOverflow => SwitchReason::ContextOverflow,
+                SwapTrigger::HardwareContention => SwitchReason::Hardware,
+                SwapTrigger::UserPick => SwitchReason::UserPick,
+            };
+            note_switch(&from.model_id, target, reason);
+        }
+    }
+    let same = prior.is_some_and(|p| p.model_id == target);
+    let state = ResidencyState {
+        model_id: target.to_string(),
+        lane,
+        turn_index: prior.map(|p| p.turn_index.saturating_add(1)).unwrap_or(1),
+        turns_on_model: if same {
+            prior
+                .map(|p| p.turns_on_model.saturating_add(1))
+                .unwrap_or(1)
+        } else {
+            1
+        },
+        pending_shift: None,
+        last_activity_ms: input.now_ms,
+    };
+    store_residency(input.conversation_id, state);
+}
+
+thread_local! {
+    static LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_OVERRIDE: std::cell::Cell<Option<SwapTrigger>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Arms the per-thread residency lock for the local serve path until dropped.
+pub struct ResidencyLockGuard {
+    prev_lock: bool,
+    prev_override: Option<SwapTrigger>,
+}
+
+impl ResidencyLockGuard {
+    /// Hold the sidecar on the resident model for this request thread.
+    pub fn arm(decision: &ResidencyDecision) -> Self {
+        let prev_lock = LOCK.with(|c| c.replace(decision.locks_sidecar()));
+        let prev_override =
+            LOCK_OVERRIDE.with(|c| c.replace(decision.swap_trigger.filter(|t| t.overrides_lock())));
+        Self {
+            prev_lock,
+            prev_override,
+        }
+    }
+
+    /// Clear any lock (background / helper work).
+    pub fn clear() -> Self {
+        let prev_lock = LOCK.with(|c| c.replace(false));
+        let prev_override = LOCK_OVERRIDE.with(|c| c.replace(None));
+        Self {
+            prev_lock,
+            prev_override,
+        }
+    }
+}
+
+impl Drop for ResidencyLockGuard {
+    fn drop(&mut self) {
+        LOCK.with(|c| c.set(self.prev_lock));
+        LOCK_OVERRIDE.with(|c| c.set(self.prev_override));
+    }
+}
+
+/// True when this thread's local swap must keep the resident model.
+pub fn residency_locked() -> bool {
+    LOCK.with(std::cell::Cell::get)
+}
+
+/// Override that may break the lock this turn, when set.
+pub fn residency_lock_override() -> Option<SwapTrigger> {
+    LOCK_OVERRIDE.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +771,10 @@ mod tests {
             SwitchReason::Unavailable.code(),
             "sticky:switch:unavailable"
         );
-        assert_eq!(SwitchReason::ContextOverflow.code(), "sticky:switch:context");
+        assert_eq!(
+            SwitchReason::ContextOverflow.code(),
+            "sticky:switch:context"
+        );
     }
 
     #[test]
@@ -294,5 +829,152 @@ mod tests {
         assert!(is_casual_kind(AskKind::Chat));
         // Mid-conversation ⇒ bandit must not sample (coding stickiness too).
         assert!(mid_conversation(2));
+    }
+
+    fn base_input<'a>(id: &'a str) -> ResidencyInput<'a> {
+        ResidencyInput {
+            conversation_id: id,
+            now_ms: 1_000,
+            resident_model: Some("gemma-light"),
+            proposed_model: Some("gemma-light"),
+            lane: ResidencyLane::Casual,
+            structural: false,
+            keyword_only_shift: false,
+            real_failure: false,
+            context_overflow: false,
+            hardware_contention: false,
+            user_pick: false,
+            loaded_fits_casual: true,
+        }
+    }
+
+    #[test]
+    fn residency_cold_start_keeps_proposed_model() {
+        clear_all_residency();
+        let d = evaluate_residency(base_input("res-cold"));
+        assert!(d.keep_loaded);
+        assert_eq!(d.target_model, "gemma-light");
+        assert!(d.swap_trigger.is_none());
+        assert_eq!(d.evidence, "cold_start");
+        assert_eq!(
+            residency("res-cold").map(|s| s.model_id),
+            Some("gemma-light".into())
+        );
+    }
+
+    #[test]
+    fn keyword_only_shift_needs_two_turns() {
+        clear_all_residency();
+        let _ = evaluate_residency(base_input("res-kw"));
+        let mut second = base_input("res-kw");
+        second.now_ms = 2_000;
+        second.lane = ResidencyLane::Coding;
+        second.keyword_only_shift = true;
+        second.proposed_model = Some("coder-7b");
+        let d1 = evaluate_residency(second);
+        assert!(d1.keep_loaded, "first keyword shift holds");
+        assert_eq!(d1.target_model, "gemma-light");
+        assert_eq!(d1.evidence, "keyword_hysteresis");
+        assert_eq!(
+            residency("res-kw").and_then(|s| s.pending_shift),
+            Some((ResidencyLane::Coding, 1))
+        );
+
+        let mut third = second;
+        third.now_ms = 3_000;
+        let d2 = evaluate_residency(third);
+        assert!(!d2.keep_loaded);
+        assert_eq!(d2.swap_trigger, Some(SwapTrigger::TaskClassSustained));
+        assert_eq!(d2.evidence, "keyword_sustained");
+        assert_eq!(d2.target_model, "coder-7b");
+    }
+
+    #[test]
+    fn structural_coding_swaps_on_first_turn() {
+        clear_all_residency();
+        let _ = evaluate_residency(base_input("res-struct"));
+        let mut next = base_input("res-struct");
+        next.now_ms = 2_000;
+        next.lane = ResidencyLane::Coding;
+        next.structural = true;
+        next.proposed_model = Some("coder-7b");
+        let d = evaluate_residency(next);
+        assert!(!d.keep_loaded);
+        assert_eq!(d.swap_trigger, Some(SwapTrigger::TaskClassSustained));
+        assert_eq!(d.evidence, "structural");
+        assert_eq!(d.target_model, "coder-7b");
+    }
+
+    #[test]
+    fn each_hard_override_has_a_unit_test_trigger() {
+        let cases = [
+            (SwapTrigger::RealFailure, "real_failure"),
+            (SwapTrigger::ContextOverflow, "context_overflow"),
+            (SwapTrigger::HardwareContention, "hardware"),
+            (SwapTrigger::UserPick, "user_pick"),
+        ];
+        for (trigger, evidence) in cases {
+            clear_all_residency();
+            let _ = evaluate_residency(base_input("res-ov"));
+            let mut next = base_input("res-ov");
+            next.now_ms = 2_000;
+            next.proposed_model = Some("other-model");
+            match trigger {
+                SwapTrigger::RealFailure => next.real_failure = true,
+                SwapTrigger::ContextOverflow => next.context_overflow = true,
+                SwapTrigger::HardwareContention => next.hardware_contention = true,
+                SwapTrigger::UserPick => next.user_pick = true,
+                SwapTrigger::TaskClassSustained => unreachable!(),
+            }
+            let d = evaluate_residency(next);
+            assert_eq!(d.swap_trigger, Some(trigger), "{evidence}");
+            assert!(!d.keep_loaded, "{evidence}");
+            assert_eq!(d.evidence, evidence);
+            assert!(trigger.overrides_lock());
+        }
+    }
+
+    #[test]
+    fn residency_lock_guard_is_thread_local() {
+        clear_all_residency();
+        let d = ResidencyDecision {
+            target_model: "gemma-light".into(),
+            keep_loaded: true,
+            swap_trigger: None,
+            evidence: "same_lane",
+        };
+        assert!(!residency_locked());
+        {
+            let _g = ResidencyLockGuard::arm(&d);
+            assert!(residency_locked());
+            assert!(d.locks_sidecar());
+        }
+        assert!(!residency_locked());
+        let swap = ResidencyDecision {
+            target_model: "coder".into(),
+            keep_loaded: false,
+            swap_trigger: Some(SwapTrigger::RealFailure),
+            evidence: "real_failure",
+        };
+        let _g = ResidencyLockGuard::arm(&swap);
+        // Hard overrides keep the lock flag so plan sees the override.
+        assert!(residency_locked());
+        assert!(swap.locks_sidecar());
+        assert_eq!(residency_lock_override(), Some(SwapTrigger::RealFailure));
+    }
+
+    #[test]
+    fn last_decision_remembers_evaluate_residency() {
+        clear_all_residency();
+        let d = evaluate_residency(base_input("res-last"));
+        assert_eq!(last_decision("res-last").as_ref(), Some(&d));
+        assert!(d.keep_loaded);
+        let mut next = base_input("res-last");
+        next.now_ms = 2_000;
+        next.real_failure = true;
+        next.proposed_model = Some("other-model");
+        let fail = evaluate_residency(next);
+        assert_eq!(fail.swap_trigger, Some(SwapTrigger::RealFailure));
+        assert_eq!(last_decision("res-last").as_ref(), Some(&fail));
     }
 }

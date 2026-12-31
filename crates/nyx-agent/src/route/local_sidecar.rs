@@ -348,8 +348,18 @@ pub(crate) fn plant_idle_for_test() -> u32 {
 /// Tests only: the server is up with the file `model` loaded.
 #[cfg(test)]
 pub(crate) fn plant_model_for_test(model: &Path) {
+    plant_model_for_test_with_stand_in(model, None);
+}
+
+/// Like [`plant_model_for_test`], with an explicit stand-in (e.g. StartLight).
+#[cfg(test)]
+pub(crate) fn plant_model_for_test_with_stand_in(
+    model: &Path,
+    stand_in: Option<super::local_swap::StandIn>,
+) {
     let mut side = tests::idle_child_sidecar(600, unix_secs());
     side.model = model.to_path_buf();
+    side.stand_in = stand_in;
     *global_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(side);
 }
 
@@ -4741,22 +4751,24 @@ fn resolve_requested_home(
         return (default_home.to_path_buf(), false);
     }
     let bare = raw.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(raw);
+    let same_as_running = |p: &Path| running.is_some_and(|s| s.model == *p);
     if let Some((_, p)) = on_disk.iter().find(|(m, p)| {
         m.id == bare || *p == Path::new(raw) || p.file_name().and_then(|n| n.to_str()) == Some(bare)
     }) {
-        return (p.clone(), true);
+        // Naming the already-loaded resident model is not a UserPick.
+        return (p.clone(), !same_as_running(p));
     }
     if let Some(side) = running
         && model_matches_id(&side.model, raw)
         && side.model.is_file()
     {
-        return (side.model.clone(), true);
+        return (side.model.clone(), false);
     }
     if let Some(p) = own_files(config_dir)
         .into_iter()
         .find(|p| *p == Path::new(raw) || p.file_name().and_then(|n| n.to_str()) == Some(bare))
     {
-        return (p, true);
+        return (p.clone(), !same_as_running(&p));
     }
     (default_home.to_path_buf(), false)
 }
@@ -4833,6 +4845,7 @@ fn swap_plan_for(
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
         engine_build: nyx_core::runtime_download::marked_build(config_dir),
+        residency_lock: super::sticky::residency_locked(),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -5012,6 +5025,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
         engine_build: nyx_core::runtime_download::marked_build(config_dir),
+        residency_lock: false,
     }) {
         Plan::Load {
             model,

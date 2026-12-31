@@ -3081,6 +3081,24 @@ impl Router {
                 no_route: false,
                 replaced: None,
             }
+        } else if let Some(id) = input.episode_model.map(str::trim).filter(|m| {
+            // Residency → episode_model keep for an on-device resident: honor it
+            // before chat-online-first / warm-local so a catalog id pin is not
+            // dropped on the floor. `ids` may omit locals when episode_model is
+            // set (warm_chat requires episode_model.is_none()), so admit via
+            // the warm gate / install check instead of `ids.contains`.
+            !m.is_empty()
+                && local::is_local_model(reg, m)
+                && !input.user_bench.matches_model(m)
+                && (local::eligible(&input.local, input.class, device_tokens)
+                    || local::eligible(&warm_gate, input.class, device_tokens))
+        }) {
+            rules.push("episode:keep".into());
+            ModelPick {
+                model: id.to_string(),
+                no_route: false,
+                replaced: None,
+            }
         } else if input.fleet_gpu_available && !input.adult && !online_ask {
             rules.push("local:fleet_gpu".into());
             ModelPick {

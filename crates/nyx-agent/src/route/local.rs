@@ -1866,6 +1866,20 @@ enum Own {
     Helper,
 }
 
+/// Arms the sidecar residency lock from the last [`super::sticky::evaluate_residency`]
+/// decision for this conversation — including `swap_trigger` overrides — not a
+/// synthetic always-keep. Helper / background turns clear the lock.
+pub(crate) fn arm_residency_for_serve(
+    class: &str,
+    conversation_id: &str,
+) -> super::sticky::ResidencyLockGuard {
+    let helper = super::local_scale::helper_turn(class, conversation_id);
+    match super::sticky::last_decision(conversation_id) {
+        Some(d) if !helper => super::sticky::ResidencyLockGuard::arm(&d),
+        _ => super::sticky::ResidencyLockGuard::clear(),
+    }
+}
+
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
 /// agent loop can run them and round-trip results. Background classes stay
 /// text-only via [`serve`].
@@ -1992,6 +2006,10 @@ pub(super) fn serve_request_streaming(
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
     let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
+    // Honor the real evaluate_residency decision from live::decide (including
+    // swap_trigger / keep_loaded), so RealFailure / ContextOverflow /
+    // HardwareContention / UserPick reach the sidecar lock guard.
+    let _residency_lock = arm_residency_for_serve(class, &req.conversation_id);
     let helper = super::local_scale::helper_turn(class, &req.conversation_id);
     let own = if helper {
         Own::Helper
@@ -2501,6 +2519,149 @@ pub fn scan_pii(text: &str, rt: Option<&dyn LocalRuntime>) -> PiiScan {
         redacted: out,
         regex_hits: hits,
         model_flag,
+    }
+}
+
+#[cfg(test)]
+mod residency_serve_tests {
+    use super::*;
+    use crate::route::local_swap::{self, Plan, StandIn};
+    use crate::route::sticky::{
+        self, clear_all_residency, evaluate_residency, residency_lock_override, ResidencyInput,
+        ResidencyLane, SwapTrigger,
+    };
+    use nyx_core::local_skills::TaskKind;
+    use nyx_core::local_setup;
+    use std::path::PathBuf;
+
+    static NO_MARKS: super::super::local_task::Marks = super::super::local_task::Marks::new();
+
+    fn file(id: &str) -> PathBuf {
+        PathBuf::from("/models").join(
+            local_setup::model_by_id(id)
+                .expect("catalog model")
+                .file,
+        )
+    }
+
+    #[test]
+    fn f1_last_decision_override_reaches_guard_and_plan() {
+        // Production must arm from last_decision (real swap_trigger). A
+        // synthetic keep_loaded:true / swap_trigger:None from residency()
+        // alone must not pass this test.
+        clear_all_residency();
+        let id = "f1-last-decision-override";
+        let _ = evaluate_residency(ResidencyInput {
+            conversation_id: id,
+            now_ms: 1_000,
+            resident_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            proposed_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            lane: ResidencyLane::Casual,
+            structural: false,
+            keyword_only_shift: false,
+            real_failure: false,
+            context_overflow: false,
+            hardware_contention: false,
+            user_pick: false,
+            loaded_fits_casual: true,
+        });
+        let overflow = evaluate_residency(ResidencyInput {
+            conversation_id: id,
+            now_ms: 2_000,
+            resident_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            proposed_model: Some("qwen2.5-coder-7b-instruct-q4_k_m"),
+            lane: ResidencyLane::Casual,
+            structural: false,
+            keyword_only_shift: false,
+            real_failure: false,
+            context_overflow: true,
+            hardware_contention: false,
+            user_pick: false,
+            loaded_fits_casual: true,
+        });
+        assert_eq!(overflow.swap_trigger, Some(SwapTrigger::ContextOverflow));
+        assert!(!overflow.keep_loaded);
+
+        let _g = arm_residency_for_serve("chat:default", id);
+        assert_eq!(
+            residency_lock_override(),
+            Some(SwapTrigger::ContextOverflow),
+            "F1: serve arming must surface ContextOverflow from last_decision"
+        );
+        assert!(sticky::residency_locked());
+
+        // Plan with structural coding: override must allow BestFor(Code).
+        let light = file("gemma-4-e2b-it-abliterated-q4_k");
+        let coder = file("qwen2.5-coder-7b-instruct-q4_k_m");
+        let home = file("gemma-4-26b-a4b-it-abliterated-q4_k");
+        let disk: Vec<_> = [
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "gemma-4-e2b-it-abliterated-q4_k",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
+        ]
+        .iter()
+        .map(|id| {
+            (
+                local_setup::model_by_id(id).expect("catalog"),
+                file(id),
+            )
+        })
+        .collect();
+        let start = crate::route::light_start::Start {
+            class: crate::route::light_start::TaskClass::Coding,
+            tier: crate::route::light_start::Tier::Standard,
+            pressure: crate::route::light_start::Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 2,
+            structural_coding: true,
+        };
+        let n = local_swap::Now {
+            home: &home,
+            loaded: Some((&light, Some(StandIn::StartLight))),
+            on_disk: &disk,
+            loaded_paired: false,
+            refused: &[],
+            low_battery: false,
+            kept_loaded: false,
+            forced: false,
+            in_flight: 0,
+            background_in_flight: 0,
+            secs_since_swap: u64::MAX,
+            need: crate::route::local_scale::Need::Normal,
+            scale: crate::route::local_scale::Scale {
+                room: Some(crate::route::local_scale::Room {
+                    free_vram_mb: Some(80_000),
+                    free_ram_mb: 120_000,
+                    cpu_busy_pct: Some(10),
+                    on_battery: false,
+                    unified: false,
+                }),
+                ..crate::route::local_scale::Scale::default()
+            },
+            task: Some(TaskKind::Code),
+            dynamic: true,
+            marks: &NO_MARKS,
+            chat: None,
+            explicit_pick: false,
+            start: Some(start),
+            secs_since_use: u64::MAX,
+            load_ms_per_gb: None,
+            tier_model: None,
+            engine_build: Some(13_695),
+            residency_lock: true,
+        };
+        match local_swap::plan(n) {
+            Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+                assert_eq!(model, coder);
+                assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+            }
+            other => panic!("F1: ContextOverflow override must leave Keep, got {other:?}"),
+        }
+        clear_all_residency();
     }
 }
 

@@ -617,6 +617,8 @@ pub fn restore_pending(config_dir: &Path) {
                     effort: e.effort,
                     confidence: e.confidence,
                     rules: vec![format!("ask:{}", kind.id())],
+                    structural: false,
+                    keyword_only: false,
                 },
                 start: e.start,
                 peak: e.peak,
@@ -639,11 +641,7 @@ fn evict_oldest_pending(
     if map.len() < PENDING_CAP || map.contains_key(new_key) {
         return;
     }
-    let Some(oldest_key) = map
-        .iter()
-        .min_by_key(|(_, p)| p.at)
-        .map(|(k, _)| k.clone())
-    else {
+    let Some(oldest_key) = map.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone()) else {
         return;
     };
     if let Some(old) = map.remove(&oldest_key) {

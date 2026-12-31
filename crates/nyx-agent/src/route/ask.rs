@@ -130,6 +130,9 @@ pub struct AskContext<'a> {
     pub plan_mode: bool,
     /// The kind of the previous turn in this chat, for short follow-ups.
     pub prior: Option<AskKind>,
+    /// Prior turn's kind came from keyword cues only (no structural evidence).
+    /// Follow-ups must not inherit that misread into later casual turns.
+    pub prior_keyword_only: bool,
     /// Earlier user messages in this chat (oldest first), for go-ahead
     /// inheritance through [`super::action_intent::classify`].
     pub prior_user: &'a [&'a str],
@@ -176,6 +179,10 @@ pub struct AskRead {
     pub confidence: f64,
     /// Rule ids for the route record (`ask:debug`, `ask:effort:high`, `ask:follow`).
     pub rules: Vec<String>,
+    /// Structural evidence this turn (code tokens, fences, paths, traces, equations).
+    pub structural: bool,
+    /// Non-chat kind came from keyword cues only — residency applies 2-turn hysteresis.
+    pub keyword_only: bool,
 }
 
 impl AskRead {
@@ -1569,6 +1576,78 @@ fn features(text: &str) -> Features {
 
 // ---------------------------------------------------------------- the read
 
+/// Structural coding / math evidence: fences, code tokens, paths, traces, equations.
+fn structural_evidence(f: &Features) -> bool {
+    f.fenced > 0
+        || f.code_tokens >= 2
+        || f.paths > 0
+        || f.trace > 0
+        || (f.math_symbols >= 2 && f.digits >= 2)
+}
+
+/// Everyday phrases that alone must not pull a turn out of Chat (AC-5).
+const CASUAL_DEBUG_PHRASES: &[&str] = &[
+    "why is",
+    "why isn't",
+    "why does",
+    "why won't",
+    "why do i",
+    "what's wrong",
+    "whats wrong",
+];
+const CASUAL_PLAN_PHRASES: &[&str] = &["plan", "how would you", "approach"];
+const CASUAL_DESIGN_PHRASES: &[&str] = &["design"];
+
+/// Hits from a phrase list (substring match on lowercased text).
+fn phrase_hits(lower: &str, phrases: &[&str]) -> u32 {
+    phrases.iter().filter(|p| lower.contains(*p)).count() as u32
+}
+
+/// Distinct cue count for Debug / Plan / Design keyword scoring.
+fn heavy_keyword_cues(kind: AskKind, f: &Features) -> u32 {
+    match kind {
+        AskKind::Debug => f.broken.saturating_add(f.trace),
+        AskKind::Plan => f.plan.saturating_add(f.steps),
+        AskKind::Design => f.design,
+        _ => 0,
+    }
+}
+
+/// True when Debug/Plan/Design would win only from a single casual phrase on a
+/// short everyday turn. Longer design/plan asks ("design a REST API…") keep
+/// their kind; AC-5 targets casual one-liners.
+fn only_casual_heavy_phrase(kind: AskKind, lower: &str, f: &Features) -> bool {
+    // Keep real work asks: code tokens, paths, fences, or longer prompts.
+    if f.code_words > 0 || f.code_tokens > 0 || f.paths > 0 || f.fenced > 0 {
+        return false;
+    }
+    let max_chars = match kind {
+        // Design/plan work asks are often one medium sentence; only demote
+        // short one-liners for those. Debug casual phrases can be longer.
+        AskKind::Design => 40,
+        AskKind::Plan => 35,
+        _ => 90,
+    };
+    if f.chars > max_chars {
+        return false;
+    }
+    match kind {
+        AskKind::Debug => {
+            let casual = phrase_hits(lower, CASUAL_DEBUG_PHRASES);
+            casual > 0 && heavy_keyword_cues(AskKind::Debug, f) <= casual && f.trace == 0
+        }
+        AskKind::Plan => {
+            let casual = phrase_hits(lower, CASUAL_PLAN_PHRASES);
+            casual > 0 && heavy_keyword_cues(AskKind::Plan, f) <= casual
+        }
+        AskKind::Design => {
+            let casual = phrase_hits(lower, CASUAL_DESIGN_PHRASES);
+            casual > 0 && heavy_keyword_cues(AskKind::Design, f) <= casual
+        }
+        _ => false,
+    }
+}
+
 fn score(f: &Features, cx: &AskContext<'_>) -> BTreeMap<AskKind, f64> {
     let code = (f.fenced * 3 + f.code_tokens.min(6) + f.paths.min(4) * 2 + f.inline_code.min(3))
         as f64
@@ -1902,6 +1981,7 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
             let f = features(text);
             let d = difficulty(forced, &f, cx);
             let e = effort(forced, d, &f);
+            let structural = structural_evidence(&f);
             return AskRead {
                 kind: forced,
                 stakes: stakes(text),
@@ -1909,18 +1989,38 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
                 effort: e,
                 confidence: 1.0,
                 rules,
+                structural,
+                keyword_only: false,
             };
         }
     }
     let f = features(text);
+    let structural = structural_evidence(&f);
     let scores = score(&f, cx);
     let mut ranked: Vec<(AskKind, f64)> = scores.into_iter().collect();
     // Highest score; on a tie the heavier kind wins (later in the enum is
     // more demanding), so a tie never under-serves.
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
-    let (mut kind, best) = ranked[0];
-    let second = ranked.get(1).map_or(0.0, |r| r.1);
+    let (mut kind, mut best) = ranked[0];
+    let mut second = ranked.get(1).map_or(0.0, |r| r.1);
     let mut rules = Vec::new();
+    // A single casual "why is" / "plan" / "design" / "approach" must not beat
+    // Chat without structural evidence or a second distinct cue (AC-5).
+    let lower = text.to_lowercase();
+    if matches!(kind, AskKind::Debug | AskKind::Plan | AskKind::Design)
+        && !structural
+        && !cx.plan_mode
+        && only_casual_heavy_phrase(kind, &lower, &f)
+    {
+        kind = AskKind::Chat;
+        best = ranked
+            .iter()
+            .find(|(k, _)| *k == AskKind::Chat)
+            .map(|(_, s)| *s)
+            .unwrap_or(1.5);
+        second = 0.0;
+        rules.push("ask:casual_heavy_hold".to_string());
+    }
     // Code that is broken is debugging, not an edit; a broken multi-file
     // change stays multi-file only when it clearly spans files.
     if kind == AskKind::CodeSmall && (f.broken >= 2 || f.trace >= 1) {
@@ -1939,12 +2039,25 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
         .filter(|p| !matches!(p, AskKind::Greeting | AskKind::Research))
     {
         if is_follow_up(&f, best, kind) && !f.greeting_only {
-            // Keep the chat's kind: "and the other one?" after a debug turn is debugging.
-            if prior != kind {
-                rules.push("ask:follow".to_string());
+            // A keyword-only misread must not carry into later casual turns.
+            let prior_heavy = matches!(
+                prior,
+                AskKind::Debug
+                    | AskKind::Plan
+                    | AskKind::Design
+                    | AskKind::CodeSmall
+                    | AskKind::CodeMulti
+                    | AskKind::Math
+            );
+            if !(cx.prior_keyword_only && prior_heavy) {
+                // Keep the chat's kind: "and the other one?" after a real
+                // debug turn is debugging.
+                if prior != kind {
+                    rules.push("ask:follow".to_string());
+                }
+                kind = prior;
+                confidence = confidence.max(0.5);
             }
-            kind = prior;
-            confidence = confidence.max(0.5);
         }
     }
     // Conversational reactions that name an earlier error stay chat; the
@@ -1979,6 +2092,13 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
     }
     rules.insert(0, format!("ask:{}", kind.id()));
     rules.push(format!("ask:effort:{}", rung_name(e)));
+    // Keyword-only: a non-chat kind without structural evidence (residency
+    // hysteresis applies). Agentic forced reads set keyword_only=false above.
+    let heavy = matches!(
+        kind,
+        AskKind::Debug | AskKind::Plan | AskKind::Design | AskKind::CodeSmall | AskKind::CodeMulti
+    );
+    let keyword_only = heavy && !structural && !cx.plan_mode;
     AskRead {
         kind,
         stakes,
@@ -1986,6 +2106,8 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
         effort: e,
         confidence: (confidence * 100.0).round() / 100.0,
         rules,
+        structural,
+        keyword_only,
     }
 }
 
@@ -1995,14 +2117,29 @@ pub fn read(text: &str, cx: &AskContext<'_>) -> AskRead {
 static PRIOR: Mutex<Option<PriorKinds>> = Mutex::new(None);
 const PRIOR_CAP: usize = 256;
 
+#[derive(Clone, Copy)]
+struct PriorEntry {
+    kind: AskKind,
+    keyword_only: bool,
+}
+
 #[derive(Default)]
 struct PriorKinds {
-    map: BTreeMap<String, AskKind>,
+    map: BTreeMap<String, PriorEntry>,
     order: VecDeque<String>,
 }
 
 /// The kind the previous turn in `session` was read as.
 pub fn prior(session: &str) -> Option<AskKind> {
+    prior_entry(session).map(|e| e.kind)
+}
+
+/// Whether the previous turn's kind was keyword-only (no structural evidence).
+pub fn prior_keyword_only(session: &str) -> bool {
+    prior_entry(session).is_some_and(|e| e.keyword_only)
+}
+
+fn prior_entry(session: &str) -> Option<PriorEntry> {
     if session.is_empty() {
         return None;
     }
@@ -2012,12 +2149,18 @@ pub fn prior(session: &str) -> Option<AskKind> {
 
 /// Remember `kind` as this chat's latest.
 pub fn remember(session: &str, kind: AskKind) {
+    remember_read(session, kind, false);
+}
+
+/// Remember a full ask read (kind + keyword-only flag) for follow-up inheritance.
+pub fn remember_read(session: &str, kind: AskKind, keyword_only: bool) {
     if session.is_empty() {
         return;
     }
     let mut g = PRIOR.lock().unwrap_or_else(|e| e.into_inner());
     let p = g.get_or_insert_with(PriorKinds::default);
-    if p.map.insert(session.to_string(), kind).is_none() {
+    let entry = PriorEntry { kind, keyword_only };
+    if p.map.insert(session.to_string(), entry).is_none() {
         p.order.push_back(session.to_string());
         while p.order.len() > PRIOR_CAP {
             if let Some(old) = p.order.pop_front() {
@@ -2255,6 +2398,64 @@ mod tests {
     }
 
     #[test]
+    fn single_casual_debug_plan_design_phrase_stays_chat() {
+        let none = AskContext::default();
+        for text in [
+            "why is the setup feeling off today",
+            "why does this feel weird",
+            "what's wrong with my afternoon",
+            "plan something fun for later",
+            "how would you handle a rainy day",
+            "design a chill evening",
+            "what's a good approach for dinner",
+        ] {
+            let r = read(text, &none);
+            assert!(
+                r.light_chat(),
+                "{text:?} must stay light chat, got {:?} rules={:?}",
+                r.kind,
+                r.rules
+            );
+            assert!(
+                !matches!(
+                    r.kind,
+                    AskKind::Debug
+                        | AskKind::Plan
+                        | AskKind::Design
+                        | AskKind::CodeSmall
+                        | AskKind::CodeMulti
+                ),
+                "{text:?} must not leave Chat family, got {:?}",
+                r.kind
+            );
+            assert!(!r.structural);
+        }
+    }
+
+    #[test]
+    fn keyword_only_misread_does_not_inherit_on_follow_up() {
+        let cx = AskContext {
+            prior: Some(AskKind::Debug),
+            prior_keyword_only: true,
+            ..AskContext::default()
+        };
+        let r = read("and then?", &cx);
+        assert_ne!(
+            r.kind,
+            AskKind::Debug,
+            "keyword-only prior must not inherit into a short follow-up"
+        );
+        assert!(r.light_chat() || r.kind == AskKind::Chat || r.kind == AskKind::Greeting);
+        // A real (non-keyword-only) prior still inherits.
+        let real = AskContext {
+            prior: Some(AskKind::Debug),
+            prior_keyword_only: false,
+            ..AskContext::default()
+        };
+        assert_eq!(read("and the other one?", &real).kind, AskKind::Debug);
+    }
+
+    #[test]
     fn casual_reaction_about_an_earlier_error_stays_chat_not_debug() {
         let none = AskContext::default();
         let line = "lol no i said boo because that error that came back saying you couldnt run the local model due to context issues";
@@ -2314,10 +2515,7 @@ mod tests {
             );
         }
         // A real equation still lands on Math.
-        assert_eq!(
-            read("solve 3x + 7 = 22 for x", &none).kind,
-            AskKind::Math
-        );
+        assert_eq!(read("solve 3x + 7 = 22 for x", &none).kind, AskKind::Math);
     }
 
     #[test]
@@ -2601,8 +2799,17 @@ mod tests {
             read("I have a bug!", &AskContext::default()).kind,
             AskKind::Debug
         );
+        // A bare "plan" alone stays Chat (AC-5); richer plan asks still Plan.
         assert_eq!(
             read("Make a plan!", &AskContext::default()).kind,
+            AskKind::Chat
+        );
+        assert_eq!(
+            read(
+                "Make me a plan to get to Diamond this season, step by step",
+                &AskContext::default()
+            )
+            .kind,
             AskKind::Plan
         );
     }
