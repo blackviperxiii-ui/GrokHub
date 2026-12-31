@@ -337,6 +337,8 @@ fn explain_at_medium(confidence: f64) -> AskRead {
         effort: 3,
         confidence,
         rules: vec!["ask:explain".into(), "ask:effort:medium".into()],
+        structural: false,
+        keyword_only: false,
     }
 }
 
@@ -438,6 +440,8 @@ fn a_stakes_turn_is_never_lowered_or_moved_and_stakes_rows_skip_plain_turns() {
             "ask:stakes:destructive".into(),
             "ask:effort:high".into(),
         ],
+        structural: false,
+        keyword_only: false,
     };
     let chatty = many(6, 0.95, AskKind::Chat, 2);
     let r = blend(stakes.clone(), &Q, &chatty, &cx());
@@ -603,16 +607,10 @@ fn a_finished_turn_teaches_the_cheapest_rung_that_worked() {
     // So the next turn finds nothing to learn from it.
     turn(&dir, "knn-learn", "solve 3x + 7 = 22", &[2], true);
     let bank = load_bank(&dir, 64);
-    let got: Vec<(AskKind, usize, bool)> = bank
-        .iter()
-        .map(|e| (e.kind, e.effort, e.ok))
-        .collect();
+    let got: Vec<(AskKind, usize, bool)> = bank.iter().map(|e| (e.kind, e.effort, e.ok)).collect();
     assert_eq!(
         got,
-        vec![
-            (AskKind::Explain, 3, true),
-            (AskKind::Debug, 4, false),
-        ]
+        vec![(AskKind::Explain, 3, true), (AskKind::Debug, 4, false),]
     );
     assert!(bank.iter().all(|e| e.at > 0));
     crate::memory_embed::set_test_model(None);

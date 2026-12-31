@@ -500,6 +500,10 @@ pub struct Now<'a> {
     /// The installed llama.cpp build, for the tool-call bugs it still has
     /// ([`tool_standing`]). `None` when unknown: every open bug counts.
     pub engine_build: Option<u32>,
+    /// Per-conversation residency lock: keep the resident model; ignore
+    /// light_start step-ups, leaving_light, best_for and Performance unless
+    /// a hard override (failure / context / hardware / user pick) applies.
+    pub residency_lock: bool,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -588,6 +592,33 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     local_scale::fits(mb, room, mb, local_scale::HEADROOM_MB)
 }
 
+/// True when a residency lock may be broken by a hard override this turn.
+fn residency_override(n: &Now<'_>) -> bool {
+    if !n.residency_lock {
+        return true;
+    }
+    if n.forced || n.explicit_pick || n.chat.is_some() {
+        return true;
+    }
+    if n.low_battery || n.scale.gaming {
+        return true;
+    }
+    if let Some(trigger) = super::sticky::residency_lock_override() {
+        if trigger.overrides_lock() {
+            return true;
+        }
+    }
+    // Model no longer fits → hardware contention.
+    if let (Some((running, _)), Some(room)) = (n.loaded, n.scale.room) {
+        if let Some(m) = catalog_for(running) {
+            if !still_fits(n, m, &room) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The model the next load should run.
 pub fn plan(n: Now<'_>) -> Plan {
     // Background work rides on what is loaded; it never swaps a model.
@@ -595,6 +626,10 @@ pub fn plan(n: Now<'_>) -> Plan {
         return Plan::Keep;
     }
     if keep_pick() && n.loaded == Some((n.home, None)) {
+        return Plan::Keep;
+    }
+    // Residency lock: hold the resident model through casual/general turns.
+    if n.residency_lock && n.loaded.is_some() && !residency_override(&n) {
         return Plan::Keep;
     }
     let (target, stand_in) = target(&n);
@@ -633,7 +668,9 @@ pub fn plan(n: Now<'_>) -> Plan {
     // ↔ General flip alone never counts: those classes stay on the resident
     // light model unless a warranted trigger (structural coding, agentic /
     // hard reasoning, hardware, forced pick) already chose another stand-in.
-    let leaving_light = why == Some(StandIn::StartLight)
+    // Residency lock blocks the leaving_light immediate-swap bypass.
+    let leaving_light = !n.residency_lock
+        && why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
         && n.start.is_some_and(|s| {
             s.tier > Tier::Light
@@ -902,6 +939,13 @@ fn surface_fallback_target(n: &Now<'_>, home_path: PathBuf) -> (PathBuf, Option<
 fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     let home_path = n.home.to_path_buf();
     if n.forced {
+        return (home_path, None);
+    }
+    // Residency lock: no light_start step-ups, best_for, or Performance.
+    if n.residency_lock && !residency_override(n) {
+        if let Some((running, why)) = n.loaded {
+            return (running.to_path_buf(), why);
+        }
         return (home_path, None);
     }
     // An 18+ or refusal-prone turn goes by what the job needs, not by the

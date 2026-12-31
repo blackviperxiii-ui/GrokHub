@@ -650,12 +650,7 @@ pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
     keep_session_model_kind(key, turn, model, None);
 }
 
-pub(super) fn keep_session_model_kind(
-    key: &str,
-    turn: u64,
-    model: &str,
-    ask_kind: Option<&str>,
-) {
+pub(super) fn keep_session_model_kind(key: &str, turn: u64, model: &str, ask_kind: Option<&str>) {
     let mut g = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(BTreeMap::new);
     if m.len() >= EPISODES_CAP && !m.contains_key(key) {
@@ -1019,16 +1014,21 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
 }
 
 /// Light chat on the chat surface may take the warm device model only when
-/// Code doesn't hold it and the loaded model is the user's own pick: a
-/// stand-in (18+, battery, gaming, a best-for swap) goes back on its own
-/// schedule instead of staying on to answer chat. `loaded_stand_in` is
+/// Code doesn't hold it and the loaded model is the user's own pick or a
+/// light-start stand-in: a warm StartLight model counts as warm so casual
+/// turns reuse it without a reload. Other stand-ins (18+, battery, gaming,
+/// a best-for swap) go back on their own schedule. `loaded_stand_in` is
 /// `None` when no sidecar is loaded.
 fn chat_may_use_warm(
     light_chat: bool,
     code_holds_local: bool,
     loaded_stand_in: Option<Option<super::local_swap::StandIn>>,
 ) -> bool {
-    light_chat && !code_holds_local && loaded_stand_in.is_none_or(|s| s.is_none())
+    light_chat
+        && !code_holds_local
+        && loaded_stand_in.is_none_or(|s| {
+            s.is_none() || matches!(s, Some(super::local_swap::StandIn::StartLight))
+        })
 }
 
 pub(crate) fn is_chat_surface(
@@ -1151,6 +1151,7 @@ fn decide_inspect_inner(
             planned_tools: call.planned_tools,
             plan_mode: call.plan_mode,
             prior: super::ask::prior(key),
+            prior_keyword_only: super::ask::prior_keyword_only(key),
             prior_user: &prior_refs,
         };
         let read = super::ask::read(call.text, &cx);
@@ -1496,6 +1497,15 @@ fn decide_inspect_inner(
     };
     let next_kind = ask.as_ref().map(|a| a.kind);
     let class_shift = next_kind.is_some_and(|k| super::sticky::task_class_changed(prior_kind, k));
+    let ask_structural = ask.as_ref().is_some_and(|a| a.structural);
+    let ask_keyword_only = ask.as_ref().is_some_and(|a| a.keyword_only);
+    // Keyword-only class shifts need 2-turn hysteresis; structural may drop at once.
+    let sustained_class_shift = class_shift
+        && (ask_structural
+            || !ask_keyword_only
+            || super::sticky::residency(key)
+                .and_then(|s| s.pending_shift)
+                .is_some_and(|(_, n)| n + 1 >= super::sticky::KEYWORD_SHIFT_TURNS));
     // Note: `to_frontier` is decided later (stage side); Retry on Frontier
     // still drops a local sticky via the sticky filter below.
     let clear_change = call.needs_image
@@ -1508,7 +1518,7 @@ fn decide_inspect_inner(
         || local_gate.offline_switch
         || local_gate.offline
         || attn.kind.breaks_episode_sticky()
-        || class_shift
+        || sustained_class_shift
         || contended;
     let loaded = super::local_sidecar::loaded();
     let warm_here = !off_device && super::local::warm_runtime().is_some();
@@ -1721,44 +1731,45 @@ fn decide_inspect_inner(
         // Router-wide session affinity from turn one (not only past
         // SESSION_KEEP_TOKENS). Switch only on warrants: task-class change,
         // failure/stall, hardware, user pick, unavailable, leave-reasoner.
-        session_model(key).and_then(|(model, turns)| {
-            let drop_ma = super::is_multi_agent(&model);
-            let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
-            let drop_reasoner = light_chat
-                && !class_shift
-                && super::local::is_local(&model)
-                && !super::local_ladder::fits_casual(&model);
-            if drop_ma || drop_heavy || drop_reasoner {
-                if light_chat && drop_reasoner {
-                    if let Some(to) = healthy_everyday.as_deref() {
-                        super::sticky::note_switch(
-                            &model,
-                            to,
-                            super::sticky::SwitchReason::LeaveReasoner,
-                        );
+        session_model(key)
+            .and_then(|(model, turns)| {
+                let drop_ma = super::is_multi_agent(&model);
+                let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
+                let drop_reasoner = light_chat
+                    && !class_shift
+                    && super::local::is_local(&model)
+                    && !super::local_ladder::fits_casual(&model);
+                if drop_ma || drop_heavy || drop_reasoner {
+                    if light_chat && drop_reasoner {
+                        if let Some(to) = healthy_everyday.as_deref() {
+                            super::sticky::note_switch(
+                                &model,
+                                to,
+                                super::sticky::SwitchReason::LeaveReasoner,
+                            );
+                        }
+                        healthy_everyday.clone()
+                    } else if light_chat && !clear_change {
+                        healthy_everyday.clone()
+                    } else {
+                        None
                     }
-                    healthy_everyday.clone()
-                } else if light_chat && !clear_change {
+                } else if sustained_class_shift && !light_chat {
+                    // Casual → coding/reasoning: drop the everyday sticky once a
+                    // sustained (structural or 2-turn keyword) shift is confirmed.
+                    None
+                } else {
+                    pin_turns = Some(turns);
+                    Some(model)
+                }
+            })
+            .or_else(|| {
+                if !clear_change && light_chat {
                     healthy_everyday.clone()
                 } else {
                     None
                 }
-            } else if class_shift && !light_chat {
-                // Casual → coding/reasoning: drop the everyday sticky once so
-                // the stronger pick can load; subsequent coding turns stick.
-                None
-            } else {
-                pin_turns = Some(turns);
-                Some(model)
-            }
-        })
-        .or_else(|| {
-            if !clear_change && light_chat {
-                healthy_everyday.clone()
-            } else {
-                None
-            }
-        })
+            })
     } else {
         None
     };
@@ -1970,10 +1981,81 @@ fn decide_inspect_inner(
         stage,
     };
     inspect(&input);
-    // The device is free again and the chat fits it: a new turn leaves the
-    // cloud model an earlier one kept, unless the pick is a cloud model
-    // anyway; then the kept one still has the warm prompt cache.
-    if stage_fits {
+    // Per-conversation residency: one local model per chat unless a warranted
+    // swap trigger fires. Evaluated once per user turn before choose.
+    let residency_lane = if call.adult {
+        super::sticky::ResidencyLane::Adult
+    } else if named_model.is_some() || heavy_cloud_override.is_some() {
+        super::sticky::ResidencyLane::UserPinned
+    } else {
+        next_kind
+            .map(super::sticky::ResidencyLane::from_ask)
+            .unwrap_or(super::sticky::ResidencyLane::Casual)
+    };
+    let loaded_fits_casual = loaded_local_model_owned
+        .as_deref()
+        .is_some_and(super::local_ladder::fits_casual);
+    let loaded_ctx_tokens = loaded
+        .as_ref()
+        .and_then(|l| l.launch.as_ref())
+        .map(|a| u64::from(a.ctx))
+        .filter(|&c| c > 0);
+    let context_overflow = loaded_ctx_tokens
+        .is_some_and(|w| call.ctx_tokens.saturating_mul(100) >= w.saturating_mul(85));
+    let hardware_contention = gaming_guard || contended || (auto_on && super::local::low_battery());
+    let residency = if key.is_empty() {
+        None
+    } else {
+        Some(super::sticky::evaluate_residency(
+            super::sticky::ResidencyInput {
+                conversation_id: key,
+                now_ms,
+                resident_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
+                proposed_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
+                lane: residency_lane,
+                structural: ask_structural
+                    || ask.as_ref().is_some_and(|a| {
+                        matches!(
+                            a.kind,
+                            super::ask::AskKind::CodeSmall
+                                | super::ask::AskKind::CodeMulti
+                                | super::ask::AskKind::Debug
+                        ) && a.structural
+                    }),
+                keyword_only_shift: ask_keyword_only && class_shift,
+                real_failure: stall_model.is_some() || (rejects.unwrap_or(0) > 0 && !verify_ok),
+                context_overflow,
+                hardware_contention,
+                user_pick: named_model.is_some() || heavy_cloud_override.is_some() || call.step_up,
+                loaded_fits_casual,
+            },
+        ))
+    };
+    let residency_model = residency
+        .as_ref()
+        .filter(|d| {
+            d.keep_loaded
+                && !d.target_model.is_empty()
+                && super::local::is_local(&d.target_model)
+                // Only pin the resident local model when this turn is staying
+                // on-device. Cloud-bound turns (code holds GPU, Prefer Cloud,
+                // non-local sticky) must not be forced local by residency.
+                && (light_chat || stage_fits || casual_stay)
+                && !code_holds_local
+                && !off_device
+        })
+        .map(|d| d.target_model.clone());
+    // When residency says keep the resident local model, do not clear the
+    // episode pin — Router::choose must return that model.
+    if let Some(ref m) = residency_model {
+        input.episode_model = Some(m.as_str());
+        if pin_turns.is_none() {
+            input.pin_turns = Some(1);
+        }
+    } else if stage_fits {
+        // The device is free again and the chat fits it: a new turn leaves the
+        // cloud model an earlier one kept, unless the pick is a cloud model
+        // anyway; then the kept one still has the warm prompt cache.
         input.episode_model = None;
         input.pin_turns = None;
     }
@@ -2542,7 +2624,7 @@ fn decide_inspect_inner(
     }
     if let Some(a) = &ask {
         route.rule_ids.splice(0..0, a.rules.iter().cloned());
-        super::ask::remember(key, a.kind);
+        super::ask::remember_read(key, a.kind, a.keyword_only);
         if !route.no_route && !key.is_empty() && !call.adult && chosen.is_none() {
             let chosen_base = route.base.as_deref().unwrap_or(&route.model);
             if !super::is_multi_agent(chosen_base) {
@@ -2570,9 +2652,7 @@ fn decide_inspect_inner(
                         super::sticky::SwitchReason::TaskClass
                     };
                     super::sticky::note_switch(from, chosen_base, reason);
-                    route
-                        .rule_ids
-                        .insert(0, reason.code().to_string());
+                    route.rule_ids.insert(0, reason.code().to_string());
                 }
                 // Casual sticky: remember the everyday model for this chat,
                 // local or cloud. Local Reasoning variants stay out so the
@@ -5688,6 +5768,17 @@ mod chat_warm_tests {
             Some(Some(StandIn::LowBattery))
         ));
         assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
+        // Card 2: a warm StartLight stand-in counts as warm for light chat.
+        assert!(chat_may_use_warm(
+            true,
+            false,
+            Some(Some(StandIn::StartLight))
+        ));
+        assert!(!chat_may_use_warm(
+            true,
+            true,
+            Some(Some(StandIn::StartLight))
+        ));
     }
 }
 

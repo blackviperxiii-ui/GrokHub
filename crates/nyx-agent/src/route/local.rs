@@ -1992,6 +1992,24 @@ pub(super) fn serve_request_streaming(
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
     let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
+    // Honor the per-conversation residency lock from live::decide so the
+    // sidecar planner cannot re-decide the model on a locked casual turn.
+    let _residency_lock = {
+        let decision = super::sticky::residency(&req.conversation_id).map(|s| {
+            super::sticky::ResidencyDecision {
+                target_model: s.model_id,
+                keep_loaded: true,
+                swap_trigger: None,
+                evidence: "sidecar_lock",
+            }
+        });
+        match decision {
+            Some(d) if !super::local_scale::helper_turn(class, &req.conversation_id) => {
+                super::sticky::ResidencyLockGuard::arm(&d)
+            }
+            _ => super::sticky::ResidencyLockGuard::clear(),
+        }
+    };
     let helper = super::local_scale::helper_turn(class, &req.conversation_id);
     let own = if helper {
         Own::Helper

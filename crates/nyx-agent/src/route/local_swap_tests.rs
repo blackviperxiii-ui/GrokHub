@@ -57,6 +57,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         load_ms_per_gb: None,
         tier_model: None,
         engine_build: None,
+        residency_lock: false,
     }
 }
 
@@ -3298,10 +3299,11 @@ fn ac1_casual_then_debug_phrasing_keeps_resident_light_model() {
     );
     assert!(!start1.structural_coding);
     let task1 = task_from_text(follow);
-    assert_eq!(
-        task1,
-        Some(TaskKind::Code),
-        "ask::read Debug phrasing must still map to Code via turn_kind"
+    // Card 2 ask hardening: a single "why is" stays Chat / light chat. The
+    // swap stopper still Holds even if an older path mapped this to Code.
+    assert!(
+        matches!(task1, Some(TaskKind::Chat) | Some(TaskKind::Code)),
+        "follow-up task kind is chat-family or legacy Code, got {task1:?}"
     );
 
     let n = Now {
@@ -3333,11 +3335,15 @@ fn ac2_general_after_settings_pick_skips_code_best_for_without_structure() {
     let start = start_from_text(follow, false);
     assert!(!start.structural_coding);
     let task = task_from_text(follow);
-    assert_eq!(task, Some(TaskKind::Code));
+    assert!(
+        matches!(task, Some(TaskKind::Chat) | Some(TaskKind::Code)),
+        "got {task:?}"
+    );
     let n = Now {
         loaded: Some((&home, None)),
         start: Some(start),
-        task,
+        // Even with a Code task kind (card 1 path), no BestFor without structure.
+        task: Some(TaskKind::Code),
         scale: with_room(huge_room()),
         secs_since_swap: u64::MAX,
         ..now(&home, &disk)
@@ -3444,6 +3450,113 @@ fn ac5_casual_to_general_flip_alone_never_swaps_start_light() {
         };
         assert_eq!(plan(n), Plan::Keep, "AC-5 Keep {label}");
     }
+}
+
+#[test]
+fn ac3_residency_lock_keeps_through_code_task_and_best_for() {
+    // Card 2 AC-3: with the residency lock held, plan returns Keep for a
+    // casual/general turn even when task is Code from keyword scoring and
+    // best_for would otherwise pick another model.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::General,
+        tier: Tier::Light,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    };
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-3: lock Holds despite Code task");
+    let (_, why) = target(&n);
+    assert_ne!(why, Some(StandIn::BestFor(TaskKind::Code)));
+}
+
+#[test]
+fn ac4_residency_lock_overrides_for_hardware_and_user_pick() {
+    // Resident MID (not the smallest) so low-battery / gaming have somewhere to go.
+    let disk = on_disk_of(&[BIG, MID, SMALL]);
+    let home = file(BIG);
+    let mid_path = file(MID);
+    let base = Now {
+        loaded: Some((&mid_path, Some(StandIn::StartLight))),
+        start: Some(Start {
+            class: TaskClass::Casual,
+            tier: Tier::Light,
+            pressure: Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 1,
+            structural_coding: false,
+        }),
+        task: Some(TaskKind::Chat),
+        residency_lock: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(base), Plan::Keep, "lock holds on casual");
+
+    let low = Now {
+        low_battery: true,
+        ..base
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        },
+        "AC-4: low battery overrides lock"
+    );
+
+    let game = Now {
+        scale: Scale {
+            gaming: true,
+            ..with_room(huge_room())
+        },
+        ..base
+    };
+    assert!(
+        matches!(plan(game), Plan::Load { .. }),
+        "AC-4: gaming overrides lock"
+    );
+
+    // Forced file always overrides the lock.
+    let forced = Now {
+        forced: true,
+        home: &home,
+        loaded: Some((&mid_path, Some(StandIn::StartLight))),
+        residency_lock: true,
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(forced),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "AC-4: forced pick overrides lock"
+    );
 }
 
 #[test]

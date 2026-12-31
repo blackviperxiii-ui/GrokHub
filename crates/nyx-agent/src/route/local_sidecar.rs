@@ -4833,6 +4833,7 @@ fn swap_plan_for(
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
         engine_build: nyx_core::runtime_download::marked_build(config_dir),
+        residency_lock: super::sticky::residency_locked(),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -5012,6 +5013,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
         engine_build: nyx_core::runtime_download::marked_build(config_dir),
+        residency_lock: false,
     }) {
         Plan::Load {
             model,
