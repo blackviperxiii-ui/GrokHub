@@ -24,6 +24,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { GrowthTimeline } from "./features/growth/GrowthTimeline";
+import { PlaybookMismatchReview } from "./features/learn/PlaybookMismatchReview";
 import { subscribePersonalChanges } from "./features/memory/personalChanges";
 import { ForgetLearnedPatternsRow } from "./features/settings/ForgetLearnedPatternsRow";
 
@@ -445,6 +446,7 @@ export function Learned() {
         <details className="learned-details">
           <summary>Details</summary>
           <div className="learned-details-body">
+            <PlaybookMismatchReview />
             {loopReadError && (
               <div role="status">
                 <p className="note">Couldn't read Personal learning loops: {loopReadError}</p>

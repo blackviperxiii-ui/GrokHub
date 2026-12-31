@@ -36,6 +36,7 @@ pub mod hub;
 pub mod invariants;
 pub mod ladder;
 pub mod now;
+pub mod playbook_log;
 pub mod review;
 pub mod score;
 pub mod sequence;

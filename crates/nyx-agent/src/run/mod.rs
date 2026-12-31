@@ -871,6 +871,24 @@ fn finish(
             cause.as_str(),
         );
     }
+    // Append-only playbook outcome (unknown when unresolved; never invent success).
+    if !input.conversation_id.is_empty() && nyx_core::learn::events::started() {
+        use nyx_core::learn::playbook_log::PlaybookRunOutcome;
+        let outcome = match &stop {
+            StopReason::Cancelled | StopReason::Halted => PlaybookRunOutcome::Canceled,
+            StopReason::EndTurn if cause.is_finish() => PlaybookRunOutcome::Unknown,
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+                PlaybookRunOutcome::Abandoned
+            }
+            StopReason::MaxTurns => PlaybookRunOutcome::Unknown,
+            _ => PlaybookRunOutcome::Unknown,
+        };
+        nyx_core::learn::playbook_log::log_outcome_for_session(
+            input.conversation_id,
+            outcome,
+            nyx_core::now_ms(),
+        );
+    }
     if !cause.is_finish() {
         record_run_end(input.conversation_id, &stop, cause);
     }

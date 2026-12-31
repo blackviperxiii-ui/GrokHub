@@ -6192,6 +6192,7 @@ pub fn run() {
             commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
+            commands::pulse::playbook_mismatch_summary,
             commands::pulse::forget_learned_patterns,
             commands::pulse::learned_say,
             commands::pulse::get_interests,
