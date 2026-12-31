@@ -14,6 +14,7 @@ import {
   forgetMemoryRow,
   getMemory,
   getMemoryFiles,
+  onSyncApplied,
   pauseMemoryRow,
   pinMemoryRow,
   reflectMemory,
@@ -421,10 +422,20 @@ export function Memory({
       });
     }
     const unsubscribe = subscribePersonalChanges(refreshNotes);
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (applied.memory) refreshNotes();
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
     refreshNotes();
     return () => {
       live = false;
+      dropped = true;
       unsubscribe();
+      stopSync?.();
     };
   }, [fail, loadTry]);
 

@@ -1,6 +1,7 @@
 import type { ChatEvent } from "../../api";
 import { isNewCall, joinsThought, liveTool, updatedTool, withLive, type TraceItem } from "../trace-tree/trace";
 import { collapseExactRepeat, endsForCollapse } from "./collapseExactRepeat";
+import { visibleReplyText } from "./visibleReply";
 
 /** Between two updates of one reply. */
 export const STEP_BREAK = "\n\n";
@@ -21,7 +22,10 @@ function joinPart(text: string, next: string): string {
 /** A reply as it streams. `mark` is where the text after the last tool starts:
  * a dropped draft takes back only what came after it. */
 export type ReplyFold = {
+  /** Visible reply text (leak-scrubbed). */
   text: string;
+  /** Raw model text while streaming, when it differs from `text`. */
+  raw?: string;
   mark: number;
   afterTool: boolean;
   /** Where each earlier update in `text` ends; a break follows each. */
@@ -55,27 +59,43 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
     case "text": {
       const last = fold.trace[fold.trace.length - 1];
       const cuts = fold.cuts ?? [];
-      let { text, mark } = fold;
+      let raw = fold.raw ?? fold.text;
+      let mark = fold.mark;
       let next = cuts;
       const fresh = fold.afterTool;
-      if (text && event.text && (fresh || glued(text, event.text))) {
-        text = joinPart(text, event.text);
-        next = [...cuts, fold.text.length];
+      const before = raw;
+      if (raw && event.text && (fresh || glued(raw, event.text))) {
+        raw = joinPart(raw, event.text);
+        next = [...cuts, before.length];
       } else {
         const from = cuts.length > 0 ? cuts[cuts.length - 1] + STEP_BREAK.length : 0;
-        const part = text.slice(from);
+        const part = raw.slice(from);
         const grown = part === event.text && endsForCollapse(part) ? part : collapseExactRepeat(part + event.text);
-        text = from > 0 ? text.slice(0, from) + grown : grown;
+        raw = from > 0 ? raw.slice(0, from) + grown : grown;
       }
-      if (fresh) mark = text.length - event.text.length;
+      if (fresh) mark = raw.length - event.text.length;
       return {
         ...fold,
-        text,
+        raw,
+        text: visibleReplyText(raw),
         cuts: next,
         mark,
         afterTool: fresh && !event.text,
         thinking: false,
         trace: fold.thinking ? [...fold.trace.slice(0, -1), { ...last, endedAt: now }] : fold.trace,
+      };
+    }
+    case "textReplace": {
+      // Correct the current attempt without advancing `mark`, so draftDropped
+      // can still discard it (mirrors ReplyAccum::correct).
+      const keptRaw = (fold.raw ?? fold.text).slice(0, fold.mark);
+      const raw = `${keptRaw}${event.text}`;
+      return {
+        ...fold,
+        raw,
+        text: visibleReplyText(raw),
+        thinking: false,
+        afterTool: false,
       };
     }
     case "thought":
@@ -103,14 +123,16 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
       return { ...fold, trace: fold.trace.map((item, i) => (i === at ? grown(item) : item)) };
     }
     case "draftDropped": {
+      const raw = fold.raw ?? fold.text;
       const cuts = fold.cuts ?? [];
       const at = cuts.indexOf(fold.mark - STEP_BREAK.length);
-      const kept = at < 0 ? fold.text.slice(0, fold.mark) : fold.text.slice(0, cuts[at]);
+      const keptRaw = at < 0 ? raw.slice(0, fold.mark) : raw.slice(0, cuts[at]);
       return {
         ...fold,
-        text: kept,
-        mark: kept.length,
-        cuts: cuts.filter((cut) => cut < kept.length),
+        raw: keptRaw,
+        text: visibleReplyText(keptRaw),
+        mark: keptRaw.length,
+        cuts: cuts.filter((cut) => cut < keptRaw.length),
         afterTool: at >= 0,
       };
     }

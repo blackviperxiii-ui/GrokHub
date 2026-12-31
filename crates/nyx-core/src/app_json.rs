@@ -229,10 +229,14 @@ pub fn edit(config_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> 
     let before = snapshot_safe(&map);
     change(&mut map);
     single_voice(&mut map);
+    let wakes_sync = snapshot_safe(&map) != before;
     let text =
         serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
     crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
     stamp_pref_edits(config_dir, &before, &map);
+    if wakes_sync {
+        crate::sync_signal::local_write();
+    }
     Ok(())
 }
 
@@ -283,9 +287,28 @@ fn value_contains_secret(val: &Value) -> bool {
 /// Export only allowlisted appearance, personality, and chip/behavior preferences
 /// from `app.json`. Device hardware, paths, `preferred_model`, `AccessMode`,
 /// `ConsentLedger`, and secrets are strictly excluded.
+///
+/// Stamps newly seen values into pref sync meta (for the wire).
 pub fn export_safe_app_prefs(
     config_dir: &Path,
     now_ms: u64,
+) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    export_safe_app_prefs_inner(config_dir, now_ms, true)
+}
+
+/// Scan allowlisted prefs without writing stamps. Used by item-log refresh before
+/// an inbound apply so a local HLC is not invented that would beat the peer's edit.
+pub fn scan_safe_app_prefs(
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    export_safe_app_prefs_inner(config_dir, now_ms, false)
+}
+
+fn export_safe_app_prefs_inner(
+    config_dir: &Path,
+    now_ms: u64,
+    persist_stamps: bool,
 ) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
     if !path(config_dir).is_file() {
         return Ok(Vec::new());
@@ -316,16 +339,18 @@ pub fn export_safe_app_prefs(
                     .filter(|p| !p.hlc.is_zero() && p.hash == hash)
                     .map(|p| p.hlc.clone())
                     .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(ts, "local"));
-                meta.keys.insert(
-                    (*key).to_string(),
-                    PrefSyncStamp {
-                        hash,
-                        updated_ms: ts,
-                        hlc: hlc.clone(),
-                        gone: false,
-                    },
-                );
-                meta_dirty = true;
+                if persist_stamps {
+                    meta.keys.insert(
+                        (*key).to_string(),
+                        PrefSyncStamp {
+                            hash,
+                            updated_ms: ts,
+                            hlc: hlc.clone(),
+                            gone: false,
+                        },
+                    );
+                    meta_dirty = true;
+                }
                 (ts, hlc)
             }
         };

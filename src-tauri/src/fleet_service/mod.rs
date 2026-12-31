@@ -267,7 +267,7 @@ fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = nyx_core::proc_util::command(exe);
         cmd.arg(FLEET_SERVICE_ARG)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -468,6 +468,31 @@ pub(crate) async fn sync_fleet_peer(
     let dir = state.config_dir.clone();
     let local_device_id = share.fleet().0;
     off_main(move || hub_join::sync_now(&dir, &hub_id, &local_device_id)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn ensure_chat_attachment(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    name: String,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::ensure_chat_attachment(&dir, &conversation_id, &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_chat_deferred_attachments(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_core::mesh_chat::DeferredAttachment>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(hub_join::list_chat_deferred_attachments(
+            &dir,
+            &conversation_id,
+        ))
+    })
+    .await?
 }
 
 #[tauri::command]
