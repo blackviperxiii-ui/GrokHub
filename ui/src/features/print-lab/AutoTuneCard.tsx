@@ -26,7 +26,9 @@ export function measuredWords(shape: ModelAnalysis, nozzleMm = 0.4): string {
   }
   const open = shape.meshIssues?.openEdges ?? 0;
   const non = shape.meshIssues?.nonManifoldEdges ?? 0;
-  if (open > 0 || non > 0) parts.push("open or non-manifold edges that need repair");
+  if (open > 0 && non > 0) parts.push("open and non-manifold edges");
+  else if (open > 0) parts.push("open edges");
+  else if (non > 0) parts.push("non-manifold edges");
   if (shape.joints.articulated) parts.push("parts that need to move");
   else if (shape.joints.printInPlace) parts.push("joints that print in place");
   else if (shape.bodies > 1) parts.push(`${shape.bodies} separate pieces`);
@@ -71,8 +73,13 @@ function formatAnalysisError(reason: string): string {
   return `Model geometry couldn't be measured: ${ended} Auto-Tune used material & goal defaults only.`;
 }
 
+export interface GeometryHint {
+  kind: "floating" | "repair" | "thin-pin" | "long-bridge" | "tight-gap";
+  text: string;
+}
+
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, orientation, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, nozzleMm = 0.4, onTune, onRepair, repairing = false, repairError = null, orientation, children }: {
   settings: SettingState[];
   /** A model is picked, so there is a mesh to measure. */
   hasModel: boolean;
@@ -90,6 +97,12 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   /** Nozzle diameter in mm, used for thin-wall threshold matching the backend. */
   nozzleMm?: number;
   onTune: (goal: TuneGoal) => void;
+  /** Saves a repaired STL copy of the active model without altering the original. */
+  onRepair?: () => void;
+  /** A repaired copy is currently being saved. */
+  repairing?: boolean;
+  /** Why the repair copy failed, shown outside the polite live summary. */
+  repairError?: string | null;
   /** The changes and warnings, one by one. */
   orientation?: ReactNode;
   children?: ReactNode;
@@ -98,7 +111,7 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   // A big mesh takes a while, and nothing else waits for it.
   const measuring = hasModel && !analysis && !analysisError;
   const waiting = !syncing ? null
-    : measuring ? "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile."
+    : measuring ? "Auto-Tune is ready once your model is measured. Everything else works meanwhile."
     : "Syncing the plate and presets…";
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   const skipped = tuned?.adjusted ?? [];
@@ -115,11 +128,28 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
           {formatAnalysisError(analysisError)}
         </div>
       )}
+      {repairError && (
+        <p className="error auto-tune-repair-error" role="alert">
+          {repairError}
+        </p>
+      )}
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
-        {measuring && <p><span className="studio-pill" data-tone="busy">Measuring mesh…</span></p>}
+        {measuring && !tuning && <p><span className="studio-pill" data-tone="busy">Measuring your model…</span></p>}
         {analysis && <p>{measuredWords(analysis, nozzleMm)}</p>}
         {geometryNotes.map((note) => (
-          <p key={note} className="auto-tune-geometry-hint">{note}</p>
+          <p key={note.kind} className="auto-tune-geometry-hint">
+            <span>{note.text}</span>
+            {note.kind === "repair" && onRepair && (
+              <button
+                type="button"
+                className="auto-tune-repair"
+                disabled={repairing || running || syncing}
+                onClick={onRepair}
+              >
+                {repairing ? "Repairing copy…" : "Repair copy"}
+              </button>
+            )}
+          </p>
         ))}
         {moving && <p>{moving}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
@@ -142,31 +172,47 @@ export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tune
   );
 }
 
-/** Inline geometry hints ordered: blocking-style problems first, then suggestions. */
-export function geometryHints(shape: ModelAnalysis, nozzleMm = 0.4): string[] {
-  const notes: string[] = [];
+/** Inline action hints ordered: blocking-style problems first, then adjustments.
+ * Short facts live in `measuredWords`; each hint gives only the action or effect. */
+export function geometryHints(shape: ModelAnalysis, nozzleMm = 0.4): GeometryHint[] {
+  const notes: GeometryHint[] = [];
   const floating = shape.floatingBodies ?? 0;
   if (floating > 0) {
-    notes.push(floating === 1
-      ? "One piece sits above the bed — drop it down or add supports."
-      : `${floating} pieces sit above the bed — drop them down or add supports.`);
+    notes.push({
+      kind: "floating",
+      text: floating === 1
+        ? "Drop that piece onto the bed or add supports."
+        : "Drop those pieces onto the bed or add supports.",
+    });
   }
   const open = shape.meshIssues?.openEdges ?? 0;
   const non = shape.meshIssues?.nonManifoldEdges ?? 0;
   if (open > 0 || non > 0) {
-    notes.push("Open or non-manifold edges found — use Print Lab's built-in repair before slicing.");
+    notes.push({
+      kind: "repair",
+      text: "Save a repaired copy before slicing.",
+    });
   }
   const pin = shape.thin.thinnestPinMm;
   if (pin != null && pin < nozzleMm * 4 - 1e-9) {
-    notes.push(`Thin pin (${pin.toFixed(1)} mm): outer wall slows to keep the tip from melting.`);
+    notes.push({
+      kind: "thin-pin",
+      text: "Outer wall slows on narrow tips to keep them from melting.",
+    });
   }
   const bridge = shape.bridges?.longestMm ?? 0;
   if (bridge > 10) {
-    notes.push(`Long bridge (${Math.round(bridge)} mm): overhang slowdown and bridge cooling stay on.`);
+    notes.push({
+      kind: "long-bridge",
+      text: "Overhang slowdown and bridge cooling stay on for long spans.",
+    });
   }
   const gap = shape.joints.tightestGapMm;
   if (shape.joints.printInPlace && gap != null && gap < 0.3 - 1e-9) {
-    notes.push(`Print-in-place gap is ${gap.toFixed(2)} mm (under 0.30 mm) — parts may fuse.`);
+    notes.push({
+      kind: "tight-gap",
+      text: `Print-in-place gap is ${gap.toFixed(2)} mm (under 0.30 mm) — parts may fuse.`,
+    });
   }
   return notes;
 }

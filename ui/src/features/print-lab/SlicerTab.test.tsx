@@ -8,7 +8,7 @@ import { SlicerTab } from "./SlicerTab";
 import "./SlicePlate";
 
 vi.mock("./api", () => ({
-  printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabImportDropped: vi.fn(), onPrintLabOutput: vi.fn(() => Promise.resolve(() => {})),
+  printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabImportDropped: vi.fn(), printLabRepairMesh: vi.fn(), onPrintLabOutput: vi.fn(() => Promise.resolve(() => {})),
 }));
 vi.mock("./sliceApi", () => ({
   slicerCatalog: vi.fn(),

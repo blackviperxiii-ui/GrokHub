@@ -7,7 +7,7 @@ import type { SettingState, SlicerSession } from "./sessionApi";
 import * as sliceApi from "./sliceApi";
 import { SliceForm } from "./SliceForm";
 
-vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabFleet: vi.fn(), printLabTelemetry: vi.fn() }));
+vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabFleet: vi.fn(), printLabTelemetry: vi.fn(), printLabRepairMesh: vi.fn() }));
 vi.mock("./sliceApi", () => ({ slicerCatalog: vi.fn(), slicerOptions: vi.fn() }));
 vi.mock("./sessionApi", async (original) => ({
   ...(await original<typeof sessionApi>()),
