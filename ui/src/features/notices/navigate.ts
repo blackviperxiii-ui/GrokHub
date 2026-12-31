@@ -11,7 +11,8 @@ export type NavigateTarget =
   | { kind: "printLab"; printer: string }
   | { kind: "automations" }
   | { kind: "workboard" }
-  | { kind: "pulse" };
+  | { kind: "pulse" }
+  | { kind: "channels" };
 
 /** Reads the desktop's payload; anything else is no target. */
 export function parseNavigateTarget(payload: unknown): NavigateTarget | null {
@@ -25,6 +26,7 @@ export function parseNavigateTarget(payload: unknown): NavigateTarget | null {
     case "automations":
     case "workboard":
     case "pulse":
+    case "channels":
       return { kind };
     default:
       return null;

@@ -603,6 +603,45 @@ describe("the open panel's clock", () => {
     await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
     expect(screen.getByRole("button", { name: "Do Not Disturb" })).toHaveAttribute("aria-pressed", "true");
   });
+
+  it("pairing notice body click and Enter open Phone and chat apps without running Pair", async () => {
+    const onAction = vi.fn();
+    const pairing = pushNotice(NO_NOTICES, "info", "@user on Telegram wants to message Nyx", 0, {
+      priority: "high",
+      delivery: "toast+bell",
+      category: "system",
+      from: "Phone and chat apps",
+      action: { kind: "channelPair", label: "Pair", id: "req-1" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-1" },
+      dedupKey: "channel-pair:req-1",
+    });
+    render(<NoticeBell notices={pairing} onSeen={() => {}} onClear={() => {}} onAction={onAction} {...quiet} now={0} />);
+    await openBell();
+    const item = row("@user on Telegram wants to message Nyx");
+    await userEvent.click(item);
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "@user on Telegram wants to message Nyx" }),
+      { kind: "channels", label: "Open" },
+    );
+    onAction.mockClear();
+    // Body click closes the panel; open again to exercise Enter.
+    await openBell();
+    const again = row("@user on Telegram wants to message Nyx");
+    again.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "@user on Telegram wants to message Nyx" }),
+      { kind: "channels", label: "Open" },
+    );
+    onAction.mockClear();
+    await openBell();
+    const withPair = row("@user on Telegram wants to message Nyx");
+    await userEvent.click(within(withPair).getByRole("button", { name: "Pair" }));
+    expect(onAction).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "@user on Telegram wants to message Nyx" }),
+      { kind: "channelPair", label: "Pair", id: "req-1" },
+    );
+  });
 });
 
 describe("axe", () => {

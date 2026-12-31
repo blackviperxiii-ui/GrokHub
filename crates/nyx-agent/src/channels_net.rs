@@ -16,6 +16,7 @@
 //!   nobody else is read or written to.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use std::net::{TcpStream, ToSocketAddrs};
@@ -43,6 +44,32 @@ pub const POLL_WAIT_S: u64 = 25;
 /// The error a refused bot token gives: polling again won't help.
 pub const TELEGRAM_TOKEN_REFUSED: &str =
     "Telegram refused the bot token. Paste it again from BotFather.";
+
+type TrustChangedFn = Box<dyn Fn(&Path) + Send + Sync>;
+
+static TRUST_CHANGED: OnceLock<Mutex<Option<TrustChangedFn>>> = OnceLock::new();
+
+fn trust_changed_slot() -> &'static Mutex<Option<TrustChangedFn>> {
+    TRUST_CHANGED.get_or_init(|| Mutex::new(None))
+}
+
+/// Register a desktop callback after a successful trust.json save on Telegram,
+/// Discord or Slack. Headless tests leave this unset.
+pub fn set_trust_changed(callback: Option<TrustChangedFn>) {
+    *trust_changed_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = callback;
+}
+
+fn notify_trust_changed(config_dir: &Path) {
+    if let Some(cb) = trust_changed_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        cb(config_dir);
+    }
+}
 
 /// The keychain account a channel's bot token is saved under.
 pub fn token_account(kind: ChannelKind) -> &'static str {
@@ -245,28 +272,33 @@ impl TelegramLink {
         let (messages, next) = msg_telegram::parse_updates(&reply);
         let mut polled = Polled::default();
         if !messages.is_empty() {
-            let mut trust = DmTrust::load(config_dir);
-            let mut replies = Vec::new();
-            for msg in messages {
-                match msg_telegram::step(&mut trust, msg, now_ms) {
-                    Step::Forward(m) => polled.queued.push(msg_channels::queue_message(
-                        config_dir,
-                        &Forwarded {
-                            channel: ChannelKind::Telegram,
-                            sender: &m.sender,
-                            label: &m.label,
-                            reply_to: &m.chat_id.to_string(),
-                            text: &m.text,
-                        },
-                        now_ms,
-                    )?),
-                    Step::Reply { chat_id, text } => replies.push((chat_id, text)),
-                    Step::Drop => polled.dropped += 1,
+            let replies = {
+                let _guard = msg_channels::trust_lock();
+                let mut trust = DmTrust::load(config_dir);
+                let mut replies = Vec::new();
+                for msg in messages {
+                    match msg_telegram::step(&mut trust, msg, now_ms) {
+                        Step::Forward(m) => polled.queued.push(msg_channels::queue_message(
+                            config_dir,
+                            &Forwarded {
+                                channel: ChannelKind::Telegram,
+                                sender: &m.sender,
+                                label: &m.label,
+                                reply_to: &m.chat_id.to_string(),
+                                text: &m.text,
+                            },
+                            now_ms,
+                        )?),
+                        Step::Reply { chat_id, text } => replies.push((chat_id, text)),
+                        Step::Drop => polled.dropped += 1,
+                    }
                 }
-            }
-            // The codes are saved before they're sent, so one the user is
-            // read out can always be approved.
-            trust.save(config_dir)?;
+                // The codes are saved before they're sent, so one the user is
+                // read out can always be approved.
+                trust.save(config_dir)?;
+                replies
+            };
+            notify_trust_changed(config_dir);
             for (chat_id, text) in replies {
                 match self.send(config_dir, chat_id, &text, &[]) {
                     Ok(()) => polled.replied += 1,
@@ -545,8 +577,19 @@ impl DiscordLink {
         msg: msg_discord::Incoming,
         now_ms: u64,
     ) -> Result<(), String> {
-        let mut trust = DmTrust::load(config_dir);
-        match msg_discord::step(&mut trust, msg, now_ms) {
+        let step = {
+            let _guard = msg_channels::trust_lock();
+            let mut trust = DmTrust::load(config_dir);
+            let step = msg_discord::step(&mut trust, msg, now_ms);
+            match &step {
+                msg_discord::Step::Reply { .. } | msg_discord::Step::Drop => {
+                    trust.save(config_dir)?;
+                }
+                msg_discord::Step::Forward(_) => {}
+            }
+            step
+        };
+        match step {
             msg_discord::Step::Forward(m) => {
                 msg_channels::queue_message(
                     config_dir,
@@ -563,10 +606,13 @@ impl DiscordLink {
             }
             msg_discord::Step::Reply { channel_id, text } => {
                 // Saved before it's sent, as for Telegram.
-                trust.save(config_dir)?;
+                notify_trust_changed(config_dir);
                 self.send(config_dir, &channel_id, &text, &[])
             }
-            msg_discord::Step::Drop => trust.save(config_dir),
+            msg_discord::Step::Drop => {
+                notify_trust_changed(config_dir);
+                Ok(())
+            }
         }
     }
 }
@@ -870,8 +916,19 @@ impl SlackLink {
         msg: msg_slack::Incoming,
         now_ms: u64,
     ) -> Result<(), String> {
-        let mut trust = DmTrust::load(config_dir);
-        match msg_slack::step(&mut trust, msg, now_ms) {
+        let step = {
+            let _guard = msg_channels::trust_lock();
+            let mut trust = DmTrust::load(config_dir);
+            let step = msg_slack::step(&mut trust, msg, now_ms);
+            match &step {
+                msg_slack::Step::Reply { .. } | msg_slack::Step::Drop => {
+                    trust.save(config_dir)?;
+                }
+                msg_slack::Step::Forward(_) => {}
+            }
+            step
+        };
+        match step {
             msg_slack::Step::Forward(m) => {
                 msg_channels::queue_message(
                     config_dir,
@@ -888,10 +945,13 @@ impl SlackLink {
             }
             msg_slack::Step::Reply { channel, text } => {
                 // Saved before it's sent, as for Telegram.
-                trust.save(config_dir)?;
+                notify_trust_changed(config_dir);
                 self.send(config_dir, &channel, &text, &[])
             }
-            msg_slack::Step::Drop => trust.save(config_dir),
+            msg_slack::Step::Drop => {
+                notify_trust_changed(config_dir);
+                Ok(())
+            }
         }
     }
 }
@@ -1384,7 +1444,7 @@ mod tests {
         assert_eq!(line, format!("POST /bot{TOKEN}/sendMessage HTTP/1.1"));
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
-            json!({ "chat_id": 5001, "text": msg_telegram::pairing_text(&code) })
+            json!({ "chat_id": 5001, "text": msg_telegram::telegram_pairing_text(&code) })
         );
         // The second poll starts past the first update.
         assert_eq!(

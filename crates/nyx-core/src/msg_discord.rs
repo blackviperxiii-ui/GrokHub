@@ -330,6 +330,10 @@ mod tests {
         assert_eq!(channel_id, "1200000000000000002");
         let code = trust.pending[0].code.clone();
         assert_eq!(text, crate::msg_telegram::pairing_text(&code));
+        assert!(text.contains(&code));
+        assert!(text.contains("approve it from the notification"));
+        assert!(text.contains("Connectors → Phone and chat apps"));
+        assert!(!text.contains("Telegram QR"));
         assert_eq!(step(&mut trust, msg.clone(), NOW + 1), Step::Drop);
         trust.approve(&code, NOW + 2).unwrap();
         assert_eq!(step(&mut trust, msg.clone(), NOW + 3), Step::Forward(msg));

@@ -74,6 +74,22 @@ describe("toastAllowed", () => {
     ).toBe(false);
   });
 
+  it("channel pairing high toast stays in the bell under DND, Quiet Hours, and gaming", () => {
+    const pairing = notice({
+      category: "system",
+      priority: "high",
+      delivery: "toast+bell",
+      text: "@user on Telegram wants to message Nyx",
+      dedupKey: "channel-pair:req-1",
+      action: { kind: "channelPair", label: "Pair", id: "req-1" },
+      secondary: { kind: "channelIgnore", label: "Ignore", id: "req-1" },
+    });
+    expect(toastAllowed(pairing, prefs(), { dnd: true, quiet: false, gaming: false })).toBe(false);
+    expect(toastAllowed(pairing, prefs(), { dnd: false, quiet: true, gaming: false })).toBe(false);
+    expect(toastAllowed(pairing, prefs(), { dnd: false, quiet: false, gaming: true })).toBe(false);
+    expect(toastAllowed(pairing, prefs(), NO_HUSH)).toBe(true);
+  });
+
   it("Important only keeps high and critical, drops normal", () => {
     const important = prefs({ notifyImportant: true });
     expect(toastAllowed(notice({ priority: "normal", category: "chat" }), important, NO_HUSH)).toBe(false);

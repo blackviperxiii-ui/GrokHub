@@ -75,7 +75,26 @@ function ToastItem({
       }}
     >
       <div role={liveRole} className="toast-body">
-        <span className="toast-text">{shownText(notice)}</span>
+        <span
+          className="toast-text"
+          role={notice.action?.kind === "channelPair" ? "button" : undefined}
+          tabIndex={notice.action?.kind === "channelPair" ? 0 : undefined}
+          onClick={() => {
+            if (notice.action?.kind === "channelPair" || notice.secondary?.kind === "channelIgnore") {
+              onDismiss(notice.id, false);
+              onAction(notice, { kind: "channels", label: "Open" });
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            if (notice.action?.kind !== "channelPair" && notice.secondary?.kind !== "channelIgnore") return;
+            event.preventDefault();
+            onDismiss(notice.id, false);
+            onAction(notice, { kind: "channels", label: "Open" });
+          }}
+        >
+          {shownText(notice)}
+        </span>
         {[notice.action, notice.secondary].map(
           (action) =>
             action && (
@@ -83,7 +102,8 @@ function ToastItem({
                 key={action.kind}
                 type="button"
                 className="toast-action"
-                onClick={() => {
+                onClick={(event) => {
+                  event.stopPropagation();
                   onDismiss(notice.id, false);
                   onAction(notice, action);
                 }}

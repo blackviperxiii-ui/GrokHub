@@ -32,6 +32,32 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+const pairingApi = vi.hoisted(() => ({
+  getChannelPairingRequests: vi.fn(async () => [] as Array<{
+    id: string;
+    channel: "telegram" | "discord" | "slack";
+    channelName: string;
+    label: string;
+    expiresMs: number;
+    notified: boolean;
+  }>),
+  markChannelPairingNotified: vi.fn(async () => null),
+  approveChannelPairing: vi.fn(),
+  ignoreChannelPairing: vi.fn(),
+}));
+vi.mock("./channelsApi", async () => {
+  const actual = await vi.importActual<typeof import("./channelsApi")>("./channelsApi");
+  return { ...actual, ...pairingApi };
+});
+const transportMock = vi.hoisted(() => ({
+  inShell: vi.fn(() => true),
+  subscribe: vi.fn(async () => () => {}),
+}));
+vi.mock("./transport", async () => {
+  const actual = await vi.importActual<typeof import("./transport")>("./transport");
+  return { ...actual, inShell: () => transportMock.inShell(), subscribe: transportMock.subscribe };
+});
+
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
 import {
   clearHomeSnapshotCache,
@@ -185,6 +211,11 @@ const tile = (name: string) => screen.getByRole("gridcell", { name });
 describe("Home", () => {
   beforeEach(() => {
     clearHomeSnapshotCache();
+    // Default off so remote openExternal still uses window.open in this file.
+    transportMock.inShell.mockReset().mockReturnValue(false);
+    transportMock.subscribe.mockReset().mockImplementation(async () => () => {});
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
+    pairingApi.markChannelPairingNotified.mockReset().mockResolvedValue(null);
     let lastPage: HomePage | null = null;
     api.getHome.mockReset();
     api.getHomeLayout.mockReset().mockImplementation(async (conversationId?: string) => {
@@ -733,6 +764,34 @@ describe("Home", () => {
     await screen.findByRole("grid", { name: "Tiles" });
     expect(screen.queryByRole("button", { name: "Message me from my phone" })).toBeNull();
     expect(screen.queryByText(/Telegram connected/)).not.toBeInTheDocument();
+  });
+
+  it("shows a pending-pair badge on the phone tile even when nobody is paired yet", async () => {
+    transportMock.inShell.mockReturnValue(true);
+    api.getHome.mockResolvedValue(PAGE);
+    pairingApi.getChannelPairingRequests.mockResolvedValue([
+      {
+        id: "r1",
+        channel: "telegram",
+        channelName: "Telegram",
+        label: "@one",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+      {
+        id: "r2",
+        channel: "discord",
+        channelName: "Discord",
+        label: "@two",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+    ]);
+    render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+    const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+    await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("2 waiting to pair")));
+    expect(phoneBtn).toHaveTextContent("2");
+    expect(phoneBtn).toHaveTextContent("2 waiting to pair");
   });
 
   it.each([

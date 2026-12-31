@@ -15,12 +15,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::pair::{ct_eq, make_pair_code, normalize_code};
+
+/// Process-wide lock for every trust.json read-modify-write. Hold it only for
+/// the file mutation, never across network sends.
+static TRUST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Locks trust.json mutations for this process.
+pub fn trust_lock() -> MutexGuard<'static, ()> {
+    TRUST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stable, non-secret id for one pending pairing request (16 random bytes as hex).
+pub const REQUEST_ID_LEN: usize = 32;
+
+fn new_request_id() -> String {
+    let mut bytes = [0u8; REQUEST_ID_LEN / 2];
+    crate::fill_random(&mut bytes);
+    hex::encode(bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -144,6 +166,9 @@ pub const START_SECRET_LEN: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pending {
+    /// Stable id for one-tap Pair / Ignore. Separate from the pairing code.
+    #[serde(default)]
+    pub id: String,
     pub channel: ChannelKind,
     /// The channel's own id for the sender (a Telegram chat id, a Discord user id).
     pub sender: String,
@@ -151,6 +176,9 @@ pub struct Pending {
     pub label: String,
     pub code: String,
     pub expires_ms: u64,
+    /// The desktop has already raised a notice for this request.
+    #[serde(default)]
+    pub notified: bool,
 }
 
 /// A link the app showed as a QR. The first sender to open it is paired.
@@ -331,11 +359,13 @@ impl DmTrust {
         }
         let code = make_pair_code();
         self.pending.push(Pending {
+            id: new_request_id(),
             channel,
             sender: sender.to_string(),
             label: label.chars().take(64).collect(),
             code: code.clone(),
             expires_ms: now_ms + PAIR_CODE_TTL_MS,
+            notified: false,
         });
         Inbound::Pair { code, fresh: true }
     }
@@ -366,6 +396,67 @@ impl DmTrust {
         Ok(p)
     }
 
+    fn pending_by_id_error() -> String {
+        "This pairing request expired. Ask the sender to message again.".into()
+    }
+
+    /// Pair exactly the pending entry with `id`, without touching the wrong-code counter.
+    pub fn approve_pending(&mut self, id: &str, now_ms: u64) -> Result<Pending, String> {
+        self.sweep(now_ms);
+        let Some(i) = self.pending.iter().position(|p| p.id == id && !p.id.is_empty()) else {
+            return Err(Self::pending_by_id_error());
+        };
+        let p = self.pending.remove(i);
+        self.paired
+            .entry(p.channel)
+            .or_default()
+            .insert(p.sender.clone());
+        Ok(p)
+    }
+
+    /// Drop exactly the pending entry with `id`, without pairing or counting a wrong code.
+    pub fn reject_pending(&mut self, id: &str, now_ms: u64) -> Result<Pending, String> {
+        self.sweep(now_ms);
+        let Some(i) = self.pending.iter().position(|p| p.id == id && !p.id.is_empty()) else {
+            return Err(Self::pending_by_id_error());
+        };
+        Ok(self.pending.remove(i))
+    }
+
+    /// Live (unexpired) pending entries, oldest first.
+    pub fn live_pending(&self, now_ms: u64) -> Vec<&Pending> {
+        self.pending
+            .iter()
+            .filter(|p| p.expires_ms > now_ms)
+            .collect()
+    }
+
+    /// Mark the named request ids as notified. Returns how many were updated.
+    pub fn mark_notified(&mut self, ids: &[String], now_ms: u64) -> usize {
+        self.sweep(now_ms);
+        let mut n = 0;
+        for p in &mut self.pending {
+            if !p.notified && ids.iter().any(|id| id == &p.id) {
+                p.notified = true;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Assign request ids to any pending entries that lack them (old trust.json).
+    /// Returns true when the store was changed and should be saved.
+    pub fn ensure_request_ids(&mut self) -> bool {
+        let mut changed = false;
+        for p in &mut self.pending {
+            if p.id.is_empty() {
+                p.id = new_request_id();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Unpairs `sender`. True when they were paired.
     pub fn revoke(&mut self, channel: ChannelKind, sender: &str) -> bool {
         self.paired
@@ -382,6 +473,15 @@ impl DmTrust {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
+    }
+
+    /// Load trust, assign missing request ids once, and save when needed.
+    pub fn load_ensured(config_dir: &Path) -> Self {
+        let mut trust = Self::load(config_dir);
+        if trust.ensure_request_ids() {
+            let _ = trust.save(config_dir);
+        }
+        trust
     }
 
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
@@ -1076,6 +1176,8 @@ mod tests {
         else {
             panic!("a new sender gets a code");
         };
+        assert!(!trust.pending[0].id.is_empty());
+        assert!(!trust.pending[0].notified);
         assert_eq!(
             trust.inbound(ChannelKind::Telegram, "1001", "user", NOW + 1),
             Inbound::Pair {
@@ -1103,6 +1205,87 @@ mod tests {
         assert!(trust.pending.is_empty());
         assert!(trust.revoke(ChannelKind::Telegram, "1001"));
         assert!(!trust.is_paired(ChannelKind::Telegram, "1001"));
+    }
+
+    #[test]
+    fn approve_and_reject_pending_use_request_id_without_wrong_codes() {
+        let mut trust = DmTrust::default();
+        trust.inbound(ChannelKind::Telegram, "1", "@one", NOW);
+        trust.inbound(ChannelKind::Discord, "2", "@two", NOW);
+        let first = trust.pending[0].id.clone();
+        let second = trust.pending[1].id.clone();
+        assert_ne!(first, second);
+
+        assert_eq!(
+            trust.approve_pending("missing", NOW).unwrap_err(),
+            "This pairing request expired. Ask the sender to message again."
+        );
+        assert_eq!(trust.wrong, 0);
+        assert_eq!(trust.pending.len(), 2);
+
+        let ignored = trust.reject_pending(&first, NOW).unwrap();
+        assert_eq!(ignored.sender, "1");
+        assert!(!trust.is_paired(ChannelKind::Telegram, "1"));
+        assert_eq!(trust.pending.len(), 1);
+        assert_eq!(trust.wrong, 0);
+
+        let paired = trust.approve_pending(&second, NOW).unwrap();
+        assert_eq!(
+            (paired.channel, paired.sender.as_str()),
+            (ChannelKind::Discord, "2")
+        );
+        assert!(trust.is_paired(ChannelKind::Discord, "2"));
+        assert!(trust.pending.is_empty());
+        assert_eq!(trust.wrong, 0);
+
+        // Expired or already used ids never pair someone else.
+        trust.inbound(ChannelKind::Slack, "3", "@three", NOW);
+        let id = trust.pending[0].id.clone();
+        trust.pending[0].expires_ms = NOW;
+        assert_eq!(
+            trust.approve_pending(&id, NOW + 1).unwrap_err(),
+            "This pairing request expired. Ask the sender to message again."
+        );
+        assert!(!trust.is_paired(ChannelKind::Slack, "3"));
+        assert_eq!(trust.wrong, 0);
+    }
+
+    #[test]
+    fn old_trust_json_without_ids_loads_and_gets_ids_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-trust-ids-{}-{}",
+            std::process::id(),
+            NOW
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("channels")).unwrap();
+        std::fs::write(
+            DmTrust::path(&dir),
+            r#"{
+  "paired": {},
+  "pending": [{
+    "channel": "telegram",
+    "sender": "42",
+    "label": "@old",
+    "code": "ABCD-EFGH",
+    "expiresMs": 9999999999999
+  }],
+  "wrong": 0,
+  "startLinks": []
+}"#,
+        )
+        .unwrap();
+        let mut trust = DmTrust::load(&dir);
+        assert_eq!(trust.pending[0].id, "");
+        assert!(!trust.pending[0].notified);
+        assert!(trust.ensure_request_ids());
+        assert_eq!(trust.pending[0].id.len(), REQUEST_ID_LEN);
+        trust.save(&dir).unwrap();
+        let mut again = DmTrust::load_ensured(&dir);
+        assert_eq!(again.pending[0].id, trust.pending[0].id);
+        assert_eq!(again.mark_notified(&[again.pending[0].id.clone()], NOW), 1);
+        assert!(again.pending[0].notified);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

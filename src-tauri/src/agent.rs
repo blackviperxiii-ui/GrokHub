@@ -33,13 +33,9 @@ fn casual_plan_turn(text: &str) -> bool {
     let ask = nyx_agent::route::ask::read(
         text,
         &nyx_agent::route::ask::AskContext {
-            ctx_tokens: 0,
-            needs_image: false,
-            planned_tools: 0,
-            plan_mode: false,
-            prior: None,
             // No chat history in scope here; empty matches AskContext::default().
             prior_user: &[],
+            ..Default::default()
         },
     );
     // A money or health decision can read as everyday chat. It is not casual.

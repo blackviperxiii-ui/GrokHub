@@ -27,6 +27,7 @@ pub mod change_rows;
 pub mod changes;
 pub mod channel_asks;
 pub mod channel_inbox;
+pub mod channel_pairing;
 pub mod channels;
 pub(crate) mod chat_handoff;
 #[cfg(desktop)]
@@ -5659,6 +5660,7 @@ pub fn run() {
             {
                 hub_join::bind_app(app.handle().clone());
                 hub_join::register_app_handle(app.handle().clone());
+                channel_pairing::register(app.handle().clone());
                 hub_join::start(
                     app.state::<ShellState>().config_dir.clone(),
                     Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
@@ -6527,6 +6529,10 @@ pub fn run() {
             commands::channels::signal_link_start,
             commands::channels::signal_link_finish,
             commands::channels::approve_channel_code,
+            commands::channels::get_channel_pairing_requests,
+            commands::channels::approve_channel_pairing,
+            commands::channels::ignore_channel_pairing,
+            commands::channels::mark_channel_pairing_notified,
             commands::channels::unpair_channel_sender,
             commands::channels::allow_email_sender,
             commands::channels::set_channel_asks,

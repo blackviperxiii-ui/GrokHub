@@ -35,7 +35,13 @@ export type NoticeAction =
   | { kind: "freeCloudNo"; label: string }
   /** Print Lab low-filament heads-up opt-in. */
   | { kind: "lowFilamentYes"; label: string }
-  | { kind: "lowFilamentNo"; label: string };
+  | { kind: "lowFilamentNo"; label: string }
+  /** Pair a channel sender by request id. */
+  | { kind: "channelPair"; label: string; id: string }
+  /** Ignore a channel pairing request by id. */
+  | { kind: "channelIgnore"; label: string; id: string }
+  /** Open Connectors → Phone and chat apps. */
+  | { kind: "channels"; label: string };
 
 /** How much a notice matters. An error is "high" unless it says otherwise;
  * everything else is "normal". Only "critical" stays on screen until dismissed. */
@@ -359,6 +365,7 @@ function parseAction(raw: unknown): NoticeAction | undefined {
     case "automations":
     case "workboard":
     case "pulse":
+    case "channels":
     case "planDetails":
     case "planMute":
     case "freeCloudYes":
@@ -366,6 +373,9 @@ function parseAction(raw: unknown): NoticeAction | undefined {
     case "lowFilamentYes":
     case "lowFilamentNo":
       return { kind, label };
+    case "channelPair":
+    case "channelIgnore":
+      return typeof raw.id === "string" && raw.id ? { kind, label, id: raw.id } : undefined;
     default:
       return undefined;
   }

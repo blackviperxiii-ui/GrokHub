@@ -8,6 +8,7 @@ describe("parseNavigateTarget", () => {
     expect(parseNavigateTarget({ kind: "automations" })).toEqual({ kind: "automations" });
     expect(parseNavigateTarget({ kind: "workboard" })).toEqual({ kind: "workboard" });
     expect(parseNavigateTarget({ kind: "pulse" })).toEqual({ kind: "pulse" });
+    expect(parseNavigateTarget({ kind: "channels" })).toEqual({ kind: "channels" });
   });
 
   it("opens Print Lab without a printer when none is named", () => {
