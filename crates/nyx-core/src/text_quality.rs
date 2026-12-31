@@ -461,17 +461,61 @@ pub fn has_actionable_value(text: &str) -> bool {
 /// Deterministic local classifier. No model call.
 pub fn classify_sensitivity(text: &str) -> Sensitivity {
     let lower = text.to_ascii_lowercase();
-    if pip_is_personal(text, &lower) || panic_is_personal(&lower) {
+    if pip_is_personal(text, &lower)
+        || panic_is_personal(&lower)
+        || collections_is_personal(&lower)
+        || conservative_is_personal(&lower)
+    {
         return Sensitivity::PersonalSensitive;
     }
-    if SENSITIVE
-        .iter()
-        .any(|n| *n != "pip" && *n != "panic" && contains_phrase(&lower, n))
-    {
+    if SENSITIVE.iter().any(|n| {
+        *n != "pip"
+            && *n != "panic"
+            && *n != "collections"
+            && *n != "conservative"
+            && contains_phrase(&lower, n)
+    }) {
         Sensitivity::PersonalSensitive
     } else {
         Sensitivity::Normal
     }
+}
+
+/// True when the user is explicitly asking Chat to recall private/personal
+/// memory (Tier B). Ambient prompts and ordinary turns must not surface those
+/// rows; only an ask like this may inject them.
+pub fn explicit_private_recall_ask(user_text: &str) -> bool {
+    let lower = user_text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "what do you remember",
+        "what you've remembered",
+        "what you remember",
+        "do you remember",
+        "recall my",
+        "recall what",
+        "recall the",
+        "remind me what you know",
+        "what do you know about me",
+        "what you know about me",
+        "tell me what you know about",
+        "tell me what you remember",
+        "what's in my memory",
+        "whats in my memory",
+        "from your memory",
+        "check your memory",
+        "look up what you know",
+        "pull up what you remember",
+        "remember about my",
+        "memories about",
+        "my saved memory",
+        "my private memory",
+        "what have you saved about",
+        "what did you save about",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
 }
 
 /// Stopword-stripped stem hash. Casing, punctuation, and stopwords drop out.
@@ -1048,6 +1092,79 @@ fn panic_technical(lower: &str) -> bool {
         || contains_word_phrase(lower, "kernel panic")
         || contains_word_phrase(lower, "panicked at")
         || contains_word(lower, "unwrap")
+}
+
+/// "collections" is financial Tier B only with debt/agency context; programming
+/// uses (Rust/Java collections, immutable collections) stay Normal.
+fn collections_is_personal(lower: &str) -> bool {
+    if !contains_word(lower, "collections") || collections_technical(lower) {
+        return false;
+    }
+    contains_word_phrase(lower, "in collections")
+        || contains_word_phrase(lower, "to collections")
+        || contains_word_phrase(lower, "collections agency")
+        || contains_word_phrase(lower, "collections call")
+        || contains_word(lower, "debt")
+        || contains_word(lower, "creditor")
+        || contains_word(lower, "owe")
+        || contains_word(lower, "owing")
+        || contains_word(lower, "bill")
+        || contains_word(lower, "bills")
+}
+
+fn collections_technical(lower: &str) -> bool {
+    contains_word(lower, "rust")
+        || contains_word(lower, "java")
+        || contains_word(lower, "python")
+        || contains_word(lower, "typescript")
+        || contains_word(lower, "javascript")
+        || contains_word(lower, "immutable")
+        || contains_word(lower, "mutable")
+        || contains_word_phrase(lower, "data structure")
+        || contains_word(lower, "hashmap")
+        || contains_word(lower, "hashset")
+        || contains_word(lower, "arraylist")
+        || contains_word(lower, "stdlib")
+        || contains_word(lower, "programming")
+        || contains_word_phrase(lower, "garbage collection")
+        || contains_word_phrase(lower, "garbage collector")
+}
+
+/// "conservative" is political Tier B only with political/identity context;
+/// engineering uses ("conservative CPU power limits") stay Normal.
+fn conservative_is_personal(lower: &str) -> bool {
+    if !contains_word(lower, "conservative") || conservative_technical(lower) {
+        return false;
+    }
+    contains_word(lower, "party")
+        || contains_word(lower, "vote")
+        || contains_word(lower, "voted")
+        || contains_word(lower, "voting")
+        || contains_word(lower, "politics")
+        || contains_word(lower, "political")
+        || contains_word(lower, "republican")
+        || contains_word(lower, "democrat")
+        || contains_word(lower, "ideology")
+        || contains_word(lower, "belief")
+        || contains_word_phrase(lower, "i am a")
+        || contains_word_phrase(lower, "i'm a")
+        || contains_word_phrase(lower, "as a conservative")
+}
+
+fn conservative_technical(lower: &str) -> bool {
+    contains_word(lower, "cpu")
+        || contains_word(lower, "gpu")
+        || contains_word(lower, "power")
+        || contains_word(lower, "estimate")
+        || contains_word(lower, "timeout")
+        || contains_word(lower, "threshold")
+        || contains_word(lower, "limit")
+        || contains_word(lower, "limits")
+        || contains_word(lower, "approach")
+        || contains_word(lower, "strategy")
+        || contains_word(lower, "allocation")
+        || contains_word(lower, "gc")
+        || contains_word(lower, "scheduler")
 }
 
 fn contains_word(hay: &str, word: &str) -> bool {
@@ -1669,6 +1786,31 @@ mod tests {
             classify_sensitivity("Check in after a panic attack"),
             Sensitivity::PersonalSensitive
         );
+    }
+
+    #[test]
+    fn technical_collections_and_conservative_are_not_personal() {
+        assert_eq!(
+            classify_sensitivity("Prefers immutable collections in Rust"),
+            Sensitivity::Normal
+        );
+        assert_eq!(
+            classify_sensitivity("Use conservative CPU power limits"),
+            Sensitivity::Normal
+        );
+        assert_eq!(
+            classify_sensitivity("Account was sent to collections over medical debt"),
+            Sensitivity::PersonalSensitive
+        );
+        assert_eq!(
+            classify_sensitivity("I am a conservative voter"),
+            Sensitivity::PersonalSensitive
+        );
+        assert!(explicit_private_recall_ask(
+            "What do you remember about my therapy schedule?"
+        ));
+        assert!(!explicit_private_recall_ask("What's the weather today?"));
+        assert!(!explicit_private_recall_ask("therapy tips for focus"));
     }
 
     #[test]
