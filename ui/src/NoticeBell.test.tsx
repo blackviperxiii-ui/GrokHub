@@ -560,6 +560,49 @@ describe("the open panel's clock", () => {
     expect(screen.queryByRole("dialog", { name: "Notifications" })).toBeNull();
     expect(vi.getTimerCount()).toBe(idle);
   });
+
+  it("shows a DND control in the header and a muted mark on the bell", async () => {
+    const onDndChange = vi.fn();
+    const { rerender } = render(
+      <NoticeBell
+        notices={notices}
+        onSeen={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        dnd={false}
+        onDndChange={onDndChange}
+        {...quiet}
+        now={120_000}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Notifications, 2 new" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    const dnd = screen.getByRole("button", { name: "Do Not Disturb" });
+    expect(dnd).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(dnd);
+    expect(onDndChange).toHaveBeenCalledWith(true);
+    expect(screen.getByRole("dialog", { name: "Notifications" })).toBeVisible();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Close the open panel before re-rendering as muted so the next click opens it.
+    await userEvent.keyboard("{Escape}");
+    rerender(
+      <NoticeBell
+        notices={notices}
+        onSeen={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        dnd
+        hushActive
+        onDndChange={onDndChange}
+        {...quiet}
+        now={120_000}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Notifications, 2 new, muted" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /^Notifications/ }));
+    expect(screen.getByRole("button", { name: "Do Not Disturb" })).toHaveAttribute("aria-pressed", "true");
+  });
 });
 
 describe("axe", () => {

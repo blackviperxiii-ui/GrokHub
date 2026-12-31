@@ -339,6 +339,20 @@ pub struct SettingsView {
     pub summon_hotkey: bool,
     /// Settings → General → notifications while the window is in the background.
     pub notifications: bool,
+    /// Settings → General → Important only.
+    pub notify_important: bool,
+    /// Settings → General / Bell → Do Not Disturb.
+    pub dnd: bool,
+    /// Settings → General → Replies & agent runs.
+    pub notify_replies: bool,
+    /// Settings → General → Print Lab alerts.
+    pub notify_print_lab: bool,
+    /// Settings → General → Automations.
+    pub notify_automations: bool,
+    /// Settings → General → App updates.
+    pub notify_updates: bool,
+    /// Settings → General → Pulse & proactive.
+    pub notify_proactive: bool,
     /// Settings → General → a failing print alerts in quiet hours and mid-game.
     pub print_critical_alerts: bool,
     /// Settings → General → Print Lab alerts play a chime.
@@ -441,6 +455,13 @@ fn view(settings: &ShellSettings) -> SettingsView {
         version: shell_update::version(),
         summon_hotkey: settings.summon_hotkey,
         notifications: settings.notifications,
+        notify_important: settings.notify_important,
+        dnd: settings.dnd,
+        notify_replies: settings.notify_replies,
+        notify_print_lab: settings.notify_print_lab,
+        notify_automations: settings.notify_automations,
+        notify_updates: settings.notify_updates,
+        notify_proactive: settings.notify_proactive,
         print_critical_alerts: settings.print_critical_alerts,
         alert_chime: settings.alert_chime,
         chat_objectives: settings.chat_objectives,
@@ -6520,6 +6541,22 @@ pub fn run() {
             os_extras::set_print_critical_alerts,
             #[cfg(desktop)]
             os_extras::set_alert_chime,
+            #[cfg(desktop)]
+            os_extras::set_dnd,
+            #[cfg(desktop)]
+            os_extras::set_notify_important,
+            #[cfg(desktop)]
+            os_extras::set_notify_replies,
+            #[cfg(desktop)]
+            os_extras::set_notify_print_lab,
+            #[cfg(desktop)]
+            os_extras::set_notify_automations,
+            #[cfg(desktop)]
+            os_extras::set_notify_updates,
+            #[cfg(desktop)]
+            os_extras::set_notify_proactive,
+            #[cfg(desktop)]
+            os_extras::get_notification_status,
             #[cfg(desktop)]
             os_extras::set_tray_unread,
             commands::personalities::nyx_look,

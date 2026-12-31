@@ -40,15 +40,22 @@ export function toastDuration(notice: Notice): number | null {
     asks for one, so several landing in one render all show. A bell-only
     notice (low or normal news, a Yes / No question) never pops up over the
     page. While the bell is open nothing shows, and what arrived meanwhile
-    stays in the bell: toasts resume with the next new notice after it closes. */
-export function syncToasts(state: ToastState, notices: Notices, bellOpen = false): ToastState {
+    stays in the bell: toasts resume with the next new notice after it closes.
+    `allow` skips interruptions (DND, Quiet Hours, category off) without
+    replaying them later: lastSeenId still advances. */
+export function syncToasts(
+  state: ToastState,
+  notices: Notices,
+  bellOpen = false,
+  allow?: (notice: Notice) => boolean,
+): ToastState {
   const lastSeenId = notices.next - 1;
   if (bellOpen) {
     return state.ids.length === 0 && state.lastSeenId === lastSeenId ? state : { ...state, ids: [], lastSeenId };
   }
   if (lastSeenId <= state.lastSeenId) return state;
   const fresh = notices.items
-    .filter((n) => n.id > state.lastSeenId && n.delivery !== "bell")
+    .filter((n) => n.id > state.lastSeenId && n.delivery !== "bell" && (allow?.(n) ?? true))
     .sort((a, b) => a.id - b.id);
   let { ids, raisedAt } = state;
   for (const notice of fresh) {

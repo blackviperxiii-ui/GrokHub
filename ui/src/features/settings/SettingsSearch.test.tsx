@@ -24,6 +24,9 @@ const api = vi.hoisted(() => ({
   getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
   decisionInbox: vi.fn(() => Promise.resolve([])),
   onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getCustomChips: vi.fn(() => Promise.resolve([])),
+  setCustomChips: vi.fn((chips: unknown) => Promise.resolve(chips)),
+  reportError: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("../../api", () => api);
