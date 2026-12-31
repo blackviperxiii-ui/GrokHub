@@ -1,0 +1,1 @@
+- Coding tasks (including card-work prompts in project-bound code chats and code-domain tasks classified as research) now receive build and test acceptance checks instead of research checks.

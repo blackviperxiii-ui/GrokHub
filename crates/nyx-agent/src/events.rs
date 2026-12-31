@@ -277,6 +277,8 @@ impl NativeEngine {
         let anchor = carried.or_else(|| self.card_anchor());
         let own = nyx_core::at_context::without_print_lab(text);
         let text = own.as_str();
+        let code_project = crate::code_guard::is_set(&self.conversation_id)
+            || crate::code_guard::is_project_chat(&self.conversation_id);
         let input = crate::brain::BriefInput {
             text,
             files: pictures,
@@ -284,6 +286,7 @@ impl NativeEngine {
             recent: &recent,
             background,
             anchor: anchor.as_deref(),
+            code_project,
         };
         // "keep going" after a stall: the earlier real ask this turn picks back up.
         let go_on = crate::brain::carried_ask(&input);
@@ -410,6 +413,7 @@ impl NativeEngine {
                     recent: &recent,
                     background,
                     anchor: anchor.as_deref(),
+                    code_project,
                 },
                 None,
             )
@@ -1626,6 +1630,38 @@ mod tests {
         // Session average would be 45%; the second turn alone hit 90%.
         assert_eq!(last_pct(&mut engine, "two"), Some(90));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_brief_uses_project_signal_for_card_work() {
+        let dir = std::env::temp_dir().join(format!("gh-eng-card-brief-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let cid = format!("card-brief-{}", std::process::id());
+        crate::code_guard::set_project_chat(&cid, true);
+        let engine = NativeEngine::new(EngineParts {
+            client: Arc::new(CacheWarm(AtomicUsize::new(0))),
+            workspace: dir.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: cid.clone(),
+            auth_kind: AuthKind::ApiKey,
+            max_turns: 1,
+            cancel: CancelToken::new(),
+            steer: SteerQueue::new(),
+            halt: Box::new(NoHalt),
+            gate: crate::Gate::phase_readonly(),
+            desktop: None,
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        let brief = engine.write_brief("work the card", 0);
+        crate::code_guard::set_project_chat(&cid, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(brief.intent, crate::brain::Intent::Task);
+        assert_eq!(brief.domain, "code");
+        assert_eq!(brief.done, vec!["it builds", "tests pass"]);
     }
 
     #[test]

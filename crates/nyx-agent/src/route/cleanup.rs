@@ -201,6 +201,7 @@ pub(crate) fn keeps_meaning(input: &TidyIn<'_>, tidied: &str) -> bool {
                 recent: input.recent,
                 background: false,
                 anchor: None,
+                code_project: input.brief.domain == "code",
             },
             None,
         )
