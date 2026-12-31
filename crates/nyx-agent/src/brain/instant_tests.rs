@@ -409,7 +409,7 @@ mod engine {
     }
 
     fn ended(events: &[AcpEvent]) -> bool {
-        matches!(events.last(), Some(AcpEvent::Done { stop_reason }) if stop_reason == "end_turn")
+        matches!(events.last(), Some(AcpEvent::Done { stop_reason, .. }) if stop_reason == "end_turn")
     }
 
     fn text_of(item: &InputItem) -> Option<(&str, &str)> {

@@ -74,7 +74,7 @@ pub(super) fn handle(
         ZeroToolGuard::Initial => {
             state.zero_tool_guard = ZeroToolGuard::Retried;
             crate::route::ladder::note_low_check();
-            drop_failed_draft(history, on_event, last_assistant);
+            drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
             history.push(cabin_note(
                 crate::route::action_intent::ZERO_TOOL_ACTION_NOTE,
             ));
@@ -101,7 +101,7 @@ pub(super) fn handle(
                 crate::route::escalate::hold(input.conversation_id, &model);
                 state.step_model = Some(model);
                 crate::route::ladder::note_low_check();
-                drop_failed_draft(history, on_event, last_assistant);
+                drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
                 history.push(cabin_note(
                 crate::route::action_intent::ZERO_TOOL_ACTION_NOTE,
             ));
@@ -129,7 +129,7 @@ pub(super) fn handle(
                 state.tried_escalate_models.push(model.clone());
                 crate::route::escalate::hold(input.conversation_id, &model);
                 state.step_model = Some(model);
-                drop_failed_draft(history, on_event, last_assistant);
+                drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
                 history.push(cabin_note(
                 crate::route::action_intent::ZERO_TOOL_ACTION_NOTE,
             ));
@@ -142,7 +142,7 @@ pub(super) fn handle(
 
     if state.zero_tool_guard == ZeroToolGuard::ReportedBlocked {
         let text = blocked_user_message();
-        drop_failed_draft(history, on_event, last_assistant);
+        drop_failed_draft(history, on_event, last_assistant, &mut state.overlap_prior);
         on_event(LoopEvent::Text(format!("\n\n{text}")));
         history.push(InputItem::Message {
             role: "assistant".into(),

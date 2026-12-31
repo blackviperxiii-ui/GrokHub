@@ -293,7 +293,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string; worked?: boolean }
+  | { kind: "done"; stop: string; worked?: boolean; reply?: string[] }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -488,11 +488,21 @@ export type SessionMode = "chat" | "plan" | "btw";
 
 export type ElicitAction = "accept" | "decline" | "cancel";
 
+export interface EventMeta {
+  runId?: string;
+  turnId?: string;
+  stepId?: string;
+  attemptId?: string;
+  /** Monotonic sequence per run; duplicates with the same identity are ignored. */
+  seq?: number;
+}
+
 export interface ChatEnvelope {
   conversationId: string;
   event: ChatEvent;
   /** From a helper that can outlive the reply: shown even when no reply runs. */
   helper?: boolean;
+  meta?: EventMeta;
 }
 
 export const CHAT_EVENT = "chat://event";

@@ -79,6 +79,14 @@ impl VisibleStep {
         *self = Self::new(conversation_id, turn_no, tools, requested_writing);
     }
 
+    /// Overlap rewrite dropped the draft already shown: clear streamed
+    /// answer state so the next body is not reconciled against it.
+    pub(crate) fn clear_streamed(&mut self) {
+        let meta = self.filter.meta().clone();
+        self.filter = VisibleReplyFilter::new(meta);
+        self.streamed_answer.clear();
+    }
+
     pub(crate) fn push_body(
         &mut self,
         body: &str,

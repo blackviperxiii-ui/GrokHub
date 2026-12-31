@@ -382,10 +382,7 @@ pub async fn side_chat(
             Box::new(move |event| {
                 let _ = app.emit(
                     CHAT_EVENT,
-                    crate::ChatEvent {
-                        conversation_id: &id,
-                        event: &event,
-                    },
+                    crate::ChatEvent::new(&id, &event),
                 );
             }),
         )
