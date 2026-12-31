@@ -497,7 +497,9 @@ impl AmrStore {
         }
         self.drop_wiki_pages(&|named| named == id.as_str())?;
         let _ = crate::amr::edge_orset::tombstone_incident(&self.root, id.as_str());
-        self.unindex(id.as_str())
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// True when the node is stored sealed (`nodes/<id>.sealed`).
@@ -567,7 +569,9 @@ impl AmrStore {
                 quoted.as_deref() == Some(line)
             })?;
             self.drop_wiki_pages(&|named| named == id.as_str())?;
-            return self.unindex(id.as_str());
+            self.unindex(id.as_str())?;
+            crate::sync_signal::local_write();
+            return Ok(());
         }
         match fs::remove_file(&marker) {
             Ok(()) => {}
@@ -586,6 +590,7 @@ impl AmrStore {
                 }
             }
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -605,7 +610,9 @@ impl AmrStore {
                 Err(err) => return Err(io_err(err)),
             }
         }
-        self.unindex(id.as_str())
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// A node recall leaves out though it is live: proposed, paused, or from
@@ -640,7 +647,10 @@ impl AmrStore {
         let id = NodeId::parse(id)?;
         let marker = self.node_path(&id)?.with_extension(TOMBSTONE_EXT);
         match fs::remove_file(&marker) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::sync_signal::local_write();
+                Ok(())
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(err)),
         }
@@ -1093,6 +1103,7 @@ impl AmrStore {
         if !draft.sensitivity.sealed() && self.index_path().is_file() && !is_proposed(&node) {
             AmrIndex::open(&self.index_path())?.add(&node)?;
         }
+        crate::sync_signal::local_write();
         Ok(id)
     }
 
@@ -1149,6 +1160,7 @@ impl AmrStore {
         {
             AmrIndex::open(&self.index_path())?.add(node)?;
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1205,6 +1217,10 @@ impl AmrStore {
                 .live_node(id)
                 .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
             if node.source == "user"
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "edited" | "pinned"))
                 || self.is_paused(id)
                 || self.superseded_ids().contains(id)
                 || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)
@@ -1285,6 +1301,7 @@ impl AmrStore {
             edge.to.as_str(),
             &tag,
         );
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1955,8 +1972,9 @@ impl AmrStore {
         if !self.is_initialized() {
             self.init()?;
         }
-        if had_existing_state {
+        if had_existing_state && crate::mesh_sync_pass::take_amr_backup_slot() {
             summary.backup_dir = Some(self.create_sync_backup(now_ms)?);
+            crate::mesh_sync_pass::note_amr_backup();
         }
 
         let mut index_dirty = false;

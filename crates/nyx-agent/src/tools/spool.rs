@@ -114,6 +114,22 @@ fn is_spool_name(name: &str) -> bool {
     name.starts_with(PREFIX) && name.ends_with(SUFFIX)
 }
 
+fn strip_verbatim(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+    {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 /// Save `text` whole, secrets taken out the way text that leaves the
 /// computer has them taken out (line for line, so the numbers a marker
 /// names still hold), owner-only on unix. The path, with `/`
@@ -133,7 +149,9 @@ pub(crate) fn save(keep: &Keep<'_>, text: &str) -> Option<String> {
     }
     crate::harness::private_write(&path, body.as_bytes()).ok()?;
     prune(&root());
-    Some(path.to_string_lossy().replace('\\', "/"))
+    let display = path.to_string_lossy();
+    let clean = strip_verbatim(&display);
+    Some(clean.replace('\\', "/"))
 }
 
 use std::sync::Mutex;
@@ -266,7 +284,8 @@ fn prune(root: &Path) {
 /// so a link out of the folder, another project's outputs and every other
 /// config file stay out of reach.
 pub(crate) fn find(workspace: &Path, raw: &str) -> Option<(PathBuf, bool)> {
-    let path = Path::new(raw.trim());
+    let cleaned = strip_verbatim(raw.trim());
+    let path = Path::new(cleaned.as_ref());
     if !path.is_absolute() || !is_spool_name(path.file_name()?.to_str()?) {
         return None;
     }
@@ -454,6 +473,30 @@ mod tests {
             !empty_dir.exists(),
             "pre-existing empty spool dir should be swept"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_and_find_preserve_isolation() {
+        assert_eq!(strip_verbatim(r"\\?\C:\work\out.txt"), r"C:\work\out.txt");
+        assert_eq!(strip_verbatim("//?/C:/work/out.txt"), "C:/work/out.txt");
+        assert_eq!(
+            strip_verbatim(r"\\?\UNC\server\share\out.txt"),
+            r"\\server\share\out.txt"
+        );
+
+        let root = crate::harness::test_dir("spool-verbatim");
+        let _cfg = crate::perm::ConfigGuard::set(root.join("cfg"));
+        let ws = root.join("ws");
+        let other = root.join("other");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let saved = save(&keep(&ws, false), "hello").expect("saved");
+        let prefixed = format!("//?/{saved}");
+        let found =
+            find(&ws, &prefixed).expect("verbatim path should resolve inside same workspace");
+        assert_eq!(found.0, Path::new(&saved).canonicalize().unwrap());
+        assert_eq!(find(&other, &prefixed), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

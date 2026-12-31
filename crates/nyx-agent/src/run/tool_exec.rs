@@ -38,6 +38,29 @@ fn workspace_for<'a>(input: &'a LoopIn<'_>, live: &'a Option<std::path::PathBuf>
     live.as_deref().unwrap_or(input.workspace)
 }
 
+fn is_readonly_sibling(call: &FunctionCall) -> bool {
+    if tools::batch::can_batch_call(&call.name, &call.arguments) {
+        return true;
+    }
+    if crate::mcp::classify_call(&call.name, &call.arguments).is_some_and(|m| m.read_only) {
+        return true;
+    }
+    if call.name == "run_terminal_command" {
+        let cmd = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .and_then(|v| tools::shell::command_with_dir(&v))
+            .unwrap_or_default();
+        return !cmd.trim().is_empty()
+            && crate::perm::shell_is_readonly(&cmd)
+            && !crate::file_checkpoint::changes_files(&cmd)
+            && matches!(
+                crate::harness::classify(&call.name, &call.arguments),
+                crate::harness::HardHit::None
+            );
+    }
+    false
+}
+
 /// Executes a non-empty batch of tool calls from a model reply, handling
 /// schema checks, parallel read-only batching, replay cache, pre-gate
 /// policies, approval gating, auto-backup, send-once, and post-call state.
@@ -121,7 +144,7 @@ pub(super) fn execute_tool_batch(
             }
             break;
         }
-        if batch_failed {
+        if batch_failed && !is_readonly_sibling(call) {
             let output = ToolOutput::err(gate::NOT_EXECUTED);
             emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
             push_refusal(history, input.conversation_id, call, output);
@@ -341,11 +364,11 @@ pub(super) fn execute_tool_batch(
                 (output, Usage::default())
             }
             Decision::Run => {
-                if let Some(cached) =
-                    state
-                        .repeats
-                        .check_cached_read(input.conversation_id, input.workspace, call)
-                {
+                if let Some(cached) = state.repeats.check_cached_read(
+                    input.conversation_id,
+                    workspace_for(input, &state.workspace_live),
+                    call,
+                ) {
                     emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
                     emit_tool(
                         on_event,
@@ -411,9 +434,13 @@ pub(super) fn execute_tool_batch(
                     .stall_tracker
                     .note_call(&call.name, &call.arguments, did, &output)
             {
-                if let crate::stall::RecoveryStep::Blocked(msg) =
-                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
-                {
+                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
+                    &mut state.stall_tracker,
+                    step,
+                    input,
+                    history,
+                    &mut state.step_model,
+                ) {
                     stall_blocked = Some(msg);
                 }
             }
@@ -520,9 +547,13 @@ pub(super) fn execute_tool_batch(
         if let Some(trip) = nonstop_trip {
             if state.stall_tracker.rung() == rung_before_call {
                 let step = state.stall_tracker.note_external(&trip.cause());
-                if let crate::stall::RecoveryStep::Blocked(msg) =
-                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
-                {
+                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
+                    &mut state.stall_tracker,
+                    step,
+                    input,
+                    history,
+                    &mut state.step_model,
+                ) {
                     stall_blocked = Some(msg);
                 }
             }
@@ -1835,8 +1866,9 @@ fn run_readonly_tool_batch(
         }
     }
 
-    let blocked =
-        match recovery.map(|step| escalate_on_stall(stall_tracker, step, input, step_model)) {
+    let blocked = match recovery
+        .map(|step| escalate_on_stall(stall_tracker, step, input, history, step_model))
+    {
             Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
             _ => None,
         };
@@ -2327,5 +2359,178 @@ mod push_result_tests {
     #[test]
     fn a_success_reaches_history_unchanged() {
         assert_eq!(pushed(ToolOutput::ok("3 files")), "3 files");
+    }
+}
+
+#[cfg(test)]
+mod batch_denial_keeps_readonly_siblings_tests {
+    use super::*;
+    use crate::gate::ClosedPermits;
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> FunctionCall {
+        FunctionCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn is_readonly_sibling_accepts_safe_reads_and_rejects_mutating_or_ship_calls() {
+        assert!(is_readonly_sibling(&call(
+            "1",
+            "read_file",
+            serde_json::json!({ "target_file": "a.txt" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "2",
+            "list_dir",
+            serde_json::json!({ "path": "." })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "3",
+            "grep",
+            serde_json::json!({ "pattern": "hi" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "4",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git --version" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "5",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git status" })
+        )));
+        assert!(!is_readonly_sibling(&call(
+            "6",
+            "write_file",
+            serde_json::json!({ "target_file": "a.txt", "content": "x" })
+        )));
+        assert!(!is_readonly_sibling(&call(
+            "7",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git push origin main" })
+        )));
+    }
+
+    struct BatchCalls {
+        calls: Vec<FunctionCall>,
+        requests: std::sync::Mutex<usize>,
+    }
+
+    impl crate::ModelClient for BatchCalls {
+        fn stream(
+            &self,
+            _req: &crate::ResponsesRequest,
+            _cancel: &crate::CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            let mut n = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            Ok(if *n == 1 {
+                crate::TurnOutput {
+                    calls: self.calls.clone(),
+                    ..Default::default()
+                }
+            } else {
+                crate::TurnOutput {
+                    text: "done".into(),
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    struct Never;
+    impl super::super::HaltCheck for Never {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn denied_hard_step_runs_readonly_sibling_and_skips_mutating_sibling() {
+        let root = crate::harness::test_dir("batch-sibling");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "sibling-content").unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let session = format!("batch-sibling-test-{}", std::process::id());
+        let client = BatchCalls {
+            calls: vec![
+                call(
+                    "ship",
+                    "run_terminal_command",
+                    serde_json::json!({ "command": "git push origin main" }),
+                ),
+                call(
+                    "read",
+                    "read_file",
+                    serde_json::json!({ "target_file": "note.txt" }),
+                ),
+                call(
+                    "write",
+                    "write_file",
+                    serde_json::json!({ "target_file": "after.txt", "content": "nope" }),
+                ),
+            ],
+            requests: std::sync::Mutex::new(0),
+        };
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &client,
+            workspace: &ws,
+            model: "grok-4.7",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: gate::Gate {
+                mode: gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = Vec::new();
+        crate::run_loop(&input, &mut history, "run checks", None, &mut |_| {});
+        let out_for = |id: &str| {
+            history.iter().find_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == id => {
+                    Some(output.as_str())
+                }
+                _ => None,
+            })
+        };
+        let ship_out = out_for("ship").expect("ship output");
+        assert!(ship_out.contains("hard-class ship"), "{ship_out}");
+        let read_out = out_for("read").expect("read output");
+        assert!(read_out.contains("sibling-content"), "{read_out}");
+        let write_out = out_for("write").expect("write output");
+        assert!(write_out.contains(gate::NOT_EXECUTED), "{write_out}");
+        assert!(!ws.join("after.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

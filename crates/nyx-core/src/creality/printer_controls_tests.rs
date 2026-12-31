@@ -440,3 +440,399 @@ fn exclude_object_requests_carry_only_one_safe_name() {
         assert!(moonraker::exclude_object_path(name).is_err(), "{name:?}");
     }
 }
+
+#[test]
+fn fan_percent_pwm_mapping_gcode_and_rounding_tolerance() {
+    for (pct, pwm) in [
+        (0, 0),
+        (1, 3),
+        (25, 64),
+        (33, 84),
+        (50, 128),
+        (75, 191),
+        (100, 255),
+    ] {
+        assert_eq!(fan_percent_to_pwm(pct), pwm, "pct={pct}");
+    }
+    assert_eq!(stock_fan_gcode(Fan::Part, 50), "M106 P0 S128");
+    assert_eq!(stock_fan_gcode(Fan::Case, 75), "M106 P1 S191");
+    assert_eq!(stock_fan_gcode(Fan::Aux, 100), "M106 P2 S255");
+    assert_eq!(stock_fan_gcode(Fan::Part, 0), "M106 P0 S0");
+
+    assert!(fan_percent_matches(0, 0));
+    assert!(!fan_percent_matches(1, 0));
+    assert!(fan_percent_matches(49, 50));
+    assert!(fan_percent_matches(50, 50));
+    assert!(fan_percent_matches(51, 50));
+    assert!(!fan_percent_matches(52, 50));
+}
+
+#[test]
+fn stock_k2_fan_speed_flow_use_gcode_and_accept_text_or_number_readback() {
+    let mut fake = Fake::new();
+    *fake.state.lock().unwrap() = json!({
+        "state": 1, "deviceState": 0,
+        "nozzleTemp": 215, "targetNozzleTemp": 220,
+        "bedTemp0": 60, "targetBedTemp0": 60,
+        "printFileName": "/usr/data/printer_data/gcodes/part.gcode",
+        "printProgress": 35, "printLeftTime": 300, "layer": 5,
+        "modelFanPct": "25",
+        "caseFanPct": 40,
+        "auxiliaryFanPct": "50%",
+        "curFeedratePct": "100",
+        "curFlowratePct": 100,
+        "boxsInfo": {"materialBoxs": []}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    fake.ports.stock = fake.stock(|set: &Value, state: &mut Map<String, Value>| {
+        if let Some(cmd) = set.get("gcodeCmd").and_then(Value::as_str) {
+            if let Some(rest) = cmd.strip_prefix("M106 P") {
+                if let Some((idx, s)) = rest.split_once(" S") {
+                    if let Ok(pwm) = s.parse::<f64>() {
+                        let pct = ((pwm * 100.0) / 255.0).round() as u64;
+                        let key = match idx {
+                            "0" => "modelFanPct",
+                            "1" => "caseFanPct",
+                            "2" => "auxiliaryFanPct",
+                            _ => return true,
+                        };
+                        // Simulate firmware returning text for modelFanPct and rounding by 1%.
+                        let reported = if idx == "0" && pct == 75 {
+                            json!("74")
+                        } else if idx == "2" {
+                            json!(format!("{pct}%"))
+                        } else {
+                            json!(pct)
+                        };
+                        state.insert(key.into(), reported);
+                    }
+                }
+            } else if let Some(s) = cmd.strip_prefix("M220 S") {
+                if let Ok(pct) = s.parse::<u64>() {
+                    state.insert("curFeedratePct".into(), json!(pct.to_string()));
+                }
+            } else if let Some(s) = cmd.strip_prefix("M221 S") {
+                if let Ok(pct) = s.parse::<u64>() {
+                    state.insert("curFlowratePct".into(), json!(pct));
+                }
+            }
+        }
+        true
+    });
+
+    let target = fake.target();
+    let snap = snapshot(&target).unwrap();
+    assert_eq!(
+        snap.telemetry.fans,
+        Fans {
+            part: Some(25),
+            aux: Some(50),
+            case: Some(40)
+        }
+    );
+    assert_eq!(snap.telemetry.speed_pct, Some(100));
+    assert_eq!(snap.telemetry.flow_pct, Some(100));
+    assert!(snap.telemetry.capabilities.fan_percent);
+    assert!(snap.telemetry.capabilities.part_fan);
+    assert!(snap.telemetry.capabilities.aux_fan);
+    assert!(snap.telemetry.capabilities.case_fan);
+    assert!(snap.telemetry.capabilities.speed);
+    assert!(snap.telemetry.capabilities.flow);
+
+    let run = |action: Action| {
+        let t = snapshot(&target).unwrap().telemetry;
+        let draft =
+            ControlDraft::prepare(target.clone(), action, t.state.label(), t.file.as_deref())
+                .unwrap();
+        act(draft.approve().unwrap(), PACE, &|| false)
+    };
+
+    assert_eq!(
+        run(Action::Fan {
+            fan: Fan::Part,
+            percent: 75
+        }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Fan {
+            fan: Fan::Case,
+            percent: 60
+        }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Fan {
+            fan: Fan::Aux,
+            percent: 25
+        }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Speed { percent: 125 }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Flow { percent: 95 }),
+        Ok(Sent { confirmed: true })
+    );
+
+    let writes: Vec<Value> = fake
+        .heard()
+        .into_iter()
+        .filter_map(|h| {
+            h.strip_prefix("set ")
+                .map(|s| serde_json::from_str(s).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        vec![
+            json!({"gcodeCmd": "M106 P0 S191"}),
+            json!({"gcodeCmd": "M106 P1 S153"}),
+            json!({"gcodeCmd": "M106 P2 S64"}),
+            json!({"gcodeCmd": "M220 S125"}),
+            json!({"gcodeCmd": "M221 S95"}),
+        ]
+    );
+}
+
+#[test]
+fn stock_on_off_only_fans_reject_percent_and_hide_missing_fan() {
+    let mut fake = Fake::new();
+    *fake.state.lock().unwrap() = json!({
+        "state": 1, "deviceState": 0,
+        "nozzleTemp": 200, "targetNozzleTemp": 200,
+        "bedTemp0": 55, "targetBedTemp0": 55,
+        "printFileName": "/usr/data/printer_data/gcodes/test.gcode",
+        "printProgress": 10, "printLeftTime": 100, "layer": 2,
+        "fan": 0,
+        "fanCase": 1,
+        "boxsInfo": {"materialBoxs": []}
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    fake.ports.stock = fake.stock(|set: &Value, state: &mut Map<String, Value>| {
+        if let Some(v) = set.get("fan") {
+            state.insert("fan".into(), v.clone());
+        }
+        if let Some(v) = set.get("fanCase") {
+            state.insert("fanCase".into(), v.clone());
+        }
+        true
+    });
+
+    let target = fake.target();
+    let snap = snapshot(&target).unwrap();
+    assert!(!snap.telemetry.capabilities.fan_percent);
+    assert!(snap.telemetry.capabilities.part_fan);
+    assert!(snap.telemetry.capabilities.case_fan);
+    assert!(!snap.telemetry.capabilities.aux_fan);
+    assert!(!snap.telemetry.capabilities.speed);
+    assert!(!snap.telemetry.capabilities.flow);
+
+    let draft = |action: Action| {
+        let t = snapshot(&target).unwrap().telemetry;
+        ControlDraft::prepare(target.clone(), action, t.state.label(), t.file.as_deref())
+    };
+    assert!(matches!(
+        draft(Action::Fan {
+            fan: Fan::Part,
+            percent: 50
+        }),
+        Err(ControlError::Refused(_))
+    ));
+    assert!(matches!(
+        draft(Action::Fan {
+            fan: Fan::Aux,
+            percent: 100
+        }),
+        Err(ControlError::Refused(_))
+    ));
+    assert_eq!(
+        act(
+            draft(Action::Fan {
+                fan: Fan::Part,
+                percent: 100
+            })
+            .unwrap()
+            .approve()
+            .unwrap(),
+            PACE,
+            &|| false
+        ),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        act(
+            draft(Action::Fan {
+                fan: Fan::Case,
+                percent: 0
+            })
+            .unwrap()
+            .approve()
+            .unwrap(),
+            PACE,
+            &|| false
+        ),
+        Ok(Sent { confirmed: true })
+    );
+    let writes: Vec<Value> = fake
+        .heard()
+        .into_iter()
+        .filter_map(|h| {
+            h.strip_prefix("set ")
+                .map(|s| serde_json::from_str(s).unwrap())
+        })
+        .collect();
+    assert_eq!(writes, vec![json!({"fan": 1}), json!({"fanCase": 0})]);
+}
+
+#[test]
+fn moonraker_parses_speed_flow_and_fans_and_sends_matching_scripts() {
+    let body = json!({"result": {"status": {
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": "printing", "filename": "benchy.gcode"},
+        "gcode_move": {"speed_factor": 1.25, "extrude_factor": 0.95},
+        "output_pin fan0": {"value": 0.75},
+        "fan_generic chamber": {"speed": 0.4},
+        "fan_generic aux": {"speed": 0.5}
+    }}});
+    let (tel, targets) = moonraker::parse_with_fans(&body).unwrap();
+    assert_eq!(tel.speed_pct, Some(125));
+    assert_eq!(tel.flow_pct, Some(95));
+    assert_eq!(
+        tel.fans,
+        Fans {
+            part: Some(75),
+            aux: Some(50),
+            case: Some(40)
+        }
+    );
+    assert!(tel.capabilities.fan_percent);
+    assert_eq!(
+        moonraker::fan_gcode_from_target(Fan::Part, targets.part.as_ref(), 75),
+        "M106 P0 S191"
+    );
+    assert_eq!(
+        moonraker::fan_gcode_from_target(Fan::Case, targets.case.as_ref(), 40),
+        "SET_FAN_SPEED FAN=chamber SPEED=0.40"
+    );
+    assert_eq!(
+        moonraker::fan_gcode_from_target(Fan::Aux, targets.aux.as_ref(), 50),
+        "SET_FAN_SPEED FAN=aux SPEED=0.50"
+    );
+    assert_eq!(
+        moonraker::fan_gcode_from_target(Fan::Part, Some(&moonraker::MoonrakerFan::Standard), 50),
+        "M106 S128"
+    );
+
+    let fake = Fake::new();
+    let mr = Arc::new(Mutex::new(json!({
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": "printing", "filename": "benchy.gcode"},
+        "gcode_move": {"speed_factor": 1.0, "extrude_factor": 1.0},
+        "fan": {"speed": 0.0},
+        "fan_generic aux": {"speed": 0.0}
+    })));
+    let apply = Arc::new(AtomicBool::new(true));
+    let (m, ap) = (mr.clone(), apply.clone());
+    let mut fake = fake;
+    fake.ports.moonraker = fake.http(move |line, _| {
+        if line == "GET /server/info" {
+            return Some((200, json!({"result": {"klippy_state": "ready"}})));
+        }
+        if line == "GET /printer/objects/list" {
+            return Some((
+                200,
+                json!({"result": {"objects": ["gcode_move", "fan", "fan_generic aux"]}}),
+            ));
+        }
+        if line.starts_with("GET /printer/objects/query?") {
+            return Some((
+                200,
+                json!({"result": {"status": m.lock().unwrap().clone()}}),
+            ));
+        }
+        let path = line.strip_prefix("POST ")?;
+        if ap.load(Ordering::SeqCst) {
+            let script = decode(path.split_once('?').map(|(_, q)| q).unwrap_or(""));
+            let mut st = m.lock().unwrap();
+            if let Some(s) = script.strip_prefix("M106 S") {
+                if let Ok(pwm) = s.parse::<f64>() {
+                    st["fan"]["speed"] = json!(pwm / 255.0);
+                }
+            } else if let Some(s) = script.strip_prefix("SET_FAN_SPEED FAN=aux SPEED=") {
+                if let Ok(frac) = s.parse::<f64>() {
+                    st["fan_generic aux"]["speed"] = json!(frac);
+                }
+            } else if let Some(s) = script.strip_prefix("M220 S") {
+                if let Ok(pct) = s.parse::<f64>() {
+                    st["gcode_move"]["speed_factor"] = json!(pct / 100.0);
+                }
+            } else if let Some(s) = script.strip_prefix("M221 S") {
+                if let Ok(pct) = s.parse::<f64>() {
+                    st["gcode_move"]["extrude_factor"] = json!(pct / 100.0);
+                }
+            }
+        }
+        Some((200, json!({"result": "ok"})))
+    });
+
+    let target = fake.target();
+    let run = |action: Action| {
+        let t = snapshot(&target).unwrap().telemetry;
+        let draft =
+            ControlDraft::prepare(target.clone(), action, t.state.label(), t.file.as_deref())
+                .unwrap();
+        act(draft.approve().unwrap(), PACE, &|| false)
+    };
+    assert_eq!(
+        run(Action::Fan {
+            fan: Fan::Part,
+            percent: 50
+        }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Fan {
+            fan: Fan::Aux,
+            percent: 80
+        }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Speed { percent: 125 }),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(
+        run(Action::Flow { percent: 50 }),
+        Ok(Sent { confirmed: true })
+    );
+
+    apply.store(false, Ordering::SeqCst);
+    assert_eq!(
+        run(Action::Speed { percent: 100 }),
+        Ok(Sent { confirmed: false })
+    );
+
+    let writes: Vec<String> = fake
+        .heard()
+        .into_iter()
+        .filter(|h| h.starts_with("POST "))
+        .map(|h| h.trim_end().to_string())
+        .collect();
+    assert_eq!(
+        writes,
+        vec![
+            "POST /printer/gcode/script?script=M106%20S128",
+            "POST /printer/gcode/script?script=SET_FAN_SPEED%20FAN%3Daux%20SPEED%3D0.80",
+            "POST /printer/gcode/script?script=M220%20S125",
+            "POST /printer/gcode/script?script=M221%20S50",
+            "POST /printer/gcode/script?script=M220%20S100",
+        ]
+    );
+}

@@ -105,6 +105,9 @@ pub struct OpenLoop {
     pub snoozed_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_fingerprint: Option<String>,
+    /// Chat that produced this loop (session id), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat: Option<String>,
 }
 
 impl OpenLoop {
@@ -141,6 +144,8 @@ pub struct LoopDraft {
     pub why_now: Option<String>,
     pub target_artifact: Option<String>,
     pub status: String,
+    /// Session id of the chat that produced this draft, when known.
+    pub source_chat: Option<String>,
 }
 
 /// Draft workflow pattern from dialogue reflection.
@@ -638,6 +643,16 @@ pub fn ingest(
                     // Never auto-reopen closed, expired, or dismissed loops.
                 }
                 LoopStatus::Open => {
+                    if existing.source_chat.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                        if let Some(chat) = draft
+                            .source_chat
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            existing.source_chat = Some(chat.to_string());
+                        }
+                    }
                     let prev_fp = existing.content_fingerprint.clone().unwrap_or_else(|| {
                         loop_content_fingerprint(
                             existing.display_text(),
@@ -692,6 +707,12 @@ pub fn ingest(
         } else {
             now_ms.saturating_add(UNCONFIRMED_EXPIRE_MS)
         };
+        let source_chat = draft
+            .source_chat
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         store.loops.push(OpenLoop {
             key,
             summary: raw_action.to_string(),
@@ -708,6 +729,7 @@ pub fn ingest(
             extended_window_start_ms,
             snoozed_until_ms: None,
             content_fingerprint: Some(fp),
+            source_chat,
         });
     }
     for draft in workflows {
@@ -1317,6 +1339,12 @@ pub fn ingest_from_outcomes_jsonl(config_dir: &Path, limit: usize, now_ms: u64) 
             .and_then(|v| v.as_u64())
             .unwrap_or(now_ms)
             .min(now_ms);
+        let source_chat = v
+            .get("session_id")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut loops = Vec::new();
         let mut workflows = Vec::new();
         if let Some(arr) = output.get("open_loops").and_then(|a| a.as_array()) {
@@ -1362,6 +1390,7 @@ pub fn ingest_from_outcomes_jsonl(config_dir: &Path, limit: usize, now_ms: u64) 
                         why_now,
                         target_artifact,
                         status,
+                        source_chat: source_chat.clone(),
                     });
                 }
             }
@@ -1621,6 +1650,7 @@ mod tests {
         let store = ingest_from_outcomes_jsonl(&d, 10, 200);
         assert_eq!(store.loops.len(), 1);
         assert_eq!(store.loops[0].summary, "Land the PR");
+        assert_eq!(store.loops[0].source_chat.as_deref(), Some("s1"));
         assert_eq!(store.workflows.len(), 1);
         assert_eq!(store.workflows[0].next_step, "open the PR");
         assert_eq!(store.loops[0].opened_ms, 100);

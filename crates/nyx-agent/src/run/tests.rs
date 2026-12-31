@@ -468,6 +468,40 @@ fn shown_text(events: &[LoopEvent]) -> String {
         .collect()
 }
 
+/// Visible reply after DraftDropped, matching the chat fold: a drop takes
+/// back the current attempt and leaves earlier committed text.
+fn shown_after_drops(events: &[LoopEvent]) -> String {
+    let mut shown = String::new();
+    for event in events {
+        match event {
+            LoopEvent::Text(t) => shown.push_str(t),
+            LoopEvent::DraftDropped => shown.clear(),
+            _ => {}
+        }
+    }
+    shown
+}
+
+fn assistant_texts(history: &[InputItem]) -> Vec<String> {
+    history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => Some(
+                content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .filter(|text| !nyx_core::is_discarded_attempt_text(text))
+        .collect()
+}
+
 #[test]
 fn thanks_after_a_turn_that_came_up_empty_is_never_taken_for_a_result() {
     use nyx_core::conversation::{CAME_UP_EMPTY, CREDIT_NOTE};
@@ -667,14 +701,233 @@ fn a_reply_cut_off_partway_keeps_what_the_chat_showed() {
             _ => None,
         })
         .collect();
-    assert_eq!(shown, "First, the config lives in".repeat(3));
-    let shown = "First, the config lives in".to_string();
-    assert!(matches!(
-        history.last(),
-        Some(InputItem::Message { role, content })
-            if role == "assistant"
-                && content == &vec![ContentPart::InputText(shown.clone())]
-    ));
+    assert_eq!(shown, "First, the config lives in");
+    // One partial in history (cabin hand-off notes may follow it).
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in".to_string()]
+    );
+}
+
+/// First stream cuts after a partial; the retry restreams the full answer.
+struct ResumeFullAnswer {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeFullAnswer {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let full = "First, the config lives in src/app.toml.";
+        if n == 0 {
+            sink(StreamEvent::TextDelta("First, the config lives in".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        sink(StreamEvent::TextDelta(full.into()));
+        Ok(crate::TurnOutput {
+            text: full.into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_repeating_full_answer_shows_once() {
+    let dir = workspace("resume-repeat-full");
+    let client = ResumeFullAnswer {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(
+        shown_after_drops(&events),
+        "First, the config lives in src/app.toml."
+    );
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in src/app.toml.".to_string()]
+    );
+}
+
+/// First stream cuts after a partial; the retry continues with only the rest
+/// (handoff: do not repeat what was already said).
+struct ResumeContinuation {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeContinuation {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            sink(StreamEvent::TextDelta("First, the config ".into()));
+            sink(StreamEvent::TextDelta("lives in".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        // Genuine continuation: only the new suffix, no repeated prefix.
+        sink(StreamEvent::TextDelta(" src/app.toml.".into()));
+        Ok(crate::TurnOutput {
+            text: " src/app.toml.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_keeps_genuine_continuation() {
+    let dir = workspace("resume-continuation");
+    let client = ResumeContinuation {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(
+        shown_after_drops(&events),
+        "First, the config lives in src/app.toml."
+    );
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in src/app.toml.".to_string()]
+    );
+}
+
+/// First stream cuts after a whitespace-ended partial; the retry continues
+/// with the next word only (no leading space) — handoff forbids repeating.
+struct ResumeWordAfterWhitespace {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeWordAfterWhitespace {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            sink(StreamEvent::TextDelta("Updated ".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        sink(StreamEvent::TextDelta("src/app.toml.".into()));
+        Ok(crate::TurnOutput {
+            text: "src/app.toml.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_keeps_word_continuation_after_whitespace_partial() {
+    let dir = workspace("resume-ws-word");
+    let client = ResumeWordAfterWhitespace {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    let drops = events
+        .iter()
+        .filter(|e| matches!(e, LoopEvent::DraftDropped))
+        .count();
+    assert_eq!(drops, 0, "must not drop the whitespace-ended partial: {events:?}");
+    assert_eq!(shown_after_drops(&events), "Updated src/app.toml.");
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["Updated src/app.toml.".to_string()]
+    );
+}
+
+#[test]
+fn truncated_retry_repeating_answer_is_saved_once() {
+    let dir = workspace("trunc-repeat");
+    let answer = "The note in this workspace says hello native.";
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: answer.into(),
+                calls: Vec::new(),
+                usage: Usage::default(),
+                truncated: true,
+            },
+            ScriptTurn::text(answer),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(shown_after_drops(&events), answer);
+    assert_eq!(assistant_texts(&history), vec![answer.to_string()]);
+}
+
+#[test]
+fn tool_then_repeated_final_answer_shows_once() {
+    let dir = workspace("tool-repeat-final");
+    let answer = "The note in this workspace says hello native.";
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: answer.into(),
+                calls: vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                usage: Usage::default(),
+                truncated: false,
+            },
+            ScriptTurn::text(answer),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(shown_after_drops(&events), answer);
+    assert_eq!(assistant_texts(&history), vec![answer.to_string()]);
+    let outputs = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCallOutput { .. }))
+        .count();
+    assert_eq!(outputs, 1, "the completed tool must not run again");
 }
 
 /// Fails the first `fails` requests with `err`, showing `before` first, then
@@ -15508,6 +15761,7 @@ fn climb_to_step_four(
                 &mut tracker,
                 step,
                 &input,
+                &[],
                 &mut step_model,
             ));
         }

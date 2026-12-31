@@ -85,6 +85,17 @@ describe("foldReply", () => {
     expect(reply.cuts).toEqual([25, 47]);
   });
 
+  it("folds a substantial whitespace duplicate across a step break", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    const reply = fold([
+      [2_000, { kind: "text", text: unit }],
+      [3_000, { kind: "tool", id: "t1", title: "inspect", status: "completed", detail: "" }],
+      [4_000, { kind: "text", text: unit }],
+    ]);
+    expect(reply.text).toBe(unit);
+  });
+
   it("keeps a repeated thought once", () => {
     const reply = fold([
       [2_000, { kind: "thought", text: "Look first." }],

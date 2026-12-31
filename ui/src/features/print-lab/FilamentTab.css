@@ -276,3 +276,38 @@
   color: var(--text);
   font-weight: 600;
 }
+
+.ledger-calibration {
+  container: measurements / inline-size;
+  grid-column: 1 / -1;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-12);
+  overflow-wrap: anywhere;
+}
+
+.ledger-calibration summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.ledger .ledger-calibration > * + * {
+  margin-top: var(--space-12);
+  max-width: 75ch;
+}
+
+.ledger-calibration .ledger-fields {
+  align-items: end;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+}
+
+.ledger-calibration :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@container page (max-width: 1440px) {
+  .ledger-calibration .ledger-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

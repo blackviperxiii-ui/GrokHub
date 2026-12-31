@@ -426,11 +426,12 @@ pub fn history_generation() -> u64 {
 
 /// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
 pub fn notify_history_changed() {
-    bump_history();
+    history_gen().fetch_add(1, Ordering::Relaxed);
 }
 
 fn bump_history() {
-    history_gen().fetch_add(1, Ordering::Relaxed);
+    notify_history_changed();
+    nyx_core::sync_signal::local_write();
 }
 
 fn tombstoned(id: &str) -> bool {
@@ -907,8 +908,9 @@ pub(crate) fn record_turn_with(
     touch(&id, cwd, model)?;
     // The turn's lines go out in one write and one sync: a sync per item cost
     // a 10-tool turn about two dozen fsyncs before Done.
+    let items = dedupe_assistant_progress(items);
     let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    for value in with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .chain([usage_json(usage, meter, Some(nyx_core::now_ms()))])
@@ -967,8 +969,9 @@ pub(crate) fn append_turn_progress(
         return Ok(());
     }
     touch(&id, cwd, model)?;
+    let items = dedupe_assistant_progress(items);
     let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    for value in with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .chain(open.then(|| {
@@ -1067,6 +1070,30 @@ pub(crate) fn with_typed_ask(id: &str, items: &[InputItem]) -> Vec<InputItem> {
         .cloned()
     {
         crate::route::cleanup::restore_typed(&mut out, &sent, &typed);
+    }
+    out
+}
+
+/// Drop a second assistant message whose trimmed text matches the previous
+/// assistant in the same batch, so a mid-run flush cannot save the same copy twice.
+fn dedupe_assistant_progress(items: &[InputItem]) -> Vec<InputItem> {
+    let mut out: Vec<InputItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if let InputItem::Message { role, content } = item {
+            if role == "assistant" {
+                let text = message_text(content);
+                if let Some(InputItem::Message {
+                    role: prev_role,
+                    content: prev,
+                }) = out.last()
+                {
+                    if prev_role == "assistant" && message_text(prev).trim() == text.trim() {
+                        out.pop();
+                    }
+                }
+            }
+        }
+        out.push(item.clone());
     }
     out
 }
@@ -1892,7 +1919,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
         .rposition(|r| matches!(r, Record::Usage { .. }))
         .map_or(0, |u| u + 1);
     let mut map = HashMap::new();
-    let pair_region = |kept_js: &[usize], range: std::ops::Range<usize>, map: &mut HashMap<usize, usize>| {
+    let pair_region = |kept_js: &[usize],
+                       range: std::ops::Range<usize>,
+                       map: &mut HashMap<usize, usize>| {
         let tops: Vec<usize> = records[range.clone()]
             .iter()
             .enumerate()
@@ -1903,9 +1932,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
             let Some(target) = items.get(j) else {
                 continue;
             };
-            if let Some(pos) = tops[..left].iter().rposition(|&ti| {
-                matches!(&records[ti], Record::Item(item) if shows_same(item, target))
-            }) {
+            if let Some(pos) = tops[..left].iter().rposition(
+                |&ti| matches!(&records[ti], Record::Item(item) if shows_same(item, target)),
+            ) {
                 map.insert(j, tops[pos]);
                 left = pos;
             }
@@ -2374,6 +2403,7 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                 }
                 if role == "assistant" {
                     let writing = nyx_core::user_requested_writing(&last_user_ask);
+                    let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
                     let parts = nyx_core::scrub_leaked_assistant_for(&text, writing);
                     if parts.leaked && parts.answer.trim().is_empty() {
                         if !parts.thought.trim().is_empty() {
@@ -2381,14 +2411,27 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                         }
                         continue;
                     }
-                    let text = if parts.leaked {
+                    let scrubbed = if parts.leaked {
                         parts.answer
                     } else {
                         nyx_core::scrub_visible_assistant_text_for(&text, writing)
                     };
-                    if !text.trim().is_empty() {
-                        rows.push(ShownRow::Message { role, text });
+                    let text = nyx_core::collapse_exact_repeat_with(&scrubbed, keep);
+                    if text.trim().is_empty() {
+                        continue;
                     }
+                    if rows.last().is_some_and(|row| {
+                        matches!(
+                            row,
+                            ShownRow::Message {
+                                role: "assistant",
+                                text: prev
+                            } if prev.trim() == text.trim()
+                        )
+                    }) {
+                        continue;
+                    }
+                    rows.push(ShownRow::Message { role, text });
                     continue;
                 }
                 if !text.trim().is_empty() {
@@ -3627,9 +3670,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
             ]
         );
         // Forget the earlier "continue" (later=1 from the end of model asks).
@@ -3648,7 +3693,8 @@ mod tests {
         assert_eq!(
             asks,
             ["continue
-[image]".to_string()],
+[image]"
+                .to_string()],
             "later continue must survive: {asks:?}"
         );
         assert!(
@@ -3794,6 +3840,52 @@ mod tests {
         assert!(
             !replay_text.contains("fix the dock"),
             "model context is compacted, not the full transcript: {replay_text}"
+        );
+    }
+
+    #[test]
+    fn shown_rows_keep_user_requested_repeats_on_reload() {
+        let (_dir, _guard) = isolated("display-keep-repeat");
+        let id = "native-display-keep-repeat";
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let doubled = format!("{unit}\n\n{unit}");
+        let usage = Usage::default();
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("please say it twice"), assistant(&doubled)],
+            &usage,
+            "",
+            "say it twice",
+        )
+        .unwrap();
+        let accidental = format!("{unit}\n\n{unit}");
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("what color would you pick"), assistant(&accidental)],
+            &usage,
+            "",
+            "color",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        let assistant: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant,
+            vec![doubled, unit.to_string()],
+            "requested double stays; accidental double folds: {assistant:?}"
         );
     }
 

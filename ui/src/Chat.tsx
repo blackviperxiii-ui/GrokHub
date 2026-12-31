@@ -60,6 +60,8 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type ChatEnvelope,
+  type EventMeta,
   type SendChatPlanCtx,
   type ThoughtSource,
   type ElicitAction,
@@ -91,6 +93,7 @@ import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
 import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
+import { DeferredAttachments } from "./features/fleet/DeferredAttachments";
 import { chatProjectFiles } from "./features/projects/api";
 import {
   noteProjectBound,
@@ -242,7 +245,11 @@ import { FreeStopNotice } from "./features/openrouter-free/FreeStopNotice";
 import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
-import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+import {
+  collapseExactRepeat,
+  endsForCollapse,
+  userAskedToRepeat,
+} from "./features/chat/collapseExactRepeat";
 import {
   classifyVisibleReply,
   hasLeakSignal,
@@ -576,11 +583,12 @@ function lastUserAsk(items: Item[]): string {
 }
 
 function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
+  const keep = userAskedToRepeat(lastUserAsk(items));
   const last = items[items.length - 1];
   let joinedRaw =
     last?.kind === "assistant" && last.streaming ? `${last.streamBuf ?? last.text}${chunk}` : chunk;
   if (last?.kind === "assistant" && last.streaming && endsForCollapse(joinedRaw)) {
-    joinedRaw = collapseExactRepeat(joinedRaw);
+    joinedRaw = collapseExactRepeat(joinedRaw, keep);
   }
   const scrubbed = scrubAssistantText(joinedRaw);
   const parts = classifyVisibleReply(scrubbed, {
@@ -598,7 +606,7 @@ function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
   }
   if (last?.kind === "assistant" && last.streaming) {
     if (visible === last.text && endsForCollapse(visible)) return items;
-    const text = endsForCollapse(visible) ? collapseExactRepeat(visible) : visible;
+    const text = endsForCollapse(visible) ? collapseExactRepeat(visible, keep) : visible;
     return [...items.slice(0, -1), { ...last, text, streamBuf: joinedRaw, streaming: true }];
   }
   if (sameTurnReply(items, visible)) return items;
@@ -650,7 +658,9 @@ export function itemsFrom(transcript: Transcript): Item[] {
       out.push({ kind: "thought", text: inner, ...(line.id ? { msgId: line.id } : {}) });
       continue;
     }
-    const text = parts.answer.trim();
+    const keep = userAskedToRepeat(lastAsk);
+    const text = collapseExactRepeat(parts.answer.trim(), keep);
+    if (!text.trim()) continue;
     out.push({
       kind: "assistant",
       text,
@@ -724,6 +734,100 @@ function sameTurnReply(items: Item[], text: string): boolean {
 /** Every reply shows its Local / Cloud pill. */
 export function modelBadgeShows(_items: Item[], _model: string | undefined): boolean {
   return true;
+}
+
+/** True when this turn already moved a Finished block into a recap card. */
+function turnHasRecap(rest: Item[]): boolean {
+  return rest.some((item) => item.kind === "recap");
+}
+
+/** Drop a trailing Finished block that a recap card already owns. */
+function withoutFinishedBlock(text: string): string {
+  const lines = text.split("\n");
+  let at = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i].trim().replace(/^#+\s*/, "").replace(/:\s*$/, "");
+    if (/^\*{0,2}Finished\*{0,2}$/i.test(t)) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return text;
+  return lines.slice(0, at).join("\n").trimEnd();
+}
+
+/**
+ * Replace this turn's assistant bubbles with the canonical Done reply.
+ * Segments map 1:1 onto assistant bubbles so tool cards between them stay put.
+ * When a recap card is already present, Finished is not written back into text.
+ */
+export function applyDoneReply(items: Item[], reply: string[]): Item[] {
+  let segs = reply.filter((part) => part.length > 0);
+  if (segs.length === 0) return items;
+  let lastUser = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  const prefix = items.slice(0, lastUser + 1);
+  const rest = items.slice(lastUser + 1);
+  if (turnHasRecap(rest) && segs.length > 0) {
+    const last = segs.length - 1;
+    segs = segs.map((text, i) => (i === last ? withoutFinishedBlock(text) : text));
+    segs = segs.filter((part) => part.length > 0);
+    if (segs.length === 0) {
+      // Recap already holds the whole reply; leave bubbles as the recap left them.
+      return items.map((item) =>
+        item.kind === "assistant" && item.streaming ? { ...item, streaming: false } : item,
+      );
+    }
+  }
+  const assistantAt: number[] = [];
+  rest.forEach((item, i) => {
+    if (item.kind === "assistant") assistantAt.push(i);
+  });
+  if (assistantAt.length === 0) {
+    return [
+      ...prefix,
+      ...rest,
+      ...segs.map((text) => ({ kind: "assistant" as const, text, streaming: false })),
+    ];
+  }
+  const toolBetween =
+    assistantAt.length >= 2 &&
+    rest
+      .slice(assistantAt[0], assistantAt[assistantAt.length - 1] + 1)
+      .some((item) => item.kind === "tool");
+  // When Done carries a different segment count than the live bubbles around
+  // tool cards, keep the live texts so narration stays above its tool card.
+  if (toolBetween && segs.length !== assistantAt.length) {
+    return [...prefix, ...rest.map((item) => (item.kind === "assistant" ? { ...item, streaming: false } : item))];
+  }
+  const extras = new Set(assistantAt.slice(segs.length));
+  let seg = 0;
+  const next: Item[] = [];
+  rest.forEach((item, i) => {
+    if (item.kind !== "assistant") {
+      next.push(item);
+      return;
+    }
+    if (extras.has(i)) return;
+    const text = segs[seg] ?? item.text;
+    seg += 1;
+    next.push({ ...item, text, streaming: false });
+  });
+  while (seg < segs.length) {
+    next.push({ kind: "assistant", text: segs[seg], streaming: false });
+    seg += 1;
+  }
+  return [...prefix, ...next];
+}
+
+function eventIdentity(meta: EventMeta | undefined): string | null {
+  if (meta?.runId == null || meta.seq == null) return null;
+  return `${meta.runId}:${meta.seq}`;
 }
 
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
@@ -2959,10 +3063,16 @@ function ChatInner({
       });
     };
 
-    void onChatEvent((envelope) => {
+    const seenEvents = new Set<string>();
+    void onChatEvent((envelope: ChatEnvelope) => {
       publishRunEvent(envelope);
-      const { conversationId: id, event, helper } = envelope;
+      const { conversationId: id, event, helper, meta } = envelope;
       if (dropped) return;
+      const identity = eventIdentity(meta);
+      if (identity) {
+        if (seenEvents.has(identity)) return;
+        seenEvents.add(identity);
+      }
       const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
@@ -3072,7 +3182,11 @@ function ChatInner({
           run.error = stillBusy(run.error);
           parkedRuns.current.set(id, run);
         }
-        applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        applyToChat(id, (now) => {
+          const replaced =
+            event.reply && event.reply.length > 0 ? applyDoneReply(now, event.reply) : now;
+          return event.stop === HALTED_STOP ? settleHalted(replaced) : settle(replaced);
+        });
         setTurnSettledEvent(id, true);
         finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
@@ -4770,6 +4884,7 @@ function ChatInner({
         }}
       />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
+      {!remote && <DeferredAttachments conversationId={conversationId} />}
       {!remote && <VoiceCaption text={voice.caption} state={voice.state} />}
       {!remote && <VoiceLine text={voice.state === "off" ? micLine : voice.line} />}
       {!remote && showChatPlan && planInSummary && !leftWide && todoSummary.total > 0 && (

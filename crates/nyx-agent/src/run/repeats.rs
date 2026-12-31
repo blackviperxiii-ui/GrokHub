@@ -73,6 +73,9 @@ pub(super) enum PersistentLoopAction {
 struct FailedReadState {
     attempts: u32,
     transient_retried: bool,
+    not_found: bool,
+    not_found_hinted: bool,
+    target_label: String,
 }
 
 /// How often each call ran (by [`repeat_key`] for [`REPEAT_LIMIT`]), plus the
@@ -94,6 +97,8 @@ pub(super) struct Repeats {
     suppressed_after_escalation: u32,
     /// Pending escalation signal to consume after the tool batch finishes.
     pending_escalate: bool,
+    /// Whether the most recent suppressed repeat was a blocked failed read.
+    last_suppressed_was_blocked: bool,
     /// Latest user steer text received during this run.
     latest_steer: Option<String>,
     /// When the latest user steer explicitly requested a refresh/recheck,
@@ -246,6 +251,11 @@ impl Repeats {
         false
     }
 
+    /// Whether the most recent suppressed repeat was a blocked failed read.
+    pub(super) fn last_suppressed_was_blocked(&self) -> bool {
+        self.last_suppressed_was_blocked
+    }
+
     /// Check the per-run read-only cache before dispatching `call`. Returns
     /// `Some(ToolOutput)` when the call should be suppressed without hitting the
     /// tool/connector again.
@@ -270,6 +280,7 @@ impl Repeats {
             }
             self.read_cache[idx].hit_count = self.read_cache[idx].hit_count.saturating_add(1);
             let entry = self.read_cache[idx].clone();
+            self.last_suppressed_was_blocked = false;
             self.record_suppressed();
             let text = format_cached_hint(
                 &entry,
@@ -279,18 +290,45 @@ impl Repeats {
             );
             return Some(ToolOutput::ok(text));
         }
-        if let Some(fail) = self.failed_reads.get(&spec.key) {
-            if fail.attempts >= 2 {
-                self.record_suppressed();
-                let open = crate::session_tools::current_open_step(session)
-                    .map(|(id, content)| format!(" Current open step: Step {id} ({content})."))
-                    .unwrap_or_default();
-                return Some(ToolOutput::err(format!(
-                    "not run: this exact read already failed twice. Fix the arguments or move to the next step.{open}"
-                )));
+        let open = crate::session_tools::current_open_step(session)
+            .map(|(id, content)| format!(" Current open step: Step {id} ({content})."))
+            .unwrap_or_default();
+        let (is_not_found, first_hint, target_label) = {
+            let fail = self.failed_reads.get_mut(&spec.key)?;
+            if fail.attempts < 2 {
+                return None;
             }
+            if fail.not_found && !fail.not_found_hinted {
+                fail.not_found_hinted = true;
+                (true, true, fail.target_label.clone())
+            } else {
+                (fail.not_found, false, fail.target_label.clone())
+            }
+        };
+        if is_not_found {
+            let target = if target_label.is_empty() {
+                "that file"
+            } else {
+                target_label.as_str()
+            };
+            let msg = format!(
+                "not run: `{target}` does not exist on disk (this read already failed twice). \
+                 Ignore stale mentions from earlier summaries; use list_dir or glob to inspect real files on disk, \
+                 or create the file before reading it.{open}"
+            );
+            // Give the model one clear corrective hint before counting a nonexistent-file
+            // repeat as a model capability failure.
+            if !first_hint {
+                self.last_suppressed_was_blocked = true;
+                self.record_suppressed();
+            }
+            return Some(ToolOutput::err(msg));
         }
-        None
+        self.last_suppressed_was_blocked = true;
+        self.record_suppressed();
+        Some(ToolOutput::err(format!(
+            "not run: this exact read already failed twice. Fix the arguments or move to the next step.{open}"
+        )))
     }
 
     fn record_suppressed(&mut self) {
@@ -343,8 +381,13 @@ impl Repeats {
             Some((id, content)) => format!("Step {id} ({content}) is still open."),
             None => "The remaining work is still open.".to_string(),
         };
+        let cause = if self.last_suppressed_was_blocked {
+            "I kept hitting the same blocked or missing-file tool call"
+        } else {
+            "I kept repeating the same already-fetched read"
+        };
         format!(
-            "I stopped because I kept repeating the same already-fetched read without making progress. \
+            "I stopped because {cause} without making progress. \
              So far I {done}. {remaining} Send a follow-up hint if you'd like me to continue."
         )
     }
@@ -367,6 +410,7 @@ impl Repeats {
             self.repeat_escalated = false;
             self.suppressed_after_escalation = 0;
             self.pending_escalate = false;
+            self.last_suppressed_was_blocked = false;
             self.allow_fresh_read = false;
             if self.done_notes.len() < 8 {
                 let target = short_target_label(&call.name, &call.arguments);
@@ -385,7 +429,18 @@ impl Repeats {
         if let Some(spec) = classify_read(workspace, call) {
             if output.failed {
                 let is_transient = output.error_kind == Some(tools::ToolErrorKind::Transient);
+                let low = output.text.to_ascii_lowercase();
+                let not_found = output.error_kind == Some(tools::ToolErrorKind::NotFound)
+                    || low.contains("no such file")
+                    || low.contains("cannot find the file")
+                    || low.contains("cannot find the path")
+                    || low.contains("[not_found]");
+                let target_label = spec.target_label.clone();
                 let entry = self.failed_reads.entry(spec.key).or_default();
+                entry.not_found |= not_found;
+                if !target_label.is_empty() {
+                    entry.target_label = target_label;
+                }
                 if is_transient && !entry.transient_retried {
                     // Allow one real retry after a transient error.
                     entry.transient_retried = true;
@@ -1089,13 +1144,18 @@ pub(super) fn escalate_on_stall(
     tracker: &mut crate::stall::StallTracker,
     step: crate::stall::RecoveryStep,
     input: &LoopIn<'_>,
+    history: &[InputItem],
     step_model: &mut Option<String>,
 ) -> crate::stall::RecoveryStep {
     if !matches!(step, crate::stall::RecoveryStep::EscalateOnline(_)) {
         return step;
     }
     let current = step_model.as_deref().unwrap_or(input.model).to_string();
-    match crate::route::escalate::stronger_route(input.conversation_id, &current) {
+    match crate::route::escalate::stronger_route_for_history(
+        input.conversation_id,
+        &current,
+        history,
+    ) {
         Some(model) => {
             if input.depth == 0 {
                 crate::route::escalate::hold(input.conversation_id, &model);
@@ -1273,6 +1333,7 @@ pub(super) fn after_tool_batch(
             &mut state.stall_tracker,
             recovery,
             input,
+            history,
             &mut state.step_model,
         ) {
             crate::stall::RecoveryStep::Blocked(_msg) => {
@@ -1312,21 +1373,32 @@ pub(super) fn after_tool_batch(
     }
     match state.repeats.persistent_loop_action() {
         PersistentLoopAction::Escalate => {
-            if !strikes::hand_off(
-                input,
-                history,
-                &kept.modified_paths,
-                "repeated already-fetched reads",
-                state,
-            ) {
+            let why = if state.repeats.last_suppressed_was_blocked() {
+                "a repeated blocked tool loop"
+            } else {
+                "repeated already-fetched reads"
+            };
+            if !strikes::hand_off(input, history, &kept.modified_paths, why, state) {
+                let dir = crate::perm::config_dir();
+                let stay_local = crate::route::escalate::local_only(&dir, input.conversation_id)
+                    || crate::route::action_escalate::stay_local_from_history(history);
+                if stay_local {
+                    let msg = state
+                        .repeats
+                        .honest_loop_stop_message(input.conversation_id);
+                    stop_with_note(history, on_event, msg);
+                    return Some(state.end(super::EndCause::RepeatCut, StopReason::EndTurn));
+                }
                 let current = state
                     .step_model
                     .as_deref()
                     .unwrap_or(input.model)
                     .to_string();
-                if let Some(model) =
-                    crate::route::escalate::stronger_route(input.conversation_id, &current)
-                {
+                if let Some(model) = crate::route::escalate::stronger_route_for_history(
+                    input.conversation_id,
+                    &current,
+                    history,
+                ) {
                     if input.depth == 0 {
                         crate::route::escalate::hold(input.conversation_id, &model);
                     }
@@ -1731,6 +1803,79 @@ mod read_repeat_guard_tests {
         );
         assert!(r.check_cached_read("vol-s", &ws, &file_read).is_some());
         assert!(r.check_cached_read("vol-s", &ws, &notion_fetch).is_some());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn nonexistent_file_read_injects_hint_before_counting_and_stop_message_is_honest() {
+        let ws = temp_ws("missing-hint");
+        let mut r = Repeats::default();
+        let read_missing = fn_call("m-1", "read_file", r#"{"target_file":"placeholder.txt"}"#);
+        let not_found = ToolOutput::err_kind(
+            "read placeholder.txt: No such file or directory",
+            ToolErrorKind::NotFound,
+            "Check the path or create the file.",
+        );
+
+        r.note_tool_outcome(&ws, &read_missing, &not_found, Did::Nothing);
+        r.note_tool_outcome(&ws, &read_missing, &not_found, Did::Nothing);
+
+        // First suppressed repeat injects the corrective hint without counting toward escalation.
+        let hinted = r
+            .check_cached_read("miss-s", &ws, &read_missing)
+            .expect("first repeat should return corrective hint");
+        assert!(hinted.failed);
+        assert!(
+            hinted.text.contains("does not exist on disk"),
+            "{}",
+            hinted.text
+        );
+        assert!(hinted.text.contains("placeholder.txt"), "{}", hinted.text);
+        assert_eq!(r.suppressed_since_progress, 0);
+        assert_eq!(r.persistent_loop_action(), PersistentLoopAction::None);
+
+        // Subsequent repeats count toward escalation and mark the cause as blocked/missing-file.
+        for _ in 0..2 {
+            let blocked = r
+                .check_cached_read("miss-s", &ws, &read_missing)
+                .expect("subsequent repeat blocked");
+            assert!(blocked.failed);
+            assert!(r.last_suppressed_was_blocked());
+            assert_eq!(r.persistent_loop_action(), PersistentLoopAction::None);
+        }
+        let third = r
+            .check_cached_read("miss-s", &ws, &read_missing)
+            .expect("third counted repeat escalates");
+        assert!(third.failed);
+        assert_eq!(r.persistent_loop_action(), PersistentLoopAction::Escalate);
+        assert!(r.last_suppressed_was_blocked());
+        assert!(
+            r.honest_loop_stop_message("miss-s")
+                .contains("blocked or missing-file tool call"),
+            "{}",
+            r.honest_loop_stop_message("miss-s")
+        );
+
+        // After real progress and an already-fetched repeat, stop message describes cached reads.
+        let real = fn_call("r-1", "read_file", r#"{"target_file":"a.txt"}"#);
+        r.note_tool_outcome(&ws, &real, &ToolOutput::ok("hello"), Did::Looked);
+        let write = fn_call(
+            "w-1",
+            "write_file",
+            r#"{"target_file":"a.txt","content":"updated"}"#,
+        );
+        r.note_tool_outcome(&ws, &write, &ToolOutput::ok("wrote"), Did::Changed);
+        assert!(!r.last_suppressed_was_blocked());
+        r.note_tool_outcome(&ws, &real, &ToolOutput::ok("updated"), Did::Looked);
+        assert!(r.check_cached_read("miss-s", &ws, &real).is_some());
+        assert!(!r.last_suppressed_was_blocked());
+        assert!(
+            r.honest_loop_stop_message("miss-s")
+                .contains("already-fetched read"),
+            "{}",
+            r.honest_loop_stop_message("miss-s")
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }

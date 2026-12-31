@@ -39,6 +39,17 @@ export function useDismiss<T extends HTMLElement>(
   return ref;
 }
 
+/** Tells the owner while a pop-up is open, and that it closed when it closes
+ * or leaves the page. A layout effect, so whatever the owner hides for it is
+ * gone before the pop-up is first painted. */
+export function useReportOpen(open: boolean, onOpenChange?: (open: boolean) => void): void {
+  useLayoutEffect(() => {
+    if (!open || !onOpenChange) return;
+    onOpenChange(true);
+    return () => onOpenChange(false);
+  }, [open, onOpenChange]);
+}
+
 const TABBABLE =
   'a[href], button, input, select, textarea, summary, audio[controls], video[controls], [contenteditable]:not([contenteditable="false"]), [tabindex]';
 /** The open windows, newest last. Only the newest one on screen holds the keyboard. */

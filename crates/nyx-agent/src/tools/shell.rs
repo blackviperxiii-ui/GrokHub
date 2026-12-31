@@ -103,6 +103,277 @@ pub fn command_with_dir(args: &Value) -> Option<String> {
 /// the `.cmd` one; PowerShell's execution policy then blocks the bare name.
 const CMD_SHIMS: &[&str] = &["npm", "npx", "pnpm", "yarn", "corepack"];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PsUnixRewrite {
+    Unchanged,
+    Rewritten(String),
+    Hint(String),
+}
+
+const HEAD_HINT: &str = "PowerShell hint: use `Get-Content -TotalCount N <file>` (or pipe into `| Select-Object -First N`) instead of `head`.";
+const LS_HINT: &str = "PowerShell hint: use `Get-ChildItem -Force` (or `-Recurse` / `-Name`) instead of Unix `ls` flags.";
+
+fn split_pipe_segments(command: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let chars: Vec<(usize, char)> = command.char_indices().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let (pos, ch) = chars[idx];
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if matches!(ch, ';' | '\n' | '\r') => return None,
+            None if ch == '&' => {
+                if chars.get(idx + 1).is_some_and(|(_, next)| *next == '&') {
+                    return None;
+                }
+            }
+            None if ch == '|' => {
+                if chars.get(idx + 1).is_some_and(|(_, next)| *next == '|') {
+                    return None;
+                }
+                segments.push(command[start..pos].trim().to_string());
+                start = pos + ch.len_utf8();
+            }
+            None => {}
+        }
+        idx += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    segments.push(command[start..].trim().to_string());
+    Some(segments)
+}
+
+fn split_simple_words(segment: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < segment.len() {
+        let rest = &segment[i..];
+        let trimmed = rest.trim_start();
+        let skipped = rest.len() - trimmed.len();
+        i += skipped;
+        if i >= segment.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<char> = None;
+        while i < segment.len() {
+            let ch = segment[i..].chars().next().expect("i in bounds");
+            let n = ch.len_utf8();
+            match quote {
+                Some(q) if ch == q => {
+                    quote = None;
+                    i += n;
+                }
+                Some(_) => i += n,
+                None if ch == '\'' || ch == '"' => {
+                    quote = Some(ch);
+                    i += n;
+                }
+                None if ch.is_whitespace() => break,
+                None => i += n,
+            }
+        }
+        words.push(&segment[start..i]);
+    }
+    words
+}
+
+fn rewrite_ps_ls(words: &[&str]) -> Option<PsUnixRewrite> {
+    let first = words.first()?;
+    if !first.eq_ignore_ascii_case("ls") {
+        return None;
+    }
+    let mut saw_unix_flag = false;
+    let mut force = false;
+    let mut recurse = false;
+    let mut name_only = false;
+    let mut paths: Vec<&str> = Vec::new();
+    let mut stop_flags = false;
+    for &w in &words[1..] {
+        if stop_flags {
+            paths.push(w);
+            continue;
+        }
+        if w == "--" {
+            stop_flags = true;
+            continue;
+        }
+        if w.starts_with("--") {
+            match w {
+                "--all" | "--almost-all" => {
+                    saw_unix_flag = true;
+                    force = true;
+                }
+                "--recursive" => {
+                    saw_unix_flag = true;
+                    recurse = true;
+                }
+                "--human-readable" | "--reverse" => {
+                    saw_unix_flag = true;
+                }
+                _ => return Some(PsUnixRewrite::Hint(LS_HINT.to_string())),
+            }
+            continue;
+        }
+        if let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty()) {
+            // Leave native PowerShell flags (`-Force`, `-Path`, `-Recurse`, etc.) untouched.
+            let all_unix = cluster.chars().all(|c| {
+                matches!(
+                    c,
+                    'l' | 'a' | 'A' | 'h' | 'R' | 'r' | 't' | 'S' | '1' | 'd' | 'F' | 'p'
+                )
+            });
+            if !all_unix {
+                return None;
+            }
+            saw_unix_flag = true;
+            for c in cluster.chars() {
+                match c {
+                    'a' | 'A' => force = true,
+                    'R' => recurse = true,
+                    '1' => name_only = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        paths.push(w);
+    }
+    if !saw_unix_flag {
+        return None;
+    }
+    let mut out = vec!["Get-ChildItem".to_string()];
+    if force {
+        out.push("-Force".to_string());
+    }
+    if recurse {
+        out.push("-Recurse".to_string());
+    }
+    if name_only {
+        out.push("-Name".to_string());
+    }
+    for p in paths {
+        out.push(p.to_string());
+    }
+    Some(PsUnixRewrite::Rewritten(out.join(" ")))
+}
+
+fn rewrite_ps_head(words: &[&str], piped: bool) -> Option<PsUnixRewrite> {
+    let first = words.first()?;
+    if !first.eq_ignore_ascii_case("head") {
+        return None;
+    }
+    let mut count: u64 = 10;
+    let mut files: Vec<&str> = Vec::new();
+    let mut i = 1;
+    let mut stop_flags = false;
+    while i < words.len() {
+        let w = words[i];
+        if stop_flags {
+            files.push(w);
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            stop_flags = true;
+            i += 1;
+            continue;
+        }
+        if w == "-n" || w == "--lines" {
+            let Some(val) = words.get(i + 1) else {
+                return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+            };
+            let Ok(n) = val.parse::<u64>() else {
+                return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+            };
+            count = n;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = w.strip_prefix("--lines=") {
+            let Ok(n) = val.parse::<u64>() else {
+                return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+            };
+            count = n;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = w.strip_prefix("-n").filter(|s| !s.is_empty()) {
+            let Ok(n) = val.parse::<u64>() else {
+                return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+            };
+            count = n;
+            i += 1;
+            continue;
+        }
+        if let Some(digits) = w
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        {
+            let Ok(n) = digits.parse::<u64>() else {
+                return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+            };
+            count = n;
+            i += 1;
+            continue;
+        }
+        if w.starts_with('-') {
+            return Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()));
+        }
+        files.push(w);
+        i += 1;
+    }
+    if piped && files.is_empty() {
+        return Some(PsUnixRewrite::Rewritten(format!(
+            "Select-Object -First {count}"
+        )));
+    }
+    if !piped && files.len() == 1 {
+        return Some(PsUnixRewrite::Rewritten(format!(
+            "Get-Content -TotalCount {count} {}",
+            files[0]
+        )));
+    }
+    Some(PsUnixRewrite::Hint(HEAD_HINT.to_string()))
+}
+
+/// Translate common Unix `ls` and `head` idioms into native PowerShell, or
+/// return a crisp one-line hint when flags cannot be translated faithfully.
+pub(crate) fn translate_ps_unix_command(command: &str) -> PsUnixRewrite {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return PsUnixRewrite::Unchanged;
+    }
+    let Some(segments) = split_pipe_segments(trimmed) else {
+        return PsUnixRewrite::Unchanged;
+    };
+    let mut changed = false;
+    let mut out_segments = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let words = split_simple_words(&seg);
+        let rewritten = rewrite_ps_ls(&words).or_else(|| rewrite_ps_head(&words, idx > 0));
+        match rewritten {
+            Some(PsUnixRewrite::Hint(h)) => return PsUnixRewrite::Hint(h),
+            Some(PsUnixRewrite::Rewritten(r)) => {
+                changed = true;
+                out_segments.push(r);
+            }
+            Some(PsUnixRewrite::Unchanged) | None => out_segments.push(seg),
+        }
+    }
+    if changed {
+        PsUnixRewrite::Rewritten(out_segments.join(" | "))
+    } else {
+        PsUnixRewrite::Unchanged
+    }
+}
+
 /// Rewrite bare `npm` / `npx` / `pnpm` / `yarn` / `corepack` to the matching
 /// `.cmd` shim so PowerShell does not hit a blocked `.ps1`. Only rewrites
 /// tokens in command position (start of the line / after `;` `&&` `||` `|` `&`
@@ -771,10 +1042,14 @@ pub(crate) fn run_limited(
             );
         }
     }
-    // On Windows, prefer `.cmd` shims over blocked `.ps1` ones. Elsewhere the
-    // rewrite is a no-op for paths that already name an extension; still safe.
+    // On Windows, translate common Unix `ls`/`head` habits (or emit a concise
+    // PowerShell hint) and prefer `.cmd` shims over blocked `.ps1` ones.
     let command = if cfg!(windows) {
-        prefer_cmd_shims(&raw_command)
+        match translate_ps_unix_command(&raw_command) {
+            PsUnixRewrite::Unchanged => prefer_cmd_shims(&raw_command),
+            PsUnixRewrite::Rewritten(rewritten) => prefer_cmd_shims(&rewritten),
+            PsUnixRewrite::Hint(hint) => return ToolOutput::err(hint),
+        }
     } else {
         raw_command.clone()
     };
@@ -3750,6 +4025,47 @@ mod tests {
             text.text
         );
         assert!(text.text.contains("partial"), "{}", text.text);
+    }
+
+    #[test]
+    fn translates_unix_ls_and_head_for_powershell_and_hints_unsupported_flags() {
+        use super::{translate_ps_unix_command, PsUnixRewrite};
+        assert_eq!(
+            translate_ps_unix_command("ls -la"),
+            PsUnixRewrite::Rewritten("Get-ChildItem -Force".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("ls -lah src"),
+            PsUnixRewrite::Rewritten("Get-ChildItem -Force src".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("ls -R"),
+            PsUnixRewrite::Rewritten("Get-ChildItem -Recurse".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("ls -1"),
+            PsUnixRewrite::Rewritten("Get-ChildItem -Name".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("git log | head -n 5"),
+            PsUnixRewrite::Rewritten("git log | Select-Object -First 5".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("head -20 Cargo.toml"),
+            PsUnixRewrite::Rewritten("Get-Content -TotalCount 20 Cargo.toml".into())
+        );
+        assert_eq!(
+            translate_ps_unix_command("ls -Force"),
+            PsUnixRewrite::Unchanged
+        );
+        assert!(matches!(
+            translate_ps_unix_command("head -c 10 Cargo.toml"),
+            PsUnixRewrite::Hint(h) if h.contains("Get-Content -TotalCount")
+        ));
+        assert!(matches!(
+            translate_ps_unix_command("ls --color=always"),
+            PsUnixRewrite::Hint(h) if h.contains("Get-ChildItem -Force")
+        ));
     }
 }
 

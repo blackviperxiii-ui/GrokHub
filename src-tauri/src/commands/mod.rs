@@ -24,5 +24,6 @@ pub(crate) mod privacy;
 pub(crate) mod pulse;
 pub(crate) mod route_mode;
 pub(crate) mod skills;
+pub(crate) mod sync_categories;
 pub(crate) mod updates;
 pub(crate) mod workboard;

@@ -7,6 +7,7 @@ mod compact;
 mod events;
 mod finalize;
 mod job_tools;
+mod overlap;
 mod prepare;
 mod repeats;
 mod stream;
@@ -629,6 +630,15 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    /// Partial reply already shown on a prior attempt of this step. The next
+    /// stream reconciles against it instead of appending a second copy.
+    resume_prefix: Option<String>,
+    /// Last clean answer this turn put on screen (including pre-tool narration
+    /// that history may omit after leak scrub). Later steps RepeatPrior against
+    /// this when history has no assistant row yet.
+    overlap_prior: Option<String>,
+    /// When true, collapse must keep deliberate repeats the user asked for.
+    keep_repeat: bool,
     zero_tool_guard: ZeroToolGuard,
     /// This turn was classified as a tool-backed action ask.
     zero_tool_action: bool,
@@ -796,6 +806,9 @@ impl TurnState {
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            resume_prefix: None,
+            overlap_prior: None,
+            keep_repeat: nyx_core::user_asked_to_repeat(user_text),
             zero_tool_guard: ZeroToolGuard::default(),
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
@@ -1316,7 +1329,7 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
-            events::drop_failed_draft(history, on_event, &last_assistant);
+            events::drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;

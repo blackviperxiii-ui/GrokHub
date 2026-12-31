@@ -754,8 +754,7 @@ pub fn reflect_session(
         nyx_core::anticipation::LoopStatus::parse(&l.status)
             == nyx_core::anticipation::LoopStatus::Open
     });
-    let (mut output, rejected_reasons) =
-        sanitize_output_with_sources(raw_output, &source_user_turns);
+    let (mut output, rejected_reasons) = sanitize_output_with_exchanges(raw_output, &exchanges);
 
     // At most one bounded re-prompt when every proposed open loop failed the quality gate.
     if had_open_loop_drafts
@@ -894,6 +893,10 @@ playbook_candidates ([{\"rule\",\"topic\",\"source_kind\":\"explicit_correction\
 open_loops ([{\"key\",\"next_action\",\"why_now\",\"target_artifact\",\"status\"}]), \
 workflow_patterns ([{\"trigger\",\"next_step\",\"confidence\"}]), \
 temporal_memories ([{\"content\",\"aspect_type\":\"fact\"|\"preference\"|\"event\"|\"goal\",\"topic\",\"source_turns\":[1],\"valid_from\",\"valid_to\"}]). \
+Every entry in memory_cards, personal_updates, and temporal_memories must be a durable, reusable fact, \
+standing preference, or lasting constraint — never ephemeral status updates (such as \"waiting on usage reset\" \
+or \"feeling overwhelmed today\"), raw quotes, or verbatim chat echoes. Rewriting a transient line into \
+third-person phrasing does not make it durable. \
 An open_loop qualifies ONLY as: (a) a concrete next step the user can take (imperative or second-person, <= 72 chars), \
 (b) a decision or answer the user still owes, or (c) a time-bound follow-up. \
 A passive \"waiting on X\" qualifies ONLY when it includes a concrete unblock condition or due time/deadline. \
@@ -902,11 +905,14 @@ Put the imperative action or owed decision in next_action, the trigger/unblock c
 and the file, printer, PR, setting, or link in target_artifact (empty string when none). \
 Forbid echoing, restating, or summarizing what the user said. Forbid third-person narration \
 (such as \"Check if user...\" or \"user feels...\"). Return [] for open_loops when no concrete next action exists. \
-Privacy Tier A: NEVER store secrets, tokens, API keys, passwords, emails, phone numbers, SSNs, card numbers, \
-or street addresses in any field. Privacy Tier B: keep sensitive personal, emotional, HR, medical, financial, \
-and relationship topics off open_loops, Home, and toasts. \
-temporal_memories holds only information the user stated; source_turns lists the user turn numbers. \
-Use the same topic for statements that replace one another, such as user:job. \
+Privacy Tier A: NEVER store secrets, tokens, API keys, passwords, private keys, emails, phone numbers, SSNs, \
+national IDs, bank details, card numbers, or street addresses in any field or metadata. \
+Privacy Tier B: DO NOT auto-save sensitive personal topics (racial/ethnic origin, political opinions, religious \
+or philosophical beliefs, trade-union membership, genetic or biometric data, health/medical, sex life or sexual \
+orientation, gender identity, emotional venting, HR, legal, financial, or relationship matters) in any automatic \
+memory field, open_loops, Home, Pulse, or toasts. \
+temporal_memories holds only durable facts, preferences, goals, or concrete scheduled events the user stated; \
+source_turns lists the user turn numbers. Use the same topic for statements that replace one another, such as user:job. \
 Mark temporary events as event and give valid_from and valid_to as RFC 3339 or null. \
 Rules must be concise style, formatting, or collaboration preferences only — never weaken safety, \
 approvals, honesty, privacy, or consent. Omit secrets and raw quotes. Return empty arrays when none apply.";
@@ -917,11 +923,43 @@ fn parse_output(raw: &str) -> Result<DialogueReflectOutput, String> {
         .map_err(|e| format!("dialogue_reflect reply was not valid JSON: {e}"))
 }
 
+fn clean_non_sensitive_meta(raw: &str) -> Option<String> {
+    use nyx_core::text_quality::{classify_sensitivity, contains_tier_a, Sensitivity};
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || contains_tier_a(trimmed)
+        || classify_sensitivity(trimmed) == Sensitivity::PersonalSensitive
+    {
+        return None;
+    }
+    let clean = sanitize_meta_field(trimmed)?;
+    if contains_tier_a(&clean) || classify_sensitivity(&clean) == Sensitivity::PersonalSensitive {
+        return None;
+    }
+    Some(clean)
+}
+
 fn sanitize_string_list(items: Vec<String>) -> Vec<String> {
     items
         .into_iter()
-        .filter_map(|s| sanitize_meta_field(&s))
+        .filter_map(|s| clean_non_sensitive_meta(&s))
         .take(LIST_FIELD_CAP)
+        .collect()
+}
+
+fn matching_source_turns<'a>(text: &str, turns: &'a [(u32, &'a str)]) -> Vec<&'a str> {
+    let tokens = content_token_set(text);
+    turns
+        .iter()
+        .filter_map(|(_, user)| {
+            if nyx_core::text_quality::is_echo(text, user) {
+                return Some(*user);
+            }
+            if tokens.len() >= 2 && content_token_set(user).intersection(&tokens).count() >= 2 {
+                return Some(*user);
+            }
+            None
+        })
         .collect()
 }
 
@@ -1047,6 +1085,27 @@ fn sanitize_output(out: DialogueReflectOutput) -> DialogueReflectOutput {
     sanitize_output_with_sources(out, &[]).0
 }
 
+fn sanitize_output_with_exchanges(
+    out: DialogueReflectOutput,
+    exchanges: &[Exchange],
+) -> (
+    DialogueReflectOutput,
+    Vec<nyx_core::text_quality::RejectReason>,
+) {
+    let turns: Vec<(u32, &str)> = exchanges
+        .iter()
+        .filter(|ex| ex.safe && !ex.user.trim().is_empty())
+        .map(|ex| (ex.turn, ex.user.as_str()))
+        .collect();
+    let all_turns: Vec<(u32, &str)> = exchanges
+        .iter()
+        .filter(|ex| !ex.user.trim().is_empty())
+        .map(|ex| (ex.turn, ex.user.as_str()))
+        .collect();
+    sanitize_output_inner(out, &turns, &all_turns)
+}
+
+#[cfg(test)]
 fn sanitize_output_with_sources(
     out: DialogueReflectOutput,
     sources: &[&str],
@@ -1054,57 +1113,203 @@ fn sanitize_output_with_sources(
     DialogueReflectOutput,
     Vec<nyx_core::text_quality::RejectReason>,
 ) {
-    let (open_loops, open_loop_reasons) = sanitize_open_loops(out.open_loops, sources);
+    let turns: Vec<(u32, &str)> = sources
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| ((idx + 1) as u32, *s))
+        .collect();
+    sanitize_output_inner(out, &turns, &turns)
+}
+
+fn sanitize_output_inner(
+    out: DialogueReflectOutput,
+    turns: &[(u32, &str)],
+    all_turns: &[(u32, &str)],
+) -> (
+    DialogueReflectOutput,
+    Vec<nyx_core::text_quality::RejectReason>,
+) {
+    use nyx_core::text_quality::{
+        classify_sensitivity, contains_tier_a, contains_tier_a_secret, evaluate_with,
+        QualityVerdict, Sensitivity, Surface,
+    };
+
+    let source_refs: Vec<&str> = turns.iter().map(|(_, s)| *s).collect();
+    let (open_loops, open_loop_reasons) = sanitize_open_loops(out.open_loops, &source_refs);
+
+    let mut seen_personal = BTreeSet::new();
+    let personal_updates = out
+        .personal_updates
+        .into_iter()
+        .filter_map(|u| {
+            let group = if u.group.trim().is_empty() {
+                "About".into()
+            } else {
+                clean_non_sensitive_meta(&u.group)?
+            };
+            let slot_raw = u.slot_key.trim();
+            if contains_tier_a(slot_raw)
+                || classify_sensitivity(slot_raw) == Sensitivity::PersonalSensitive
+            {
+                return None;
+            }
+            let slot_key = slug(slot_raw);
+            let summary = clean_non_sensitive_meta(&u.summary)?;
+            let matched = matching_source_turns(&summary, all_turns);
+            if matched.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &summary, &matched, false)
+            else {
+                return None;
+            };
+            if !seen_personal.insert((slot_key.clone(), dedup_key)) {
+                return None;
+            }
+            Some(PersonalUpdate {
+                group,
+                slot_key,
+                summary,
+                confidence: u.confidence.clamp(0.0, 1.0),
+            })
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
+    let mut seen_cards = BTreeSet::new();
+    let memory_cards = out
+        .memory_cards
+        .into_iter()
+        .filter_map(|c| {
+            let summary = clean_non_sensitive_meta(&c.summary)?;
+            let category = if c.category.trim().is_empty() {
+                "about".into()
+            } else {
+                clean_non_sensitive_meta(&c.category)?
+            };
+            let why_saved = if c.why_saved.trim().is_empty() {
+                String::new()
+            } else {
+                clean_non_sensitive_meta(&c.why_saved)?
+            };
+            let replaces = match c.replaces {
+                Some(r) if !r.trim().is_empty() => Some(clean_non_sensitive_meta(&r)?),
+                _ => None,
+            };
+            let matched = matching_source_turns(&summary, all_turns);
+            if matched.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &summary, &matched, false)
+            else {
+                return None;
+            };
+            if !seen_cards.insert(dedup_key) {
+                return None;
+            }
+            Some(MemoryCardDraft {
+                summary,
+                category,
+                why_saved,
+                replaces,
+            })
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
+    let mut seen_temporal = BTreeSet::new();
+    let temporal_memories = out
+        .temporal_memories
+        .into_iter()
+        .filter_map(|mut m| {
+            if contains_tier_a(&m.content)
+                || classify_sensitivity(&m.content) == Sensitivity::PersonalSensitive
+                || (!m.topic.trim().is_empty()
+                    && (contains_tier_a(&m.topic)
+                        || classify_sensitivity(&m.topic) == Sensitivity::PersonalSensitive))
+            {
+                return None;
+            }
+            m.content = nyx_core::temporal_memory::check_text(&m.content).ok()?;
+            if !m.topic.is_empty() {
+                m.topic = nyx_core::temporal_memory::check_text(&m.topic).ok()?;
+            }
+            let cited: Vec<&str> = if m.source_turns.is_empty() {
+                matching_source_turns(&m.content, all_turns)
+            } else {
+                all_turns
+                    .iter()
+                    .filter(|(turn, _)| m.source_turns.contains(turn))
+                    .map(|(_, s)| *s)
+                    .collect()
+            };
+            if cited.iter().any(|s| {
+                contains_tier_a_secret(s)
+                    || classify_sensitivity(s) == Sensitivity::PersonalSensitive
+            }) {
+                return None;
+            }
+            let QualityVerdict::Accept { dedup_key, .. } =
+                evaluate_with(Surface::MemoryCard, &m.content, &cited, false)
+            else {
+                return None;
+            };
+            if !seen_temporal.insert((m.aspect_type.clone(), dedup_key)) {
+                return None;
+            }
+            Some(m)
+        })
+        .take(LIST_FIELD_CAP)
+        .collect();
+
     let sanitized = DialogueReflectOutput {
         desired_output_met: out.desired_output_met,
         what_worked: sanitize_string_list(out.what_worked),
         what_could_be_different: sanitize_string_list(out.what_could_be_different),
-        personal_updates: out
-            .personal_updates
-            .into_iter()
-            .filter_map(|u| {
-                Some(PersonalUpdate {
-                    group: sanitize_meta_field(&u.group).unwrap_or_else(|| "About".into()),
-                    slot_key: slug(&u.slot_key),
-                    summary: sanitize_meta_field(&u.summary)?,
-                    confidence: u.confidence.clamp(0.0, 1.0),
-                })
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
-        memory_cards: out
-            .memory_cards
-            .into_iter()
-            .filter_map(|c| {
-                Some(MemoryCardDraft {
-                    summary: sanitize_meta_field(&c.summary)?,
-                    category: sanitize_meta_field(&c.category).unwrap_or_else(|| "about".into()),
-                    why_saved: sanitize_meta_field(&c.why_saved).unwrap_or_default(),
-                    replaces: c.replaces.and_then(|r| sanitize_meta_field(&r)),
-                })
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
+        personal_updates,
+        memory_cards,
         playbook_candidates: out
             .playbook_candidates
             .into_iter()
             .filter_map(|c| {
                 let raw_rule = c.rule.trim();
-                if raw_rule.is_empty() || redact_secrets(raw_rule) != raw_rule {
+                if raw_rule.is_empty()
+                    || redact_secrets(raw_rule) != raw_rule
+                    || contains_tier_a(raw_rule)
+                    || classify_sensitivity(raw_rule) == Sensitivity::PersonalSensitive
+                    || unsafe_to_learn(raw_rule).is_some()
+                {
                     return None;
                 }
-                if unsafe_to_learn(raw_rule).is_some() {
+                if !c.topic.trim().is_empty()
+                    && (contains_tier_a(&c.topic)
+                        || classify_sensitivity(&c.topic) == Sensitivity::PersonalSensitive)
+                {
                     return None;
                 }
+                let contradicts = match c.contradicts {
+                    Some(x) if !x.trim().is_empty() => clean_non_sensitive_meta(&x),
+                    _ => None,
+                };
+                let rationale = if c.rationale.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean_non_sensitive_meta(&c.rationale)?
+                };
                 Some(PlaybookCandidateDraft {
                     rule: collapse_clip(raw_rule, SNIPPET_MAX_CHARS),
                     topic: slug(&c.topic),
                     source_kind: c.source_kind,
-                    contradicts: c
-                        .contradicts
-                        .and_then(|x| sanitize_meta_field(&x))
-                        .filter(|x| !x.is_empty()),
-                    rationale: sanitize_meta_field(&c.rationale).unwrap_or_default(),
+                    contradicts,
+                    rationale,
                 })
             })
             .take(LIST_FIELD_CAP)
@@ -1113,34 +1318,28 @@ fn sanitize_output_with_sources(
             .soul_drift_signals
             .into_iter()
             .filter_map(|s| {
+                let evidence = if s.evidence.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean_non_sensitive_meta(&s.evidence)?
+                };
                 Some(SoulDriftSignal {
-                    dimension: sanitize_meta_field(&s.dimension)?,
-                    direction: sanitize_meta_field(&s.direction)?,
-                    evidence: sanitize_meta_field(&s.evidence).unwrap_or_default(),
+                    dimension: clean_non_sensitive_meta(&s.dimension)?,
+                    direction: clean_non_sensitive_meta(&s.direction)?,
+                    evidence,
                 })
             })
             .take(LIST_FIELD_CAP)
             .collect(),
         open_loops,
-        temporal_memories: out
-            .temporal_memories
-            .into_iter()
-            .filter_map(|mut m| {
-                m.content = nyx_core::temporal_memory::check_text(&m.content).ok()?;
-                if !m.topic.is_empty() {
-                    m.topic = nyx_core::temporal_memory::check_text(&m.topic).ok()?;
-                }
-                Some(m)
-            })
-            .take(LIST_FIELD_CAP)
-            .collect(),
+        temporal_memories,
         workflow_patterns: out
             .workflow_patterns
             .into_iter()
             .filter_map(|w| {
                 Some(WorkflowPattern {
-                    trigger: sanitize_meta_field(&w.trigger)?,
-                    next_step: sanitize_meta_field(&w.next_step)?,
+                    trigger: clean_non_sensitive_meta(&w.trigger)?,
+                    next_step: clean_non_sensitive_meta(&w.next_step)?,
                     confidence: w.confidence.clamp(0.0, 1.0),
                 })
             })

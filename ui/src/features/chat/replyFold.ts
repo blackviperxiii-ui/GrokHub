@@ -65,8 +65,12 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
       const fresh = fold.afterTool;
       const before = raw;
       if (raw && event.text && (fresh || glued(raw, event.text))) {
-        raw = joinPart(raw, event.text);
-        next = [...cuts, before.length];
+        // Join as a new part, then fold an exact duplicate of an earlier
+        // part (tool-then-same-answer) back to one (#3611).
+        const joined = joinPart(raw, event.text);
+        const folded = collapseExactRepeat(joined);
+        raw = folded;
+        next = folded === joined ? [...cuts, before.length] : cuts.filter((cut) => cut < folded.length);
       } else {
         const from = cuts.length > 0 ? cuts[cuts.length - 1] + STEP_BREAK.length : 0;
         const part = raw.slice(from);

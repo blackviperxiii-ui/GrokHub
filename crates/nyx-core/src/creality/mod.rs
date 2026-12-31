@@ -46,9 +46,10 @@ pub use cfs::{
     BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState, UNMAPPED_MARK,
 };
 pub use control::{
-    act, allowed, modify_material, slot_fault, start, upload, watch_slots, Action, ActionPermit,
-    Axes, ControlDraft, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan,
-    SlotWatch, StartPermit, UserTap, TAP_TTL,
+    act, allowed, fan_percent_matches, fan_percent_to_pwm, modify_material, slot_fault, start,
+    stock_fan_gcode, upload, watch_slots, Action, ActionPermit, Axes, ControlDraft, ControlError,
+    Fan, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan, SlotWatch, StartPermit, UserTap,
+    FLOW_MAX, FLOW_MIN, SPEED_MAX, SPEED_MIN, TAP_TTL,
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
@@ -68,7 +69,8 @@ pub use preflight::{
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
 pub use stock::format_error;
 pub use telemetry::{
-    snapshot, BoxStatus, ExcludeObject, JobState, Limits, Snapshot, Telemetry, Temp,
+    snapshot, BoxStatus, ControlCapabilities, ExcludeObject, Fans, JobState, Limits, Snapshot,
+    Telemetry, Temp,
 };
 
 /// The ports each protocol listens on. Only tests and a port-forwarded

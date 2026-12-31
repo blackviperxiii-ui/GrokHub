@@ -15,7 +15,9 @@ use tungstenite::{Message, WebSocket};
 
 use super::cfs::Cfs;
 use super::control::ControlError;
-use super::telemetry::{base_name, num, JobState, Limits, Telemetry, Temp};
+use super::telemetry::{
+    base_name, num, pct_u16, pct_u8, ControlCapabilities, Fans, JobState, Limits, Telemetry, Temp,
+};
 
 const CONNECT: Duration = Duration::from_millis(800);
 /// How long the first status frame may take after the handshake.
@@ -523,6 +525,15 @@ fn telemetry(state: &Map<String, Value>, fault: Option<String>) -> Telemetry {
             _ => JobState::Unknown,
         }
     };
+    let part_pct = state.get("modelFanPct").and_then(pct_u8);
+    let case_pct = state.get("caseFanPct").and_then(pct_u8);
+    let aux_pct = state.get("auxiliaryFanPct").and_then(pct_u8);
+    let speed_pct = state.get("curFeedratePct").and_then(pct_u16);
+    let flow_pct = state.get("curFlowratePct").and_then(pct_u16);
+    let fan_percent = part_pct.is_some() || case_pct.is_some() || aux_pct.is_some();
+    let part = part_pct.or_else(|| n("fan").map(|v| if v != 0.0 { 100 } else { 0 }));
+    let aux = aux_pct.or_else(|| n("fanAuxiliary").map(|v| if v != 0.0 { 100 } else { 0 }));
+    let case = case_pct.or_else(|| n("fanCase").map(|v| if v != 0.0 { 100 } else { 0 }));
     Telemetry {
         file,
         progress_pct: progress.map(|p| p as f32),
@@ -538,6 +549,17 @@ fn telemetry(state: &Map<String, Value>, fault: Option<String>) -> Telemetry {
             chamber: n("maxBoxTemp").map(|t| t as f32),
         },
         light: n("lightSw").map(|v| v != 0.0),
+        fans: Fans { part, aux, case },
+        speed_pct,
+        flow_pct,
+        capabilities: ControlCapabilities {
+            fan_percent,
+            part_fan: part.is_some(),
+            aux_fan: aux.is_some(),
+            case_fan: case.is_some(),
+            speed: speed_pct.is_some(),
+            flow: flow_pct.is_some(),
+        },
         message: fault,
         thumbnail: state
             .get("humbnail")
