@@ -30,6 +30,9 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
   getRemoteFleetStatus: vi.fn<() => Promise<RemoteFleetView | null>>(() => Promise.resolve(null)),
   setAwayFromHome: vi.fn<(on: boolean) => Promise<RemoteFleetView>>(),
   setCloudflareTunnel: vi.fn<(enabled: boolean, hostname: string | null) => Promise<RemoteFleetView>>(),
@@ -228,6 +231,12 @@ describe("Devices", () => {
     api.setFleetService.mockReset();
     api.getFleetLinks.mockResolvedValue([]);
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.onSyncApplied.mockReset();
+    api.onSyncApplied.mockResolvedValue(() => {});
+    api.getSyncPersonalLocations.mockReset();
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockReset();
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
     for (const fn of [
       api.getCompanions,
       api.startCompanions,

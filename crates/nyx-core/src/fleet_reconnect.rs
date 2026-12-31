@@ -943,6 +943,7 @@ mod tests {
             cloudflare_url: Some("https://desk.example.com".into()),
             joined_at: 1,
             mesh_link: false,
+            os: None,
         };
         let order: Vec<(String, TransportPath)> = resolve_candidates(&peer, &[], &[])
             .into_iter()

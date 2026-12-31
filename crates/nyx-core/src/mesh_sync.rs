@@ -242,12 +242,15 @@ fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
                         held_by: m.held_by,
                         gone_hlc: m.gone_hlc,
                         edit_hlc: m.edit_hlc,
+                        vv: m.vv,
+                        resolution_for: m.resolution_for,
                     },
                 )
             })
             .collect(),
         applied_sync_resume_generation: log.applied_sync_resume_generation,
         applied_chat_resume_generations: log.applied_chat_resume_generations,
+        applied_category_resume_generations: log.applied_category_resume_generations,
     })
 }
 
@@ -269,12 +272,15 @@ fn write_item_log(config_dir: &Path, log: &ItemLog) -> Result<(), String> {
                         held_by: m.held_by.clone(),
                         gone_hlc: m.gone_hlc.clone(),
                         edit_hlc: m.edit_hlc.clone(),
+                        vv: m.vv.clone(),
+                        resolution_for: m.resolution_for.clone(),
                     },
                 )
             })
             .collect(),
         applied_sync_resume_generation: log.applied_sync_resume_generation,
         applied_chat_resume_generations: log.applied_chat_resume_generations.clone(),
+        applied_category_resume_generations: log.applied_category_resume_generations.clone(),
     };
     crate::mesh_item_log::write_item_log(config_dir, &converted)
 }

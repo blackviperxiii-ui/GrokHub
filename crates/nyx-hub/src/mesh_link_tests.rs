@@ -256,6 +256,7 @@ fn link_to<'a>(
         peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
             chat_state: true,
             personal_locations: false,
+            attachment_max_bytes: None,
         }),
     }
 }
