@@ -7172,6 +7172,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "write".to_string(),
             "search_replace".to_string(),
             "multi_edit".to_string(),
+            "apply_patch".to_string(),
             "run_terminal_command".to_string(),
             "board_cards".to_string(),
             "todo_write".to_string(),

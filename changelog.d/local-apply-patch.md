@@ -1,0 +1,1 @@
+- Local coding turns and progressive tool disclosure now expose `apply_patch` so local coding models can apply multi-file patches atomically.
