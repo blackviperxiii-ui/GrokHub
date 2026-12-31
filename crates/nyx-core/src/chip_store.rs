@@ -88,6 +88,10 @@ pub struct ChipEvent {
     /// True once an open visible row was closed as ignored (user sent a message or row expired).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignored: bool,
+    /// True when this shown row's slot order was randomly shuffled for
+    /// position-bias estimation. Holdout rows never shuffle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shuffled: bool,
 }
 
 impl ChipEvent {
@@ -433,12 +437,17 @@ pub(crate) fn shown_signals(
     }
     let keys = shown.iter().map(|s| s.key.as_str());
     told.extend(crate::learn::sources::chips_shown(surface, keys, now));
+    let shuffled = mem.ranker.last_shuffled;
+    if shuffled {
+        mem.slot_exam.note_shown(shown.len());
+    }
     mem.events.push(ChipEvent {
         at: now,
         surface: surface.to_string(),
         client,
         shown,
         label_policy: CHIP_LABEL_POLICY_VERSION,
+        shuffled,
         ..ChipEvent::default()
     });
     if mem.events.len() > CHIP_LOG_MAX {
@@ -491,8 +500,15 @@ pub(crate) fn close_ignored_signals(
     }
     event.ignored = true;
     let event_at = event.at;
+    let shuffled = event.shuffled;
     let shown = event.shown.clone();
-    crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
+    crate::chip_rank::learn_from_row(
+        &mut mem.ranker,
+        &mut mem.slot_exam,
+        &shown,
+        None,
+        shuffled,
+    );
     if crate::learn::events::started() {
         let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
         for s in &shown {
@@ -524,6 +540,7 @@ pub fn forget_chip_learning(dir: &Path) -> Result<(), String> {
     mem.transitions.clear();
     mem.last_chip_key = None;
     mem.ranker = crate::chip_rank::ChipRanker::default();
+    mem.slot_exam = crate::chip_rank::SlotExam::default();
     save_chip_memory(dir, &mem)
 }
 
@@ -614,9 +631,16 @@ pub(crate) fn outcome_signals(
     } else {
         ChipOutcome::Dismissed { key, slot, at: now }
     };
+    let shuffled = event.shuffled;
     let shown = event.shown.clone();
     event.outcome = Some(outcome.clone());
-    crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, Some(&outcome));
+    crate::chip_rank::learn_from_row(
+        &mut mem.ranker,
+        &mut mem.slot_exam,
+        &shown,
+        Some(&outcome),
+        shuffled,
+    );
     told
 }
 
@@ -642,6 +666,7 @@ pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
     mem.intents.clear();
     mem.events.clear();
     mem.ranker = crate::chip_rank::ChipRanker::default();
+    mem.slot_exam = crate::chip_rank::SlotExam::default();
     mem.reply_picks.clear();
     mem.trailer_off_at = 0;
     mem.last_chip_key = None;
@@ -649,6 +674,7 @@ pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
     mem.last_surface = None;
     mem.total_events = 0;
     mem.updated_at = 0;
+    // Custom/pinned chips the person wrote stay; Forget clears learned weights only.
     save_chip_memory(config_dir, &mem).map_err(|e| e.to_string())
 }
 
