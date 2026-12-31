@@ -19,12 +19,17 @@ use super::write::{
 use super::AmrError;
 
 /// Words that mark a line as holding a credential. The whole line is skipped.
+/// Bare "pin" is omitted — it false-positives on ordinary nouns ("pier pin",
+/// "bowling pin"); credential PINs use the multi-word phrases below.
 const CREDENTIAL_WORDS: &[&str] = &[
     "password",
     "passwd",
     "passcode",
     "passphrase",
-    "pin",
+    "pin code",
+    "pin number",
+    "atm pin",
+    "my pin",
     "2fa",
     "otp",
     "one-time code",

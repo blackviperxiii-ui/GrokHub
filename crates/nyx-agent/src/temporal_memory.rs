@@ -1190,13 +1190,22 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
             out.push(line);
         }
     };
+    let allow_private = nyx_core::text_quality::explicit_private_recall_ask(user_text);
+    let text_privacy_ok = |text: &str| {
+        !nyx_core::text_quality::contains_tier_a_secret(text)
+            && (allow_private
+                || nyx_core::text_quality::classify_sensitivity(text)
+                    != nyx_core::text_quality::Sensitivity::PersonalSensitive)
+    };
     for f in store.followups(false).unwrap_or_default() {
-        if f.due_at.is_none_or(|d| d <= now)
-            && !nyx_core::text_quality::contains_tier_a_secret(&f.text)
-        {
+        if f.due_at.is_none_or(|d| d <= now) && text_privacy_ok(&f.text) {
             push(format!("Follow-up [{}]: {}", f.id, f.text));
         }
     }
+    let privacy_ok = |m: &Memory| {
+        !nyx_core::text_quality::contains_tier_a_secret(&m.content)
+            && (allow_private || !m.is_private_sensitive())
+    };
     let all = store.query(&Query::default(), now).unwrap_or_default();
     let matching = store
         .query(
@@ -1209,11 +1218,14 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
         .unwrap_or_default();
     let mut chosen: Vec<&Memory> = matching
         .iter()
-        .filter(|m| !m.derived && !nyx_core::text_quality::contains_tier_a_secret(&m.content))
+        .filter(|m| !m.derived && privacy_ok(m))
         .collect();
-    for m in all.iter().filter(|m| {
-        !m.derived && m.explicit && !nyx_core::text_quality::contains_tier_a_secret(&m.content)
-    }) {
+    // Explicit memories join ordinary turns only when not private:sensitive.
+    // Private ones wait for an explicit recall ask.
+    for m in all
+        .iter()
+        .filter(|m| !m.derived && m.explicit && privacy_ok(m))
+    {
         if !chosen.iter().any(|c| c.id == m.id) {
             chosen.push(m);
         }
@@ -1230,7 +1242,7 @@ pub(crate) fn injection(user_text: &str) -> Vec<String> {
         push(format!("Memory [{}]{}: {}", m.id, bounds, m.content));
     }
     for d in store.local_drafts().unwrap_or_default().into_iter().take(2) {
-        if !nyx_core::text_quality::contains_tier_a_secret(&d.content) {
+        if text_privacy_ok(&d.content) {
             push(format!(
                 "Local draft (not sent): {}",
                 d.content.replace('\n', " ")

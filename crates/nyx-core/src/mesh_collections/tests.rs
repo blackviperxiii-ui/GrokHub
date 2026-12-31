@@ -507,6 +507,33 @@ fn sync_print_payload_excludes_network_tokens_and_active_jobs() {
 }
 
 #[test]
+fn sync_print_spool_arrives_with_empty_calibrations() {
+    let dir = tmp("print-spool-cal");
+    let rec = collection(
+        "print",
+        "spool:pla-1",
+        "a",
+        9,
+        serde_json::json!({
+            "subtype": "spool",
+            "printerSyncId": "psync-local",
+            "spoolId": "pla-1",
+            "name": "Acme PLA",
+            "vendor": "Acme",
+            "material": "PLA",
+            "color": "#ff0000",
+            "grams": 750.0
+        }),
+    );
+    assert_eq!(apply_collections(&dir, "a", &[rec], 9).unwrap(), 1);
+    let ledger = crate::print_ledger::load(&dir).unwrap();
+    let spool = ledger.spools.iter().find(|s| s.id == "pla-1").unwrap();
+    assert_eq!(spool.name, "Acme PLA");
+    assert_eq!(spool.material, "PLA");
+    assert!(spool.calibrations.is_empty());
+}
+
+#[test]
 fn sync_print_calibration_is_printer_scoped() {
     let dir = tmp("print-cal");
     let rec = collection(

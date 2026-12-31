@@ -84,6 +84,7 @@ function behaviorShape(): BehaviorPage {
       lane: "coding",
       autocomplete: false,
       composerGlow: false,
+      sendReplyChips: false,
       quietStart: "22:00",
       quietEnd: "07:00",
     },

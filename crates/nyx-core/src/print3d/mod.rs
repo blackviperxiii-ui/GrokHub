@@ -19,6 +19,7 @@
 //! slicers saved. No slicer source was read or copied, and none may be: the
 //! slicers that share this code are AGPL.
 
+pub mod ai_review;
 pub mod cad;
 pub mod engines;
 pub mod estimates;
@@ -32,6 +33,7 @@ pub mod paint;
 pub mod painted;
 pub mod pipeline;
 pub mod plate;
+pub mod plate_queue;
 pub mod profiles;
 pub mod recommend;
 pub mod safety;

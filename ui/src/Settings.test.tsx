@@ -82,6 +82,7 @@ vi.mock("./features/pulse-weather/PulseWeather", () => ({
 }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
 vi.mock("./features/slicer-engines/SlicerEngines", () => ({ SlicerEngines: () => <p>Slicer engines panel</p> }));
+vi.mock("./features/print-lab/PlateQueueSettings", () => ({ PlateQueueSettings: () => <p>Plate queue settings panel</p> }));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
 vi.mock("./CodeSettings", () => ({ CodeSettings: () => <p>Code panel</p> }));
 vi.mock("./Learned", () => ({ Learned: () => <p>Learned panel</p> }));

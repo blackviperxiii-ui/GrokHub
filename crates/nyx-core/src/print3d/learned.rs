@@ -56,6 +56,34 @@ pub(super) fn notes<'a>(past: impl Iterator<Item = &'a PastPrints>) -> Vec<Strin
     out
 }
 
+/// Additive preference notes derived from decayed AI-review decisions.
+/// Never alters deterministic baseline picks in [`Picker::learn`].
+pub(super) fn preference_notes(
+    prefs: &[crate::print_ledger::SettingPreferenceSummary],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for pref in prefs {
+        if pref.resolved_by_great {
+            out.push(format!(
+                "Earlier skips for {} cleared after 3 consecutive great prints.",
+                pref.setting.label()
+            ));
+        } else if !pref.suppress_directions.is_empty() {
+            out.push(format!(
+                "Previously skipped {} ({}) — won't repeat without new geometry or intent.",
+                pref.setting.label(),
+                pref.suppress_directions.join(", ")
+            ));
+        } else if pref.accepted_count > pref.skipped_count && pref.score > 0.25 {
+            out.push(format!(
+                "Previously accepted suggestions for {} on this printer and filament.",
+                pref.setting.label()
+            ));
+        }
+    }
+    out
+}
+
 impl Picker<'_> {
     /// The filament with the most of one problem, and how many steps to take.
     fn worst(&self, outcome: Outcome) -> Option<(String, usize)> {

@@ -216,6 +216,7 @@ pub mod osrs_hiscores;
 pub mod outbound_webhooks;
 pub mod outcome;
 pub mod pair;
+pub mod pair_verify;
 pub mod panel_spec;
 pub mod paths;
 pub mod pc_health;
@@ -294,9 +295,14 @@ pub mod steam_wishlist;
 pub mod store_catalog;
 pub mod stream;
 pub mod stt_stream;
+pub mod surface_dedup;
+pub mod sync_activity;
 pub mod sync_clock;
+pub mod sync_conflicts;
 pub mod sync_gc;
+pub mod sync_settings;
 pub mod sync_signal;
+pub mod sync_status;
 pub mod systems_brief;
 pub mod talk;
 pub mod task;
@@ -347,13 +353,19 @@ pub use amr::{
     NodeHit, NodeId, NodeType, AMR_SCHEMA,
 };
 pub use ask_offers::{
-    append_ask, automate_accept_seed, build_offer_card, clock_token, cluster_asks,
-    cluster_key_from_source, dismiss_cluster, is_ask_offer_card, may_log_ask, offer_preview,
-    suggestion_title, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
-    AskOfferSettings, OfferKind, TickInput as AskOfferTickInput, TickOutput as AskOfferTickOutput,
-    DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX, LEDGER_FILE as ASK_OFFERS_FILE, OFFER_MIN_COUNT,
-    SOURCE_PREFIX as ASK_OFFER_PREFIX, TICK_EVERY_MS as ASK_OFFER_TICK_MS,
-    WINDOW_MS as ASK_OFFER_WINDOW_MS,
+    append_ask, append_ask_with_origin, automate_accept_seed, build_offer_card,
+    circular_mean_minutes, clean_task_phrase, cleanup_ledger, clock_label_hm, clock_token,
+    cluster_asks, cluster_key_from_source, dismiss_cluster, dismiss_cluster_at, evidence_line,
+    is_ask_offer_card, is_casual_chatter, is_nyx_template_prompt, may_log_ask, may_say_most,
+    offer_preview, part_of_day_label, prune_invalid_offer_cards, suggestion_title,
+    suppress_all_until, tick as tick_ask_offers, AskCluster, AskLogEntry, AskOfferLedger,
+    AskOfferSettings, AskOrigin, OfferKind, TickInput as AskOfferTickInput,
+    TickOutput as AskOfferTickOutput, DEFAULT_DAILY_MAX as ASK_OFFER_DAILY_MAX,
+    DISMISS_COOLDOWN_MS as ASK_OFFER_DISMISS_COOLDOWN_MS, LEDGER_FILE as ASK_OFFERS_FILE,
+    LEDGER_SCHEMA_VERSION as ASK_OFFER_SCHEMA_VERSION,
+    NOT_INTERESTED_COOLDOWN_MS as ASK_OFFER_MUTE_COOLDOWN_MS, OFFER_BAND_SHARE_PCT, OFFER_MIN_ASKS,
+    OFFER_MIN_COUNT, OFFER_MIN_DAYS, SOURCE_PREFIX as ASK_OFFER_PREFIX,
+    TICK_EVERY_MS as ASK_OFFER_TICK_MS, WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
     attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,
@@ -474,9 +486,9 @@ pub use chip_health::{
 };
 pub use chip_rank::{rank_quick_chips, ChipRanker, RankCtx, CHIP_ROW_MAX};
 pub use chip_store::{
-    chip_log_key, chip_store_path, load_chip_memory, log_chip_outcome, log_chips_shown,
-    migrate_chip_memory, save_chip_memory, ChipClient, ChipEvent, ChipOutcome, ShownChip,
-    CHIP_LOG_MAX, CHIP_STORE_FILE,
+    chip_log_key, chip_snoozed, chip_store_path, load_chip_memory, log_chip_outcome,
+    log_chips_shown, migrate_chip_memory, save_chip_memory, set_row_aside, snooze_chip, unsnooze_chip, ChipClient,
+    ChipEvent, ChipOutcome, ShownChip, CHIP_LOG_MAX, CHIP_SNOOZE_MS, CHIP_STORE_FILE,
 };
 pub use chip_trailer::{
     chip_block_empty, chip_trailer_on, parse_chip_trailer, review_chip_trailer, split_chip_trailer,
@@ -852,8 +864,9 @@ pub use stream::{
 pub use task::{HubTask, Receipt};
 pub use text_quality::{
     classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
-    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
-    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+    explicit_private_recall_ask, has_actionable_value, has_time_bound_hint, is_echo,
+    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
+    Surface,
 };
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,

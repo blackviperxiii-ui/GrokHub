@@ -706,10 +706,31 @@ pub(super) fn stream_and_decode_step(
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
                     state.overflow_compacted = true;
+                    // Same scrub as CutOff (#3621): never persist raw thought
+                    // monologue into history / resume_prefix on overflow retry.
                     if !shown.trim().is_empty() {
-                        let kept = nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat);
-                        upsert_resume_partial(history, &kept);
-                        state.resume_prefix = Some(kept);
+                        let kept =
+                            nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat);
+                        let meta = StepMeta {
+                            turn_id: input.conversation_id.to_string(),
+                            step_id: visible_stream::step_id(
+                                input.conversation_id,
+                                state.turns,
+                            ),
+                            role: nyx_core::StepRole::Interrupted,
+                            offered_tools: visible_stream::offered_tool_names(
+                                &state.last_tools,
+                            ),
+                            requested_writing,
+                            ..StepMeta::default()
+                        };
+                        if let Some(text) =
+                            visible_stream::assistant_history_text(&kept, &meta)
+                        {
+                            let text = restore_trailing_ws(&kept, &text);
+                            upsert_resume_partial(history, &text);
+                            state.resume_prefix = Some(text);
+                        }
                     }
                     return StepOutcome::RetryStep;
                 }
@@ -923,6 +944,11 @@ pub(super) fn stream_and_decode_step(
         && input.depth == 0
         && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
+    // Reconciled + scrubbed text for history and truncated resume_prefix.
+    // Truncated retries must keep the full overlap-reconciled reply — not
+    // only this attempt's turn.text — or a later continuation drops earlier
+    // legitimate text from history.
+    let mut resume_from_step: Option<String> = None;
     if !turn.text.is_empty() || !shown.trim().is_empty() {
         // Prefer what the chat actually showed after overlap reconciliation
         // (covers genuine continuations that omit the earlier prefix).
@@ -959,6 +985,7 @@ pub(super) fn stream_and_decode_step(
         };
         if let Some(text) = visible_stream::assistant_history_text(&collapsed, &save_meta) {
             store_assistant_text(history, ask_at, &text, resume_prefix.as_deref());
+            resume_from_step = Some(restore_trailing_ws(&collapsed, &text));
         } else if !collapsed.trim().is_empty() && turn.calls.is_empty() {
             // No visible answer after leak scrub — still record for resume
             // bookkeeping only when classification left nothing.
@@ -1011,12 +1038,8 @@ pub(super) fn stream_and_decode_step(
                 state.end(super::EndCause::CutOffStreak, StopReason::MaxTurns),
             );
         }
-        if !turn.text.trim().is_empty() {
-            let collapsed = nyx_core::collapse_exact_repeat_with(
-                &nyx_core::strip_turn_labels(&turn.text),
-                state.keep_repeat,
-            );
-            state.resume_prefix = Some(collapsed);
+        if let Some(text) = resume_from_step.filter(|t| !t.trim().is_empty()) {
+            state.resume_prefix = Some(text);
         }
         return StepOutcome::RetryStep;
     }

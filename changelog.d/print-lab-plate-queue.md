@@ -1,0 +1,1 @@
+- Print Lab: add a per-printer plate queue with optional bed cool-down alerts, one-click reorder and remove with Undo, preserved K2 CFS filament mappings, and mandatory approval with a physical bed-clear check before every start.

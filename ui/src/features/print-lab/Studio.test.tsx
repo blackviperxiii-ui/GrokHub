@@ -14,7 +14,7 @@ import "./SlicePlate";
 vi.mock("./api", async (original) => ({
   ...(await original<typeof api>()),
   printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabImportDropped: vi.fn(),
-  printLabFleet: vi.fn(), printLabTelemetry: vi.fn(),
+  printLabFleet: vi.fn(), printLabTelemetry: vi.fn(), printLabRepairMesh: vi.fn(),
 }));
 vi.mock("./sendApi", async (original) => ({ ...(await original<typeof sendApi>()), sendFleet: vi.fn(), sendInspect: vi.fn() }));
 vi.mock("./sliceApi", () => ({

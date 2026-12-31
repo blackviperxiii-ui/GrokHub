@@ -6,6 +6,7 @@ import { needsLayout, plateReducer, RESTING, startPlate, type PlateAction, type 
 import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type SliceOverrides, type SlicerOptions } from "./sliceApi";
 import { AdvancedSettingsDrawer, SettingSource, visibleGroups, warningsElsewhere, type TypedFields } from "./AdvancedSettingsDrawer";
 import { AutoTuneCard } from "./AutoTuneCard";
+import { AutoTuneReview, type AutoTuneReviewDecisionPayload } from "./AutoTuneReview";
 import { bandSlots, bandsOf, slotCount } from "./colorBands";
 import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
@@ -21,6 +22,7 @@ import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
 import type { Flow, FlowStep } from "./flowSteps";
 import { printLabFilament } from "./ledgerApi";
 import { useLoad } from "./useLoad";
+import { useMeshRepair } from "./useMeshRepair";
 import { hasCfsBox, loadedSlots, slotAddresses, slotColors, usePrinterLink } from "./usePrinterLink";
 import { PrinterLinkPills } from "./StudioHeader";
 import { useSlicerSession } from "./useSlicerSession";
@@ -149,6 +151,8 @@ export interface SliceFormHandle {
   changeWaste: (next: WasteReduction) => void;
   /** Starts the one-click run again. Returns why it can't start now, or null once it has. */
   prepare: () => string | null;
+  /** Cancels an in-flight AI review without starting a slice. */
+  cancelReview?: () => void;
 }
 
 interface PlateProps {
@@ -184,10 +188,11 @@ interface RunProps {
   onWaste?: (next: WasteReduction) => void;
   handle?: Ref<SliceFormHandle>;
   run?: FormRun;
+  onRepaired?: (saved: ModelFile, select: boolean) => void;
   onSlice: (job: Job, key: string) => void;
 }
 
-function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
+function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onRepaired, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -308,6 +313,14 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   const model = board.plate.items[0]?.model ?? source;
+  const currentModelRef = useRef(model);
+  useEffect(() => {
+    currentModelRef.current = model;
+  }, [model]);
+  const handleRepaired = useCallback((saved: ModelFile, from: string) => {
+    onRepaired?.(saved, currentModelRef.current === from);
+  }, [onRepaired]);
+  const { repairing, repairError, repair: repairMesh } = useMeshRepair({ onSaved: handleRepaired });
   const live = useSlicerSession(picked ? {
     model,
     plate: layoutNeeded && report.kind === "ready" ? report.layout : [],
@@ -324,6 +337,9 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   const settling = live.session !== null && !live.current;
   // What was measured is of the model the app last answered for. Another one is measured first.
   const [measuredOf, setMeasuredOf] = useState<string | null>(null);
+  const [intentState, setIntentState] = useState<{ about: string; value: string }>({ about: source, value: "" });
+  const intent = intentState.about === source ? intentState.value : "";
+  const pendingReviewId = useRef<string | null>(null);
   if (live.synced && measuredOf !== model) setMeasuredOf(model);
   const shape = measuredOf === model ? live.session : null;
   const only = board.plate.items.length === 1 ? board.plate.items[0] : undefined;
@@ -359,6 +375,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
     () => onInputs?.({ model: source, key, waste: { flushIntoInfill, flushIntoSupport, reducePurgeVolume } }),
     [source, key, flushIntoInfill, flushIntoSupport, reducePurgeVolume, onInputs],
   );
+  const aim = useRef<{ id: number; source: string; sent: boolean; skipped?: boolean; canceled?: boolean } | null>(null);
   function setField(key: string, shown: OverrideDraft) {
     setDraft(shown);
     const read = readOverrides(shown, nozzle);
@@ -401,13 +418,21 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
   const why = whyNot();
 
-  function submit() {
+  function updateIntent(next: string) {
+    setIntentState({ about: source, value: next });
+    live.invalidateAiReview();
+  }
+
+  function submit(overrideReviewId?: string) {
+    const revId = overrideReviewId ?? pendingReviewId.current ?? live.lastAppliedReviewId;
+    pendingReviewId.current = null;
     onSlice({
       ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
       ...(Object.keys(everything).length > 0 ? { overrides: everything } : {}),
       ...(routed ? { slots, keepSlots: true } : {}),
       ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
       ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
+      ...(revId ? { reviewId: revId } : {}),
       process,
       ...(held && spoolIds.some(Boolean) ? { printer: held.name } : {}),
       filaments: chosen.map((f, i) => ({ ...(spoolIds[i] ? { spoolId: spoolIds[i] } : {}), name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
@@ -418,13 +443,82 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   const flow = run?.flow?.kind === "running" ? run.flow : null;
-  const aim = useRef<{ id: number; source: string; sent: boolean } | null>(null);
+
+  function runTuneThenReview(goalToRun: TuneGoal, onAfterTune?: () => Promise<void> | void) {
+    const exec = () => {
+      void live.tune(goalToRun).then((failed) => {
+        if (failed !== null) return;
+        void onAfterTune?.();
+        void live.startAiReview(goalToRun, intent);
+      });
+    };
+    if (live.synced) {
+      exec();
+      return;
+    }
+    void live.flushSync().then((ok) => {
+      if (ok) exec();
+    });
+  }
+
   function prepare() {
     if (!run) return;
     const id = run.onStart();
     aim.current = { id, source, sent: false };
-    void live.tune(goal).then((failed) => (failed === null ? run.onStep(id, "apply") : run.onStop(id, failed)));
+    const runTune = () => {
+      void live.tune(goal).then(async (failed) => {
+        if (failed !== null) {
+          run.onStop(id, failed);
+          return;
+        }
+        if (aim.current?.id !== id || aim.current.canceled) return;
+        run.onStep(id, "review");
+        const result = await live.startAiReview(goal, intent);
+        if (aim.current?.id !== id || aim.current.skipped || aim.current.canceled) return;
+        if (result && result.status === "proposals" && result.proposals.length > 0) {
+          // Pause before slicing so the user reviews each proposal.
+          return;
+        }
+        run.onStep(id, "apply");
+      });
+    };
+    if (live.synced) {
+      runTune();
+      return;
+    }
+    void live.flushSync().then((ok) => {
+      if (!ok) {
+        run.onStop(id, "Couldn't sync the plate settings before tuning.");
+        return;
+      }
+      if (aim.current?.id === id && !aim.current.canceled) runTune();
+    });
   }
+
+  function handleSkipReview() {
+    if (aim.current) aim.current.skipped = true;
+    live.skipAiReview();
+    if (run && flow?.step === "review") run.onStep(flow.id, "apply");
+  }
+
+  function handleSliceBaseline() {
+    if (aim.current) aim.current.skipped = true;
+    live.skipAiReview();
+    if (run && flow?.step === "review") {
+      run.onStep(flow.id, "apply");
+    } else {
+      submit();
+    }
+  }
+
+  async function handleApplyReview(payload: AutoTuneReviewDecisionPayload) {
+    const err = await live.applyAiReviewDecisions({ action: "apply", ...payload });
+    if (err === null && run && flow?.step === "review") {
+      pendingReviewId.current = payload.reviewId;
+      run.onStep(flow.id, "apply");
+    }
+  }
+
   // The tuned settings are in once the page and the app agree, some renders later.
   useEffect(() => {
     if (!run || flow?.step !== "apply") return;
@@ -470,6 +564,10 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
       if (live.tuning) return "Auto-Tune is still working. Try again when it is done.";
       if (!startable && why !== CHECKING_PLATE) return why;
       return "The model and presets are still getting ready. Try again in a moment.";
+    },
+    cancelReview: () => {
+      if (aim.current) aim.current.canceled = true;
+      live.skipAiReview();
     },
   }));
 
@@ -566,16 +664,64 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
         )}
       </Place>
 
-      <AutoTuneCard orientation={<div ref={setOrientationSlot} />} settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
-        tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced} nozzleMm={nozzle}
-        onOrient={orient} onUndoOrientation={undoOrientation}
-        onTune={(to) => void live.tune(to)}>
-        {live.session && (
-          <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
-            pins={live.session.pins} invalidPins={live.session.invalidPins} onPin={live.pin}
-            skipped={live.session.recall?.skipped}
-            notes={[...live.notes, ...(live.session.recall?.notes ?? [])]} error={live.error ?? live.session.saveError ?? null} onRevert={live.revert} onFix={live.fix} />
-        )}
+      <AutoTuneCard
+        orientation={<div ref={setOrientationSlot} />}
+        settings={settings}
+        hasModel={model !== "" && !live.refused}
+        analysis={shape?.analysis}
+        analysisError={shape?.analysisError}
+        tuned={live.tuned}
+        tuning={live.tuning}
+        running={flow !== null}
+        goal={goal}
+        syncing={!live.synced}
+        nozzleMm={nozzle}
+        intent={intent}
+        onIntentChange={updateIntent}
+        onOrient={orient}
+        onUndoOrientation={undoOrientation}
+        onTune={(to) => runTuneThenReview(to)}
+        onRepair={onRepaired && model ? () => void repairMesh(model, volume?.size) : undefined}
+        repairing={repairing}
+        repairError={repairError?.model === model ? repairError.text : null}
+      >
+        <div className={live.reviewStatus !== "idle" ? "auto-tune-columns" : undefined}>
+          <AutoTuneReview
+            phase={live.reviewStatus}
+            reviewId={live.reviewResult?.reviewId}
+            modelSource={live.reviewResult?.modelSource}
+            proposals={live.reviewResult?.proposals ?? []}
+            dropped={live.reviewResult?.dropped ?? []}
+            adjusted={live.reviewResult?.adjusted ?? []}
+            blockingWarnings={warnings.filter((w) => w.severity === "block")}
+            settings={settings}
+            note={live.reviewNote}
+            mode={run && flow?.step === "review" ? "slice" : "apply"}
+            canUndo={live.canUndoReview}
+            appliedCount={live.appliedReviewCount}
+            onSkip={handleSkipReview}
+            onSliceBaseline={run ? handleSliceBaseline : undefined}
+            onApply={(payload) => void handleApplyReview(payload)}
+            onUndo={() => void live.undoAiReview()}
+            onRevertOne={(k) => void live.revertReviewSetting(k)}
+            onPin={(k, v, rId) => void live.pinSetting(k, v, rId)}
+            onUnpin={(k) => void live.unpinSetting(k)}
+          />
+          {live.session && (
+            <SessionNotes
+              settings={settings}
+              warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
+              pins={live.session.pins}
+              invalidPins={live.session.invalidPins}
+              onPin={live.pin}
+              skipped={live.session.recall?.skipped}
+              notes={[...live.notes, ...(live.session.recall?.notes ?? [])]}
+              error={live.error ?? live.session.saveError ?? null}
+              onRevert={live.revert}
+              onFix={live.fix}
+            />
+          )}
+        </div>
       </AutoTuneCard>
 
       <div className="simple-field">
@@ -743,7 +889,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
               Auto-Tune, Slice &amp; Prepare to Print
             </button>
           )}
-          <button type="button" className={run ? "slice-go" : "slice-go cta"} disabled={blocked || why !== null || settling || flow !== null} aria-describedby={why ? `${hintId}-why` : undefined} onClick={submit}>
+          <button type="button" className={run ? "slice-go" : "slice-go cta"} disabled={blocked || why !== null || settling || flow !== null} aria-describedby={why ? `${hintId}-why` : undefined} onClick={() => submit()}>
             {label}
           </button>
           {why ? <p className="studio-why" id={`${hintId}-why`}>{why}</p> : next}
@@ -770,7 +916,7 @@ function MachinePresets({ machine, ...rest }: RunProps & {
 
 /** Pick a saved model, a printer and presets, then slice. */
 export function SliceForm({
-  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, onWaste, handle, start = null, panes, sliced, status, next, run, onSlice,
+  candidates, picked = "", onPick, onModels, onSaved, onInputs, modelsKey, busy, ended = null, waste, onWaste, handle, start = null, panes, sliced, status, next, run, onSlice,
 }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
@@ -780,6 +926,8 @@ export function SliceForm({
   onPick?: (model: string) => void;
   /** Every file in the library, each time it is read. Pass a stable function. */
   onModels?: (files: ModelFile[]) => void;
+  /** A new file (such as a repaired copy) was saved into the library. */
+  onSaved?: () => void;
   /** What a slice would be made from now. Pass a stable function. */
   onInputs?: (inputs: SliceInputs) => void;
   /** Changes when the library gets a new file. */
@@ -807,6 +955,8 @@ export function SliceForm({
 }) {
   // The slice that had ended when a download was asked for.
   const [askedInstall, setAskedInstall] = useState<{ after: number | null } | null>(null);
+  // Bumped after saving a repaired copy so the library reloads without flashing Loading.
+  const [repairRefresh, setRepairRefresh] = useState(0);
   // A slice that downloaded the engine may still fail or stop afterwards.
   const installedBy = askedInstall !== null && ended !== askedInstall.after ? ended : null;
   const { state, reload } = useLoad(
@@ -816,9 +966,9 @@ export function SliceForm({
         return files;
       });
       return Promise.all([slicerCatalog(), models]);
-      // `modelsKey` and `installedBy` make a new function, so both are read again.
+      // `modelsKey`, `installedBy`, and `repairRefresh` make a new function, so both are read again.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [modelsKey, installedBy, onModels]),
+    }, [modelsKey, installedBy, repairRefresh, onModels]),
   );
   const [model, setModel] = useState<string | null>(start?.model ?? null);
   const [machine, setMachine] = useState<string | null>(start?.machine ?? null);
@@ -826,6 +976,15 @@ export function SliceForm({
     start ? { source: start.model, plate: startPlate(start.model, start.pose) } : null,
   );
   const [followed, setFollowed] = useState<{ start: PlateStart | null; picked: string | null }>({ start, picked: null });
+  const onRepaired = useCallback((saved: ModelFile, select: boolean) => {
+    onSaved?.();
+    setRepairRefresh((n) => n + 1);
+    if (select) {
+      setModel(saved.name);
+      setEdited(null);
+      onPick?.(saved.name);
+    }
+  }, [onSaved, onPick]);
 
   if (state.kind === "loading") return <p role="status">Loading the slicer…</p>;
   if (state.kind === "failed") {
@@ -955,6 +1114,7 @@ export function SliceForm({
         onWaste={onWaste}
         handle={handle}
         run={run}
+        onRepaired={onRepaired}
         label={offerDownload ? `Download ${engine} & slice` : "Slice"}
         onSlice={(job, key) => {
           if (offerDownload) setAskedInstall({ after: ended });

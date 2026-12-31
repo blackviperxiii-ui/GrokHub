@@ -611,9 +611,9 @@ pub fn remove_provider(config_dir: &Path, id: &str) -> Result<(), String> {
     forget_key_cache(config_dir, id);
     forget_listing(config_dir, id);
     all.retain(|p| p.id != id);
-    let res = save_providers(config_dir, &all);
+    let saved = save_providers(config_dir, &all);
     super::online_availability::invalidate(config_dir);
-    res
+    saved
 }
 
 // ---- Getting a key ------------------------------------------------------------

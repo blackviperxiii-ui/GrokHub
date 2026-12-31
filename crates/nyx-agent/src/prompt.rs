@@ -500,7 +500,7 @@ fn live_contextual_learned() -> String {
 }
 
 fn contextual_row_safe(row: &nyx_core::amr::MemoryRow) -> bool {
-    if !row.in_use() || row.sensitivity.sealed() {
+    if !row.in_use() || row.sensitivity.sealed() || row.private_sensitive {
         return false;
     }
     let text = row.text.trim();
@@ -2215,9 +2215,22 @@ mod tests {
             sensitivity: Sensitivity::Personal,
             ..noisy_row.clone()
         };
+        let private_row = MemoryRow {
+            id: "mem-private".into(),
+            text: "Attends therapy on Tuesdays".into(),
+            private_sensitive: true,
+            source: SourceLink::User,
+            user_edited: true,
+            confidence: 0.9,
+            ..noisy_row.clone()
+        };
         assert_eq!(
-            format_contextual_memory(&[noisy_row, soul_row, sealed_row], CONTEXT_MEMORY_BYTE_CAP),
-            ""
+            format_contextual_memory(
+                &[noisy_row, soul_row, sealed_row, private_row],
+                CONTEXT_MEMORY_BYTE_CAP
+            ),
+            "",
+            "noise, sealed, and private:sensitive rows stay out of <learned-context>"
         );
 
         // system_prompt_from_chat automatically surfaces active <learned-context>

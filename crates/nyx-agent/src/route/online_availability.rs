@@ -15,8 +15,10 @@ use std::time::SystemTime;
 use nyx_core::model_registry::quota::OpenRouterState;
 use nyx_core::model_registry::Credential;
 
-const BASE_BACKOFF_MS: u64 = 30_000;
-const MAX_BACKOFF_MS: u64 = 1_800_000;
+/// Initial failure backoff duration (30 seconds).
+pub const BASE_BACKOFF_MS: u64 = 30_000;
+/// Maximum failure backoff duration (30 minutes).
+pub const MAX_BACKOFF_MS: u64 = 1_800_000;
 
 /// Billing class of a configured online provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,21 @@ impl ProviderAvailability {
     pub fn is_available(&self, now_ms: u64) -> bool {
         self.configured && self.backoff_until_ms <= now_ms
     }
+
+    /// Whether this provider can accept a request at `now_ms` without waiting.
+    pub fn ready_at(&self, now_ms: u64) -> bool {
+        self.is_available(now_ms)
+    }
+
+    /// True when this provider can serve a free / free-tier model.
+    pub fn free(&self) -> bool {
+        self.tier.offers_free()
+    }
+
+    /// True when the provider is not currently in failure backoff.
+    pub fn healthy(&self) -> bool {
+        !matches!(self.health, HealthStatus::BackedOff)
+    }
 }
 
 /// Point-in-time snapshot of all configured online providers for a config dir.
@@ -75,6 +92,11 @@ pub struct OnlineAvailability {
 impl OnlineAvailability {
     pub fn any_configured(&self) -> bool {
         self.providers.values().any(|p| p.configured)
+    }
+
+    /// True when at least one online provider is configured and the OS is online.
+    pub fn has_connected(&self) -> bool {
+        !self.offline && self.any_configured()
     }
 
     pub fn any_available(&self, now_ms: u64) -> bool {
@@ -103,6 +125,18 @@ impl OnlineAvailability {
                 .providers
                 .get(&normalize_provider(id))
                 .is_some_and(|p| p.is_available(now_ms))
+    }
+
+    /// Best available online provider at `now_ms`. Prefers free providers
+    /// (e.g. OpenRouter free) before paid when both are connected and ready.
+    pub fn best_candidate(&self, now_ms: u64) -> Option<&ProviderAvailability> {
+        if self.offline {
+            return None;
+        }
+        self.providers
+            .values()
+            .filter(|p| p.ready_at(now_ms))
+            .max_by_key(|p| (p.free(), p.healthy()))
     }
 }
 
@@ -254,6 +288,13 @@ pub fn snapshot(config_dir: &Path, now_ms: u64) -> OnlineAvailability {
     entry.availability.clone()
 }
 
+/// Best available online provider right now from cached state (no network probe).
+pub fn best_candidate(config_dir: &Path, now_ms: u64) -> Option<ProviderAvailability> {
+    snapshot(config_dir, now_ms)
+        .best_candidate(now_ms)
+        .cloned()
+}
+
 /// Mark `config_dir`'s cached availability dirty so the next `snapshot()`
 /// re-reads local config immediately (e.g., after adding/removing a provider).
 pub fn invalidate(config_dir: &Path) {
@@ -336,9 +377,11 @@ mod tests {
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let snap = snapshot(&dir, 1_000);
         assert!(!snap.any_configured());
+        assert!(!snap.has_connected());
         assert!(!snap.any_available(1_000));
         assert!(!snap.any_free_available(1_000));
         assert!(!snap.any_paid_available(1_000));
+        assert!(snap.best_candidate(1_000).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -353,6 +396,7 @@ mod tests {
 
         let online = snapshot(&dir, 1_000);
         assert!(online.any_configured());
+        assert!(online.has_connected());
         assert!(online.any_available(1_000));
         assert!(online.any_paid_available(1_000));
 
@@ -360,8 +404,10 @@ mod tests {
             let _off = ForceOffline::on();
             let off = snapshot(&dir, 1_000);
             assert!(off.offline);
+            assert!(!off.has_connected());
             assert!(!off.any_available(1_000));
             assert!(!off.any_paid_available(1_000));
+            assert!(off.best_candidate(1_000).is_none());
         }
 
         let back = snapshot(&dir, 1_001);
@@ -414,5 +460,46 @@ mod tests {
         assert!(after.any_available(1_001));
         assert!(after.provider_available("xai", 1_001));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn best_candidate_prefers_free_before_paid_and_respects_backoff() {
+        let avail = OnlineAvailability {
+            offline: false,
+            updated_at_ms: 1_000,
+            providers: BTreeMap::from([
+                (
+                    "xai".into(),
+                    ProviderAvailability {
+                        id: "xai".into(),
+                        configured: true,
+                        tier: ProviderTier::Paid,
+                        health: HealthStatus::Healthy,
+                        backoff_until_ms: 0,
+                        consecutive_failures: 0,
+                        last_checked_ms: 1_000,
+                    },
+                ),
+                (
+                    "openrouter".into(),
+                    ProviderAvailability {
+                        id: "openrouter".into(),
+                        configured: true,
+                        tier: ProviderTier::Free,
+                        health: HealthStatus::Healthy,
+                        backoff_until_ms: 0,
+                        consecutive_failures: 0,
+                        last_checked_ms: 1_000,
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(avail.best_candidate(1_000).unwrap().id, "openrouter");
+
+        let mut backed_off = avail;
+        backed_off.providers.get_mut("openrouter").unwrap().backoff_until_ms = 60_000;
+        backed_off.providers.get_mut("openrouter").unwrap().health = HealthStatus::BackedOff;
+        assert_eq!(backed_off.best_candidate(1_000).unwrap().id, "xai");
+        assert_eq!(backed_off.best_candidate(60_000).unwrap().id, "openrouter");
     }
 }

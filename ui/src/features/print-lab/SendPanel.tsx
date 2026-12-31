@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { AlertTriangle, Play, RefreshCw, Search, Sparkles, Upload } from "lucide-react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { AlertTriangle, ListPlus, Play, RefreshCw, Search, Sparkles, Upload } from "lucide-react";
 import { errorText } from "../../errorText";
 import type { FleetCard } from "./api";
 import {
@@ -17,6 +17,8 @@ import {
 } from "./sendApi";
 import { fileSize } from "./modelText";
 import { Place, type Spot } from "./Place";
+import { queueAdd } from "./plateQueueApi";
+import { PrintStartApprovalPanel } from "./PrintApprovalPanel";
 import { notifyPrintLabChange, usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
 import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
@@ -257,11 +259,6 @@ export function SendPanel({
   // The chat sent a file, changed a print or saved a printer.
   const changes = usePrintLabChanges("printers", "prints");
   const whyId = useId();
-  // The question has to be seen, wherever the panel was scrolled to.
-  const ask = useCallback((node: HTMLDivElement | null) => {
-    node?.scrollIntoView?.({ block: "nearest" });
-    node?.focus({ preventScroll: true });
-  }, []);
 
   // Another file starts over. An open card for the last one is discarded below.
   if (file !== shownFile) {
@@ -434,6 +431,52 @@ export function SendPanel({
       setStatus(`Uploaded ${result.uploadedName} (${fileSize(result.bytes)}) to ${result.printer}.`);
     } catch (err) {
       setError(`Upload failed: ${errorText(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canQueue =
+    file !== null &&
+    printer !== "" &&
+    Boolean(inspectData?.isSliced) &&
+    !loading &&
+    !busy &&
+    !stale &&
+    listError === null;
+
+  async function handleAddToQueue() {
+    if (!file || !canQueue) return;
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const mappings = useSpoolHolder
+        ? []
+        : filaments.map((f) => {
+            const slot = parseSlotKey(selectedValue(f.tool));
+            return {
+              tool: f.tool,
+              boxId: slot?.boxId ?? null,
+              slotId: slot?.slotId ?? null,
+            };
+          });
+      await queueAdd({
+        printer,
+        file,
+        estimateSecs:
+          inspectData?.predictionS !== null && inspectData?.predictionS !== undefined
+            ? Math.round(inspectData.predictionS)
+            : null,
+        mappings,
+        useSpoolHolder,
+        skipSelfTest: skipCalibration,
+        waste,
+      });
+      notifyPrintLabChange("prints");
+      setStatus(`Queued ${file.replace(/^known-good\//, "")} for ${printer}.`);
+    } catch (err) {
+      setError(`Couldn't queue plate: ${errorText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -844,6 +887,14 @@ export function SendPanel({
           Upload only
         </button>
         <button
+          type="button"
+          onClick={() => void handleAddToQueue()}
+          disabled={!canQueue}
+        >
+          <ListPlus size={14} aria-hidden="true" />
+          Add to queue
+        </button>
+        <button
           ref={printButton}
           type="button"
           className="cta"
@@ -863,60 +914,14 @@ export function SendPanel({
       </Place>
 
       {card && (
-        <div
-          ref={ask}
-          tabIndex={-1}
-          className="send-approval"
-          role="group"
-          aria-label="Approve print start"
-        >
-          <h4>Confirm print start: {card.file}</h4>
-          <p className="send-muted">{card.printer}</p>
-          {card.mappings.length > 0 && (
-            <ul>
-              {card.mappings.map((m) => (
-                <li key={m.tool}>
-                  Filament {filaments.find((f) => f.tool === m.tool)?.index ?? m.tool + 1} (T{m.tool}) → Slot {m.slotLabel}
-                </li>
-              ))}
-            </ul>
-          )}
-          <ul>
-            {card.checks.map((c, idx) => (
-              <li
-                key={idx}
-                className={
-                  c.verdict === "fail"
-                    ? "send-check-fail"
-                    : c.verdict === "confirm"
-                      ? "send-check-confirm"
-                      : "send-check-pass"
-                }
-              >
-                <strong>{c.what}:</strong> {c.detail}
-              </li>
-            ))}
-          </ul>
-          {card.wasteNotes.length > 0 && (
-            <p className="send-muted">{card.wasteNotes.join(" · ")}</p>
-          )}
-          <div className="send-actions">
-            <button
-              type="button"
-              disabled={!card.canStart || approving}
-              onClick={() => void handleApprove()}
-            >
-              {approving ? "Starting…" : "Approve & start print"}
-            </button>
-            <button
-              type="button"
-              disabled={approving}
-              onClick={handleDiscard}
-            >
-              Not now
-            </button>
-          </div>
-        </div>
+        <PrintStartApprovalPanel
+          key={card.cardId ?? card.file}
+          card={card}
+          filaments={filaments}
+          approving={approving}
+          onApprove={() => void handleApprove()}
+          onDiscard={handleDiscard}
+        />
       )}
     </section>
   );

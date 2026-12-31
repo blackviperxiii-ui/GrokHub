@@ -161,6 +161,9 @@ pub struct SliceStart {
     /// Turn off the calibration before the print.
     #[serde(default)]
     skip_calibration: bool,
+    /// Optional AI review id to link accepted decisions to the sliced job.
+    #[serde(default)]
+    review_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -315,7 +318,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
     };
     let registry = ProfileRegistry::load(&config)?;
     let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
-    session::calibrated_tune(
+    let recall = session::calibrated_tune(
         &mut preset,
         Tuning {
             purpose: request.purpose,
@@ -346,6 +349,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             ..FilamentFacts::default()
         })
         .collect();
+    super::state::cancel_active_review(&config);
     let placed: Vec<session::PlacedModel> = request
         .layout
         .iter()
@@ -356,14 +360,29 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         })
         .collect();
     let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
+    let capabilities = registry.capabilities(&request.machine)?;
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
-        capabilities: &registry.capabilities(&request.machine)?,
+        capabilities: &capabilities,
         analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
+    let has_measured_pa = recall.measured_pa
+        || selected
+            .iter()
+            .any(|f| f.pressure_advance.is_some());
+    nyx_core::print3d::ai_review::validate_final_overrides(
+        engine,
+        &capabilities,
+        &preset,
+        &request.overrides,
+        &filaments,
+        has_measured_pa,
+        cached.as_ref(),
+        request.brim,
+    )?;
 
     let mut current = lock(&JOB);
     if current
@@ -463,6 +482,9 @@ fn slice(
     let done = nyx_agent::slice_print_lab_models(config, &job, stop, &mut |p| {
         report(Some(p.percent), p.message)
     })?;
+    if let Some(review_id) = request.review_id.as_deref() {
+        let _ = nyx_core::print_ledger::link_ai_review_to_job(config, review_id, &done.saved);
+    }
     // The print start decides from the filaments the file uses, not from every
     // one that was picked.
     let materials: Vec<&str> = done

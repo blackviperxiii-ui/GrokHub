@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BoxGeometry, Mesh } from "three";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { OrientationSuggestion } from "./OrientationSuggestion";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OrientationSuggestion, faceDirectionLabel, formatFaceOptions } from "./OrientationSuggestion";
 import * as api from "./plateApi";
 import { DEFAULT_BUILD_VOLUME } from "./volume";
 
@@ -62,10 +62,18 @@ it("applies only after revalidation and undoes the exact pose", async () => {
   await user.click(await screen.findByText("Undo"));
   expect(applied).toHaveBeenLastCalledWith(original);
 });
-it("recalculates with a decorative face and clears it", async () => {
+it("recalculates with a decorative face and clears it using plain face labels", async () => {
   const { user } = await open();
   await user.click(await screen.findByText("Keep this face up"));
-  await user.selectOptions(screen.getByLabelText("Decorative face"), "0");
+  const select = screen.getByLabelText("Decorative face");
+  const options = within(select).getAllByRole("option").filter((opt) => !(opt as HTMLOptionElement).disabled);
+  expect(options.length).toBeGreaterThan(0);
+  for (const opt of options) {
+    expect(opt.textContent).toMatch(/^(Top|Bottom|Front|Back|Left side|Right side)( \d+)? · [\d,]+ mm²$/);
+    expect(opt.textContent).not.toMatch(/-?\d+\.\d{2},\s*-?\d+\.\d{2}/);
+    expect(opt).toHaveAttribute("title", expect.stringMatching(/^Normal: -?\d+\.\d{2}, -?\d+\.\d{2}, -?\d+\.\d{2}$/));
+  }
+  await user.selectOptions(select, "0");
   expect(api.previewOrientation).toHaveBeenLastCalledWith(expect.objectContaining({ decorative: expect.any(Array) }));
   await user.click(await screen.findByText("Clear"));
   expect(api.previewOrientation).toHaveBeenLastCalledWith(expect.objectContaining({ decorative: undefined }));
@@ -81,12 +89,16 @@ it.each([
   expect(await screen.findByText(text)).toBeVisible();
   expect(screen.queryByText("Apply")).toBeNull();
 });
-it("offers Retry on analysis failure", async () => {
+it("offers Retry on analysis failure and reports the error with role=alert", async () => {
   vi.mocked(api.previewOrientation).mockRejectedValueOnce(new Error("Invalid mesh"));
   const { user } = await open();
-  expect(await screen.findByText("Invalid mesh")).toBeVisible();
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Invalid mesh");
+  expect(alert).toHaveClass("error");
+  expect(screen.queryByRole("status")).toBeNull();
   await user.click(screen.getByText("Retry"));
   expect(await screen.findByText("Apply")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 it.each(["cancel", "replace"])("discards late results on %s", async (action) => {
   let finish!: (r: api.OrientationResult) => void;
@@ -99,4 +111,31 @@ it.each(["cancel", "replace"])("discards late results on %s", async (action) => 
   await waitFor(() => expect(api.cancelOrientation).toHaveBeenCalled());
   expect(screen.queryByText("Apply")).toBeNull();
   expect(previewed).toHaveBeenLastCalledWith(null);
+});
+
+describe("plain face labels", () => {
+  it.each([
+    [[0, 0, 1], "Top"],
+    [[0, 0, -1], "Bottom"],
+    [[0, -1, 0], "Front"],
+    [[0, 1, 0], "Back"],
+    [[-1, 0, 0], "Left side"],
+    [[1, 0, 0], "Right side"],
+    [[0.2, 0.1, -0.97], "Bottom"],
+  ] as const)("maps %j to %s", (normal, label) => {
+    expect(faceDirectionLabel([...normal])).toBe(label);
+  });
+
+  it("disambiguates repeated directions and keeps raw normals in title only", () => {
+    const formatted = formatFaceOptions([
+      { normal: [0, 0, -1], area: 1234.4 },
+      { normal: [0.1, 0, -0.99], area: 500 },
+      { normal: [0, -1, 0], area: 250 },
+    ]);
+    expect(formatted).toEqual([
+      { label: `Bottom 1 · ${(1234).toLocaleString()} mm²`, title: "Normal: 0.00, 0.00, -1.00" },
+      { label: "Bottom 2 · 500 mm²", title: "Normal: 0.10, 0.00, -0.99" },
+      { label: "Front · 250 mm²", title: "Normal: 0.00, -1.00, 0.00" },
+    ]);
+  });
 });

@@ -459,8 +459,8 @@ export function quickChips(
   });
 }
 
-/** A tap (`picked`) or a hide on a chip of that row; it teaches the ranker.
- * The page acts on the tap itself. */
+/** A tap (`picked`) or a hide on a chip of that row. A tap teaches the ranker
+ * and the page acts on it itself; a hide is "not now", for a few hours. */
 export function chipOutcome(
   surface: ChipSurface,
   id: string,
@@ -472,6 +472,14 @@ export function chipOutcome(
     picked,
     clock: wallClock(),
   });
+}
+
+/** Put a chip just hidden back, or never suggest it again. */
+export type HiddenChipAnswer = "undo" | "mute";
+
+/** The answer for the chip `surface` just hid; false when it isn't that one. */
+export function settleHiddenChip(surface: ChipSurface, id: string, answer: HiddenChipAnswer): Promise<boolean> {
+  return invoke<boolean>("settle_hidden_chip", { surface, id, answer, clock: wallClock() });
 }
 
 /** One answer on a question card; the label is what gets sent. */
@@ -2362,6 +2370,8 @@ export interface PulseIdea {
   chips: PulseChip[];
   /** Like was tapped and is still on: the row shows a filled heart. */
   loved: boolean;
+  /** Evidence line for repeated-ask routine offers ("You asked this on ..."). */
+  evidence?: string;
   /** A skill the nightly review suggested: the main button is Add skill. */
   skill: boolean;
 }
@@ -4474,6 +4484,11 @@ export interface FleetLink {
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
   meshLink?: boolean;
+  os?: string | null;
+  paused?: boolean;
+  pendingOutbound?: number;
+  pendingBlobs?: number;
+  currentPhase?: string | null;
 }
 
 /** Categories a peer's applied sync touched (no content). */
@@ -6053,6 +6068,8 @@ export interface Behavior {
   composerGlow: boolean;
   /** A few next steps to tap under the chat header, on Home and after replies. */
   suggestions: boolean;
+  /** A tap on a reply's own suggestion sends it; off, it goes in the box first. */
+  sendReplyChips: boolean;
   /** Quiet hours for automations as HH:MM; both empty is none. */
   quietStart: string;
   quietEnd: string;

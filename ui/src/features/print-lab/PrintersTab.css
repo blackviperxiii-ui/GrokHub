@@ -53,6 +53,23 @@
   gap: 8px;
 }
 
+.print-lab-card {
+  container: printer-card / inline-size;
+}
+
+.print-lab-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@container printer-card (min-width: 1700px) {
+  .print-lab-card-body {
+    grid-template-columns: minmax(0, 1fr) minmax(360px, clamp(400px, 28cqi, 560px));
+  }
+}
+
 /* Status, controls, camera and CFS sit side by side and wrap as the card
  * narrows. Each row stretches to fill, so no row ends in a gap. */
 .print-lab-printer {

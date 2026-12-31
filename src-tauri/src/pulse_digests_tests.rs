@@ -121,33 +121,184 @@ fn off_sources_stay_off() {
 }
 
 #[test]
-fn three_repeated_asks_make_one_offer() {
+fn four_repeated_asks_on_three_days_make_one_offer() {
     let dir = temp_config();
-    // The same ask at the same hour on three different days: repeats
-    // inside one hour fold into a single log entry by design.
+    crate::pulse_feed::with_state(&dir, |s| s.utc_offset_min = Some(0)).expect("seed tz");
     let ask = "check the greenhouse humidity readings";
+    // Three asks on three days is below the 4-ask floor.
     for i in 0..3 {
         note_ask(&dir, ask, WED_8AM + i * 86_400_000);
     }
-    // Age the ledger past the tick gate, then tick.
     let mut ledger = load_ask_ledger(&dir);
     ledger.last_tick_ms = 0;
     save_ask_ledger(&dir, &ledger);
     let c = ctx(&dir, WED_8AM + 2 * 86_400_000 + 5 * 60_000);
     let sw = switches(&dir);
-    assert_eq!(ask_offers(&c, &sw), 1, "three repeats earn one offer");
+    assert_eq!(ask_offers(&c, &sw), 0, "three asks do not earn an offer");
+
+    // Fourth ask on day 2 crosses the 4-ask / 3-day bar.
+    note_ask(&dir, ask, WED_8AM + 2 * 86_400_000 + 10 * 60_000);
+    let mut ledger = load_ask_ledger(&dir);
+    ledger.last_tick_ms = 0;
+    save_ask_ledger(&dir, &ledger);
+    let c = ctx(&dir, WED_8AM + 2 * 86_400_000 + 15 * 60_000);
+    assert_eq!(
+        ask_offers(&c, &sw),
+        1,
+        "four asks on three days earn one offer"
+    );
     let all = live_cards(&dir);
     let offers: Vec<&UpdateCard> = all
         .iter()
         .filter(|k| k.source_id.starts_with(ao::SOURCE_PREFIX))
         .collect();
     assert_eq!(offers.len(), 1);
+    assert!(!offers[0].title.to_ascii_lowercase().contains("most"));
+    assert!(offers[0]
+        .why
+        .as_deref()
+        .unwrap_or("")
+        .contains("around 8 AM"));
     // A later tick offers nothing new for the same ask.
     let mut ledger = load_ask_ledger(&dir);
     ledger.last_tick_ms = 0;
     save_ask_ledger(&dir, &ledger);
-    let later = ctx(&dir, WED_8AM + 2 * 86_400_000 + 10 * 60_000);
+    let later = ctx(&dir, WED_8AM + 2 * 86_400_000 + 20 * 60_000);
     assert_eq!(ask_offers(&later, &sw), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn note_ask_skips_untyped_templates_chatter_and_uses_os_offset_when_unset() {
+    let dir = temp_config();
+    note_ask(&dir, "", WED_8AM);
+    note_ask(&dir, "   ", WED_8AM);
+    note_ask(
+        &dir,
+        "Help me pick a night this week for my next WoW session. My goal there: chill.",
+        WED_8AM,
+    );
+    note_ask(
+        &dir,
+        "Just vibing played some and arc raiders now gonna go chill and watch house of dragons and eat a slice of chocolate.",
+        WED_8AM,
+    );
+    assert!(load_ask_ledger(&dir).entries.is_empty());
+
+    // With no stored utc_offset_min, note_ask uses scheduler::os_offset(), not silent UTC.
+    let ask = "check the greenhouse humidity readings";
+    note_ask(&dir, ask, WED_8AM);
+    let ledger = load_ask_ledger(&dir);
+    assert_eq!(ledger.entries.len(), 1);
+    let expected = nyx_core::LocalClock::at_offset(WED_8AM, crate::scheduler::os_offset());
+    assert_eq!(ledger.entries[0].hour, expected.hour);
+    assert_eq!(ledger.entries[0].origin, Some(ao::AskOrigin::Typed));
+    assert_eq!(
+        ledger.entries[0].local_day.as_deref(),
+        Some(local_day(WED_8AM, crate::scheduler::os_offset()).as_str())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dismiss_and_not_interested_on_ask_offer_cards_persist_and_suppress() {
+    let dir = temp_config();
+    crate::pulse_feed::with_state(&dir, |s| s.utc_offset_min = Some(0)).expect("seed tz");
+    let ask = "check the greenhouse humidity readings";
+    for (day_add, min_add) in [(0u64, 0u64), (1, 0), (2, 0), (2, 10)] {
+        note_ask(&dir, ask, WED_8AM + day_add * 86_400_000 + min_add * 60_000);
+    }
+    let mut ledger = load_ask_ledger(&dir);
+    ledger.last_tick_ms = 0;
+    save_ask_ledger(&dir, &ledger);
+    let now = WED_8AM + 2 * 86_400_000 + 20 * 60_000;
+    let c = ctx(&dir, now);
+    let sw = switches(&dir);
+    assert_eq!(ask_offers(&c, &sw), 1);
+
+    let card = live_cards(&dir)
+        .into_iter()
+        .find(ao::is_ask_offer_card)
+        .expect("askoffer card");
+    let key = ao::cluster_key_from_source(&card.source_id)
+        .expect("key")
+        .to_string();
+    let day = crate::pulse::Day {
+        date: "2026-11-13".into(),
+        hour: 8,
+        minute: 20,
+    };
+    crate::pulse::act(&dir, &card.id, crate::pulse::Act::Dismiss, &day, now).expect("dismiss");
+
+    let ledger = load_ask_ledger(&dir);
+    assert_eq!(ledger.dismissed.get(&key), Some(&now));
+    let dedup = load_surface_dedup(&dir);
+    assert!(dedup.is_dismissed(card.prompt.as_deref().unwrap_or(&card.title), now + 1));
+
+    // Not interested also sets the 14-day global mute.
+    not_interested_ask_offer(&dir, &card, now);
+    let ledger = load_ask_ledger(&dir);
+    assert_eq!(ledger.muted_until_ms, now + ao::NOT_INTERESTED_COOLDOWN_MS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_surface_live_topic_and_pulse_load_cleanup_work() {
+    let dir = temp_config();
+    crate::pulse_feed::with_state(&dir, |s| s.utc_offset_min = Some(0)).expect("seed tz");
+    let ask = "check the greenhouse humidity readings";
+    for (day_add, min_add) in [(0u64, 0u64), (1, 0), (2, 0), (2, 10)] {
+        note_ask(&dir, ask, WED_8AM + day_add * 86_400_000 + min_add * 60_000);
+    }
+    let now = WED_8AM + 2 * 86_400_000 + 20 * 60_000;
+
+    // Same topic live on another surface blocks posting the routine offer.
+    let mut dedup = load_surface_dedup(&dir);
+    dedup.note_live(
+        "home_follow_up",
+        "Check greenhouse humidity readings",
+        now,
+        nyx_core::surface_dedup::DEFAULT_LIVE_TTL_MS,
+    );
+    save_surface_dedup(&dir, &dedup);
+    let mut ledger = load_ask_ledger(&dir);
+    ledger.last_tick_ms = 0;
+    save_ask_ledger(&dir, &ledger);
+    assert_eq!(ask_offers(&ctx(&dir, now), &switches(&dir)), 0);
+
+    // Seed a legacy false card + template ledger entry, then verify pulse::load cleans both.
+    let mut ledger = load_ask_ledger(&dir);
+    ledger.entries.push(ao::AskLogEntry {
+        at_ms: now,
+        hour: 11,
+        minute: 0,
+        weekday: 5,
+        local_day: None,
+        origin: Some(ao::AskOrigin::NyxPrompt),
+        text: "Help me pick a night this week for my next WoW session. My goal there: chill."
+            .into(),
+    });
+    save_ask_ledger(&dir, &ledger);
+    let false_card = nyx_core::update_feed::automate_offer_card(
+        "askoffer:goal-night-pick-session",
+        "You ask this most mornings around 11 AM, want me to do it automatically?",
+        now,
+    );
+    crate::pulse::add_post(&dir, false_card).expect("seed false card");
+
+    let page = crate::pulse::load(&dir, None, now).expect("pulse load");
+    assert!(page
+        .ideas
+        .iter()
+        .flat_map(|g| g.ideas.iter())
+        .all(|i| !i.title.contains("most mornings")));
+    assert!(live_cards(&dir)
+        .iter()
+        .all(|k| !k.source_id.contains("goal-night-pick-session")));
+    assert!(load_ask_ledger(&dir)
+        .entries
+        .iter()
+        .all(|e| e.origin == Some(ao::AskOrigin::Typed)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
