@@ -238,6 +238,7 @@ fn ac1_thirty_casual_turns_cause_zero_swaps_through_live_decide_and_plan() {
         loaded_fits_casual: true,
         vision_required: false,
         complex_task: false,
+        coding_intent: false,
     });
     assert!(seeded.keep_loaded);
     assert_eq!(seeded.target_model, LIGHT);
@@ -472,6 +473,7 @@ fn ac2_saved_log_casual_general_sequence_keeps_light_without_code_best_for() {
             loaded_fits_casual: true,
             vision_required: false,
             complex_task: false,
+            coding_intent: false,
         });
         let last = sticky::last_decision(conv).unwrap();
         let _lock = ResidencyLockGuard::arm(&last);
@@ -533,6 +535,7 @@ fn one_trigger_swap(
         loaded_fits_casual: true,
         vision_required: false,
         complex_task: false,
+        coding_intent: false,
     });
 
     let mut next = ResidencyInput {
@@ -550,6 +553,7 @@ fn one_trigger_swap(
         loaded_fits_casual: true,
         vision_required: matches!(trigger, SwapTrigger::VisionRequired),
         complex_task: matches!(trigger, SwapTrigger::ComplexTask),
+        coding_intent: matches!(trigger, SwapTrigger::CodingIntent),
     };
     mutate(&mut next);
     let d = evaluate_residency(next);
@@ -643,6 +647,15 @@ fn ac3_trigger_complex_task_writes_one_swap_record() {
         n.complex_task = true;
         n.structural = false;
         n.lane = ResidencyLane::Casual;
+    });
+}
+
+#[test]
+fn ac3_trigger_coding_intent_writes_one_swap_record() {
+    one_trigger_swap(SwapTrigger::CodingIntent, "coding_intent", |n| {
+        n.coding_intent = true;
+        n.structural = false;
+        n.lane = ResidencyLane::Coding;
     });
 }
 

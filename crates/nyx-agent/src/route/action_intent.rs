@@ -55,6 +55,267 @@ pub fn classify(user_text: &str, prior_user_texts: &[&str]) -> Option<ActionInte
     None
 }
 
+/// True when the newest user turn asks in plain prose (no fence, code file path,
+/// or stack/compiler trace) to do code work on a named code object.
+/// Deterministic and local: no model call, disk I/O, or network.
+pub fn prose_coding_intent(user_text: &str, prior_user_texts: &[&str]) -> bool {
+    if is_internal_user_note(user_text) || is_quoted_instruction_only(user_text) {
+        return false;
+    }
+    if super::light_start::structural_coding_evidence(user_text, false) {
+        return false;
+    }
+    let own = normalize(ask::own_words(user_text));
+    if own.is_empty()
+        || clears_pending_action(&own)
+        || is_bare_casual_ack(&own)
+        || is_greeting_only(&own)
+        || is_how_to_question(&own)
+        || plan_only_no_execution(&own)
+    {
+        return false;
+    }
+    let toks = words(&own);
+    if toks.is_empty() {
+        return false;
+    }
+
+    const CODING_WORK_VERBS: &[&str] = &[
+        "fix",
+        "fixing",
+        "change",
+        "implement",
+        "refactor",
+        "add",
+        "repair",
+        "debug",
+        "write",
+        "edit",
+        "update",
+        "patch",
+        "modify",
+        "rewrite",
+        "rename",
+        "remove",
+        "delete",
+        "optimize",
+        "optimise",
+        "build",
+        "run",
+        "check",
+        "test",
+    ];
+    const IMPERATIVE_CODING_VERBS: &[&str] = &[
+        "fix",
+        "change",
+        "implement",
+        "refactor",
+        "add",
+        "repair",
+        "debug",
+        "write",
+        "edit",
+        "update",
+        "patch",
+        "modify",
+        "rewrite",
+        "rename",
+        "remove",
+        "delete",
+        "optimize",
+        "optimise",
+    ];
+
+    let direct_coding = matches!(
+        classify(user_text, prior_user_texts),
+        Some(ActionIntent {
+            kind: ActionKind::Coding,
+            inherits_prior: false,
+        })
+    );
+    let clause_starts: Vec<&str> = own
+        .split([',', '.', ';', '\n'])
+        .filter_map(|c| words(c).into_iter().next())
+        .collect();
+    let imperative_clause = clause_starts
+        .iter()
+        .any(|w| IMPERATIVE_CODING_VERBS.contains(w));
+    let action_frame = direct_coding
+        || imperative_clause
+        || looks_like_action_ask(&own)
+        || own.contains("let's ")
+        || own.contains("lets ");
+    if !action_frame {
+        return false;
+    }
+
+    let verb_indices: Vec<usize> = toks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| CODING_WORK_VERBS.contains(w).then_some(i))
+        .collect();
+    if verb_indices.is_empty() {
+        return false;
+    }
+
+    const CODE_OBJECT_PHRASES: &[&str] = &[
+        "unit test",
+        "unit tests",
+        "integration test",
+        "integration tests",
+        "test suite",
+        "test case",
+        "test cases",
+        "pull request",
+        "merge conflict",
+        "type error",
+        "syntax error",
+        "build error",
+        "source code",
+        "dead code",
+        "memory leak",
+        "race condition",
+        "null pointer",
+        "infinite loop",
+        "exit code",
+        "code path",
+    ];
+    if CODE_OBJECT_PHRASES
+        .iter()
+        .any(|phrase| contains_word_phrase(&toks, phrase))
+    {
+        return true;
+    }
+
+    const CODE_OBJECT_TOKENS: &[&str] = &[
+        "test",
+        "tests",
+        "parser",
+        "parsers",
+        "function",
+        "functions",
+        "fn",
+        "module",
+        "modules",
+        "build",
+        "builds",
+        "bug",
+        "bugs",
+        "script",
+        "scripts",
+        "file",
+        "files",
+        "code",
+        "codebase",
+        "repo",
+        "repository",
+        "crate",
+        "crates",
+        "compiler",
+        "linter",
+        "clippy",
+        "cargo",
+        "eslint",
+        "tsc",
+        "vite",
+        "vitest",
+        "pytest",
+        "jest",
+        "webpack",
+        "rust",
+        "typescript",
+        "javascript",
+        "python",
+        "golang",
+        "sql",
+        "regex",
+        "struct",
+        "structs",
+        "enum",
+        "enums",
+        "trait",
+        "traits",
+        "interface",
+        "interfaces",
+        "method",
+        "methods",
+        "lexer",
+        "tokenizer",
+        "ast",
+        "router",
+        "handler",
+        "handlers",
+        "middleware",
+        "endpoint",
+        "endpoints",
+        "serializer",
+        "deserializer",
+        "formatter",
+        "validator",
+        "resolver",
+        "sidecar",
+        "cli",
+        "sdk",
+        "api",
+        "apis",
+        "diff",
+        "commit",
+        "branch",
+        "dockerfile",
+        "makefile",
+        "json",
+        "yaml",
+        "toml",
+        "dependency",
+        "dependencies",
+        "import",
+        "imports",
+        "export",
+        "exports",
+        "macro",
+        "macros",
+        "closure",
+        "mutex",
+        "deadlock",
+        "segfault",
+        "panic",
+        "panics",
+        "regression",
+    ];
+    const VERB_OR_NOUN_OBJECTS: &[&str] = &["build", "test", "file", "patch", "code", "script"];
+
+    let clause_start_indices: Vec<usize> = {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for clause in own.split([',', '.', ';', '\n']) {
+            let cw = words(clause);
+            if !cw.is_empty() {
+                out.push(offset);
+                offset += cw.len();
+            }
+        }
+        out
+    };
+
+    toks.iter().enumerate().any(|(i, tok)| {
+        if !CODE_OBJECT_TOKENS.contains(tok) {
+            return false;
+        }
+        if VERB_OR_NOUN_OBJECTS.contains(tok) && clause_start_indices.contains(&i) {
+            return false;
+        }
+        verb_indices.iter().any(|&v| v != i)
+    })
+}
+
+fn contains_word_phrase(toks: &[&str], phrase: &str) -> bool {
+    let want: Vec<&str> = phrase.split_whitespace().collect();
+    if want.is_empty() || toks.len() < want.len() {
+        return false;
+    }
+    toks.windows(want.len()).any(|w| w == want.as_slice())
+}
+
 /// True when the reply promises work without evidence of progress (finalize guard).
 pub fn is_zero_tool_promise(reply: &str) -> bool {
     let stripped = strip_code_and_quotes(reply);
@@ -671,6 +932,71 @@ mod tests {
                 inherits_prior: true,
             })
         );
+    }
+
+    #[test]
+    fn prose_coding_intent_matches_plain_prose_code_requests() {
+        for msg in [
+            "fix the failing test in the parser",
+            "refactor the login module",
+            "add a unit test for the date helper",
+            "the build is broken, please fix it",
+            "debug the crash in the auth handler",
+            "change the retry function to back off",
+            "repair the broken unit test",
+            "write a script to clean the logs",
+            "the parser has a bug, fix it",
+        ] {
+            assert!(prose_coding_intent(msg, &[]), "expected true for: {msg:?}");
+        }
+    }
+
+    #[test]
+    fn prose_coding_intent_rejects_casual_phrases_collisions_and_structural() {
+        for msg in [
+            "why is this slow",
+            "plan my day",
+            "design a logo",
+            "how would you design a birdhouse",
+            "how would you handle a rainy day",
+            "build a birdhouse",
+            "test my microphone",
+            "file my taxes",
+            "hey",
+            "hi there",
+            "how do I write a unit test?",
+            "just plan the refactor of the login module, don't change anything",
+            "> fix the failing test in the parser",
+            "\"refactor the login module\"",
+            "update my profile picture",
+            "check the latest news",
+            "Fix the borrow error in crates/nyx-agent/src/route/sticky.rs:\n```rust\nfn f() {}\n```",
+            "Fix the error in src/main.rs",
+            "why is the setup feeling off today",
+            "why does this feel weird",
+            "plan something fun for later",
+            "design a chill evening",
+            "what's a good approach for dinner",
+            "I'm not sure about that, want me to check?",
+            "ok thanks",
+            "got it",
+            "cool",
+            "sounds good",
+            "tell me something light and easy about houseplants care routines for beginners who travel a lot these days",
+            "what makes a good rainy-day playlist when you want calm focus without lyrics getting in the way of thinking about anything else at all today",
+            "nice",
+            "yeah that tracks with what I noticed last week too",
+            "I've been thinking about how small changes in the morning can shift the whole day's mood without needing a big overhaul or any special gear at all.",
+            "When friends ask for weekend ideas I usually keep it simple: a market, a walk, and something warm to cook later so nobody has to rush.",
+            "The hedge reply earlier still stands if anything feels fuzzy — we can look it up together instead of guessing past each other.",
+            "Quiet Hours idle gap simulation marker one — still casual chat after a long pause.",
+            "Quiet Hours idle gap simulation marker two — still the same conversation and still casual.",
+        ] {
+            assert!(
+                !prose_coding_intent(msg, &[]),
+                "expected false for: {msg:?}"
+            );
+        }
     }
 }
 

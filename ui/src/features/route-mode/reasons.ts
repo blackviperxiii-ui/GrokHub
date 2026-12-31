@@ -104,6 +104,8 @@ export const ROUTE_WHY: Record<string, string> = {
     "Switched because this ask has a picture the previous model can't read.",
   "sticky:switch:complex":
     "Switched because this ask needs a stronger model for multi-step work.",
+  "sticky:switch:coding":
+    "Switched to a coding model because this ask is a coding task.",
   // SwapTrigger codes from the residency lock (card 2) → same route-why text.
   "residency:swap:task_class": "Switched because this ask needs a different kind of model.",
   "residency:swap:failure": "Switched because the previous model failed or timed out.",
@@ -114,6 +116,8 @@ export const ROUTE_WHY: Record<string, string> = {
     "Switched because this ask has a picture the previous model can't read.",
   "residency:swap:complex":
     "Switched because this ask needs a stronger model for multi-step work.",
+  "residency:swap:coding":
+    "Switched to a coding model because this ask is a coding task.",
 };
 
 export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.";
