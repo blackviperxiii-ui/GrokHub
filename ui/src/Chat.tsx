@@ -174,6 +174,7 @@ import {
   acceptSuggestion,
   cursorAtEnd,
   draftKey,
+  ghostAllowed,
   GHOST_DEBOUNCE_MS,
   shouldRequest,
 } from "./composerGhost";
@@ -2079,6 +2080,10 @@ function ChatInner({
   const [ghostFor, setGhostFor] = useState<{ draft: string; text: string } | null>(null);
   const ghostGen = useRef(0);
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** User typed (or pasted) non-whitespace in this composer; ref for sync gates. */
+  const composerEditedRef = useRef(false);
+  /** Mirrors the ref; flips only on not-yet-edited → edited (and the reverse clear). */
+  const [composerEdited, setComposerEdited] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
   const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
@@ -2269,21 +2274,34 @@ function ChatInner({
   // hides it without a state update here: one per keystroke would queue a
   // render that a fast typist (or a dictation tool) never lets run, and
   // past 50 of them React throws "Maximum update depth" and drops the key.
+  // Empty / whitespace / unrestored drafts never show a chip as ghost text:
+  // only a model suggestion after the user has typed in this composer.
+  function clearComposerGhost() {
+    if (ghostTimer.current) {
+      clearTimeout(ghostTimer.current);
+      ghostTimer.current = null;
+    }
+    ghostGen.current += 1;
+    setGhostFor(null);
+    if (composerEditedRef.current) {
+      composerEditedRef.current = false;
+      setComposerEdited(false);
+    }
+  }
   const ghost =
-    ghostFor && ghostFor.draft === draft && autocomplete && shouldRequest(draft, slashOpen, busyHere)
+    ghostFor &&
+    ghostFor.draft === draft &&
+    autocomplete &&
+    ghostAllowed(draft, slashOpen, busyHere, composerEdited)
       ? ghostFor.text
       : "";
-  /** Empty composer: top follow-up chip as ghost text; Tab inserts without sending. */
-  const chipGhostChip =
-    !draft.trim() && !slashOpen && !mentionOpen && !busyHere && !hideChips ? (row.chips[0] ?? null) : null;
-  const chipGhost = chipGhostChip?.label ?? "";
-  const ghostText = ghost || chipGhost;
+  const ghostText = ghost;
   useEffect(() => {
     if (ghostTimer.current) {
       clearTimeout(ghostTimer.current);
       ghostTimer.current = null;
     }
-    if (!autocomplete || !shouldRequest(draft, slashOpen, busyHere)) {
+    if (!autocomplete || !ghostAllowed(draft, slashOpen, busyHere, composerEditedRef.current)) {
       ghostGen.current += 1;
       return;
     }
@@ -2293,10 +2311,15 @@ function ChatInner({
     const key = draftKey(draft, cursor);
     const gen = ++ghostGen.current;
     ghostTimer.current = setTimeout(() => {
+      if (!autocomplete || !ghostAllowed(draft, slashOpen, busyHere, composerEditedRef.current)) {
+        return;
+      }
       void composerGhostSuggest(draft).then(
         (suggestion) => {
           if (gen !== ghostGen.current) return;
+          if (!composerEditedRef.current) return;
           if (draftKey(draft, composerRef.current?.selectionStart ?? draft.length) !== key) return;
+          if (!shouldRequest(draft, slashOpen, busyHere)) return;
           setGhostFor({ draft, text: suggestion });
         },
         () => {
@@ -2307,7 +2330,21 @@ function ChatInner({
     return () => {
       if (ghostTimer.current) clearTimeout(ghostTimer.current);
     };
-  }, [autocomplete, draft, slashOpen, busyHere]);
+  }, [autocomplete, draft, slashOpen, busyHere, composerEdited]);
+  // Empty or whitespace-only draft: drop any pending/stored suggestion and the edit flag.
+  useEffect(() => {
+    if (draft.trim()) return;
+    if (ghostTimer.current) {
+      clearTimeout(ghostTimer.current);
+      ghostTimer.current = null;
+    }
+    ghostGen.current += 1;
+    setGhostFor(null);
+    if (composerEditedRef.current) {
+      composerEditedRef.current = false;
+      setComposerEdited(false);
+    }
+  }, [draft]);
 
   /** A bubble's open menu, and the delete waiting on its confirm. */
   const [msgMenu, setMsgMenu] = useState<{ i: number; at: { x: number; y: number } } | null>(null);
@@ -2675,6 +2712,7 @@ function ChatInner({
     draftNow.current = back?.text ?? "";
     boxUntyped.current = back ? [...back.untyped] : [];
     setDraft(draftNow.current);
+    clearComposerGhost();
     return typedPart(text, untyped) !== "";
   }
 
@@ -2690,6 +2728,7 @@ function ChatInner({
     draftNow.current = box.trim() ? withLines(back.text, [box]) : back.text;
     boxUntyped.current = [...back.untyped, ...boxUntyped.current];
     setDraft(draftNow.current);
+    clearComposerGhost();
   }
 
   const keptNote = `Your typed message is kept in the previous ${embedded ? "session" : "chat"}`;
@@ -4421,10 +4460,6 @@ function ChatInner({
       setGhostFor(null);
       ghostGen.current += 1;
       return;
-    } else if (event.key === "Tab" && !event.shiftKey && chipGhostChip) {
-      event.preventDefault();
-      tapChip(chipGhostChip, true);
-      return;
     } else if (event.key === "Escape" && ghost) {
       event.preventDefault();
       setGhostFor(null);
@@ -5108,9 +5143,16 @@ function ChatInner({
                   : undefined
             }
             onChange={(e) => {
-              if (!e.target.value.trim()) boxUntyped.current = [];
-              setDraft(e.target.value);
-              setDraftCaret(e.target.selectionStart ?? e.target.value.length);
+              const value = e.target.value;
+              if (!value.trim()) {
+                boxUntyped.current = [];
+              } else if (!composerEditedRef.current) {
+                // First non-whitespace from this textarea only (not restore/chip/prefill).
+                composerEditedRef.current = true;
+                setComposerEdited(true);
+              }
+              setDraft(value);
+              setDraftCaret(e.target.selectionStart ?? value.length);
               setSlashAt(0);
               setMentionAt(0);
               ghostGen.current += 1;
