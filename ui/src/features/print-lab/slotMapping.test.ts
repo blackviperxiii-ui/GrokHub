@@ -57,7 +57,10 @@ describe("presets and overrides", () => {
   });
 
   it("calibrates by default except for TPU or a measured pressure advance", () => {
-    expect(calibratesByDefault(["PLA", "PETG"], false)).toBe(true);
+    expect(calibratesByDefault(["PLA", "PETG", "ABS", "Reflex", "Output"], false)).toBe(true);
+    for (const name of ["eSUN TPU-95A", "TPE", "Generic FLEX", "PEBA", "Soft 85A", "Soft 95a"]) {
+      expect(calibratesByDefault([name], false)).toBe(false);
+    }
     expect(calibratesByDefault(["PLA", "tpu"], false)).toBe(false);
     expect(calibratesByDefault(["PLA"], true)).toBe(false);
   });

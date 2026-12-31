@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
     "analyze": "tsc --noEmit && vite build --mode analyze",
     "lint": "eslint src --max-warnings=0",
     "test": "vitest run",
