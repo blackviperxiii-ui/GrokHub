@@ -9,7 +9,7 @@ import {
 } from "react";
 import { dockItems, stepsLine, type ActivityItem } from "../../activity";
 import { errorText } from "../../errorText";
-import { NO_NOTICES, pushNotice, spendAction, type Notice, type Notices } from "../../notices";
+import { NO_NOTICES, pushToastOnly, spendAction, type Notice, type Notices } from "../../notices";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
 import { usePoll } from "../poll/usePoll";
 import { ToastStack } from "../toasts/ToastStack";
@@ -257,7 +257,7 @@ export function HomeCommandCenter({
         return;
       }
       if (!mountedRef.current) return;
-      setLocalNotices((cur) => pushNotice(cur, "error", message, Date.now(), undefined, "Home"));
+      setLocalNotices((cur) => pushToastOnly(cur, "error", message, Date.now(), { from: "Home" }));
     },
     [onErrorToast],
   );
@@ -272,15 +272,11 @@ export function HomeCommandCenter({
       const undoId = `local:${++seqRef.current}`;
       localUndoRef.current.set(undoId, onUndo);
       setLocalNotices((cur) =>
-        pushNotice(
-          cur,
-          "info",
-          message,
-          Date.now(),
-          { kind: "undoHomeTriage", label: "Undo", id: undoId },
-          "Home",
-          UNDO_TOAST_MS,
-        ),
+        pushToastOnly(cur, "info", message, Date.now(), {
+          action: { kind: "undoHomeTriage", label: "Undo", id: undoId },
+          from: "Home",
+          durationMs: UNDO_TOAST_MS,
+        }),
       );
     },
     [onUndoToast],
@@ -294,6 +290,10 @@ export function HomeCommandCenter({
     if (!undo) return;
     localUndoRef.current.delete(action.id);
     undo();
+  }, []);
+
+  const forgetLocalUndo = useCallback((gone: Notice) => {
+    if (gone.action?.kind === "undoHomeTriage") localUndoRef.current.delete(gone.action.id);
   }, []);
 
   const flushPending = useCallback(() => {
@@ -1135,6 +1135,7 @@ export function HomeCommandCenter({
         <ToastStack
           notices={localNotices}
           onAction={handleLocalNoticeAction}
+          onDismiss={forgetLocalUndo}
           suppressed={confirmSpec !== null}
         />
       )}

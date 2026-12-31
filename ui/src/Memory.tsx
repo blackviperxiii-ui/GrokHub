@@ -43,7 +43,7 @@ import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { Locations } from "./features/personal-locations/Locations";
 import { MemoryMap } from "./MemoryMap";
-import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
+import { NO_NOTICES, pushToastOnly, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
@@ -768,14 +768,10 @@ export function Memory({
         onForget(id, text);
       } else {
         setLocalNotices((now) =>
-          pushNotice(
-            now,
-            "info",
-            `Forgot "${text}"`,
-            Date.now(),
-            { kind: "undoForget", label: "Undo", id },
-            "Personal",
-          ),
+          pushToastOnly(now, "info", `Forgot "${text}"`, Date.now(), {
+            action: { kind: "undoForget", label: "Undo", id },
+            from: "Personal",
+          }),
         );
       }
     } catch (err) {

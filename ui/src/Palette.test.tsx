@@ -461,6 +461,7 @@ describe("shellKeys", () => {
       { keys: "Ctrl+N", action: "New chat" },
       { keys: "Ctrl+/", action: "This sheet" },
       { keys: "Ctrl+,", action: "Settings" },
+      { keys: "Ctrl+Shift+B", action: "Notifications" },
       { keys: "Ctrl+F", action: "Find in this chat (Enter next, Shift+Enter previous, Esc close)" },
       { keys: "Ctrl+Shift+A", action: "Archive or unarchive this chat" },
       { keys: "Enter", action: "Send message" },

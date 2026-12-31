@@ -603,6 +603,11 @@ export function setViewedChat(conversationId: string | null): Promise<void> {
   return invoke<void>("set_viewed_chat", { conversationId });
 }
 
+/** The tray's tooltip shows this number: what the bell counts as unread. */
+export function setTrayUnread(count: number): Promise<void> {
+  return invoke<void>("set_tray_unread", { count });
+}
+
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_retry_refused_locally", { on });
 }
