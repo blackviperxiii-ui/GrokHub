@@ -1865,6 +1865,14 @@ fn decide_inspect_inner(
         input.pin_turns = pin_turns;
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
     }
+    if sent_away == Some(super::escalate::Frontier::StruckOut) {
+        if let Some(detail) = super::escalate::strike_detail(call.session) {
+            let rule = detail.trigger.rule();
+            if !route.rule_ids.iter().any(|r| r == rule) {
+                route.rule_ids.push(rule.into());
+            }
+        }
+    }
     if call.adult || super::adult::refusal_prone(call.text) {
         if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
             route.rule_ids.push("auto:uncensored".into());
@@ -3674,6 +3682,7 @@ pub(crate) fn paid_ready(config_dir: &Path, session: &str, history: &[InputItem]
 
 fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], paid: bool) -> bool {
     if super::escalate::local_only(config_dir, session)
+        || super::action_escalate::stay_local_from_history(history)
         || super::refusal_retry::held(session)
         || super::adult::ask_explicit(history)
         || super::adult::ask_refusal_prone(history)
@@ -4890,10 +4899,16 @@ pub(crate) fn stream_routed_for_turn(
                 codes.extend(super::route_mode::mode_rules(
                     super::route_mode::last_steer(&req.conversation_id),
                 ));
-                super::local_live::note_reason_code(
-                    &req.conversation_id,
-                    &super::route_mode::reason_code(&codes, false),
-                );
+                let reason_code = super::route_mode::reason_code(&codes, false);
+                super::local_live::note_reason_code(&req.conversation_id, &reason_code);
+                if codes
+                    .iter()
+                    .any(|r| r.starts_with("stage4:") || r == "auto:gaming_online")
+                {
+                    if let Some(detail) = super::escalate::strike_detail(&req.conversation_id) {
+                        super::local_live::note_why(&req.conversation_id, &detail.plain_why());
+                    }
+                }
                 let free = super::providers::is_free_model(&active_model);
                 let place = if free { "free" } else { "cloud" };
                 super::local_live::note_place(&req.conversation_id, place);

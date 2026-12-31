@@ -363,6 +363,7 @@ pub fn begin_deferred_turn(session: &str) {
 /// Item 33: count a chat's session in its workspace and freeze the workspace's
 /// up-front tool list for it. A chat already started keeps its list.
 pub fn start_workspace_session(session: &str, workspace: &Path) {
+    project_folder::set_initial_workspace(session, workspace);
     // Tests that share a config folder would count each other's sessions.
     if cfg!(test) && crate::perm::pinned_config().is_none() {
         return;

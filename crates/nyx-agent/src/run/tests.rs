@@ -15474,6 +15474,7 @@ fn climb_to_step_four(
                 &mut tracker,
                 step,
                 &input,
+                &[],
                 &mut step_model,
             ));
         }

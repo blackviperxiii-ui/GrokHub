@@ -300,10 +300,15 @@ impl Lexer {
     /// After `>`, `>>`, `&>`: where the output goes.
     fn out_to(&mut self) -> Option<()> {
         let t = self.target()?;
-        let sink = matches!(
-            t.text.to_ascii_lowercase().as_str(),
-            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "nul"
-        );
+        let ps_null = self.ps
+            && t.text == HIDDEN.to_string()
+            && t.vars.len() == 1
+            && t.vars[0].eq_ignore_ascii_case("null");
+        let sink = ps_null
+            || matches!(
+                t.text.to_ascii_lowercase().as_str(),
+                "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "nul"
+            );
         if !sink {
             self.toks.push(Tok::Writes(t));
         } else if !t.subs.is_empty() {
@@ -1185,6 +1190,22 @@ const DATA_PROGRAMS: &[&str] = &[
     ":",
     "get-content",
     "get-childitem",
+    "get-item",
+    "get-itemproperty",
+    "get-command",
+    "get-help",
+    "get-member",
+    "get-alias",
+    "get-variable",
+    "get-process",
+    "get-service",
+    "get-volume",
+    "get-psdrive",
+    "get-host",
+    "get-history",
+    "resolve-path",
+    "split-path",
+    "join-path",
     "select-string",
     "write-output",
     "write-host",
@@ -1196,15 +1217,37 @@ const DATA_PROGRAMS: &[&str] = &[
     "copy-item",
     "move-item",
     "measure-object",
+    "measure",
+    "group-object",
+    "group",
     "sort-object",
     "select-object",
+    "select",
+    "where-object",
+    "where",
     "format-table",
     "format-list",
+    "format-wide",
+    "format-custom",
     "out-string",
+    "out-host",
+    "out-default",
+    "out-null",
     "get-date",
     "gc",
     "gci",
+    "gl",
+    "gi",
+    "gp",
+    "gcm",
+    "gm",
     "sls",
+    "ft",
+    "fl",
+    "fw",
+    "more",
+    "findstr",
+    "attrib",
     "del",
     "copy",
     "move",
@@ -1649,7 +1692,7 @@ impl Reader {
                 }
                 // A script the command wrote: `… > x.sh; sh x.sh`, `./x.sh`.
                 let runs_a_file = SHELLS.contains(&prog.as_str())
-                    || matches!(prog.as_str(), "." | "source")
+                    || matches!(prog.as_str(), "." | "source" | "powershell" | "pwsh")
                     || head.text.contains(['/', '\\']);
                 if self.wrote && runs_a_file {
                     self.hide(WRITTEN);
@@ -3068,10 +3111,46 @@ fn peel(prog: &str, args: &[Word], ps: bool) -> Peel {
             }
         }
         "eval" | "iex" | "invoke-expression" => Peel::Eval,
+        "powershell" | "pwsh" => peel_powershell(&text),
+        "cmd" => match text.as_slice() {
+            [flag, _] if flag.eq_ignore_ascii_case("/c") => Peel::Script(1),
+            _ => Peel::Unknown,
+        },
         _ if SHELLS.contains(&prog) => peel_shell(&text),
         _ if DATA_PROGRAMS.contains(&prog) && data_program(prog, &text, ps) => Peel::Data,
         _ => Peel::Unknown,
     }
+}
+
+/// PowerShell / pwsh options before `-Command` / `-c`. Encoded commands,
+/// script files, and unknown flags stay `Peel::Unknown`.
+fn peel_powershell(text: &[&str]) -> Peel {
+    let mut k = 0;
+    while let Some(w) = text.get(k) {
+        let low = w.to_ascii_lowercase();
+        match low.as_str() {
+            "-noprofile" | "-noninteractive" | "-nologo" | "-sta" | "-mta" | "-nop" | "-noni"
+            | "-nol" => k += 1,
+            "-executionpolicy" | "-ep" | "-outputformat" | "-of" | "-inputformat" | "-if"
+            | "-windowstyle" | "-w" | "-workingdirectory" | "-wd" => {
+                if k + 1 >= text.len() {
+                    return Peel::Unknown;
+                }
+                k += 2;
+            }
+            "-command" | "-c" => {
+                return if k + 2 == text.len() {
+                    Peel::Script(k + 1)
+                } else {
+                    Peel::Unknown
+                };
+            }
+            "-encodedcommand" | "-e" | "-ec" | "-enc" | "-file" | "-f" => return Peel::Unknown,
+            _ if low.starts_with('-') => return Peel::Unknown,
+            _ => return Peel::Unknown,
+        }
+    }
+    Peel::Stdin
 }
 
 /// Where a wrapper's command starts, past its options: `flags` are its
