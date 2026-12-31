@@ -2,7 +2,7 @@
 //! This module only reports findings; printer controls keep their own approval flow.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -16,6 +16,21 @@ pub const WARMUP_FRAMES: u32 = 30;
 /// Obico's warning score: the sum of the confidences of a frame's failure boxes.
 const FAILURE_SCORE: f64 = 0.78;
 const RESPONSE_CAP: u64 = 1024 * 1024;
+/// How long a turn-on detector probe may wait for a TCP answer on loopback.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Quick loopback check that something is listening on the detector port.
+/// Does not run a detection; used so Print Lab can warn before the next print.
+pub fn probe_detector(port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err("Enter a local port between 1 and 65535.".into());
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("Couldn't reach the local Obico detector: {error}")),
+    }
+}
 
 /// `id` in lower case, without its folder and `.gguf`. A local server names a
 /// model by its path, its file, or a shorter alias.
