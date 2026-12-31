@@ -674,6 +674,16 @@ pub(super) fn forget_running() {
     }
 }
 
+/// Tests only: plant the last reply's tokens/sec (and optional draft status)
+/// so [`super::local_live::note_reply`] can exercise the Chat warning path.
+#[cfg(test)]
+pub(crate) fn plant_reply_for_test(tok_s: Option<f64>, status: Option<(String, Decision)>) {
+    if let Ok(mut r) = running().lock() {
+        r.tok_s = tok_s;
+        r.status = status;
+    }
+}
+
 struct ForgetOnDrop;
 
 impl Drop for ForgetOnDrop {
