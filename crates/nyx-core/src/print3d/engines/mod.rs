@@ -38,8 +38,8 @@ use super::slicer::{ORCA_SLICER, ORCA_VERSION};
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineId {
-    #[default]
     OrcaSlicer,
+    #[default]
     CrealityPrint,
     PrusaSlicer,
     BambuStudio,
@@ -134,7 +134,7 @@ impl Engine {
     }
 }
 
-/// Every engine, default first.
+/// Every engine in [`EngineId`] order. The default engine is Creality Print.
 pub const ENGINES: &[Engine] = &[
     Engine {
         id: EngineId::OrcaSlicer,
@@ -159,7 +159,7 @@ pub const ENGINES: &[Engine] = &[
         licence: "AGPL-3.0",
         source_url: "https://github.com/CrealityOfficial/CrealityPrint",
         repo: "CrealityOfficial/CrealityPrint",
-        tag: "v7.3.3",
+        tag: "v8.0.0",
         linux: &["CrealityPrint", "crealityprint", "creality-print"],
         macos: &["CrealityPrint", "Creality Print"],
         windows: &["CrealityPrint.exe"],
@@ -280,8 +280,13 @@ struct Settings {
 
 impl Settings {
     fn choice(&self) -> Option<EngineId> {
-        self.chosen
-            .or(self.legacy.filter(|id| *id != EngineId::CrealityPrint))
+        self.chosen.or_else(|| {
+            // Older files wrote "default" without "chosen". An unasked Orca or
+            // Creality entry follows today's default (Creality Print). Any other
+            // engine left in "default" was a real choice and is kept.
+            self.legacy
+                .filter(|id| !matches!(id, EngineId::OrcaSlicer | EngineId::CrealityPrint))
+        })
     }
 
     fn engine(&self) -> EngineId {
