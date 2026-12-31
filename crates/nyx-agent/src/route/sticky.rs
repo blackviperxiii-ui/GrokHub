@@ -111,6 +111,49 @@ pub fn score_swap_allowed(session_turns_on_model: u32) -> bool {
     session_turns_on_model >= MIN_DWELL_TURNS
 }
 
+/// Planner + executor model pins for one coding task (Planner/Executor path).
+/// Each role sticks to its first pick; only an escalation warrant (rescue /
+/// failure) may change a pin, and that switch is logged.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CodingTaskPins {
+    pub planner: Option<String>,
+    pub executor: Option<String>,
+}
+
+impl CodingTaskPins {
+    /// Bind the planner model for this task. Without `escalate`, later
+    /// proposals are ignored and the first pick is returned.
+    pub fn bind_planner(&mut self, proposed: &str, escalate: bool) -> String {
+        Self::bind(&mut self.planner, proposed, escalate)
+    }
+
+    /// Bind the executor model for this task. Strikes reuse the pin; only an
+    /// escalation warrant may swap.
+    pub fn bind_executor(&mut self, proposed: &str, escalate: bool) -> String {
+        Self::bind(&mut self.executor, proposed, escalate)
+    }
+
+    fn bind(slot: &mut Option<String>, proposed: &str, escalate: bool) -> String {
+        let proposed = proposed.trim();
+        if proposed.is_empty() {
+            return slot.clone().unwrap_or_default();
+        }
+        match slot.as_deref() {
+            None => {
+                *slot = Some(proposed.to_string());
+                proposed.to_string()
+            }
+            Some(pinned) if pinned == proposed => proposed.to_string(),
+            Some(pinned) if !escalate => pinned.to_string(),
+            Some(pinned) => {
+                note_switch(pinned, proposed, SwitchReason::Failure);
+                *slot = Some(proposed.to_string());
+                proposed.to_string()
+            }
+        }
+    }
+}
+
 /// Record a model switch in the Learning event log (ids + reason code only;
 /// never the user's words).
 pub fn note_switch(from_id: &str, to_id: &str, reason: SwitchReason) {
@@ -226,5 +269,18 @@ mod tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), codes.len(), "{codes:?}");
+    }
+
+    #[test]
+    fn coding_task_pins_hold_until_escalation() {
+        let mut pins = CodingTaskPins::default();
+        assert_eq!(pins.bind_planner("planner-a", false), "planner-a");
+        assert_eq!(pins.bind_planner("planner-b", false), "planner-a");
+        assert_eq!(pins.bind_planner("planner-rescue", true), "planner-rescue");
+        assert_eq!(pins.bind_executor("exec-1", false), "exec-1");
+        assert_eq!(pins.bind_executor("exec-2", false), "exec-1");
+        assert_eq!(pins.bind_executor("exec-3", false), "exec-1");
+        assert_eq!(pins.planner.as_deref(), Some("planner-rescue"));
+        assert_eq!(pins.executor.as_deref(), Some("exec-1"));
     }
 }

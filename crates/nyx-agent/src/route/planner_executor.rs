@@ -13,6 +13,7 @@ use super::coding_tokens::{
     append as append_coding_task_log, CodingLane, CodingRole, CodingTaskTracker,
 };
 use super::online_availability::OnlineAvailability;
+use super::sticky::CodingTaskPins;
 use crate::work_order::WorkOrder;
 use crate::Usage;
 
@@ -152,6 +153,10 @@ pub struct RunOutcome {
     pub rescue_used: bool,
     pub route_pill: String,
     pub last_error: Option<String>,
+    /// Sticky planner / executor model ids for this task (first pick, or
+    /// escalated pin after rescue).
+    pub sticky_planner: Option<String>,
+    pub sticky_executor: Option<String>,
 }
 
 /// One planner turn produces a single [`WorkOrder`]. The local executor owns
@@ -177,6 +182,7 @@ where
 {
     let planner_lane = choose_planner_lane(avail, need, now_ms, local_only);
     let mut tracker = CodingTaskTracker::new(session_id, task_id);
+    let mut pins = CodingTaskPins::default();
     let mut planner_calls = 0u32;
     let mut executor_calls = 0u32;
     let mut strikes = 0u32;
@@ -184,7 +190,7 @@ where
     let mut order = match initial {
         Some(o) => o,
         None => {
-            let (o, call) = match plan(planner_lane, false, None, None) {
+            let (o, mut call) = match plan(planner_lane, false, None, None) {
                 Ok(v) => v,
                 Err(err) => {
                     return RunOutcome {
@@ -198,9 +204,13 @@ where
                         rescue_used: false,
                         route_pill: route_pill(planner_lane, true),
                         last_error: Some(err),
+                        sticky_planner: None,
+                        sticky_executor: None,
                     };
                 }
             };
+            // First planner pick pins for the whole task.
+            call.model = pins.bind_planner(&call.model, false);
             planner_calls = planner_calls.saturating_add(1);
             tracker.record_call(
                 CodingRole::Planner,
@@ -216,7 +226,9 @@ where
         strikes = strikes.saturating_add(1);
         tracker.note_retry();
         match execute(&order, strikes) {
-            Ok(call) => {
+            Ok(mut call) => {
+                // Strikes reuse the first executor model — no per-step swaps.
+                call.model = pins.bind_executor(&call.model, false);
                 executor_calls = executor_calls.saturating_add(1);
                 tracker.record_call(
                     CodingRole::Executor,
@@ -250,6 +262,7 @@ where
                         planner_lane,
                         &mut planner_calls,
                         &mut tracker,
+                        &mut pins,
                         &mut rescue_used,
                         Some(err.as_str()),
                         executor_calls,
@@ -282,6 +295,8 @@ where
                 rescue_used,
                 route_pill: route_pill(planner_lane, true),
                 last_error: None,
+                sticky_planner: pins.planner.clone(),
+                sticky_executor: pins.executor.clone(),
             };
         }
 
@@ -295,6 +310,7 @@ where
                 planner_lane,
                 &mut planner_calls,
                 &mut tracker,
+                &mut pins,
                 &mut rescue_used,
                 Some(verify_err.as_str()),
                 executor_calls,
@@ -314,6 +330,7 @@ fn rescue_or_fail<P>(
     planner_lane: PlannerLane,
     planner_calls: &mut u32,
     tracker: &mut CodingTaskTracker,
+    pins: &mut CodingTaskPins,
     rescue_used: &mut bool,
     last_error: Option<&str>,
     executor_calls: u32,
@@ -340,13 +357,17 @@ where
             rescue_used: true,
             route_pill: route_pill(planner_lane, true),
             last_error: last_error.map(str::to_string),
+            sticky_planner: pins.planner.clone(),
+            sticky_executor: pins.executor.clone(),
         };
     }
 
     *rescue_used = true;
     tracker.note_escalation();
     match plan(planner_lane, true, Some(order), last_error) {
-        Ok((revised, call)) => {
+        Ok((revised, mut call)) => {
+            // Rescue is the escalation warrant: planner may change once.
+            call.model = pins.bind_planner(&call.model, true);
             *planner_calls = planner_calls.saturating_add(1);
             tracker.record_call(
                 CodingRole::Planner,
@@ -369,6 +390,8 @@ where
                 rescue_used: true,
                 route_pill: route_pill(planner_lane, true),
                 last_error: last_error.map(str::to_string),
+                sticky_planner: pins.planner.clone(),
+                sticky_executor: pins.executor.clone(),
             }
         }
         Err(err) => {
@@ -385,6 +408,8 @@ where
                 rescue_used: true,
                 route_pill: route_pill(planner_lane, true),
                 last_error: Some(err),
+                sticky_planner: pins.planner.clone(),
+                sticky_executor: pins.executor.clone(),
             }
         }
     }
@@ -442,6 +467,7 @@ pub fn finish_after_rescue<E, V>(
     mut executor_calls: u32,
     strikes: u32,
     mut tracker: CodingTaskTracker,
+    mut pins: CodingTaskPins,
     config_dir: Option<&Path>,
     mut execute: E,
     mut verify: V,
@@ -452,7 +478,9 @@ where
 {
     let strike = strikes.saturating_add(1);
     match execute(order, strike) {
-        Ok(call) => {
+        Ok(mut call) => {
+            // Post-rescue execute keeps the sticky executor unless unavailable.
+            call.model = pins.bind_executor(&call.model, false);
             executor_calls = executor_calls.saturating_add(1);
             tracker.record_call(
                 CodingRole::Executor,
@@ -475,6 +503,8 @@ where
                 rescue_used: true,
                 route_pill: route_pill(planner_lane, true),
                 last_error: Some(err),
+                sticky_planner: pins.planner.clone(),
+                sticky_executor: pins.executor.clone(),
             };
         }
     }
@@ -496,6 +526,8 @@ where
         } else {
             outcome.error.or_else(|| Some(format!("verify failed: {}", outcome.command)))
         },
+        sticky_planner: pins.planner.clone(),
+        sticky_executor: pins.executor.clone(),
     }
 }
 
@@ -534,18 +566,26 @@ where
     if first.verify_passed || !first.rescue_used {
         if let Some(dir) = config_dir {
             let mut tracker = CodingTaskTracker::new(session_id, task_id);
+            let planner_id = first
+                .sticky_planner
+                .as_deref()
+                .unwrap_or_else(|| first.planner_lane.label());
+            let executor_id = first
+                .sticky_executor
+                .as_deref()
+                .unwrap_or("local-executor");
             // Reconstruct activity counts for the log from the outcome.
             if first.planner_calls > 0 {
                 tracker.record_call(
                     CodingRole::Planner,
-                    first.planner_lane.label(),
+                    planner_id,
                     first.planner_lane.coding_lane(),
                     &Usage::default(),
                 );
                 for _ in 1..first.planner_calls {
                     tracker.record_call(
                         CodingRole::Planner,
-                        first.planner_lane.label(),
+                        planner_id,
                         first.planner_lane.coding_lane(),
                         &Usage::default(),
                     );
@@ -554,7 +594,7 @@ where
             for _ in 0..first.executor_calls {
                 tracker.record_call(
                     CodingRole::Executor,
-                    "local-executor",
+                    executor_id,
                     CodingLane::Local,
                     &Usage::default(),
                 );
@@ -571,8 +611,13 @@ where
         return first;
     }
 
-    // Rescue planner already revised `first.order`. Final local try.
+    // Rescue planner already revised `first.order`. Final local try — keep
+    // the sticky pins from the first pass so the executor does not flap.
     let tracker = CodingTaskTracker::new(session_id, task_id);
+    let pins = CodingTaskPins {
+        planner: first.sticky_planner.clone(),
+        executor: first.sticky_executor.clone(),
+    };
     let final_out = finish_after_rescue(
         &first.order,
         first.planner_lane,
@@ -580,6 +625,7 @@ where
         first.executor_calls,
         first.strikes,
         tracker,
+        pins,
         config_dir,
         &mut execute,
         &mut verify,
@@ -1033,6 +1079,91 @@ mod tests {
             Some("local-planner-fixed"),
             "{planners:?}"
         );
+        assert!(out.verify_passed);
+        assert!(out.rescue_used);
+        assert_eq!(out.sticky_planner.as_deref(), Some("local-planner-rescue"));
+        assert_eq!(out.sticky_executor.as_deref(), Some("local-coder-fixed"));
+    }
+
+    #[test]
+    fn sticky_pins_suppress_per_strike_executor_model_flaps() {
+        // Callback proposes a different executor every strike; the loop must
+        // record the first pin and ignore later proposals without escalation.
+        let avail = OnlineAvailability::default();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = recorded.clone();
+        let verifies = Arc::new(AtomicU32::new(0));
+        let v = verifies.clone();
+
+        let out = run_hybrid_coding_task(
+            &avail,
+            PlanningNeed {
+                multi_file: true,
+                hard: true,
+                exceeds_local_bar: true,
+            },
+            10,
+            true,
+            "sess-flap",
+            "task-flap",
+            None,
+            |lane, rescue, _, _| {
+                Ok((
+                    order(&["a.rs", "b.rs"], "true"),
+                    PlannerCall {
+                        lane,
+                        model: if rescue {
+                            "planner-rescue".into()
+                        } else {
+                            "planner-a".into()
+                        },
+                        usage: Usage::default(),
+                        rescue,
+                    },
+                ))
+            },
+            move |_wo, strike| {
+                let proposed = format!("flappy-exec-{strike}");
+                rec.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(proposed.clone());
+                Ok(ExecutorCall {
+                    model: proposed,
+                    usage: Usage::default(),
+                    tool_names: vec!["search_replace".into()],
+                    strike,
+                })
+            },
+            move |_wo| {
+                let n = v.fetch_add(1, Ordering::SeqCst) + 1;
+                VerifyOutcome {
+                    passed: n >= 3,
+                    command: "true".into(),
+                    error: if n >= 3 {
+                        None
+                    } else {
+                        Some(format!("fail-{n}"))
+                    },
+                }
+            },
+        );
+
+        let proposed = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            proposed.len() >= 2,
+            "callback must have been asked more than once: {proposed:?}"
+        );
+        assert!(
+            proposed.iter().any(|m| m != "flappy-exec-1"),
+            "callback must have proposed different ids: {proposed:?}"
+        );
+        assert_eq!(
+            out.sticky_executor.as_deref(),
+            Some("flappy-exec-1"),
+            "sticky pin must keep the first executor, got {:?}",
+            out.sticky_executor
+        );
+        assert_eq!(out.sticky_planner.as_deref(), Some("planner-rescue"));
         assert!(out.verify_passed);
         assert!(out.rescue_used);
     }

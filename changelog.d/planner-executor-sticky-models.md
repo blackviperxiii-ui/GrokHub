@@ -1,0 +1,1 @@
+- Planner/Executor: pin planner and executor models for the whole coding task; only a rescue escalation may change the planner pin.
