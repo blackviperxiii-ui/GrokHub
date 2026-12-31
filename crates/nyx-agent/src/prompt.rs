@@ -992,6 +992,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use the tools in this turn's list or loaded via load_tool_schema. File tools take workspace paths, and a full path reaches any file on the PC. Use the real OS and paths named here, never guessed ones. Don't invent tools or search results.
+- When the user asks you to do something now (a card, file, install, or other tool-backed work), your first model step must be a tool call — not a promise.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress. After each step, merge todo_write: complete it with a short finding, set the next in_progress. Do not batch checkoffs at turn end. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
@@ -2199,6 +2200,7 @@ mod tests {
             pinned: false,
             user_edited: false,
             slot_key: None,
+            private_sensitive: false,
         };
         let soul_row = MemoryRow {
             id: "mem-soul".into(),

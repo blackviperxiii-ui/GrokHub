@@ -242,6 +242,11 @@ impl ThoughtMarks {
                 self.tool(id, "");
             }
             crate::LoopEvent::DraftDropped => self.draft_dropped(),
+            crate::LoopEvent::TextReplace { text, .. } => {
+                if let Some(run) = &mut self.run {
+                    run.text = text.clone();
+                }
+            }
             crate::LoopEvent::Meter { .. } => self.end_step(),
             _ => {}
         }
@@ -501,11 +506,12 @@ pub fn history_generation() -> u64 {
 
 /// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
 pub fn notify_history_changed() {
-    bump_history();
+    history_gen().fetch_add(1, Ordering::Relaxed);
 }
 
 fn bump_history() {
-    history_gen().fetch_add(1, Ordering::Relaxed);
+    notify_history_changed();
+    nyx_core::sync_signal::local_write();
 }
 
 fn tombstoned(id: &str) -> bool {
@@ -991,7 +997,8 @@ pub(crate) fn record_turn_with(
     // The turn's lines go out in one write and one sync: a sync per item cost
     // a 10-tool turn about two dozen fsyncs before Done.
     let now_ms = nyx_core::now_ms();
-    let mut values: Vec<Value> = with_thoughts(&id, items, thoughts)
+    let items = dedupe_assistant_progress(items);
+    let mut values: Vec<Value> = with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .chain([usage_json(usage, meter, Some(now_ms))])
@@ -1094,7 +1101,8 @@ pub(crate) fn append_turn_progress(
     }
     touch(&id, cwd, model)?;
     let now_ms = nyx_core::now_ms();
-    let mut values: Vec<Value> = with_thoughts(&id, items, thoughts)
+    let items = dedupe_assistant_progress(items);
+    let mut values: Vec<Value> = with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
         .collect();
@@ -1196,6 +1204,30 @@ pub(crate) fn with_typed_ask(id: &str, items: &[InputItem]) -> Vec<InputItem> {
         .cloned()
     {
         crate::route::cleanup::restore_typed(&mut out, &sent, &typed);
+    }
+    out
+}
+
+/// Drop a second assistant message whose trimmed text matches the previous
+/// assistant in the same batch, so a mid-run flush cannot save the same copy twice.
+fn dedupe_assistant_progress(items: &[InputItem]) -> Vec<InputItem> {
+    let mut out: Vec<InputItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if let InputItem::Message { role, content } = item {
+            if role == "assistant" {
+                let text = message_text(content);
+                if let Some(InputItem::Message {
+                    role: prev_role,
+                    content: prev,
+                }) = out.last()
+                {
+                    if prev_role == "assistant" && message_text(prev).trim() == text.trim() {
+                        out.pop();
+                    }
+                }
+            }
+        }
+        out.push(item.clone());
     }
     out
 }
@@ -1610,15 +1642,14 @@ pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
     with_session_lock(&id, || {
         let path = session_file(&id)?;
         if path.is_file() {
-            if update_header_in_place_locked(&path, |map| {
+            // Existing sessions: never fall through to an empty write_session —
+            // a header-update failure must propagate so history is preserved.
+            update_header_in_place_locked(&path, |map| {
                 map.insert("title".into(), json!(title));
                 map.insert("renamed".into(), json!(true));
                 map.insert("titleUpdatedMs".into(), json!(now_ms));
-            })
-            .is_ok()
-            {
-                return Ok(());
-            }
+            })?;
+            return Ok(());
         }
         let info = SessionInfo {
             id: id.clone(),
@@ -2167,6 +2198,7 @@ fn squash(text: &str) -> String {
 pub fn export_markdown(id: &str) -> Result<String, String> {
     let info = load_session(id)?;
     let mut out = format!("# {}\n", info.title);
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, .. }) if role == "system" => {}
@@ -2181,8 +2213,12 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
                     continue;
                 }
                 let text = if shown_role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
+                    nyx_core::scrub_visible_assistant_text_for(
+                        &text,
+                        nyx_core::user_requested_writing(&last_user_ask),
+                    )
                 } else {
+                    last_user_ask = text.clone();
                     text
                 };
                 if text.trim().is_empty() {
@@ -2514,6 +2550,7 @@ pub enum ShownRow {
 /// call and result where it ran.
 pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
     let mut rows = Vec::new();
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
@@ -2527,12 +2564,41 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                 if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
                     continue;
                 }
-                let text = if role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
-                } else {
-                    text
-                };
+                if role == "assistant" {
+                    let writing = nyx_core::user_requested_writing(&last_user_ask);
+                    let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
+                    let parts = nyx_core::scrub_leaked_assistant_for(&text, writing);
+                    if parts.leaked && parts.answer.trim().is_empty() {
+                        if !parts.thought.trim().is_empty() {
+                            rows.push(ShownRow::Thought(parts.thought.into()));
+                        }
+                        continue;
+                    }
+                    let scrubbed = if parts.leaked {
+                        parts.answer
+                    } else {
+                        nyx_core::scrub_visible_assistant_text_for(&text, writing)
+                    };
+                    let text = nyx_core::collapse_exact_repeat_with(&scrubbed, keep);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    if rows.last().is_some_and(|row| {
+                        matches!(
+                            row,
+                            ShownRow::Message {
+                                role: "assistant",
+                                text: prev
+                            } if prev.trim() == text.trim()
+                        )
+                    }) {
+                        continue;
+                    }
+                    rows.push(ShownRow::Message { role, text });
+                    continue;
+                }
                 if !text.trim().is_empty() {
+                    last_user_ask = text.clone();
                     rows.push(ShownRow::Message { role, text });
                 }
             }
@@ -2624,21 +2690,37 @@ fn update_header_in_place_locked(
     mutate: impl FnOnce(&mut serde_json::Map<String, Value>),
 ) -> Result<(), String> {
     let raw = fs::read(path).map_err(|err| err.to_string())?;
-    let Some(nl) = raw.iter().position(|&b| b == b'\n') else {
-        return Err("session header line is incomplete".into());
-    };
-    let head_str = std::str::from_utf8(&raw[..nl]).map_err(|err| err.to_string())?;
-    let mut head: Value = serde_json::from_str(head_str).map_err(|err| err.to_string())?;
-    let Some(map) = head.as_object_mut() else {
-        return Err("session header is not a JSON object".into());
-    };
-    if map.get("engine").and_then(Value::as_str) != Some(ENGINE) {
-        return Err("not a native session".into());
+    // Skip leading empty lines so this matches `split_kept_lines` / `read_session`.
+    let mut offset = 0usize;
+    loop {
+        if offset >= raw.len() {
+            return Err("session header line is incomplete".into());
+        }
+        let Some(rel_nl) = raw[offset..].iter().position(|&b| b == b'\n') else {
+            return Err("session header line is incomplete".into());
+        };
+        let line = &raw[offset..offset + rel_nl];
+        if line.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r') {
+            offset += rel_nl + 1;
+            continue;
+        }
+        let head_str = std::str::from_utf8(line).map_err(|err| err.to_string())?;
+        let mut head: Value = serde_json::from_str(head_str).map_err(|err| err.to_string())?;
+        let Some(map) = head.as_object_mut() else {
+            return Err("session header is not a JSON object".into());
+        };
+        if map.get("engine").and_then(Value::as_str) != Some(ENGINE) {
+            return Err("not a native session".into());
+        }
+        mutate(map);
+        let mut buf = Vec::new();
+        if offset > 0 {
+            buf.extend_from_slice(&raw[..offset]);
+        }
+        buf.extend(serde_json::to_vec(&head).map_err(|err| err.to_string())?);
+        buf.extend_from_slice(&raw[offset + rel_nl..]);
+        return nyx_core::work_file::write_private_atomic(path, &buf);
     }
-    mutate(map);
-    let mut buf = serde_json::to_vec(&head).map_err(|err| err.to_string())?;
-    buf.extend_from_slice(&raw[nl..]);
-    nyx_core::work_file::write_private_atomic(path, &buf)
 }
 
 fn note_title(id: &str, user_text: &str) -> Result<(), String> {
@@ -3980,6 +4062,52 @@ mod tests {
         assert!(
             !replay_text.contains("fix the dock"),
             "model context is compacted, not the full transcript: {replay_text}"
+        );
+    }
+
+    #[test]
+    fn shown_rows_keep_user_requested_repeats_on_reload() {
+        let (_dir, _guard) = isolated("display-keep-repeat");
+        let id = "native-display-keep-repeat";
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let doubled = format!("{unit}\n\n{unit}");
+        let usage = Usage::default();
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("please say it twice"), assistant(&doubled)],
+            &usage,
+            "",
+            "say it twice",
+        )
+        .unwrap();
+        let accidental = format!("{unit}\n\n{unit}");
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("what color would you pick"), assistant(&accidental)],
+            &usage,
+            "",
+            "color",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        let assistant: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant,
+            vec![doubled, unit.to_string()],
+            "requested double stays; accidental double folds: {assistant:?}"
         );
     }
 
@@ -6364,6 +6492,36 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn rename_with_leading_empty_line_preserves_history() {
+        let (_dir, _guard) = isolated("rename-leading-empty");
+        let id = "shell-rename-empty";
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("keep me"), assistant("ok")],
+            &Usage::default(),
+            "",
+            "keep me",
+        )
+        .unwrap();
+        let path = session_file(id).expect("path");
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\n{body}")).unwrap();
+        rename_session(id, "Renamed Title").unwrap();
+        let info = load_session(id).unwrap();
+        assert_eq!(info.title, "Renamed Title");
+        assert!(
+            shown_pairs(&info)
+                .iter()
+                .any(|(r, t)| r == "user" && t.starts_with("keep me")),
+            "history must survive header update: {:?}",
+            shown_pairs(&info)
+        );
+    }
+
     #[test]
     fn sync_midturn_export_never_duplicates_messages() {
         let (_dir, _guard) = isolated("midturn-export");
@@ -6473,6 +6631,129 @@ mod tests {
                 .filter(|m| m.payload.get("role").and_then(|v| v.as_str()) == Some("user"))
                 .count(),
             1
+        );
+    }
+
+    const LEAK_FIXTURE: &str =
+        include_str!("../../nyx-core/testdata/visible_reply/reported_tuneup_monologue.txt");
+
+    #[test]
+    fn legacy_leaked_session_reads_as_thought_without_rewriting() {
+        let (_dir, _guard) = isolated("legacy-leak-read");
+        let id = "legacy-leak-read";
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("Check this PC and suggest a tune-up."), assistant(LEAK_FIXTURE)],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        let path = session_file(id).expect("session path");
+        let before = std::fs::read_to_string(&path).expect("session file");
+        assert!(
+            before.contains("This turn's required elements"),
+            "fixture must stay on disk: {before}"
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let assistants: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for phrase in [
+            "This turn's required elements",
+            "Let me call report_findings",
+            "Sentence 1:",
+        ] {
+            assert!(
+                assistants.iter().all(|t| !t.contains(phrase)),
+                "leaked phrase still visible: {phrase} in {assistants:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. })
+                    if text.contains("This turn's required elements")
+                        || text.contains("Draft:")
+            )),
+            "leak should remapped to thought: {rows:?}"
+        );
+        let after = std::fs::read_to_string(&path).expect("session file after read");
+        assert_eq!(before, after, "read-time filter must not rewrite the file");
+    }
+
+    #[test]
+    fn new_filtered_turn_reloads_clean_and_preserves_message_ids() {
+        let (_dir, _guard) = isolated("filtered-reload");
+        let id = "filtered-reload";
+        let clean = "I checked disk and memory; numbers were unavailable.";
+        record_turn_with(
+            id,
+            "/work",
+            "grok-4.7",
+            &[
+                user("Check this PC and suggest a tune-up."),
+                assistant(clean),
+            ],
+            &[thought(0, 0, "Draft: Count: ~60 words. Let me call report_findings.")],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        // m-0 = user, m-1 = assistant — same index scheme the UI uses.
+        append_reaction(id, &react("👍", 1_700_000_000_001, Some(1)), false).unwrap();
+        let info = load_session(id).unwrap();
+        let shown = shown_rows(&info);
+        let assistants: Vec<_> = shown
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec![clean.to_string()]);
+        assert!(
+            shown.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. }) if text.contains("Draft:")
+            )),
+            "{shown:?}"
+        );
+        assert!(
+            active_reactions(&info).contains_key("m-1"),
+            "reaction must stay keyed to assistant message id: {:?}",
+            active_reactions(&info)
+        );
+        let info2 = load_session(id).unwrap();
+        assert!(
+            active_reactions(&info2).contains_key("m-1"),
+            "reload must preserve message ids for reactions"
+        );
+        assert_eq!(
+            shown_rows(&info2)
+                .iter()
+                .filter_map(|row| match row {
+                    ShownRow::Message {
+                        role: "assistant",
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![clean]
         );
     }
 }

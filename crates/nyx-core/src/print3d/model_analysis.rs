@@ -124,6 +124,18 @@ pub struct Overhangs {
     pub area_mm2: f64,
     /// The part of it that no short bridge holds up.
     pub unsupported_area_mm2: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<Orientation>,
+}
+
+/// A world-space direction to put face down, relative to the measured pose.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Orientation {
+    pub normal: Point,
+    /// Turn a further 90° around Z to fit a rectangular bed.
+    pub turn_on_bed: bool,
+    pub reduction_pct: f64,
 }
 
 /// Level faces in mid-air that a support can hold up.
@@ -483,7 +495,7 @@ fn in_the_open(mesh: &Mesh, tree: &Tree, hangs: &[bool]) -> Vec<f64> {
     };
     (0..mesh.faces.len())
         .map(|n| {
-            if !hangs[n] || mesh.body_count == 1 {
+            if !hangs[n] {
                 return 1.0;
             }
             let [a, b, c] = mesh.corners(n);
@@ -506,7 +518,7 @@ fn in_the_open(mesh: &Mesh, tree: &Tree, hangs: &[bool]) -> Vec<f64> {
 }
 
 /// Every overhang, its flat parts, and which of it bridges.
-fn overhangs(mesh: &Mesh, tree: &Tree, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
+fn overhangs(mesh: &Mesh, tree: Option<&Tree>, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
     let mut out = Overhangs::default();
     let mut flat = FlatUndersides::default();
     let mut bridges = Bridges::default();
@@ -514,7 +526,18 @@ fn overhangs(mesh: &Mesh, tree: &Tree, bed: f64) -> (Overhangs, FlatUndersides, 
     let mut hangs: Vec<bool> = (0..mesh.faces.len())
         .map(|n| mesh.lean(n) > OVERHANG_DEG + 0.5 && in_air(n))
         .collect();
-    let open = in_the_open(mesh, tree, &hangs);
+    if !hangs.contains(&true) {
+        return (out, flat, bridges);
+    }
+    // Only separate bodies can hold each other up. A single body never
+    // needs another ray tree for the alternate orientations.
+    let open = if mesh.body_count == 1 {
+        vec![1.0; hangs.len()]
+    } else if let Some(tree) = tree {
+        in_the_open(mesh, tree, &hangs)
+    } else {
+        in_the_open(mesh, &Tree::new(mesh), &hangs)
+    };
     for (hangs, open) in hangs.iter_mut().zip(&open) {
         *hangs &= *open > 0.0;
     }
@@ -1124,6 +1147,56 @@ fn layer1_joints(mesh: &Mesh, bed: f64, clearance: f64, mut joints: Joints) -> J
     joints
 }
 
+/// Compare the other five bed faces using the same bridge and overhang
+/// criteria as Auto-Tune. Reuse the welded mesh: the rotations are exact
+/// signed permutations, so undoing each one introduces no rounding drift.
+fn suggest_orientation(mut mesh: Mesh, size: Point, bed: Point, area: f64) -> Option<Orientation> {
+    let mut best = None;
+    let mut least = area;
+    for (axis, sign) in [(2, 1.0), (0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+        let mut turned = size;
+        turned.swap(axis, 2);
+        let fits = |size: Point| (0..3).all(|i| size[i] <= bed[i] + 1e-3);
+        // Turning around Z leaves the unsupported area unchanged.
+        let turn_on_bed = !fits(turned);
+        if turn_on_bed {
+            turned.swap(0, 1);
+            if !fits(turned) {
+                continue;
+            }
+        }
+        let rotate = |mesh: &mut Mesh, direction: f64| {
+            for p in mesh.points.iter_mut().chain(&mut mesh.normals) {
+                if axis == 2 {
+                    // Face the top down with a half turn around Y.
+                    p[0] = -p[0];
+                    p[2] = -p[2];
+                } else {
+                    (p[axis], p[2]) = (direction * p[2], -direction * p[axis]);
+                }
+            }
+        };
+        rotate(&mut mesh, sign);
+        let base = mesh.bounds().0[2];
+        let remaining = tidy(overhangs(&mesh, None, base).0.unsupported_area_mm2);
+        rotate(&mut mesh, -sign);
+        if remaining <= area * 0.6 && remaining < least {
+            let mut normal = [0.0; 3];
+            normal[axis] = sign;
+            best = Some(Orientation {
+                normal,
+                turn_on_bed,
+                reduction_pct: tidy(100.0 * (1.0 - remaining / area)),
+            });
+            least = remaining;
+            if remaining == 0.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
 fn measure_with(
     parts: &[Vec<Triangle>],
     filaments: usize,
@@ -1147,7 +1220,7 @@ fn measure_with(
     let (min, max) = mesh.bounds();
     let size = sub(max, min);
     let tree = Tree::new(&mesh);
-    let (mut hanging, mut flat, mut bridges) = overhangs(&mesh, &tree, min[2]);
+    let (mut hanging, mut flat, mut bridges) = overhangs(&mesh, Some(&tree), min[2]);
     for value in [
         &mut hanging.steepest_deg,
         &mut hanging.area_mm2,
@@ -1165,21 +1238,32 @@ fn measure_with(
         .sum();
     let fits_bed = bed.map(|bed| (0..3).all(|i| size[i] <= bed[i] + 1e-3));
     let fits_bed_rotated = bed.map(|bed| fits_bed_rotated(size, &mesh.points, bed));
+    let stance = stance(&mesh, min[2]);
+    let bodies = mesh.body_count;
+    let floating_bodies = mesh.floating_bodies(min[2]);
+    let mesh_issues = mesh.mesh_issues();
+    drop(tree);
+    if hanging.unsupported_area_mm2 > 100.0 && !joints.print_in_place && !joints.articulated {
+        if let Some(bed) = bed {
+            hanging.orientation =
+                suggest_orientation(mesh, size, bed, hanging.unsupported_area_mm2);
+        }
+    }
     Ok(ModelAnalysis {
         size_mm: size.map(tidy),
         fits_bed,
         fits_bed_rotated,
         triangles: count,
-        bodies: mesh.body_count,
-        floating_bodies: mesh.floating_bodies(min[2]),
+        bodies,
+        floating_bodies,
         filaments,
         overhangs: hanging,
         flat_undersides: flat,
         bridges,
-        stance: stance(&mesh, min[2]),
+        stance,
         thin,
         joints,
-        mesh_issues: mesh.mesh_issues(),
+        mesh_issues,
         sloped_top_area_mm2: tidy(sloped),
         per_plate: Vec::new(),
     })
@@ -1287,6 +1371,8 @@ impl ModelAnalysis {
             floating_bodies: self.floating_bodies + other.floating_bodies,
             filaments: self.filaments.max(other.filaments),
             overhangs: Overhangs {
+                // Independent plates cannot share one rotation.
+                orientation: None,
                 steepest_deg: self
                     .overhangs
                     .steepest_deg
@@ -1333,6 +1419,18 @@ impl ModelAnalysis {
             per_plate: Vec::new(),
         }
     }
+}
+
+/// Load and check a single placement once, before considering any rotation.
+pub(super) fn checked_placement(source: &AnalysisSource) -> Result<(Plate, Joints), String> {
+    let (mut plates, filaments) = load(source)?;
+    if plates.len() != 1 {
+        return Err("Select a single plate to orient.".into());
+    }
+    let parts = plates.remove(0);
+    let clearance = layer1_clearance_mm(DEFAULT_NOZZLE_MM, DEFAULT_BRIM_MM, DEFAULT_BRIM_GAP_MM);
+    let analysis = measure_with(&parts, filaments, None, clearance)?;
+    Ok((parts, analysis.joints))
 }
 
 /// Measure the models of one plate together. A project with several plates of

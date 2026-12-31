@@ -103,16 +103,131 @@ fn frontier() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<Strin
     FRONTIER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Specific trigger that caused an on-device turn to escalate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrikeTrigger {
+    RepeatLoop,
+    ToolErrors,
+    EditMisses,
+    CheckFailures,
+    Gaming,
+    Contended,
+    NoCapableLocal,
+}
+
+impl StrikeTrigger {
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::RepeatLoop => "stage4:repeat_loop",
+            Self::ToolErrors => "stage4:tool_errors",
+            Self::EditMisses => "stage4:edit_misses",
+            Self::CheckFailures => "stage4:check_failures",
+            Self::Gaming => "auto:gaming_online",
+            Self::Contended => "stage4:contended",
+            Self::NoCapableLocal => "stage4:no_capable_local",
+        }
+    }
+}
+
+/// Detail attached to a `Frontier::StruckOut` handoff for honest UI copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrikeDetail {
+    pub trigger: StrikeTrigger,
+    pub local_model: Option<String>,
+}
+
+impl StrikeDetail {
+    /// Plain-language tooltip reason naming the local model and actual trigger.
+    pub fn plain_why(&self) -> String {
+        let who = self
+            .local_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (self.trigger, who) {
+            (StrikeTrigger::RepeatLoop, Some(m)) => {
+                format!("Moved to cloud after {m} got stuck in a repeated blocked tool loop.")
+            }
+            (StrikeTrigger::RepeatLoop, None) => {
+                "Moved to cloud after the local model got stuck in a repeated blocked tool loop."
+                    .to_string()
+            }
+            (StrikeTrigger::ToolErrors, Some(m)) => {
+                format!("Moved to cloud after {m} hit repeated tool errors.")
+            }
+            (StrikeTrigger::ToolErrors, None) => {
+                "Moved to cloud after the local model hit repeated tool errors.".to_string()
+            }
+            (StrikeTrigger::EditMisses, Some(m)) => {
+                format!("Moved to cloud after {m} could not apply file edits cleanly.")
+            }
+            (StrikeTrigger::EditMisses, None) => {
+                "Moved to cloud after the local model could not apply file edits cleanly."
+                    .to_string()
+            }
+            (StrikeTrigger::CheckFailures, Some(m)) => {
+                format!("Moved to cloud after {m} hit the same failing check repeatedly.")
+            }
+            (StrikeTrigger::CheckFailures, None) => {
+                "Moved to cloud after the local model hit the same failing check repeatedly."
+                    .to_string()
+            }
+            (StrikeTrigger::Gaming, Some(m)) => {
+                format!("Moved to cloud because a game is running while {m} was selected.")
+            }
+            (StrikeTrigger::Gaming, None) => {
+                "Used the cloud because a game is running.".to_string()
+            }
+            (StrikeTrigger::Contended, Some(m)) => {
+                format!(
+                    "Moved to cloud because this computer is busy with a heavy workload while {m} was selected."
+                )
+            }
+            (StrikeTrigger::Contended, None) => {
+                "Moved to cloud because this computer is busy with a game or heavy workload."
+                    .to_string()
+            }
+            (StrikeTrigger::NoCapableLocal, Some(m)) => {
+                format!("Moved to cloud because no stronger local coding model than {m} is installed.")
+            }
+            (StrikeTrigger::NoCapableLocal, None) => {
+                "Moved to cloud because no capable local coding model is installed.".to_string()
+            }
+        }
+    }
+}
+
+static STRIKE_DETAIL: std::sync::Mutex<std::collections::BTreeMap<String, StrikeDetail>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn strike_details() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, StrikeDetail>>
+{
+    STRIKE_DETAIL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Retry on Frontier: `session`'s next turn, and only that one, goes to a
 /// frontier model.
 pub fn retry_on_frontier(session: &str) {
     frontier().insert(session.to_string(), Pinned::NextTurn);
+    strike_details().remove(session);
 }
 
-/// Finish `session`'s running turn on a frontier model (released by
-/// [`TurnScope`]).
-pub(crate) fn strike_out(session: &str) {
+/// Finish `session`'s running turn on a frontier model while keeping the
+/// actual escalation trigger and local model name for UI copy and telemetry.
+pub(crate) fn strike_out_with(session: &str, trigger: StrikeTrigger, local_model: Option<String>) {
     frontier().insert(session.to_string(), Pinned::ThisTurn(Frontier::StruckOut));
+    strike_details().insert(
+        session.to_string(),
+        StrikeDetail {
+            trigger,
+            local_model,
+        },
+    );
+}
+
+/// The trigger and local model behind `session`'s active strike-out escalation.
+pub fn strike_detail(session: &str) -> Option<StrikeDetail> {
+    strike_details().get(session).cloned()
 }
 
 /// Why `session`'s running turn is on a frontier model, if it was sent there.
@@ -127,6 +242,7 @@ pub fn frontier_turn(session: &str) -> Option<Frontier> {
 /// turn was moved to.
 pub(super) fn forget(session: &str) {
     frontier().remove(session);
+    strike_details().remove(session);
     set_held(session, None);
 }
 
@@ -135,6 +251,7 @@ fn begin_frontier(session: &str) {
     if pins.remove(session) == Some(Pinned::NextTurn) {
         pins.insert(session.to_string(), Pinned::ThisTurn(Frontier::Retry));
     }
+    strike_details().remove(session);
 }
 
 fn end_frontier(session: &str) {
@@ -142,6 +259,7 @@ fn end_frontier(session: &str) {
     if matches!(pins.get(session), Some(Pinned::ThisTurn(_))) {
         pins.remove(session);
     }
+    strike_details().remove(session);
 }
 
 /// One top-level turn: the router steers to the step-4 model only inside it,
@@ -209,7 +327,7 @@ fn registry() -> std::sync::Arc<Registry> {
 
 /// `Local only`, a preferred local model or Offline only keeps this session
 /// on the device.
-pub(super) fn local_only(config_dir: &std::path::Path, conversation_id: &str) -> bool {
+pub(crate) fn local_only(config_dir: &std::path::Path, conversation_id: &str) -> bool {
     crate::code_panel::session_local_only(conversation_id)
         || crate::code_panel::app_wide_local_only(config_dir)
         || super::local_sidecar::preferred_set(config_dir)
@@ -222,6 +340,18 @@ pub(super) fn local_only(config_dir: &std::path::Path, conversation_id: &str) ->
 pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
     let dir = crate::perm::config_dir();
     pick_stronger(&registry(), current, local_only(&dir, conversation_id))
+}
+
+/// Step 4 for this session, also respecting explicit stay-local asks in `history`.
+pub fn stronger_route_for_history(
+    conversation_id: &str,
+    current: &str,
+    history: &[crate::InputItem],
+) -> Option<String> {
+    let dir = crate::perm::config_dir();
+    let local = local_only(&dir, conversation_id)
+        || super::action_escalate::stay_local_from_history(history);
+    pick_stronger(&registry(), current, local)
 }
 
 #[cfg(test)]

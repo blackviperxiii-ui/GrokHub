@@ -149,13 +149,13 @@ mod net_watch;
 #[cfg(desktop)]
 mod night;
 mod nudges;
-#[cfg(desktop)]
-mod situational;
 pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
 mod route_mode;
+#[cfg(desktop)]
+mod situational;
 pub use nyx_agent::xai_keychain as oauth;
 pub mod cfs_tray;
 pub mod chatgpt_sign_in;
@@ -265,7 +265,7 @@ use std::time::Duration;
 use nyx_agent::{AuthKind, ServiceTier, XaiClient};
 use nyx_core::review_pass::SuggestedTile;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use settings::ShellSettings;
 #[cfg(desktop)]
@@ -367,11 +367,47 @@ pub struct SettingsView {
     pub prefix_cache_warning: Option<String>,
 }
 
+/// Identity for one chat event. Older pages ignore unknown fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ChatEvent<'a> {
+pub(crate) struct ChatEvent<'a> {
     conversation_id: &'a str,
     event: &'a agent::UiEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<EventMeta>,
+}
+
+impl<'a> ChatEvent<'a> {
+    pub(crate) fn new(conversation_id: &'a str, event: &'a agent::UiEvent) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: None,
+        }
+    }
+
+    fn with_meta(conversation_id: &'a str, event: &'a agent::UiEvent, meta: EventMeta) -> Self {
+        Self {
+            conversation_id,
+            event,
+            meta: Some(meta),
+        }
+    }
 }
 
 fn view(settings: &ShellSettings) -> SettingsView {
@@ -1579,27 +1615,24 @@ pub(crate) async fn chat_turn(
         if let Some(reply) =
             maybe_handle_bench_turn_to_disk(&state.config_dir, &conversation_id, &text, &bench_cwd)?
         {
-            let text_ev = agent::UiEvent::Text { text: reply };
+            let text_ev = agent::UiEvent::Text {
+                text: reply.clone(),
+            };
             inbox::note(&conversation_id, &text_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &text_ev,
-                },
+                ChatEvent::new(&conversation_id, &text_ev),
             );
             let stop = "end_turn".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: Some(vec![reply]),
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1647,23 +1680,18 @@ pub(crate) async fn chat_turn(
             inbox::note(&conversation_id, &confirm_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &confirm_ev,
-                },
+                ChatEvent::new(&conversation_id, &confirm_ev),
             );
             let stop = "needs_confirm".to_string();
             let done_ev = agent::UiEvent::Done {
                 stop: stop.clone(),
                 worked: false,
+                reply: None,
             };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
-                ChatEvent {
-                    conversation_id: &conversation_id,
-                    event: &done_ev,
-                },
+                ChatEvent::new(&conversation_id, &done_ev),
             );
             return Ok(stop);
         }
@@ -1752,6 +1780,8 @@ pub(crate) async fn chat_turn(
             })
         });
         let board_dir = config_dir.clone();
+        let run_id = format!("{id}-{started}");
+        let seq = std::sync::atomic::AtomicU64::new(0);
         let stop = session.prompt_with_print_lab(
             &text,
             typed,
@@ -1783,12 +1813,18 @@ pub(crate) async fn chat_turn(
                     agent::UiEvent::Todos { plan, .. } if plan.origin.hide_from_chat()
                 );
                 if forward {
+                    let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _ = app.emit(
                         CHAT_EVENT,
-                        ChatEvent {
-                            conversation_id: &id,
-                            event: &event,
-                        },
+                        ChatEvent::with_meta(
+                            &id,
+                            &event,
+                            EventMeta {
+                                run_id: Some(run_id.clone()),
+                                seq: Some(n),
+                                ..EventMeta::default()
+                            },
+                        ),
                     );
                 }
             }),
@@ -2847,6 +2883,13 @@ fn chip_row(
         chips::CODE => Vec::new(),
         _ => game_extra,
     };
+    // Only the desktop composer's row has habit chips, and each runs a skill
+    // that is still installed and on.
+    let skills = if surface == chips::COMPOSER && !remote {
+        nyx_agent::harness::weekly_review::cabin_skills(&dir.join("skills"))
+    } else {
+        Vec::new()
+    };
     chips::row(
         dir,
         &state.chip_rows,
@@ -2871,6 +2914,7 @@ fn chip_row(
             quiet_hours: quiet,
             now_ms: local.now_ms,
             extra: &extra,
+            skills: &skills,
             lane: settings.behavior.lane,
             remote,
         },
@@ -4992,7 +5036,6 @@ async fn set_automations_service(on: bool) -> Result<bool, String> {
 
 #[cfg(desktop)]
 fn show_main(app: &AppHandle) {
-    os_extras::clear_unread(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -5550,10 +5593,13 @@ pub fn run() {
                 });
             }
             #[cfg(desktop)]
-            hub_join::start(
-                app.state::<ShellState>().config_dir.clone(),
-                Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
-            );
+            {
+                hub_join::bind_app(app.handle().clone());
+                hub_join::start(
+                    app.state::<ShellState>().config_dir.clone(),
+                    Arc::clone(&app.state::<Arc<hub_share::HubShare>>()),
+                );
+            }
             let web = Arc::new(remote::WebAccess::default());
             app.manage(Arc::clone(&web));
             #[cfg(desktop)]
@@ -5739,9 +5785,6 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let WindowEvent::Focused(focused) = event {
-                if *focused {
-                    os_extras::clear_unread(window.app_handle());
-                }
                 if window.label() == "main" {
                     let state = window.state::<ShellState>();
                     let on = pc_helpers::read(&state.config_dir).focus_help;
@@ -6282,6 +6325,10 @@ pub fn run() {
             commands::fleet::get_devices,
             commands::fleet::forget_device,
             commands::fleet::forget_all_devices,
+            commands::sync_categories::get_sync_categories,
+            commands::sync_categories::set_sync_category,
+            #[cfg(desktop)]
+            commands::sync_categories::claim_routine_ownership,
             #[cfg(desktop)]
             commands::fleet::get_share,
             #[cfg(desktop)]
@@ -6328,12 +6375,18 @@ pub fn run() {
             fleet_service::unpair_fleet_peer,
             #[cfg(desktop)]
             fleet_service::sync_fleet_peer,
+            fleet_service::ensure_chat_attachment,
+            fleet_service::list_chat_deferred_attachments,
             #[cfg(desktop)]
             fleet_service::unpair_share_peer,
             #[cfg(desktop)]
             fleet_service::get_fleet_service,
             #[cfg(desktop)]
             fleet_service::set_fleet_service,
+            #[cfg(desktop)]
+            fleet_service::get_sync_personal_locations,
+            #[cfg(desktop)]
+            fleet_service::set_sync_personal_locations,
             #[cfg(desktop)]
             fleet_remote::get_remote_fleet_status,
             #[cfg(desktop)]
@@ -6385,6 +6438,8 @@ pub fn run() {
             os_extras::set_print_critical_alerts,
             #[cfg(desktop)]
             os_extras::set_alert_chime,
+            #[cfg(desktop)]
+            os_extras::set_tray_unread,
             commands::personalities::nyx_look,
             commands::personalities::nyx_tiles,
             #[cfg(desktop)]
@@ -6667,6 +6722,9 @@ pub fn run() {
             print_lab::trash::print_lab_purge_model,
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
+            print_lab::plate::print_lab_orientation_preview,
+            print_lab::plate::print_lab_orientation_apply,
+            print_lab::plate::print_lab_orientation_cancel,
             print_lab::plate::print_lab_plate_install_slicer,
             slicer_engines::slicer_engines_list,
             slicer_engines::slicer_engines_redetect,

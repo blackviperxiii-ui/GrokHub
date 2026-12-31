@@ -552,6 +552,7 @@ impl NativeEngine {
         if !self.reopen_tasks && (hub.is_halted() || self.cancel.is_cancelled()) {
             emit(AcpEvent::Done {
                 stop_reason: "halted".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -585,6 +586,7 @@ impl NativeEngine {
             emit(AcpEvent::Text(nyx_core::adult_guard::HELD_NOTICE.into()));
             emit(AcpEvent::Done {
                 stop_reason: "end_turn".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -806,7 +808,7 @@ impl NativeEngine {
                 emit(acp);
             }
         });
-        emit(AcpEvent::Done { stop_reason: stop });
+        emit(AcpEvent::Done { stop_reason: stop, reply: None });
         Ok(())
     }
 }
@@ -947,7 +949,7 @@ impl NativeEngine {
             0,
             self.context_length,
         ));
-        emit(AcpEvent::Done { stop_reason: stop });
+        emit(AcpEvent::Done { stop_reason: stop, reply: None });
         Ok(())
     }
 
@@ -1108,6 +1110,7 @@ impl NativeEngine {
         ));
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         true
     }
@@ -1174,6 +1177,7 @@ impl NativeEngine {
                 emit(AcpEvent::Usage(usage));
                 emit(AcpEvent::Done {
                     stop_reason: "end_turn".into(),
+                    reply: None,
                 });
             }
             Err(crate::compact::CompactError::Cancelled) => {
@@ -1185,6 +1189,7 @@ impl NativeEngine {
                 });
                 emit(AcpEvent::Done {
                     stop_reason: "cancelled".into(),
+                    reply: None,
                 });
             }
             Err(crate::compact::CompactError::Failed(message)) => {
@@ -1196,6 +1201,7 @@ impl NativeEngine {
                 });
                 emit(AcpEvent::Done {
                     stop_reason: "end_turn".into(),
+                    reply: None,
                 });
             }
         }
@@ -1216,6 +1222,7 @@ impl NativeEngine {
         crate::memory::queue_memory_status(status);
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         Ok(())
     }
@@ -1227,6 +1234,7 @@ impl NativeEngine {
             crate::memory::queue_memory_status(crate::scratch::NO_WRITES.to_string());
             emit(AcpEvent::Done {
                 stop_reason: "end_turn".into(),
+                reply: None,
             });
             return Ok(());
         }
@@ -1262,6 +1270,7 @@ impl NativeEngine {
         crate::memory::queue_memory_status(status);
         emit(AcpEvent::Done {
             stop_reason: "end_turn".into(),
+            reply: None,
         });
         Ok(())
     }
@@ -1271,6 +1280,7 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
         LoopEvent::DraftDropped => AcpEvent::DraftDropped,
+        LoopEvent::TextReplace { step_id, text } => AcpEvent::TextReplace { step_id, text },
         LoopEvent::Interrupted { resuming } => AcpEvent::Interrupted { resuming },
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
@@ -1684,7 +1694,8 @@ mod tests {
         assert_eq!(
             last,
             Some(AcpEvent::Done {
-                stop_reason: "max_tokens".into()
+                stop_reason: "max_tokens".into(),
+                reply: None,
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1753,7 +1764,7 @@ mod tests {
         )));
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason } if stop_reason == "end_turn")));
+            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason, .. } if stop_reason == "end_turn")));
         assert!(!events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Permission(_))));
@@ -2405,7 +2416,7 @@ mod tests {
             .any(|ev| matches!(ev, AcpEvent::Text(text) if text.contains("hidden summary"))));
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason } if stop_reason == "end_turn")));
+            .any(|ev| matches!(ev, AcpEvent::Done { stop_reason, .. } if stop_reason == "end_turn")));
         let loaded = crate::session::load_session("native-manual").unwrap();
         let input = loaded.input();
         assert!(input

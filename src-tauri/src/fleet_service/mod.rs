@@ -2,12 +2,13 @@
 //! (`nyx-agent --fleet-service`), plus Fleet link & unpair IPC commands.
 //!
 //! - Cross-platform user login service: systemd user unit on Linux, LaunchAgent
-//!   on macOS, and a limited-rights logon task on Windows.
+//!   on macOS, and a per-user `HKCU\...\Run` entry on Windows (no elevation).
 //! - Coordinates with an open GUI shell via `fleet-lease.json` so the headless
 //!   runner yields port 18766 while the window or tray app is running and
 //!   resumes automatically when the app closes or after reboot.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +31,16 @@ pub const UNIT: &str = "nyx-fleet.service";
 /// The launchd agent label (and `.plist` stem).
 pub const LABEL: &str = "dev.nyxagent.shell.fleet";
 
-/// The Windows Task Scheduler task name.
+/// The Windows Run-key / legacy Task Scheduler name.
 pub fn task() -> &'static str {
     nyx_core::brand::filled("{product} fleet")
 }
+
+/// Per-user startup key (no Administrator rights required).
+pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Past the 90 seconds systemd gives a service to stop.
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// View returned to Settings / Devices for the optional background service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,22 +109,35 @@ fn xml_escaped(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub fn schtasks_create(exe: &Path) -> Vec<String> {
+/// Registry Run value for `exe --fleet-service`, quoted so paths with spaces work.
+pub fn run_value(exe: &Path) -> String {
+    format!("\"{}\" {FLEET_SERVICE_ARG}", exe.to_string_lossy())
+}
+
+/// `reg add` argv that registers the per-user Run entry for `exe`.
+pub fn reg_add_args(exe: &Path) -> Vec<String> {
     [
-        "/Create",
-        "/TN",
+        "add",
+        RUN_KEY,
+        "/v",
         task(),
-        "/TR",
-        &format!("\"{}\" {FLEET_SERVICE_ARG}", exe.to_string_lossy()),
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "LIMITED",
-        "/F",
+        "/t",
+        "REG_SZ",
+        "/d",
+        &run_value(exe),
+        "/f",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
+}
+
+/// `reg delete` argv that removes the per-user Run entry.
+pub fn reg_delete_args() -> Vec<String> {
+    ["delete", RUN_KEY, "/v", task(), "/f"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 pub fn service_file(home: &Path) -> Option<PathBuf> {
@@ -145,7 +165,7 @@ pub fn installed() -> Result<bool, String> {
     let home = nyx_core::paths::user_home().ok_or("Couldn't find your home folder.")?;
     match service_file(&home) {
         Some(file) => Ok(file.is_file()),
-        None => Ok(run("schtasks", &["/Query", "/TN", task()]).is_ok()),
+        None => Ok(windows_run_registered() || windows_legacy_task_registered()),
     }
 }
 
@@ -179,14 +199,9 @@ pub fn install() -> Result<String, String> {
             ))
         }
         None => {
-            let args = schtasks_create(&exe);
-            run(
-                "schtasks",
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            )?;
-            run("schtasks", &["/Run", "/TN", task()])?;
+            install_windows_run(&exe)?;
             Ok(format!(
-                "Fleet links now stay connected when the app is quit (task \"{}\").\n",
+                "Fleet links now stay connected when the app is quit (startup \"{}\").\n",
                 task()
             ))
         }
@@ -212,20 +227,102 @@ pub fn remove() -> Result<String, String> {
             }
         }
         None => {
-            let _ = run("schtasks", &["/End", "/TN", task()]);
-            let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+            remove_windows_run();
         }
     }
     Ok("Fleet links run while the app is open or in the tray.\n".into())
 }
 
+fn windows_run_registered() -> bool {
+    run("reg", &["query", RUN_KEY, "/v", task()]).is_ok()
+}
+
+fn windows_legacy_task_registered() -> bool {
+    run("schtasks", &["/Query", "/TN", task()]).is_ok()
+}
+
+fn install_windows_run(exe: &Path) -> Result<(), String> {
+    let args = reg_add_args(exe);
+    run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // Drop any elevated-era Task Scheduler entry so login doesn't start twice.
+    let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+    stop_headless_instances();
+    spawn_detached_headless(exe)?;
+    Ok(())
+}
+
+fn remove_windows_run() {
+    let args = reg_delete_args();
+    let _ = run("reg", &args.iter().map(String::as_str).collect::<Vec<_>>());
+    stop_headless_instances();
+    let _ = run("schtasks", &["/End", "/TN", task()]);
+    let _ = run("schtasks", &["/Delete", "/TN", task(), "/F"]);
+}
+
+/// Start `exe --fleet-service` now (hidden / detached) so the toggle works
+/// without waiting for the next login.
+fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let mut cmd = nyx_core::proc_util::command(exe);
+        cmd.arg(FLEET_SERVICE_ARG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't start the Fleet background service: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, Stdio::null());
+        Err("Background login service isn't available on this OS.".into())
+    }
+}
+
+/// Stop running `--fleet-service` processes only — never the GUI shell.
+fn stop_headless_instances() {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.Name -eq 'nyx-agent.exe' -and $_.CommandLine -like '*{arg}*' }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            arg = FLEET_SERVICE_ARG
+        );
+        let _ = run(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ],
+        );
+    }
+}
+
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = nyx_core::proc_util::command(program);
     cmd.args(args);
-    nyx_core::proc_util::hide_windows_console(&mut cmd);
-    nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(10), 64 * 1024)
-        .map(|_| ())
-        .ok_or_else(|| format!("{program} {} failed.", args.join(" ")))
+    let out = nyx_core::proc_util::output_whole(&mut cmd, SERVICE_TIMEOUT, 1024 * 1024)
+        .map_err(|e| format!("Couldn't run {program}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let why = stderr.trim();
+        let why = if why.is_empty() { stdout.trim() } else { why };
+        let why = if why.is_empty() { "failed." } else { why };
+        Err(format!("{program} {}: {why}", args.join(" ")))
+    }
 }
 
 static SHELL_LEASE_STOP: AtomicBool = AtomicBool::new(false);
@@ -381,6 +478,31 @@ pub(crate) async fn sync_fleet_peer(
 }
 
 #[tauri::command]
+pub(crate) async fn ensure_chat_attachment(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    name: String,
+) -> Result<nyx_core::mesh_chat::BlobFetchStatus, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::ensure_chat_attachment(&dir, &conversation_id, &name)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn list_chat_deferred_attachments(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_core::mesh_chat::DeferredAttachment>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(hub_join::list_chat_deferred_attachments(
+            &dir,
+            &conversation_id,
+        ))
+    })
+    .await?
+}
+
+#[tauri::command]
 pub(crate) async fn unpair_share_peer(
     share: State<'_, Arc<hub_share::HubShare>>,
     peer_id: String,
@@ -403,6 +525,40 @@ pub(crate) async fn get_fleet_service(
         close_to_tray,
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_sync_personal_locations(
+    state: State<'_, ShellState>,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        Ok(nyx_core::app_json::bool_or(
+            &dir,
+            nyx_core::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+            false,
+        ))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_sync_personal_locations(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_core::app_json::patch(
+            &dir,
+            &[(
+                nyx_core::app_json::SYNC_PERSONAL_LOCATIONS_KEY,
+                serde_json::Value::Bool(on),
+            )],
+        )?;
+        Ok(on)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -448,22 +604,45 @@ mod tests {
     }
 
     #[test]
-    fn windows_task_runs_fleet_service_with_limited_rights() {
-        let args = schtasks_create(Path::new(r"C:\Program Files\Nyx\nyx-agent.exe"));
+    fn windows_run_value_quotes_paths_with_spaces() {
+        let exe = Path::new(r"C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe");
+        assert_eq!(
+            run_value(exe),
+            r#""C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe" --fleet-service"#
+        );
+        let args = reg_add_args(exe);
         assert_eq!(
             args,
             [
-                "/Create",
-                "/TN",
+                "add",
+                RUN_KEY,
+                "/v",
                 format!("{} fleet", nyx_core::brand::product_name()).as_str(),
-                "/TR",
-                r#""C:\Program Files\Nyx\nyx-agent.exe" --fleet-service"#,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r#""C:\Users\example\AppData\Local\Nyx Agent\nyx-agent.exe" --fleet-service"#,
+                "/f",
             ]
         );
+        assert_eq!(
+            reg_delete_args(),
+            [
+                "delete",
+                RUN_KEY,
+                "/v",
+                format!("{} fleet", nyx_core::brand::product_name()).as_str(),
+                "/f",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_run_key_is_per_user_hkcu() {
+        assert_eq!(
+            RUN_KEY,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert!(task().ends_with(" fleet"));
     }
 }

@@ -56,8 +56,17 @@ fn edit(
     config: &Path,
     edits: BTreeMap<SettingKey, Option<SettingValue>>,
 ) -> Result<SessionReply, String> {
-    let (warnings, state) =
-        session::with(config, |session, registry| session.edit(registry, edits))?;
+    let (warnings, state) = session::with(config, |session, registry| {
+        if edits.len() == 1 {
+            if let Some((&key, value)) = edits.first_key_value() {
+                if session.is_pinned(key) {
+                    session.pin(config, registry, key, value.clone())?;
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        session.edit(registry, edits)
+    })?;
     Ok(SessionReply {
         warnings,
         ..reply(state)
@@ -93,12 +102,23 @@ pub(crate) async fn print_lab_session_sync(
 /// Settings the person changed. `null` lets go of one.
 #[tauri::command]
 pub(crate) async fn print_lab_session_edit(
+    pin: Option<SettingKey>,
     state: State<'_, ShellState>,
     edits: BTreeMap<SettingKey, Option<SettingValue>>,
 ) -> Result<SessionReply, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || edit(&dir, edits)).await?
+    off_main(move || {
+        if let Some(key) = pin {
+            let value = edits.get(&key).ok_or("Missing pin value.")?.clone();
+            return session::with(&dir, |session, registry| {
+                session.pin(&dir, registry, key, value)
+            })
+            .map(|(_, state)| reply(state));
+        }
+        edit(&dir, edits)
+    })
+    .await?
 }
 
 /// Auto-Tune: the AI's whole profile for one goal.

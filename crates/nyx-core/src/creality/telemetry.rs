@@ -15,6 +15,29 @@ pub(super) fn num(v: &Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
+/// Parse a percentage wire value (number or string with optional trailing `%`),
+/// rejecting booleans, NaN, and out-of-range values.
+fn pct_num(v: &Value, max: f64) -> Option<f64> {
+    let raw = if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        let trimmed = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+        trimmed.parse::<f64>().ok()?
+    } else {
+        v.as_f64()?
+    };
+    (raw.is_finite() && (0.0..=max).contains(&raw)).then_some(raw)
+}
+
+/// Parse a 0–100% fan percentage (number or text), rounding to nearest integer.
+pub(super) fn pct_u8(v: &Value) -> Option<u8> {
+    pct_num(v, 100.0).map(|n| n.round() as u8)
+}
+
+/// Parse a 0–999% speed/flow multiplier (number or text), rounding to nearest integer.
+pub(super) fn pct_u16(v: &Value) -> Option<u16> {
+    pct_num(v, 999.0).map(|n| n.round() as u16)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
@@ -71,6 +94,46 @@ pub struct Limits {
     pub chamber: Option<f32>,
 }
 
+/// Readback speeds (0–100%) for each reported fan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Fans {
+    pub part: Option<u8>,
+    pub aux: Option<u8>,
+    pub case: Option<u8>,
+}
+
+impl Fans {
+    pub fn get(self, fan: super::Fan) -> Option<u8> {
+        match fan {
+            super::Fan::Part => self.part,
+            super::Fan::Aux => self.aux,
+            super::Fan::Case => self.case,
+        }
+    }
+}
+
+/// Per-adapter control capabilities derived from reported telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ControlCapabilities {
+    /// True when fan speed accepts 0–100% PWM; false means on/off toggle only.
+    pub fan_percent: bool,
+    pub part_fan: bool,
+    pub aux_fan: bool,
+    pub case_fan: bool,
+    pub speed: bool,
+    pub flow: bool,
+}
+
+impl ControlCapabilities {
+    pub fn has_fan(self, fan: super::Fan) -> bool {
+        match fan {
+            super::Fan::Part => self.part_fan,
+            super::Fan::Aux => self.aux_fan,
+            super::Fan::Case => self.case_fan,
+        }
+    }
+}
+
 /// Read-only object tracking reported by Moonraker's `exclude_object`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExcludeObject {
@@ -105,6 +168,10 @@ pub struct Telemetry {
     pub chamber: Option<Temp>,
     pub limits: Limits,
     pub light: Option<bool>,
+    pub fans: Fans,
+    pub speed_pct: Option<u16>,
+    pub flow_pct: Option<u16>,
+    pub capabilities: ControlCapabilities,
     /// The fault or message the printer shows.
     pub message: Option<String>,
     /// Where the printer keeps the job's preview picture.
@@ -131,6 +198,10 @@ impl Telemetry {
             chamber: None,
             limits: Limits::default(),
             light: None,
+            fans: Fans::default(),
+            speed_pct: None,
+            flow_pct: None,
+            capabilities: ControlCapabilities::default(),
             message: None,
             thumbnail: None,
             nozzle_material_status: None,
@@ -147,6 +218,17 @@ impl Telemetry {
         self.nozzle = self.nozzle.or(mr.nozzle);
         self.bed = self.bed.or(mr.bed);
         self.chamber = self.chamber.or(mr.chamber);
+        self.fans.part = self.fans.part.or(mr.fans.part);
+        self.fans.aux = self.fans.aux.or(mr.fans.aux);
+        self.fans.case = self.fans.case.or(mr.fans.case);
+        self.speed_pct = self.speed_pct.or(mr.speed_pct);
+        self.flow_pct = self.flow_pct.or(mr.flow_pct);
+        self.capabilities.fan_percent |= mr.capabilities.fan_percent;
+        self.capabilities.part_fan |= mr.capabilities.part_fan;
+        self.capabilities.aux_fan |= mr.capabilities.aux_fan;
+        self.capabilities.case_fan |= mr.capabilities.case_fan;
+        self.capabilities.speed |= mr.capabilities.speed;
+        self.capabilities.flow |= mr.capabilities.flow;
         self.file = self.file.take().or(mr.file);
         self.progress_pct = self.progress_pct.or(mr.progress_pct);
         self.layer = self.layer.or(mr.layer);

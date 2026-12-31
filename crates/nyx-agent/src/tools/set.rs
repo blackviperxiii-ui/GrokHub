@@ -63,6 +63,25 @@ pub fn is_code_only_tool(name: &str) -> bool {
     CODE_ONLY_TOOLS.contains(&name.trim())
 }
 
+/// `board_cards` is Code-only, except unbound Chat with a saved Notion board
+/// (one clear board, or several that need one question).
+pub fn board_cards_allowed_in_chat(workspace: &std::path::Path) -> bool {
+    super::board_cards::configured_board(workspace).is_some()
+        || super::board_cards::board_choice_prompt(workspace).is_some()
+}
+
+/// Refuse a Code-only tool in Chat, unless [`board_cards_allowed_in_chat`].
+pub fn chat_code_tool_blocked(name: &str, workspace: &std::path::Path) -> bool {
+    let name = name.trim();
+    if !is_code_only_tool(name) {
+        return false;
+    }
+    if name == super::board_cards::NAME && board_cards_allowed_in_chat(workspace) {
+        return false;
+    }
+    true
+}
+
 /// True when `name` is a read-only project navigation tool allowed in
 /// project-bound Chat (including read-only sessions).
 pub fn is_project_nav_tool(name: &str) -> bool {

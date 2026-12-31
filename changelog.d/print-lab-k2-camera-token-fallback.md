@@ -1,0 +1,1 @@
+- Print Lab: add tolerant Creality K2 chamber camera token fallback (read-only `:9999` `getToken` lookup with in-memory session cache and bounded single retry on HTTP 400 / `"token error"`).

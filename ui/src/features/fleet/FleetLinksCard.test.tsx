@@ -17,12 +17,16 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
 }));
 
 vi.mock("../../api", () => api);
 
 import {
   BACKGROUND_SERVICE_LABEL,
+  SYNC_PERSONAL_LOCATIONS_LABEL,
   FleetLinksCard,
   LINK_STATUS_LABELS,
   RECOVERY_PHASE_LABELS,
@@ -35,6 +39,9 @@ describe("FleetLinksCard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
+    api.onSyncApplied.mockResolvedValue(() => {});
     api.getSyncRecoveryStatus.mockResolvedValue(HEALTHY_RECOVERY);
   });
 
@@ -143,6 +150,7 @@ describe("FleetLinksCard", () => {
     });
     expect(api.getFleetLinks).not.toHaveBeenCalled();
     expect(api.getFleetService).not.toHaveBeenCalled();
+    expect(api.getSyncPersonalLocations).not.toHaveBeenCalled();
 
     view.rerender(<FleetLinksCard shown />);
     await act(async () => {
@@ -150,6 +158,7 @@ describe("FleetLinksCard", () => {
     });
     expect(api.getFleetLinks).toHaveBeenCalledTimes(1);
     expect(api.getFleetService).toHaveBeenCalledTimes(1);
+    expect(api.getSyncPersonalLocations).toHaveBeenCalledTimes(1);
     view.unmount();
   });
 
@@ -293,6 +302,19 @@ describe("FleetLinksCard", () => {
     expect(screen.getByText("Peer 44")).toBeInTheDocument();
   });
 
+  it("toggles saved personal location sync with Yes and No", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    render(<FleetLinksCard />);
+    const toggle = await screen.findByRole("switch", { name: SYNC_PERSONAL_LOCATIONS_LABEL });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(toggle);
+    expect(api.setSyncPersonalLocations).toHaveBeenCalledWith(true);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(toggle);
+    expect(api.setSyncPersonalLocations).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("hides recovery notice when healthy", async () => {
     api.getFleetLinks.mockResolvedValue([
       {
@@ -368,4 +390,5 @@ describe("FleetLinksCard", () => {
     expect(banner).toHaveTextContent(RECOVERY_PHASE_LABELS.pausedError);
     expect(banner).toHaveTextContent("session_search.sqlite.corrupt.1700000000001");
   });
+
 });

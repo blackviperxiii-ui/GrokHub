@@ -2,10 +2,10 @@
 //!
 //! Harness steering (`<cabin-note>`, `<background-notice>`), compaction
 //! artifacts (`<harness_ledger>`, `<standing_rules>`, conversation summary),
-//! and discarded attempt stubs stay model-only. Stall "Blocked after N…
-//! Tell the user…" instructions are rewritten to a plain friendly line.
-//! Assistant prose never shows raw MCP tool ids (`notion__notion-get-self`);
-//! those stay inside collapsed tool rows.
+//! internal `<dangerous_actions>`, and discarded attempt stubs stay
+//! model-only. Stall "Blocked after N… Tell the user…" instructions are
+//! rewritten to a plain friendly line. Assistant prose never shows raw MCP
+//! tool ids (`notion__notion-get-self`); those stay inside collapsed tool rows.
 
 /// Stub left in the model's history when a failed draft is withdrawn.
 pub const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
@@ -22,6 +22,7 @@ const CABIN_NOTE_OPEN: &str = "<cabin-note>";
 const NOTICE_OPEN: &str = "<background-notice>";
 const LEDGER_OPEN: &str = "<harness_ledger>";
 const STANDING_OPEN: &str = "<standing_rules>";
+const DANGEROUS_OPEN: &str = "<dangerous_actions>";
 const CONVERSATION_SUMMARY_OPEN: &str = "<conversation_summary>";
 const PRIOR_SUMMARY_OPEN: &str = "<prior_conversation_summary>";
 /// How a compaction summary (or the digest that stands in for one) opens.
@@ -43,6 +44,7 @@ pub fn is_compaction_artifact_text(text: &str) -> bool {
     t.starts_with(SUMMARY_PREAMBLE)
         || t.starts_with(LEDGER_OPEN)
         || t.starts_with(STANDING_OPEN)
+        || t.starts_with(DANGEROUS_OPEN)
         || t.starts_with(CONVERSATION_SUMMARY_OPEN)
         || t.starts_with(PRIOR_SUMMARY_OPEN)
 }
@@ -86,13 +88,15 @@ pub fn is_discarded_attempt_text(text: &str) -> bool {
 }
 
 /// Drop harness steering and compaction-artifact blocks that leaked into a
-/// stored or streamed string.
+/// stored or streamed string. Unclosed internal blocks drop the rest so a
+/// partial stream never shows them.
 pub fn strip_harness_steering(text: &str) -> String {
     let tags: &[(&str, &str)] = &[
         (CABIN_NOTE_OPEN, "</cabin-note>"),
         (NOTICE_OPEN, "</background-notice>"),
         (LEDGER_OPEN, "</harness_ledger>"),
         (STANDING_OPEN, "</standing_rules>"),
+        (DANGEROUS_OPEN, "</dangerous_actions>"),
         (CONVERSATION_SUMMARY_OPEN, "</conversation_summary>"),
         (PRIOR_SUMMARY_OPEN, "</prior_conversation_summary>"),
     ];
@@ -210,12 +214,21 @@ pub fn scrub_assistant_tool_ids(text: &str) -> String {
 
 /// Defense in depth for anything about to show as assistant chat text.
 pub fn scrub_visible_assistant_text(text: &str) -> String {
+    scrub_visible_assistant_text_for(text, false)
+}
+
+/// Like [`scrub_visible_assistant_text`], carrying `requested_writing` so a
+/// later pass cannot strip a user-asked draft the first pass kept.
+pub fn scrub_visible_assistant_text_for(text: &str, requested_writing: bool) -> String {
     let stripped = strip_harness_steering(text);
     if is_discarded_attempt_text(&stripped) {
         return String::new();
     }
     let scrubbed = scrub_blocked_harness_instruction(&stripped);
-    scrub_assistant_tool_ids(&scrubbed)
+    let scrubbed = scrub_assistant_tool_ids(&scrubbed);
+    // Untagged reasoning leaks: keep only the clean answer (empty when the
+    // whole block was self-talk). Does not rewrite saved session files.
+    crate::visible_reply::visible_reply_text_for(&scrubbed, requested_writing)
 }
 
 /// True when a transcript line must not be shown, exported, or History-listed.
@@ -312,12 +325,20 @@ mod tests {
         ));
         assert!(hide_from_transcript(
             "user",
+            "<dangerous_actions>\nnone\n</dangerous_actions>"
+        ));
+        assert!(hide_from_transcript(
+            "user",
             "<prior_conversation_summary>\nEarlier work.\n</prior_conversation_summary>"
         ));
         // A normal ask that only mentions a tag name still shows.
         assert!(!hide_from_transcript(
             "user",
             "what does a <harness_ledger> look like?"
+        ));
+        assert!(!hide_from_transcript(
+            "user",
+            "please continue from a previous conversation"
         ));
         assert!(!is_compaction_artifact_text(
             "please continue from a previous conversation"
@@ -338,6 +359,17 @@ mod tests {
                 "{SUMMARY_PREAMBLE}\n\n<conversation_summary>\nOld turns.\n</conversation_summary>"
             )),
             ""
+        );
+        assert_eq!(
+            scrub_visible_assistant_text(
+                "Ok.\n<dangerous_actions>\nnone\n</dangerous_actions>\nMore."
+            ),
+            "Ok.\nMore."
+        );
+        // Unterminated stream: drop from the open tag onward.
+        assert_eq!(
+            scrub_visible_assistant_text("Hello.\n<standing_rules>\nKeep"),
+            "Hello."
         );
     }
 

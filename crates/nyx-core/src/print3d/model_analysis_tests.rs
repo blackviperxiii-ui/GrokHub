@@ -155,6 +155,14 @@ fn a_cap_on_a_stem_has_a_flat_underside_to_support() {
     let mut cells = span(3..5, 3..5, 0..4);
     cells.extend(span(0..8, 0..8, 4..5));
     let cap = of(&[blocks(5.0, cells)]);
+    assert_eq!(
+        cap.overhangs.orientation,
+        Some(Orientation {
+            normal: [0., 0., 1.],
+            turn_on_bed: false,
+            reduction_pct: 100.,
+        })
+    );
     assert_eq!(cap.overhangs.steepest_deg, 90.0);
     assert_eq!(cap.overhangs.unsupported_area_mm2, 1500.0);
     assert_eq!(
@@ -572,4 +580,33 @@ fn a_long_bar_fits_when_rotated_on_the_bed() {
     .unwrap();
     assert_eq!(on_k2.fits_bed, Some(false));
     assert_eq!(on_k2.fits_bed_rotated, Some(true));
+}
+
+#[test]
+fn orientation_respects_thresholds_volume_and_joints() {
+    let arm = |length| {
+        let mut cells = span(0..2, 0..1, 0..4);
+        cells.extend(span(0..length, 0..1, 4..5));
+        blocks(5.0, cells)
+    };
+    let short = of(&[arm(6)]);
+    assert_eq!(short.overhangs.unsupported_area_mm2, 100.0);
+    assert!(short.overhangs.orientation.is_none());
+    for bed in [None, Some([20.; 3])] {
+        let measured = measure_with(&[arm(8)], 1, bed, 1.2).unwrap();
+        assert!(measured.overhangs.orientation.is_none());
+    }
+    let hinge = of(&[arm(8), slab([5.; 3], [0., 5.3, 0.])]);
+    assert!(hinge.joints.print_in_place);
+    assert!(hinge.overhangs.unsupported_area_mm2 > 100.);
+    assert!(hinge.overhangs.orientation.is_none());
+
+    // A half turn cannot fit. A quarter turn can put the long side upright.
+    let turned = measure_with(&[arm(8)], 1, Some([25., 5., 40.]), 1.2).unwrap();
+    let choice = turned.overhangs.orientation.unwrap();
+    assert_eq!(choice.normal[0].abs(), 1.0);
+    assert!(choice.reduction_pct >= 40.0);
+    assert!(!choice.turn_on_bed);
+    let narrow = measure_with(&[arm(8)], 1, Some([5., 25., 40.]), 1.2).unwrap();
+    assert!(narrow.overhangs.orientation.unwrap().turn_on_bed);
 }

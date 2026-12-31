@@ -58,10 +58,19 @@ impl std::fmt::Display for StoreReadError {
 /// invalid JSON as [`StoreReadError::Corrupt`], missing files as `Ok(None)`,
 /// and all OS/permission/disk errors as [`StoreReadError::Io`].
 pub fn read_json_checked<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StoreReadError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    // Read bytes first so invalid UTF-8 is classified as corruption, not I/O.
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(StoreReadError::Io(err)),
+    };
+    let raw = match String::from_utf8(bytes) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(StoreReadError::Corrupt(
+                "file exists but is not valid UTF-8".into(),
+            ));
+        }
     };
     if raw.trim().is_empty() {
         return Err(StoreReadError::Corrupt("file exists but is empty".into()));
@@ -375,6 +384,20 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&q1).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_store_contents_are_corruption_not_io() {
+        let dir = tmp("utf8");
+        let path = dir.join("broken.json");
+        fs::write(&path, [0xff, 0xfe, b'{', b'}']).unwrap();
+        match read_json_checked::<serde_json::Value>(&path) {
+            Err(StoreReadError::Corrupt(msg)) => {
+                assert!(msg.contains("UTF-8"), "{msg}");
+            }
+            other => panic!("expected Corrupt for invalid UTF-8, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
     }

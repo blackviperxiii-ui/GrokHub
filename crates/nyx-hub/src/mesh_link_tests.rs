@@ -195,6 +195,12 @@ fn sync_as(
         headers: &[],
         min_epoch: *epoch,
         epoch: *epoch,
+        max_auto_blob: None,
+        fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let replica = Replica {
         config_dir: &me.cfg,
@@ -221,7 +227,209 @@ fn advert_for(me: &Device) -> MeshLinkAdvert {
         cert_fingerprint: me.fp.clone(),
         addresses: vec![format!("127.0.0.1:{}", me.port)],
         tailscale_dns_name: None,
+        cloudflare_url: None,
     }
+}
+
+fn link_to<'a>(
+    agent: &'a nyx_core::http::Agent,
+    base: &'a str,
+    j: &'a Joined,
+    hub: &'a Device,
+    me: &'a Device,
+) -> HttpPeerLink<'a> {
+    HttpPeerLink {
+        agent,
+        base_url: base,
+        token: &j.token,
+        hub_id: &hub.id,
+        hub_name: "Desk",
+        device_id: &me.id,
+        root_key: &j.root,
+        store: &me.store,
+        headers: &[],
+        min_epoch: 1,
+        epoch: 1,
+        max_auto_blob: None,
+        fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
+    }
+}
+
+#[test]
+fn sync_transport_advert_keeps_ipv6_lan_and_tailnet() {
+    let (a, b) = (Device::start("v6-a"), Device::start("v6-b"));
+    let j = join(&b, &a);
+    let mut advert = advert_for(&b);
+    advert.addresses = vec![
+        "[fe80::20]:18766".into(),
+        "[2001:db8::1]:18766".into(),
+        "[fd12:3456::20]:18766".into(),
+        "[fd7a:115c:a1e0::20]:18766".into(),
+    ];
+    assert!(advertise(&a.agent(), &a.base(), &j.token, &[], &advert).unwrap());
+    let rec = load_peers(&a.cfg)
+        .into_iter()
+        .find(|r| r.hub_id == b.id)
+        .unwrap();
+    // Unique-local first; link-local last, since it needs the same segment.
+    assert_eq!(
+        rec.lan_addresses,
+        vec!["[fd12:3456::20]:18766", "[fe80::20]:18766"]
+    );
+    assert_eq!(rec.tailscale_addresses, vec!["[fd7a:115c:a1e0::20]:18766"]);
+    assert_eq!(rec.last_address, "[fd12:3456::20]:18766");
+}
+
+#[test]
+fn sync_transport_advert_tunnel_needs_https_and_an_identity_key() {
+    let (a, b) = (Device::start("cf-a"), Device::start("cf-b"));
+    join(&b, &a);
+    let mut peer = a
+        .state
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.id == b.id)
+        .cloned()
+        .unwrap();
+    let mut advert = advert_for(&b);
+    advert.addresses = vec![];
+    let accept = |peer: &Peer, advert: &MeshLinkAdvert| {
+        accept_advert(&a.cfg, &*a.keys, peer, advert, 5).map_err(|(_, why)| why)
+    };
+    let nowhere = Err("No LAN or tailnet address to reach this computer.".to_string());
+
+    advert.cloudflare_url = Some("https://desk.example.com".into());
+    assert_eq!(peer.public_key, None);
+    assert_eq!(accept(&peer, &advert), nowhere);
+
+    peer.public_key = Some("pk-b".into());
+    for bad in [
+        "http://desk.example.com",
+        "desk.example.com",
+        "https://8.8.8.8",
+        "https://localhost:18766",
+        "https://user:pw@desk.example.com",
+        "https://desk.example.com/path",
+        "https://desk.tail1234.ts.net",
+    ] {
+        advert.cloudflare_url = Some(bad.into());
+        assert_eq!(accept(&peer, &advert), nowhere, "{bad}");
+    }
+
+    advert.cloudflare_url = Some("https://Desk.Example.com/".into());
+    assert_eq!(accept(&peer, &advert), Ok(true));
+    let rec = load_peers(&a.cfg)
+        .into_iter()
+        .find(|r| r.hub_id == b.id)
+        .unwrap();
+    assert_eq!(
+        rec.cloudflare_url.as_deref(),
+        Some("https://desk.example.com")
+    );
+    assert_eq!(rec.last_address, "https://desk.example.com");
+}
+
+#[test]
+fn sync_transport_retries_once_under_the_epoch_a_409_names() {
+    let (a, b) = (Device::start("e409-a"), Device::start("e409-b"));
+    let j = join(&b, &a);
+    b.remember("fact-epoch", "from b\n");
+    let page = nyx_core::mesh_sync::export_page(
+        &b.store,
+        &b.cfg,
+        SyncCursor::default(),
+        &b.id,
+        nyx_core::now_ms(),
+        PAGE_BYTES,
+    )
+    .unwrap();
+    a.state.lock().unwrap().sync_epoch = 3;
+    let (agent, base) = (a.agent(), a.base());
+    let mut link = link_to(&agent, &base, &j, &a, &b);
+    link.push(&page).unwrap();
+    assert_eq!(link.epoch, 3);
+    assert_eq!(a.node_ids(), vec!["fact-epoch"]);
+
+    a.state.lock().unwrap().sync_epoch = 2;
+    link.min_epoch = 3;
+    assert_eq!(
+        link.push(&page),
+        Err(MeshError::Failed(
+            "Peer sync epoch 2 cannot downgrade past 3.".into()
+        ))
+    );
+}
+
+#[test]
+fn sync_transport_pin_mismatch_and_dead_ends_keep_their_reason() {
+    let (a, b) = (Device::start("pin-a"), Device::start("pin-b"));
+    let j = join(&b, &a);
+    let failure = |agent: &nyx_core::http::Agent, base: &str| {
+        let mut link = link_to(agent, base, &j, &a, &b);
+        let err = link
+            .pull(
+                SyncCursor::default(),
+                &nyx_core::hub_sync::SyncLogIds::default(),
+                PAGE_BYTES,
+            )
+            .unwrap_err();
+        (link.fault, err)
+    };
+    // Pinned to another computer's certificate.
+    let wrong_pin = b.agent();
+    assert_eq!(
+        failure(&wrong_pin, &a.base()),
+        (
+            Some(LinkFault::CertificateMismatch),
+            MeshError::Failed(
+                "Desk's certificate doesn't match the one saved when you paired. Nothing was sent. Pair again if you reinstalled it."
+                    .into()
+            )
+        )
+    );
+    assert_eq!(
+        failure(&a.agent(), "https://127.0.0.1:1"),
+        (
+            Some(LinkFault::Refused),
+            MeshError::Failed(
+                "Couldn't reach Desk: the connection was refused. Is the app open there?".into()
+            )
+        )
+    );
+    // A nonsense hostname stays a typed dead-end (Dns when the OS says so,
+    // otherwise Unreachable). Never a pin mismatch.
+    let (fault, err) = failure(&a.agent(), "https://desk.invalid:1");
+    assert!(
+        matches!(
+            fault,
+            Some(LinkFault::Dns)
+                | Some(LinkFault::Unreachable)
+                | Some(LinkFault::Refused)
+                | Some(LinkFault::Interrupted)
+        ),
+        "expected a typed dead-end, got {fault:?} {err:?}"
+    );
+    assert_ne!(fault, Some(LinkFault::CertificateMismatch));
+    let dns = nyx_core::http::Error::Transport {
+        kind: nyx_core::http::TransportKind::Dns,
+        message: "https://desk.example.com/v1: network error: DNS error".into(),
+    };
+    assert_eq!(LinkFault::of(&dns), LinkFault::Dns);
+    let timed_out = nyx_core::http::Error::Transport {
+        kind: nyx_core::http::TransportKind::Io,
+        message: "https://desk.example.com/v1: network error: timed out reading response".into(),
+    };
+    assert_eq!(LinkFault::of(&timed_out), LinkFault::Timeout);
+    assert_eq!(
+        LinkFault::Timeout.message("Desk"),
+        "Couldn't reach Desk: the connection timed out."
+    );
 }
 
 #[test]
@@ -442,6 +650,12 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
         headers: &[],
         min_epoch: j.epoch,
         epoch: j.epoch,
+        max_auto_blob: None,
+        fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     let err = link
         .pull(
@@ -494,6 +708,84 @@ fn write_test_chat(cfg: &std::path::Path, id: &str, title: &str, ask: &str, answ
     std::fs::write(path, body).unwrap();
 }
 
+fn write_skill(cfg: &std::path::Path, name: &str, body: &str) {
+    let dir = cfg.join("skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} helper\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+fn skill_text(cfg: &std::path::Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(cfg.join("skills").join(name).join("SKILL.md")).ok()
+}
+
+#[test]
+fn https_hub_multipage_cursor_expired_push_preserves_later_page_skills() {
+    // Regression: post_sealed must send `more` so the hub does not reconcile
+    // after page 1 of a multipage cursor_expired snapshot (which would archive
+    // skills that only arrive on page 2+).
+    let (a, b) = (Device::start("exp-a"), Device::start("exp-b"));
+    let mut j = join(&b, &a);
+    let now = nyx_core::now_ms();
+    let filler = "y".repeat(400);
+    for i in 0..12 {
+        write_skill(
+            &b.cfg,
+            &format!("pack-{i:02}"),
+            &format!("{filler} skill-{i}\n"),
+        );
+    }
+    write_skill(&b.cfg, "doomed", "gone soon\n");
+    let run0 = sync(&b, &a, &mut j, PAGE_BYTES);
+    assert!(run0.pages_pushed >= 1 || skill_text(&a.cfg, "pack-00").is_some());
+    assert!(skill_text(&a.cfg, "pack-00").is_some());
+    assert!(skill_text(&a.cfg, "doomed").is_some());
+
+    std::fs::remove_dir_all(b.cfg.join("skills/doomed")).unwrap();
+    let _ = nyx_core::mesh_sync::export_page(
+        &b.store,
+        &b.cfg,
+        nyx_core::mesh_sync::SyncCursor::default(),
+        &b.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    nyx_core::sync_gc::note_peer(&b.cfg, &a.id);
+    let mut log = nyx_core::mesh_item_log::read_item_log(&b.cfg).unwrap();
+    let rev = log.items.get("skill:doomed").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:doomed").and_then(|m| m.gone_at_ms);
+    nyx_core::sync_gc::record_ack(&b.cfg, &a.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:doomed".into(), (rev, gone_at));
+    let later = now + nyx_core::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!nyx_core::sync_gc::collect_tombstones(&b.cfg, &mut gc_map, later).is_empty());
+    log.items.remove("skill:doomed");
+    nyx_core::mesh_item_log::write_item_log(&b.cfg, &log).unwrap();
+
+    // Force an expired *push* so B POSTs a multipage cursor_expired snapshot to A.
+    j.cursors.pushed.items = 1;
+    let run = sync(&b, &a, &mut j, 900);
+    assert!(
+        run.pages_pushed >= 2,
+        "expired snapshot push must paginate, got {}",
+        run.pages_pushed
+    );
+    for i in 0..12 {
+        assert!(
+            skill_text(&a.cfg, &format!("pack-{i:02}")).is_some(),
+            "live skill pack-{i:02} must survive multipage expired hub push"
+        );
+    }
+    assert!(
+        skill_text(&a.cfg, "doomed").is_none(),
+        "GC'd skill still drops after the full snapshot"
+    );
+}
+
 #[test]
 fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
     let (a, b, c) = (
@@ -540,6 +832,12 @@ fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
         headers: &[],
         min_epoch: c_to_b.epoch,
         epoch: c_to_b.epoch,
+        max_auto_blob: None,
+        fault: None,
+        peer_caps: std::sync::Mutex::new(nyx_core::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        }),
     };
     assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
 

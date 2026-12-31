@@ -468,6 +468,40 @@ fn shown_text(events: &[LoopEvent]) -> String {
         .collect()
 }
 
+/// Visible reply after DraftDropped, matching the chat fold: a drop takes
+/// back the current attempt and leaves earlier committed text.
+fn shown_after_drops(events: &[LoopEvent]) -> String {
+    let mut shown = String::new();
+    for event in events {
+        match event {
+            LoopEvent::Text(t) => shown.push_str(t),
+            LoopEvent::DraftDropped => shown.clear(),
+            _ => {}
+        }
+    }
+    shown
+}
+
+fn assistant_texts(history: &[InputItem]) -> Vec<String> {
+    history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => Some(
+                content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .filter(|text| !nyx_core::is_discarded_attempt_text(text))
+        .collect()
+}
+
 #[test]
 fn thanks_after_a_turn_that_came_up_empty_is_never_taken_for_a_result() {
     use nyx_core::conversation::{CAME_UP_EMPTY, CREDIT_NOTE};
@@ -667,14 +701,233 @@ fn a_reply_cut_off_partway_keeps_what_the_chat_showed() {
             _ => None,
         })
         .collect();
-    assert_eq!(shown, "First, the config lives in".repeat(3));
-    let shown = "First, the config lives in".to_string();
-    assert!(matches!(
-        history.last(),
-        Some(InputItem::Message { role, content })
-            if role == "assistant"
-                && content == &vec![ContentPart::InputText(shown.clone())]
-    ));
+    assert_eq!(shown, "First, the config lives in");
+    // One partial in history (cabin hand-off notes may follow it).
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in".to_string()]
+    );
+}
+
+/// First stream cuts after a partial; the retry restreams the full answer.
+struct ResumeFullAnswer {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeFullAnswer {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let full = "First, the config lives in src/app.toml.";
+        if n == 0 {
+            sink(StreamEvent::TextDelta("First, the config lives in".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        sink(StreamEvent::TextDelta(full.into()));
+        Ok(crate::TurnOutput {
+            text: full.into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_repeating_full_answer_shows_once() {
+    let dir = workspace("resume-repeat-full");
+    let client = ResumeFullAnswer {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(
+        shown_after_drops(&events),
+        "First, the config lives in src/app.toml."
+    );
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in src/app.toml.".to_string()]
+    );
+}
+
+/// First stream cuts after a partial; the retry continues with only the rest
+/// (handoff: do not repeat what was already said).
+struct ResumeContinuation {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeContinuation {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            sink(StreamEvent::TextDelta("First, the config ".into()));
+            sink(StreamEvent::TextDelta("lives in".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        // Genuine continuation: only the new suffix, no repeated prefix.
+        sink(StreamEvent::TextDelta(" src/app.toml.".into()));
+        Ok(crate::TurnOutput {
+            text: " src/app.toml.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_keeps_genuine_continuation() {
+    let dir = workspace("resume-continuation");
+    let client = ResumeContinuation {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(
+        shown_after_drops(&events),
+        "First, the config lives in src/app.toml."
+    );
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["First, the config lives in src/app.toml.".to_string()]
+    );
+}
+
+/// First stream cuts after a whitespace-ended partial; the retry continues
+/// with the next word only (no leading space) — handoff forbids repeating.
+struct ResumeWordAfterWhitespace {
+    calls: AtomicUsize,
+}
+impl ModelClient for ResumeWordAfterWhitespace {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            sink(StreamEvent::TextDelta("Updated ".into()));
+            return Err(ClientError::CutOff("stream disconnected".into()));
+        }
+        sink(StreamEvent::TextDelta("src/app.toml.".into()));
+        Ok(crate::TurnOutput {
+            text: "src/app.toml.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn resumed_stream_keeps_word_continuation_after_whitespace_partial() {
+    let dir = workspace("resume-ws-word");
+    let client = ResumeWordAfterWhitespace {
+        calls: AtomicUsize::new(0),
+    };
+    let (out, history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    let drops = events
+        .iter()
+        .filter(|e| matches!(e, LoopEvent::DraftDropped))
+        .count();
+    assert_eq!(drops, 0, "must not drop the whitespace-ended partial: {events:?}");
+    assert_eq!(shown_after_drops(&events), "Updated src/app.toml.");
+    assert_eq!(
+        assistant_texts(&history),
+        vec!["Updated src/app.toml.".to_string()]
+    );
+}
+
+#[test]
+fn truncated_retry_repeating_answer_is_saved_once() {
+    let dir = workspace("trunc-repeat");
+    let answer = "The note in this workspace says hello native.";
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: answer.into(),
+                calls: Vec::new(),
+                usage: Usage::default(),
+                truncated: true,
+            },
+            ScriptTurn::text(answer),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(shown_after_drops(&events), answer);
+    assert_eq!(assistant_texts(&history), vec![answer.to_string()]);
+}
+
+#[test]
+fn tool_then_repeated_final_answer_shows_once() {
+    let dir = workspace("tool-repeat-final");
+    let answer = "The note in this workspace says hello native.";
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: answer.into(),
+                calls: vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                usage: Usage::default(),
+                truncated: false,
+            },
+            ScriptTurn::text(answer),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    assert_eq!(shown_after_drops(&events), answer);
+    assert_eq!(assistant_texts(&history), vec![answer.to_string()]);
+    let outputs = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCallOutput { .. }))
+        .count();
+    assert_eq!(outputs, 1, "the completed tool must not run again");
 }
 
 /// Fails the first `fails` requests with `err`, showing `before` first, then
@@ -8410,16 +8663,10 @@ fn blocked_drops_false_completion_draft_after_tools_ran() {
         turn("", vec![call("t1", "todo_write", todos)]),
         turn(
             "",
-            vec![call(
-                "r1",
-                "read_file",
-                r#"{"target_file":"README.md"}"#,
-            )],
+            vec![call("r1", "read_file", r#"{"target_file":"README.md"}"#)],
         ),
     ];
-    turns.extend(
-        (0..=crate::drive::STALL_LIMIT).map(|_| turn(fake_done, Vec::new())),
-    );
+    turns.extend((0..=crate::drive::STALL_LIMIT).map(|_| turn(fake_done, Vec::new())));
     let script = Script {
         turns: Mutex::new(turns),
         seen: Mutex::new(Vec::new()),
@@ -8431,7 +8678,9 @@ fn blocked_drops_false_completion_draft_after_tools_ran() {
     let said = "Not done: \"the asked change is made\", \"result checked\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     // Dropped the false-completion draft; the visible/saved reply is only the blocked note.
     assert!(
-        events.iter().any(|ev| matches!(ev, LoopEvent::DraftDropped)),
+        events
+            .iter()
+            .any(|ev| matches!(ev, LoopEvent::DraftDropped)),
         "expected DraftDropped before the blocked note: {events:?}"
     );
     assert!(
@@ -11882,6 +12131,91 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
 }
 
 #[test]
+fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
+    let empty = workspace("edit-verify-midturn-empty");
+    let bound = workspace("edit-verify-midturn-bound");
+    let _cfg = crate::perm::ConfigGuard::set(empty.join("config"));
+    std::fs::create_dir_all(bound.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        bound.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bound.join("crates/alpha/src/lib.rs"),
+        "pub fn n() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let (out, bound_res) = crate::tools::project_folder::run(
+        "conv-midturn-ws",
+        &serde_json::json!({
+            "path": bound.to_string_lossy(),
+            "create": false
+        }),
+        false,
+    );
+    assert!(!out.failed, "{}", out.text);
+    let live = bound_res.expect("bound").path;
+    // finalize/run_check use TurnState.workspace(input.workspace): mid-turn
+    // bind wins over the empty LoopIn path.
+    let workspace_live = Some(live.clone());
+    let effective = workspace_live
+        .as_deref()
+        .unwrap_or(empty.as_path());
+    assert_eq!(effective, live.as_path());
+    let paths = vec!["crates/alpha/src/lib.rs".to_string()];
+    assert!(
+        crate::edit_verify::detect_lint(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the lint root"
+    );
+    assert!(
+        crate::edit_verify::detect_command(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the test-detector root"
+    );
+    assert!(
+        crate::edit_verify::detect_lint(effective, &paths).is_some(),
+        "lint must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        crate::edit_verify::detect_command(effective, &paths).is_some(),
+        "test detector must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        !crate::edit_verify::plan_edit_checks(effective, &paths).is_empty(),
+        "edit checks must resolve against the mid-turn bound workspace"
+    );
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = seen.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |ws, cmd| {
+        seen_ref
+            .lock()
+            .unwrap()
+            .push(ws.display().to_string());
+        ToolOutput::ok(format!("{} ok", cmd.kind))
+    });
+    let cmd = crate::edit_verify::detect_lint(effective, &paths).expect("lint");
+    let out = crate::edit_verify::run_verify(
+        effective,
+        Some("conv-midturn-ws"),
+        &cmd,
+        (&|| false, &|| false),
+    );
+    assert!(!out.failed, "{}", out.text);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0], effective.display().to_string());
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_dir_all(&bound);
+}
+
+
+#[test]
 fn edit_verify_runs_clippy_before_tests_on_rust_edit() {
     let dir = workspace("edit-verify-lint-order");
     std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
@@ -13893,18 +14227,554 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Second-time-bug rule (0.00092): verify `announced_not_done` guards every
 fn visible_reply(events: &[LoopEvent]) -> String {
     let mut fold = nyx_core::chat_view::ReplyAccum::new();
     for event in events {
         match event {
             LoopEvent::Text(text) => fold.push_text(text),
+            LoopEvent::TextReplace { text, .. } => fold.correct(text),
             LoopEvent::Tool { .. } => fold.saw_tool(),
             LoopEvent::DraftDropped => fold.drop_draft(),
             _ => {}
         }
     }
     fold.text().to_string()
+}
+
+const TUNEUP_MONOLOGUE: &str =
+    include_str!("../../../nyx-core/testdata/visible_reply/reported_tuneup_monologue.txt");
+
+fn banned_visible_text(events: &[LoopEvent]) -> Vec<&'static str> {
+    const BANNED: &[&str] = &[
+        "This turn's required elements",
+        "Now the reply per the turn's style",
+        "Count: ~60 words",
+        "Sentence 1:",
+        "the chip instruction says",
+        "Let me call report_findings",
+    ];
+    let mut out = Vec::new();
+    for event in events {
+        let LoopEvent::Text(text) = event else {
+            continue;
+        };
+        for phrase in BANNED {
+            if text.contains(phrase) {
+                out.push(*phrase);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn reported_monologue_before_report_findings_never_streams() {
+    let dir = workspace("visible-reply-rf");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = Script {
+        turns: Mutex::new(vec![ScriptTurn {
+            text: TUNEUP_MONOLOGUE.to_string(),
+            calls: vec![call(
+                "rf1",
+                "report_findings",
+                r#"{"findings":[{"severity":"info","text":"ok"}]}"#,
+            )],
+            usage: Usage::default(),
+            truncated: false,
+        }]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "banned phrases in Text events: {:?}",
+        banned_visible_text(&events)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_multistep_monologue_stays_in_activity() {
+    let dir = workspace("visible-reply-split");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let mid = TUNEUP_MONOLOGUE.len() / 2;
+    let mid = TUNEUP_MONOLOGUE
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| i >= mid)
+        .unwrap_or(mid);
+    let chunk_a = &TUNEUP_MONOLOGUE[..mid];
+    let chunk_b = &TUNEUP_MONOLOGUE[mid..];
+    let script = Script {
+        turns: Mutex::new(vec![
+            text_and_call(
+                chunk_a,
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            ),
+            text_and_call(
+                chunk_b,
+                "report_findings",
+                r#"{"findings":[{"severity":"info","text":"ok"}]}"#,
+            ),
+            ScriptTurn::text(
+                "I checked disk and memory; numbers were unavailable. I'd take a restore point first, then Disk Cleanup if you want.",
+            ),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (_, _, events) = run(&script, &dir, 8, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            LoopEvent::Thought(Thought { text: t, .. })
+                if t.contains("This turn's required elements")
+                    || t.contains("Let me call report_findings")
+                    || t.contains("Draft:")
+        )),
+        "monologue should land in thought: {events:?}"
+    );
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("restore point") || reply.contains("Disk Cleanup"),
+        "clean final reply missing: {reply:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_untagged_monologue_gets_one_quiet_recovery() {
+    let dir = workspace("visible-reply-recover");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[TUNEUP_MONOLOGUE]);
+    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    let recovery = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS) => Some(()),
+            _ => None,
+        })
+        .count();
+    assert_eq!(recovery, 1, "{events:?}");
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaked_recovery_does_not_overwrite_previous_turn_assistant() {
+    let dir = workspace("visible-reply-recover-preserve-prev");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+
+    let first = said(&["Previous answer stays."]);
+    let (out1, mut history, _) = run_prompt(
+        &first,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "first ask",
+    );
+    assert_eq!(out1.stop, StopReason::EndTurn);
+    assert!(
+        input_text(&history).contains("Previous answer stays."),
+        "{}",
+        input_text(&history)
+    );
+
+    // Fully leaked final reply (no tool calls) recovers with a status line.
+    // That status must be pushed — never overwrite the prior turn's reply.
+    let second = said(&[TUNEUP_MONOLOGUE]);
+    let input = LoopIn {
+        client: &second,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: "conv",
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let mut events = Vec::new();
+    let out2 = run_loop(&input, &mut history, "second ask", None, &mut |ev| {
+        events.push(ev)
+    });
+    assert_eq!(out2.stop, StopReason::EndTurn);
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Previous answer stays."),
+        "leaked recovery overwrote previous turn reply: {stored}"
+    );
+    assert!(
+        stored.contains(nyx_core::REPLY_RECOVERY_STATUS),
+        "recovery status missing from history: {stored}"
+    );
+    let recovery = events
+        .iter()
+        .filter(|ev| matches!(ev, LoopEvent::Text(t) if t.contains(nyx_core::REPLY_RECOVERY_STATUS)))
+        .count();
+    assert_eq!(recovery, 1, "{events:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct FailAfterLeak;
+
+impl ModelClient for FailAfterLeak {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        sink(StreamEvent::TextDelta(TUNEUP_MONOLOGUE.to_string()));
+        Err(ClientError::Server {
+            status: 503,
+            message: "busy".into(),
+            retry_after_secs: Some(1),
+        })
+    }
+}
+
+#[test]
+fn interrupted_and_failover_partials_are_filtered() {
+    let dir = workspace("visible-reply-partial");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let (_, history, events) = run_with(
+        &FailAfterLeak,
+        &dir,
+        1,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let stored = input_text(&history);
+    for phrase in [
+        "This turn's required elements",
+        "Let me call report_findings",
+    ] {
+        assert!(!stored.contains(phrase), "{stored}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_preopened_thinking_and_harmony_never_stream_as_answer() {
+    let dir = workspace("visible-reply-local-tags");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[
+        "<think>Plan the tune-up. Draft: Count: ~60 words.</think>Disk checks look fine.",
+        "<|channel|>analysis<|message|>Let me call report_findings.<|end|><|channel|>final<|message|>Memory is healthy.",
+    ]);
+    let (_, _, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("Disk checks look fine") || reply.contains("Memory is healthy"),
+        "{reply}"
+    );
+    assert!(!reply.contains("Draft:"), "{reply}");
+    assert!(!reply.contains("Let me call report_findings"), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_written_tool_calls_still_execute_once() {
+    let dir = workspace("visible-reply-local-tools");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = Script {
+        turns: Mutex::new(vec![
+            text_and_call(
+                TUNEUP_MONOLOGUE,
+                "read_file",
+                r#"{"target_file":"probe.txt"}"#,
+            ),
+            ScriptTurn::text("probe.txt has 3 lines."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (_, history, events) = run(&script, &dir, 6, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert!(
+        banned_visible_text(&events).is_empty(),
+        "{:?}",
+        banned_visible_text(&events)
+    );
+    let reads = history
+        .iter()
+        .filter(|item| matches!(item, InputItem::FunctionCall { name, .. } if name == "read_file"))
+        .count();
+    assert_eq!(reads, 1, "tool must run once: {history:?}");
+    assert_eq!(visible_reply(&events), "probe.txt has 3 lines.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Provider-shaped stream: reasoning deltas first, then ordinary content that
+/// may still carry an untagged monologue (OpenRouter / OpenAI / Anthropic /
+/// llama.cpp all land here after their parsers).
+struct ProviderShaped {
+    reasoning: &'static str,
+    content: &'static str,
+}
+
+impl ModelClient for ProviderShaped {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        sink(StreamEvent::ReasoningDelta(self.reasoning.into()));
+        sink(StreamEvent::TextDelta(self.content.into()));
+        Ok(crate::TurnOutput {
+            text: self.content.into(),
+            reasoning: self.reasoning.into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn tool_only_step_preserves_previous_turn_assistant_reply() {
+    let dir = workspace("visible-reply-preserve-prev");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    std::fs::write(dir.join("note.txt"), "hello native").unwrap();
+
+    let first = said(&["Previous answer stays."]);
+    let (out1, mut history, _) = run_prompt(
+        &first,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "first ask",
+    );
+    assert_eq!(out1.stop, StopReason::EndTurn);
+    assert!(
+        input_text(&history).contains("Previous answer stays."),
+        "{}",
+        input_text(&history)
+    );
+
+    // Second user prompt: a tool step with pre-tool monologue that PreTool
+    // empties — must not delete the prior turn's assistant reply.
+    let second = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn {
+                text: "I'll draft the reply. Count: ~60 words. Let me call report_findings."
+                    .into(),
+                calls: vec![call(
+                    "r1",
+                    "read_file",
+                    r#"{"target_file":"note.txt"}"#,
+                )],
+                usage: Usage::default(),
+                truncated: false,
+            },
+            ScriptTurn::text("Done reading."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let input = LoopIn {
+        client: &second,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: "conv",
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let mut events = Vec::new();
+    let out2 = run_loop(&input, &mut history, "second ask", None, &mut |ev| {
+        events.push(ev)
+    });
+    assert_eq!(out2.stop, StopReason::EndTurn);
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Previous answer stays."),
+        "tool-only step deleted previous turn reply: {stored}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offered_tools_without_calls_keep_final_reply_in_history() {
+    let dir = workspace("visible-reply-offered-no-call");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    // Script still offers tools via the normal gate (tools are on), but this
+    // turn only replies — no function call. The clean answer must stay saved.
+    let script = said(&["Disk checks look fine. I'd take a restore point first."]);
+    let (_, history, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert_eq!(visible_reply(&events), "Disk checks look fine. I'd take a restore point first.");
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Disk checks look fine"),
+        "final reply dropped from history when tools were only offered: {stored}"
+    );
+    assert!(
+        !history.iter().any(|item| matches!(item, InputItem::FunctionCall { .. })),
+        "{history:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn requested_writing_preserves_user_asked_drafts() {
+    let dir = workspace("visible-reply-requested-draft");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let draft = "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    let script = Script {
+        turns: Mutex::new(vec![ScriptTurn::text(draft)]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run_prompt(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "Draft an email to the team about the outage.",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("Dear team") && reply.contains("Count: ~60 words"),
+        "requested draft was stripped: {reply:?}"
+    );
+    assert!(
+        input_text(&history).contains("Dear team"),
+        "draft missing from history: {}",
+        input_text(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn providers_keep_reasoning_separate_and_filter_content_leaks() {
+    for (label, reasoning, content, expect_reply) in [
+        (
+            "openrouter_reasoning_content",
+            "Look at disk first.",
+            TUNEUP_MONOLOGUE,
+            None,
+        ),
+        (
+            "openai_reasoning",
+            "Rank the fixes.",
+            "I'll draft the reply. Count: ~60 words. Sentence 1: Hello. Let me call report_findings.",
+            None,
+        ),
+        (
+            "anthropic_thinking_delta",
+            "Check memory next.",
+            "<thinking>Plan tools. Let me call report_findings.</thinking>Memory looks fine.",
+            Some("Memory looks fine."),
+        ),
+        (
+            "llamacpp_reasoning_content",
+            "Prefer restore point.",
+            "Memory looks fine.",
+            Some("Memory looks fine."),
+        ),
+    ] {
+        let dir = workspace(&format!("visible-reply-provider-{label}"));
+        let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+        let client = ProviderShaped { reasoning, content };
+        let (_, _, events) = run_with(
+            &client,
+            &dir,
+            4,
+            &CancelToken::new(),
+            &SteerQueue::new(),
+            &NeverHalt,
+        );
+        assert!(
+            banned_visible_text(&events).is_empty(),
+            "{label}: {:?}",
+            banned_visible_text(&events)
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                LoopEvent::Thought(Thought { text, .. }) if text.contains(reasoning)
+            )),
+            "{label}: reasoning missing from thoughts: {events:?}"
+        );
+        let reply = visible_reply(&events);
+        match expect_reply {
+            Some(want) => assert!(
+                reply.contains(want),
+                "{label}: expected {want:?} in {reply:?}"
+            ),
+            None => assert!(
+                reply.is_empty()
+                    || reply.contains(nyx_core::REPLY_RECOVERY_STATUS)
+                    || reply.contains(nyx_core::FINDINGS_POINT_STATUS),
+                "{label}: full monologue must not be the reply: {reply:?}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn note_bodies(items: &[InputItem]) -> Vec<String> {
@@ -14853,6 +15723,7 @@ fn climb_to_step_four(
                 &mut tracker,
                 step,
                 &input,
+                &[],
                 &mut step_model,
             ));
         }
@@ -16409,6 +17280,307 @@ fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
         "expected local schema_check repair message: {local_outputs:?}"
     );
     assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const ACTION_ASK: &str = "Please pick up the Ready card on the board and implement the fix.";
+const ZERO_NOTE: &str = crate::route::action_intent::ZERO_TOOL_ACTION_NOTE;
+
+fn zero_tool_drive(
+    script: &dyn ModelClient,
+    dir: &std::path::Path,
+    conv: &str,
+    ask: &str,
+    gate: Gate,
+    max_turns: u32,
+    model: &str,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+    let input = LoopIn {
+        client: script,
+        workspace: dir,
+        model,
+        effort: None,
+        system: "",
+        conversation_id: conv,
+        max_turns,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate,
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
+    (out, history, events)
+}
+
+/// Zero-tool guard (a): promise → cabin nudge → tool call → success.
+#[test]
+fn zero_tool_action_promise_nudge_then_tool_succeeds() {
+    let dir = workspace("zt-nudge-tool");
+    let conv = format!("zt-nudge-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let script = scripted(vec![
+        turn("I will look up the Notion card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )],
+        ),
+        turn("Card read.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 1);
+    let announced: Vec<_> = user_texts(&history)
+        .into_iter()
+        .filter(|t| t.starts_with("You said you'd"))
+        .collect();
+    assert!(announced.is_empty(), "announced_not_done must defer: {announced:?}");
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (f): after nudge, the next step still offers tools.
+#[test]
+fn zero_tool_action_retry_still_offers_tools() {
+    let dir = workspace("zt-tools-offered");
+    let conv = format!("zt-tools-{}", std::process::id());
+    let script = scripted(vec![
+        turn("I'll implement the fix on the card right now.", Vec::new()),
+        turn("", vec![call("c1", "list_dir", r#"{"path":"."}"#)]),
+        turn("Listed.", Vec::new()),
+    ]);
+    let _rec = ToolListRecord::start();
+    let (out, _, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        6,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let lists = ToolListRecord::lists();
+    assert!(lists.len() >= 2, "{lists:?}");
+    assert!(
+        lists.last().is_some_and(|t| !t.is_empty()),
+        "retry must offer tools: {lists:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (e): escalate ladder exhausted → visible failure, no dangling promise.
+#[test]
+fn zero_tool_action_exhausted_reports_visible_failure() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-exhausted");
+    let conv = format!("zt-exh-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[("grok-4", SourceKind::XaiApi)]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll run the Notion lookup now.", Vec::new()),
+        turn("Starting the card lookup now.", Vec::new()),
+    ]);
+    let (out, history, events) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let visible = visible_reply(&events);
+    assert!(
+        visible.contains("I haven't started"),
+        "expected blocked line, got {visible:?}"
+    );
+    assert!(
+        !crate::route::action_intent::is_zero_tool_promise(&visible),
+        "must not end on another promise: {visible}"
+    );
+    let tools = history
+        .iter()
+        .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .count();
+    assert_eq!(tools, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (b): second promise escalates to a stronger local model, then tools run.
+#[test]
+fn zero_tool_action_escalates_local_model_then_tools() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("zt-escalate");
+    let cfg = dir.join("config");
+    let _guard = crate::perm::ConfigGuard::set(cfg);
+    let conv = format!("zt-esc-{}", std::process::id());
+    let reg = crate::route::escalate::tests::reg(&[
+        ("qwen2.5-coder-7b", SourceKind::Local),
+        ("qwen3-coder-30b-a3b", SourceKind::Local),
+    ]);
+    let _reg = crate::route::action_escalate::RegistryForTests::set(reg);
+    let script = scripted(vec![
+        turn("I'll fetch the card from Notion now.", Vec::new()),
+        turn("Looking up the card now.", Vec::new()),
+        turn(
+            "",
+            vec![call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"card.md"}"#,
+            )],
+        ),
+        turn("Done.", Vec::new()),
+    ]);
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        12,
+        "qwen2.5-coder-7b",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        crate::route::escalate::held(&conv).is_some()
+            || history
+                .iter()
+                .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+                .count()
+                == 1,
+        "expected escalate hold or a tool call"
+    );
+    let _turn = crate::route::escalate::TurnScope::begin(&conv);
+    drop(_turn);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero-tool guard (h): read-only Ask sessions skip the write/tool force path.
+#[test]
+fn zero_tool_guard_skips_readonly_ask_session() {
+    let dir = workspace("zt-readonly");
+    let conv = format!("zt-ro-{}", std::process::id());
+    let script = said(&["I'll open the Notion card now."]);
+    let mut gate = chat(gate::PermMode::Always, true, false);
+    gate.readonly_session = true;
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        gate,
+        4,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        !note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct CancelSecondCall {
+    inner: Script,
+    n: AtomicUsize,
+}
+
+impl ModelClient for CancelSecondCall {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let step = self.n.fetch_add(1, Ordering::SeqCst);
+        if step >= 1 {
+            cancel.cancel();
+            return Err(ClientError::Cancelled);
+        }
+        self.inner.stream(req, cancel, sink)
+    }
+}
+
+/// Zero-tool guard (g): cancel during retry → no further model steps.
+#[test]
+fn zero_tool_action_stops_when_cancelled_on_retry() {
+    let dir = workspace("zt-cancel");
+    let conv = format!("zt-cancel-{}", std::process::id());
+    let inner = scripted(vec![
+        turn("I'll pull the Notion card now.", Vec::new()),
+        turn("Fetching it now.", Vec::new()),
+    ]);
+    let script = CancelSecondCall {
+        inner,
+        n: AtomicUsize::new(0),
+    };
+    let (out, history, _) = zero_tool_drive(
+        &script,
+        &dir,
+        &conv,
+        ACTION_ASK,
+        chat(gate::PermMode::Always, true, true),
+        8,
+        "grok-4.7",
+    );
+    assert_eq!(out.stop, StopReason::Cancelled);
+    assert_eq!(script.n.load(Ordering::SeqCst), 2);
+    assert!(
+        note_bodies(&history).iter().any(|n| n == ZERO_NOTE),
+        "{:?}",
+        note_bodies(&history)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

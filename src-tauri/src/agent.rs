@@ -38,6 +38,8 @@ fn casual_plan_turn(text: &str) -> bool {
             planned_tools: 0,
             plan_mode: false,
             prior: None,
+            // No chat history in scope here; empty matches AskContext::default().
+            prior_user: &[],
         },
     );
     // A money or health decision can read as everyday chat. It is not casual.
@@ -210,6 +212,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// Replace the streaming reply for one agent step with new `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. The page keeps the words and says so under
     /// them. `resuming`: it goes on by itself.
     Interrupted {
@@ -261,6 +268,9 @@ pub enum UiEvent {
         stop: String,
         /// True for tool-using or multi-step work, not a plain chat reply.
         worked: bool,
+        /// Canonical assistant reply segments for this run (authoritative).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<Vec<String>>,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
     /// names a real action (nyx_core::chips::reply_suggestions).
@@ -627,6 +637,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::TextReplace { step_id, text } => UiEvent::TextReplace { step_id, text },
         AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
@@ -647,9 +658,10 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error {
             message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
-        AcpEvent::Done { stop_reason } => UiEvent::Done {
+        AcpEvent::Done { stop_reason, reply } => UiEvent::Done {
             stop: stop_reason,
             worked: false,
+            reply,
         },
         AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
@@ -1782,6 +1794,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
         nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
+        // Later filter passes (desktop deltas / Done / copy) must keep drafts
+        // the user explicitly asked for — same flag as the agent stream.
+        let requested_writing = nyx_core::user_requested_writing(&text);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
         // it is no lead turn. Set on every message, so an old mark never
@@ -1976,7 +1991,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             {
                 multi_step_work = true;
             }
-            if let UiEvent::Done { stop: s, worked } = &mut ui {
+            if let UiEvent::Done { stop: s, worked, .. } = &mut ui {
                 *worked = !tool_rows.is_empty() || multi_step_work;
                 // Halt cancels a waiting tool too; the turn reads as halted.
                 if halted.load(Ordering::SeqCst) {
@@ -2000,7 +2015,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     *text = markers.feed(text);
                     *text = tool_tags.feed(text);
                     // Harness steering and raw MCP ids never reach the bubble.
-                    *text = nyx_core::scrub_visible_assistant_text(text);
+                    // Keep requested_writing so a draft ask survives this pass.
+                    *text = nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
                     if text.is_empty() {
                         return;
                     }
@@ -2009,6 +2025,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 }
                 UiEvent::DraftDropped => {
                     reply_fold.drop_draft();
+                    reply = reply_fold.text().to_string();
+                }
+                UiEvent::TextReplace { text, .. } => {
+                    // Finish may re-send the full buffer including a trailing
+                    // `<chips>` block. Feed the trailer so follow-ups still
+                    // parse; do not re-run marker/tool-tag filters (those already
+                    // saw the streamed deltas). `correct` keeps the draft mark.
+                    *text = trailer.feed(text);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
+                    let scrubbed =
+                        nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = scrubbed.clone();
+                    reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
                 // Thinking goes to the page only: the reply, the recap and
@@ -2059,7 +2088,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     reply_fold.saw_tool();
                 }
-                UiEvent::Done { stop: s, .. } => {
+                UiEvent::Done { stop: s, reply: canon, .. } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
@@ -2079,16 +2108,28 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     tail.push_str(&tool_tags.finish());
                     if !tail.is_empty() {
                         let mut tail = nyx_core::strip_prompt_echo(&tail, &echo);
-                        tail = nyx_core::scrub_visible_assistant_text(&tail);
+                        tail = nyx_core::scrub_visible_assistant_text_for(&tail, requested_writing);
                         if !tail.is_empty() {
                             reply_fold.push_text(&tail);
                             reply = reply_fold.text().to_string();
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::scrub_visible_assistant_text(
-                        &nyx_core::collapse_exact_repeat(&reply),
-                    );
+                    let keep_repeat = nyx_core::user_asked_to_repeat(&text);
+                    // Collapse each tool-bounded segment on its own so Done
+                    // can replace bubbles around tool cards without joining them.
+                    let mut segs: Vec<String> = reply_fold
+                        .segments()
+                        .into_iter()
+                        .map(|seg| {
+                            nyx_core::scrub_visible_assistant_text_for(
+                                &nyx_core::collapse_exact_repeat_with(&seg, keep_repeat),
+                                requested_writing,
+                            )
+                        })
+                        .filter(|seg| !seg.trim().is_empty())
+                        .collect();
+                    reply = segs.join("");
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
@@ -2102,6 +2143,18 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         );
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
+                            // Done must not put the Finished block back into
+                            // the bubble the recap card already took it from.
+                            if let UiEvent::Recap { body, .. } = &card {
+                                if let Some(last) = segs.last_mut() {
+                                    if let Some((without, _)) = nyx_core::recap::split_recap(last) {
+                                        *last = without;
+                                    } else if last.contains("Finished") {
+                                        *last = body.clone();
+                                    }
+                                }
+                                reply = segs.join("");
+                            }
                             emit(card);
                         }
                         let on_device = model_line.is_some();
@@ -2116,6 +2169,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         if let Some(card) = offer_card(&config_dir, offer) {
                             emit(card);
                         }
+                    }
+                    if !segs.is_empty() {
+                        *canon = Some(segs);
                     }
                     let btw = route.session == SessionMode::Btw;
                     if route.suggestions && crate::chips::follow_ups_wanted(btw, s) {
@@ -2298,12 +2354,86 @@ mod tests {
     fn bare_done_event_is_not_a_work_completion() {
         assert_eq!(
             ui_event(AcpEvent::Done {
-                stop_reason: "end_turn".into()
+                stop_reason: "end_turn".into(),
+                reply: None,
             }),
             Some(UiEvent::Done {
                 stop: "end_turn".into(),
-                worked: false
+                worked: false,
+                reply: None,
             })
+        );
+    }
+
+    #[test]
+    fn done_delivers_canonical_reply_when_live_text_was_duplicated() {
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text(unit);
+        fold.push_text("\n\n");
+        fold.push_text(unit);
+        let raw = fold.text().to_string();
+        assert_eq!(raw, format!("{unit}\n\n{unit}"));
+        let collapsed = nyx_core::scrub_visible_assistant_text(&nyx_core::collapse_exact_repeat_with(
+            &raw,
+            nyx_core::user_asked_to_repeat("what color would you pick"),
+        ));
+        assert_eq!(collapsed, unit);
+        assert_ne!(collapsed, raw);
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: false,
+            reply: Some(vec![collapsed]),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: false,
+                reply: Some(vec![unit.into()]),
+            }
+        );
+    }
+
+    #[test]
+    fn done_reply_keeps_segments_around_tools_and_strips_finished_for_recap() {
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text("Let me read the file.");
+        fold.saw_tool();
+        fold.push_text("The file is valid.\n\nFinished\n- Done: Read the file");
+        let segs = fold.segments();
+        assert_eq!(
+            segs,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.\n\nFinished\n- Done: Read the file".to_string()
+            ]
+        );
+        let (body, _) = nyx_core::recap::split_recap(segs.last().unwrap()).expect("recap");
+        let mut canon = segs;
+        *canon.last_mut().unwrap() = body;
+        assert_eq!(
+            canon,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.".to_string()
+            ]
+        );
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: true,
+            reply: Some(canon),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: true,
+                reply: Some(vec![
+                    "Let me read the file.".into(),
+                    "The file is valid.".into()
+                ]),
+            }
         );
     }
 
@@ -2320,6 +2450,7 @@ mod tests {
         kept.saw_tool();
         kept.push_text("B");
         assert_eq!(kept.text(), "AB");
+        assert_eq!(kept.segments(), vec!["A".to_string(), "B".to_string()]);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -2789,14 +2920,30 @@ mod tests {
             })
         );
         let events = run.events.lock().expect("events");
+        // OneTool claimed "All done." without verifying; drive stalls and
+        // replaces that false completion with the honest Not done note.
         assert!(events.contains(&UiEvent::Text {
             text: "All done.".into()
         }));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DraftDropped)),
+            "expected DraftDropped before the blocked note: {events:?}"
+        );
+        let blocked = "Not done: \"the asked change is made\", \"result checked\", a check after the change to note.txt are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Text { text } if text == blocked)),
+            "expected blocked Text: {events:?}"
+        );
         assert_eq!(
             events.last(),
             Some(&UiEvent::Done {
                 stop: "end_turn".into(),
                 worked: true,
+                reply: Some(vec![blocked.into()]),
             })
         );
     }

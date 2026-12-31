@@ -284,4 +284,42 @@ describe("MemoryMap", () => {
       /\.memory-map-node:focus-visible circle\s*\{[^}]*stroke:\s*var\(--red\)/,
     );
   });
+
+  it("shows a subtle Private pill and aria note for privateSensitive nodes without a card", async () => {
+    const graphWithPrivate: MemoryGraph = {
+      nodes: [
+        {
+          id: "n-priv",
+          kind: "fact",
+          label: "Private topic note",
+          confidence: 0.9,
+          updated: "2026-12-01",
+          sealed: false,
+          proposed: false,
+          paused: false,
+          superseded: false,
+          privateSensitive: true,
+        },
+      ],
+      edges: [],
+      locked: 0,
+      truncated: false,
+    };
+    api.getMemoryGraph.mockResolvedValueOnce(graphWithPrivate);
+    render(<MemoryMap rows={[]} renderRow={() => null} onKeep={vi.fn()} />);
+
+    const mapGroup = await screen.findByRole("group", { name: /^Memory map/ });
+    const nodeBtn = within(mapGroup).getByRole("button", {
+      name: /private, stays off dashboards/i,
+    });
+    expect(nodeBtn).toBeInTheDocument();
+
+    const listGroup = screen.getByRole("list", { name: "Facts" });
+    expect(within(listGroup).getByText("Private")).toHaveClass("memory-badge-private");
+
+    fireEvent.click(nodeBtn);
+    const picked = screen.getByRole("group", { name: "Picked: Private topic note" });
+    expect(within(picked).getByText("Private")).toHaveClass("memory-badge-private");
+  });
 });
+

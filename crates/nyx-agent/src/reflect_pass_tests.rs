@@ -699,3 +699,114 @@ fn a_scratch_chat_never_reaches_the_model() {
     assert_eq!(pass.chats, 1);
     assert_eq!(live(&store), Vec::<String>::new());
 }
+
+#[test]
+fn anti_echo_keeps_durable_preference_drops_transient_and_sensitive_and_protects_edited() {
+    let dir = crate::harness::test_dir("reflect-anti-echo-privacy");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    // Seed a user-edited card that automatic reflection must not supersede.
+    let edited_id = store
+        .remember(&nyx_core::amr::NodeDraft {
+            id: "mem-edited-firefox".into(),
+            node_type: nyx_core::amr::NodeType::Fact,
+            body: "Uses Firefox for browsing".into(),
+            source: "user".into(),
+            tags: vec!["edited".into()],
+            confidence: 0.9,
+            sensitivity: nyx_core::amr::Sensitivity::Plain,
+            ..nyx_core::amr::NodeDraft::default()
+        })
+        .unwrap();
+
+    // Deterministic fallback: durable preference kept; transient, Tier A, and Tier B skipped.
+    chat(
+        "shell-durable",
+        "Always use K2 Plus calibration except for TPU",
+    );
+    chat("shell-transient", "I'm waiting on usage reset today");
+    chat("shell-3p", "I'm feeling overwhelmed today");
+    chat("shell-tier-a", "My IBAN is DE89 3704 0044 0532 0130 00");
+    chat("shell-tier-b", "I take insulin for diabetes every morning");
+    chat("shell-switch", "I switched from Firefox to Zen");
+
+    let pass = reflect_sessions(&store, &list_sessions(), NOW + 1, None).unwrap();
+    let after = live(&store);
+    assert!(
+        after
+            .iter()
+            .any(|line| line.contains("Always use K2 Plus calibration except for TPU")),
+        "expected durable preference kept: {after:?} ({pass:?})"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|line| line.to_lowercase().contains("usage reset")
+                || line.to_lowercase().contains("overwhelmed")
+                || line.contains("DE89")
+                || line.to_lowercase().contains("diabetes")
+                || line.to_lowercase().contains("insulin")),
+        "unexpected transient or sensitive card saved: {after:?}"
+    );
+    assert!(
+        store
+            .recallable()
+            .0
+            .iter()
+            .any(|n| n.id == edited_id.as_str() && n.body == "Uses Firefox for browsing"),
+        "user-edited card must remain live and un-superseded"
+    );
+}
+
+#[test]
+fn model_fact_rejects_transient_third_person_echo_and_tier_a_b_sources() {
+    let dir = crate::harness::test_dir("reflect-model-anti-echo");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+
+    // Seed a legacy sensitive node and confirm ask_model omits it from prompt.
+    let _ = store.remember(&nyx_core::amr::NodeDraft {
+        id: "mem-legacy-insulin".into(),
+        node_type: nyx_core::amr::NodeType::Fact,
+        body: "Takes insulin for diabetes daily".into(),
+        source: "user".into(),
+        tags: Vec::new(),
+        confidence: 0.9,
+        sensitivity: nyx_core::amr::Sensitivity::Plain,
+        ..nyx_core::amr::NodeDraft::default()
+    });
+
+    chat(
+        "shell-m1",
+        "I'm feeling overwhelmed today and waiting on usage reset",
+    );
+    chat("shell-m2", "Always use K2 Plus calibration except for TPU");
+
+    let model = Scripted::new(
+        r#"{"facts":[
+            {"chat":1,"turn":1,"summary":"User is feeling overwhelmed today","why_saved":"mood","learned":"mood","continue_learning":"watch","category":"about"},
+            {"chat":2,"turn":1,"summary":"Always use K2 Plus calibration except for TPU","why_saved":"3D printing rule","learned":"Standing calibration preference","continue_learning":"Confirm on TPU prints","category":"hardware"}
+        ]}"#,
+    );
+    let cancel = CancelToken::new();
+    let _pass =
+        reflect_sessions(&store, &list_sessions(), NOW + 1, online(&model, &cancel)).unwrap();
+
+    assert!(!model.prompt().contains("insulin"));
+    let after = live(&store);
+    assert!(
+        after
+            .iter()
+            .any(|line| line.contains("Always use K2 Plus calibration except for TPU")),
+        "{after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|line| line.to_lowercase().contains("overwhelmed")),
+        "{after:?}"
+    );
+}

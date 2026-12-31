@@ -430,6 +430,11 @@ pub enum AcpEvent {
     /// The current attempt's streamed text is dropped. The host cuts the
     /// reply back to its length before that attempt.
     DraftDropped,
+    /// Replace the visible reply for one step (`stepId`) with `text`.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway; what was shown of it stays. `resuming`: it
     /// goes on by itself.
     Interrupted {
@@ -503,6 +508,8 @@ pub enum AcpEvent {
     },
     Done {
         stop_reason: String,
+        /// Canonical assistant reply segments when the engine knows them.
+        reply: Option<Vec<String>>,
     },
     Err(String),
 }

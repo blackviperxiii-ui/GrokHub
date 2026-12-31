@@ -10,7 +10,7 @@ import { bandSlots, bandsOf, slotCount } from "./colorBands";
 import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
 import { SIDE_SPOOL, type SettingGroup, type SettingState, type SettingValue, type SlicerSession, type TuneGoal } from "./sessionApi";
-import type { PlateReport } from "./SlicePlate";
+import type { OrientationPreview, PlateReport } from "./SlicePlate";
 import {
   applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
@@ -19,8 +19,9 @@ import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
 import type { Flow, FlowStep } from "./flowSteps";
+import { printLabFilament } from "./ledgerApi";
 import { useLoad } from "./useLoad";
-import { hasCfsBox, loadedSlots, slotColors, usePrinterLink } from "./usePrinterLink";
+import { hasCfsBox, loadedSlots, slotAddresses, slotColors, usePrinterLink } from "./usePrinterLink";
 import { PrinterLinkPills } from "./StudioHeader";
 import { useSlicerSession } from "./useSlicerSession";
 import "./SliceForm.css";
@@ -124,6 +125,7 @@ BASIC_SETTINGS.splice(2, 0, {
 
 /** The studio's panes. Without them the form shows every part in its own place. */
 export interface StudioPanes {
+  showPlate?: () => void;
   header: HTMLElement | null;
   link: HTMLElement | null;
   canvas: HTMLElement | null;
@@ -157,12 +159,14 @@ interface PlateProps {
 }
 
 interface FilamentRow {
+  spoolId?: string;
   name: string;
   advance: string;
   slot: string | null;
 }
 
 interface RunProps {
+  slicing: boolean;
   /** Nothing can slice here now. */
   blocked: boolean;
   /** Why. */
@@ -183,7 +187,7 @@ interface RunProps {
   onSlice: (job: Job, key: string) => void;
 }
 
-function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
+function Presets({ options, slicing, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, run, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -197,11 +201,16 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const [presetSettings, setPresetSettings] = useState<SliceOverrides>({});
   const [draft, setDraft] = useState(() => draftOf({}));
   const [calibration, setCalibration] = useState<boolean | null>(null);
+  const [orientationSlot, setOrientationSlot] = useState<HTMLDivElement | null>(null);
   const [report, setReport] = useState<PlateReport>({ kind: "as-saved" });
+  const [preview, setPreview] = useState<OrientationPreview | null>(null);
+  const [oriented, setOriented] = useState<OrientationPreview | null>(null);
   const [purpose, setPurpose] = useState<Purpose>("standard");
   const [advanced, setAdvanced] = useState(options.process === null);
   const link = usePrinterLink(printer);
   const loaded = loadedSlots(link);
+  const ledger = useLoad(printLabFilament).state;
+  const spools = ledger.kind === "ready" ? ledger.value?.spools ?? [] : [];
   // A printer that drops off the network for a moment keeps its filament, so
   // the colors and slots picked from it stay.
   const [held, setHeld] = useState<{ name: string; loaded: Record<string, string>; colors: Record<string, string> } | null>(null);
@@ -240,7 +249,20 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const slots = assignSlots(system, matched ?? filaments.map((f) => f.slot), soft, names);
   const inks = filaments.map((_, i) => (routed && cfs ? held?.colors[cfsSlot(slots[i])] : undefined));
   const inSlots = slots.map((slot) => (routed ? loaded[cfs ? cfsSlot(slot) : slot] ?? "" : ""));
-  const measured = chosen.some((f) => typeof f.pressureAdvance === "number");
+  const addresses = slotAddresses(link);
+  const spoolIds = filaments.map((f, i) => {
+    if (f.spoolId !== undefined) return f.spoolId;
+    // Unassigned multi-slot jobs may still be remapped at send time.
+    const address = routed ? addresses[cfsSlot(slots[i])] : undefined;
+    const matches = spools.filter((s) => {
+      if (!held || s.printer !== held.name || s.material.toLowerCase() !== materials[i].toLowerCase()) return false;
+      if (s.slot) return address === `${s.slot.boxId}/${s.slot.slotId}`;
+      return filaments.length === 1 && (!takesCfs || slots[i] === SIDE_SPOOL);
+    });
+    return matches.length === 1 ? matches[0].id : undefined;
+  });
+  const [savedPa, setSavedPa] = useState(false);
+  const measured = savedPa || chosen.some((f) => typeof f.pressureAdvance === "number");
   const autoCalibrate = calibratesByDefault(materials, measured);
   const useCalibration = autoCalibrate && (calibration ?? true);
   const volume = options.volume ?? null;
@@ -249,6 +271,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const picked = process !== "" && chosen.every((f) => f.name !== "" && f.pressureAdvance !== undefined) && layoutReady;
 
   function adopt(state: SlicerSession) {
+    setSavedPa(!!state.recall?.measuredPa);
     const value = (key: string) => changedValue(state.settings, key);
     setDraft((shown) => {
       const next = draftOf({
@@ -292,7 +315,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     supports: ownSupports,
     brim: ownBrim,
     filaments: chosen.map((f, i) => ({
-      name: f.name, pressureAdvance: f.pressureAdvance ?? null, slot: routed ? slots[i] : null, loaded: inSlots[i] || null,
+      spoolId: spoolIds[i], name: f.name, pressureAdvance: f.pressureAdvance ?? null, slot: routed ? slots[i] : null, loaded: inSlots[i] || null,
       color: inks[i] ?? null,
     })),
     keepSlots: mapped,
@@ -303,13 +326,26 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const [measuredOf, setMeasuredOf] = useState<string | null>(null);
   if (live.synced && measuredOf !== model) setMeasuredOf(model);
   const shape = measuredOf === model ? live.session : null;
+  const only = board.plate.items.length === 1 ? board.plate.items[0] : undefined;
+  const orientation = live.current && purpose !== "articulated" && only
+    ? live.session?.analysis?.overhangs.orientation : undefined;
+  const orient = only && preview && preview.suggestion === orientation && preview.before === only.pose
+    ? () => {
+        setOriented(preview);
+        board.dispatch({ type: "pose", id: only.id, pose: preview.after });
+      } : undefined;
+  const undoOrientation = only && oriented && oriented.after === only.pose
+    ? () => {
+        setOriented(null);
+        board.dispatch({ type: "pose", id: only.id, pose: oriented.before });
+      } : undefined;
   const others = Object.fromEntries((live.session?.settings ?? [])
     .flatMap((s) => (s.source === "preset" || s.value === null || OWN_FIELDS.has(s.key) ? [] : [[s.key, s.value]])));
   const everything: SliceOverrides = { ...others, ...overrides };
   const bands = bandsOf(changedValue(live.session?.settings ?? [], "colorChanges"));
   if (banded !== bands.length > 0) setBanded(bands.length > 0);
   const key = JSON.stringify([
-    setup, process, filaments, system, routed ? slots : null, draft, everything, purpose, useSupports, useBrim, useCalibration,
+    setup, process, filaments, spoolIds, held?.name, system, routed ? slots : null, draft, everything, purpose, useSupports, useBrim, useCalibration,
   ]);
   // An advanced setting goes over the waste setting of the same name.
   const flushed = (name: "flushIntoInfill" | "flushIntoSupport") => {
@@ -373,7 +409,8 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
       ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
       ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
       process,
-      filaments: chosen.map((f) => ({ name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
+      ...(held && spoolIds.some(Boolean) ? { printer: held.name } : {}),
+      filaments: chosen.map((f, i) => ({ ...(spoolIds[i] ? { spoolId: spoolIds[i] } : {}), name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
       purpose,
       supports: useSupports,
       brim: useBrim,
@@ -495,8 +532,8 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         </label>
       ))}
       <p className="slice-note" id={`${hintId}-advance`}>
-        Leave pressure advance empty and the printer calibrates before the print. A number from 0 to 2 is kept, and
-        calibration is off. TPU also prints without calibration.
+        Leave blank to use the selected spool or printer default. A measurement from 0 to 2 s overrides printer
+        calibration. Soft filament also prints without calibration.
       </p>
     </div>
   );
@@ -508,6 +545,9 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         {volume ? (
           <Suspense fallback={<p role="status">Loading the build plate…</p>}>
             <SlicePlate
+              orientationSlot={orientationSlot}
+              onOrient={panes?.showPlate}
+              orientationDisabled={flow !== null || slicing}
               plate={board.plate}
               dispatch={board.dispatch}
               models={board.models}
@@ -516,6 +556,8 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
               colors={filaments.map((_, i) => inks[i] ?? filamentColor(i))}
               bands={bands}
               onReport={setReport}
+              orientation={orientation}
+              onAnalysisPreview={setPreview}
               onReset={layoutNeeded ? board.onReset : undefined}
             />
           </Suspense>
@@ -524,12 +566,15 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         )}
       </Place>
 
-      <AutoTuneCard settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
+      <AutoTuneCard orientation={<div ref={setOrientationSlot} />} settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
         tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced} nozzleMm={nozzle}
+        onOrient={orient} onUndoOrientation={undoOrientation}
         onTune={(to) => void live.tune(to)}>
         {live.session && (
           <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
-            notes={live.notes} error={live.error} onRevert={live.revert} onFix={live.fix} />
+            pins={live.session.pins} invalidPins={live.session.invalidPins} onPin={live.pin}
+            skipped={live.session.recall?.skipped}
+            notes={[...live.notes, ...(live.session.recall?.notes ?? [])]} error={live.error ?? live.session.saveError ?? null} onRevert={live.revert} onFix={live.fix} />
         )}
       </AutoTuneCard>
 
@@ -565,18 +610,34 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
                   {filaments.length > 1 && <span className="gcode-swatch" style={{ background: inks[index] ?? filamentColor(index) }} />}
                   Filament{which}
                 </span>
-                <select value={filament.name} onChange={(event) => change(index, { name: event.target.value })}>
+                <select value={filament.name} onChange={(event) => change(index, { name: event.target.value, advance: "", spoolId: undefined })}>
                   {filament.name === "" && <option value="">Pick a filament…</option>}
                   {options.filaments.map((f) => <option key={f.name} value={f.name}>{f.name}</option>)}
                 </select>
               </label>
+              {held && spools.length > 0 && (
+                <label className="slice-field slice-wide">
+                  <span>Calibration spool{which}</span>
+                  <select value={filament.spoolId ?? "auto"} onChange={(event) => change(index, {
+                    spoolId: event.target.value === "auto" ? undefined : event.target.value, advance: "",
+                  })}>
+                    <option value="auto">Auto · {spools.find((s) => s.id === spoolIds[index] && filament.spoolId === undefined)?.name ?? "use preset"}</option>
+                    <option value="">Use preset only</option>
+                    {spools.filter((s) => s.material.toLowerCase() === materials[index].toLowerCase()).map((s) =>
+                      <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
+                </label>
+              )}
               {takesCfs && (
                 <label className="slice-field slice-slot">
                   <span>Slot{which}</span>
                   <select value={mapped ? slots[index] : ""} title="Auto matches the slot when you send." onChange={(event) => {
                     const value = event.target.value;
                     const next = value === "" ? null : chooseSlot(system, slots, index, value, names);
-                    setFilaments((all) => all.map((f, i) => ({ ...f, slot: next?.[i] ?? null })));
+                    setFilaments((all) => all.map((f, i) => {
+                      const slot = next?.[i] ?? null;
+                      return slot === f.slot ? f : { ...f, slot, advance: "", spoolId: undefined };
+                    }));
                   }}>
                     <option value="">{spread ? `Auto (${slots[index]})` : "Auto"}</option>
                     {names.map((name) => <option key={name}>{name}</option>)}
@@ -647,7 +708,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
             </label>
             <SettingSource setting={stateOf("calibration")} onRevert={live.revert} />
             <p className="slice-note" id={`${hintId}-calibration`}>
-              {autoCalibrate ? "Levels and tunes flow first. Adds a few minutes." : "Off for TPU and for a measured pressure advance."}
+              {autoCalibrate ? "Requests printer calibration before printing." : "Off for soft filament or measured pressure advance."}
             </p>
           </div>
         )}
@@ -882,6 +943,7 @@ export function SliceForm({
         printer={printer?.model ?? current}
         waste={waste ?? DEFAULT_WASTE_REDUCTION}
         board={board}
+        slicing={busy}
         blocked={busy || catalog.slicerProblem !== null}
         blockedBy={busy ? "A model is slicing. Wait for it to finish, or stop it." : catalog.slicerProblem}
         panes={panes}

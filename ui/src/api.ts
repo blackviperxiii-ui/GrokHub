@@ -256,6 +256,8 @@ export type ThoughtSource = "summary" | "raw" | "redacted";
 
 export type ChatEvent =
   | { kind: "text"; text: string }
+  /** Replace provisional assistant text (same step) with a full string. */
+  | { kind: "textReplace"; stepId?: string; text: string }
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
@@ -291,7 +293,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string; worked?: boolean }
+  | { kind: "done"; stop: string; worked?: boolean; reply?: string[] }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -486,11 +488,21 @@ export type SessionMode = "chat" | "plan" | "btw";
 
 export type ElicitAction = "accept" | "decline" | "cancel";
 
+export interface EventMeta {
+  runId?: string;
+  turnId?: string;
+  stepId?: string;
+  attemptId?: string;
+  /** Monotonic sequence per run; duplicates with the same identity are ignored. */
+  seq?: number;
+}
+
 export interface ChatEnvelope {
   conversationId: string;
   event: ChatEvent;
   /** From a helper that can outlive the reply: shown even when no reply runs. */
   helper?: boolean;
+  meta?: EventMeta;
 }
 
 export const CHAT_EVENT = "chat://event";
@@ -589,6 +601,11 @@ export function setGrokCliProxy(on: boolean): Promise<Settings> {
 /** The local shell uses this only for completion-notice targeting. */
 export function setViewedChat(conversationId: string | null): Promise<void> {
   return invoke<void>("set_viewed_chat", { conversationId });
+}
+
+/** The tray's tooltip shows this number: what the bell counts as unread. */
+export function setTrayUnread(count: number): Promise<void> {
+  return invoke<void>("set_tray_unread", { count });
 }
 
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
@@ -1614,6 +1631,8 @@ export interface MemoryRow {
   userEdited?: boolean;
   /** Rolling summary slot key when present. */
   slotKey?: string | null;
+  /** True when the entry is sensitive and stays off ambient dashboards. */
+  privateSensitive?: boolean;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1876,6 +1895,7 @@ export interface MemoryGraphNode {
   proposed: boolean;
   paused: boolean;
   superseded: boolean;
+  privateSensitive?: boolean;
 }
 
 export type MemoryEdgeKind =
@@ -4160,6 +4180,90 @@ export function nearbyShares(): Promise<NearbyShare[]> {
   return invoke<NearbyShare[]>("nearby_shares");
 }
 
+export type SyncCategoryId =
+  | "workboard"
+  | "chatOrg"
+  | "notices"
+  | "printLab"
+  | "learning"
+  | "routines";
+
+export interface SyncCategoryRow {
+  id: SyncCategoryId;
+  enabled: boolean;
+  /** Learning and routines are opt-in (default off). */
+  optIn: boolean;
+  label: string;
+  note: string;
+}
+
+const SYNC_CATEGORY_META: Record<
+  SyncCategoryId,
+  Pick<SyncCategoryRow, "label" | "note" | "optIn">
+> = {
+  workboard: {
+    label: "Workboard & Open Loops",
+    note: "",
+    optIn: false,
+  },
+  chatOrg: {
+    label: "Chat pins & folders",
+    note: "",
+    optIn: false,
+  },
+  notices: {
+    label: "Notification read state",
+    note: "",
+    optIn: false,
+  },
+  printLab: {
+    label: "Print Lab filament & calibration",
+    note: "",
+    optIn: false,
+  },
+  learning: {
+    label: "Adaptive Learning",
+    note:
+      "Shares portable preferences and habits across paired computers. Sensitive, health, and location details stay on this computer.",
+    optIn: true,
+  },
+  routines: {
+    label: "Routines & automations",
+    note: "Shares portable definitions. Each routine runs only on its owner device.",
+    optIn: true,
+  },
+};
+
+type SyncCategoryWire = {
+  id: SyncCategoryId;
+  enabled: boolean;
+  optIn?: boolean;
+  label?: string;
+  note?: string;
+};
+
+function normalizeSyncCategory(row: SyncCategoryWire): SyncCategoryRow {
+  const meta = SYNC_CATEGORY_META[row.id];
+  return {
+    id: row.id,
+    enabled: row.enabled,
+    optIn: row.optIn ?? meta.optIn,
+    label: row.label ?? meta.label,
+    note: row.note ?? meta.note,
+  };
+}
+
+/** Devices → per-category mesh sync toggles (mesh-sync categories). */
+export function getSyncCategories(): Promise<SyncCategoryRow[]> {
+  return invoke<SyncCategoryWire[]>("get_sync_categories").then((rows) => rows.map(normalizeSyncCategory));
+}
+
+export function setSyncCategory(id: SyncCategoryId, enabled: boolean): Promise<SyncCategoryRow[]> {
+  return invoke<SyncCategoryWire[]>("set_sync_category", { id, enabled }).then((rows) =>
+    rows.map(normalizeSyncCategory),
+  );
+}
+
 /** Address and code for the Sharing Copy button. */
 export function shareCopyText(address: string, code: string): string {
   return `${address} ${code}`;
@@ -4365,7 +4469,7 @@ export interface FleetLink {
   usingHostGpu?: boolean;
   lastSyncAt?: number | null;
   lastSyncError?: string | null;
-  syncState?: "idle" | "synced" | "offline_queued" | "paused" | "recovering" | "error";
+  syncState?: "idle" | "syncing" | "synced" | "offline_queued" | "paused" | "recovering" | "error";
   quarantinedSkills?: string[];
   /** True when this row is the other computer's hub opened back after it
    * joined here (mesh link), not a join made on this computer. */
@@ -4389,6 +4493,21 @@ export interface SyncRecoveryStatus {
   outboundPaused: boolean;
 }
 
+/** Categories a peer's applied sync touched (no content). */
+export interface SyncApplied {
+  prefs: boolean;
+  memory: boolean;
+  chats: boolean;
+  skills: boolean;
+  catchup: boolean;
+}
+
+export const SYNC_APPLIED_EVENT = "sync://applied";
+
+export function onSyncApplied(handler: (applied: SyncApplied) => void): Promise<UnlistenFn> {
+  return subscribe<SyncApplied>(SYNC_APPLIED_EVENT, handler);
+}
+
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
 export interface FleetServiceView {
   serviceInstalled: boolean;
@@ -4407,6 +4526,34 @@ export function syncFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("sync_fleet_peer", { hubId });
 }
 
+/** Deferred large attachment waiting for bytes from another device. */
+export interface DeferredAttachment {
+  sessionId: string;
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export type BlobFetchStatus = "ready" | "pulling" | "unavailableOffline";
+
+export function listChatDeferredAttachments(
+  conversationId: string,
+): Promise<DeferredAttachment[]> {
+  return invoke<DeferredAttachment[]>("list_chat_deferred_attachments", {
+    conversationId,
+  });
+}
+
+export function ensureChatAttachment(
+  conversationId: string,
+  name: string,
+): Promise<BlobFetchStatus> {
+  return invoke<BlobFetchStatus>("ensure_chat_attachment", {
+    conversationId,
+    name,
+  });
+}
+
 export function unpairFleetPeer(hubId: string): Promise<FleetLink[]> {
   return invoke<FleetLink[]>("unpair_fleet_peer", { hubId });
 }
@@ -4421,6 +4568,14 @@ export function getFleetService(): Promise<FleetServiceView> {
 
 export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
+}
+
+export function getSyncPersonalLocations(): Promise<boolean> {
+  return invoke<boolean>("get_sync_personal_locations");
+}
+
+export function setSyncPersonalLocations(on: boolean): Promise<boolean> {
+  return invoke<boolean>("set_sync_personal_locations", { on });
 }
 
 export type TailscaleLinkState =

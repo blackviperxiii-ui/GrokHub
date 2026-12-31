@@ -206,6 +206,9 @@ export const AssistantBubble = memo(function AssistantBubble({
   "use memo";
   const longPress = useLongPressReveal();
   const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
+  if (!streaming && !text.trim() && (!unverified || unverified.length === 0)) {
+    return null;
+  }
   // Capped like the cabin's bubble, so a runaway stream can't stall the page.
   const shown = displayText(text);
   // A list is only trailing once the reply stops, so it splits after the stream.

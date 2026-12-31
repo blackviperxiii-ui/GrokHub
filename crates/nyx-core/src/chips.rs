@@ -3280,6 +3280,13 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         });
     }
 
+    // A due habit keeps its place in the pool: the ranker gives it a slot.
+    let (mut habits, chips): (Vec<QuickChip>, Vec<QuickChip>) = chips
+        .into_iter()
+        .partition(|c| c.id.starts_with(crate::learn::habit::CHIP_PREFIX));
+    habits.truncate(crate::learn::habit::CHIPS_MAX);
+    let max = max.saturating_sub(habits.len());
+
     let mut picked = vec![];
     let mut kind_count: BTreeMap<u8, usize> = BTreeMap::new();
     let kind_id = |k: ChipKind| match k {
@@ -3316,6 +3323,7 @@ pub fn build_quick_chips(input: ChipInput<'_>) -> Vec<QuickChip> {
         }
     }
     picked.truncate(max);
+    picked.append(&mut habits);
     if let Some(first) = picked.first_mut() {
         first.primary = true;
         if first.hint.is_empty() {

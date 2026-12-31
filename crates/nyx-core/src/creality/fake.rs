@@ -19,6 +19,16 @@ const CLOSED: u16 = 1;
 type Log = Arc<Mutex<Vec<(Instant, String)>>>;
 type Shared = Arc<Mutex<Map<String, Value>>>;
 
+/// Behavior of [`Fake::camera`] for token-handling tests.
+#[derive(Clone, Copy)]
+pub(super) enum CameraTokenMode {
+    NotRequired,
+    RequireStateToken,
+    AlwaysReject,
+    RejectEchoingToken,
+    Non400TokenError,
+}
+
 pub(super) struct Fake {
     pub ports: Ports,
     log: Log,
@@ -147,10 +157,19 @@ impl Fake {
                         }
                         frame = now.clone();
                     }
-                    for only_asked in ["boxsInfo", "retGcodeFileInfo2", "historyList", "totalJob"] {
+                    for only_asked in [
+                        "boxsInfo",
+                        "retGcodeFileInfo2",
+                        "historyList",
+                        "totalJob",
+                        "token",
+                    ] {
                         frame.remove(only_asked);
                     }
-                    if params.get("boxsInfo").is_some() {
+                    if params.get("getToken").is_some() {
+                        note(&log, "get getToken".into());
+                        frame = only(&now, "token");
+                    } else if params.get("boxsInfo").is_some() {
                         frame = only(&now, "boxsInfo");
                     } else if params.get("reqHistory").is_some() {
                         // K1 firmware answers the whole ask, or nothing.
@@ -179,6 +198,88 @@ impl Fake {
                     let _ = ws.send(Message::text(Value::Object(frame).to_string()));
                 }
             });
+        })
+    }
+
+    /// Serve the K2 chamber camera signaling endpoint (`POST /call/webrtc_local`).
+    /// Logs only whether a token field was present, never its value.
+    pub fn camera(&self, mode: CameraTokenMode, answer_sdp: &'static str) -> u16 {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        let (log, state) = (Arc::clone(&self.log), Arc::clone(&self.state));
+        listen(move |stream| {
+            let Some((line, body, _)) = request(&stream) else {
+                return;
+            };
+            if line != "POST /call/webrtc_local" {
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                return;
+            }
+            let offer = STANDARD
+                .decode(body.trim())
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+            let sent_token = offer
+                .as_ref()
+                .and_then(|v| v.get("token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            note(
+                &log,
+                if sent_token.is_some() {
+                    "POST /call/webrtc_local token=present".into()
+                } else {
+                    "POST /call/webrtc_local token=none".into()
+                },
+            );
+            let answer_body = || {
+                STANDARD.encode(
+                    serde_json::to_vec(&json!({"type": "answer", "sdp": answer_sdp})).unwrap(),
+                )
+            };
+            let (status, reply) = match mode {
+                CameraTokenMode::NotRequired => ("200 OK", answer_body()),
+                CameraTokenMode::RequireStateToken => {
+                    let now = state.lock().unwrap();
+                    let expected = now
+                        .get("cameraToken")
+                        .or_else(|| now.get("token"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if expected.is_some() && sent_token == expected {
+                        ("200 OK", answer_body())
+                    } else {
+                        ("400 Bad Request", "token error".to_string())
+                    }
+                }
+                CameraTokenMode::AlwaysReject => ("400 Bad Request", "token error".to_string()),
+                CameraTokenMode::RejectEchoingToken => (
+                    "400 Bad Request",
+                    format!("token error: {}", sent_token.unwrap_or("missing")),
+                ),
+                CameraTokenMode::Non400TokenError => {
+                    let now = state.lock().unwrap();
+                    let expected = now
+                        .get("cameraToken")
+                        .or_else(|| now.get("token"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if expected.is_some() && sent_token == expected {
+                        ("200 OK", answer_body())
+                    } else {
+                        ("401 Unauthorized", "token error".to_string())
+                    }
+                }
+            };
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
         })
     }
 

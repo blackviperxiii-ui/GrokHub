@@ -229,4 +229,19 @@ describe("projectRunRows", () => {
     expect(trace.items).toHaveLength(120);
     expect(traceLabel(trace.items)).toBe("Used 120 tools");
   });
+
+  it("keeps a user-requested draft through the runGroups filter pass", () => {
+    const draft =
+      "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    const items: Item[] = [
+      { kind: "user", text: "Draft an email to the team about the outage." },
+      { kind: "assistant", text: draft, streaming: false },
+    ];
+    const res = project(items, { running: false });
+    const assistant = res.rows.find((r) => r.type === "single" && r.item.kind === "assistant");
+    expect(assistant?.type).toBe("single");
+    if (assistant?.type !== "single" || assistant.item.kind !== "assistant") return;
+    expect(assistant.item.text).toContain("Dear team");
+    expect(assistant.item.text).toContain("Count: ~60 words");
+  });
 });

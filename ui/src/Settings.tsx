@@ -9,6 +9,7 @@ import {
   getHaltKeys,
   getLibrary,
   getSettings,
+  onSyncApplied,
   saveSettings,
   setApiKey,
   setAutostart,
@@ -75,7 +76,7 @@ import { BackupsPanel } from "./features/backups/BackupsPanel";
 import { KeepThingsTidy } from "./features/settings/KeepThingsTidy";
 import { type SettingToast } from "./features/settings/useSettingSave";
 import { ToastStack } from "./features/toasts/ToastStack";
-import { NO_NOTICES, pushNotice, type Notices } from "./notices";
+import { NO_NOTICES, pushToastOnly, type Notices } from "./notices";
 import { LOGO_MARK_URL, PRODUCT_NAME, TAGLINE } from "./brand";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { PageShell } from "./LayoutPrimitives";
@@ -140,7 +141,7 @@ export function Settings({
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
   const emitToast: SettingToast = (kind, text, action, from) => {
     if (onToast) onToast(kind, text, action, from);
-    else setLocalNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
+    else setLocalNotices((now) => pushToastOnly(now, kind, text, Date.now(), { action, from }));
   };
   /** Super+Shift+Esc registered system-wide; null until read. */
   const [globalHalt, setGlobalHalt] = useState<boolean | null>(null);
@@ -199,6 +200,25 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      const nextSeq = ++loadSeq.current;
+      getSettings().then(
+        (next) => {
+          if (nextSeq === loadSeq.current) setSettings(next);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stop?.();
+    };
   }, [fail, shown, landed]);
 
   function retryLoad() {

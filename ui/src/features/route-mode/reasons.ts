@@ -63,7 +63,13 @@ export const ROUTE_WHY: Record<string, string> = {
   "openrouter:free_chain": "Used a free cloud model.",
   "stage3:cold": "Used the cloud because no local model was ready.",
   "stage3:fits": "Ran on this computer because the local model was ready and up to it.",
-  "stage4:two_strikes": "Moved to cloud after this computer's model missed twice in a row.",
+  "stage4:repeat_loop": "Moved to cloud after the local model got stuck in a repeated blocked tool loop.",
+  "stage4:tool_errors": "Moved to cloud after the local model hit repeated tool errors.",
+  "stage4:edit_misses": "Moved to cloud after the local model could not apply file edits cleanly.",
+  "stage4:check_failures": "Moved to cloud after the local model hit the same failing check repeatedly.",
+  "stage4:contended": "Moved to cloud because this computer is busy with a game or heavy workload.",
+  "stage4:no_capable_local": "Moved to cloud because no capable local coding model is installed.",
+  "stage4:two_strikes": "Moved to cloud after the local model hit repeated tool errors.",
   "cost:local_warm": "Ran locally — this computer could handle it.",
   "cost:free_local_cold": "Used a free cloud model — local model wasn't loaded.",
   "cost:free_local_limit": "Used a free cloud model — task exceeded the local limit.",
@@ -87,8 +93,11 @@ export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.
 export const ROUTE_REASON_CODES = Object.keys(ROUTE_WHY);
 
 export function routeWhy(code: string | undefined, why?: string | null): string {
-  if (code && ROUTE_WHY[code]) return ROUTE_WHY[code];
   const trimmed = why?.trim();
+  if ((code?.startsWith("stage4:") || code === "auto:gaming_online") && trimmed) {
+    return trimmed;
+  }
+  if (code && ROUTE_WHY[code]) return ROUTE_WHY[code];
   if (trimmed) return trimmed;
   return ROUTE_WHY_FALLBACK;
 }

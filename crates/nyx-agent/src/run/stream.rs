@@ -5,11 +5,15 @@ use crate::{
     CancelToken, ClientError, ContentPart, FunctionCall, InputItem, StreamEvent, TurnOutput,
 };
 
+use nyx_core::StepMeta;
+
 use super::compact::{run_compact_pass, CompactPass};
 use super::events::{
     cabin_note, drop_failed_draft, emit_tool, emit_usage, stop_with_note, tool_id,
 };
 use super::prepare::PreparedRequest;
+use super::overlap::OverlapSuppressor;
+use super::visible_stream::{self, VisibleStep};
 use super::{
     strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
     BAD_ARGS_TOOL, BUSY_GAVE_UP, INTERRUPTED, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT,
@@ -182,6 +186,8 @@ fn emit_content_delta(
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
+    suppressor: &mut Option<OverlapSuppressor>,
+    visible: &mut VisibleStep,
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     emit_think_tag_out(
@@ -190,16 +196,21 @@ fn emit_content_delta(
         shown,
         held_text,
         hold_stream,
+        suppressor,
+        visible,
         on_event,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_think_tag_out(
     out: nyx_core::ThinkTagOut,
     tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
     hold_stream: bool,
+    suppressor: &mut Option<OverlapSuppressor>,
+    visible: &mut VisibleStep,
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     if !out.thought.is_empty() {
@@ -208,16 +219,239 @@ fn emit_think_tag_out(
     if out.body.is_empty() {
         return;
     }
-    let visible = tool_tags.feed(&out.body);
-    if visible.is_empty() {
+    let body = tool_tags.feed(&out.body);
+    if body.is_empty() {
         return;
     }
-    shown.push_str(&visible);
-    if hold_stream {
-        held_text.push_str(&visible);
+    reconcile_visible(
+        &body,
+        shown,
+        held_text,
+        hold_stream,
+        suppressor,
+        visible,
+        on_event,
+    );
+}
+
+/// Overlap-suppress first (dedupe / resume continuation), then visible-reply
+/// filter (thought leak scrub) before Text events.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_visible(
+    chunk: &str,
+    shown: &mut String,
+    held_text: &mut String,
+    hold_stream: bool,
+    suppressor: &mut Option<OverlapSuppressor>,
+    visible: &mut VisibleStep,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let (drop_draft, emit) = if let Some(guard) = suppressor.as_mut() {
+        let out = guard.feed(chunk);
+        *shown = guard.shown();
+        (out.drop_draft, out.emit)
     } else {
-        on_event(LoopEvent::Text(visible));
+        shown.push_str(chunk);
+        (false, chunk.to_string())
+    };
+    if drop_draft {
+        held_text.clear();
+        visible.clear_streamed();
+        on_event(LoopEvent::DraftDropped);
     }
+    if emit.is_empty() {
+        return;
+    }
+    if hold_stream {
+        held_text.push_str(&emit);
+    } else {
+        visible.push_body(&emit, on_event);
+    }
+}
+
+/// When leak scrub / pipeline strips a trailing space the resume handoff still
+/// needs, put that whitespace back so a word continuation stays a continuation.
+fn restore_trailing_ws(raw: &str, scrubbed: &str) -> String {
+    if raw.ends_with(|c: char| c.is_whitespace())
+        && !scrubbed.ends_with(|c: char| c.is_whitespace())
+    {
+        format!("{scrubbed}{}", &raw[raw.trim_end().len()..])
+    } else {
+        scrubbed.to_string()
+    }
+}
+
+fn flush_held_through_visible(
+    held_text: &mut String,
+    visible: &mut VisibleStep,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let body = std::mem::take(held_text);
+    if body.is_empty() {
+        return;
+    }
+    visible.push_body(&body, on_event);
+}
+
+fn emit_piped_tail(
+    tail: &str,
+    shown: &mut String,
+    held_text: &mut String,
+    hold_stream: bool,
+    suppressor: &mut Option<OverlapSuppressor>,
+    visible: &mut VisibleStep,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if tail.is_empty() {
+        return;
+    }
+    reconcile_visible(
+        tail,
+        shown,
+        held_text,
+        hold_stream,
+        suppressor,
+        visible,
+        on_event,
+    );
+}
+
+fn assistant_message(text: String) -> InputItem {
+    InputItem::Message {
+        role: "assistant".into(),
+        content: vec![ContentPart::InputText(text)],
+    }
+}
+
+fn item_text(item: &InputItem) -> String {
+    crate::compact::message_text(item)
+}
+
+/// Last non-discarded assistant text of this user turn.
+fn last_assistant_this_turn(history: &[InputItem], ask_at: usize) -> Option<(usize, String)> {
+    for (i, item) in history.iter().enumerate().rev() {
+        if i < ask_at {
+            break;
+        }
+        match item {
+            InputItem::Message { role, .. } if role == "assistant" => {
+                let text = item_text(item);
+                if nyx_core::is_discarded_attempt_text(&text) || text.trim().is_empty() {
+                    continue;
+                }
+                return Some((i, text));
+            }
+            InputItem::Message { role, .. }
+                if role == "user" && !crate::compact::is_app_note(item) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn overlapping_resume(prev: &str, shown: &str) -> bool {
+    let prev = prev.trim();
+    let shown = shown.trim();
+    !prev.is_empty()
+        && !shown.is_empty()
+        && (prev == shown || prev.starts_with(shown) || shown.starts_with(prev))
+}
+
+/// Keep one resume partial in history: replace a matching or discarded stub.
+fn upsert_resume_partial(history: &mut Vec<InputItem>, shown: &str) {
+    let text = nyx_core::strip_turn_labels(shown);
+    if text.trim().is_empty() {
+        return;
+    }
+    for item in history.iter_mut().rev() {
+        match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                let prev = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                if nyx_core::is_discarded_attempt_text(&prev) || overlapping_resume(&prev, &text) {
+                    *content = vec![ContentPart::InputText(text)];
+                    return;
+                }
+                break;
+            }
+            InputItem::Message { role, content } if role == "user" => {
+                let note = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::InputText(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                if crate::compact::cabin_note_body(&note).is_some()
+                    || note.trim_start().starts_with("<background-notice>")
+                {
+                    continue;
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    history.push(assistant_message(text));
+}
+
+fn store_assistant_text(
+    history: &mut Vec<InputItem>,
+    ask_at: usize,
+    text: &str,
+    resume_prefix: Option<&str>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((i, prev)) = last_assistant_this_turn(history, ask_at) {
+        if prev.trim() == text.trim() {
+            return;
+        }
+        let resume_overlap = resume_prefix.is_some_and(|prefix| {
+            overlapping_resume(&prev, prefix) || overlapping_resume(&prev, text)
+        });
+        // A resumed attempt replaces the partial (overlap or genuine
+        // continuation that absorbed the prefix into `text`).
+        if resume_overlap || resume_prefix.is_some_and(|prefix| text.starts_with(prefix)) {
+            history[i] = assistant_message(text.to_string());
+            return;
+        }
+        if resume_prefix.is_some() {
+            // True rewrite: mark the superseded partial discarded.
+            history[i] = assistant_message(nyx_core::DISCARDED_ATTEMPT.into());
+        }
+    }
+    history.push(assistant_message(text.to_string()));
+}
+
+fn make_suppressor(
+    history: &[InputItem],
+    ask_at: usize,
+    resume_prefix: Option<&str>,
+    overlap_prior: Option<&str>,
+) -> Option<OverlapSuppressor> {
+    if let Some(prefix) = resume_prefix.filter(|p| !p.is_empty()) {
+        return Some(OverlapSuppressor::resume(prefix.to_string()));
+    }
+    if let Some((_, text)) = last_assistant_this_turn(history, ask_at) {
+        return Some(OverlapSuppressor::repeat_prior(text));
+    }
+    // Pre-tool narration may have been scrubbed from history while still
+    // visible in the chat — suppress a later identical final against it.
+    overlap_prior
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| OverlapSuppressor::repeat_prior(text.to_string()))
 }
 
 /// Names on the tool list this turn actually sent.
@@ -289,6 +523,23 @@ pub(super) fn stream_and_decode_step(
     // What the chat showed of this reply, kept if the reply fails partway.
     let mut shown = String::new();
     let mut held_text = String::new();
+    let requested_writing = nyx_core::user_requested_writing(user_text);
+    let mut visible = VisibleStep::new(
+        input.conversation_id,
+        state.turns,
+        &prepared.req.tools,
+        requested_writing,
+    );
+    let resume_prefix = state.resume_prefix.clone();
+    let mut suppressor = make_suppressor(
+        history,
+        ask_at,
+        resume_prefix.as_deref(),
+        state.overlap_prior.as_deref(),
+    );
+    if let Some(prefix) = resume_prefix.as_ref().filter(|p| !p.is_empty()) {
+        shown = prefix.clone();
+    }
     let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
     // Local and compatible models put their thinking in content; fold it into the
     // Thought panel even when the tags split across chunks or never close.
@@ -311,6 +562,8 @@ pub(super) fn stream_and_decode_step(
                     &mut shown,
                     &mut held_text,
                     prepared.hold_stream,
+                    &mut suppressor,
+                    &mut visible,
                     &mut *on_event,
                 );
             }
@@ -333,8 +586,17 @@ pub(super) fn stream_and_decode_step(
                 let showed = !prepared.hold_stream && !shown.is_empty();
                 shown.clear();
                 held_text.clear();
+                suppressor = None;
+                // Free-lane rewrite: prior on-screen text is gone.
+                state.overlap_prior = None;
                 tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
                 think_tags = nyx_core::ThinkTagFold::new();
+                visible.reset(
+                    input.conversation_id,
+                    state.turns,
+                    &prepared.req.tools,
+                    requested_writing,
+                );
                 if showed {
                     on_event(LoopEvent::DraftDropped);
                 }
@@ -352,19 +614,22 @@ pub(super) fn stream_and_decode_step(
         &mut shown,
         &mut held_text,
         prepared.hold_stream,
+        &mut suppressor,
+        &mut visible,
         &mut *on_event,
     );
     let tag_tail = tool_tags.finish();
-    if !tag_tail.is_empty() {
-        shown.push_str(&tag_tail);
-        if prepared.hold_stream {
-            held_text.push_str(&tag_tail);
-        } else {
-            on_event(LoopEvent::Text(tag_tail));
-        }
-    }
-    if prepared.hold_stream && !held_text.is_empty() {
-        on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
+    emit_piped_tail(
+        &tag_tail,
+        &mut shown,
+        &mut held_text,
+        prepared.hold_stream,
+        &mut suppressor,
+        &mut visible,
+        &mut *on_event,
+    );
+    if prepared.hold_stream {
+        flush_held_through_visible(&mut held_text, &mut visible, &mut *on_event);
     }
     // The stored request this reply came from, for its calls' safety events.
     let turn_request = crate::harness::replay::last_request();
@@ -441,6 +706,11 @@ pub(super) fn stream_and_decode_step(
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
                     state.overflow_compacted = true;
+                    if !shown.trim().is_empty() {
+                        let kept = nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat);
+                        upsert_resume_partial(history, &kept);
+                        state.resume_prefix = Some(kept);
+                    }
                     return StepOutcome::RetryStep;
                 }
                 CompactPass::Cancelled => {
@@ -471,17 +741,41 @@ pub(super) fn stream_and_decode_step(
                 return StepOutcome::RetryStep;
             }
             // A reply cut off partway stays as the chat showed it, so the
-            // next turn knows what was already said.
-            if !shown.trim().is_empty() {
-                history.push(InputItem::Message {
-                    role: "assistant".into(),
-                    content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(&shown))],
-                });
-            }
+            // next turn knows what was already said. Keep trailing whitespace
+            // on the resume prefix: a handoff that continues with the next
+            // word (no leading space) depends on that word-break.
+            let _ = visible.finish(false, true, &mut *on_event);
+            let kept = if shown.trim().is_empty() {
+                String::new()
+            } else {
+                nyx_core::collapse_exact_repeat_with(&shown, state.keep_repeat)
+            };
+            // History and resume only keep a clean interrupted answer — never
+            // the raw thought monologue (#3621). Trailing whitespace from
+            // `kept` is restored so a word continuation still matches (#3611).
+            let for_resume = if !kept.trim().is_empty() {
+                let meta = StepMeta {
+                    turn_id: input.conversation_id.to_string(),
+                    step_id: visible_stream::step_id(input.conversation_id, state.turns),
+                    role: nyx_core::StepRole::Interrupted,
+                    offered_tools: visible_stream::offered_tool_names(&state.last_tools),
+                    requested_writing,
+                    ..StepMeta::default()
+                };
+                visible_stream::assistant_history_text(&kept, &meta).map(|text| {
+                    let text = restore_trailing_ws(&kept, &text);
+                    upsert_resume_partial(history, &text);
+                    text
+                })
+            } else {
+                None
+            };
             // A free model that stopped partway: the next free one goes on
             // from the words already shown, once a turn.
             let cut = crate::route::free_gate::take_cut();
-            let partial = !shown.trim().is_empty();
+            let partial = for_resume
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty());
             let resume = state.resumes < MAX_RESUMES
                 && resumable(&err)
                 && !(cut && std::mem::replace(&mut state.free_cut, true));
@@ -493,6 +787,7 @@ pub(super) fn stream_and_decode_step(
             // cools down), with every tool result so far, and no "continue"
             // from them.
             if resume {
+                state.resume_prefix = for_resume.filter(|t| !t.trim().is_empty());
                 state.resumes += 1;
                 // Failover PR 7: the hand-off packet goes in as one
                 // cabin note — who stopped and why, who already failed
@@ -514,7 +809,7 @@ pub(super) fn stream_and_decode_step(
                     input.conversation_id,
                     &err,
                     crate::route::handoff::PacketFacts {
-                        partial_kept: !shown.trim().is_empty(),
+                        partial_kept: state.resume_prefix.is_some(),
                         tool_results,
                         compacted: state.compacted_once.is_some(),
                         open_items,
@@ -550,7 +845,7 @@ pub(super) fn stream_and_decode_step(
     state.usage.add(&turn.usage);
     emit_usage(on_event, &state.usage, history, input.context_length);
     // Close-check reads this after the reply is stored on the history.
-    let last_assistant = turn.text.clone();
+    let mut last_assistant = turn.text.clone();
     for url in &turn.sources {
         if !state.cited.contains(url) {
             state.cited.push(url.clone());
@@ -594,20 +889,49 @@ pub(super) fn stream_and_decode_step(
         && input.depth == 0
         && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
-    if !turn.text.is_empty() {
-        // Strip Hermes `<think>` (and THINKING:) so stored assistant text
-        // never paints raw tags; the panel already got them as Thoughts.
-        let text = nyx_core::collapse_exact_repeat(&nyx_core::strip_known_prompt_echo(
-            &nyx_core::strip_thinking(&nyx_core::tool_tags::strip_tool_tags(
-                &nyx_core::strip_turn_labels(&turn.text),
-            )),
-        ));
-        if !text.is_empty() {
-            history.push(InputItem::Message {
-                role: "assistant".into(),
-                content: vec![ContentPart::InputText(text)],
-            });
+    if !turn.text.is_empty() || !shown.trim().is_empty() {
+        // Prefer what the chat actually showed after overlap reconciliation
+        // (covers genuine continuations that omit the earlier prefix).
+        let raw = if suppressor
+            .as_ref()
+            .is_some_and(|guard| !guard.shown().trim().is_empty())
+        {
+            suppressor
+                .as_ref()
+                .map(|guard| guard.shown())
+                .unwrap_or_default()
+        } else if !shown.trim().is_empty() {
+            shown.clone()
+        } else {
+            turn.text.clone()
+        };
+        let collapsed = nyx_core::collapse_exact_repeat_with(
+            &visible_stream::pipeline_assistant(&raw),
+            state.keep_repeat,
+        );
+        // PreTool only when this step actually emitted tool calls — tools
+        // merely offered must not empty a normal final reply from history.
+        let save_meta = StepMeta {
+            turn_id: input.conversation_id.to_string(),
+            step_id: visible_stream::step_id(input.conversation_id, state.turns),
+            role: if turn.calls.is_empty() {
+                nyx_core::StepRole::Final
+            } else {
+                nyx_core::StepRole::PreTool
+            },
+            offered_tools: visible_stream::offered_tool_names(&prepared.req.tools),
+            requested_writing,
+            ..StepMeta::default()
+        };
+        if let Some(text) = visible_stream::assistant_history_text(&collapsed, &save_meta) {
+            store_assistant_text(history, ask_at, &text, resume_prefix.as_deref());
+        } else if !collapsed.trim().is_empty() && turn.calls.is_empty() {
+            // No visible answer after leak scrub — still record for resume
+            // bookkeeping only when classification left nothing.
         }
+    }
+    if !turn.truncated {
+        state.resume_prefix = None;
     }
     if let Some(reason) = state.nonstop_guard.as_ref().and_then(|g| {
         g.check_repetition_cut(&turn.text, &current_nonstop_where(input.conversation_id))
@@ -652,6 +976,13 @@ pub(super) fn stream_and_decode_step(
             return StepOutcome::Stop(
                 state.end(super::EndCause::CutOffStreak, StopReason::MaxTurns),
             );
+        }
+        if !turn.text.trim().is_empty() {
+            let collapsed = nyx_core::collapse_exact_repeat_with(
+                &nyx_core::strip_turn_labels(&turn.text),
+                state.keep_repeat,
+            );
+            state.resume_prefix = Some(collapsed);
         }
         return StepOutcome::RetryStep;
     }
@@ -709,7 +1040,7 @@ pub(super) fn stream_and_decode_step(
                 Err(why) => {
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
-                        drop_failed_draft(history, on_event, &last_assistant);
+                        drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
                         if strikes::counts(state) && state.strikes.note_edit_miss(&why) {
                             let stuck = strikes::EDITS;
                             strikes::hand_off(input, history, modified_paths, stuck, state);
@@ -724,6 +1055,57 @@ pub(super) fn stream_and_decode_step(
                 }
             }
         }
+    }
+
+    let mut visible_parts = visible.finish(!turn.calls.is_empty(), false, &mut *on_event);
+    // Prefer overlap-reconciled text (prefix + continuation) over only what
+    // streamed after the suppressor, so last_assistant matches history.
+    let reconciled = suppressor
+        .as_ref()
+        .map(|guard| guard.shown())
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| (!shown.trim().is_empty()).then(|| shown.clone()));
+    // Terminal leak with no clean answer: one quiet recovery now, before
+    // finalize gates can drop or retry the raw monologue.
+    if visible_parts.leaked && visible_parts.answer.trim().is_empty() && turn.calls.is_empty() {
+        let status = nyx_core::REPLY_RECOVERY_STATUS;
+        on_event(LoopEvent::Text(status.to_string()));
+        visible_parts.answer = status.to_string();
+        // Only replace an assistant row this step actually created. A fully
+        // leaked reply is often never saved, so a blind rposition would
+        // overwrite the previous turn.
+        let raw = last_assistant.clone();
+        last_assistant = status.to_string();
+        visible_stream::replace_or_push_this_step_assistant(history, &raw, &last_assistant);
+    } else if let Some(raw) = reconciled {
+        let save_meta = StepMeta {
+            turn_id: input.conversation_id.to_string(),
+            step_id: visible_stream::step_id(input.conversation_id, state.turns),
+            role: if turn.calls.is_empty() {
+                nyx_core::StepRole::Final
+            } else {
+                nyx_core::StepRole::PreTool
+            },
+            offered_tools: visible_stream::offered_tool_names(&prepared.req.tools),
+            requested_writing,
+            ..StepMeta::default()
+        };
+        if let Some(text) = visible_stream::assistant_history_text(&raw, &save_meta) {
+            last_assistant = restore_trailing_ws(&raw, &text);
+        } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
+            last_assistant = visible_parts.answer;
+        } else {
+            last_assistant =
+                nyx_core::collapse_exact_repeat_with(&raw, state.keep_repeat);
+        }
+    } else if visible_parts.leaked || !visible_parts.answer.is_empty() {
+        last_assistant = visible_parts.answer;
+    }
+
+    // Remember clean on-screen text for the next step's RepeatPrior even when
+    // PreTool scrub later omits it from history.
+    if !last_assistant.trim().is_empty() {
+        state.overlap_prior = Some(last_assistant.clone());
     }
 
     StepOutcome::Ready {

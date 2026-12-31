@@ -95,12 +95,22 @@ impl Engine {
     }
 
     /// Takes one signal: the beliefs learn from it now and the line waits in
-    /// memory for the next [`Engine::tick`]. Never touches the disk.
-    pub fn record(&mut self, signal: Signal) {
-        if self.beliefs.apply(&signal) && self.unsaved.len() < UNSAVED_MAX {
+    /// memory for the next [`Engine::tick`]. Never touches the disk. Says
+    /// whether a belief changed. A signal from before the last Forget
+    /// everything, or about a card revision already counted, leaves nothing.
+    pub fn record(&mut self, signal: Signal) -> bool {
+        if self.beliefs.predates_forget(signal.at_ms) {
+            return false;
+        }
+        let changed = self.beliefs.apply(&signal);
+        if !changed && signal.rev.is_some() {
+            return false;
+        }
+        if changed && self.unsaved.len() < UNSAVED_MAX {
             self.unsaved.push(signal.clone());
         }
         self.stream.record(signal);
+        changed
     }
 
     /// Writes what is due and says whether anything was written. Call it
@@ -153,12 +163,13 @@ impl Engine {
     }
 
     /// The user's Forget everything: the beliefs, the waiting signals and
-    /// the files.
-    pub fn forget_all(&mut self) -> Result<(), String> {
+    /// the files. Signals from `now_ms` or before never count again.
+    pub fn forget_all(&mut self, now_ms: u64) -> Result<(), String> {
         self.beliefs = Beliefs::default();
+        self.beliefs.forget_before(now_ms);
         self.stream = Stream::default();
         self.unsaved.clear();
-        store::forget_all(&self.config_dir)?;
+        store::forget_all(&self.config_dir, now_ms)?;
         context_log::forget_all(&self.config_dir)?;
         decide::with_state(&self.config_dir, decide::State::forget_learned);
         Ok(())

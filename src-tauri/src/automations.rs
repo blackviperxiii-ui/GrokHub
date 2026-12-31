@@ -579,6 +579,16 @@ pub fn run_now_preflight(
     gate: RunGate,
     route_ready: bool,
 ) -> Result<RunResult, String> {
+    if !nyx_core::mesh_collections::local_device_may_run_automation(config_dir, id) {
+        return Ok(RunResult {
+            text: String::new(),
+            error:
+                "That automation runs on another device. Use Run on this device to take ownership."
+                    .into(),
+            stop: "error".into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        });
+    }
     let _running = Running::claim(id)?;
     let job = load(config_dir)?
         .into_iter()
@@ -696,7 +706,11 @@ pub fn claim_due(
     let before = list.clone();
     let pick = nyx_core::due_automations(&list, clock.now_ms)
         .into_iter()
-        .find(|a| !skip.contains(&a.id) && !Running::holds(&a.id))
+        .find(|a| {
+            !skip.contains(&a.id)
+                && !Running::holds(&a.id)
+                && nyx_core::mesh_collections::local_device_may_run_automation(config_dir, &a.id)
+        })
         .map(|a| a.id);
     let mut claimed = None;
     for a in &mut list {
