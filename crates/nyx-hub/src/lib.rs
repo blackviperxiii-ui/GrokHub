@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 mod a2a_route;
+pub mod code_task;
 pub mod doctor;
 pub mod mcp_bridge;
 pub mod mesh_link;
@@ -56,6 +57,8 @@ pub enum Launch {
     /// `grokhub-hub node pair|offer|run|wake|status|forget`: this device as
     /// a companion of the app on another computer.
     Node,
+    /// `nyx-hub code-task --repo … --branch … --spec …`: headless coding hand-off.
+    CodeTask,
 }
 
 impl Launch {
@@ -73,6 +76,7 @@ impl Launch {
                 | Launch::RoutineRun
                 | Launch::RoutineManage
                 | Launch::Node
+                | Launch::CodeTask
                 | Launch::Doctor { .. }
         )
     }
@@ -90,6 +94,9 @@ pub fn askpass_socket(args: &[String]) -> Option<&str> {
 pub fn parse_args(args: &[String]) -> Launch {
     if args.get(1).map(String::as_str) == Some("node") {
         return Launch::Node;
+    }
+    if args.get(1).map(String::as_str) == Some("code-task") {
+        return Launch::CodeTask;
     }
     if args.get(1).map(String::as_str) == Some("bench")
         && args.get(2).map(String::as_str) == Some("local")
@@ -316,6 +323,20 @@ mod tests {
         );
         assert_eq!(parse_args(&args(&["nyx-hub", "routine"])), Launch::Serve);
         assert_eq!(parse_args(&args(&["nyx-hub", "node", "run"])), Launch::Node);
+        assert_eq!(
+            parse_args(&args(&[
+                "nyx-hub",
+                "code-task",
+                "--repo",
+                "/tmp/r",
+                "--branch",
+                "feat/x",
+                "--spec",
+                "s.md"
+            ])),
+            Launch::CodeTask
+        );
+        assert!(parse_args(&args(&["nyx-hub", "code-task"])).uses_os_stores());
         // Allow seals its grant with the keyring key, so the CLI needs the
         // keyring like a routine run does.
         assert!(parse_args(&args(&["nyx-hub", "routine", "allow", "x"])).uses_os_stores());

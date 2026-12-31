@@ -66,6 +66,8 @@ pub struct CodingTaskLog {
     pub executor: RoleTokens,
     pub retries: u32,
     pub escalations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_passed: Option<bool>,
 }
 
 /// In-memory accumulator for a single coding turn/task.
@@ -77,6 +79,7 @@ pub struct CodingTaskTracker {
     executor: RoleTokens,
     retries: u32,
     escalations: u32,
+    verify_passed: Option<bool>,
 }
 
 impl CodingTaskTracker {
@@ -109,11 +112,16 @@ impl CodingTaskTracker {
         self.escalations = self.escalations.saturating_add(1);
     }
 
+    pub fn set_verify_passed(&mut self, passed: bool) {
+        self.verify_passed = Some(passed);
+    }
+
     pub fn has_activity(&self) -> bool {
         self.planner.calls > 0
             || self.executor.calls > 0
             || self.retries > 0
             || self.escalations > 0
+            || self.verify_passed.is_some()
     }
 
     pub fn into_log(self, ts_ms: u64) -> CodingTaskLog {
@@ -125,6 +133,7 @@ impl CodingTaskTracker {
             executor: self.executor,
             retries: self.retries,
             escalations: self.escalations,
+            verify_passed: self.verify_passed,
         }
     }
 }

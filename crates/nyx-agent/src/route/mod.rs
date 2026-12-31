@@ -106,6 +106,7 @@ pub mod log;
 pub mod match_ask;
 pub mod online_availability;
 pub mod orchestration;
+pub mod planner_executor;
 pub mod policy;
 pub mod prefs;
 mod private_text;

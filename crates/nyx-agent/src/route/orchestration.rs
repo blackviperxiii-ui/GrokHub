@@ -3,6 +3,10 @@
 //! to a helper, instead of one agent doing it all.
 //!
 //! Off until the paired orchestrator eval (`live_eval --suite orchestrator
+//! Hybrid planner-lane / local-executor policy for coding WorkOrders lives in
+//! [`super::planner_executor`] (one WorkOrder per task; connecting a provider
+//! is the access grant — no extra opt-in).
+//!
 //! --ab orchestration`) shows it pays on long asks: `long_asks = true` in
 //! `orchestration.toml` turns it on. A passed eval writes that line only when
 //! the file isn't there yet, so a choice the user made by hand stands.

@@ -238,6 +238,8 @@ pub enum Route {
     Events,
     Remember,
     Tts,
+    /// Authenticated loopback-only coding-task hand-off.
+    CodeTask,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -265,7 +267,8 @@ pub fn route(method: &Method, url: &str) -> Route {
             (Method::Get, "/events") => Route::Events,
             (Method::Post, "/remember") => Route::Remember,
             (Method::Post, "/tts") => Route::Tts,
-            (_, "/hello" | "/events" | "/remember" | "/tts") => Route::Wrong(405),
+            (Method::Post, "/code-task") => Route::CodeTask,
+            (_, "/hello" | "/events" | "/remember" | "/tts" | "/code-task") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -1240,7 +1243,63 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
     let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events | Route::Remember | Route::Tts if !paired => refuse(req),
+        Route::Events | Route::Remember | Route::Tts | Route::CodeTask if !paired => refuse(req),
+        Route::CodeTask => {
+            // Loopback-only: outside orchestrators attach over authenticated
+            // loopback when Web Access is on; LAN peers use the desktop app.
+            if !req.remote_addr().ip().is_loopback() {
+                return send_json(
+                    req,
+                    403,
+                    &json!({ "ok": false, "error": "code-task is loopback-only." }),
+                );
+            }
+            let mut body = Vec::new();
+            let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
+            if read.is_err() || body.len() > MAX_BODY {
+                return send_json(
+                    req,
+                    413,
+                    &json!({ "ok": false, "error": "That code-task request is too big." }),
+                );
+            }
+            let Ok(args) = serde_json::from_slice::<Value>(&body) else {
+                return send_json(req, 400, &json!({ "ok": false, "error": "Bad code-task JSON." }));
+            };
+            let repo = args["repo"].as_str().unwrap_or("").trim();
+            let branch = args["branch"].as_str().unwrap_or("").trim();
+            let spec = args["spec"].as_str().unwrap_or("").trim();
+            if repo.is_empty() || branch.is_empty() || spec.is_empty() {
+                return send_json(
+                    req,
+                    400,
+                    &json!({ "ok": false, "error": "code-task needs repo, branch, and spec." }),
+                );
+            }
+            let req_task = nyx_agent::code_task::CodeTaskRequest {
+                repo: PathBuf::from(repo),
+                branch: branch.to_string(),
+                spec: PathBuf::from(spec),
+                local_only: args["localOnly"].as_bool().unwrap_or(false)
+                    || args["local_only"].as_bool().unwrap_or(false),
+                json: true,
+            };
+            let config = match &job.store_dir {
+                Some(dir) => dir.clone(),
+                None => nyx_core::paths::config_dir(),
+            };
+            match nyx_agent::code_task::run(&req_task, &config, None) {
+                Ok(result) => match serde_json::to_value(&result) {
+                    Ok(v) => send_json(req, 200, &v),
+                    Err(e) => send_json(
+                        req,
+                        500,
+                        &json!({ "ok": false, "error": format!("encode failed: {e}") }),
+                    ),
+                },
+                Err(e) => send_json(req, 400, &json!({ "ok": false, "error": e.message })),
+            }
+        }
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -1823,6 +1882,11 @@ mod tests {
             route(&Method::Post, "/remote/v1/call/send_chat"),
             Route::Call("send_chat".into())
         );
+        assert_eq!(
+            route(&Method::Post, "/remote/v1/code-task"),
+            Route::CodeTask
+        );
+        assert_eq!(route(&Method::Get, "/remote/v1/code-task"), Route::Wrong(405));
         assert_eq!(route(&Method::Post, "/remote/v1/call/"), Route::Wrong(404));
         assert_eq!(
             route(&Method::Get, "/remote/v1/call/send_chat"),
