@@ -22,6 +22,7 @@ export function attentionDeepLink(item: AttentionItem): HomeDeepLink | null {
       return { tab: "print-lab", anchorId: "printers", action: "open" };
     case "decision_inbox":
     case "helper_question":
+    case "agent_inbox":
       return {
         tab: "chat",
         ...(item.targetId ? { entityId: item.targetId } : {}),

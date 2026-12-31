@@ -1,5 +1,6 @@
 import { answerInbox, pulseAct, workboardResume, type BoardResume } from "../../api";
 import { newConversationId } from "../../Chat";
+import { actOnAgentRun } from "../agent-inbox/api";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
 import { printLabTelemetry } from "../print-lab/api";
 import {
@@ -180,6 +181,8 @@ export function directAction(
   deps: TriageDeps,
 ): { working: string; run: () => Promise<ActionOutcome> } | null {
   if (isConfirmAction(action)) return null;
+  // Agent Inbox resume uses the reversible Undo toast path (commitLowRisk).
+  if (action.kind === "resume" && item.source === "agent_inbox") return null;
   if (action.kind === "resume") {
     return { working: "Resuming the run…", run: () => resumeRun(item, deps) };
   }
@@ -286,6 +289,15 @@ export async function commitLowRiskAttentionAction(
   }
   if (item.source === "open_loop") {
     await dismissHomeOpenLoop(rawId);
+    return;
+  }
+  if (item.source === "agent_inbox") {
+    const id = Number(rawId);
+    if (!Number.isFinite(id) || id <= 0) {
+      throw new Error("Missing background task for this item.");
+    }
+    const inboxAction = action.kind === "resume" ? "resume" : "review";
+    await actOnAgentRun(id, inboxAction);
   }
 }
 
