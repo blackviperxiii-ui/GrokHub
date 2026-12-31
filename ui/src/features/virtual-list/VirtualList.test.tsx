@@ -10,6 +10,7 @@ import {
   VIRTUALIZE_THRESHOLD,
 } from "./flattenGroups";
 import { VirtualGrid, useLaneCount } from "./VirtualGrid";
+import { pageShellOf, scrollMarginOf } from "./scrollParent";
 import { VirtualList, type VirtualListHandle } from "./VirtualList";
 
 type ResizeCb = (entries: ResizeObserverEntry[]) => void;
@@ -45,6 +46,26 @@ describe("virtual-list flattenGroups", () => {
     );
     const idx = findItemIndex(rows, (item) => item.id === 2);
     expect(idx).toBe(2);
+  });
+});
+
+describe("page-shell scroll parent", () => {
+  it("finds the nearest page-shell and measures scroll margin", () => {
+    const shell = document.createElement("div");
+    shell.className = "page-shell";
+    const list = document.createElement("div");
+    shell.append(list);
+    document.body.append(shell);
+    Object.defineProperty(shell, "scrollTop", { value: 12, configurable: true });
+    list.getBoundingClientRect = () =>
+      ({ top: 80, left: 0, width: 100, height: 40, right: 100, bottom: 120, x: 0, y: 80, toJSON: () => ({}) }) as DOMRect;
+    shell.getBoundingClientRect = () =>
+      ({ top: 40, left: 0, width: 100, height: 400, right: 100, bottom: 440, x: 0, y: 40, toJSON: () => ({}) }) as DOMRect;
+
+    expect(pageShellOf(list)).toBe(shell);
+    expect(scrollMarginOf(list, shell)).toBe(52);
+
+    shell.remove();
   });
 });
 

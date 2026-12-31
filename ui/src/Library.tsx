@@ -33,6 +33,7 @@ import {
 import { errorText } from "./errorText";
 import { Lightbox } from "./features/chat/Lightbox";
 import { copyText } from "./features/clipboard/copyText";
+import { VirtualGrid, shouldVirtualize } from "./features/virtual-list";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
@@ -996,6 +997,7 @@ export function Library({
   const [loadTry, setLoadTry] = useState(0);
   const [busy, setBusy] = useState(false);
   const asked = useRef(new Set<string>());
+  const libScroll = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let live = true;
@@ -1059,6 +1061,7 @@ export function Library({
   const objective = objectiveText(mission);
   const shown =
     page || bnet.length > 0 ? filterTiles(page?.games ?? [], bnet, tab, query, objective) : [];
+  const virtualizeLibraryGrid = shouldVirtualize(shown.length);
   const tile = shown.find((t) => samePick(picked, pickOf(t))) ?? shown[0];
 
   const steamId = tile?.kind === "steam" ? tile.game.appId : undefined;
@@ -1182,33 +1185,67 @@ export function Library({
           )}
           {tile && (
             <SplitPane className="library-body" ratio="minmax(0, 1fr) clamp(300px, 24cqi, 440px)">
-              <FluidGrid
-                as="ul"
-                className="library-grid"
-                minItemWidth="clamp(144px, 14cqi, 210px)"
-                aria-label="Games"
-              >
-                {shown.map((t) => (
-                  <Tile
-                    key={tileKey(t)}
-                    tile={t}
-                    src={
-                      t.kind === "steam"
-                        ? covers[coverKey(t.game.appId, "tall")]
-                        : covers[bnetCoverKey(t.game.product, "tall")]
-                    }
-                    picked={samePick(picked ?? pickOf(tile), pickOf(t))}
-                    onPick={() => {
-                      setNote(null);
-                      setPicked(pickOf(t));
-                    }}
-                    onWant={() => {
-                      if (t.kind === "steam") wantSteam(t.game.appId, "tall");
-                      else wantBnet(t.game.product, "tall");
-                    }}
+              {virtualizeLibraryGrid ? (
+                <div ref={libScroll} className="library-grid-scroller">
+                  <VirtualGrid
+                    items={shown}
+                    itemKey={(t) => tileKey(t)}
+                    minItemWidthPx={168}
+                    gapPx={12}
+                    estimateSize={() => 210}
+                    getScrollElement={() => libScroll.current}
+                    renderItem={(t) => (
+                      <Tile
+                        tile={t}
+                        src={
+                          t.kind === "steam"
+                            ? covers[coverKey(t.game.appId, "tall")]
+                            : covers[bnetCoverKey(t.game.product, "tall")]
+                        }
+                        picked={samePick(picked ?? pickOf(tile), pickOf(t))}
+                        onPick={() => {
+                          setNote(null);
+                          setPicked(pickOf(t));
+                        }}
+                        onWant={() => {
+                          if (t.kind === "steam") wantSteam(t.game.appId, "tall");
+                          else wantBnet(t.game.product, "tall");
+                        }}
+                      />
+                    )}
+                    ariaLabel="Games"
+                    className="library-grid library-grid--virtual"
                   />
-                ))}
-              </FluidGrid>
+                </div>
+              ) : (
+                <FluidGrid
+                  as="ul"
+                  className="library-grid"
+                  minItemWidth="clamp(144px, 14cqi, 210px)"
+                  aria-label="Games"
+                >
+                  {shown.map((t) => (
+                    <Tile
+                      key={tileKey(t)}
+                      tile={t}
+                      src={
+                        t.kind === "steam"
+                          ? covers[coverKey(t.game.appId, "tall")]
+                          : covers[bnetCoverKey(t.game.product, "tall")]
+                      }
+                      picked={samePick(picked ?? pickOf(tile), pickOf(t))}
+                      onPick={() => {
+                        setNote(null);
+                        setPicked(pickOf(t));
+                      }}
+                      onWant={() => {
+                        if (t.kind === "steam") wantSteam(t.game.appId, "tall");
+                        else wantBnet(t.game.product, "tall");
+                      }}
+                    />
+                  ))}
+                </FluidGrid>
+              )}
               <aside className="library-detail card" aria-label="Game details">
                 <div className="library-detail-hero">
                   <Art

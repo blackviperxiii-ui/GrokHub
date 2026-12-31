@@ -49,6 +49,13 @@ import { MemoryMap } from "./MemoryMap";
 import { NO_NOTICES, pushToastOnly, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
+import {
+  VirtualList,
+  flattenGroups,
+  shouldVirtualize,
+  usePageShellScroll,
+  type VirtualListGroup,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { inShell } from "./transport";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
@@ -310,6 +317,9 @@ export function Memory({
   const [lineGlobal, setLineGlobal] = useState(false);
   const [query, setQuery] = useState("");
   const searchEpoch = useRef(0);
+  const memoryListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: memoryScrollParent, scrollMargin: memoryScrollMargin } =
+    usePageShellScroll(memoryListAnchor);
   const [hits, setHits] = useState<MemoryHit[] | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [editId, setEditId] = useState<string | null>(null);
@@ -1444,14 +1454,38 @@ export function Memory({
                     )}
                   </div>
                 )}
-                {groupRows(shown).map(([group, list]) => (
-                  <div key={group} className="memory-group">
-                    <h3>{group}</h3>
-                    <ul className="rows" aria-label={group}>
-                      {list.map(row)}
-                    </ul>
+                {shouldVirtualize(shown.length) ? (
+                  <div ref={memoryListAnchor} className="memory-virtual">
+                    <VirtualList
+                      rows={flattenGroups(
+                        groupRows(shown).map(
+                          ([group, list]): VirtualListGroup<MemoryRow> => ({
+                            key: group,
+                            label: group,
+                            items: list,
+                          }),
+                        ),
+                        (line) => line.id,
+                      )}
+                      getScrollElement={() => memoryScrollParent}
+                      scrollMargin={memoryScrollMargin}
+                      estimateSize={(_index, flat) => (flat?.type === "header" ? 40 : 120)}
+                      renderRow={(flat) =>
+                        flat.type === "header" ? <h3>{flat.label}</h3> : row(flat.item)
+                      }
+                      className="memory-virtual-list"
+                    />
                   </div>
-                ))}
+                ) : (
+                  groupRows(shown).map(([group, list]) => (
+                    <div key={group} className="memory-group">
+                      <h3>{group}</h3>
+                      <ul className="rows" aria-label={group}>
+                        {list.map(row)}
+                      </ul>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}

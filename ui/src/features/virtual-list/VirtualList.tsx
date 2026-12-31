@@ -99,6 +99,7 @@ function VirtualListInner<T>(
     [headerIndexes, stickyHeader],
   );
 
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual manages its own memoization
   const virtualizer = useVirtualizer({
     count: rows.length,
     useFlushSync: false,
@@ -188,12 +189,17 @@ function VirtualListInner<T>(
           if (!row) return null;
           const isHeader = row.type === "header";
           const isActiveSticky = isHeader && virtualRow.index === activeSticky;
-          const rowClass = isActiveSticky
-            ? "virtual-list-header"
-            : "virtual-list-row";
-          const style: CSSProperties = {
-            transform: `translateY(${virtualRow.start}px)`,
-          };
+          // Active sticky headers must not use transform — it creates a
+          // containing block and breaks position:sticky against the scroller.
+          const style: CSSProperties = isActiveSticky
+            ? { zIndex: 1 }
+            : {
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${virtualRow.start}px)`,
+              };
           const itemA11y =
             row.type === "item"
               ? {
@@ -209,7 +215,7 @@ function VirtualListInner<T>(
               ref={virtualizer.measureElement}
               data-index={virtualRow.index}
               data-est-size={virtualRow.size}
-              className={rowClass}
+              className={isActiveSticky ? "virtual-list-header" : "virtual-list-row"}
               style={style}
               {...itemA11y}
             >

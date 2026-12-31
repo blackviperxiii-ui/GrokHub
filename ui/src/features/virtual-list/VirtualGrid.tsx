@@ -27,7 +27,7 @@ export function useLaneCount(
     const observer = new ResizeObserver(read);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [gapPx, minItemWidthPx]);
+  }, [gapPx, minItemWidthPx, ref]);
   return lanes;
 }
 
@@ -88,6 +88,7 @@ export function VirtualGrid<T>({
   const useVirtual = forceVirtual || shouldVirtualize(items.length);
   const rowCount = Math.max(1, Math.ceil(items.length / Math.max(lanes, 1)));
 
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual manages its own memoization
   const virtualizer = useVirtualizer({
     count: items.length,
     lanes,

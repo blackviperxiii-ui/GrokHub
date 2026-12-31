@@ -9,17 +9,16 @@
 }
 
 .virtual-list-row {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
   box-sizing: border-box;
+  width: 100%;
 }
 
 .virtual-list-header {
   position: sticky;
   top: 0;
   z-index: 1;
+  width: 100%;
+  box-sizing: border-box;
   background: var(--panel, var(--bg));
 }
 
