@@ -1,5 +1,7 @@
 //! Hub snapshot build / merge. No secrets. Last-write-wins per record.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -11,6 +13,85 @@ pub const AMR_DELTA_VERSION: u8 = 1;
 pub const AMR_DELTA_CHUNK_ID: &str = "amr-delta";
 /// Prefix of the chunk identifier bound in [`SyncChunkAad`] for attachment blob chunks.
 pub const ATTACH_BLOB_CHUNK_PREFIX: &str = "attach-blob:";
+
+/// Causal relationship between two [`VersionVector`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CausalOrder {
+    Equal,
+    After,
+    Before,
+    Concurrent,
+}
+
+/// Compact per-device logical counter map tracking causal edit ancestry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionVector {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, u64>,
+}
+
+impl VersionVector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.values().all(|v| *v == 0)
+    }
+
+    pub fn get(&self, node_id: &str) -> u64 {
+        self.entries.get(node_id).copied().unwrap_or(0)
+    }
+
+    /// Increment `node_id`'s logical counter by 1.
+    pub fn bump(&mut self, node_id: &str) -> u64 {
+        let key = node_id.trim();
+        if key.is_empty() {
+            return 0;
+        }
+        let next = self.get(key).saturating_add(1);
+        self.entries.insert(key.to_string(), next);
+        next
+    }
+
+    /// Element-wise max merge with `other`.
+    pub fn merge(&mut self, other: &Self) {
+        for (node, count) in &other.entries {
+            if *count == 0 {
+                continue;
+            }
+            let slot = self.entries.entry(node.clone()).or_insert(0);
+            *slot = (*slot).max(*count);
+        }
+    }
+
+    /// True when every entry in `self` is `>=` the corresponding entry in `other`.
+    pub fn dominates(&self, other: &Self) -> bool {
+        other.entries.iter().all(|(k, v)| self.get(k) >= *v)
+    }
+
+    /// True when `self` dominates `other` and has at least one strictly larger entry.
+    pub fn strictly_dominates(&self, other: &Self) -> bool {
+        self.dominates(other) && self.entries.iter().any(|(k, v)| *v > other.get(k))
+    }
+
+    /// Compare `self` relative to `other`.
+    pub fn compare(&self, other: &Self) -> CausalOrder {
+        let a_dom = self.dominates(other);
+        let b_dom = other.dominates(self);
+        match (a_dom, b_dom) {
+            (true, true) => CausalOrder::Equal,
+            (true, false) => CausalOrder::After,
+            (false, true) => CausalOrder::Before,
+            (false, false) => CausalOrder::Concurrent,
+        }
+    }
+
+    pub fn is_concurrent_with(&self, other: &Self) -> bool {
+        self.compare(other) == CausalOrder::Concurrent
+    }
+}
 
 /// Wire form of the mesh hybrid logical clock. Optional on records so older
 /// peers keep using `updated_ms` / `deleted_at_ms`.
@@ -47,6 +128,9 @@ pub struct SyncCaps {
     pub chat_state: bool,
     #[serde(default)]
     pub personal_locations: bool,
+    /// Optional per-device max attachment size in bytes advertised to peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_max_bytes: Option<u64>,
 }
 
 /// One helper file listed in a skill bundle. `data_b64` carries the bytes
@@ -125,6 +209,10 @@ pub struct AmrSyncNode {
     pub rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_for: Option<String>,
 }
 
 /// One AMR graph edge inside an E2EE sync delta.
@@ -156,6 +244,10 @@ pub struct SkillSyncRecord {
     pub enabled_hlc: Option<SyncHlc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_for: Option<String>,
     /// `None` means a legacy peer omitted the manifest; do not delete helpers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helpers: Option<Vec<SkillHelperFile>>,
@@ -247,6 +339,33 @@ pub struct BlobChunk {
     pub data_b64: String,
 }
 
+/// One causal-tracked editable document (`SOUL.md`, `USER.md`, Workboard card, or routine definition).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableItemRecord {
+    /// `"memory_doc"`, `"workboard_card"`, or `"routine"`.
+    pub kind: String,
+    pub item_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub content_hash: String,
+    #[serde(default)]
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_for: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at_ms: u64,
+}
+
 /// One allowlisted collection item or tombstone inside an E2EE sync delta.
 ///
 /// Payloads are explicit allowlists per kind — never a raw local store dump.
@@ -272,6 +391,38 @@ pub struct CollectionSyncRecord {
     /// Allowlisted payload; absent on tombstones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
+}
+
+/// A synced E2EE conflict copy created when concurrent differing edits collide.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictCopy {
+    pub conflict_id: String,
+    /// `"skill"`, `"amr_node"`, `"memory_doc"`, `"workboard_card"`, or `"routine"`.
+    pub kind: String,
+    pub item_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub other_body: String,
+    #[serde(default)]
+    pub other_hash: String,
+    #[serde(default)]
+    pub other_device: String,
+    #[serde(default)]
+    pub other_updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_vv: Option<VersionVector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blob_refs: Vec<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_hlc: Option<SyncHlc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_vv: Option<VersionVector>,
 }
 
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
@@ -300,6 +451,10 @@ pub struct AmrDelta {
     pub gone_prefs: Vec<GonePref>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_tombstones: Vec<AmrEdgeTombstone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editable_items: Vec<EditableItemRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_copies: Vec<SyncConflictCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<SyncCaps>,
     /// Workboard, open loops, pins, notices, Print Lab, learning, routines.
@@ -320,6 +475,8 @@ impl AmrDelta {
             && self.chat_states.is_empty()
             && self.gone_prefs.is_empty()
             && self.edge_tombstones.is_empty()
+            && self.editable_items.is_empty()
+            && self.conflict_copies.is_empty()
             && self.collections.is_empty()
     }
 }
@@ -545,6 +702,7 @@ mod tests {
                 }),
                 rev: 5,
                 hlc: None,
+                ..AmrSyncNode::default()
             }],
             edges: vec![AmrSyncEdge {
                 from: "fact-new".into(),

@@ -35,6 +35,8 @@ import { Menu, MenuItem } from "./Menu";
 import { ConfirmRow, PageHead, StatusLine, useNote, type Note } from "./ui";
 import { WorkflowDetail } from "./ProofDrawer";
 import { WorkflowRail, hasWorkflow } from "./WorkflowRail";
+import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
+import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import {
   AttachFailed,
   WorkflowPicker,
@@ -157,6 +159,7 @@ export function Workboard({
     onMove: (index) => selectKind(kindOrder[index] ?? kind),
   });
   const [page, setPage] = useState<BoardPage | null>(null);
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts();
   const [pick, setPick] = useState<WorkflowPick>(null);
   /** A card that was added but whose workflow did not start: Attach again. */
   const [reattach, setReattach] = useState<{ id: string; pick: NonNullable<WorkflowPick> } | null>(
@@ -633,6 +636,8 @@ export function Workboard({
                     <BoardCardRow
                       key={card.id}
                       card={card}
+                      syncConflict={findConflictForItem(syncConflicts, "workboard_card", card.id)}
+                      onResolveSyncConflict={resolveSyncConflict}
                       lane={col.lane}
                       lanes={lanes}
                       at={at}
@@ -1211,6 +1216,8 @@ type CardText = { title: string; detail: string };
 
 function BoardCardRow({
   card,
+  syncConflict,
+  onResolveSyncConflict,
   lane,
   lanes,
   at,
@@ -1239,6 +1246,8 @@ function BoardCardRow({
   onError,
 }: {
   card: BoardCard;
+  syncConflict?: import("./features/sync/syncApi").SyncConflictCopy;
+  onResolveSyncConflict?: (conflictId: string, choice: import("./features/sync/syncApi").ConflictChoice) => Promise<void>;
   lane: BoardLane;
   lanes: Lanes;
   at: number;
@@ -1433,6 +1442,9 @@ function BoardCardRow({
               <span className="work-badge due" title={dueLocalValue(card.dueAt)}>
                 Due {new Date(card.dueAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
               </span>
+            )}
+            {syncConflict && onResolveSyncConflict && (
+              <SyncConflictBadge conflict={syncConflict} onResolve={onResolveSyncConflict} />
             )}
             {meta.length > 0 && <span className="card-status">{meta.join(" · ")}</span>}
           </div>

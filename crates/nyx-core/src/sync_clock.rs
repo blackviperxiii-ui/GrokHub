@@ -233,6 +233,53 @@ pub fn observe_remote(
     clock.observe(remote, wall_ms)
 }
 
+/// Stable, non-colliding VersionVector node identifier for this `config_dir`.
+///
+/// Never returns `"local"` when two separate devices could collide; if no
+/// explicit ID or `hub-state.json` `device_id` exists, generates a random
+/// `node-<hex>` ID and persists it in `sync-clock.json`.
+pub fn local_vv_node_id(config_dir: &Path, hint: &str) -> String {
+    let trimmed = hint.trim();
+    if !trimmed.is_empty() && trimmed != "local" {
+        if let Ok(mut c) = SyncClock::load(config_dir, trimmed) {
+            if c.node_id != trimmed {
+                c.node_id = trimmed.to_string();
+                let _ = c.persist_unlocked();
+            }
+        }
+        return trimmed.to_string();
+    }
+    if let Ok(c) = SyncClock::load(config_dir, "") {
+        let existing = c.node_id.trim();
+        if !existing.is_empty() && existing != "local" {
+            return existing.to_string();
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(config_dir.join("hub-state.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(id) = val
+            .get("deviceId")
+            .or_else(|| val.get("device_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local")
+    {
+        if let Ok(mut c) = SyncClock::load(config_dir, id) {
+            c.node_id = id.to_string();
+            let _ = c.persist_unlocked();
+        }
+        return id.to_string();
+    }
+    let mut bytes = [0u8; 8];
+    crate::fill_random(&mut bytes);
+    let generated = format!("node-{}", hex::encode(bytes));
+    if let Ok(mut c) = SyncClock::load(config_dir, &generated) {
+        c.node_id = generated.clone();
+        let _ = c.persist_unlocked();
+    }
+    generated
+}
+
 /// Quiet Devices status when a peer's clock looks wrong.
 pub const CLOCK_SKEW_STATUS: &str = "clock looks wrong";
 

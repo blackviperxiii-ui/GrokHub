@@ -545,6 +545,9 @@ pub fn local_sync_caps(config_dir: &Path) -> crate::hub_sync::SyncCaps {
     crate::hub_sync::SyncCaps {
         chat_state: true,
         personal_locations: bool_or(config_dir, SYNC_PERSONAL_LOCATIONS_KEY, false),
+        attachment_max_bytes: Some(crate::sync_settings::effective_attachment_max_bytes(
+            config_dir,
+        )),
     }
 }
 

@@ -175,8 +175,8 @@ pub struct ForgetReport {
 }
 
 /// Every live node plus how many sealed ones stayed shut.
-pub(super) struct Loaded {
-    pub(super) nodes: Vec<Node>,
+pub(crate) struct Loaded {
+    pub(crate) nodes: Vec<Node>,
     pub(super) locked: usize,
     pub(super) why: Option<String>,
 }
@@ -731,7 +731,7 @@ impl AmrStore {
 
     /// Every node that is not tombstoned, sorted by file name. Sealed nodes
     /// that can't be opened are counted in `locked`. A bad file is skipped.
-    pub(super) fn load_live(&self) -> Loaded {
+    pub(crate) fn load_live(&self) -> Loaded {
         self.load_nodes(false)
     }
 
@@ -1431,6 +1431,14 @@ impl AmrStore {
         Ok(())
     }
 
+    fn sync_config_dir(&self) -> &Path {
+        if self.root.file_name().and_then(|n| n.to_str()) == Some("amr") {
+            self.root.parent().unwrap_or(&self.root)
+        } else {
+            &self.root
+        }
+    }
+
     /// Restore AMR `nodes/` and `edges/edges.jsonl` from a `sync-backups/<backup_name>`
     /// snapshot and rebuild `index.sqlite`. Returns `false` if the snapshot is missing.
     pub fn restore_sync_backup(&self, backup_name: &str) -> Result<bool, AmrError> {
@@ -1635,6 +1643,8 @@ impl AmrStore {
                         tombstone: local.tombstone,
                         rev: node_meta.rev,
                         hlc: Some(nyx_proto::hub_sync::SyncHlc::from_ms(node_meta.updated_ms)),
+                        vv: node_meta.vv.clone(),
+                        resolution_for: node_meta.resolution_for.clone(),
                     };
                     let len = json_len(&node);
                     if taken && used.saturating_add(len) > max_bytes {
@@ -1830,6 +1840,10 @@ impl AmrStore {
         let mut plan = MergePlan::default();
         let mut paused_overrides: BTreeMap<String, u64> = BTreeMap::new();
         let mut bump_tombstone_revs: Vec<String> = Vec::new();
+        let mut merged_vvs: BTreeMap<
+            String,
+            (Option<nyx_proto::hub_sync::VersionVector>, Option<String>),
+        > = BTreeMap::new();
         let mut seen_node_ids: BTreeMap<String, AmrSyncNode> = BTreeMap::new();
 
         for remote in &delta.nodes {
@@ -1904,12 +1918,185 @@ impl AmrStore {
 
             let (merged, is_new, changed) = match &local.node {
                 Some(l_node) => {
-                    let merged = merge_live_nodes(l_node, &r_node, remote.updated_ms);
-                    let content_differs = merged.to_markdown() != l_node.to_markdown()
-                        || merged.sensitivity.sealed() != local.has_sealed;
-                    (merged, false, content_differs)
+                    let local_md = l_node.to_markdown();
+                    let remote_md = r_node.to_markdown();
+                    let local_meta = current_meta.nodes.get(id_str);
+                    let local_vv = local_meta.and_then(|m| m.vv.clone());
+                    let remote_vv = remote.vv.clone();
+                    let mut out_vv = local_vv.clone();
+                    if let Some(rvv) = &remote_vv {
+                        let slot =
+                            out_vv.get_or_insert_with(nyx_proto::hub_sync::VersionVector::default);
+                        slot.merge(rvv);
+                    }
+                    let out_res = remote
+                        .resolution_for
+                        .clone()
+                        .or_else(|| local_meta.and_then(|m| m.resolution_for.clone()));
+                    if let Some(res_cid) = &remote.resolution_for {
+                        let cfg = self.sync_config_dir();
+                        let _ = crate::sync_conflicts::mark_conflict_resolved_remote(
+                            cfg,
+                            res_cid,
+                            remote.hlc.clone(),
+                            out_vv.clone(),
+                        );
+                    }
+                    if let (Some(lvv), Some(rvv)) = (&local_vv, &remote_vv) {
+                        match lvv.compare(rvv) {
+                            nyx_proto::hub_sync::CausalOrder::Before => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                let mut out = r_node;
+                                out.created = earlier_timestamp(&l_node.created, &out.created);
+                                out.sensitivity =
+                                    max_sensitivity(l_node.sensitivity, out.sensitivity);
+                                let content_differs = out.to_markdown() != local_md
+                                    || out.sensitivity.sealed() != local.has_sealed;
+                                (out, false, content_differs)
+                            }
+                            nyx_proto::hub_sync::CausalOrder::After => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                let mut out = l_node.clone();
+                                out.created = earlier_timestamp(&l_node.created, &r_node.created);
+                                out.sensitivity =
+                                    max_sensitivity(l_node.sensitivity, r_node.sensitivity);
+                                let content_differs = out.to_markdown() != local_md
+                                    || out.sensitivity.sealed() != local.has_sealed;
+                                (out, false, content_differs)
+                            }
+                            nyx_proto::hub_sync::CausalOrder::Equal => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                if local_md == remote_md && l_node.sensitivity == r_node.sensitivity
+                                {
+                                    (l_node.clone(), false, false)
+                                } else {
+                                    let merged =
+                                        merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                                    let content_differs = merged.to_markdown() != local_md
+                                        || merged.sensitivity.sealed() != local.has_sealed;
+                                    (merged, false, content_differs)
+                                }
+                            }
+                            nyx_proto::hub_sync::CausalOrder::Concurrent => {
+                                let local_hash = crate::sync_conflicts::body_hash(&local_md);
+                                let remote_hash = crate::sync_conflicts::body_hash(&remote_md);
+                                let l_ms = parse_node_updated_ms(l_node).unwrap_or(0);
+                                let r_ms = parse_node_updated_ms(&r_node)
+                                    .unwrap_or(0)
+                                    .max(remote.updated_ms);
+                                let l_digest = sha256_bytes(&local_md);
+                                let r_digest = sha256_bytes(&remote_md);
+                                let remote_wins = (r_ms, r_digest) > (l_ms, l_digest);
+                                let local_hlc = crate::sync_clock::Hlc::from_ms(
+                                    local_meta.map_or(l_ms, |m| m.updated_ms),
+                                    "local",
+                                );
+                                let remote_hlc = remote
+                                    .hlc
+                                    .as_ref()
+                                    .map(crate::sync_clock::Hlc::from)
+                                    .unwrap_or_else(|| {
+                                        crate::sync_clock::Hlc::from_ms(
+                                            remote.updated_ms,
+                                            &delta.source_device_id,
+                                        )
+                                    });
+                                let winner = merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                                if local_hash != remote_hash
+                                    && remote.resolution_for.is_none()
+                                    && local_meta
+                                        .and_then(|m| m.resolution_for.as_deref())
+                                        .is_none()
+                                {
+                                    let cfg = self.sync_config_dir();
+                                    let (
+                                        loser_body,
+                                        loser_hash,
+                                        loser_device,
+                                        loser_ms,
+                                        loser_hlc,
+                                        loser_vv,
+                                    ) = if remote_wins {
+                                        (
+                                            local_md.clone(),
+                                            local_hash.clone(),
+                                            crate::sync_clock::local_vv_node_id(cfg, ""),
+                                            local_meta.map_or(l_ms, |m| m.updated_ms),
+                                            nyx_proto::hub_sync::SyncHlc::from(&local_hlc),
+                                            lvv.clone(),
+                                        )
+                                    } else {
+                                        (
+                                            remote_md.clone(),
+                                            remote_hash.clone(),
+                                            delta.source_device_id.clone(),
+                                            remote.updated_ms,
+                                            nyx_proto::hub_sync::SyncHlc::from(&remote_hlc),
+                                            rvv.clone(),
+                                        )
+                                    };
+                                    let cid = crate::sync_conflicts::stable_conflict_id(
+                                        "amr_node",
+                                        id_str,
+                                        &local_hash,
+                                        &remote_hash,
+                                    );
+                                    let _ = crate::sync_conflicts::record_version_history(
+                                        cfg,
+                                        "amr_node",
+                                        id_str,
+                                        &loser_body,
+                                        &loser_hash,
+                                        &loser_device,
+                                        now_ms,
+                                    );
+                                    let _ = crate::sync_conflicts::record_conflict_copy(
+                                        cfg,
+                                        nyx_proto::hub_sync::SyncConflictCopy {
+                                            conflict_id: cid,
+                                            kind: "amr_node".into(),
+                                            item_id: id_str.clone(),
+                                            title: l_node.body.chars().take(80).collect(),
+                                            other_body: loser_body,
+                                            other_hash: loser_hash,
+                                            other_device: loser_device,
+                                            other_updated_ms: loser_ms,
+                                            other_hlc: Some(loser_hlc),
+                                            other_vv: Some(loser_vv),
+                                            blob_refs: Vec::new(),
+                                            resolved: false,
+                                            resolved_hlc: None,
+                                            resolved_vv: None,
+                                        },
+                                    );
+                                    let content_differs = winner.to_markdown() != local_md
+                                        || winner.sensitivity.sealed() != local.has_sealed;
+                                    merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                    (winner, false, content_differs)
+                                } else {
+                                    // Identical concurrent content or concurrent resolution: converge cleanly.
+                                    let content_differs = winner.to_markdown() != local_md
+                                        || winner.sensitivity.sealed() != local.has_sealed;
+                                    merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                    (winner, false, content_differs)
+                                }
+                            }
+                        }
+                    } else {
+                        let merged = merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                        let content_differs = merged.to_markdown() != local_md
+                            || merged.sensitivity.sealed() != local.has_sealed;
+                        merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                        (merged, false, content_differs)
+                    }
                 }
-                None => (r_node, true, true),
+                None => {
+                    merged_vvs.insert(
+                        id_str.clone(),
+                        (remote.vv.clone(), remote.resolution_for.clone()),
+                    );
+                    (r_node, true, true)
+                }
             };
 
             if changed {
@@ -2029,6 +2216,26 @@ impl AmrStore {
             self.rebuild_sync_index()?;
         }
         self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
+        if !merged_vvs.is_empty()
+            && let Ok(mut post_meta) = read_sync_meta(&self.root)
+        {
+            let mut dirty = false;
+            for (nid, (vv, res)) in &merged_vvs {
+                if let Some(entry) = post_meta.nodes.get_mut(nid) {
+                    if let Some(v) = vv {
+                        entry.vv = Some(v.clone());
+                        dirty = true;
+                    }
+                    if res.is_some() {
+                        entry.resolution_for = res.clone();
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = write_sync_meta(&self.root, &post_meta);
+            }
+        }
         self.mark_nodes_from_peer(
             &delta.source_device_id,
             delta.nodes.iter().map(|n| n.id.as_str()),
@@ -2238,6 +2445,9 @@ impl AmrStore {
                 } else {
                     0
                 };
+                let mut vv = prev.as_ref().and_then(|p| p.vv.clone()).unwrap_or_default();
+                let node_id = crate::sync_clock::local_vv_node_id(self.sync_config_dir(), "");
+                vv.bump(&node_id);
                 meta.nodes.insert(
                     id_str.clone(),
                     SyncNodeMeta {
@@ -2249,6 +2459,8 @@ impl AmrStore {
                         tombstone_at_ms,
                         origin_node: None,
                         held_by: BTreeSet::new(),
+                        vv: Some(vv),
+                        resolution_for: prev.as_ref().and_then(|p| p.resolution_for.clone()),
                     },
                 );
                 changed = true;
@@ -2337,6 +2549,10 @@ struct SyncNodeMeta {
     origin_node: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     held_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vv: Option<nyx_proto::hub_sync::VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_for: Option<String>,
 }
 
 #[derive(Default)]
