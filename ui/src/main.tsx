@@ -2,11 +2,13 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { hideBrowserMenu } from "./browserMenu";
 import { ErrorBoundary, installGlobalErrorReporting } from "./features/error-reports/ErrorBoundary";
+import { resumeSavedVisionGuards } from "./features/print-lab/visionRearm";
 import { startPulseModels } from "./features/pulse-models/worker";
 import { registerPwa } from "./pwa";
 import "./styles.css";
 import { Root } from "./Pair";
 import { applyCachedTheme, applyHostOs } from "./theme";
+import { inShell } from "./transport";
 
 // Paint in last time's theme; Settings corrects it once it loads.
 applyCachedTheme();
@@ -25,6 +27,10 @@ if (root) {
       </ErrorBoundary>
     </StrictMode>,
   );
+}
+
+if (inShell()) {
+  resumeSavedVisionGuards();
 }
 
 // Phone smoke builds drive their own UI; other builds leave this out.

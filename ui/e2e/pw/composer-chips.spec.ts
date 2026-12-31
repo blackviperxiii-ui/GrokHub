@@ -17,6 +17,8 @@ type Setup = {
   /** Close the side column. */
   wide?: boolean;
   theme?: string;
+  /** Turn Settings → Behavior → Sentence autocomplete on. */
+  autocomplete?: boolean;
 };
 
 const THREE: Chip[] = [
@@ -37,6 +39,8 @@ async function open(page: Page, setup: Setup) {
   await page.addInitScript((given) => {
     // Runs before the stub is there: wrap it when the page's own code asks.
     let stub: Window["__TAURI_INTERNALS__"];
+    const ghostSuggestCalls: string[] = [];
+    (window as unknown as { __ghostSuggestCalls?: string[] }).__ghostSuggestCalls = ghostSuggestCalls;
     Object.defineProperty(window, "__TAURI_INTERNALS__", {
       configurable: true,
       get: () => stub,
@@ -44,7 +48,7 @@ async function open(page: Page, setup: Setup) {
         const real = next.invoke.bind(next);
         const gone = new Set<string>();
         next.invoke = async (cmd, args) => {
-          const a = (args ?? {}) as { id?: string; picked?: boolean; answer?: string };
+          const a = (args ?? {}) as { id?: string; picked?: boolean; answer?: string; draft?: string };
           if (cmd === "chip_outcome") {
             if (a.picked === false) gone.add(a.id ?? "");
             return true;
@@ -74,13 +78,34 @@ async function open(page: Page, setup: Setup) {
             const models = (await real(cmd, args)) as { openrouter: object };
             return { ...models, openrouter: { ...models.openrouter, connection: "connected" } };
           }
+          if (cmd === "get_behavior" && given.autocomplete) {
+            const behavior = (await real(cmd, args)) as {
+              closeToTray: boolean;
+              behavior: Record<string, unknown>;
+            };
+            return {
+              ...behavior,
+              behavior: { ...behavior.behavior, autocomplete: true },
+            };
+          }
+          if (cmd === "composer_ghost_suggest") {
+            ghostSuggestCalls.push(typeof a.draft === "string" ? a.draft : "");
+            return " world";
+          }
           if (cmd === "send_chat" && given.streaming) return new Promise(() => {});
           return real(cmd, args);
         };
         stub = next;
       },
     });
-  }, { chips: setup.chips ?? THREE, project: setup.project, shot: setup.shot, models: setup.models, streaming: setup.streaming });
+  }, {
+    chips: setup.chips ?? THREE,
+    project: setup.project,
+    shot: setup.shot,
+    models: setup.models,
+    streaming: setup.streaming,
+    autocomplete: setup.autocomplete ?? false,
+  });
   await bootShell(page, setup.theme);
   await openView(page, "Chat");
   if (setup.wide) await page.addStyleTag({ content: ".chat-side { display: none !important; }" });
@@ -346,3 +371,30 @@ test("every composer menu still opens in full, clear of the chips", async ({ pag
   await box(page).fill("see @file:src/C");
   await page.getByRole("option", { name: "src/Chat.tsx" }).click({ trial: true });
 });
+
+for (const [width, height] of [
+  [1280, 720],
+  [1920, 1080],
+  [2560, 1440],
+  [3440, 1440],
+] as const) {
+  test(`AC-6 ${width}x${height}: empty composer shows only the placeholder (no ghost)`, async ({
+    page,
+  }, testInfo) => {
+    await open(page, { width, height, autocomplete: true });
+    const input = box(page);
+    await input.focus();
+    await page.waitForTimeout(500);
+    await expect(input).toHaveValue("");
+    await expect(input).toHaveAttribute("placeholder", /Message/);
+    await expect(page.locator(".composer-ghost")).toHaveCount(0);
+    const calls = await page.evaluate(
+      () => (window as unknown as { __ghostSuggestCalls?: string[] }).__ghostSuggestCalls ?? [],
+    );
+    expect(calls).toEqual([]);
+    await page.locator("form.composer").screenshot({
+      path: testInfo.outputPath(`empty-composer-ghost-${width}x${height}.png`),
+    });
+    checkRow(await readRow(page));
+  });
+}

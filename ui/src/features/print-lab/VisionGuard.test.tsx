@@ -5,7 +5,16 @@ import type { TelemetryView } from "./api";
 import { captureVisionSnapshot } from "./CameraFeed";
 import { DETECTOR_NOT_RUNNING, VISION_ALERT_PLAIN } from "./visionCopy";
 import { VisionAlertsBanner, VisionGuard } from "./VisionGuard";
-import { loadVisionSettings, saveVisionSettings, stopVisionMonitor, VISION_INTERVAL_MS, type VisionStatus } from "./visionMonitor";
+import {
+  loadVisionSettings,
+  reportVisionStopped,
+  SAVED_PRINTER_CHANGED,
+  saveVisionSettings,
+  startVisionMonitor,
+  stopVisionMonitor,
+  VISION_INTERVAL_MS,
+  type VisionStatus,
+} from "./visionMonitor";
 
 vi.mock("../../transport", () => ({ call: vi.fn() }));
 vi.mock("./CameraFeed", () => ({ captureVisionSnapshot: vi.fn() }));
@@ -273,11 +282,27 @@ describe("VisionGuard", () => {
   it("reads damaged saved settings as the defaults", () => {
     localStorage.setItem(
       "print-lab-vision-guard",
-      JSON.stringify({ "K2 Plus": { obicoPort: 99999, dockerBridge: "yes", model: 5, modelPort: 9001 } }),
+      JSON.stringify({
+        "K2 Plus": { enabled: "yes", link: 42, obicoPort: 99999, dockerBridge: "yes", model: 5, modelPort: 9001 },
+      }),
     );
-    expect(loadVisionSettings("K2 Plus")).toEqual({ obicoPort: 3333, dockerBridge: false, model: "", modelPort: 9001 });
+    expect(loadVisionSettings("K2 Plus")).toEqual({
+      enabled: false,
+      link: "",
+      obicoPort: 3333,
+      dockerBridge: false,
+      model: "",
+      modelPort: 9001,
+    });
     localStorage.setItem("print-lab-vision-guard", "{not json");
-    expect(loadVisionSettings("K2 Plus")).toEqual({ obicoPort: 3333, dockerBridge: false, model: "", modelPort: 8080 });
+    expect(loadVisionSettings("K2 Plus")).toEqual({
+      enabled: false,
+      link: "",
+      obicoPort: 3333,
+      dockerBridge: false,
+      model: "",
+      modelPort: 8080,
+    });
   });
 
   it("says when no vision model is installed and keeps a saved one that is gone", async () => {
@@ -380,5 +405,55 @@ describe("VisionGuard", () => {
       await vi.advanceTimersByTimeAsync(VISION_INTERVAL_MS * 2);
     });
     expect(call).not.toHaveBeenCalled();
+  });
+
+  it("saves enabled and link on toggle, keeps focus, updates copy, and clears enabled on toggle off", async () => {
+    render(guard());
+    expect(screen.getByText(/stays on after the app restarts and watches every print/i)).toBeInTheDocument();
+    expect(screen.queryByText(/turns off when the app restarts/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Off")).toBeInTheDocument();
+
+    const checkbox = screen.getByRole("checkbox", { name: "Enable vision failure guard for K2 Plus" });
+    checkbox.focus();
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(commands()).toContain("print_lab_vision_frame"));
+
+    expect(checkbox).toBeChecked();
+    expect(checkbox).toHaveFocus();
+    expect(screen.getByText("On · watches every print")).toBeInTheDocument();
+    expect(loadVisionSettings("K2 Plus")).toMatchObject({ enabled: true, link: "192.168.1.40" });
+
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText("Off")).toBeInTheDocument();
+    expect(loadVisionSettings("K2 Plus")).toMatchObject({ enabled: false, link: "192.168.1.40" });
+  });
+
+  it("shows the saved-printer-changed alert after a skipped re-arm", () => {
+    reportVisionStopped("K2 Plus", "192.168.1.99", SAVED_PRINTER_CHANGED);
+    render(guard());
+    expect(screen.getByRole("checkbox", { name: "Enable vision failure guard for K2 Plus" })).not.toBeChecked();
+    expect(screen.getByText("Off")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(SAVED_PRINTER_CHANGED);
+  });
+
+  it("shows the re-armed state and warns when the detector is not running after startup re-arm", async () => {
+    probeOk = false;
+    await act(async () => {
+      await startVisionMonitor("K2 Plus", "192.168.1.40", {
+        enabled: true,
+        obicoPort: 3333,
+        dockerBridge: false,
+        vlm: null,
+      });
+    });
+
+    render(guard());
+    expect(screen.getByRole("checkbox", { name: "Enable vision failure guard for K2 Plus" })).toBeChecked();
+    expect(screen.getByText("On · watches every print")).toBeInTheDocument();
+    const missing = (await screen.findByText(DETECTOR_NOT_RUNNING)).closest(".print-lab-fault");
+    expect(missing).not.toBeNull();
+    expect(within(missing as HTMLElement).getByRole("button", { name: "Copy setup command" })).toBeVisible();
+    expect(commands().filter((command) => command.startsWith("printer_control"))).toEqual([]);
   });
 });
