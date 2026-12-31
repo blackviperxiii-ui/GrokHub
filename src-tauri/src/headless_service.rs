@@ -267,7 +267,6 @@ fn spawn_detached_headless(exe: &Path) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        nyx_core::proc_util::silence_windows_hard_errors();
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("Couldn't start the automations background service: {e}"))

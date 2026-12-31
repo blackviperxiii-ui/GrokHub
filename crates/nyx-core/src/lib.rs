@@ -182,6 +182,7 @@ pub mod mcp_oauth;
 pub mod md;
 pub mod mesh_blob_index;
 pub mod mesh_chat;
+pub mod mesh_collections;
 pub mod mesh_item_log;
 pub mod mesh_scan_cache;
 pub mod mesh_sync;
