@@ -31,9 +31,11 @@ export function PlaybookMismatchReview() {
   const [limit, setLimit] = useState(20);
   const gen = useRef(0);
 
+  // No setState here — react-hooks forbids sync setState from the effect
+  // path (even via queueMicrotask → load). Initial state is loading; Try
+  // again sets loading from the click handler before calling load.
   const load = useCallback(async (nextLimit: number) => {
     const id = ++gen.current;
-    setState({ kind: "loading" });
     try {
       const summary = await playbookMismatchSummary(nextLimit);
       if (id !== gen.current) return;
@@ -48,17 +50,20 @@ export function PlaybookMismatchReview() {
     }
   }, []);
 
+  const cancelReads = useCallback(() => {
+    ++gen.current;
+  }, []);
+
   useEffect(() => {
     let live = true;
-    const generation = gen;
     queueMicrotask(() => {
       if (live) void load(limit);
     });
     return () => {
       live = false;
-      ++generation.current;
+      cancelReads();
     };
-  }, [limit, load]);
+  }, [cancelReads, limit, load]);
 
   return (
     <section className="pb-mismatch" aria-label={PB_MISMATCH_TITLE}>
@@ -77,7 +82,14 @@ export function PlaybookMismatchReview() {
       {state.kind === "error" && (
         <div role="status">
           <p className="note">{state.message}</p>
-          <button type="button" className="quiet" onClick={() => void load(limit)}>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setState({ kind: "loading" });
+              void load(limit);
+            }}
+          >
             Try again
           </button>
         </div>
