@@ -1,12 +1,14 @@
 /** Plain words for the Vision failure guard. Scores and raw backend text stay under Details. */
 
+import { PRODUCT_NAME } from "../../brand";
+
 export const DETECTOR_NOT_RUNNING =
   "The camera failure detector isn't running on this computer yet";
 
 export const DETECTOR_HOWTO =
   "Install the Obico detector with Docker using the setup command, then turn the guard on again.";
 
-export const VISION_ALERT_PLAIN = "Nyx Agent's camera check thinks this print may be failing.";
+export const VISION_ALERT_PLAIN = `${PRODUCT_NAME}'s camera check thinks this print may be failing.`;
 
 export function dockerSetupCommand(dockerBridge: boolean): string {
   return dockerBridge
@@ -25,7 +27,7 @@ export function mapVisionError(raw: string): string {
     return "The detector couldn't reach the camera snapshot. Check Docker networking under Advanced detector settings.";
   }
   if (text.includes("Obico returned an invalid detection result") || text.includes("Obico returned invalid JSON")) {
-    return "The camera failure detector returned a result Nyx Agent couldn't read.";
+    return `The camera failure detector returned a result ${PRODUCT_NAME} couldn't read.`;
   }
   if (text.includes("Obico answered HTTP")) {
     return "The camera failure detector answered with an unexpected status.";
@@ -42,7 +44,7 @@ export function mapVisionError(raw: string): string {
     return "The printer camera didn't send a usable picture.";
   }
   if (text.includes("Couldn't serve the camera snapshot")) {
-    return "Nyx Agent couldn't share the camera snapshot with the detector.";
+    return `${PRODUCT_NAME} couldn't share the camera snapshot with the detector.`;
   }
   return text;
 }

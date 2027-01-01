@@ -47,7 +47,7 @@
   border-radius: 999px;
   font-size: 0.85em;
   line-height: 1.4;
-  background: var(--accent-wash, color-mix(in srgb, var(--accent) 18%, transparent));
-  color: var(--fg);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text);
   vertical-align: baseline;
 }

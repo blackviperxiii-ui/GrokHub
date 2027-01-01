@@ -50,7 +50,7 @@
 .forget-patterns-actions button:focus-visible,
 .forget-patterns-confirm-actions button:focus-visible,
 .forget-patterns-error button:focus-visible {
-  outline: 2px solid var(--focus, currentColor);
+  outline: var(--field-focus-outline);
   outline-offset: 2px;
 }
 
@@ -61,7 +61,7 @@
   padding: var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-soft, transparent);
+  background: var(--raised);
 }
 
 .forget-patterns-confirm-actions,

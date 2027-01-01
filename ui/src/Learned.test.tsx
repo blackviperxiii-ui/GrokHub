@@ -14,6 +14,8 @@ const api = vi.hoisted(() => ({
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
   undoForgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
+  // Learned mounts PlaybookMismatchReview under Details; empty unless a suite drives it.
+  playbookMismatchSummary: vi.fn(() => Promise.resolve({ rows: [], total: 0, hasMore: false })),
 }));
 
 vi.mock("./api", () => api);
@@ -77,6 +79,13 @@ function line(name: string) {
   return within(list.getByRole("listitem", { name }));
 }
 
+/** Learned page notes share role=status with PlaybookMismatchReview under Details. */
+function statusNote(text: string) {
+  const hit = screen.getAllByRole("status").find((el) => el.textContent === text);
+  expect(hit, `status note "${text}"`).toBeTruthy();
+  return hit!;
+}
+
 function memNotes(rows: MemoryNotes["rows"] = []): MemoryNotes {
   return {
     global: "",
@@ -112,6 +121,7 @@ describe("Learned", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.getMemory.mockResolvedValue(memNotes());
+    api.playbookMismatchSummary.mockResolvedValue({ rows: [], total: 0, hasMore: false });
   });
 
   it("says so when nothing is learned, while keeping unified Forget learned patterns available", async () => {
@@ -156,7 +166,7 @@ describe("Learned", () => {
     await screen.findByRole("list", { name: "Learned" });
     await userEvent.click(line("Suggestion cards").getByRole("button", { name: "Forget" }));
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "forget", key: "card:suggestion" });
-    expect(screen.getByRole("status")).toHaveTextContent("Forgot Suggestion cards.");
+    expect(statusNote("Forgot Suggestion cards.")).toBeVisible();
     expect(screen.queryByRole("listitem", { name: "Suggestion cards" })).toBeNull();
     expect(line("Skill tidy").getByRole("button", { name: "Forget" })).toBeVisible();
   });
@@ -188,7 +198,7 @@ describe("Learned", () => {
     await userEvent.click(screen.getByRole("button", { name: "Forget learned patterns" }));
     await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Forget" }));
     expect(api.forgetLearnedPatterns).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("status")).toHaveTextContent("Learned patterns forgotten. Learners are back on default rules.");
+    expect(statusNote("Learned patterns forgotten. Learners are back on default rules.")).toBeVisible();
     expect(screen.getByText(LEARNED_EMPTY)).toBeVisible();
   });
 
@@ -205,7 +215,7 @@ describe("Learned", () => {
     expect(line("How long grok-code takes").queryByRole("button", { name: "Always" })).toBeNull();
     await userEvent.click(line("Suggestion cards").getByRole("button", { name: "Always" }));
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "always", key: "card:suggestion" });
-    expect(screen.getByRole("status")).toHaveTextContent("Suggestion cards is your rule now.");
+    expect(statusNote("Suggestion cards is your rule now.")).toBeVisible();
     expect(line("Suggestion cards").getByText("You said always")).toBeVisible();
     expect(line("Suggestion cards").queryByRole("button", { name: "Always" })).toBeNull();
     expect(line("Suggestion cards").getByRole("button", { name: "Forget" })).toBeVisible();
@@ -252,7 +262,7 @@ describe("Learned", () => {
     expect(screen.getByText(DECISIONS_EMPTY)).toBeVisible();
     await userEvent.selectOptions(screen.getByLabelText("Model choice"), "Offer only");
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "trust", area: "router", dial: "offer" });
-    expect(screen.getByRole("status")).toHaveTextContent("Model choice is set to offer only.");
+    expect(statusNote("Model choice is set to offer only.")).toBeVisible();
     expect(screen.getByLabelText("Model choice")).toHaveValue("offer");
     expect(screen.getByText("It may make 1 more change on its own today.")).toBeVisible();
     expect(screen.getByText("Model choice: 53% of what it offered or changed here went your way in the last four weeks, down from 90%. It asks first here for a month.")).toBeVisible();
@@ -282,7 +292,7 @@ describe("Learned", () => {
     expect(await screen.findByLabelText("What matters most")).toHaveValue("cheapest");
     await userEvent.selectOptions(screen.getByLabelText("What matters most"), "Fewest interruptions");
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "goals", goals: ["quiet", "cheapest"] });
-    expect(screen.getByRole("status")).toHaveTextContent("Fewest interruptions comes first now.");
+    expect(statusNote("Fewest interruptions comes first now.")).toBeVisible();
     expect(screen.getByLabelText("What matters most")).toHaveValue("quiet");
     await userEvent.selectOptions(screen.getByLabelText("What matters most"), "Nothing set");
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "goals", goals: [] });
@@ -362,10 +372,10 @@ describe("Learned", () => {
     expect(waiting().getByText("This area is set to offer only.")).toBeVisible();
     await userEvent.click(waiting().getByRole("button", { name: "Yes" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "answer", key: ask.key, yes: true });
-    expect(screen.getByRole("status")).toHaveTextContent(ASK_YES);
+    expect(statusNote(ASK_YES)).toBeVisible();
     await userEvent.click(waiting().getByRole("button", { name: "No" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "answer", key: ask.key, yes: false });
-    expect(screen.getByRole("status")).toHaveTextContent(ASK_NO);
+    expect(statusNote(ASK_NO)).toBeVisible();
     expect(screen.queryByRole("list", { name: "Waiting for your yes" })).toBeNull();
   });
 
