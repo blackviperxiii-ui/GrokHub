@@ -1,0 +1,1 @@
+- Print Lab: priority chips and Purpose compose instead of overriding each other; Purpose keeps supports off for Articulated.
