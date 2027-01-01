@@ -1,5 +1,5 @@
 import type { Purpose, SliceOverrides } from "./sliceApi";
-import type { PresetId } from "./slotMapping";
+import { OVERRIDE_FIELDS, type OverrideDraft, type PresetId } from "./slotMapping";
 
 /** Purpose floors layered over chip overrides. Matches print3d Purpose::at_least. */
 const PURPOSE_FLOORS: Record<Purpose, { walls?: number; infill?: number }> = {
@@ -62,6 +62,34 @@ export function purposeConstraintNotes(preset: PresetId | null, purpose: Purpose
   return notes;
 }
 
+/** Chip originals under Purpose floors. Always start from the chip, never from the draft. */
+export function resolveChipOverrides(chip: SliceOverrides, purpose: Purpose): SliceOverrides {
+  return clampOverridesForPurpose(chip, purpose);
+}
+
+/**
+ * Write only the chip's own keys into the draft. Leaves manual edits, Auto-Tune
+ * values, and invalid typed text on every other field alone.
+ */
+export function patchDraftWithChipOverrides(
+  draft: OverrideDraft,
+  chip: SliceOverrides,
+  resolved: SliceOverrides,
+): OverrideDraft {
+  const values = { ...draft.values };
+  for (const { key } of OVERRIDE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(chip, key)) continue;
+    const value = resolved[key];
+    if (typeof value === "number") values[key] = String(value);
+    else delete values[key];
+  }
+  let supportStyle = draft.supportStyle;
+  if (Object.prototype.hasOwnProperty.call(chip, "supportStyle")) {
+    supportStyle = typeof resolved.supportStyle === "string" ? resolved.supportStyle : "";
+  }
+  return { values, supportStyle };
+}
+
 /** Chip adjustments then Purpose floors. Selections themselves are not changed here. */
 export function composeChipAndPurpose(args: {
   preset: PresetId | null;
@@ -80,7 +108,7 @@ export function composeChipAndPurpose(args: {
   return {
     purpose: args.purpose,
     preset: args.preset,
-    overrides: clampOverridesForPurpose(args.overrides, args.purpose),
+    overrides: resolveChipOverrides(args.overrides, args.purpose),
     supports: resolveSupports({
       purpose: args.purpose,
       pip: args.pip,
