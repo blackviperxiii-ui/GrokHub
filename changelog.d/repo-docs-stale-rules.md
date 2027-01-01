@@ -1,1 +1,0 @@
-- Docs: remaining repository agent docs now match AGENTS.md on local verification, no hold labels and branch updates.

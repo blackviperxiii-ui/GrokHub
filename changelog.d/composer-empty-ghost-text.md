@@ -1,1 +1,0 @@
-- Chat: hide autocomplete ghost text until you start typing, so the empty composer shows only the placeholder.

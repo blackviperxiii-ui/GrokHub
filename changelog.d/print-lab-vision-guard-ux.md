@@ -1,1 +1,0 @@
-- Print Lab Vision failure guard: probe the local detector when turned on, plain alert words, setup under Advanced with a Copy command.

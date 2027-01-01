@@ -1,1 +1,0 @@
-- Auto Router: keep casual chat sticky on the fastest capable local chat model; never flap to Reasoning variants for small talk.

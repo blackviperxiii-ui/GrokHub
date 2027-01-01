@@ -1,1 +1,0 @@
-- Local models: add a speed-scaled no-progress watchdog and first-progress deadline to local streaming calls, cancel hung streams to free the server slot, retry once locally, and stop with a plain message if the retry also stalls.

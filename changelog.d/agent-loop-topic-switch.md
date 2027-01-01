@@ -1,1 +1,0 @@
-- Agent loop: stand down unfinished coding work on a clear topic switch, and drop contradictory "done" drafts when a turn ends blocked.

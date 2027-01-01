@@ -1,1 +1,0 @@
-- Router: plain-prose coding requests (for example "fix the failing test in the parser") step up on the first turn to the best capable installed local coding model via a same-turn `coding_intent` specialist override, while keeping casual chat locked with 0 swaps, preserving structural coding behavior, and writing one swap log record naming the model that started.

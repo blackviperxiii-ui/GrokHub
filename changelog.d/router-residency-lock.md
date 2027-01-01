@@ -1,1 +1,0 @@
-- Local router: one per-conversation model residency with a sidecar lock, ask scoring that needs structural evidence or two cues to leave Chat, and 2-turn hysteresis for keyword-only shifts.

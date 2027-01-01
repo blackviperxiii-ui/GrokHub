@@ -1,1 +1,0 @@
-- Learning sequence (#3648): keep sequence/shadow/playbook off the live model path — no mid-conversation exploration or swaps from those features.

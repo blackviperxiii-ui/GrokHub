@@ -1,1 +1,0 @@
-- Remote access: added a regression test ensuring paired browsers cannot manage chat channels.

@@ -1,1 +1,0 @@
-- Fix the beta Rust test suite: route update rollback through proc_util, keep slim local prompts under the 2.5k token budget, and refresh stale eval/fit/unattended assertions.

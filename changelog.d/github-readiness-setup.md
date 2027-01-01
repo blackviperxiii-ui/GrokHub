@@ -1,1 +1,0 @@
-- Connecting GitHub fills in any missing Git identity, HTTPS push credentials, and (on Windows) a per-user PowerShell policy so commits and PRs work without overwriting existing git settings.

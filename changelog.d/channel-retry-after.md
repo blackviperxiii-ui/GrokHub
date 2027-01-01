@@ -1,1 +1,0 @@
-- Channels: honor retry_after on Telegram and Discord 429 responses before retrying sends and polls.

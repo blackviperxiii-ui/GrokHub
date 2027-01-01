@@ -1,1 +1,0 @@
-- Chat filters untagged planning monologues out of streamed and saved assistant replies; pre-tool narration moves to Thought, with a quiet recovery when a final reply has no clean answer.

@@ -1,1 +1,0 @@
-- Agent loop stops zero-tool fake-action promises: classifies tool-needing asks, nudges once, then escalates models before reporting the exact blocker.
