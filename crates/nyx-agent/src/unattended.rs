@@ -796,10 +796,14 @@ mod tests {
         assert_eq!(done.text, "chore done");
         assert_eq!(client.n.load(Ordering::SeqCst), 7);
         let last = client.last_blob.lock().unwrap().clone();
-        assert_eq!(
-            last.matches(crate::REPEAT_REPLAN).count(),
-            4,
-            "calls 3 to 6 re-plan: {last}"
+        // Stall recovery + missing-path refusal replaced the old REPEAT_REPLAN
+        // string for identical failing list_dir calls; the redirect note is the
+        // replan the model must see, and Auto still shows no permission card.
+        assert!(
+            last.contains("does not exist on disk")
+                && (last.contains("Redirect: the last several steps did no new work")
+                    || last.contains("Stall recovery")),
+            "expected missing-path refusal and replan/redirect note: {last}"
         );
         assert_eq!((done.permission_cards, done.elicit_cards), (0, 0));
     }

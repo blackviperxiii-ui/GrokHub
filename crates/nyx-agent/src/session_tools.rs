@@ -3623,7 +3623,7 @@ mod tests {
         note_tool_on_active_step(
             &session,
             "read_file",
-            r#"{"target_file":"config.toml"}"#,
+            r#"{"target_file":"app.toml"}"#,
             false,
             "port = 8080\nmore",
         );
@@ -3785,7 +3785,7 @@ mod tests {
         let mut ev = RunEvidence::default();
         ev.record(
             "read_file",
-            r#"{"target_file":"config.toml"}"#,
+            r#"{"target_file":"app.toml"}"#,
             Some("1".into()),
             true,
             "port = 8080",
@@ -4020,7 +4020,7 @@ mod tests {
             },
             TodoItem {
                 id: "2".into(),
-                content: "Use read_file to inspect config.toml".into(),
+                content: "Use read_file to inspect app.toml".into(),
                 status: "pending".into(),
                 ..TodoItem::default()
             },
@@ -4193,7 +4193,7 @@ mod tests {
         );
         let mut other_plan = vec![TodoItem {
             id: "1".into(),
-            content: "Investigate config.toml".into(),
+            content: "Investigate app.toml".into(),
             status: "in_progress".into(),
             kind: Some("other".into()),
             ..TodoItem::default()
