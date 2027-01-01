@@ -23,10 +23,23 @@ export interface ChannelState {
 }
 
 export interface PendingCode {
+  /** Stable request id for one-tap Pair / Ignore. Optional for older shells. */
+  id?: string;
   channel: ChannelKind;
-  code: string;
+  /** Present only on older shells; never shown in notices. */
+  code?: string;
   label: string;
   expiresMs: number;
+}
+
+/** Code-free pending pairing request from get_channel_pairing_requests. */
+export interface PairingRequest {
+  id: string;
+  channel: ChannelKind;
+  channelName: string;
+  label: string;
+  expiresMs: number;
+  notified: boolean;
 }
 
 export interface PairedSender {
@@ -123,6 +136,27 @@ export async function disconnectChannel(kind: ChannelKind): Promise<Channels | n
 export async function approveChannelCode(code: string): Promise<Channels | null> {
   if (!inShell()) return null;
   return call<Channels>("approve_channel_code", { code });
+}
+
+export async function getChannelPairingRequests(): Promise<PairingRequest[] | null> {
+  if (!inShell()) return null;
+  return call<PairingRequest[]>("get_channel_pairing_requests");
+}
+
+export async function approveChannelPairing(id: string): Promise<Channels | null> {
+  if (!inShell()) return null;
+  return call<Channels>("approve_channel_pairing", { id });
+}
+
+export async function ignoreChannelPairing(id: string): Promise<Channels | null> {
+  if (!inShell()) return null;
+  return call<Channels>("ignore_channel_pairing", { id });
+}
+
+export async function markChannelPairingNotified(ids: string[]): Promise<null> {
+  if (!inShell()) return null;
+  await call("mark_channel_pairing_notified", { ids });
+  return null;
 }
 
 export async function setChannelAsks(kind: ChannelKind, sender: string, on: boolean): Promise<Channels | null> {

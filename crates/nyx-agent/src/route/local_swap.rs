@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nyx_core::local_facts::ToolStanding;
 use nyx_core::local_setup::{self, LocalModel};
 use nyx_core::local_skills::{self, TaskKind};
 
@@ -166,9 +167,11 @@ pub fn non_coding_only() -> bool {
 }
 
 /// Whether a chat's load must stay off coding models: the router didn't pick
-/// one for this turn, and a general chat model is installed to run instead.
+/// one for this turn, none is pinned, and a general chat model is installed to
+/// run instead.
 pub(super) fn chat_avoids_coders(config_dir: &Path, requested: &str) -> bool {
     !super::local::is_coding_local_id(requested)
+        && !super::local_sidecar::home_forced(config_dir)
         && (super::local_sidecar::on_disk(config_dir)
             .iter()
             .any(|(m, _)| local_setup::use_case(m.id) != local_setup::UseCase::Coding)
@@ -494,6 +497,13 @@ pub struct Now<'a> {
     /// The hardware tier's model ([`super::hardware_profiler`]): automatic
     /// step-ups go no bigger than it.
     pub tier_model: Option<&'static LocalModel>,
+    /// The installed llama.cpp build, for the tool-call bugs it still has
+    /// ([`tool_standing`]). `None` when unknown: every open bug counts.
+    pub engine_build: Option<u32>,
+    /// Per-conversation residency lock: keep the resident model; ignore
+    /// light_start step-ups, leaving_light, best_for and Performance unless
+    /// a hard override (failure / context / hardware / user pick) applies.
+    pub residency_lock: bool,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -582,6 +592,109 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     local_scale::fits(mb, room, mb, local_scale::HEADROOM_MB)
 }
 
+/// Resolve a residency model id / path to an eligible on-disk path (or `n.home`).
+fn resolve_model_on_disk(n: &Now<'_>, target_id: &str) -> Option<PathBuf> {
+    let raw = target_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bare = raw.strip_prefix(super::local::LOCAL_PREFIX).unwrap_or(raw);
+    if let Some((_, p)) = n.on_disk.iter().find(|(m, p)| {
+        !n.refused.contains(p)
+            && coding_ok(m)
+            && (m.id == bare
+                || *p == Path::new(raw)
+                || p.file_name().and_then(|f| f.to_str()) == Some(bare))
+    }) {
+        return Some(p.clone());
+    }
+    let home_path = n.home.to_path_buf();
+    if !n.refused.contains(&home_path)
+        && catalog_for(n.home).is_some_and(|m| m.id == bare && coding_ok(m))
+    {
+        return Some(home_path);
+    }
+    None
+}
+
+/// Recorded drop-back base model path when this turn returns from a complex step-up.
+fn drop_back_target_path(n: &Now<'_>) -> Option<PathBuf> {
+    let target_id = super::sticky::residency_drop_back_target()?;
+    resolve_model_on_disk(n, &target_id)
+}
+
+/// Recorded resident model path when holding or cold-reloading the same resident.
+fn residency_target_path(n: &Now<'_>) -> Option<PathBuf> {
+    let target_id = super::sticky::residency_target()?;
+    resolve_model_on_disk(n, &target_id)
+}
+
+/// True when a residency lock may be broken by a hard override this turn.
+///
+/// RealFailure / ContextOverflow / HardwareContention / UserPick and the
+/// specialist triggers (ComplexTask, or VisionRequired when `allow_vision` is
+/// true inside [`vision_plan`]) may break the lock. Ordinary [`plan`] passes
+/// `allow_vision = false` so a declined vision swap never reloads a larger
+/// blind home. Drop-back is handled distinctly via [`drop_back_target_path`].
+fn residency_override_for(n: &Now<'_>, allow_vision: bool) -> bool {
+    if !n.residency_lock {
+        return true;
+    }
+    // Forced Settings home file = UserPick.
+    if n.forced {
+        return true;
+    }
+    // Explicit pick only when the requested home differs from what's loaded
+    // (naming the resident after Router::choose is not a UserPick).
+    if n.explicit_pick {
+        let differs = match n.loaded {
+            Some((running, _)) => running != n.home,
+            None => true,
+        };
+        if differs {
+            return true;
+        }
+    }
+    if n.low_battery || n.scale.gaming {
+        return true;
+    }
+    if super::sticky::residency_drop_back_target().is_some() {
+        return true;
+    }
+    if let Some(trigger) = super::sticky::residency_lock_override() {
+        if trigger.overrides_lock()
+            && (allow_vision || trigger != super::sticky::SwapTrigger::VisionRequired)
+        {
+            return true;
+        }
+    }
+    // Model no longer fits → hardware contention.
+    if let (Some((running, _)), Some(room)) = (n.loaded, n.scale.room) {
+        if let Some(m) = catalog_for(running) {
+            if !still_fits(n, m, &room) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn residency_override(n: &Now<'_>) -> bool {
+    residency_override_for(n, false)
+}
+
+/// Specialist residency override currently armed for this thread, if any.
+fn specialist_override() -> Option<super::sticky::SwapTrigger> {
+    super::sticky::residency_lock_override().filter(|t| t.is_specialist())
+}
+
+fn is_coding_override() -> bool {
+    matches!(
+        specialist_override(),
+        Some(super::sticky::SwapTrigger::CodingIntent)
+    )
+}
+
 /// The model the next load should run.
 pub fn plan(n: Now<'_>) -> Plan {
     // Background work rides on what is loaded; it never swaps a model.
@@ -591,6 +704,16 @@ pub fn plan(n: Now<'_>) -> Plan {
     if keep_pick() && n.loaded == Some((n.home, None)) {
         return Plan::Keep;
     }
+    // Residency lock: hold the resident model through casual/general turns.
+    if n.residency_lock && n.loaded.is_some() && !residency_override(&n) {
+        return Plan::Keep;
+    }
+    let complex_override = matches!(
+        specialist_override(),
+        Some(super::sticky::SwapTrigger::ComplexTask)
+    );
+    let coding_override = is_coding_override();
+    let drop_back = super::sticky::residency_drop_back_target().is_some();
     let (target, stand_in) = target(&n);
     let Some((running, why)) = n.loaded else {
         return Plan::Load {
@@ -609,12 +732,18 @@ pub fn plan(n: Now<'_>) -> Plan {
         // forced pick targets a different model.
         || (!forced_mismatch && !running_forbidden && why == Some(StandIn::OutOfMemory) && stand_in.is_none())
         || n.refused.contains(&target)
-        || (!forced_mismatch && !running_forbidden && stays_big(&n, running, why, stand_in));
+        || (!forced_mismatch
+            && !running_forbidden
+            && !complex_override
+            && !coding_override
+            && !drop_back
+            && stays_big(&n, running, why, stand_in));
     // A chat's ask is the person's own word: it skips the cooldown, the wait
     // for a quiet chat and the app's own background requests, but never
     // swaps a model mid-reply. Entering or leaving the 18+ specialist, an
-    // explicit ladder pick, a forced pick switch, or replacing a
-    // surface-forbidden running model swaps right away too.
+    // explicit ladder pick, a forced pick switch, a complex-task or prose
+    // coding override or drop-back, or replacing a surface-forbidden running
+    // model swaps right away too.
     let asked = n.chat.is_some();
     let leaving_adult =
         why == Some(StandIn::BestFor(TaskKind::Adult)) && n.task != Some(TaskKind::Adult);
@@ -623,17 +752,54 @@ pub fn plan(n: Now<'_>) -> Plan {
     let adult_boundary = leaving_adult || entering_adult;
     // A turn that needs more than Light — including an early step-up after a
     // light model refused or called no tool on a task-class turn — leaves the
-    // light stand-in at once, without the swap cooldown.
-    let leaving_light = why == Some(StandIn::StartLight)
+    // light stand-in at once, without the swap cooldown. A Casual ↔ QuickQa
+    // ↔ General flip alone never counts: those classes stay on the resident
+    // light model unless a warranted trigger (structural coding, agentic /
+    // hard reasoning, hardware, forced pick) already chose another stand-in.
+    // Residency lock blocks the leaving_light immediate-swap bypass.
+    let leaving_light = !n.residency_lock
+        && why == Some(StandIn::StartLight)
         && stand_in != Some(StandIn::StartLight)
-        && n.start.is_some_and(|s| s.tier > Tier::Light);
+        && n.start.is_some_and(|s| {
+            s.tier > Tier::Light
+                && !matches!(
+                    s.class,
+                    super::light_start::TaskClass::Casual
+                        | super::light_start::TaskClass::QuickQa
+                        | super::light_start::TaskClass::General
+                )
+        });
+    let leaving_held = leaves_held(&n, running, &target);
+    // Casual Light: leave a warm Reasoning model for the everyday chat model
+    // immediately — the swap cooldown must not keep flapping latency.
+    let leaving_reasoner = stand_in == Some(StandIn::StartLight)
+        && n.start.is_some_and(|s| {
+            s.tier == Tier::Light
+                && matches!(
+                    s.class,
+                    super::light_start::TaskClass::Casual | super::light_start::TaskClass::QuickQa
+                )
+        })
+        && catalog_for(running).is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
     let immediate_swap = asked
         || adult_boundary
         || n.explicit_pick
         || running_forbidden
         || leaving_light
-        || forced_mismatch;
-    let busy = if asked || n.explicit_pick || running_forbidden || forced_mismatch {
+        || leaving_held
+        || leaving_reasoner
+        || forced_mismatch
+        || complex_override
+        || coding_override
+        || drop_back;
+    let busy = if asked
+        || n.explicit_pick
+        || running_forbidden
+        || forced_mismatch
+        || complex_override
+        || coding_override
+        || drop_back
+    {
         replies_in_flight(&n)
     } else {
         n.in_flight
@@ -683,12 +849,21 @@ fn stays_big(
     if n.chat.is_some() || n.explicit_pick || target_why.is_some() || n.scale.gaming {
         return false;
     }
+    let standing = |p| catalog_for(p).map(|m| tool_standing(n, m));
+    if standing(running) < standing(n.home) {
+        return false;
+    }
     if let Some(StandIn::BestFor(prev)) = why {
         // An 18+ specialist never lingers once the turn is no longer explicit,
         // and any task specialist yields when a different non-chat task arrives
         // (such as coding when `home` itself is the coding pick).
         if prev == TaskKind::Adult || matches!(n.task, Some(k) if k != TaskKind::Chat && k != prev)
         {
+            return false;
+        }
+        // Reasoning specialists never linger into casual chat — load cost
+        // is worth paying once so small talk stays on the fast chat model.
+        if prev == TaskKind::Reason && matches!(n.task, Some(TaskKind::Chat) | None) {
             return false;
         }
         // A model picked for the last task stays for everyday chat in
@@ -860,8 +1035,23 @@ fn surface_fallback_target(n: &Now<'_>, home_path: PathBuf) -> (PathBuf, Option<
 
 /// The model this request should run on, and why when it isn't the pick.
 fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
+    target_with(n, false)
+}
+
+fn target_with(n: &Now<'_>, allow_vision: bool) -> (PathBuf, Option<StandIn>) {
     let home_path = n.home.to_path_buf();
     if n.forced {
+        return (home_path, None);
+    }
+    // Residency lock: no light_start step-ups, best_for, or Performance.
+    if n.residency_lock && !residency_override_for(n, allow_vision) {
+        if let Some((running, why)) = n.loaded {
+            return (running.to_path_buf(), why);
+        }
+        if let Some(target_path) = residency_target_path(n) {
+            let why = (target_path != home_path).then_some(StandIn::StartLight);
+            return (target_path, why);
+        }
         return (home_path, None);
     }
     // An 18+ or refusal-prone turn goes by what the job needs, not by the
@@ -902,6 +1092,24 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         return gaming_below_unrefused(home, n.on_disk, n.refused)
             .map_or((home_path, None), |p| (p, Some(StandIn::Gaming)));
     }
+    // Distinct drop-back action after a complex step-up settles: return to the
+    // recorded base model before any specialist/best_for/start_light selection.
+    if n.chat.is_none() {
+        if let Some(base_path) = drop_back_target_path(n) {
+            let why = (base_path != home_path).then_some(StandIn::StartLight);
+            return (base_path, why);
+        }
+    }
+    // From here a code task only moves to models whose tool calls hold up;
+    // the step-down for a pick that doesn't fit may still use any of them.
+    let everything = n.on_disk;
+    let kept = code_candidates(n, home);
+    let narrowed = Now {
+        on_disk: kept.as_deref().unwrap_or(everything),
+        ..*n
+    };
+    let n = &narrowed;
+    let smallest = || smallest_below(home, n.on_disk, n.refused);
     // Stopping what runs frees its drafter too, when it loaded one.
     let resident = n
         .loaded
@@ -916,15 +1124,69 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             return p;
         }
     } else if n.dynamic {
+        // CodingIntent residency override: step up to the best capable coding
+        // model installed on disk (catalog skill + fit + speed, honoring
+        // code_candidates tool-standing rules), or stay on resident if none.
+        if is_coding_override() {
+            return coding_specialist_target(n, home, resident);
+        }
         if let Some(kind) = n.task {
             if let Some(p) = best_for(n, home, kind, resident) {
                 return p;
             }
         }
+        // ComplexTask residency override: step up to the strongest fitting
+        // installed model by catalog skill + measured speed/fit (no hardcodes).
+        if matches!(
+            specialist_override(),
+            Some(super::sticky::SwapTrigger::ComplexTask)
+        ) {
+            if let Some(p) = best_for(n, home, TaskKind::Reason, resident) {
+                return p;
+            }
+            if let Some(room) = n.scale.room {
+                if local_scale::performance_ready(&room) {
+                    let bigger = n
+                        .on_disk
+                        .iter()
+                        .filter(|(m, p)| {
+                            m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p)
+                        })
+                        .filter(|(m, _)| within_tier(n, m))
+                        .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
+                        .filter(|(m, _)| {
+                            speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
+                        })
+                        .max_by(|(a, _), (b, _)| {
+                            task_score(n, a, TaskKind::Reason)
+                                .cmp(&task_score(n, b, TaskKind::Reason))
+                                .then(b.run_mb.cmp(&a.run_mb))
+                        });
+                    if let Some((_, p)) = bigger {
+                        return (p.clone(), Some(StandIn::Performance));
+                    }
+                }
+            }
+        }
     }
     if auto && n.dynamic {
-        if let Some(p) = start_light(n, home, &smallest) {
-            return (p, Some(StandIn::StartLight));
+        // Specialist overrides never fall through to StartLight during their
+        // own selection path, but a declined vision swap (allow_vision = false)
+        // preserves StartLight instead of reloading a larger blind home.
+        let skip_start_light = matches!(
+            specialist_override(),
+            Some(
+                super::sticky::SwapTrigger::ComplexTask | super::sticky::SwapTrigger::CodingIntent
+            )
+        ) || (allow_vision
+            && matches!(
+                specialist_override(),
+                Some(super::sticky::SwapTrigger::VisionRequired)
+            ));
+        if !skip_start_light {
+            if let Some(p) = start_light(n, home, &smallest) {
+                return (p, Some(StandIn::StartLight));
+            }
         }
     }
     if let Some(room) = n.scale.room {
@@ -959,13 +1221,12 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
             if heavy_no_downgrade() {
                 return (home_path, Some(StandIn::Tight));
             }
-            let fitting = n
-                .on_disk
+            let fitting = everything
                 .iter()
                 .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(m, &room, resident, 0))
                 .filter(|(m, _)| !slow || !slow_split(m, &room, resident))
-                .max_by_key(|(m, _)| m.run_mb);
+                .max_by_key(|(m, _)| (tool_standing(n, m), m.run_mb));
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
             }
@@ -994,29 +1255,113 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     (home_path, None)
 }
 
+/// True when a catalog row is fine for casual / Light-start chat: not a
+/// Reasoning variant (those add thinking latency and flap VRAM).
+fn casual_ok(m: &LocalModel) -> bool {
+    // Leave Reasoning variants; coding specialists stay eligible for warm
+    // reuse. Cold picks prefer Chat-surface via pick_fastest_casual.
+    coding_ok(m) && !super::local_ladder::is_reasoning_local(m.id)
+}
+
+fn note_casual_switch(from_id: &str, to_id: &str, _reason: &str) {
+    super::sticky::note_switch(from_id, to_id, super::sticky::SwitchReason::LeaveReasoner);
+}
+
+/// Fastest casual-capable model on disk at or below `home` (by catalog
+/// speed, then lighter). Used by Light-start so casual chat sticks to the
+/// everyday model instead of a warm reasoner.
+fn fastest_casual_below(
+    home: &LocalModel,
+    on_disk: &[(&'static LocalModel, PathBuf)],
+    refused: &[PathBuf],
+) -> Option<PathBuf> {
+    let ids: Vec<&str> = on_disk
+        .iter()
+        .filter(|(m, p)| {
+            (m.run_mb <= home.run_mb || m.id == home.id) && casual_ok(m) && !refused.contains(p)
+        })
+        .map(|(m, _)| m.id)
+        .collect();
+    let pick = super::local_ladder::pick_fastest_casual(&ids)?;
+    on_disk
+        .iter()
+        .find(|(m, _)| m.id == pick)
+        .map(|(_, p)| p.clone())
+}
+
 /// The model a Light-tier turn runs on: a model already warm and lighter
 /// than the pick, else the pick itself while it is still inside its grace
 /// window (a swap down and back up would cost two loads), else the lightest
 /// model on disk. `None` for any other tier, so the pick and the
 /// Performance step-up decide as before.
+///
+/// Casual / quick-QA Light turns never keep a warm Reasoning model through
+/// grace: they step to the fastest capable everyday chat model instead.
 fn start_light(
     n: &Now<'_>,
     home: &LocalModel,
     smallest: &dyn Fn() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let start = n.start.filter(|s| s.tier == Tier::Light)?;
+    let casual_turn = matches!(
+        start.class,
+        super::light_start::TaskClass::Casual | super::light_start::TaskClass::QuickQa
+    );
+    let casual_pick = || {
+        if casual_turn {
+            fastest_casual_below(home, n.on_disk, n.refused).or_else(smallest)
+        } else {
+            smallest()
+        }
+    };
     if let Some((running, _)) = n.loaded {
-        let lighter_warm = catalog_for(running).is_some_and(|m| {
-            m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(&running.to_path_buf())
+        let running_m = catalog_for(running);
+        let running_reasoner =
+            running_m.is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
+        // Casual chat: leave a warm reasoner immediately for the everyday model.
+        if casual_turn && running_reasoner {
+            let next = casual_pick();
+            if let (Some(to), Some(from)) = (next.as_ref(), running_m) {
+                let to_id = catalog_for(to).map(|m| m.id).unwrap_or("?");
+                note_casual_switch(from.id, to_id, "leave_reasoner");
+            }
+            return next;
+        }
+        let lighter_warm = running_m.is_some_and(|m| {
+            m.run_mb < home.run_mb
+                && coding_ok(m)
+                && (!casual_turn || casual_ok(m))
+                && !n.refused.contains(&running.to_path_buf())
+                && tool_standing(n, m) >= tool_standing(n, home)
         });
         if lighter_warm {
             return Some(running.to_path_buf());
         }
+        // Casual stickiness: keep the warm model only when it already is the
+        // fastest casual target (near-tie / session affinity). A heavy home
+        // that merely isn't a reasoner still steps down after grace.
+        if casual_turn {
+            if let Some(target) = casual_pick() {
+                if running == target.as_path() {
+                    return Some(running.to_path_buf());
+                }
+            }
+        }
         if n.secs_since_use < start.grace_secs {
+            // Grace keeps a warm bigger pick — but not a reasoner on casual.
+            if casual_turn && (home_is_reasoner(home) || running_reasoner) {
+                return casual_pick();
+            }
             return None;
         }
+    } else if casual_turn && home_is_reasoner(home) {
+        return casual_pick();
     }
-    smallest()
+    casual_pick()
+}
+
+fn home_is_reasoner(home: &LocalModel) -> bool {
+    super::local_ladder::is_reasoning_local(home.id)
 }
 
 /// The model a chat's tier runs on, when it isn't the walk's to decide:
@@ -1121,6 +1466,11 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if n.in_flight > 0 && n.loaded.is_some() {
         return None;
     }
+    // Residency lock blocks vision swaps unless VisionRequired (or another
+    // hard override) is armed for this turn.
+    if n.residency_lock && !residency_override_for(n, true) {
+        return None;
+    }
     let sees = |p: &Path| catalog_for(p).is_some_and(|m| seeing.contains(&m.id));
     let load = |model: PathBuf, stand_in: Option<StandIn>| Some(Plan::Load { model, stand_in });
     if n.kept_loaded || n.forced {
@@ -1130,7 +1480,7 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
             None
         };
     }
-    let (target, why) = target(n);
+    let (target, why) = target_with(n, true);
     let free_to_load = |p: &Path| !n.refused.iter().any(|r| r == p);
     if n.low_battery || n.scale.gaming {
         return if sees(&target) && free_to_load(&target) {
@@ -1153,17 +1503,21 @@ fn vision_plan_with(n: &Now<'_>, seeing: &[&'static str], only_coding: bool) -> 
     if sees(&target) && free_to_load(&target) && fits(t) {
         return load(target, why);
     }
+    // Best vision-capable installed model by catalog capability + fit + speed
+    // (lighter preferred on a score tie). No hardcoded model ids.
     let (m, p) = n
         .on_disk
         .iter()
-        .filter(|(m, p)| {
-            m.run_mb < t.run_mb
-                && seeing.contains(&m.id)
-                && free_to_load(p)
-                && coding_ok_for(m, only_coding)
-        })
+        .filter(|(m, p)| seeing.contains(&m.id) && free_to_load(p) && coding_ok_for(m, only_coding))
         .filter(|(m, _)| fits(m))
-        .max_by_key(|(m, _)| m.run_mb)?;
+        .max_by(|(a, _), (b, _)| {
+            let room = n.scale.room.as_ref();
+            let sa = room.map_or(0, |r| speed(a, r, resident));
+            let sb = room.map_or(0, |r| speed(b, r, resident));
+            sa.cmp(&sb)
+                .then(a.run_mb.cmp(&b.run_mb))
+                .then(b.id.cmp(a.id))
+        })?;
     let home = catalog_for(n.home).map(|h| h.id);
     load(p.clone(), (home != Some(m.id)).then_some(StandIn::Vision))
 }
@@ -1236,6 +1590,101 @@ pub fn ask_outcome(n: &Now<'_>) -> Option<AskOutcome> {
     }
 }
 
+/// How far `m`'s tool calls can be trusted for this request on this engine
+/// (`nyx_core::local_facts`). Only code tasks lean on them, so any other
+/// task sees every model as clear.
+fn tool_standing(n: &Now<'_>, m: &LocalModel) -> ToolStanding {
+    if n.task != Some(TaskKind::Code) && !is_coding_override() {
+        return ToolStanding::Clear;
+    }
+    local_setup::facts(m.id).map_or(ToolStanding::Clear, |f| f.tool_standing(n.engine_build))
+}
+
+/// Best capable installed coding model for a same-turn [`SwapTrigger::CodingIntent`]
+/// override. Uses catalog coding skill, hardware fit/speed, and `code_candidates`
+/// tool-standing rules (no hardcoded model ids). Stays on the resident model
+/// when no better fitting coding model is installed.
+fn coding_specialist_target(
+    n: &Now<'_>,
+    home: &LocalModel,
+    resident: u64,
+) -> (PathBuf, Option<StandIn>) {
+    let base = n.loaded.and_then(|(p, _)| catalog_for(p)).unwrap_or(home);
+    let base_score = task_score(n, base, TaskKind::Code);
+    let base_standing = tool_standing(n, base);
+    let min_standing = base_standing.max(ToolStanding::NotDefault);
+    let steps_up = |m: &LocalModel| {
+        tool_standing(n, m) > base_standing
+            && (base_standing == ToolStanding::Held
+                || task_score(n, m, TaskKind::Code) >= base_score)
+    };
+    let room = n.scale.room.as_ref();
+    let best = n
+        .on_disk
+        .iter()
+        .filter(|(m, p)| {
+            tool_standing(n, m) >= min_standing && coding_ok(m) && !n.refused.contains(p)
+        })
+        .filter(|(m, _)| may_run(n, home, m, room, resident))
+        .max_by(|(a, _), (b, _)| {
+            steps_up(a)
+                .cmp(&steps_up(b))
+                .then_with(|| {
+                    if steps_up(a) {
+                        tool_standing(n, a).cmp(&tool_standing(n, b))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(task_score(n, a, TaskKind::Code).cmp(&task_score(n, b, TaskKind::Code)))
+                .then_with(|| match room {
+                    Some(r) => speed(a, r, resident).cmp(&speed(b, r, resident)),
+                    None => std::cmp::Ordering::Equal,
+                })
+                .then(b.run_mb.cmp(&a.run_mb))
+        });
+    if let Some((best_m, best_path)) = best {
+        if let Some((running, running_why)) = n.loaded {
+            if catalog_for(running).is_some_and(|r| r.id == best_m.id) {
+                return (running.to_path_buf(), running_why);
+            }
+        }
+        let swap = n
+            .loaded
+            .is_some_and(|(running, _)| running != best_path.as_path());
+        let wait = if swap { load_points(n, best_m) } else { 0 };
+        if steps_up(best_m)
+            || task_score(n, best_m, TaskKind::Code)
+                >= base_score.saturating_add(BEST_MARGIN).saturating_add(wait)
+        {
+            let why = (best_m.id != home.id).then_some(StandIn::BestFor(TaskKind::Code));
+            return (best_path.clone(), why);
+        }
+    }
+    if let Some((running, why)) = n.loaded {
+        (running.to_path_buf(), why)
+    } else {
+        (n.home.to_path_buf(), None)
+    }
+}
+
+/// The models a code task may move to from `home`: never one whose tool calls
+/// are held, nor one that stands below `home`.
+fn code_candidates(n: &Now<'_>, home: &LocalModel) -> Option<Vec<(&'static LocalModel, PathBuf)>> {
+    let floor = tool_standing(n, home).max(ToolStanding::NotDefault);
+    let ok = |m: &LocalModel| tool_standing(n, m) >= floor;
+    if n.on_disk.iter().all(|(m, _)| ok(m)) {
+        return None;
+    }
+    Some(n.on_disk.iter().filter(|(m, _)| ok(m)).cloned().collect())
+}
+
+/// What runs has held tool calls and a code task can leave it for `target`.
+fn leaves_held(n: &Now<'_>, running: &Path, target: &Path) -> bool {
+    let standing = |p| catalog_for(p).map(|m| tool_standing(n, m));
+    standing(running) == Some(ToolStanding::Held) && standing(target) > standing(running)
+}
+
 /// `m`'s score for `kind`, less what the router learned about its misses.
 fn task_score(n: &Now<'_>, m: &LocalModel, kind: TaskKind) -> u8 {
     local_skills::skill(m, kind).saturating_sub(n.marks.penalty(m.id, kind))
@@ -1264,10 +1713,41 @@ fn may_run(
     }
 }
 
+/// True when a casual / quick_qa / general light_start class may still take
+/// a coding-strength BestFor: only with structural coding evidence or an active
+/// [`SwapTrigger::CodingIntent`] override. A TaskKind::Code that came only from
+/// ask::read Debug phrasing does not.
+fn code_best_for_ok(n: &Now<'_>) -> bool {
+    if is_coding_override() {
+        return true;
+    }
+    match n.start {
+        Some(s)
+            if matches!(
+                s.class,
+                super::light_start::TaskClass::Casual
+                    | super::light_start::TaskClass::QuickQa
+                    | super::light_start::TaskClass::General
+            ) =>
+        {
+            s.structural_coding
+        }
+        _ => true,
+    }
+}
+
 /// The model on disk best at `kind`, when it beats the pick by
 /// [`BEST_MARGIN`]. Everyday chat stays on the pick. What runs stays when
 /// it is within the margin of the best, so a run of similar asks doesn't
 /// reload.
+///
+/// A code task moves without the margin off a pick whose tool calls have an
+/// engine bug: off a held one to any model, off one that is only not the
+/// default to a model that codes at least as well.
+///
+/// On a Casual / QuickQa / General turn without structural coding evidence,
+/// [`TaskKind::Code`] never returns [`StandIn::BestFor`]: ask::read Debug
+/// phrasing alone must not unload a resident light model.
 fn best_for(
     n: &Now<'_>,
     home: &LocalModel,
@@ -1277,16 +1757,32 @@ fn best_for(
     if kind == TaskKind::Chat {
         return None;
     }
+    if kind == TaskKind::Code && !code_best_for_ok(n) {
+        return None;
+    }
     let room = n.scale.room.as_ref();
     let home_score = task_score(n, home, kind);
+    let home_standing = tool_standing(n, home);
+    let steps_up = |m: &LocalModel| {
+        tool_standing(n, m) > home_standing
+            && (home_standing == ToolStanding::Held || task_score(n, m, kind) >= home_score)
+    };
     let (best, best_path) = n
         .on_disk
         .iter()
         .filter(|(m, p)| m.id != home.id && coding_ok(m) && !n.refused.contains(p))
         .filter(|(m, _)| may_run(n, home, m, room, resident))
         .max_by(|(a, _), (b, _)| {
-            task_score(n, a, kind)
-                .cmp(&task_score(n, b, kind))
+            steps_up(a)
+                .cmp(&steps_up(b))
+                .then_with(|| {
+                    if steps_up(a) {
+                        tool_standing(n, a).cmp(&tool_standing(n, b))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then(task_score(n, a, kind).cmp(&task_score(n, b, kind)))
                 // On a tie, the lighter one: it loads and runs faster.
                 .then(b.run_mb.cmp(&a.run_mb))
         })?;
@@ -1295,13 +1791,15 @@ fn best_for(
         .loaded
         .is_some_and(|(running, _)| running != best_path.as_path());
     let wait = if swap { load_points(n, best) } else { 0 };
-    if best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
+    if !steps_up(best) && best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
         return None;
     }
     if let Some((running, why)) = n.loaded {
         if matches!(why, None | Some(StandIn::BestFor(_))) {
             if let Some(r) = catalog_for(running) {
-                if task_score(n, r, kind).saturating_add(BEST_MARGIN) > best_score {
+                if tool_standing(n, r) >= tool_standing(n, best)
+                    && task_score(n, r, kind).saturating_add(BEST_MARGIN) > best_score
+                {
                     let why = (r.id != home.id).then_some(StandIn::BestFor(kind));
                     return Some((running.to_path_buf(), why));
                 }

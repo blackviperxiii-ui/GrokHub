@@ -7,6 +7,7 @@ import {
   forgetDevice,
   getCompanions,
   getDevices,
+  getFleetService,
   getHubJoin,
   getShare,
   joinHub,
@@ -16,16 +17,17 @@ import {
   newShareCode,
   removeCompanion,
   setCompanionAllowed,
+  setFleetService,
   shareCopyText,
   startCompanions,
   startShare,
   stopCompanions,
   stopShare,
-  syncFleetPeer,
   unpairSharePeer,
   type Companion,
   type Companions,
   type Devices as Shape,
+  type FleetServiceView,
   type HubJoin,
   type NearbyShare,
   type PairedBrowser,
@@ -33,10 +35,29 @@ import {
   type Share,
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
-import { FleetLinksCard } from "./features/fleet/FleetLinksCard";
+import {
+  BACKGROUND_SERVICE_HELP,
+  BACKGROUND_SERVICE_LABEL,
+  FleetLinksCard,
+} from "./features/fleet/FleetLinksCard";
 import { RemoteFleetCard } from "./features/fleet/RemoteFleetCard";
 import { usePoll } from "./features/poll/usePoll";
+import {
+  JoinQrTools,
+  JoinVerifyPanel,
+  ShareQrPanel,
+} from "./features/sync/QrPairSection";
+import { SyncActivityLog } from "./features/sync/SyncActivityLog";
+import { SyncConflictsList } from "./features/sync/SyncConflictBadge";
+import { SyncSettingsPanel } from "./features/sync/SyncSettingsPanel";
+import {
+  startVerifiedJoin,
+  syncAllFleetPeers,
+  type VerifiedJoinView,
+} from "./features/sync/syncApi";
+import { useSyncConflicts } from "./features/sync/useSyncConflicts";
 import { PageShell } from "./LayoutPrimitives";
+import { Toggle } from "./Toggle";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 /** How often the page re-reads the list, so a browser that just paired shows. */
@@ -154,6 +175,8 @@ export function JoinCard({
   const [code, setCode] = useState("");
   const [cfAccessId, setCfAccessId] = useState("");
   const [cfAccessSecret, setCfAccessSecret] = useState("");
+  const [qrCertFp, setQrCertFp] = useState<string | null>(null);
+  const [verifySession, setVerifySession] = useState<VerifiedJoinView | null>(null);
   const [nearby, setNearby] = useState<NearbyShare[]>([]);
   const [busy, setBusy] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
@@ -225,6 +248,7 @@ export function JoinCard({
       setCode("");
       setCfAccessId("");
       setCfAccessSecret("");
+      setQrCertFp(null);
       clear();
       onChanged?.();
     } catch (err) {
@@ -234,21 +258,43 @@ export function JoinCard({
     }
   }
 
-  async function handleSyncNow(hubId: string) {
+  async function beginJoin(
+    addr: string,
+    pairCode: string,
+    cf?: { clientId: string; clientSecret: string },
+    certFp?: string | null,
+  ) {
     const gen = ++genRef.current;
     setBusy(true);
     try {
-      await syncFleetPeer(hubId);
+      const session = await startVerifiedJoin(addr, pairCode, cf, certFp);
       if (gen !== genRef.current) return;
+      if (session && session.state === "verifying") {
+        setVerifySession(session);
+        setCode("");
+        setCfAccessId("");
+        setCfAccessSecret("");
+        setQrCertFp(null);
+        clear();
+        return;
+      }
+      if (session && session.state === "paired") {
+        setCode("");
+        read();
+        onChanged?.();
+        return;
+      }
+      const next = cf ? await joinHub(addr, pairCode, cf) : await joinHub(addr, pairCode);
+      if (gen !== genRef.current) return;
+      setJoin(next);
       setNow(Date.now());
+      setCode("");
+      setCfAccessId("");
+      setCfAccessSecret("");
       clear();
-      read();
       onChanged?.();
     } catch (err) {
-      if (gen === genRef.current) {
-        fail(err);
-        onChanged?.();
-      }
+      if (gen === genRef.current) fail(err);
     } finally {
       if (gen === genRef.current) setBusy(false);
     }
@@ -263,7 +309,7 @@ export function JoinCard({
   return (
     <div className="card device" aria-label="Join">
       <div className="fleet-card-head">
-        <div className="card-title">Joined computer</div>
+        <div className="card-title">Add device</div>
         {join?.hostGpu && (
           <span
             className="fleet-pill fleet-pill--live fleet-pill--gpu"
@@ -276,6 +322,17 @@ export function JoinCard({
       <div className="card-status">
         {join === null ? (loadFailed ? LOAD_FAILED : "Checking…") : joinLine(join, now)}
       </div>
+      {verifySession && (
+        <JoinVerifyPanel
+          session={verifySession}
+          onUpdated={setVerifySession}
+          onDone={() => {
+            setVerifySession(null);
+            read();
+            onChanged?.();
+          }}
+        />
+      )}
       {join !== null ? (
         <form
           className="devices-join-form"
@@ -286,11 +343,21 @@ export function JoinCard({
                 isCloudflareHttps && cfAccessId.trim() && cfAccessSecret.trim()
                   ? { clientId: cfAccessId.trim(), clientSecret: cfAccessSecret.trim() }
                   : undefined;
-              void step(() => (cf ? joinHub(address, code, cf) : joinHub(address, code)));
+              void beginJoin(address, code, cf, qrCertFp);
             }
           }}
         >
           {join.joined && <p className="note">{JOIN_MORE}</p>}
+          <JoinQrTools
+            disabled={busy}
+            onDecoded={(addr, decodedCode, certFp) => {
+              setAddress(addr);
+              setCode(decodedCode);
+              setQrCertFp(certFp ?? null);
+              codeRef.current?.focus();
+            }}
+            onError={(msg) => fail(msg)}
+          />
           {nearby.length > 0 ? (
             <ul className="nearby-shares" aria-label="Nearby shares">
               {nearby.map((share) => (
@@ -358,14 +425,6 @@ export function JoinCard({
             </button>
             {join.joined && (
               <>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={busy}
-                  onClick={() => void handleSyncNow(join.joined!.hubId)}
-                >
-                  Sync now
-                </button>
                 {confirmLeave ? (
                   <ConfirmCancel
                     busy={busy}
@@ -711,11 +770,16 @@ export function Devices({
   shown?: boolean;
 }) {
   const [share, setShare] = useState<Share | null>(null);
+  const [service, setService] = useState<FleetServiceView | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [syncAllBusy, setSyncAllBusy] = useState(false);
   const [task, setTask] = useState("");
   const [scanKey, setScanKey] = useState(0);
   const [linksKey, setLinksKey] = useState(0);
+  const [activityKey, setActivityKey] = useState(0);
   const [devices, setDevices] = useState<Shape | null>(null);
   const { note, ok, fail, clear } = useNote();
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts(shown);
   const [devicesError, setDevicesError] = useState(false);
   const [shareError, setShareError] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -777,7 +841,44 @@ export function Devices({
     if (!shown) return;
     readDevices();
     readShare();
+    getFleetService().then(
+      (next) => {
+        if (mountedRef.current) setService(next);
+      },
+      () => {
+        if (mountedRef.current) setService(null);
+      },
+    );
   }, [readDevices, readShare, shown]);
+
+  async function handleSyncAll() {
+    if (syncAllBusy) return;
+    setSyncAllBusy(true);
+    try {
+      await syncAllFleetPeers();
+      clear();
+      setLinksKey((k) => k + 1);
+      setActivityKey((k) => k + 1);
+    } catch (err) {
+      fail(err);
+    } finally {
+      if (mountedRef.current) setSyncAllBusy(false);
+    }
+  }
+
+  async function toggleBackgroundService(on: boolean) {
+    if (serviceBusy) return;
+    setServiceBusy(true);
+    try {
+      const next = await setFleetService(on);
+      if (mountedRef.current) setService(next);
+      clear();
+    } catch (err) {
+      fail(err);
+    } finally {
+      if (mountedRef.current) setServiceBusy(false);
+    }
+  }
 
   usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: shown && Boolean(devices?.on) });
   usePoll(readShare, { intervalMs: REFRESH_MS, enabled: shown && Boolean(share?.on) });
@@ -874,7 +975,17 @@ export function Devices({
 
   return (
     <PageShell className="devices" aria-label="Devices">
-      <PageHead title="Devices" />
+      <div className="devices-page-header">
+        <PageHead title="Devices" />
+        <button
+          type="button"
+          className="primary"
+          disabled={syncAllBusy}
+          onClick={() => void handleSyncAll()}
+        >
+          {syncAllBusy ? "Syncing…" : "Sync all now"}
+        </button>
+      </div>
       <StatusLine note={note} />
       {(devicesError || shareError) && (devices === null || share === null) && (
         <div className="card-buttons">
@@ -883,6 +994,30 @@ export function Devices({
           </button>
         </div>
       )}
+      <SyncConflictsList
+        conflicts={syncConflicts}
+        onResolve={resolveSyncConflict}
+      />
+      <div className="devices-overview">
+        <div className="card device" aria-label="This computer">
+          <div className="card-title">{devices?.computer ?? "This computer"}</div>
+          <div className="card-status">This computer</div>
+          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
+        </div>
+        <div className="card device" aria-label="Web access">
+          <div className="card-title">Web access</div>
+          <div className="card-status">
+            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
+          </div>
+          {onOpenWebAccess && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={onOpenWebAccess}>
+                Open Web access settings
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
       <section className="devices-section" aria-label="Share with another computer">
         <div className="devices-section-head">
           <h2>Share with another computer</h2>
@@ -915,6 +1050,16 @@ export function Devices({
           {share?.on && share.code && (
             <>
               <p className="note">{PAIR_STEP}</p>
+              <ShareQrPanel
+                shareOn={share.on}
+                shareCode={share.code}
+                shown={shown}
+                onPaired={() => {
+                  readShare();
+                  setLinksKey((k) => k + 1);
+                  setActivityKey((k) => k + 1);
+                }}
+              />
               <div className="share-join" aria-label="Join details">
                 <div className="device-copy-row">
                   <p className="share-address" aria-label="Join address">
@@ -981,7 +1126,19 @@ export function Devices({
             </>
           )}
           {share?.on && !share.code && (
-            <div className="card-detail-line">{share.pairedSinceCode ? PAIRED_NOTE : CODE_GONE}</div>
+            <>
+              <div className="card-detail-line">{share.pairedSinceCode ? PAIRED_NOTE : CODE_GONE}</div>
+              <ShareQrPanel
+                shareOn={share.on}
+                shareCode=""
+                shown={shown}
+                onPaired={() => {
+                  readShare();
+                  setLinksKey((k) => k + 1);
+                  setActivityKey((k) => k + 1);
+                }}
+              />
+            </>
           )}
           <div className="card-buttons">
             {share?.on ? (
@@ -1079,109 +1236,135 @@ export function Devices({
             );
           }}
         />
-        <JoinCard scanKey={scanKey} shown={shown} onChanged={() => setLinksKey((k) => k + 1)} />
+        <JoinCard
+          scanKey={scanKey}
+          shown={shown}
+          onChanged={() => {
+            setLinksKey((k) => k + 1);
+            setActivityKey((k) => k + 1);
+          }}
+        />
         <FleetLinksCard
           refreshKey={scanKey + linksKey}
           shown={shown}
+          showSettingsCards={false}
+          onGlobalError={fail}
+          onLinksChanged={() => setActivityKey((k) => k + 1)}
           onUnpaired={() => setScanKey((k) => k + 1)}
         />
       </section>
-      <div className="devices-overview">
-        <div className="card device" aria-label="This computer">
-          <div className="card-title">{devices?.computer ?? "This computer"}</div>
-          <div className="card-status">This computer</div>
-          {devices?.on && devices.lan && <div className="card-detail-line">{devices.lan}</div>}
+      <section className="devices-section" aria-label="What syncs">
+        <div className="devices-section-head">
+          <h2>What syncs</h2>
         </div>
-        <div className="card device" aria-label="Web access">
-          <div className="card-title">Web access</div>
-          <div className="card-status">
-            {devices === null ? (devicesError ? "Couldn't load" : "Checking…") : devices.on ? "On" : "Off"}
-          </div>
-          {onOpenWebAccess && (
-            <div className="card-buttons">
-              <button type="button" className="quiet" onClick={onOpenWebAccess}>
-                Open Web access settings
-              </button>
+        <SyncSettingsPanel
+          shown={shown}
+          onChanged={() => {
+            setLinksKey((k) => k + 1);
+            setActivityKey((k) => k + 1);
+          }}
+          onGlobalError={fail}
+        />
+      </section>
+      <section className="devices-section" aria-label="Activity log">
+        <div className="devices-section-head">
+          <h2>Activity log</h2>
+        </div>
+        <SyncActivityLog
+          shown={shown}
+          refreshKey={activityKey}
+          peers={(share?.peers ?? []).map((p) => ({ peerId: p.id, displayName: p.name }))}
+          onGlobalError={fail}
+        />
+      </section>
+      <details className="devices-more" aria-label="Background service details">
+        <summary>Background service details</summary>
+        <div className="devices-more-body">
+          {service && (
+            <div className="card device" aria-label="Fleet background service">
+              <Toggle
+                checked={service.serviceInstalled}
+                disabled={serviceBusy}
+                onChange={(on) => void toggleBackgroundService(on)}
+              >
+                {BACKGROUND_SERVICE_LABEL}
+              </Toggle>
+              <p className="note">{BACKGROUND_SERVICE_HELP}</p>
             </div>
           )}
-        </div>
-      </div>
-      <section className="devices-section" aria-label="Paired browsers section">
-        <div className="devices-section-head">
-          <h2>Paired browsers</h2>
-          {devices && (
-            <span className="fleet-section-meta">
-              {devices.browsers.length + (devices.remembered?.length ?? 0)} active
-            </span>
-          )}
-        </div>
-        <p className="note">{DEVICES_NOTE}</p>
-        {devices && !devices.on && (devices.remembered?.length ?? 0) === 0 && (
-          <p className="empty">{OFF_NOTE}</p>
-        )}
-        {devices?.on && devices.browsers.length === 0 && (devices.remembered?.length ?? 0) === 0 && (
-          <p className="empty">{NONE_PAIRED}</p>
-        )}
-        {(devices?.remembered?.length ?? 0) > 0 && (
-          <ul className="rows" aria-label="Remembered phones">
-            {devices!.remembered!.map((phone) => (
-              <li key={phone.id} className="card device">
-                <div className="device-remembered-row">
-                  <div>
-                    <div className="card-title">{phone.name}</div>
-                    <div className="card-status">
-                      Remembered · Paired {ago(phone.pairedAt, now)} · Last used{" "}
-                      {ago(phone.lastUsed, now)}
+          <section className="devices-section" aria-label="Paired browsers section">
+            <div className="devices-section-head">
+              <h2>Paired browsers</h2>
+              {devices && (
+                <span className="fleet-section-meta">
+                  {devices.browsers.length + (devices.remembered?.length ?? 0)} active
+                </span>
+              )}
+            </div>
+            <p className="note">{DEVICES_NOTE}</p>
+            {devices && !devices.on && (devices.remembered?.length ?? 0) === 0 && (
+              <p className="empty">{OFF_NOTE}</p>
+            )}
+            {devices?.on && devices.browsers.length === 0 && (devices.remembered?.length ?? 0) === 0 && (
+              <p className="empty">{NONE_PAIRED}</p>
+            )}
+            {(devices?.remembered?.length ?? 0) > 0 && (
+              <ul className="rows" aria-label="Remembered phones">
+                {devices!.remembered!.map((phone) => (
+                  <li key={phone.id} className="card device">
+                    <div className="device-remembered-row">
+                      <div>
+                        <div className="card-title">{phone.name}</div>
+                        <div className="card-status">
+                          Remembered · Paired {ago(phone.pairedAt, now)} · Last used{" "}
+                          {ago(phone.lastUsed, now)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={browserAction !== null}
+                        onClick={() => void forgetOne(phone)}
+                      >
+                        Forget
+                      </button>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={browserAction !== null}
-                    onClick={() => void forgetOne(phone)}
-                  >
-                    Forget
-                  </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {devices?.on && devices.browsers.length > 0 && (
-          <ul className="rows" aria-label="Paired browsers">
-            {devices.browsers.map((browser, i) => (
-              <li key={`${browser.name}-${browser.firstSeen}-${i}`} className="card device">
-                <div className="card-title">{browser.name}</div>
-                <div className="card-status">{browserLine(browser, now)}</div>
-              </li>
-            ))}
-          </ul>
-        )}
-        <div className="card-buttons">
-          {confirmSignOut ? (
-            <ConfirmCancel
-              busy={browserAction !== null}
-              onConfirm={() => {
-                setConfirmSignOut(false);
-                void signOutAll();
-              }}
-              onCancel={() => setConfirmSignOut(false)}
-            />
-          ) : (
-            <button
-              type="button"
-              className="danger"
-              disabled={browserAction !== null || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
-              onClick={() => setConfirmSignOut(true)}
-            >
-              {browserAction === "signOut" ? "Signing out…" : "Sign out all browsers"}
-            </button>
-          )}
-        </div>
-      </section>
-      <details className="devices-more" aria-label="More">
-        <summary>More</summary>
-        <div className="devices-more-body">
+                  </li>
+                ))}
+              </ul>
+            )}
+            {devices?.on && devices.browsers.length > 0 && (
+              <ul className="rows" aria-label="Paired browsers">
+                {devices.browsers.map((browser, i) => (
+                  <li key={`${browser.name}-${browser.firstSeen}-${i}`} className="card device">
+                    <div className="card-title">{browser.name}</div>
+                    <div className="card-status">{browserLine(browser, now)}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="card-buttons">
+              {confirmSignOut ? (
+                <ConfirmCancel
+                  busy={browserAction !== null}
+                  onConfirm={() => {
+                    setConfirmSignOut(false);
+                    void signOutAll();
+                  }}
+                  onCancel={() => setConfirmSignOut(false)}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={browserAction !== null || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
+                  onClick={() => setConfirmSignOut(true)}
+                >
+                  {browserAction === "signOut" ? "Signing out…" : "Sign out all browsers"}
+                </button>
+              )}
+            </div>
+          </section>
           <section className="devices-section" aria-label="Companions section">
             <h2>Companions</h2>
             <p className="note">{COMPANIONS_NOTE}</p>

@@ -7,11 +7,14 @@ mod compact;
 mod events;
 mod finalize;
 mod job_tools;
+mod overlap;
 mod prepare;
 mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod visible_stream;
+mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -303,7 +306,10 @@ pub enum LoopEvent {
     /// Plan text for the existing plan card. `replace` is always true on the wire.
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
-    Todos(Vec<crate::session_tools::TodoItem>),
+    Todos {
+        todos: Vec<crate::session_tools::TodoItem>,
+        plan: nyx_core::wire::PlanMeta,
+    },
     /// A findings card body ([`nyx_core::findings::Findings::to_body`]),
     /// shown after the reply.
     Findings(String),
@@ -322,6 +328,12 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// Replace the visible reply for `step_id` with `text` (often `""` after a
+    /// pre-tool leak). Does not drop prior attempts across tools.
+    TextReplace {
+        step_id: String,
+        text: String,
+    },
     /// The reply stopped partway. What was shown of it stays. `resuming`: the
     /// next free model goes on from there.
     Interrupted {
@@ -458,6 +470,8 @@ pub struct LoopIn<'a> {
     pub shared_client: Option<Arc<dyn ModelClient + Send + Sync>>,
     pub shared_permits: Option<Arc<dyn PermitWait + Send + Sync>>,
     pub shared_desktop: Option<Arc<dyn DesktopOps + Send + Sync>>,
+    /// Who started this root run. Subagents inherit via [`crate::plan_run`].
+    pub plan: crate::plan_run::PlanRunCtx,
 }
 
 pub struct LoopOut {
@@ -474,6 +488,9 @@ pub struct LoopOut {
     /// Absolute history index of the next unsaved item after mid-turn
     /// session appends. `None` when this turn did not checkpoint (helpers).
     pub disk_at: Option<usize>,
+    /// True when the run ended with `EndTurn` after a completion check failed
+    /// (for example `drive_blocked`, `unread_line`, zero-tool blocked, or judge unmet).
+    pub(crate) completion_failed: bool,
 }
 
 /// What a run's own calls did, kept past every way the run ends.
@@ -497,6 +514,18 @@ pub struct TurnKept {
     pub from: usize,
     /// Asks and replies of the turn that compactions folded away.
     pub folded: usize,
+}
+
+/// Zero-tool action guard state for one user turn (finalize + escalate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ZeroToolGuard {
+    #[default]
+    Initial,
+    Retried,
+    Escalating,
+    ToolStarted,
+    Clarified,
+    ReportedBlocked,
 }
 
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
@@ -594,7 +623,9 @@ struct TurnState {
     hook_noted: Option<(usize, String, usize)>,
     turn_budget: crate::turn_budget::TurnBudget,
     guard_key: String,
-    trimmed: bool,
+    /// The prompt's size right after the last trim that changed it; `None`
+    /// before one. The next trim waits for a quarter of the window on top.
+    last_trim_tokens: Option<u64>,
     prompt_mark: Option<(u64, usize)>,
     native_search_failed: bool,
     /// Rate-limit retries noted on this turn, so the next wait updates the
@@ -602,9 +633,37 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    /// Partial reply already shown on a prior attempt of this step. The next
+    /// stream reconciles against it instead of appending a second copy.
+    resume_prefix: Option<String>,
+    /// Last clean answer this turn put on screen (including pre-tool narration
+    /// that history may omit after leak scrub). Later steps RepeatPrior against
+    /// this when history has no assistant row yet.
+    overlap_prior: Option<String>,
+    /// When true, collapse must keep deliberate repeats the user asked for.
+    keep_repeat: bool,
+    zero_tool_guard: ZeroToolGuard,
+    /// This turn was classified as a tool-backed action ask.
+    zero_tool_action: bool,
+    /// Models already tried on this turn's zero-tool escalate ladder.
+    tried_escalate_models: Vec<String>,
+    /// Mid-turn project folder bind from [`crate::tools::project_folder`].
+    /// Preview, prompt, checkpoints, tools, and verification use this when set.
+    workspace_live: Option<std::path::PathBuf>,
+    /// Local-only planner/executor coding task token logger (flushed on drop).
+    coding_tokens: CodingTokenSink,
+    /// One quiet reply-recovery status line already went out this turn.
+    visible_reply_recovery: bool,
+    /// Set by empty-reply finalization when a completion check failed on an `EndTurn` exit.
+    pub(super) completion_failed: bool,
 }
 
 impl TurnState {
+    /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
+    pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.workspace_live.as_deref().unwrap_or(fallback)
+    }
+
     fn new(
         input: &LoopIn<'_>,
         user_text: &str,
@@ -622,14 +681,17 @@ impl TurnState {
             .filter(|(_, _, s)| s.local_only_nonstop)
             .map(|_| crate::code_panel::NonstopGuard::new(nyx_core::now_ms()));
         let pushback = input.depth == 0 && crate::drive::is_pushback(user_text);
-        let drive = (input.depth == 0 && !input.conversation_id.is_empty()).then(|| {
-            let todos = crate::session_tools::todos_for(input.conversation_id);
-            if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
-                crate::drive::Drive::resumed(&todos)
-            } else {
-                crate::drive::Drive::new(&todos)
-            }
-        });
+        let topic_switch = crate::checkpoint::topic_switch(input.conversation_id);
+        // A topic switch must not revive the previous task's checklist.
+        let drive =
+            (input.depth == 0 && !input.conversation_id.is_empty() && !topic_switch).then(|| {
+                let todos = crate::session_tools::todos_for(input.conversation_id);
+                if code_panel_nonstop || pushback || crate::brain::is_go_on(user_text) {
+                    crate::drive::Drive::resumed(&todos)
+                } else {
+                    crate::drive::Drive::new(&todos)
+                }
+            });
         let mut brief = drive
             .as_ref()
             .and_then(|_| crate::checkpoint::turn_brief(input.conversation_id));
@@ -725,7 +787,11 @@ impl TurnState {
             lsp_diagnostics_seen: std::collections::HashMap::new(),
             verify_escalated: false,
             verify_exhausted_noted: false,
-            read_ledger: crate::grounding::ReadLedger::default(),
+            read_ledger: {
+                let mut ledger = crate::grounding::ReadLedger::default();
+                ledger.note_mentioned_paths(user_text);
+                ledger
+            },
             heavy_skill_active: !chat_only_turn
                 && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some(),
             brief,
@@ -742,12 +808,41 @@ impl TurnState {
                 input.depth,
                 input.agent_id,
             ),
-            trimmed: false,
+            last_trim_tokens: None,
             prompt_mark: None,
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            resume_prefix: None,
+            overlap_prior: None,
+            keep_repeat: nyx_core::user_asked_to_repeat(user_text),
+            zero_tool_guard: ZeroToolGuard::default(),
+            zero_tool_action: false,
+            tried_escalate_models: Vec::new(),
+            workspace_live: None,
+            coding_tokens: CodingTokenSink {
+                tracker: crate::route::coding_tokens::CodingTaskTracker::new(
+                    input.conversation_id,
+                    format!("{}-d{}", input.conversation_id, input.depth),
+                ),
+            },
+            visible_reply_recovery: false,
+            completion_failed: false,
         }
+    }
+}
+
+struct CodingTokenSink {
+    tracker: crate::route::coding_tokens::CodingTaskTracker,
+}
+
+impl Drop for CodingTokenSink {
+    fn drop(&mut self) {
+        if (cfg!(test) && !crate::perm::config_pinned()) || !self.tracker.has_activity() {
+            return;
+        }
+        let log = std::mem::take(&mut self.tracker).into_log(nyx_core::now_ms());
+        let _ = crate::route::coding_tokens::append(&crate::perm::app_config_dir(), &log);
     }
 }
 
@@ -767,6 +862,7 @@ fn finish(
     compacted: Option<TurnKept>,
     disk_at: Option<usize>,
     fire: bool,
+    completion_failed: bool,
 ) -> LoopOut {
     let cause = cause.unwrap_or_else(|| EndCause::from_stop(&stop));
     if fire {
@@ -782,9 +878,29 @@ fn finish(
             cause.as_str(),
         );
     }
+    // Append-only playbook outcome (unknown when unresolved; never invent success).
+    if !input.conversation_id.is_empty() && nyx_core::learn::events::started() {
+        use nyx_core::learn::playbook_log::PlaybookRunOutcome;
+        let outcome = match &stop {
+            StopReason::Cancelled | StopReason::Halted => PlaybookRunOutcome::Canceled,
+            StopReason::EndTurn if cause.is_finish() => PlaybookRunOutcome::Unknown,
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+                PlaybookRunOutcome::Abandoned
+            }
+            StopReason::MaxTurns => PlaybookRunOutcome::Unknown,
+            _ => PlaybookRunOutcome::Unknown,
+        };
+        nyx_core::learn::playbook_log::log_outcome_for_session(
+            input.conversation_id,
+            outcome,
+            nyx_core::now_ms(),
+        );
+    }
     if !cause.is_finish() {
         record_run_end(input.conversation_id, &stop, cause);
     }
+    // Plan finalization and registry cleanup happen in the engine after the
+    // loop returns so a single transition event can be emitted before Done.
     LoopOut {
         stop,
         cause,
@@ -793,7 +909,34 @@ fn finish(
         turn: compacted,
         kept: Kept::default(),
         disk_at,
+        completion_failed,
     }
+}
+
+/// Finalize the current run's plan and emit one transition before Done.
+pub fn finalize_plan_event(
+    conversation_id: &str,
+    stop: &StopReason,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let stop_name = match stop {
+        StopReason::EndTurn => "end_turn",
+        StopReason::Cancelled => "cancelled",
+        StopReason::Halted => "halted",
+        StopReason::MaxTurns => "max_turns",
+        StopReason::Error(_) => "error",
+        StopReason::VerificationExhausted { .. } => "failed",
+    };
+    if let Some(plan) = crate::session_tools::finalize_plan_for_stop(conversation_id, stop_name) {
+        on_event(LoopEvent::Todos {
+            todos: plan.todos,
+            plan: plan.meta,
+        });
+    }
+    crate::plan_run::end_run(conversation_id);
 }
 
 /// A turn's thoughts as they streamed, and the history index the turn's
@@ -830,7 +973,7 @@ fn flush_turn_disk(
         at.saturating_sub(thoughts.from),
         &thoughts.marks.borrow().thoughts,
     );
-    let cwd = input.workspace.display().to_string();
+    let cwd = state.workspace(input.workspace).display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,
@@ -900,6 +1043,15 @@ pub(crate) fn run_loop_from(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let _memory_turn = crate::temporal_memory::TurnScope::begin(input.conversation_id, user_text);
+    // Bind plan provenance for root runs (tests and engines that skip NativeEngine).
+    // Subagents inherit via plan_run::inherit_for_child before they enter.
+    if input.depth == 0 && !input.conversation_id.is_empty() {
+        let mut plan = input.plan.clone();
+        plan.ensure_run_id();
+        crate::plan_run::begin_run(input.conversation_id, plan);
+        let continuation = crate::brain::is_go_on(user_text);
+        let _ = crate::session_tools::prepare_user_turn(input.conversation_id, continuation);
+    }
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats
     // saved like that, and on the way out, so no provider ever sees a call
@@ -927,12 +1079,17 @@ pub(crate) fn run_loop_from(
     }
     // Failover PR 7: a new run starts with a clean hand-off chain.
     crate::route::handoff::begin(input.conversation_id);
-    let _stall_route =
-        (input.depth == 0).then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
+    let _stall_route = (!input.conversation_id.is_empty())
+        .then(|| crate::route::escalate::TurnScope::begin(input.conversation_id));
     // Deleting a message from the chat waits until this reply is done.
     let _replying =
         (input.depth == 0).then(|| crate::session::mark_replying(input.conversation_id));
     let mut skill_track = prepare::SkillTurnTracker::default();
+    let turn_id = (input.depth == 0 && !input.conversation_id.is_empty())
+        .then(crate::route::live::new_user_turn_id);
+    if let Some(id) = turn_id {
+        crate::route::cost_aware::begin_turn(input.conversation_id, id);
+    }
     let mut out = run_turn(
         input,
         history,
@@ -941,8 +1098,19 @@ pub(crate) fn run_loop_from(
         &mut kept,
         &mut skill_track,
         &thoughts,
+        turn_id,
         on_event,
     );
+    if let Some(id) = turn_id {
+        let succeeded = out.cause.is_finish() && !out.completion_failed;
+        crate::route::cost_aware::finalize_turn(input.conversation_id, id, succeeded);
+        crate::route::telemetry::finalize_turn(
+            &crate::perm::app_config_dir(),
+            input.conversation_id,
+            id,
+            succeeded,
+        );
+    }
     skill_track.flush(&crate::perm::config_dir(), &out);
     if credits_recall(
         input.depth,
@@ -961,6 +1129,9 @@ pub(crate) fn run_loop_from(
         stage_post_turn_in_background(input.conversation_id, &out);
     }
     crate::client::pair_orphan_calls(history);
+    if input.depth == 0 {
+        crate::compact::clear_run_context(input.conversation_id);
+    }
     out
 }
 
@@ -1037,6 +1208,7 @@ fn run_turn(
     kept: &mut Kept,
     skill_track: &mut prepare::SkillTurnTracker,
     thoughts: &TurnThoughts<'_>,
+    turn_id: Option<u64>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let (mut state, _trace, _recall) =
@@ -1051,12 +1223,17 @@ fn run_turn(
                     None,
                     None,
                     true,
+                    false,
                 )
             }
         };
+    if let Some(id) = turn_id {
+        state.router_turn_id = Some(id);
+    }
     // Plain root chats checkpoint the ask (and later each tool batch) so a
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
+        crate::session_tools::begin_run_evidence(input.conversation_id);
         state.disk_at = Some(state.ask_at);
         flush_turn_disk(input, history, &mut state, thoughts, true);
     }
@@ -1071,6 +1248,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         state.turns = state.turns.saturating_add(1);
@@ -1085,6 +1263,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if events::stop_for_halt(input) {
@@ -1096,6 +1275,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         events::inject_notices(input, history);
@@ -1125,6 +1305,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         // Compaction rewrote history. Prior mid-turn lines stay on disk until
@@ -1143,6 +1324,7 @@ fn run_turn(
                     state.compacted_once,
                     state.disk_at,
                     true,
+                    state.completion_failed,
                 )
             }
         };
@@ -1150,7 +1332,7 @@ fn run_turn(
         if let Some(t) = state.step_ended {
             crate::timing::record("loop:step_gap", t.elapsed());
         }
-        let (turn, last_assistant, turn_request) = match stream::stream_and_decode_step(
+        let (turn, mut last_assistant, turn_request) = match stream::stream_and_decode_step(
             input,
             history,
             user_text,
@@ -1175,6 +1357,7 @@ fn run_turn(
                     state.compacted_once,
                     state.disk_at,
                     true,
+                    state.completion_failed,
                 );
             }
         };
@@ -1188,6 +1371,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if turn.calls.is_empty() {
@@ -1195,7 +1379,7 @@ fn run_turn(
                 input,
                 history,
                 user_text,
-                &last_assistant,
+                &mut last_assistant,
                 kept,
                 &mut state,
                 on_event,
@@ -1210,6 +1394,7 @@ fn run_turn(
                         state.compacted_once,
                         state.disk_at,
                         fire,
+                        state.completion_failed,
                     );
                 }
             }
@@ -1221,11 +1406,19 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
-            events::drop_failed_draft(history, on_event, &last_assistant);
+            events::drop_failed_draft(history, on_event, &last_assistant, &mut state.overlap_prior);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;
         }
+        visible_stream::scrub_pretool_assistant(
+            input.conversation_id,
+            state.turns,
+            &state.last_tools,
+            nyx_core::user_requested_writing(user_text),
+            &mut last_assistant,
+            history,
+        );
         let (calls_len, denied_in_reply, batch_schema_repair, batch_schema_plain, step_ran_start) =
             match tool_exec::execute_tool_batch(
                 input,
@@ -1262,6 +1455,7 @@ fn run_turn(
                         state.compacted_once,
                         state.disk_at,
                         true,
+                        state.completion_failed,
                     );
                 }
             };
@@ -1275,16 +1469,11 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         if !input.conversation_id.is_empty() {
-            // Check the step off here, before the next model turn, so the
-            // plan card crosses it out even when the model batches todo_write.
-            crate::session_tools::check_off_finished_steps(input.conversation_id, on_event);
-            let rows = crate::session_tools::todos_for(input.conversation_id);
-            if !rows.is_empty() {
-                on_event(LoopEvent::Todos(rows));
-            }
+            // `todo_write` emits validated `LoopEvent::Todos { todos, plan }` only when plan content changes.
         }
         finalize::attach_post_edit_lsp_diagnostics(
             input,
@@ -1313,6 +1502,7 @@ fn run_turn(
                 state.compacted_once,
                 state.disk_at,
                 true,
+                state.completion_failed,
             );
         }
         // Safe point: the batch's calls, results, and any cabin notes are in

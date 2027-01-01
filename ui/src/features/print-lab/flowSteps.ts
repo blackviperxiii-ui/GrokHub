@@ -1,5 +1,5 @@
 /** The one-click run from a model to the card that asks before a print starts. */
-export type FlowStep = "tune" | "apply" | "slice" | "check";
+export type FlowStep = "tune" | "review" | "apply" | "slice" | "check";
 
 export type Flow =
   | { kind: "running"; id: number; step: FlowStep; after: number; repairNote?: string }
@@ -9,6 +9,7 @@ export type Flow =
 
 export const FLOW_STEPS: { id: FlowStep; label: string }[] = [
   { id: "tune", label: "Analyzing model…" },
+  { id: "review", label: "Reviewing settings…" },
   { id: "apply", label: "Applying best settings…" },
   { id: "slice", label: "Slicing…" },
   { id: "check", label: "Checking printer & slots…" },

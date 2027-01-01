@@ -369,7 +369,7 @@ pub(crate) fn has_loaded_tool(session: &str, name: &str) -> bool {
     !session.is_empty() && loaded_names(session).iter().any(|n| n == name)
 }
 
-fn remember_loaded(session: &str, name: &str) {
+pub(crate) fn remember_loaded(session: &str, name: &str) {
     let mut map = loaded_by_session()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -447,6 +447,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     if crate::brain::is_video_ask(text) {
         remember_loaded(session, VIDEO_GENERATE);
     }
+}
+
+/// The schemas of the tools in `names` that `session`'s chat may use, each
+/// marked loaded so later steps offer it at the volatile tail, as
+/// [`ensure_media_tools`] does for a picture ask. The gate the chat's tools
+/// were offered under still decides: a read-only chat gets no write tool,
+/// a chat with no project no code tool, and a chat never offered tools none.
+pub(crate) fn load_for_ask(session: &str, names: &[&str]) -> Vec<Value> {
+    if session.is_empty() {
+        return Vec::new();
+    }
+    let Some(gate) = gates_by_session().get(session).copied() else {
+        return Vec::new();
+    };
+    let rows = offered_defs(&gate, crate::code_guard::is_chat_only(session));
+    names
+        .iter()
+        .filter_map(|name| rows.iter().find(|def| def.name == *name))
+        .map(|def| {
+            remember_loaded(session, def.name);
+            (def.schema)()
+        })
+        .collect()
 }
 
 /// The toolsets Print Lab's chat always has.
@@ -879,6 +902,35 @@ fn load_tool_schema_schema() -> Value {
 /// Most hits one `tool_search` returns.
 const MAX_SEARCH_HITS: u64 = 50;
 
+/// Prefer core page/database tools over calendar/cancel writes for a connector
+/// keyword search such as `"notion"`.
+fn rank_tool_search_hits(query: &str, hits: &mut [&str]) {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    hits.sort_by_key(|line| {
+        let lower = line.to_ascii_lowercase();
+        let name = lower.split_once(' ').map(|(n, _)| n).unwrap_or(&lower);
+        let demote = name.contains("calendar")
+            || name.contains("cancel")
+            || name.contains("-delete")
+            || name.contains("_delete")
+            || name.ends_with("delete")
+            || name.contains("remove-");
+        let prefer = name.contains("fetch")
+            || name.contains("search")
+            || name.contains("query")
+            || name.contains("create-page")
+            || name.contains("update-page")
+            || name.contains("create-database")
+            || name.contains("get-")
+            || name.contains("list-");
+        // Lower sorts first: prefer core reads/writes, then others, then demoted.
+        (u8::from(demote), u8::from(!prefer))
+    });
+}
+
 /// Search the deferred index the chat was last offered, merged with live MCP tools.
 pub fn run_tool_search(args: &Value) -> ToolOutput {
     let query = args
@@ -935,6 +987,7 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         .lines()
         .filter(|line| line.to_ascii_lowercase().contains(&query))
         .collect();
+    rank_tool_search_hits(&query, &mut hits);
     hits.truncate(limit);
     if hits.is_empty() {
         let statuses = crate::mcp::all_slot_statuses();
@@ -1339,6 +1392,11 @@ mod tests {
     /// `working_directory` and `pty` on the shell tool, with longer blurbs for
     /// the two code map tools, add +177 bytes
     /// (-> chat/agent 20_348; plan/ask and background stay under).
+    /// Deferred `project_folder` adds its index line
+    /// (+57 bytes -> chat/agent 20_405; plan/ask and background stay under).
+    /// Shell `elevated: true` (native UAC/polkit/macOS) adds +439 bytes on top of
+    /// `project_folder` (-> chat/agent 20_844) and +284 on background (-> 12_324);
+    /// plan/ask stays under.
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1349,28 +1407,29 @@ mod tests {
         let full = ToolSet::FULL;
         let cases = [
             (
+                // WorkOrder gained invariants/verify/symbols (+136 B schema).
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_348,
+                20_980,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_348,
+                20_980,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                13_167,
+                13_190,
             ),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                12_040,
+                12_460,
             ),
         ];
         for (label, gate, set, budget) in cases {

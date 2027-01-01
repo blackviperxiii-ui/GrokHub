@@ -1,19 +1,32 @@
 /* Ephemeral toasts, in the locked deck: panel on black, red/amber edge, no
-   default card chrome. The bell keeps the history. */
+   default card chrome. The bell keeps the history. They sit in the bottom
+   right corner, clear of the bell and the top bar, and rise above the chat's
+   message box where it reaches that corner (--toast-clearance, ToastStack.tsx). */
 .toast-stack {
   position: fixed;
-  top: max(60px, 3.75rem);
+  top: auto;
   right: 16px;
-  bottom: auto;
+  bottom: max(16px, var(--toast-clearance, 0px));
   z-index: 25;
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: min(360px, calc(100vw - 32px));
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   margin: 0;
   padding: 0;
   list-style: none;
   pointer-events: none;
+}
+
+/* A wide screen has room for a longer line. */
+@media (min-width: 1920px) {
+  .toast-stack {
+    width: 400px;
+  }
 }
 
 .toast {
@@ -64,6 +77,23 @@
 
 .toast.error {
   border-left-color: var(--red);
+}
+
+/* A critical notice (a failing print) reads as one even when its kind is not
+   an error: the red edge runs the whole way round. `:root` lifts the rule
+   over the light theme's border rule above. */
+:root .toast.critical {
+  border-color: var(--red);
+}
+
+/* Two buttons leave no room beside the words: the words take the first line
+   and the buttons sit under them, so nothing is squeezed or clipped. */
+.toast.two-actions .toast-body {
+  flex-wrap: wrap;
+}
+
+.toast.two-actions .toast-text {
+  flex-basis: 100%;
 }
 
 .toast-text {
@@ -179,6 +209,7 @@
     bottom: auto;
     max-height: 40dvh;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 }
 

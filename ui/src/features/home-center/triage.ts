@@ -1,5 +1,6 @@
 import { answerInbox, pulseAct, workboardResume, type BoardResume } from "../../api";
 import { newConversationId } from "../../Chat";
+import { actOnAgentRun } from "../agent-inbox/api";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
 import { printLabTelemetry } from "../print-lab/api";
 import {
@@ -28,7 +29,7 @@ const MAX_SEEN = 1_000;
 const CONFIRM_KINDS = new Set(["approve", "destructive", "spend", "externalSend"]);
 
 /** Safe to run on the click, whatever risk a snapshot from an older version gives them. */
-const ONE_CLICK_KINDS = new Set(["nav", "open", "openChat", "resume"]);
+const ONE_CLICK_KINDS = new Set(["nav", "open", "openChat", "resume", "pin"]);
 
 const PRINTER_CONTROLS: Record<string, { control: PrinterControl; ask: string; working: string }> = {
   printer_pause: {
@@ -98,6 +99,12 @@ export function needsLink(action: ItemAction): boolean {
 function rawAttentionId(item: AttentionItem): string {
   const prefix = `${item.source}:`;
   return item.id.startsWith(prefix) ? item.id.slice(prefix.length) : item.id;
+}
+
+export function rawOpenLoopKey(item: AttentionItem): string {
+  return item.id.startsWith("open_loop:")
+    ? item.id.slice("open_loop:".length)
+    : item.targetId || rawAttentionId(item);
 }
 
 function rawWhatsNewCardId(item: WhatsNewItem): string {
@@ -174,6 +181,8 @@ export function directAction(
   deps: TriageDeps,
 ): { working: string; run: () => Promise<ActionOutcome> } | null {
   if (isConfirmAction(action)) return null;
+  // Agent Inbox resume uses the reversible Undo toast path (commitLowRisk).
+  if (action.kind === "resume" && item.source === "agent_inbox") return null;
   if (action.kind === "resume") {
     return { working: "Resuming the run…", run: () => resumeRun(item, deps) };
   }
@@ -280,6 +289,15 @@ export async function commitLowRiskAttentionAction(
   }
   if (item.source === "open_loop") {
     await dismissHomeOpenLoop(rawId);
+    return;
+  }
+  if (item.source === "agent_inbox") {
+    const id = Number(rawId);
+    if (!Number.isFinite(id) || id <= 0) {
+      throw new Error("Missing background task for this item.");
+    }
+    const inboxAction = action.kind === "resume" ? "resume" : "review";
+    await actOnAgentRun(id, inboxAction);
   }
 }
 

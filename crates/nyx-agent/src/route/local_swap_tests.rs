@@ -56,6 +56,8 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         secs_since_use: u64::MAX,
         load_ms_per_gb: None,
         tier_model: None,
+        engine_build: None,
+        residency_lock: false,
     }
 }
 
@@ -799,7 +801,16 @@ fn a_model_picked_for_a_task_stays_for_chat_and_a_game_still_wins() {
         scale: with_room(free_room()),
         ..now(&home, &disk)
     };
-    assert_eq!(plan(on_reasoner), Plan::Keep, "no reload back and forth");
+    // Reasoning specialists never linger into everyday chat — leave for the
+    // pick immediately so small talk doesn't pay "Thought for Ns".
+    assert_eq!(
+        plan(on_reasoner),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "leave the reasoner for chat; do not flap VRAM the other way later"
+    );
     let off = Now {
         dynamic: false,
         ..on_reasoner
@@ -2255,6 +2266,7 @@ fn light(grace_secs: u64) -> Start {
         triaged: false,
         grace_secs,
         turn: 1,
+        structural_coding: false,
     }
 }
 
@@ -2269,6 +2281,7 @@ fn start_at(class: TaskClass, tier: Tier, pressure: Pressure) -> Start {
         triaged: false,
         grace_secs: 120,
         turn: 1,
+        structural_coding: matches!(class, TaskClass::Coding),
     }
 }
 
@@ -2850,4 +2863,888 @@ fn auto_steps_a_dense_pick_that_would_split_slowly_down_and_a_pinned_pick_stays(
             stand_in: None
         }
     );
+}
+
+const QWEN4: &str = "qwen4-35b-a3b-uncensored-q4_k_m";
+const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
+const CODER_7B: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+const MINISTRAL_8B: &str = "mistral-ministral3-8b-reasoning-q4_k_m";
+
+fn on_disk_of(ids: &[&str]) -> Vec<(&'static LocalModel, PathBuf)> {
+    ids.iter().map(|id| (m(id), file(id))).collect()
+}
+
+fn loads(id: &str, stand_in: Option<StandIn>) -> Plan {
+    Plan::Load {
+        model: file(id),
+        stand_in,
+    }
+}
+
+fn huge_room() -> local_scale::Room {
+    local_scale::Room {
+        free_vram_mb: Some(80_000),
+        free_ram_mb: 120_000,
+        ..free_room()
+    }
+}
+
+#[test]
+fn a_code_turn_never_goes_to_qwen4_while_its_tool_calls_are_held() {
+    let home = file(MID);
+    let disk = on_disk_of(&[QWEN4, MID, CODER_7B]);
+    let code = Now {
+        task: Some(TaskKind::Code),
+        need: Need::Hard,
+        scale: with_room(huge_room()),
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    // Qwen4 scores higher on code (84 to 82) and is the biggest that fits.
+    assert_eq!(
+        plan(code),
+        loads(CODER_7B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    // With no coder it still isn't the step up a hard code task takes.
+    let without = on_disk_of(&[QWEN4, MID]);
+    assert_eq!(
+        plan(Now {
+            on_disk: &without,
+            ..code
+        }),
+        loads(MID, None)
+    );
+    // The same hard task with no code in it may use it.
+    assert_eq!(
+        plan(Now {
+            on_disk: &without,
+            task: None,
+            ..code
+        }),
+        loads(QWEN4, Some(StandIn::Performance))
+    );
+}
+
+#[test]
+fn a_code_turn_leaves_a_qwen4_pick_at_once_for_any_model_that_can_call_tools() {
+    let home = file(QWEN4);
+    let disk = on_disk_of(&[QWEN4, MINISTRAL_8B]);
+    let running = Now {
+        loaded: Some((&home, None)),
+        secs_since_swap: 1,
+        task: Some(TaskKind::Code),
+        scale: with_room(huge_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(running),
+        loads(MINISTRAL_8B, Some(StandIn::BestFor(TaskKind::Code))),
+        "a weaker coder that can call tools, inside the swap cooldown"
+    );
+    assert_eq!(
+        plan(Now {
+            in_flight: 1,
+            ..running
+        }),
+        Plan::Keep,
+        "never mid-reply"
+    );
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Chat),
+            ..running
+        }),
+        Plan::Keep,
+        "general chat stays on it"
+    );
+    // It is the only model here: the turn runs on it rather than on nothing.
+    let alone = on_disk_of(&[QWEN4]);
+    assert_eq!(
+        plan(Now {
+            on_disk: &alone,
+            ..running
+        }),
+        Plan::Keep
+    );
+}
+
+#[test]
+fn gemma_4_is_not_the_coding_default_when_another_model_codes_as_well() {
+    // E4B scores 50 on code and Ministral 3 8B 52: inside the usual margin.
+    let home = file(MID);
+    let disk = on_disk_of(&[MID, MINISTRAL_8B, SMALL]);
+    let code = Now {
+        task: Some(TaskKind::Code),
+        scale: with_room(free_room()),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(code),
+        loads(MINISTRAL_8B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    // The bigger Gemma codes better (68) than that model, so it keeps the turn.
+    let big = file(BIG);
+    let disk = on_disk_of(&[BIG, MINISTRAL_8B]);
+    assert_eq!(
+        plan(Now {
+            home: &big,
+            on_disk: &disk,
+            ..code
+        }),
+        loads(BIG, None)
+    );
+    // A light code turn on a coder never drops to a Gemma.
+    let coder = file(DEVSTRAL);
+    let disk = on_disk_of(&[DEVSTRAL, SMALL]);
+    let start = Some(start_at(TaskClass::Coding, Tier::Light, Pressure::Normal));
+    let light_code = Now {
+        home: &coder,
+        on_disk: &disk,
+        start,
+        ..code
+    };
+    assert_eq!(plan(light_code), loads(DEVSTRAL, None));
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Chat),
+            ..light_code
+        }),
+        loads(SMALL, Some(StandIn::StartLight)),
+        "a light chat still does"
+    );
+}
+
+#[test]
+fn a_code_pick_that_does_not_fit_still_steps_down_to_whatever_does() {
+    let home = file(CODER_30B);
+    let disk = on_disk_of(&[CODER_30B, SMALL]);
+    let tight = local_scale::Room {
+        free_vram_mb: Some(4_500),
+        free_ram_mb: 2_000,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            task: Some(TaskKind::Code),
+            scale: with_room(tight),
+            ..now(&home, &disk)
+        }),
+        loads(SMALL, Some(StandIn::Tight))
+    );
+}
+
+/// Offline, the lineup finds the coding model on disk, a code turn swaps to
+/// it and everyday chat stays on the pick.
+#[test]
+fn offline_the_lineup_coder_on_disk_takes_code_turns() {
+    use nyx_core::local_picker::{BenchCache, CpuSimd, Profile};
+    use nyx_core::model_lineup::{recommend_skipping, Goal};
+
+    let _offline = super::super::connectivity::ForceOffline::on();
+    let _refuse = nyx_core::offline::force_for_thread(true);
+    assert!(nyx_core::offline::refuse().is_err());
+
+    let pc = Profile {
+        gpus_vram_mb: vec![24_564],
+        unified: false,
+        ram_mb: 65_536,
+        free_disk_mb: 500_000,
+        simd: CpuSimd::Avx2,
+        llama_build: None,
+        gpu_name: String::new(),
+        amd_windows: false,
+    };
+    let here = [MID, SMALL, CODER_30B];
+    let rows = nyx_core::model_library::rows(&pc, &BenchCache::new(), |m| here.contains(&m.id));
+    let lineup = recommend_skipping(&rows, &pc, Some(500_000), &[], true);
+    let slot = lineup.slot(Goal::Coding).unwrap();
+    assert_eq!(slot.pick.map(|m| m.id), Some(CODER_30B));
+    assert!(slot.on_disk);
+    assert!(lineup.queue.iter().all(|m| m.id != CODER_30B));
+
+    let home = file(MID);
+    let disk = on_disk_of(&here);
+    let room = local_scale::Room {
+        free_vram_mb: Some(24_000),
+        ..free_room()
+    };
+    let turn = |task| Now {
+        task: Some(task),
+        scale: with_room(room),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(turn(TaskKind::Code)),
+        loads(CODER_30B, Some(StandIn::BestFor(TaskKind::Code)))
+    );
+    assert_eq!(plan(turn(TaskKind::Chat)), loads(MID, None));
+    // Off, the pick answers code too.
+    assert_eq!(
+        plan(Now {
+            dynamic: false,
+            ..turn(TaskKind::Code)
+        }),
+        loads(MID, None)
+    );
+}
+
+/// Six casual Main-chat turns: with Gemma 4 E2B and Ministral 3 8B
+/// Reasoning both on disk, every turn stays on the fast chat model.
+#[test]
+fn casual_turns_stay_sticky_on_fast_chat_not_the_reasoner() {
+    use super::super::light_start::{classify, Turn};
+
+    const TURNS: &[&str] = &[
+        "ah honestly just trying to power through some pr's…",
+        "https://x.com/elonmusk/status/2138440381725319215",
+        "i hope not i'd like to get my hands on Grok 5.0 tonight",
+        "looks like we finally got the print going right…",
+        "apparently i just needed to grease the machine lol",
+        "for sure so hows your day going so far",
+    ];
+
+    let disk = on_disk_of(&[SMALL, MINISTRAL_8B]);
+    let home_reasoner = file(MINISTRAL_8B);
+    let gemma = file(SMALL);
+
+    // Each turn classifies as Casual/QuickQa Light, and even with the
+    // reasoner warm (or as home) the plan stays on Gemma.
+    let mut loaded: Option<(&Path, Option<StandIn>)> = Some((&home_reasoner, None));
+    for (i, text) in TURNS.iter().enumerate() {
+        let c = classify(&Turn {
+            class: "chat:default",
+            text,
+            ctx_tokens: (text.len() as u64).div_ceil(4),
+            coding: false,
+            picture: false,
+            prior_user: &[],
+        });
+        assert!(
+            matches!(c.class, TaskClass::Casual | TaskClass::QuickQa),
+            "turn {i} ({text:?}) must stay casual/quick, got {:?}",
+            c.class
+        );
+        let start = Some(start_at(c.class, Tier::Light, Pressure::Normal));
+        let n = Now {
+            home: &home_reasoner,
+            loaded,
+            start,
+            secs_since_use: 0, // inside grace: still must leave the reasoner
+            task: Some(TaskKind::Chat),
+            ..now(&home_reasoner, &disk)
+        };
+        let p = plan(n);
+        let on_gemma = matches!(
+            &p,
+            Plan::Load {
+                model,
+                stand_in: Some(StandIn::StartLight)
+            } if model == &gemma
+        ) || (matches!(&p, Plan::Keep)
+            && loaded == Some((&gemma, Some(StandIn::StartLight))));
+        assert!(
+            on_gemma,
+            "turn {i} ({text:?}): expected sticky Gemma, got {p:?}"
+        );
+        loaded = Some((&gemma, Some(StandIn::StartLight)));
+    }
+
+    // Warm Gemma stays (hysteresis) for another casual turn.
+    assert_eq!(
+        plan(Now {
+            home: &home_reasoner,
+            loaded: Some((&gemma, Some(StandIn::StartLight))),
+            start: Some(light(120)),
+            secs_since_use: 5,
+            task: Some(TaskKind::Chat),
+            ..now(&home_reasoner, &disk)
+        }),
+        Plan::Keep,
+        "warm everyday model sticks for casual"
+    );
+
+    // A genuine coding turn still escalates to a stronger/coding-capable model.
+    let code = Now {
+        home: &home_reasoner,
+        loaded: Some((&gemma, Some(StandIn::StartLight))),
+        task: Some(TaskKind::Code),
+        start: None,
+        scale: with_room(huge_room()),
+        ..now(&home_reasoner, &disk)
+    };
+    let code_plan = plan(code);
+    assert!(
+        !matches!(
+            &code_plan,
+            Plan::Load {
+                model,
+                stand_in: Some(StandIn::StartLight)
+            } if model == &gemma
+        ),
+        "coding must leave the casual sticky path: {code_plan:?}"
+    );
+}
+
+/// Multi-turn coding: once a coding stand-in is warm, consecutive Code turns
+/// Keep it — no score-only flap without a swap cooldown / BestFor margin.
+#[test]
+fn coding_turns_stay_sticky_on_warm_coder_absent_triggers() {
+    let disk = on_disk_of(&[SMALL, MID, MINISTRAL_8B]);
+    let home = file(MINISTRAL_8B);
+    let coder = file(MID);
+    let mut loaded: Option<(&Path, Option<StandIn>)> =
+        Some((&coder, Some(StandIn::BestFor(TaskKind::Code))));
+    for i in 0..4 {
+        let n = Now {
+            home: &home,
+            loaded,
+            task: Some(TaskKind::Code),
+            secs_since_swap: 5, // inside cooldown: must Keep
+            secs_since_use: 1,
+            scale: with_room(huge_room()),
+            ..now(&home, &disk)
+        };
+        let p = plan(n);
+        assert_eq!(
+            p,
+            Plan::Keep,
+            "coding turn {i}: warm BestFor must stick without a trigger, got {p:?}"
+        );
+        loaded = Some((&coder, Some(StandIn::BestFor(TaskKind::Code))));
+    }
+}
+
+#[test]
+fn near_tie_scores_do_not_flip_away_from_warm_casual() {
+    // Two everyday chat models: warm MID stays when already loaded for Light
+    // casual (hysteresis), even though SMALL is lighter.
+    let disk = on_disk_of(&[SMALL, MID]);
+    let home = file(MID);
+    let warm = file(MID);
+    assert_eq!(
+        plan(Now {
+            home: &home,
+            loaded: Some((&warm, Some(StandIn::StartLight))),
+            start: Some(light(120)),
+            secs_since_use: 1,
+            task: Some(TaskKind::Chat),
+            ..now(&home, &disk)
+        }),
+        Plan::Keep,
+        "warm casual model is sticky; near-ties must not flap"
+    );
+}
+
+/// Build Start the way the live path does: classify + start_for + structural flag.
+fn start_from_text(text: &str, coding_session: bool) -> Start {
+    let classified = light_start::classify(&light_start::Turn {
+        class: "chat:default",
+        text,
+        ctx_tokens: 200,
+        coding: coding_session,
+        picture: false,
+        prior_user: &[],
+    });
+    let mut start = light_start::start_for(classified, Pressure::Normal, false, false, 120, 3);
+    start.structural_coding = classified.class == TaskClass::Coding
+        || light_start::structural_coding_evidence(text, coding_session);
+    start
+}
+
+/// Task kind through the real ask → local_task path (not hand-set).
+fn task_from_text(text: &str) -> Option<TaskKind> {
+    super::super::local::turn_kind("chat:default", 200, text, false)
+}
+
+#[test]
+fn ac1_casual_then_debug_phrasing_keeps_resident_light_model() {
+    // Replay of routing log rows 38–40: two casual light turns, then a
+    // "why is…" general/debug-phrasing turn with no code. Must Keep the
+    // resident StartLight model and never BestFor(Code).
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let casual = "hey there, quick one for you";
+    let start0 = start_from_text(casual, false);
+    assert_eq!(start0.class, TaskClass::Casual);
+    assert_eq!(start0.tier, Tier::Light);
+    assert!(!start0.structural_coding);
+
+    let after_casual = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start0),
+        task: task_from_text(casual),
+        scale: with_room(huge_room()),
+        secs_since_swap: 1,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(after_casual), Plan::Keep, "casual stays on light");
+
+    // 61–99 chars, contains "why is", no fence / path / stack.
+    let follow = "looking back on it why is the setup feeling so off to me today";
+    let chars = follow.chars().count();
+    assert!(
+        (61..=99).contains(&chars),
+        "follow-up length {chars} should match the saved-log shape"
+    );
+    let start1 = start_from_text(follow, false);
+    assert!(
+        matches!(
+            start1.class,
+            TaskClass::Casual | TaskClass::QuickQa | TaskClass::General
+        ),
+        "follow-up stays in the chat family, got {:?}",
+        start1.class
+    );
+    assert!(!start1.structural_coding);
+    let task1 = task_from_text(follow);
+    // Card 2 ask hardening: a single "why is" stays Chat / light chat. The
+    // swap stopper still Holds even if an older path mapped this to Code.
+    assert!(
+        matches!(task1, Some(TaskKind::Chat) | Some(TaskKind::Code)),
+        "follow-up task kind is chat-family or legacy Code, got {task1:?}"
+    );
+
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start1),
+        task: task1,
+        scale: with_room(huge_room()),
+        secs_since_swap: 25, // inside the 120 s cooldown, matching the log gap
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-1: Keep the resident light model");
+    // Direct target check: stand-in must not be BestFor(Code).
+    let (_, why) = target(&n);
+    assert_ne!(
+        why,
+        Some(StandIn::BestFor(TaskKind::Code)),
+        "AC-1: stand-in is not a coding-strength upgrade"
+    );
+}
+
+#[test]
+fn ac2_general_after_settings_pick_skips_code_best_for_without_structure() {
+    // Rows 36–37 pattern: a general/debug-phrasing turn on the Settings pick
+    // must not load BestFor(Code) without structural coding evidence. Cross-turn
+    // residency across conversations is card 2.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let follow = "looking back on it why is the setup feeling so off to me today";
+    let start = start_from_text(follow, false);
+    assert!(!start.structural_coding);
+    let task = task_from_text(follow);
+    assert!(
+        matches!(task, Some(TaskKind::Chat) | Some(TaskKind::Code)),
+        "got {task:?}"
+    );
+    let n = Now {
+        loaded: Some((&home, None)),
+        start: Some(start),
+        // Even with a Code task kind (card 1 path), no BestFor without structure.
+        task: Some(TaskKind::Code),
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    let p = plan(n);
+    match p {
+        Plan::Keep => {}
+        Plan::Load { stand_in, .. } | Plan::Later { stand_in, .. } => {
+            assert_ne!(
+                stand_in,
+                Some(StandIn::BestFor(TaskKind::Code)),
+                "AC-2: no coding-strength upgrade without structural evidence"
+            );
+        }
+    }
+}
+
+#[test]
+fn ac3_chat_family_never_best_for_code_without_structural_evidence() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    for class in [TaskClass::Casual, TaskClass::QuickQa, TaskClass::General] {
+        let start = Start {
+            class,
+            tier: Tier::Light,
+            pressure: Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 1,
+            structural_coding: false,
+        };
+        let n = Now {
+            loaded: Some((&light_path, Some(StandIn::StartLight))),
+            start: Some(start),
+            task: Some(TaskKind::Code),
+            dynamic: true,
+            scale: with_room(huge_room()),
+            secs_since_swap: u64::MAX,
+            ..now(&home, &disk)
+        };
+        let (_, why) = target(&n);
+        assert_ne!(
+            why,
+            Some(StandIn::BestFor(TaskKind::Code)),
+            "AC-3: {class:?} without structural evidence"
+        );
+        assert_eq!(plan(n), Plan::Keep, "AC-3 Keep for {class:?}");
+    }
+}
+
+#[test]
+fn ac4_real_coding_turn_still_gets_coding_model() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let text = "fix the compile error in src/main.rs:\n```rust\nfn main() {}\n```";
+    let start = start_from_text(text, false);
+    assert_eq!(start.class, TaskClass::Coding);
+    assert!(start.structural_coding);
+    let task = task_from_text(text);
+    assert_eq!(task, Some(TaskKind::Code));
+    let n = Now {
+        start: Some(start),
+        task,
+        scale: with_room(huge_room()),
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(n),
+        loads(CODER_7B, Some(StandIn::BestFor(TaskKind::Code))),
+        "AC-4: structural coding still upgrades"
+    );
+}
+
+#[test]
+fn ac5_casual_to_general_flip_alone_never_swaps_start_light() {
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let general = Start {
+        class: TaskClass::General,
+        tier: Tier::Light,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    };
+    for (secs, label) in [(25u64, "inside cooldown"), (200u64, "after cooldown")] {
+        let n = Now {
+            loaded: Some((&light_path, Some(StandIn::StartLight))),
+            start: Some(general),
+            task: Some(TaskKind::Chat),
+            scale: with_room(huge_room()),
+            secs_since_swap: secs,
+            ..now(&home, &disk)
+        };
+        assert_eq!(plan(n), Plan::Keep, "AC-5 Keep {label}");
+    }
+}
+
+#[test]
+fn ac3_residency_lock_keeps_through_code_task_and_best_for() {
+    // Card 2 AC-3: with the residency lock held, plan returns Keep for a
+    // casual/general turn even when task is Code from keyword scoring and
+    // best_for would otherwise pick another model.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::General,
+        tier: Tier::Light,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: false,
+    };
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-3: lock Holds despite Code task");
+    let (_, why) = target(&n);
+    assert_ne!(why, Some(StandIn::BestFor(TaskKind::Code)));
+}
+
+#[test]
+fn ac4_residency_lock_overrides_for_hardware_and_user_pick() {
+    // Resident MID (not the smallest) so low-battery / gaming have somewhere to go.
+    let disk = on_disk_of(&[BIG, MID, SMALL]);
+    let home = file(BIG);
+    let mid_path = file(MID);
+    let base = Now {
+        loaded: Some((&mid_path, Some(StandIn::StartLight))),
+        start: Some(Start {
+            class: TaskClass::Casual,
+            tier: Tier::Light,
+            pressure: Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 1,
+            structural_coding: false,
+        }),
+        task: Some(TaskKind::Chat),
+        residency_lock: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(base), Plan::Keep, "lock holds on casual");
+
+    let low = Now {
+        low_battery: true,
+        ..base
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        },
+        "AC-4: low battery overrides lock"
+    );
+
+    let game = Now {
+        scale: Scale {
+            gaming: true,
+            ..with_room(huge_room())
+        },
+        ..base
+    };
+    assert!(
+        matches!(plan(game), Plan::Load { .. }),
+        "AC-4: gaming overrides lock"
+    );
+
+    // Forced file always overrides the lock.
+    let forced = Now {
+        forced: true,
+        home: &home,
+        loaded: Some((&mid_path, Some(StandIn::StartLight))),
+        residency_lock: true,
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(forced),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "AC-4: forced pick overrides lock"
+    );
+}
+
+#[test]
+fn ac6_length_alone_never_swaps_resident_light() {
+    let disk = on_disk_of(&[BIG, SMALL]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let statement = "a".repeat(300);
+    let start = start_from_text(&statement, false);
+    assert_eq!(start.class, TaskClass::Casual);
+    assert_eq!(start.tier, Tier::Light);
+    let n = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Chat),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(n), Plan::Keep, "AC-6 300-char statement Keep");
+
+    let question = format!("{}?", "what about this idea ".repeat(10));
+    assert!(question.chars().count() >= 200);
+    let start_q = start_from_text(&question, false);
+    assert_eq!(start_q.class, TaskClass::QuickQa);
+    assert_eq!(start_q.tier, Tier::Light);
+    let nq = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start_q),
+        task: Some(TaskKind::Chat),
+        secs_since_swap: u64::MAX,
+        ..now(&home, &disk)
+    };
+    assert_eq!(plan(nq), Plan::Keep, "AC-6 200-char question Keep");
+}
+
+#[test]
+fn residency_lock_overrides_for_real_failure() {
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard, SwapTrigger};
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    // Structural coding would BestFor(Code) when the lock is broken.
+    let start = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: true,
+    };
+    let base = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(base),
+        Plan::Keep,
+        "lock Holds structural coding without override"
+    );
+
+    let fail = ResidencyDecision {
+        target_model: CODER_7B.into(),
+        keep_loaded: false,
+        swap_trigger: Some(SwapTrigger::RealFailure),
+        evidence: "real_failure",
+    };
+    let _g = ResidencyLockGuard::arm(&fail);
+    match plan(base) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("RealFailure override must leave Keep, got {other:?}"),
+    }
+}
+
+#[test]
+fn residency_lock_overrides_for_context_overflow() {
+    use super::super::sticky::{ResidencyDecision, ResidencyLockGuard, SwapTrigger};
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let home = file(BIG);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: true,
+    };
+    let base = Now {
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(base),
+        Plan::Keep,
+        "lock Holds structural coding without override"
+    );
+
+    let overflow = ResidencyDecision {
+        target_model: CODER_7B.into(),
+        keep_loaded: false,
+        swap_trigger: Some(SwapTrigger::ContextOverflow),
+        evidence: "context_overflow",
+    };
+    let _g = ResidencyLockGuard::arm(&overflow);
+    match plan(base) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("ContextOverflow override must leave Keep, got {other:?}"),
+    }
+}
+
+#[test]
+fn e2e_resident_model_id_is_not_user_pick_lock_holds_keyword_code() {
+    // F2/F7: card 1 alone must NOT Keep — structural coding would BestFor(Code).
+    // Only the residency lock + differs check (home == loaded is not UserPick)
+    // Holds. Reverting the differs check (any explicit_pick overrides) fails.
+    let disk = on_disk_of(&[BIG, SMALL, CODER_7B]);
+    let light_path = file(SMALL);
+    let start = Start {
+        class: TaskClass::Coding,
+        tier: Tier::Standard,
+        pressure: Pressure::Normal,
+        escalated: false,
+        weak: false,
+        ambiguous: false,
+        triaged: false,
+        grace_secs: 120,
+        turn: 2,
+        structural_coding: true,
+    };
+    let locked = Now {
+        // home == loaded: request named the resident model itself.
+        home: &light_path,
+        loaded: Some((&light_path, Some(StandIn::StartLight))),
+        start: Some(start),
+        task: Some(TaskKind::Code),
+        dynamic: true,
+        // resolve_requested_home would set true if differs were reverted; with
+        // the fix, residency_override ignores explicit_pick when home==loaded.
+        explicit_pick: true,
+        scale: with_room(huge_room()),
+        secs_since_swap: u64::MAX,
+        residency_lock: true,
+        engine_build: Some(13_695),
+        ..now(&light_path, &disk)
+    };
+    assert_eq!(
+        plan(locked),
+        Plan::Keep,
+        "F2: lock Holds when resident id is requested (not UserPick)"
+    );
+
+    let unlocked = Now {
+        residency_lock: false,
+        ..locked
+    };
+    match plan(unlocked) {
+        Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+            assert_eq!(model, file(CODER_7B));
+            assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+        }
+        other => panic!("F2: without lock the same structural turn must swap, got {other:?}"),
+    }
 }

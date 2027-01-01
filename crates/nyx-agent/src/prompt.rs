@@ -500,7 +500,7 @@ fn live_contextual_learned() -> String {
 }
 
 fn contextual_row_safe(row: &nyx_core::amr::MemoryRow) -> bool {
-    if !row.in_use() || row.sensitivity.sealed() {
+    if !row.in_use() || row.sensitivity.sealed() || row.private_sensitive {
         return false;
     }
     let text = row.text.trim();
@@ -992,6 +992,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
 - Use the tools in this turn's list or loaded via load_tool_schema. File tools take workspace paths, and a full path reaches any file on the PC. Use the real OS and paths named here, never guessed ones. Don't invent tools or search results.
+- When the user asks you to do something now (a card, file, install, or other tool-backed work), your first model step must be a tool call — not a promise.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress. After each step, merge todo_write: complete it with a short finding, set the next in_progress. Do not batch checkoffs at turn end. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
@@ -1370,14 +1371,16 @@ mod tests {
         assert!(rules.contains("When the next step is obvious, reversible and inside what the user asked, do it in this turn"));
         assert!(rules.contains("call ask_user_question with 2 to 4 concrete options and mark exactly one `recommended`"));
         assert!(rules.contains("Deleting and system steps are backed up first"));
-        // The chat paints this block as the recap card, so the heading must match.
+        // The chat paints this block as the recap card, so the heading must match
+        // without instructing a "Finished: Done:" double prefix.
         assert!(
             rules.contains(&format!(
-                "End multi-step work with {}: Done:, Partly done: or Not done: per task",
+                "End multi-step work: {} heading, then Done:, Partly done: or Not done:",
                 nyx_core::recap::RECAP_HEAD
             )),
             "{rules}"
         );
+        assert!(!rules.contains("Finished: Done:"), "{rules}");
         assert!(
             text.contains("Don't be sycophantic"),
             "the charter keeps the honesty line"
@@ -2199,6 +2202,7 @@ mod tests {
             pinned: false,
             user_edited: false,
             slot_key: None,
+            private_sensitive: false,
         };
         let soul_row = MemoryRow {
             id: "mem-soul".into(),
@@ -2211,9 +2215,22 @@ mod tests {
             sensitivity: Sensitivity::Personal,
             ..noisy_row.clone()
         };
+        let private_row = MemoryRow {
+            id: "mem-private".into(),
+            text: "Attends therapy on Tuesdays".into(),
+            private_sensitive: true,
+            source: SourceLink::User,
+            user_edited: true,
+            confidence: 0.9,
+            ..noisy_row.clone()
+        };
         assert_eq!(
-            format_contextual_memory(&[noisy_row, soul_row, sealed_row], CONTEXT_MEMORY_BYTE_CAP),
-            ""
+            format_contextual_memory(
+                &[noisy_row, soul_row, sealed_row, private_row],
+                CONTEXT_MEMORY_BYTE_CAP
+            ),
+            "",
+            "noise, sealed, and private:sensitive rows stay out of <learned-context>"
         );
 
         // system_prompt_from_chat automatically surfaces active <learned-context>

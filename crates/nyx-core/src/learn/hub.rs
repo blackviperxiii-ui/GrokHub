@@ -7,12 +7,13 @@
 //! call it without a switch.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use super::decide::{self, Alarm, Area, Decision, Dial, Outcome, Proposal, Situation};
 use super::habit;
+use super::now::SituationalContext;
 use super::view::{self, View};
 use super::{Engine, Kind, Signal, Subject};
 
@@ -95,6 +96,15 @@ pub fn start(config_dir: &Path) {
     if !first {
         return;
     }
+    // Complete any interrupted unified Forget reset before admitting new learning.
+    let _ = resume_pending_reset(config_dir, crate::now_ms());
+    // Unified local event log adopts legacy context_changes.sqlite once.
+    super::events::start(config_dir);
+    super::events::observe_context(context());
+    if !super::events::started() {
+        super::context_log::start(config_dir);
+        super::context_log::observe(context());
+    }
     // The thread lives as long as the app. If it can't start, signals still
     // reach the beliefs in memory and `flush` still writes them.
     let _ = std::thread::Builder::new()
@@ -113,18 +123,33 @@ pub fn started() -> bool {
     HUB.get().is_some()
 }
 
-/// Minutes local time is east of UTC, as the app last told us. UTC until then.
+/// Minutes local time is east of UTC, as the app last told us.
 static UTC_OFFSET_MIN: AtomicI32 = AtomicI32::new(0);
+/// True once [`set_utc_offset_min`] has run with a real offset (including
+/// UTC+0). False only before any offset has been set.
+static OFFSET_KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// When this process started the engine for the first time in its folder,
 /// while the old logs still wait to be read. 0 otherwise.
 static HEAD_START_BEFORE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The app's local clock offset, so habits are counted in local hours. The
-/// first call also gives a folder new to the engine its head start
-/// ([`super::head_start`]), now that old runs can be put in their local hour.
+/// The app's local clock offset, so habits are counted in local hours. A
+/// real UTC+0 is a valid known value; this never silently assumes UTC for a
+/// user outside it. The first call also gives a folder new to the engine its
+/// head start ([`super::head_start`]), now that old runs can be put in their
+/// local hour.
 pub fn set_utc_offset_min(offset_min: i32) {
     UTC_OFFSET_MIN.store(offset_min.clamp(-840, 840), Ordering::Relaxed);
+    OFFSET_KNOWN.store(true, Ordering::Relaxed);
+    // Keep the in-memory context's clock fields in step without waiting for
+    // the next shell publish.
+    let mut ctx = context();
+    ctx.offset_known = true;
+    let (weekday, hour) = crate::rhythm::local_slot(crate::now_ms(), utc_offset_min());
+    ctx.weekday = weekday;
+    ctx.local_hour = hour.min(23) as u8;
+    ctx.at_ms = crate::now_ms();
+    set_context(ctx);
     let before_ms = HEAD_START_BEFORE_MS.swap(0, Ordering::Relaxed);
     if before_ms > 0 {
         // Off the caller's thread: the cabin calls this while it paints.
@@ -132,6 +157,16 @@ pub fn set_utc_offset_min(offset_min: i32) {
             .name("learn-head-start".into())
             .spawn(move || head_start(before_ms));
     }
+}
+
+/// Minutes east of UTC last reported to the hub.
+pub fn utc_offset_min() -> i32 {
+    UTC_OFFSET_MIN.load(Ordering::Relaxed)
+}
+
+/// Whether a real UTC offset has been set (OS or window).
+pub fn offset_known() -> bool {
+    OFFSET_KNOWN.load(Ordering::Relaxed)
 }
 
 fn head_start(before_ms: u64) {
@@ -158,20 +193,115 @@ fn head_start(before_ms: u64) {
 
 /// The local hour of `at_ms`, 0 to 23.
 pub fn local_hour(at_ms: u64) -> u32 {
-    crate::rhythm::local_slot(at_ms, UTC_OFFSET_MIN.load(Ordering::Relaxed)).1
+    crate::rhythm::local_slot(at_ms, utc_offset_min()).1
 }
 
-/// The app's last word on what is going on right now.
-static NOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Local weekday (0 = Sunday) and hour of `at_ms`.
+pub fn local_slot(at_ms: u64) -> (u8, u32) {
+    crate::rhythm::local_slot(at_ms, utc_offset_min())
+}
 
-/// The app's picture of this moment. Every decider reads the same one.
+/// Signed local-day number of `at_ms` (days since the Unix epoch in local
+/// time). Used by the decision budget so it resets at local midnight.
+pub fn local_day(at_ms: u64) -> i64 {
+    let local_min = (at_ms / 60_000) as i64 + i64::from(utc_offset_min());
+    local_min.div_euclid(1440)
+}
+
+/// The live situational context. One writer publishes immutable copies.
+static CONTEXT: RwLock<SituationalContext> = RwLock::new(SituationalContext {
+    at_ms: 0,
+    local_hour: 0,
+    weekday: 0,
+    offset_known: false,
+    quiet_hours: false,
+    gaming: super::now::Tri::Unknown,
+    fullscreen: false,
+    gpu_busy: super::now::GpuBusy::Unknown,
+    on_battery: false,
+    contended: false,
+    print: super::now::PrintPhase::None,
+    local_model: super::now::LocalModel::NotLoaded,
+    net: super::now::Net::Online,
+    cloud_limited: false,
+    turn_busy: false,
+    halted: false,
+    halt_expires_at_ms: None,
+    recent_dismissals: super::now::CountBucket::Zero,
+    error_streak: super::now::CountBucket::Zero,
+    stalled: false,
+});
+
+/// Monotonic seq for [`set_context_at`]; a lower seq never overwrites a higher one.
+static CONTEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest seq that successfully wrote [`CONTEXT`].
+static CONTEXT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Next publish sequence number for [`set_context_at`].
+pub fn next_context_seq() -> u64 {
+    CONTEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// Publish the live context. Learning-paused still accepts updates so quiet
+/// hours and Halt continue to hold automatic actions.
+pub fn set_context(ctx: SituationalContext) {
+    set_context_at(ctx, next_context_seq());
+}
+
+/// Publish the live context only when `seq` is at least as new as the last
+/// accepted write. Used by the desktop situational publisher so a stale
+/// snapshot cannot clobber a fresher Halt or turn state.
+pub fn set_context_at(ctx: SituationalContext, seq: u64) {
+    use std::sync::atomic::Ordering;
+    let mut slot = match CONTEXT.write() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    // Strictly newer than the last accepted write. Equal seq is a stale twin
+    // of an already-applied publish and must not clobber.
+    if seq <= CONTEXT_WRITTEN.load(Ordering::Acquire) {
+        return;
+    }
+    *slot = ctx;
+    CONTEXT_WRITTEN.fetch_max(seq, Ordering::AcqRel);
+    drop(slot);
+    // Non-blocking: full queue or DB failure only bumps a drop counter.
+    if super::events::started() {
+        super::events::observe_context(ctx);
+    } else {
+        super::context_log::observe(ctx);
+    }
+}
+
+/// Copy of the live context. Defaults until the shell publishes one.
+pub fn context() -> SituationalContext {
+    CONTEXT
+        .read()
+        .map(|g| *g)
+        .unwrap_or_else(|e| *e.into_inner())
+}
+
+/// Compatibility wrapper: merge a thin [`super::now::Snapshot`] into the
+/// single context state. Prefer [`set_context`] in production.
 pub fn set_now(now: super::now::Snapshot) {
-    NOW.store(now.bits(), Ordering::Relaxed);
+    let mut ctx = context();
+    ctx.quiet_hours = now.quiet;
+    ctx.turn_busy = now.busy;
+    ctx.halted = now.halted;
+    ctx.gaming = if now.gaming {
+        super::now::Tri::Yes
+    } else {
+        super::now::Tri::No
+    };
+    ctx.on_battery = now.on_battery;
+    ctx.at_ms = crate::now_ms();
+    set_context(ctx);
 }
 
-/// What is going on right now, as the app last said. All clear until then.
+/// Compatibility wrapper: derive [`super::now::Snapshot`] from the live
+/// context. Decision callers should prefer `context().situation()`.
 pub fn now() -> super::now::Snapshot {
-    super::now::Snapshot::from_bits(NOW.load(Ordering::Relaxed))
+    context().snapshot()
 }
 
 /// Whether the user has learning paused. While it is, nothing is recorded.
@@ -213,6 +343,8 @@ pub fn flush() {
     if let Some(mut e) = engine() {
         e.flush(crate::now_ms());
     }
+    let _ = super::events::flush();
+    let _ = super::context_log::flush();
 }
 
 /// Reads the engine, e.g. to list the beliefs. `None` before [`start`].
@@ -225,7 +357,7 @@ pub fn view(now_ms: u64) -> View {
     let mut out = read(|e| view::view(e.beliefs(), now_ms)).unwrap_or_default();
     out.paused = paused();
     let state = engine().map(|e| decide::load(e.config_dir()));
-    out.trust = view::trust(&state.unwrap_or_default(), now(), now_ms);
+    out.trust = view::trust(&state.unwrap_or_default(), context().snapshot(), now_ms);
     out
 }
 
@@ -249,11 +381,258 @@ pub fn mark_wrong(key: &Subject) {
     }
 }
 
-/// The user's Forget everything.
+/// The user's Forget everything (existing activity-learning control).
 pub fn forget_all() -> Result<(), String> {
     match engine() {
-        Some(mut e) => e.forget_all(),
+        Some(mut e) => e.forget_all(crate::now_ms()),
         None => Ok(()),
+    }
+}
+
+/// Persisted marker written while a cross-store Forget reset is in flight so
+/// an interrupted or partially failed reset finishes on the next startup.
+pub const PENDING_RESET_FILE: &str = "pending_reset.json";
+
+/// Summary of a completed unified Forget operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgetReport {
+    pub reset_at_ms: u64,
+    pub generation: u64,
+    pub cleared_stores: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingReset {
+    reset_at_ms: u64,
+    generation: u64,
+    remaining: Vec<String>,
+}
+
+type ForgetHook = (&'static str, fn(&Path) -> Result<(), String>);
+static FORGET_HOOKS: OnceLock<Mutex<Vec<ForgetHook>>> = OnceLock::new();
+
+fn forget_hooks() -> &'static Mutex<Vec<ForgetHook>> {
+    FORGET_HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register an external learner's reset hook (e.g. `nyx-agent` routing learners).
+/// Duplicate registrations with the same `name` are ignored.
+pub fn register_forget_hook(name: &'static str, hook: fn(&Path) -> Result<(), String>) {
+    let mut hooks = forget_hooks().lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.iter().any(|(n, _)| *n == name) {
+        hooks.push((name, hook));
+    }
+}
+
+fn pending_reset_path(config_dir: &Path) -> std::path::PathBuf {
+    super::store::dir(config_dir).join(PENDING_RESET_FILE)
+}
+
+fn save_pending_reset(config_dir: &Path, marker: &PendingReset) -> Result<(), String> {
+    let dir = super::store::dir(config_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(marker).map_err(|e| e.to_string())?;
+    crate::pulse_writer::write_atomic(&pending_reset_path(config_dir), &text)
+}
+
+fn bump_generation_for_forget() -> u64 {
+    let _writing = PAUSE.writing.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = PAUSE.generation.load(Ordering::Relaxed);
+    // Advance by 2 to preserve paused/unpaused parity while invalidating all
+    // queued/in-flight work from the previous generation.
+    let next = cur.wrapping_add(2);
+    PAUSE.generation.store(next, Ordering::Release);
+    next
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Clear one named store step as part of [`forget_learned_patterns_in`].
+fn clear_store_step(step: &str, config_dir: &Path, now_ms: u64) -> Result<(), String> {
+    match step {
+        "events" => {
+            if super::events::owns(config_dir) {
+                super::events::forget()
+            } else {
+                super::events::forget_in(config_dir)
+            }
+        }
+        "context_log" => super::context_log::forget_all(config_dir),
+        "learn_engine" => {
+            if let Some(mut e) = engine() {
+                if e.config_dir() == config_dir {
+                    e.forget_learned_keep_pins(now_ms)?;
+                    return Ok(());
+                }
+            }
+            let mut beliefs = super::store::load_beliefs(config_dir);
+            beliefs.forget_learned_keep_pins(now_ms);
+            super::store::forget_all(config_dir, now_ms)?;
+            if !beliefs.is_empty() {
+                super::store::save_beliefs(config_dir, &beliefs)?;
+            }
+            decide::with_state(config_dir, decide::State::forget_learned);
+            Ok(())
+        }
+        "calibration" => {
+            super::calibration::clear_cache();
+            Ok(())
+        }
+        "autotune" => crate::autotune::store::forget(config_dir),
+        "route_telemetry" => crate::route_telemetry::forget_learned(config_dir),
+        "route_learners" => {
+            let hooks = forget_hooks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut errs = Vec::new();
+            for (name, hook) in hooks {
+                if let Err(e) = hook(config_dir) {
+                    errs.push(format!("{name}: {e}"));
+                }
+            }
+            // Fallback file cleanup in case hooks were not registered in this process.
+            let models = config_dir.join("models");
+            for file in [
+                "route_bandit.json",
+                "route_bandit.jsonl",
+                "ask_bank.json",
+                "attention_feedback.json",
+            ] {
+                if let Err(e) = remove_if_exists(&models.join(file)) {
+                    errs.push(format!("{file}: {e}"));
+                }
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        }
+        "chips" => crate::chip_store::forget_learned(config_dir),
+        "reactions" => crate::reactions::forget_learned(config_dir),
+        "card_taste" => crate::card_taste::forget_learned(config_dir),
+        "rhythm" => crate::rhythm::forget_learned(config_dir),
+        "ask_offers" => crate::ask_offers::forget_learned(config_dir),
+        "print_learned" => crate::print_ledger::forget_learned_ratings(config_dir),
+        "chat_signals" => crate::chat_signals::forget_all(config_dir),
+        other => Err(format!("unknown reset step: {other}")),
+    }
+}
+
+const ALL_RESET_STEPS: [&str; 14] = [
+    "events",
+    "context_log",
+    "learn_engine",
+    "calibration",
+    "autotune",
+    "route_telemetry",
+    "route_learners",
+    "chips",
+    "reactions",
+    "card_taste",
+    "rhythm",
+    "ask_offers",
+    "print_learned",
+    "chat_signals",
+];
+
+/// Unified "Forget learned patterns" coordinator on the running engine.
+pub fn forget_learned_patterns() -> Result<ForgetReport, String> {
+    let config_dir = engine()
+        .map(|e| e.config_dir().to_path_buf())
+        .ok_or_else(|| NOT_STARTED.to_string())?;
+    forget_learned_patterns_in(&config_dir, crate::now_ms())
+}
+
+/// Unified "Forget learned patterns" coordinator for an explicit `config_dir`.
+///
+/// Clears all learned stores, bumps the recording/reset generation so stale
+/// queued writes are discarded, clears in-memory caches, and checkpoints WALs.
+/// Preserves chat history, projects, Workboards, user pins, user settings,
+/// quiet hours, mutes/dismissals, printer config, and physical print history.
+/// If any step fails, persists `pending_reset.json` so startup finishes it.
+pub fn forget_learned_patterns_in(config_dir: &Path, now_ms: u64) -> Result<ForgetReport, String> {
+    let generation = bump_generation_for_forget();
+    let steps: Vec<String> = ALL_RESET_STEPS.iter().map(|s| (*s).to_string()).collect();
+    run_reset_steps(config_dir, now_ms, generation, steps)
+}
+
+/// Finish a previously interrupted or partially failed reset if
+/// `pending_reset.json` exists.
+pub fn resume_pending_reset(
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<Option<ForgetReport>, String> {
+    let marker_path = pending_reset_path(config_dir);
+    let Ok(text) = std::fs::read_to_string(&marker_path) else {
+        return Ok(None);
+    };
+    let marker: PendingReset = serde_json::from_str(&text).unwrap_or(PendingReset {
+        reset_at_ms: now_ms,
+        generation: bump_generation_for_forget(),
+        remaining: ALL_RESET_STEPS.iter().map(|s| (*s).to_string()).collect(),
+    });
+    if marker.remaining.is_empty() {
+        let _ = remove_if_exists(&marker_path);
+        return Ok(None);
+    }
+    let report = run_reset_steps(config_dir, now_ms, marker.generation, marker.remaining)?;
+    Ok(Some(report))
+}
+
+fn run_reset_steps(
+    config_dir: &Path,
+    now_ms: u64,
+    generation: u64,
+    steps: Vec<String>,
+) -> Result<ForgetReport, String> {
+    let marker = PendingReset {
+        reset_at_ms: now_ms,
+        generation,
+        remaining: steps.clone(),
+    };
+    save_pending_reset(config_dir, &marker)?;
+
+    let mut cleared = Vec::new();
+    let mut remaining = Vec::new();
+    let mut failures = Vec::new();
+
+    for step in steps {
+        match clear_store_step(&step, config_dir, now_ms) {
+            Ok(()) => cleared.push(step),
+            Err(e) => {
+                failures.push(format!("{step}: {e}"));
+                remaining.push(step);
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        remove_if_exists(&pending_reset_path(config_dir))?;
+        Ok(ForgetReport {
+            reset_at_ms: now_ms,
+            generation,
+            cleared_stores: cleared,
+        })
+    } else {
+        let updated = PendingReset {
+            reset_at_ms: now_ms,
+            generation,
+            remaining,
+        };
+        let _ = save_pending_reset(config_dir, &updated);
+        Err(format!(
+            "Could not clear every learned store: {}",
+            failures.join("; ")
+        ))
     }
 }
 
@@ -299,7 +678,7 @@ pub fn weigh_setup(
     let Some(e) = engine() else {
         return plan;
     };
-    let situation = now().situation();
+    let situation = context().situation();
     decide::with_state(e.config_dir(), |s| {
         super::setup::weigh(plan, moment, &mut |p| Some(s.decide(p, situation, now_ms)))
     })
@@ -454,6 +833,20 @@ pub fn habit_chips(
     chips
 }
 
+/// Whether the habit behind a chip already on the row still counts: the user
+/// did not forget it or mark it wrong since.
+pub fn habit_stands(chip_id: &str) -> bool {
+    let Some(key) = habit::chip_subject(chip_id) else {
+        return false;
+    };
+    read(|e| {
+        e.beliefs()
+            .get(&key)
+            .is_some_and(|b| matches!(b.standing, super::Standing::Live | super::Standing::Pinned))
+    })
+    .unwrap_or(false)
+}
+
 /// Today's experiment, when there is one: a habit the app has seen but is
 /// not sure of, shown once as a chip that says it is a try. Nothing while
 /// learning is paused.
@@ -486,17 +879,33 @@ fn trial_chip(
 }
 
 /// Records hashed contextual habit and active `continue_learning` loop signals
-/// from AMR nodes into the shared learning engine. Raw chat noise is ignored.
+/// from AMR nodes into the shared learning engine. Raw chat noise and sealed
+/// nodes are ignored, and each revision of a node counts once. Returns how
+/// many beliefs it changed.
 pub fn note_context_nodes(nodes: &[crate::amr::Node], now_ms: u64) -> usize {
-    if paused() {
+    let Some(generation) = recording_generation() else {
+        return 0;
+    };
+    let signals = super::sources::context_nodes(nodes, now_ms);
+    if signals.is_empty() {
         return 0;
     }
-    let signals = super::sources::context_nodes(nodes, now_ms);
-    let count = signals.len();
-    if count > 0 {
-        note_all(signals);
+    match engine() {
+        Some(mut e) if recording_generation() == Some(generation) => {
+            signals.into_iter().filter(|s| e.record(s.clone())).count()
+        }
+        _ => 0,
     }
-    count
+}
+
+/// Whether the AMR store at `root` is the running engine's own. False before
+/// [`start`], and for a scratch folder or another config folder.
+pub fn owns_amr(root: &Path) -> bool {
+    let Some(own) = read(|e| e.config_dir().join("amr")) else {
+        return false;
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    own == root || real(&own).is_some_and(|own| real(root) == Some(own))
 }
 
 /// Extracts eligible contextual habits and active learning loops from the AMR
@@ -585,5 +994,35 @@ mod pause_tests {
         );
         let current = pause.recording_generation().unwrap();
         assert_eq!(pause.record_if_current(current, || 42), Some(42));
+    }
+}
+
+#[cfg(test)]
+mod context_seq_tests {
+    use super::*;
+
+    #[test]
+    fn stale_context_seq_cannot_clobber_a_newer_halt() {
+        let fresh_seq = next_context_seq();
+        let fresh = SituationalContext {
+            halted: true,
+            ..Default::default()
+        };
+        set_context_at(fresh, fresh_seq);
+        assert!(context().halted);
+
+        let stale = SituationalContext {
+            halted: false,
+            ..Default::default()
+        };
+        set_context_at(stale, 1);
+        assert!(
+            context().halted,
+            "a lower seq must not clear a fresher Halt"
+        );
+
+        let clear_seq = next_context_seq();
+        set_context_at(SituationalContext::default(), clear_seq);
+        assert!(!context().halted);
     }
 }

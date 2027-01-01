@@ -30,7 +30,16 @@ export default defineConfig({
     },
     {
       name: "chromium",
-      testMatch: "composer-chips.spec.ts",
+      testMatch: /(?:composer-chips|chat-plan-scope|chat-plan-sync-steer|channel-pairing)\.spec\.ts/,
+      use: {
+        ...devices["Desktop Chrome"],
+        launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },
+      },
+    },
+    {
+      name: "route-pill-accuracy",
+      testDir: "./e2e",
+      testMatch: /route-pill-accuracy\.spec\.ts/,
       use: {
         ...devices["Desktop Chrome"],
         launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },

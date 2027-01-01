@@ -28,8 +28,18 @@ pub const CHIP_STORE_FILE: &str = "chips.json";
 const CHIP_STORE_CAP: u64 = 8 * 1024 * 1024;
 /// Newest rows kept in the local chip log.
 pub const CHIP_LOG_MAX: usize = 400;
+/// Label policy version: 0/1 = legacy pre-click negatives, 2 = pick-only positive + single weak row ignore.
+pub const CHIP_LABEL_POLICY_VERSION: u8 = 2;
+/// How long an untouched visible row stands before it expires as ignored (matches `NEXT_STEP_MAX_MS`).
+pub const CHIP_ROW_EXPIRY_MS: u64 = 10 * 60 * 1000;
+/// How long × keeps a chip out of every row: "not now", not "never".
+pub const CHIP_SNOOZE_MS: u64 = 4 * 60 * 60 * 1000;
 /// Hex characters of a chip's log key.
 const LOG_KEY_HEX: usize = 12;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
 
 /// Who was shown a row: the desktop window or a paired browser. Their rows
 /// differ, so each keeps its own open row per surface.
@@ -68,6 +78,20 @@ pub struct ChipEvent {
     /// Unix ms of the person's first step (a message) after the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<u64>,
+    /// × was pressed on this row, so the row that takes its place says
+    /// nothing about it. A pick or a mute still can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_aside: bool,
+    /// Label policy version in effect when this row was logged (0/1 = legacy, 2 = unbiased pick + row ignore).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub label_policy: u8,
+    /// True once an open visible row was closed as ignored (user sent a message or row expired).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignored: bool,
+    /// True when this shown row's slot order was randomly shuffled for
+    /// position-bias estimation. Holdout rows never shuffle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shuffled: bool,
 }
 
 impl ChipEvent {
@@ -172,13 +196,27 @@ pub fn save_chip_memory(dir: &Path, mem: &ChipMemory) -> Result<(), String> {
 }
 
 /// Bring any older memory to this version: the load scrubs (retired chips,
-/// shell lines, paths, chat text), a capped log, and the version stamp. True
-/// when anything changed and the file should be written back.
+/// shell lines, paths, chat text), a capped log, transition timestamps,
+/// unbiased ranker migration, and the version stamp. True when anything
+/// changed and the file should be written back.
 pub fn migrate_chip_memory(mem: &mut ChipMemory) -> bool {
+    migrate_chip_memory_at(mem, crate::now_ms())
+}
+
+/// [`migrate_chip_memory`] with an explicit timestamp so tests can verify
+/// legacy transition timestamps use migration time without inventing older dates.
+pub fn migrate_chip_memory_at(mem: &mut ChipMemory, now_ms: u64) -> bool {
     let mut changed = prune_retired_chip_memory(mem);
     if mem.events.len() > CHIP_LOG_MAX {
         let cut = mem.events.len() - CHIP_LOG_MAX;
         mem.events.drain(..cut);
+        changed = true;
+    }
+    if crate::chips::migrate_transitions(mem, now_ms) {
+        changed = true;
+    }
+    if mem.ranker.label_policy < CHIP_LABEL_POLICY_VERSION {
+        crate::chip_rank::migrate_ranker_label_policy(mem);
         changed = true;
     }
     if mem.version != CHIP_MEMORY_VERSION {
@@ -216,6 +254,57 @@ fn read_store(path: &Path) -> StoreRead {
 pub fn chip_log_key(chip: &QuickChip) -> String {
     let digest = Sha256::digest(chip_memory_key(chip).as_bytes());
     hex::encode(digest)[..LOG_KEY_HEX].to_string()
+}
+
+/// The hashes a snooze is kept under: the chip's own key, and its text, so
+/// the same suggestion under another id stays away too.
+fn snooze_keys(chip: &QuickChip) -> [String; 2] {
+    let text = format!("text:{}", chip.value.trim().to_lowercase());
+    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+    [chip_log_key(chip), digest[..LOG_KEY_HEX].to_string()]
+}
+
+/// A snooze ends at `until`. One further off than × ever sets was written
+/// before the clock was set back, so it is over too.
+fn snooze_holds(until: u64, now: u64) -> bool {
+    until > now && until - now <= CHIP_SNOOZE_MS
+}
+
+/// × on a chip: keep it out of the rows for [`CHIP_SNOOZE_MS`]. Teaches
+/// nothing, so [`unsnooze_chip`] takes it back whole.
+pub fn snooze_chip(mem: &mut ChipMemory, chip: &QuickChip, now: u64) {
+    mem.snoozed.retain(|_, until| snooze_holds(*until, now));
+    for key in snooze_keys(chip) {
+        mem.snoozed.insert(key, now.saturating_add(CHIP_SNOOZE_MS));
+    }
+}
+
+/// × left `client`'s row on `surface` a chip short: the fresh row that
+/// follows must not count it as passed over.
+pub fn set_row_aside(mem: &mut ChipMemory, surface: &str, client: ChipClient) {
+    if let Some(row) = mem
+        .events
+        .iter_mut()
+        .rev()
+        .find(|e| e.is_on(surface, client))
+    {
+        row.set_aside = true;
+    }
+}
+
+/// Undo on a hidden chip: it may show again at once.
+pub fn unsnooze_chip(mem: &mut ChipMemory, chip: &QuickChip) {
+    for key in snooze_keys(chip) {
+        mem.snoozed.remove(&key);
+    }
+}
+
+/// True while × still keeps `chip` out of the rows.
+pub fn chip_snoozed(mem: &ChipMemory, chip: &QuickChip, now: u64) -> bool {
+    !mem.snoozed.is_empty()
+        && snooze_keys(chip)
+            .iter()
+            .any(|key| mem.snoozed.get(key).is_some_and(|u| snooze_holds(*u, now)))
 }
 
 /// The first word of a chip id, which names the code that made it.
@@ -286,26 +375,79 @@ pub(crate) fn shown_signals(
     {
         return told;
     }
-    // The last open row this client had here was passed over for this one.
-    if let Some(prev) = mem
-        .events
-        .iter()
-        .rev()
-        .find(|e| e.is_on(surface, client))
-        .filter(|e| e.outcome.is_none())
-    {
-        let shown = prev.shown.clone();
-        crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, None);
-        let keys = shown.iter().map(|s| s.key.as_str());
-        told.extend(crate::learn::sources::chips_passed_over(surface, keys, now));
+    // A repaint, pool change, or row replacement must not close the previous
+    // open row as passed over: leave it censored until the user acts or it expires.
+    // Still record ChipShown / DecisionRecord for the new row (learning event log).
+    if crate::learn::events::started() {
+        let ctx = crate::learn::events::EventContext::from_live(
+            crate::learn::events::Surface::Chat,
+            crate::learn::events::LaneTag::Unknown,
+            now,
+        );
+        let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+        let cands: Vec<String> = shown
+            .iter()
+            .map(|s| crate::learn::events::hash_subject("chip", &s.key))
+            .collect();
+        for (idx, s) in shown.iter().enumerate() {
+            let subj = &cands[idx];
+            let did = format!("chip:{surface}:{now}:{subj}");
+            let prop = (s.p.is_finite() && s.p > 0.0 && s.p < 1.0).then_some(f64::from(s.p));
+            crate::learn::events::record_event(crate::learn::events::EventRecord {
+                at_ms: now,
+                kind: crate::learn::events::EventKind::ChipShown,
+                subject: subj.clone(),
+                context: ctx,
+                origin: crate::learn::events::EventOrigin::Chip,
+                correlation_id: Some(did.clone()),
+                value: f64::from(s.slot),
+                outcome: None,
+                outcome_kind: Some(crate::learn::events::OutcomeKind::Censored),
+                weight: 0.0,
+                dedupe_key: Some(format!("chip-shown:{did}")),
+            });
+            let rec = crate::learn::events::DecisionRecord::new(
+                did,
+                now,
+                "chip_rank",
+                1,
+                subj.clone(),
+                cands.clone(),
+                prop,
+                false,
+                ctx.context_hash,
+                crate::learn::events::CONTEXT_SCHEMA_VERSION,
+                format!(r#"{{"slot":{},"source":"{}"}}"#, s.slot, s.source),
+                vec![crate::learn::events::ShadowPick {
+                    learner: "chip_rank".into(),
+                    action: subj.clone(),
+                    p: if s.p.is_finite() {
+                        f64::from(s.p.clamp(0.0, 1.0))
+                    } else {
+                        0.0
+                    },
+                }],
+                crate::learn::events::EligibilityFlags::default(),
+                rec_gen,
+                true,
+                None,
+            );
+            crate::learn::events::record_decision(rec);
+        }
     }
     let keys = shown.iter().map(|s| s.key.as_str());
     told.extend(crate::learn::sources::chips_shown(surface, keys, now));
+    let shuffled = mem.ranker.last_shuffled;
+    if shuffled {
+        mem.slot_exam.note_shown(shown.len());
+    }
     mem.events.push(ChipEvent {
         at: now,
         surface: surface.to_string(),
         client,
         shown,
+        label_policy: CHIP_LABEL_POLICY_VERSION,
+        shuffled,
         ..ChipEvent::default()
     });
     if mem.events.len() > CHIP_LOG_MAX {
@@ -313,6 +455,93 @@ pub(crate) fn shown_signals(
         mem.events.drain(..cut);
     }
     told
+}
+
+/// Close `client`'s newest open visible row on `surface` as ignored (one weak
+/// negative across the row). Holdout, empty/hidden, set-aside, already-settled,
+/// and already-ignored rows are left untouched.
+pub fn close_ignored_chip_row(mem: &mut ChipMemory, surface: &str, client: ChipClient, now: u64) {
+    crate::learn::hub::note_all(close_ignored_signals(mem, surface, client, now, false));
+}
+
+/// Expire `client`'s newest open visible row on `surface` as ignored if it has
+/// stood untouched for at least [`CHIP_ROW_EXPIRY_MS`].
+pub fn expire_chip_row(mem: &mut ChipMemory, surface: &str, client: ChipClient, now: u64) {
+    crate::learn::hub::note_all(close_ignored_signals(mem, surface, client, now, true));
+}
+
+/// Close an open visible row as ignored and return the signals to forward to
+/// the learning engine.
+pub(crate) fn close_ignored_signals(
+    mem: &mut ChipMemory,
+    surface: &str,
+    client: ChipClient,
+    now: u64,
+    require_expiry: bool,
+) -> Vec<crate::learn::Signal> {
+    let Some(event) = mem
+        .events
+        .iter_mut()
+        .rev()
+        .find(|e| e.is_on(surface, client))
+    else {
+        return Vec::new();
+    };
+    if event.holdout
+        || event.shown.is_empty()
+        || event.outcome.is_some()
+        || event.set_aside
+        || event.ignored
+    {
+        return Vec::new();
+    }
+    if require_expiry && now.saturating_sub(event.at) < CHIP_ROW_EXPIRY_MS {
+        return Vec::new();
+    }
+    event.ignored = true;
+    let event_at = event.at;
+    let shuffled = event.shuffled;
+    let shown = event.shown.clone();
+    crate::chip_rank::learn_from_row(
+        &mut mem.ranker,
+        &mut mem.slot_exam,
+        &shown,
+        None,
+        shuffled,
+    );
+    if crate::learn::events::started() {
+        let rec_gen = crate::learn::hub::recording_generation().unwrap_or(0);
+        for s in &shown {
+            let subj = crate::learn::events::hash_subject("chip", &s.key);
+            let did = format!("chip:{surface}:{event_at}:{subj}");
+            crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms: Some(now),
+                outcome: Some(0.0),
+                outcome_kind: crate::learn::events::OutcomeKind::Implicit,
+                component: crate::learn::events::AttributionComponent::Chips,
+                supersedes: false,
+                recording_gen: rec_gen,
+            });
+        }
+    }
+    let keys = shown.iter().map(|s| s.key.as_str());
+    crate::learn::sources::chips_passed_over(surface, keys, now)
+}
+
+/// Clear learned chip transitions and ranker weights when the user runs
+/// Forget learned patterns, while preserving explicit user dismissals and
+/// snoozes. Does nothing if `chips.json` does not exist.
+pub fn forget_chip_learning(dir: &Path) -> Result<(), String> {
+    if !chip_store_path(dir).exists() {
+        return Ok(());
+    }
+    let mut mem = load_chip_memory(dir);
+    mem.transitions.clear();
+    mem.last_chip_key = None;
+    mem.ranker = crate::chip_rank::ChipRanker::default();
+    mem.slot_exam = crate::chip_rank::SlotExam::default();
+    save_chip_memory(dir, &mem)
 }
 
 /// Note what the person did with `chip` on `surface` in `client`: that
@@ -350,7 +579,43 @@ pub(crate) fn outcome_signals(
         .iter()
         .find(|s| s.key == key)
         .map_or(0, |s| s.slot);
+    let event_at = event.at;
     let told = crate::learn::sources::chip_outcome(surface, &key, picked, now);
+    if crate::learn::events::started() {
+        let subj = crate::learn::events::hash_subject("chip", &key);
+        let did = format!("chip:{surface}:{event_at}:{subj}");
+        let ctx = crate::learn::events::EventContext::from_live(
+            crate::learn::events::Surface::Chat,
+            crate::learn::events::LaneTag::Unknown,
+            now,
+        );
+        crate::learn::events::record_event(crate::learn::events::EventRecord {
+            at_ms: now,
+            kind: if picked {
+                crate::learn::events::EventKind::ChipPick
+            } else {
+                crate::learn::events::EventKind::ChipDismiss
+            },
+            subject: subj,
+            context: ctx,
+            origin: crate::learn::events::EventOrigin::Chip,
+            correlation_id: Some(did.clone()),
+            value: f64::from(slot),
+            outcome: Some(picked),
+            outcome_kind: Some(crate::learn::events::OutcomeKind::Explicit),
+            weight: crate::learn::sequence::WEIGHT_EXPLICIT,
+            dedupe_key: Some(format!("chip-out:{did}:{picked}")),
+        });
+        crate::learn::events::settle_decision(crate::learn::events::DecisionSettlement {
+            decision_id: did,
+            settled_at_ms: Some(now),
+            outcome: Some(if picked { 1.0 } else { 0.0 }),
+            outcome_kind: crate::learn::events::OutcomeKind::Explicit,
+            component: crate::learn::events::AttributionComponent::Chips,
+            supersedes: false,
+            recording_gen: crate::learn::hub::recording_generation().unwrap_or(0),
+        });
+    }
     // A habit chip's tap or hide is also the answer to its rule.
     if let Some(rule) = crate::learn::habit::chip_rule(&chip.id) {
         use crate::learn::decide::Outcome;
@@ -366,10 +631,51 @@ pub(crate) fn outcome_signals(
     } else {
         ChipOutcome::Dismissed { key, slot, at: now }
     };
+    let shuffled = event.shuffled;
     let shown = event.shown.clone();
     event.outcome = Some(outcome.clone());
-    crate::chip_rank::learn_from_row(&mut mem.ranker, &shown, Some(&outcome));
+    crate::chip_rank::learn_from_row(
+        &mut mem.ranker,
+        &mut mem.slot_exam,
+        &shown,
+        Some(&outcome),
+        shuffled,
+    );
     told
+}
+
+/// Clear learned chip rankings, transitions, intents, and event history while
+/// preserving permanently dismissed chips so the user is not re-shown them.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let path = chip_store_path(config_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut mem = load_chip_memory(config_dir);
+    mem.hits.retain(|h| h.dismisses > 0);
+    for hit in &mut mem.hits {
+        hit.uses = 0;
+        hit.typed_uses = 0;
+        hit.picks = 0;
+        hit.last_used_at = 0;
+        hit.hour_hits.clear();
+        hit.successes = 0;
+        hit.failures = 0;
+    }
+    mem.transitions.clear();
+    mem.intents.clear();
+    mem.events.clear();
+    mem.ranker = crate::chip_rank::ChipRanker::default();
+    mem.slot_exam = crate::chip_rank::SlotExam::default();
+    mem.reply_picks.clear();
+    mem.trailer_off_at = 0;
+    mem.last_chip_key = None;
+    mem.last_slash = None;
+    mem.last_surface = None;
+    mem.total_events = 0;
+    mem.updated_at = 0;
+    // Custom/pinned chips the person wrote stay; Forget clears learned weights only.
+    save_chip_memory(config_dir, &mem).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -538,6 +844,90 @@ mod tests {
         log_chips_shown(&mut mem, "composer", ChipClient::App, &[llm], 11);
         let json = serde_json::to_string(&mem.events).expect("json");
         assert!(!json.contains("blender"), "{json}");
+    }
+
+    #[test]
+    fn a_snooze_survives_a_restart_ends_by_itself_and_undoes() {
+        let dir = temp_dir("snooze");
+        let mut mem = ChipMemory::default();
+        let brief = chip("seed-brief", "Give me a brief");
+        let twin = chip("learn-brief", " give me a BRIEF ");
+        let other = chip("seed-duo", "Find a duo");
+        snooze_chip(&mut mem, &brief, 1_000);
+        save_chip_memory(&dir, &mem).expect("save");
+        let mut mem = load_chip_memory(&dir);
+        assert!(chip_snoozed(&mem, &brief, 1_001));
+        assert!(chip_snoozed(&mem, &twin, 1_001), "same text, another id");
+        assert!(!chip_snoozed(&mem, &other, 1_001));
+        assert!(!crate::chips::chip_dismissed_for_good(&mem, &brief));
+        assert!(
+            mem.hits.is_empty() && mem.events.is_empty(),
+            "taught nothing"
+        );
+        let raw = fs::read_to_string(chip_store_path(&dir)).expect("read");
+        assert!(!raw.to_lowercase().contains("brief"), "no chip text: {raw}");
+        // Four hours, to the millisecond.
+        assert!(chip_snoozed(&mem, &brief, 14_400_999));
+        assert!(!chip_snoozed(&mem, &brief, 14_401_000));
+        // A clock set back does not stretch it.
+        assert!(!chip_snoozed(&mem, &brief, 0));
+        unsnooze_chip(&mut mem, &brief);
+        assert_eq!(mem, ChipMemory::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_set_aside_is_not_passed_over_but_a_mute_still_teaches() {
+        let (a, b) = (chip("seed-a", "a"), chip("seed-b", "b"));
+        let row = [a.clone(), b.clone()];
+        let app = ChipClient::App;
+
+        // Repaint / pool change must leave the previous open row censored.
+        let mut replaced = ChipMemory::default();
+        shown_signals(&mut replaced, "home", app, &row, 1_000);
+        let told = shown_signals(&mut replaced, "home", app, &row[1..], 2_000);
+        let ignored = told
+            .iter()
+            .filter(|s| s.kind == crate::learn::Kind::Ignored)
+            .count();
+        assert_eq!((ignored, replaced.ranker.rows), (0, 0));
+
+        // A user step (next action) closes a visible row as ignored once.
+        let mut left = ChipMemory::default();
+        shown_signals(&mut left, "home", app, &row, 1_000);
+        let told = close_ignored_signals(&mut left, "home", app, 2_000, false);
+        let ignored = told
+            .iter()
+            .filter(|s| s.kind == crate::learn::Kind::Ignored)
+            .count();
+        assert_eq!(
+            (ignored, left.ranker.rows),
+            (3, 1),
+            "two chips and their surface"
+        );
+        assert!(close_ignored_signals(&mut left, "home", app, 3_000, false).is_empty());
+
+        // Set-aside row is not closed as ignored even on user step / expiry.
+        let mut mem = ChipMemory::default();
+        shown_signals(&mut mem, "home", app, &row, 1_000);
+        set_row_aside(&mut mem, "home", app);
+        assert!(close_ignored_signals(&mut mem, "home", app, 2_000, false).is_empty());
+        assert_eq!(mem.ranker.rows, 0);
+        outcome_signals(&mut mem, "home", app, &a, false, 3_000);
+        assert!(matches!(
+            mem.events[0].outcome,
+            Some(ChipOutcome::Dismissed { slot: 0, .. })
+        ));
+        assert_eq!(mem.ranker.rows, 1);
+    }
+
+    #[test]
+    fn a_new_snooze_drops_the_ones_that_ended() {
+        let mut mem = ChipMemory::default();
+        snooze_chip(&mut mem, &chip("seed-a", "a"), 1_000);
+        snooze_chip(&mut mem, &chip("seed-b", "b"), 20_000_000);
+        assert_eq!(mem.snoozed.len(), 2, "one chip, its key and its text");
+        assert!(chip_snoozed(&mem, &chip("seed-b", "b"), 20_000_001));
     }
 
     #[test]

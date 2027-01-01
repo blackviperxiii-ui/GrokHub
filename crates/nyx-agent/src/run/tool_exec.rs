@@ -34,6 +34,33 @@ pub(super) enum BatchStepResult {
     Stop(StopReason),
 }
 
+fn workspace_for<'a>(input: &'a LoopIn<'_>, live: &'a Option<std::path::PathBuf>) -> &'a Path {
+    live.as_deref().unwrap_or(input.workspace)
+}
+
+fn is_readonly_sibling(call: &FunctionCall) -> bool {
+    if tools::batch::can_batch_call(&call.name, &call.arguments) {
+        return true;
+    }
+    if crate::mcp::classify_call(&call.name, &call.arguments).is_some_and(|m| m.read_only) {
+        return true;
+    }
+    if call.name == "run_terminal_command" {
+        let cmd = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .ok()
+            .and_then(|v| tools::shell::command_with_dir(&v))
+            .unwrap_or_default();
+        return !cmd.trim().is_empty()
+            && crate::perm::shell_is_readonly(&cmd)
+            && !crate::file_checkpoint::changes_files(&cmd)
+            && matches!(
+                crate::harness::classify(&call.name, &call.arguments),
+                crate::harness::HardHit::None
+            );
+    }
+    false
+}
+
 /// Executes a non-empty batch of tool calls from a model reply, handling
 /// schema checks, parallel read-only batching, replay cache, pre-gate
 /// policies, approval gating, auto-backup, send-once, and post-call state.
@@ -60,7 +87,6 @@ pub(super) fn execute_tool_batch(
     }
     // Per-step file checkpoints: one step id for this tool batch.
     let _ = crate::file_checkpoint::begin_step(input.conversation_id);
-    crate::session_tools::begin_step_work(input.conversation_id);
     // Spike-2b: a denied hard step stops the rest of this batch.
     let mut batch_failed = false;
     // The breaker counts replies, not calls: calls in one reply were all
@@ -99,8 +125,61 @@ pub(super) fn execute_tool_batch(
         if stop_for_halt(input) {
             return BatchStepResult::Stop(StopReason::Halted);
         }
-        if batch_failed {
+        // User steer priority: before starting any unstarted call in a batch,
+        // skip the rest with valid paired outputs so the steer lands next.
+        if call_i > 0 && !input.steer.is_empty() {
+            for skipped in &calls[call_i..] {
+                let output = ToolOutput::ok(
+                    "skipped: user sent a new instruction — follow the latest message next.",
+                );
+                emit_tool(
+                    on_event,
+                    &tool_id(skipped),
+                    skipped,
+                    "completed",
+                    &output.text,
+                    None,
+                );
+                push_refusal(history, input.conversation_id, skipped, output);
+            }
+            break;
+        }
+        if batch_failed && !is_readonly_sibling(call) {
             let output = ToolOutput::err(gate::NOT_EXECUTED);
+            emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
+            push_refusal(history, input.conversation_id, call, output);
+            call_i += 1;
+            continue;
+        }
+        if let Some(why) =
+            tools::empty_multi_param_call(&state.last_tools, &call.name, &call.arguments)
+        {
+            if local_turn {
+                crate::route::session_metrics::note_local_tool(
+                    config_dir,
+                    input.conversation_id,
+                    true,
+                    nyx_core::now_ms(),
+                );
+                if state.schema_repairs >= 1 {
+                    batch_schema_plain = true;
+                } else {
+                    batch_schema_repair = true;
+                }
+            }
+            let msg = format!("{}: {why}", tools::SCHEMA_MISS_START);
+            let output = ToolOutput::err_kind(
+                msg.clone(),
+                ToolErrorKind::BadArguments,
+                "supply the required tool arguments and retry",
+            );
+            kept.ran.push(crate::post_check::Ran::new(
+                &call.name,
+                &call.arguments,
+                false,
+                &msg,
+                Some(ToolErrorKind::BadArguments),
+            ));
             emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
             push_refusal(history, input.conversation_id, call, output);
             call_i += 1;
@@ -144,10 +223,17 @@ pub(super) fn execute_tool_batch(
         }
         if batched_tools_on {
             let run_len = tools::batch::batch_run_len(&calls, call_i);
-            if run_len > 1 {
+            // The check above covers only this call. With a later one malformed,
+            // the run goes one by one, so that call gets its repair.
+            let later_malformed = local_turn
+                && calls[call_i..call_i + run_len].iter().skip(1).any(|c| {
+                    tools::local_schema_miss(&state.last_tools, &c.name, &c.arguments).is_some()
+                });
+            if run_len > 1 && !later_malformed {
                 match run_readonly_tool_batch(
                     &calls[call_i..call_i + run_len],
                     input,
+                    user_text,
                     &mut state.gate,
                     &mut always,
                     &mut state.repeats,
@@ -167,6 +253,17 @@ pub(super) fn execute_tool_batch(
                 ) {
                     ReadonlyBatchOutcome::Ran { blocked } => {
                         skill_track.note_calls(&calls[call_i..call_i + run_len]);
+                        if local_turn {
+                            // The check above counted the first call only.
+                            for _ in 1..run_len {
+                                crate::route::session_metrics::note_local_tool(
+                                    config_dir,
+                                    input.conversation_id,
+                                    false,
+                                    nyx_core::now_ms(),
+                                );
+                            }
+                        }
                         call_i += run_len;
                         if input.cancel.is_cancelled() {
                             return BatchStepResult::Stop(StopReason::Cancelled);
@@ -301,8 +398,27 @@ pub(super) fn execute_tool_batch(
                 (output, Usage::default())
             }
             Decision::Run => {
+                if let Some(cached) = state.repeats.check_cached_read(
+                    input.conversation_id,
+                    workspace_for(input, &state.workspace_live),
+                    call,
+                ) {
+                    emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+                    emit_tool(
+                        on_event,
+                        &id,
+                        call,
+                        if cached.failed { "failed" } else { "completed" },
+                        &cached.text,
+                        None,
+                    );
+                    state.stall.note(crate::stall::Did::Nothing, &cached);
+                    push_refusal(history, input.conversation_id, call, cached);
+                    call_i += 1;
+                    continue;
+                }
                 prepare_code_panel_backup(input, call, &mut state.edited_files_in_turn, on_event);
-                note_tool(
+                let done = note_tool(
                     input,
                     &mut state.gate,
                     call,
@@ -310,7 +426,15 @@ pub(super) fn execute_tool_batch(
                     on_event,
                     &gated.pre_context,
                     &mut state.nested_agents,
-                )
+                );
+                if call.name == tools::project_folder::NAME {
+                    if let Some(path) = tools::project_folder::take_bound() {
+                        state.read_ledger.note_root(&path);
+                        crate::mcp::set_workspace(&path);
+                        state.workspace_live = Some(path);
+                    }
+                }
+                done
             }
         };
         if usage_pending(&extra_usage) {
@@ -322,28 +446,52 @@ pub(super) fn execute_tool_batch(
         }
         let cancelled = input.cancel.is_cancelled();
         let halted = stop_for_halt(input);
+        let eff_ws = state.workspace(input.workspace).to_path_buf();
         let mut did_for_nonstop = crate::stall::Did::Nothing;
         let mut stall_blocked = None;
         let rung_before_call = state.stall_tracker.rung();
         if !refused {
             let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
             did_for_nonstop = did;
-            note_repeat(&mut state.repeats, input.workspace, call, &output, did);
+            note_repeat(&mut state.repeats, eff_ws.as_path(), call, &output, did);
+            state
+                .repeats
+                .note_tool_outcome(eff_ws.as_path(), call, &output, did);
+            crate::compact::set_run_context(
+                input.conversation_id,
+                state.repeats.latest_steer(),
+                state.repeats.already_read_summary(),
+            );
             state.stall.note(did, &output);
             if let Some(step) =
                 state
                     .stall_tracker
                     .note_call(&call.name, &call.arguments, did, &output)
             {
-                if let crate::stall::RecoveryStep::Blocked(msg) =
-                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
-                {
+                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
+                    &mut state.stall_tracker,
+                    step,
+                    input,
+                    history,
+                    &mut state.step_model,
+                ) {
                     stall_blocked = Some(msg);
                 }
             }
         }
         crate::post_check::note_ran(&mut kept.ran, call, &output);
+        if matches!(
+            state.zero_tool_guard,
+            super::ZeroToolGuard::Initial
+                | super::ZeroToolGuard::Retried
+                | super::ZeroToolGuard::Escalating
+        ) {
+            state.zero_tool_guard = super::ZeroToolGuard::ToolStarted;
+        }
         if !refused && call.name == "run_terminal_command" {
+            state
+                .read_ledger
+                .note_shell_command(&call.arguments, eff_ws.as_path());
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
                 .and_then(|v| tools::shell::command_with_dir(&v))
@@ -367,7 +515,19 @@ pub(super) fn execute_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
-                state.edit_verify.note_edit_in(input.workspace, &path);
+                state.edit_verify.note_edit_in(eff_ws.as_path(), &path);
+                state.read_ledger.note_write(&path, eff_ws.as_path());
+                if let Some(parent) = std::path::Path::new(&path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    let abs = if parent.is_absolute() {
+                        parent.to_path_buf()
+                    } else {
+                        eff_ws.join(parent)
+                    };
+                    tools::shell::note_earlier_dir(input.conversation_id, &abs);
+                }
                 if !kept.modified_paths.iter().any(|p| p == &path) {
                     kept.modified_paths.push(path);
                 }
@@ -388,7 +548,7 @@ pub(super) fn execute_tool_batch(
             );
         }
         note_grounding_result(
-            input.workspace,
+            eff_ws.as_path(),
             &call.name,
             &call.arguments,
             refused,
@@ -421,9 +581,13 @@ pub(super) fn execute_tool_batch(
         if let Some(trip) = nonstop_trip {
             if state.stall_tracker.rung() == rung_before_call {
                 let step = state.stall_tracker.note_external(&trip.cause());
-                if let crate::stall::RecoveryStep::Blocked(msg) =
-                    escalate_on_stall(&mut state.stall_tracker, step, input, &mut state.step_model)
-                {
+                if let crate::stall::RecoveryStep::Blocked(msg) = escalate_on_stall(
+                    &mut state.stall_tracker,
+                    step,
+                    input,
+                    history,
+                    &mut state.step_model,
+                ) {
                     stall_blocked = Some(msg);
                 }
             }
@@ -435,6 +599,12 @@ pub(super) fn execute_tool_batch(
             state.image_produced_in_turn = true;
             state.shell_image_cmds.insert(key.clone());
         }
+        let verifier_question = (!refused
+            && !output.failed
+            && tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+            && !tools::board_cards::user_overrides_verifier_guard(user_text))
+        .then(|| tools::board_cards::verifier_only_card_notice(&output.text))
+        .flatten();
         let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
         let worker_fail_stop = !refused
             && output.failed
@@ -443,6 +613,23 @@ pub(super) fn execute_tool_batch(
             push_refusal(history, input.conversation_id, call, output);
         } else {
             push_output(history, input.conversation_id, call, output);
+        }
+        if let Some(question) = verifier_question {
+            if !cancelled && !halted {
+                call_i += 1;
+                abandon_calls(
+                    &calls,
+                    call_i,
+                    "Stopped: card is marked verifier-only / not for Nyx.",
+                    history,
+                    input.conversation_id,
+                    on_event,
+                );
+                stop_with_note(history, on_event, question);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::AskedQuestion, StopReason::EndTurn),
+                );
+            }
         }
         if worker_fail_stop && !cancelled && !halted {
             call_i += 1;
@@ -574,6 +761,13 @@ fn check_pre_gate_policy(
         refuse_call(IMAGE_NOT_ASKED, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
+    if crate::mcp::is_notion_upload_tool(&call.name, &call.arguments)
+        && (!crate::mcp::user_asked_for_notion_upload(user_text)
+            || crate::mcp::is_unsolicited_placeholder_upload(&call.arguments, user_text))
+    {
+        refuse_call(crate::mcp::NOTION_UPLOAD_NOT_ASKED, history, on_event);
+        return Some(PreGateOutcome::RefusedAndContinue);
+    }
     if input.depth == 0
         && nyx_core::small_talk::is_greeting(user_text)
         && crate::harness::creates_automation(&call.name, &call.arguments)
@@ -599,7 +793,9 @@ fn check_pre_gate_policy(
         refuse_call(REQUEST_DONE, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
-    if repeats.count(&key) >= REPEAT_LIMIT {
+    if repeats.count(&key) >= REPEAT_LIMIT
+        && !repeats.would_suppress_read(input.conversation_id, input.workspace, call)
+    {
         // Shown in the chat too, so a stalled step isn't silent.
         refuse_call(&super::repeat_refusal(&call.name), history, on_event);
         return Some(PreGateOutcome::Redirected(format!("repeat:{}", call.name)));
@@ -616,6 +812,13 @@ fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
         return None;
     }
     let session = input.conversation_id;
+    let live_ws = tools::project_folder::live_workspace(session);
+    let eff_ws = workspace_for(input, &live_ws);
+    if call.name == tools::project_folder::NAME
+        && (crate::code_guard::is_chat_only(session) || tools::workspace_missing(eff_ws))
+    {
+        return None;
+    }
     if turn_tool_set(session, input.model).is_some_and(|set| !set.allows(&call.name)) {
         return Some(tools::tool_set_refusal(&call.name));
     }
@@ -647,6 +850,8 @@ fn gate_tool_call(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<GatedCall, StopReason> {
     let gate_lap = crate::timing::lap("loop:tool_gate");
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     let desk = tools::desk_flags(&call.name, gate, input.desktop);
     let base = gate::decide_with(
         gate,
@@ -654,16 +859,16 @@ fn gate_tool_call(
         gate_args,
         always,
         desk,
-        input.workspace,
+        workspace,
         input.perms,
     );
-    let base = refuse_without_workspace(&call.name, input.workspace, base);
+    let base = refuse_without_workspace(&call.name, workspace, base);
     // A project chat's own guard (its push guard) after the gate.
     let base = crate::code_guard::apply(
         input.conversation_id,
         &call.name,
         &call.arguments,
-        input.workspace,
+        workspace,
         input.perms,
         base,
     );
@@ -675,7 +880,7 @@ fn gate_tool_call(
         gate,
         name: &call.name,
         arguments: &call.arguments,
-        workspace: input.workspace,
+        workspace,
         policy: input.perms,
         latched_always: always,
         desk,
@@ -701,7 +906,7 @@ fn gate_tool_call(
     let reviewed_kind = safety_events::Kind::of(&reviewed.decision);
     let constrained = crate::hooks::constrain_tool(crate::hooks::ToolHook {
         session: input.conversation_id,
-        workspace: input.workspace,
+        workspace,
         decision: reviewed.decision,
         name: &call.name,
         arguments: &call.arguments,
@@ -765,6 +970,7 @@ pub(crate) fn push_output(
     crate::session_tools::note_tool_on_active_step(
         conversation_id,
         &call.name,
+        &call.arguments,
         output.failed,
         &output.text,
     );
@@ -871,7 +1077,7 @@ fn refuse_without_workspace(name: &str, workspace: &Path, decision: Decision) ->
                 || (raw.len() >= 2 && raw.as_bytes()[1] == b':');
             let shown = nyx_core::canonical_session_cwd(&raw, windows);
             Decision::Refuse(format!(
-                "{}: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again.",
+                "{}: folder `{shown}` does not exist on disk. Pick a folder or call project_folder to create or attach one, then try again.",
                 gate::NO_WORKSPACE_START
             ))
         }
@@ -1325,13 +1531,15 @@ fn finish_tool_output(
         }
         output.text.push_str(pre_context);
     }
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     // Just-in-time nested AGENTS.md / CLAUDE.md: append to tool output only.
     if !output.failed && tools::is_path_tool(&call.name) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
         for raw in tools::tool_paths(&call.name, &args) {
-            if let Ok(path) = tools::reach(input.workspace, &raw) {
-                let note = nested.notes_for(input.workspace, &path);
+            if let Ok(path) = tools::reach(workspace, &raw) {
+                let note = nested.notes_for(workspace, &path);
                 if !note.is_empty() {
                     if !output.text.is_empty() && !output.text.ends_with('\n') {
                         output.text.push('\n');
@@ -1343,7 +1551,7 @@ fn finish_tool_output(
     }
     let extra = crate::hooks::after_tool(
         input.conversation_id,
-        input.workspace,
+        workspace,
         &call.name,
         &call.arguments,
         id,
@@ -1374,7 +1582,7 @@ fn finish_tool_output(
         let config_dir = crate::perm::config_dir();
         match crate::compact::maybe_compact_tool_output(
             &config_dir,
-            input.workspace,
+            workspace,
             input.conversation_id,
             input.client,
             input.cancel,
@@ -1426,6 +1634,10 @@ fn note_grounding_result(
             }
         }
     }
+    if name == "glob" {
+        read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
+        return;
+    }
     if crate::grounding::is_read_lookup_tool(name) {
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
         if !refused
@@ -1448,6 +1660,7 @@ fn note_grounding_result(
 fn run_readonly_tool_batch(
     calls: &[FunctionCall],
     input: &LoopIn<'_>,
+    user_text: &str,
     gate: &mut Gate,
     always: &mut bool,
     repeats: &mut Repeats,
@@ -1465,15 +1678,32 @@ fn run_readonly_tool_batch(
     usage: &mut Usage,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> ReadonlyBatchOutcome {
+    if !input.steer.is_empty() {
+        return ReadonlyBatchOutcome::Fallback;
+    }
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = workspace_for(input, &live_ws);
     let mut prepared = Vec::with_capacity(calls.len());
+    let mut seen_canon = HashSet::new();
     for call in calls {
+        if crate::mcp::is_notion_upload_tool(&call.name, &call.arguments)
+            || tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+        {
+            return ReadonlyBatchOutcome::Fallback;
+        }
         let key = repeat_key(call);
         let queued = prepared
             .iter()
             .filter(|(c, _, _): &&(&FunctionCall, String, _)| repeat_key(c) == key)
             .count() as u32;
-        if repeats.count(&key) + queued >= REPEAT_LIMIT || scope_refusal(input, call).is_some() {
-            // One at a time, so the refusal shows like any other.
+        let dup_canon = Repeats::canonical_read_key_for(workspace, call)
+            .is_some_and(|ck| !seen_canon.insert(ck));
+        if repeats.count(&key) + queued >= REPEAT_LIMIT
+            || repeats.would_suppress_read(input.conversation_id, workspace, call)
+            || dup_canon
+            || scope_refusal(input, call).is_some()
+        {
+            // One at a time, so the cached hint or refusal shows uniformly.
             return ReadonlyBatchOutcome::Fallback;
         }
         let id = tool_id(call);
@@ -1486,15 +1716,15 @@ fn run_readonly_tool_batch(
             &gate_args,
             *always,
             desk,
-            input.workspace,
+            workspace,
             input.perms,
         );
-        let base = refuse_without_workspace(&call.name, input.workspace, base);
+        let base = refuse_without_workspace(&call.name, workspace, base);
         let base = crate::code_guard::apply(
             input.conversation_id,
             &call.name,
             &call.arguments,
-            input.workspace,
+            workspace,
             input.perms,
             base,
         );
@@ -1505,7 +1735,7 @@ fn run_readonly_tool_batch(
             gate,
             name: &call.name,
             arguments: &call.arguments,
-            workspace: input.workspace,
+            workspace,
             policy: input.perms,
             latched_always: *always,
             desk,
@@ -1527,7 +1757,7 @@ fn run_readonly_tool_batch(
         }
         let constrained = crate::hooks::constrain_tool(crate::hooks::ToolHook {
             session: input.conversation_id,
-            workspace: input.workspace,
+            workspace,
             decision: reviewed.decision,
             name: &call.name,
             arguments: &call.arguments,
@@ -1551,7 +1781,6 @@ fn run_readonly_tool_batch(
         return ReadonlyBatchOutcome::Stop(StopReason::Halted);
     }
     let session = input.conversation_id;
-    let workspace = input.workspace;
     let tasks = input.tasks.clone();
     let owner = input.agent_id;
     let cancel = input.cancel.clone();
@@ -1601,7 +1830,7 @@ fn run_readonly_tool_batch(
             output.image_data_url.clone(),
         );
         note_grounding_result(
-            input.workspace,
+            workspace,
             &call.name,
             &call.arguments,
             false,
@@ -1621,6 +1850,18 @@ fn run_readonly_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+                read_ledger.note_write(&path, workspace);
+                if let Some(parent) = std::path::Path::new(&path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    let abs = if parent.is_absolute() {
+                        parent.to_path_buf()
+                    } else {
+                        workspace.join(parent)
+                    };
+                    tools::shell::note_earlier_dir(input.conversation_id, &abs);
+                }
                 if !modified_paths.iter().any(|p| p == &path) {
                     modified_paths.push(path);
                 }
@@ -1629,18 +1870,42 @@ fn run_readonly_tool_batch(
         if !output.failed && call.name == "report_findings" {
             fresh.note_findings();
         }
+        let verifier_question = (!output.failed
+            && tools::board_cards::is_notion_card_read_tool(&call.name, &call.arguments)
+            && !tools::board_cards::user_overrides_verifier_guard(user_text))
+        .then(|| tools::board_cards::verifier_only_card_notice(&output.text))
+        .flatten();
         let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
-        note_repeat(repeats, input.workspace, call, &output, did);
+        note_repeat(repeats, workspace, call, &output, did);
+        repeats.note_tool_outcome(workspace, call, &output, did);
+        crate::compact::set_run_context(
+            input.conversation_id,
+            repeats.latest_steer(),
+            repeats.already_read_summary(),
+        );
         stall.note(did, &output);
         stall_tracker.note_batched_call(&call.name, &call.arguments, did, &output, &mut recovery);
         push_output(history, input.conversation_id, call, output);
+        if let Some(question) = verifier_question {
+            abandon_calls(
+                calls,
+                slot + 1,
+                "Stopped: card is marked verifier-only / not for Nyx.",
+                history,
+                input.conversation_id,
+                on_event,
+            );
+            stop_with_note(history, on_event, question);
+            return ReadonlyBatchOutcome::Stop(StopReason::EndTurn);
+        }
     }
 
-    let blocked =
-        match recovery.map(|step| escalate_on_stall(stall_tracker, step, input, step_model)) {
-            Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
-            _ => None,
-        };
+    let blocked = match recovery
+        .map(|step| escalate_on_stall(stall_tracker, step, input, history, step_model))
+    {
+        Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
+        _ => None,
+    };
     ReadonlyBatchOutcome::Ran { blocked }
 }
 
@@ -1683,8 +1948,13 @@ fn dispatch_tool_call(
     // A job's tool set (or the lean coding set on a local coding turn) holds
     // for the tools the loop runs itself too: a helper, a message to an
     // agent, plan mode and the todo list.
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let eff_ws = workspace_for(input, &live_ws);
+    let allow_pf = call.name == tools::project_folder::NAME
+        && (crate::code_guard::is_chat_only(input.conversation_id)
+            || tools::workspace_missing(eff_ws));
     let job_set = turn_tool_set(input.conversation_id, input.model);
-    if job_set.as_ref().is_some_and(|set| !set.allows(&call.name)) {
+    if !allow_pf && job_set.as_ref().is_some_and(|set| !set.allows(&call.name)) {
         return (
             ToolOutput::err(tools::tool_set_refusal(&call.name)),
             Usage::default(),
@@ -1698,9 +1968,16 @@ fn dispatch_tool_call(
             now_ms: nyx_core::now_ms(),
         };
         return (
-            tools::preference::run(&here, input.workspace, &call.arguments),
+            tools::preference::run(&here, eff_ws, &call.arguments),
             Usage::default(),
         );
+    }
+    if call.name == tools::project_folder::NAME {
+        let args: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
+        let (output, _) =
+            tools::project_folder::run(input.conversation_id, &args, gate.readonly_session);
+        return (output, Usage::default());
     }
     if let Some(done) = crate::session_tools::try_run(crate::session_tools::SessionCall {
         name: &call.name,
@@ -1718,7 +1995,7 @@ fn dispatch_tool_call(
         arguments: &call.arguments,
         gate,
         session: &session,
-        workspace: input.workspace,
+        workspace: eff_ws,
         cancel: &cancel,
         halt,
         tasks: input.tasks.clone(),
@@ -1746,8 +2023,10 @@ fn dispatch_tool_call(
             chunk,
         });
     };
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = live_ws.as_deref().unwrap_or(input.workspace);
     let ctx = ToolCtx {
-        workspace: input.workspace,
+        workspace,
         desktop: input.desktop,
         stop: &|| stop_for_halt(input) || input.cancel.is_cancelled(),
         tasks: input.tasks.clone(),
@@ -2024,6 +2303,7 @@ mod scope_tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
+            plan: Default::default(),
         };
         let mut history = Vec::new();
         crate::run_loop(
@@ -2113,5 +2393,247 @@ mod push_result_tests {
     #[test]
     fn a_success_reaches_history_unchanged() {
         assert_eq!(pushed(ToolOutput::ok("3 files")), "3 files");
+    }
+}
+
+#[cfg(test)]
+mod batch_denial_keeps_readonly_siblings_tests {
+    use super::*;
+    use crate::gate::ClosedPermits;
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> FunctionCall {
+        FunctionCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn is_readonly_sibling_accepts_safe_reads_and_rejects_mutating_or_ship_calls() {
+        assert!(is_readonly_sibling(&call(
+            "1",
+            "read_file",
+            serde_json::json!({ "target_file": "a.txt" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "2",
+            "list_dir",
+            serde_json::json!({ "path": "." })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "3",
+            "grep",
+            serde_json::json!({ "pattern": "hi" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "4",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git --version" })
+        )));
+        assert!(is_readonly_sibling(&call(
+            "5",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git status" })
+        )));
+        assert!(!is_readonly_sibling(&call(
+            "6",
+            "write_file",
+            serde_json::json!({ "target_file": "a.txt", "content": "x" })
+        )));
+        assert!(!is_readonly_sibling(&call(
+            "7",
+            "run_terminal_command",
+            serde_json::json!({ "command": "git push origin main" })
+        )));
+    }
+
+    struct BatchCalls {
+        calls: Vec<FunctionCall>,
+        requests: std::sync::Mutex<usize>,
+    }
+
+    impl crate::ModelClient for BatchCalls {
+        fn stream(
+            &self,
+            _req: &crate::ResponsesRequest,
+            _cancel: &crate::CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            let mut n = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            Ok(if *n == 1 {
+                crate::TurnOutput {
+                    calls: self.calls.clone(),
+                    ..Default::default()
+                }
+            } else {
+                crate::TurnOutput {
+                    text: "done".into(),
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    struct Never;
+    impl super::super::HaltCheck for Never {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn denied_hard_step_runs_readonly_sibling_and_skips_mutating_sibling() {
+        let root = crate::harness::test_dir("batch-sibling");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "sibling-content").unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let session = format!("batch-sibling-test-{}", std::process::id());
+        let client = BatchCalls {
+            calls: vec![
+                call(
+                    "ship",
+                    "run_terminal_command",
+                    serde_json::json!({ "command": "git push origin main" }),
+                ),
+                call(
+                    "read",
+                    "read_file",
+                    serde_json::json!({ "target_file": "note.txt" }),
+                ),
+                call(
+                    "write",
+                    "write_file",
+                    serde_json::json!({ "target_file": "after.txt", "content": "nope" }),
+                ),
+            ],
+            requests: std::sync::Mutex::new(0),
+        };
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &client,
+            workspace: &ws,
+            model: "grok-4.7",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 4,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: gate::Gate {
+                mode: gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = Vec::new();
+        crate::run_loop(&input, &mut history, "run checks", None, &mut |_| {});
+        let out_for = |id: &str| {
+            history.iter().find_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == id => {
+                    Some(output.as_str())
+                }
+                _ => None,
+            })
+        };
+        let ship_out = out_for("ship").expect("ship output");
+        assert!(ship_out.contains("hard-class ship"), "{ship_out}");
+        let read_out = out_for("read").expect("read output");
+        assert!(read_out.contains("sibling-content"), "{read_out}");
+        let write_out = out_for("write").expect("write output");
+        assert!(write_out.contains(gate::NOT_EXECUTED), "{write_out}");
+        assert!(!ws.join("after.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_multi_param_tool_call_executes_nothing_and_records_bad_arguments() {
+        let root = crate::harness::test_dir("empty-multi-param");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let session = format!("empty-multi-param-{}", std::process::id());
+        let client = BatchCalls {
+            calls: vec![call("empty_write", "write", serde_json::json!({}))],
+            requests: std::sync::Mutex::new(0),
+        };
+        let cancel = crate::CancelToken::new();
+        let steer = crate::SteerQueue::new();
+        let permits = crate::gate::ClosedPermits;
+        let input = crate::run::LoopIn {
+            client: &client,
+            workspace: &ws,
+            model: "grok-4.3",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = Vec::new();
+        let out = crate::run_loop(&input, &mut history, "write a file", None, &mut |_| {});
+        let call_out = history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == "empty_write" => {
+                    Some(output.as_str())
+                }
+                _ => None,
+            })
+            .expect("empty_write output");
+        assert!(call_out.contains("empty arguments"), "{call_out}");
+        assert!(
+            out.kept.ran.iter().any(|r| r.name == "write"
+                && !r.ok
+                && r.error_kind == Some(ToolErrorKind::BadArguments)),
+            "{:?}",
+            out.kept.ran
+        );
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

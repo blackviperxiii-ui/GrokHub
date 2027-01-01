@@ -1,22 +1,41 @@
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { FleetLink, FleetServiceView } from "../../api";
+import type { FleetLink, FleetServiceView, SyncRecoveryStatus } from "../../api";
+
+const HEALTHY_RECOVERY: SyncRecoveryStatus = {
+  phase: "healthy",
+  records: [],
+  rebuildFailures: 0,
+  outboundPaused: false,
+};
 
 const api = vi.hoisted(() => ({
   getFleetLinks: vi.fn<() => Promise<FleetLink[]>>(),
+  getSyncRecoveryStatus: vi.fn<() => Promise<SyncRecoveryStatus>>(),
   syncFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  retrySnapshotCleanup: vi.fn<() => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getSyncPersonalLocations: vi.fn<() => Promise<boolean>>(),
+  setSyncPersonalLocations: vi.fn<(on: boolean) => Promise<boolean>>(),
+}));
+
+const syncApi = vi.hoisted(() => ({
+  setFleetPeerPaused: vi.fn<(peerId: string, paused: boolean) => Promise<void>>(),
 }));
 
 vi.mock("../../api", () => api);
+vi.mock("../sync/syncApi", () => syncApi);
 
 import {
   BACKGROUND_SERVICE_LABEL,
+  SYNC_PERSONAL_LOCATIONS_LABEL,
   FleetLinksCard,
   LINK_STATUS_LABELS,
+  RECOVERY_PHASE_LABELS,
   SYNC_STATE_LABELS,
 } from "./FleetLinksCard";
 
@@ -26,6 +45,12 @@ describe("FleetLinksCard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.retrySnapshotCleanup.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
+    api.getSyncPersonalLocations.mockResolvedValue(false);
+    api.setSyncPersonalLocations.mockImplementation(async (on) => on);
+    syncApi.setFleetPeerPaused.mockResolvedValue(undefined);
+    api.onSyncApplied.mockResolvedValue(() => {});
+    api.getSyncRecoveryStatus.mockResolvedValue(HEALTHY_RECOVERY);
   });
 
   it("renders quiet status dots, sync state, and revokes cleanly with no prompts", async () => {
@@ -122,7 +147,7 @@ describe("FleetLinksCard", () => {
       { ...synced, syncState: "offline_queued", lastSyncError: "Couldn't reach Desk." },
     ]);
     await userEvent.click(within(updatedRow).getByRole("button", { name: "Sync now" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't reach Desk.");
+    expect(await within(updatedRow).findByRole("alert")).toHaveTextContent("Couldn't reach Desk.");
   });
 
   it("reads nothing while hidden and reads once shown", async () => {
@@ -133,6 +158,7 @@ describe("FleetLinksCard", () => {
     });
     expect(api.getFleetLinks).not.toHaveBeenCalled();
     expect(api.getFleetService).not.toHaveBeenCalled();
+    expect(api.getSyncPersonalLocations).not.toHaveBeenCalled();
 
     view.rerender(<FleetLinksCard shown />);
     await act(async () => {
@@ -140,6 +166,7 @@ describe("FleetLinksCard", () => {
     });
     expect(api.getFleetLinks).toHaveBeenCalledTimes(1);
     expect(api.getFleetService).toHaveBeenCalledTimes(1);
+    expect(api.getSyncPersonalLocations).toHaveBeenCalledTimes(1);
     view.unmount();
   });
 
@@ -282,4 +309,180 @@ describe("FleetLinksCard", () => {
     expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(45);
     expect(screen.getByText("Peer 44")).toBeInTheDocument();
   });
+
+  it("shows nothing extra when cleanup succeeded and retries inline when cleanup failed", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getFleetService.mockResolvedValueOnce({ serviceInstalled: false, closeToTray: true });
+    const first = render(<FleetLinksCard />);
+    expect(await screen.findByLabelText("Fleet background service")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    first.unmount();
+
+    api.getFleetService.mockResolvedValueOnce({
+      serviceInstalled: false,
+      closeToTray: true,
+      snapshotCleanupError: "Could not remove legacy hub snapshot data.",
+    });
+    api.retrySnapshotCleanup.mockResolvedValueOnce({
+      serviceInstalled: false,
+      closeToTray: true,
+      snapshotCleanupError: null,
+    });
+    render(<FleetLinksCard />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not remove legacy hub snapshot data.");
+    await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(api.retrySnapshotCleanup).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("toggles saved personal location sync with Yes and No", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    render(<FleetLinksCard />);
+    const toggle = await screen.findByRole("switch", { name: SYNC_PERSONAL_LOCATIONS_LABEL });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(toggle);
+    expect(api.setSyncPersonalLocations).toHaveBeenCalledWith(true);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(toggle);
+    expect(api.setSyncPersonalLocations).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("hides recovery notice when healthy", async () => {
+    api.getFleetLinks.mockResolvedValue([
+      {
+        hubId: "d-desk",
+        hubName: "Desk",
+        address: "192.168.1.20:18766",
+        transport: "LAN",
+        status: "connected",
+        lastSeenAt: NOW,
+        lastError: null,
+        syncState: "synced",
+      },
+    ]);
+    api.getSyncRecoveryStatus.mockResolvedValue(HEALTHY_RECOVERY);
+    render(<FleetLinksCard />);
+
+    await screen.findByRole("list", { name: "Paired devices" });
+    expect(screen.queryByText(/Sync data was repaired/i)).toBeNull();
+    expect(screen.queryByText(/Sync paused — local data repair/i)).toBeNull();
+  });
+
+  it("shows calm inline recovery notice with expandable details when resyncing", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getSyncRecoveryStatus.mockResolvedValue({
+      phase: "resyncing",
+      rebuildFailures: 0,
+      outboundPaused: false,
+      records: [
+        {
+          storeName: "Item log",
+          quarantinedName: "mesh-sync-items.json.corrupt.1700000000000",
+          detectedAtMs: NOW - 30_000,
+          phase: "resyncing",
+          detail: "invalid JSON",
+        },
+      ],
+    });
+    render(<FleetLinksCard />);
+
+    const banner = await screen.findByRole("status");
+    expect(banner).toHaveTextContent("Sync data was repaired; resyncing with your devices");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await userEvent.click(within(banner).getByText("Details"));
+    expect(banner).toHaveTextContent("Item log");
+    expect(banner).toHaveTextContent(RECOVERY_PHASE_LABELS.resyncing);
+    expect(banner).toHaveTextContent("mesh-sync-items.json.corrupt.1700000000000");
+    expect(banner).toHaveTextContent("invalid JSON");
+  });
+
+  it("shows paused error status without claiming healthy when recovery repeatedly failed", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    api.getSyncRecoveryStatus.mockResolvedValue({
+      phase: "pausedError",
+      rebuildFailures: 2,
+      outboundPaused: true,
+      records: [
+        {
+          storeName: "Search index",
+          quarantinedName: "session_search.sqlite.corrupt.1700000000001",
+          detectedAtMs: NOW - 10_000,
+          phase: "pausedError",
+          detail: "rebuild failed twice",
+        },
+      ],
+    });
+    render(<FleetLinksCard />);
+
+    const banner = await screen.findByRole("status");
+    expect(banner).toHaveTextContent("Sync paused — local data repair needs attention");
+    expect(banner).not.toHaveTextContent("resyncing with your devices");
+    await userEvent.click(within(banner).getByText("Details"));
+    expect(banner).toHaveTextContent(RECOVERY_PHASE_LABELS.pausedError);
+    expect(banner).toHaveTextContent("session_search.sqlite.corrupt.1700000000001");
+  });
+
+
+  it("isolates busy/error state per peer and toggles Pause/Resume without modals", async () => {
+    const desk: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN Direct",
+      os: "Linux",
+      status: "connected",
+      lastSeenAt: NOW - 5_000,
+      lastError: null,
+      lastSyncAt: NOW - 5_000,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    const studio: FleetLink = {
+      hubId: "d-studio",
+      hubName: "Studio",
+      address: "192.168.1.21:18766",
+      transport: "LAN Direct",
+      os: "macOS",
+      status: "connected",
+      lastSeenAt: NOW - 5_000,
+      lastError: null,
+      lastSyncAt: NOW - 5_000,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    api.getFleetLinks.mockResolvedValue([desk, studio]);
+    let rejectDesk!: (err: unknown) => void;
+    api.syncFleetPeer.mockImplementation((id) =>
+      id === "d-desk"
+        ? new Promise((_, reject) => {
+            rejectDesk = reject;
+          })
+        : Promise.resolve([desk, studio]),
+    );
+
+    render(<FleetLinksCard />);
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    const deskRow = within(list).getByText("Desk").closest("li")!;
+    const studioRow = within(list).getByText("Studio").closest("li")!;
+
+    await userEvent.click(within(deskRow).getByRole("button", { name: "Sync now" }));
+    expect(within(studioRow).getByRole("button", { name: "Sync now" })).not.toBeDisabled();
+
+    await act(async () => {
+      rejectDesk("Desk timed out");
+    });
+    expect(within(deskRow).getByRole("alert")).toHaveTextContent("Desk timed out");
+    expect(within(studioRow).queryByRole("alert")).toBeNull();
+
+    await userEvent.click(within(studioRow).getByRole("button", { name: "Pause" }));
+    expect(syncApi.setFleetPeerPaused).toHaveBeenCalledWith("d-studio", true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 });
+

@@ -292,10 +292,7 @@ fn wake_idle(app: &AppHandle) {
         let awake = UiEvent::Awake;
         let _ = app.emit(
             crate::CHAT_EVENT,
-            crate::ChatEvent {
-                conversation_id: &chat,
-                event: &awake,
-            },
+            crate::ChatEvent::new(&chat, &awake),
         );
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -307,6 +304,7 @@ fn wake_idle(app: &AppHandle) {
                 attachments: Vec::new(),
                 clock: None,
                 print_lab_view: None,
+                plan: nyx_agent::PlanRunCtx::nyx(nyx_core::wire::PlanTrigger::Helper),
             };
             let settings = crate::current(&state);
             let _ = crate::chat_turn(app.clone(), &state, chat.clone(), turn, settings).await;

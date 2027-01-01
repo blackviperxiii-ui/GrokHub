@@ -9,21 +9,28 @@ use tauri::{AppHandle, State};
 
 #[cfg(desktop)]
 use crate::startup_timing;
-use crate::{shell_update, ShellState};
+use crate::{off_main, off_main_in_turn, shell_update, ShellState};
 
 #[tauri::command]
-pub(crate) fn get_update_status(state: State<'_, ShellState>) -> shell_update::UpdateView {
-    shell_update::UpdateView::now(&state.config_dir)
+pub(crate) async fn get_update_status(
+    state: State<'_, ShellState>,
+) -> Result<shell_update::UpdateView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || shell_update::UpdateView::now(&dir)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_update_channel(
+pub(crate) async fn set_update_channel(
     state: State<'_, ShellState>,
     channel: String,
 ) -> Result<shell_update::UpdateView, String> {
     let channel = nyx_core::Channel::parse(&channel).ok_or("unknown channel")?;
-    shell_update::set_channel(&state.config_dir, channel)?;
-    Ok(shell_update::UpdateView::now(&state.config_dir))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        shell_update::set_channel(&dir, channel)?;
+        Ok(shell_update::UpdateView::now(&dir))
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -101,6 +108,35 @@ pub(crate) async fn restart_shell_update(
     {
         let _ = (app, dir);
         Err("Updates aren't available on this device.".into())
+    }
+}
+
+/// One-click go-back to the lasting previous signed version (Windows / macOS).
+#[tauri::command]
+pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use crate::update_rollback::{self, LaunchAction};
+        let dir = state.config_dir.clone();
+        let running = shell_update::version();
+        match update_rollback::go_back(&dir, &running)? {
+            LaunchAction::Continue => Err("Couldn't go back to the previous version.".into()),
+            LaunchAction::Relaunch(old) => {
+                let mut cmd = nyx_core::proc_util::command(&old);
+                cmd.args(std::env::args_os().skip(1));
+                cmd.spawn()
+                    .map_err(|e| format!("Couldn't start the previous version: {e}"))?;
+                std::process::exit(0);
+            }
+            LaunchAction::ExitAfterInstaller => {
+                std::process::exit(0);
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        Err("Going back isn't available on this device.".into())
     }
 }
 

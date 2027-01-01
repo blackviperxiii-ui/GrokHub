@@ -21,6 +21,10 @@ use serde_json::Value;
 use crate::client::{ContentPart, InputItem};
 use crate::session_tools::TodoItem;
 
+pub use super::coding_tokens::{
+    append as append_coding_task_log, CodingLane, CodingRole, CodingTaskLog, CodingTaskTracker,
+};
+
 pub const PLAN_EXECUTE_RULE: &str = "auto:plan_execute";
 pub const ESCALATE_RULE: &str = "auto:plan_execute_escalate";
 pub const MAX_LOCAL_ATTEMPTS_PER_STEP: u32 = 2;

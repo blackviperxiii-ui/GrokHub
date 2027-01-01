@@ -1,7 +1,7 @@
 import { call } from "../../transport";
 
 export type AgentRunStatus = "queued" | "running" | "paused" | "done" | "failed" | "stopped";
-export type AgentRunAction = "stop" | "resume" | "review" | "remove";
+export type AgentRunAction = "stop" | "resume" | "review" | "remove" | "retry";
 
 export interface AgentRun {
   id: number;

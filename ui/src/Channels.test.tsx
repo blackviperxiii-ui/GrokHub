@@ -8,6 +8,10 @@ const api = vi.hoisted(() => ({
   connectChannel: vi.fn<(kind: ChannelKind, token: string) => Promise<Shape | null>>(),
   disconnectChannel: vi.fn<(kind: ChannelKind) => Promise<Shape | null>>(),
   approveChannelCode: vi.fn<(code: string) => Promise<Shape | null>>(),
+  getChannelPairingRequests: vi.fn<() => Promise<import("./channelsApi").PairingRequest[] | null>>(),
+  approveChannelPairing: vi.fn<(id: string) => Promise<Shape | null>>(),
+  ignoreChannelPairing: vi.fn<(id: string) => Promise<Shape | null>>(),
+  markChannelPairingNotified: vi.fn<(ids: string[]) => Promise<null>>(),
   setChannelAsks: vi.fn<(kind: ChannelKind, sender: string, on: boolean) => Promise<Shape | null>>(),
   unpairChannelSender: vi.fn<(kind: ChannelKind, sender: string) => Promise<Shape | null>>(),
   addChannelWebhook: vi.fn<(name: string) => Promise<Shape | null>>(),
@@ -18,6 +22,10 @@ const api = vi.hoisted(() => ({
   allowEmailSender: vi.fn<(sender: string) => Promise<Shape | null>>(),
 }));
 vi.mock("./channelsApi", () => api);
+vi.mock("./transport", async () => {
+  const actual = await vi.importActual<typeof import("./transport")>("./transport");
+  return { ...actual, subscribe: vi.fn(async () => () => {}), inShell: () => true };
+});
 
 const clip = vi.hoisted(() => ({ copyText: vi.fn<(text: string) => Promise<boolean>>() }));
 vi.mock("./features/clipboard/copyText", () => clip);
@@ -69,6 +77,17 @@ describe("Phone and chat apps", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     clip.copyText.mockReset().mockResolvedValue(true);
+    api.getChannelPairingRequests.mockResolvedValue([]);
+    api.markChannelPairingNotified.mockResolvedValue(null);
+  });
+
+  const livePending = (label = "@user") => ({
+    id: "req-1",
+    channel: "telegram" as const,
+    channelName: "Telegram",
+    label,
+    expiresMs: Date.now() + 60 * 60 * 1000,
+    notified: false,
   });
 
   afterEach(() => {
@@ -248,8 +267,9 @@ describe("Phone and chat apps", () => {
   it("pairs a waiting sender by code, shows a wrong code, and unpairs", async () => {
     api.getChannels.mockResolvedValue({
       ...none,
-      pending: [{ channel: "telegram", code: "ABCD-1234", label: "@user", expiresMs: 1 }],
+      pending: [{ id: "req-1", channel: "telegram", label: "@user", expiresMs: Date.now() + 60_000 }],
     });
+    api.getChannelPairingRequests.mockResolvedValue([livePending()]);
     api.approveChannelCode.mockRejectedValueOnce("That code doesn't match anyone waiting. Codes last an hour.");
     api.approveChannelCode.mockResolvedValueOnce({
       ...none,
@@ -258,16 +278,17 @@ describe("Phone and chat apps", () => {
     });
     api.unpairChannelSender.mockResolvedValue({ ...none, status: "Unpaired 777 on Telegram." });
     render(<Channels />);
-    expect(await screen.findByText("@user on Telegram was sent a code")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Pair @user on Telegram" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ignore @user on Telegram" })).toBeTruthy();
 
     await userEvent.type(screen.getByLabelText("Pairing code"), "WRONG-0000");
-    await userEvent.click(screen.getByRole("button", { name: "Pair" }));
+    await userEvent.click(screen.getByRole("button", { name: /^Pair$/ }));
     expect(await screen.findByText("That code doesn't match anyone waiting. Codes last an hour.")).toBeTruthy();
     expect((screen.getByLabelText("Pairing code") as HTMLInputElement).value).toBe("WRONG-0000");
 
     await userEvent.clear(screen.getByLabelText("Pairing code"));
     await userEvent.type(screen.getByLabelText("Pairing code"), " abcd-1234 ");
-    await userEvent.click(screen.getByRole("button", { name: "Pair" }));
+    await userEvent.click(screen.getByRole("button", { name: /^Pair$/ }));
     expect(api.approveChannelCode).toHaveBeenLastCalledWith("abcd-1234");
     expect(await screen.findByText("Paired @user on Telegram.")).toBeTruthy();
     expect((screen.getByLabelText("Pairing code") as HTMLInputElement).value).toBe("");
@@ -450,17 +471,43 @@ describe("Phone and chat apps", () => {
     expect(screen.getByRole("button", { name: "Copy webhook secret" }).textContent).not.toBe(COPY_LABEL);
   });
 
-  it("reloads channels on Refresh so a new pairing code appears", async () => {
-    api.getChannels.mockResolvedValueOnce(none).mockResolvedValueOnce({
-      ...none,
-      pending: [{ channel: "telegram", code: "ABCD-1234", label: "@user", expiresMs: 1 }],
-    });
+  it("reloads channels on Refresh so a new pairing request appears", async () => {
+    api.getChannels.mockResolvedValue(none);
+    api.getChannelPairingRequests.mockResolvedValue([]);
     render(<Channels />);
     expect(await screen.findByRole("button", { name: REFRESH_LABEL })).toBeTruthy();
-    expect(screen.queryByText("@user on Telegram was sent a code")).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Pair @user on Telegram" })).toBeNull(),
+    );
+    api.getChannelPairingRequests.mockResolvedValue([livePending()]);
     await userEvent.click(screen.getByRole("button", { name: REFRESH_LABEL }));
     expect(api.getChannels).toHaveBeenCalledTimes(2);
-    expect(await screen.findByText("@user on Telegram was sent a code")).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Pair @user on Telegram" })).toBeTruthy();
+  });
+
+  it("pairs and ignores from the Waiting to pair row without using the code form", async () => {
+    api.getChannels.mockResolvedValue(none);
+    api.getChannelPairingRequests.mockResolvedValue([livePending()]);
+    api.approveChannelPairing.mockResolvedValue({
+      ...none,
+      paired: [{ channel: "telegram", sender: "777", asks: false, reachable: false }],
+      status: "Paired @user on Telegram.",
+    });
+    render(<Channels />);
+    await userEvent.click(await screen.findByRole("button", { name: "Pair @user on Telegram" }));
+    expect(api.approveChannelPairing).toHaveBeenCalledWith("req-1");
+    expect(await screen.findByText("Paired @user on Telegram.")).toBeTruthy();
+
+    api.getChannelPairingRequests.mockResolvedValue([
+      { ...livePending("@other"), id: "req-2" },
+    ]);
+    api.ignoreChannelPairing.mockResolvedValue({ ...none, status: "Ignored that pairing request." });
+    await act(async () => {
+      const { refreshPendingPairs } = await import("./features/channel-pairing/pairingStore");
+      await refreshPendingPairs();
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Ignore @other on Telegram" }));
+    expect(api.ignoreChannelPairing).toHaveBeenCalledWith("req-2");
   });
 
   it("polls channels while a Telegram QR is shown, pauses when hidden, and stops on hide or unmount", async () => {

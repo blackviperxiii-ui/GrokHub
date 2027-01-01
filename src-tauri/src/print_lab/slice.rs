@@ -136,6 +136,7 @@ pub struct SliceStart {
     process: String,
     /// In the model's filament order.
     filaments: Vec<FilamentChoice>,
+    printer: Option<String>,
     purpose: Purpose,
     supports: bool,
     brim: bool,
@@ -160,6 +161,9 @@ pub struct SliceStart {
     /// Turn off the calibration before the print.
     #[serde(default)]
     skip_calibration: bool,
+    /// Optional AI review id to link accepted decisions to the sliced job.
+    #[serde(default)]
+    review_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -295,25 +299,41 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         return Err(format!("Download {name} to slice this model."));
     }
     let names: Vec<&str> = request.filaments.iter().map(|f| f.name.as_str()).collect();
-    let advance: Vec<Option<f64>> = request
+    let selected: Vec<_> = request
         .filaments
         .iter()
-        .map(|f| f.pressure_advance)
+        .enumerate()
+        .map(|(n, f)| session::SessionFilament {
+            name: f.name.clone(),
+            spool_id: f.spool_id.clone(),
+            pressure_advance: f.pressure_advance,
+            loaded: request.loaded.get(n).cloned(),
+            ..Default::default()
+        })
         .collect();
+    let ledger = if selected.iter().any(|f| f.spool_id.is_some()) {
+        nyx_core::print_ledger::load(&config)?
+    } else {
+        Default::default()
+    };
     let registry = ProfileRegistry::load(&config)?;
     let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
-    preset.tune(
+    let recall = session::calibrated_tune(
+        &mut preset,
         Tuning {
             purpose: request.purpose,
             supports: request.supports,
             brim: request.brim,
             waste: request.waste,
         },
-        &advance,
+        engine,
+        request.printer.as_deref(),
+        &selected,
+        &ledger,
     )?;
     safety::correct_presets(&mut preset);
     let mut profiles = preset.clone();
-    session::apply(&mut profiles, &request.overrides)?;
+    session::apply_for_engine(&mut profiles, engine, &request.overrides)?;
     for (key, value) in &request.overrides.0 {
         session::engine_takes(engine, *key, value)?;
     }
@@ -329,14 +349,40 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             ..FilamentFacts::default()
         })
         .collect();
+    super::state::cancel_active_review(&config);
+    let placed: Vec<session::PlacedModel> = request
+        .layout
+        .iter()
+        .map(|p| session::PlacedModel {
+            model: p.model.clone(),
+            matrix: p.matrix,
+            filament: p.filament,
+        })
+        .collect();
+    let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
+    let capabilities = registry.capabilities(&request.machine)?;
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
-        capabilities: &registry.capabilities(&request.machine)?,
-        analysis: None,
+        capabilities: &capabilities,
+        analysis: cached.as_ref(),
     };
     safety::refuse(&job.check())?;
+    let has_measured_pa = recall.measured_pa
+        || selected
+            .iter()
+            .any(|f| f.pressure_advance.is_some());
+    nyx_core::print3d::ai_review::validate_final_overrides(
+        engine,
+        &capabilities,
+        &preset,
+        &request.overrides,
+        &filaments,
+        has_measured_pa,
+        cached.as_ref(),
+        request.brim,
+    )?;
 
     let mut current = lock(&JOB);
     if current
@@ -407,11 +453,8 @@ fn slice(
     let report = |percent: Option<u8>, message: String| {
         set(SliceState::Running { percent, message });
     };
+    let (engine, program) = ensure_slice_engine(config, engine, &report, stop)?;
     let name = engines::engine(engine).name;
-    let program = slicer_engines::ensure_installed(config, engine, stop, &mut |step| {
-        let (percent, message) = install_step(step, name);
-        report(percent, message);
-    })?;
     report(None, format!("Starting {name}"));
     let models = if request.layout.is_empty() {
         vec![(request.model.as_str(), None)]
@@ -436,6 +479,9 @@ fn slice(
     let done = nyx_agent::slice_print_lab_models(config, &job, stop, &mut |p| {
         report(Some(p.percent), p.message)
     })?;
+    if let Some(review_id) = request.review_id.as_deref() {
+        let _ = nyx_core::print_ledger::link_ai_review_to_job(config, review_id, &done.saved);
+    }
     // The print start decides from the filaments the file uses, not from every
     // one that was picked.
     let materials: Vec<&str> = done
@@ -443,10 +489,10 @@ fn slice(
         .iter()
         .filter_map(|f| f.need.material.as_deref())
         .collect();
-    let measured = done.filaments.iter().any(|f| {
-        let picked = request.filaments.get(usize::from(f.need.tool));
-        picked.is_some_and(|c| c.pressure_advance.is_some())
-    });
+    let measured = done
+        .filaments
+        .iter()
+        .any(|f| profiles.measured_pa(usize::from(f.need.tool)));
     // The printer skips it for a file with a measured value, whatever was chosen.
     let chosen = request.overrides.0.get(&SettingKey::Calibration);
     let opt_out = request.skip_calibration || measured || chosen.is_some_and(|v| !v.is_on());
@@ -486,6 +532,51 @@ fn slice(
     ))
 }
 
+/// The program `engine` slices with. Creality Print is installed in the
+/// background when it is the choice and missing; only a real install failure
+/// falls back to OrcaSlicer, with a one-line plain notice.
+fn ensure_slice_engine(
+    config: &Path,
+    engine: EngineId,
+    report: &dyn Fn(Option<u8>, String),
+    stop: &dyn Fn() -> bool,
+) -> Result<(EngineId, PathBuf), nyx_agent::PrintLabSliceProblem> {
+    let install = |id: EngineId| {
+        let name = engines::engine(id).name;
+        let label = if id == EngineId::CrealityPrint {
+            format!(
+                "Creality Print {}",
+                engines::engine(id)
+                    .version()
+                    .split('.')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            )
+        } else {
+            name.to_string()
+        };
+        slicer_engines::ensure_installed(config, id, stop, &mut |step| {
+            let (percent, message) = install_step(step, &label);
+            report(percent, message);
+        })
+    };
+    match install(engine) {
+        Ok(program) => Ok((engine, program)),
+        Err(why) if engine == EngineId::CrealityPrint => {
+            report(
+                None,
+                "Couldn't install Creality Print, slicing with OrcaSlicer for now".into(),
+            );
+            match install(EngineId::OrcaSlicer) {
+                Ok(program) => Ok((EngineId::OrcaSlicer, program)),
+                Err(_) => Err(why.into()),
+            }
+        }
+        Err(why) => Err(why.into()),
+    }
+}
+
 fn install_step(step: &Step, name: &str) -> (Option<u8>, String) {
     match step {
         Step::Resolving => (None, format!("Looking up {name}")),
@@ -493,10 +584,10 @@ fn install_step(step: &Step, name: &str) -> (Option<u8>, String) {
             let percent = total
                 .filter(|total| *total > 0)
                 .map(|total| (done.min(&total) * 100 / total) as u8);
-            (percent, format!("Downloading {name}"))
+            (percent, format!("{name} is installing…"))
         }
         Step::Verifying | Step::Unpacking | Step::Checking | Step::Removing => {
-            (None, format!("Installing {name}"))
+            (None, format!("{name} is installing…"))
         }
     }
 }

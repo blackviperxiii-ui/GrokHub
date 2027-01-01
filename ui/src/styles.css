@@ -1728,6 +1728,19 @@ span.profile-avatar {
   color: var(--muted);
 }
 
+/* Opted-out regular chat: same border width, dashed, no width change. */
+.chat-tab.not-syncing {
+  border-style: dashed;
+  border-color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chat-tab.not-syncing:hover:not(:disabled) {
+    border-style: dashed;
+    border-color: var(--red);
+  }
+}
+
 .chat-tab-running {
   display: inline-block;
   width: 6px;
@@ -2726,6 +2739,32 @@ button.md-copy {
   color: var(--danger-text);
 }
 
+.deferred-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.35rem 0;
+  min-width: 0;
+}
+.deferred-attachments-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+.deferred-attachments-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deferred-attachments-hint {
+  opacity: 0.75;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
 .attach-chips .note {
   flex-basis: 100%;
   margin: 0;
@@ -2959,6 +2998,59 @@ button.md-copy {
   flex-direction: column;
   gap: 8px;
   align-items: flex-start;
+}
+
+.settings .custom-chips-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 36rem;
+}
+
+.settings .custom-chips-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings .custom-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  width: 100%;
+}
+
+.settings .custom-chips-label {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.settings .custom-chips-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.settings .custom-chips-add label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.settings .settings-subhead {
+  margin: 8px 0 0;
+  font-size: var(--font-body);
+  font-weight: 600;
 }
 
 /* Settings → Your browser: the allowed sites, each with Remove. */
@@ -3664,8 +3756,15 @@ button.danger:not(:disabled)::before {
   gap: 4px;
 }
 
-.memory-map-canvas {
+.memory-map {
+  min-width: 0;
   max-width: 100%;
+}
+
+.memory-map-canvas {
+  width: 100%;
+  max-width: 100%;
+  min-height: 0;
   max-height: 480px;
   overflow: auto;
   padding: 4px;
@@ -3784,6 +3883,14 @@ button.danger:not(:disabled)::before {
 .memory-map-list summary {
   cursor: pointer;
   margin: 8px 0;
+}
+
+.memory-map-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
 }
 
 .memory-map-link {
@@ -3939,6 +4046,91 @@ button.danger:not(:disabled)::before {
 .memory-files h2 {
   font-size: var(--font-prose);
   margin: 8px 0 0;
+}
+
+.github-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.github-readiness-summary {
+  margin: 0;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.github-readiness-error {
+  margin: 0;
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.github-readiness-details {
+  min-width: 0;
+}
+
+.github-readiness-details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.github-readiness-dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 8px 0 0;
+}
+
+@media (min-width: 720px) {
+  .github-readiness-dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.github-readiness-item {
+  min-width: 0;
+}
+
+.github-readiness-item dt {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.github-readiness-item dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-readiness-item.attention dd,
+.github-readiness-item.missing dd {
+  color: var(--danger-text);
+}
+
+.github-readiness-detail-list {
+  margin: 8px 0 0;
+  padding-left: 1.2rem;
+  overflow-wrap: anywhere;
 }
 
 .connectors .error,
@@ -4271,6 +4463,27 @@ button.danger:not(:disabled)::before {
   margin: 0;
   padding-left: 16px;
   overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.web-access-link-row,
+.web-access-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.web-access-link-row code,
+.web-access-code-row code {
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .web-access .fingerprint {
@@ -4482,6 +4695,55 @@ textarea.code {
 @media (max-width: 480px) {
   .labs dl.plugin-parts {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Read-only Quick Chips health in Settings → Labs → Diagnostics.
+   Stacked label/value on laptops; tidy two-column grid on wide screens. */
+.labs .diag-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.labs .diag-chips h4 {
+  font-size: var(--font-prose);
+  margin: 0;
+}
+
+.labs dl.diag-chip-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.labs .diag-chip-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.labs dl.diag-chip-metrics dt {
+  color: var(--muted);
+  font-size: var(--font-body);
+  overflow-wrap: anywhere;
+}
+
+.labs dl.diag-chip-metrics dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 1400px) {
+  .labs dl.diag-chip-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 24px;
   }
 }
 
@@ -4953,8 +5215,6 @@ span.chip.quiet {
   cursor: default;
 }
 
-/* Quick chips: one row on every page, big enough to hit. It stays one line
-   that scrolls sideways, and the next chip peeks in. */
 /* Shared QuickChips strip under a page's header (Order 0.0897; Chat's sit in
    its composer, features/composer-chips/composer-chips.css): centered,
    wraps, reserved one-row height so the first chip does not push content;
@@ -5800,6 +6060,22 @@ a.feed-title:focus-visible {
   padding: 8px 0;
 }
 
+/* A day's heading and the empty-today line: quiet rows of the feed list. */
+.pulse .day-head,
+.pulse .day-empty {
+  list-style: none;
+  min-width: 0;
+  font-size: var(--font-body);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pulse .day-head h3 {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+
 .feed-empty {
   display: flex;
   flex-direction: column;
@@ -5967,16 +6243,66 @@ a.feed-title:focus-visible {
 .idea-text {
   display: flex;
   flex-direction: column;
+  gap: 4px;
   min-width: 0;
+  max-width: 72ch;
 }
 
 .idea-title {
   font-weight: 600;
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
+}
+
+.idea-evidence {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
 }
 
 .idea-summary {
   color: var(--muted);
   font-size: var(--font-body);
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: none;
+}
+
+.idea-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.idea-more-preview {
+  max-width: 36ch;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.idea-row .card-buttons {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-8);
+}
+
+.idea-main:focus-visible,
+.idea-row button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .feed-dismiss {
@@ -6063,11 +6389,13 @@ a.feed-title:focus-visible {
   pointer-events: none;
 }
 
+/* Over the page and anything floating on it (toasts, banners: 24-25), under
+   every dialog (50 and up). */
 .activity-list {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
+  z-index: 30;
   width: min(340px, calc(100vw - 32px));
   list-style: none;
   margin: 0;
@@ -6075,7 +6403,7 @@ a.feed-title:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 60vh;
+  max-height: min(60vh, calc(100dvh - 80px));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -6188,6 +6516,30 @@ a.feed-title:focus-visible {
   flex: none;
 }
 
+.notice-bell--muted .notice-toggle {
+  opacity: 0.72;
+}
+
+.notice-dnd {
+  flex: none;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.notice-dnd.is-on {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
 .activity-dock + .notice-bell,
 .notice-bell + .palette-open {
   margin-left: 8px;
@@ -6221,17 +6573,19 @@ a.feed-title:focus-visible {
   justify-content: center;
 }
 
+/* The header and tabs stay put; only the list scrolls. */
 .notice-menu {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
-  z-index: 6;
-  width: min(340px, calc(100vw - 32px));
-  padding: 12px 12px 12px;
-  max-height: 60vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
+  z-index: 30;
+  box-sizing: border-box;
+  width: clamp(320px, 28vw, 460px);
+  max-width: calc(100vw - 24px);
+  max-height: min(72dvh, 640px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -6239,40 +6593,227 @@ a.feed-title:focus-visible {
 }
 
 .notice-menu-head {
+  flex: none;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  padding: 8px 8px 4px 16px;
+}
+
+.notice-menu-title {
+  margin: 0;
+  font-size: var(--font-body);
+  font-weight: 600;
+}
+
+.notice-menu-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+  white-space: nowrap;
+}
+
+.notice-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notice-tabs [role="tab"] {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+
+.notice-tabs [role="tab"][aria-selected="true"] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--red);
+}
+
+.notice-tabs [role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
+.notice-tabpanel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.notice-empty {
+  margin: 0;
+  padding: 24px 16px;
+  color: var(--muted);
+  font-size: var(--font-body);
+  text-align: center;
 }
 
 .notice-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
 }
 
 .notice-item {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px 0;
+  padding: 8px 8px 12px 16px;
+  cursor: pointer;
+}
+
+/* A failed entry is a row like the rest, with red words: it takes none of the
+   shared .error box (its border, fill and centred wrap). */
+.notice-item.error {
+  flex-wrap: nowrap;
+  align-items: stretch;
+  border: 0;
+  border-radius: 0;
+  background: none;
 }
 
 .notice-item + .notice-item {
   border-top: 1px solid var(--border);
 }
 
+.notice-item:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .notice-item:hover {
+    background: var(--hover);
+  }
+}
+
+.notice-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--font-caption);
+}
+
+.notice-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+}
+
+.notice-category {
+  flex: none;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.notice-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.notice-row-tools {
+  flex: none;
+  display: inline-flex;
+}
+
+.notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.notice-icon:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .notice-icon:hover:not(:disabled) {
+    background: var(--raised);
+    color: var(--text);
+  }
+}
+
+@media (pointer: coarse) {
+  .notice-icon {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+.notice-words {
+  padding-right: 8px;
+  font-size: var(--font-body);
+}
+
+.notice-title,
+.notice-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* The row in use shows all of its words. */
+.notice-item:is(:focus, :focus-within) :is(.notice-title, .notice-text) {
+  -webkit-line-clamp: none;
+}
+
+.notice-item.unread .notice-title {
+  font-weight: 600;
+}
+
+.notice-text {
+  color: var(--muted);
+}
+
+.notice-item.error .notice-title {
+  color: var(--danger-text);
+}
+
 .notice-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  padding-top: 4px;
 }
 
-.notice-item.error .notice-text {
-  color: var(--danger-text);
+.notice-actions button {
+  min-height: 28px;
+  padding: 4px 12px;
+  font-size: var(--font-caption);
 }
 
 /* Phones: the dock is a dot and a count, and its list opens across the
@@ -6290,6 +6831,7 @@ a.feed-title:focus-visible {
     top: auto;
     bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 8px);
     width: auto;
+    max-width: none;
   }
 }
 
@@ -6835,7 +7377,8 @@ button.primary:not(.quick-chip) {
 
 /* History: saved chats grouped by when they were last used, each group under
    a heading whose rule runs the width of its grid. */
-.history-group h3 {
+.history-group h3,
+.history-virtual-heading {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -6844,10 +7387,15 @@ button.primary:not(.quick-chip) {
   color: var(--text);
 }
 
-.history-group h3::after {
+.history-group h3::after,
+.history-virtual-heading::after {
   content: "";
   flex: 1;
   border-top: 1px solid var(--border);
+}
+
+.history-virtual {
+  min-width: 0;
 }
 
 .history-group > .empty {
@@ -7471,6 +8019,15 @@ button.trace-row:hover {
   gap: var(--space-12);
   align-content: start;
   overflow-y: auto;
+}
+
+.library.page-shell .library-grid-scroller {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.library-grid-scroller .library-grid--virtual {
+  overflow: visible;
 }
 
 .library-tile {
@@ -9439,9 +9996,13 @@ button.trace-row:hover {
   font-weight: 600;
 }
 
-.local-library-lineup-roles {
-  display: flex;
-  flex-wrap: wrap;
+/* One, two or three even columns as the panel widens, never more. */
+.local-library .local-library-lineup-roles {
+  display: grid;
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, max(18rem, calc((100% - 2 * var(--space-8)) / 3))), 1fr)
+  );
   gap: var(--space-8);
   margin: 0;
   padding: 0;
@@ -9449,6 +10010,7 @@ button.trace-row:hover {
 }
 
 .local-library-lineup-roles li {
+  align-content: center;
   padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -9470,6 +10032,32 @@ button.trace-row:hover {
 .local-library-lineup-roles .lineup-role-busy {
   color: var(--text);
   background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.local-library-lineup-roles .local-library-coding {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-8);
+}
+
+.local-library-coding-name {
+  flex: 1 1 auto;
+}
+
+.local-library-coding-switch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* The panel spans an ultrawide window: keep the switch beside its words. */
+.local-library-coding-switch label.toggle-row {
+  justify-content: flex-start;
+}
+
+.local-library-coding-switch .toggle-text {
+  flex: 0 1 auto;
 }
 
 .local-library-lineup-next {
@@ -11881,6 +12469,7 @@ fieldset.channel label {
 
 .chat-frame.page-shell .log,
 .library.page-shell .library-grid,
+.library.page-shell .library-grid-scroller,
 .mods.page-shell .mods-rail,
 .mods.page-shell .mods-main {
   min-height: 0;
@@ -12042,6 +12631,7 @@ fieldset.channel label {
   }
 
   .library.page-shell .library-grid.fluid-grid,
+  .library.page-shell .library-grid-scroller,
   .library.page-shell .library-detail {
     max-height: none;
     overflow: visible;
@@ -12820,7 +13410,10 @@ fieldset.channel label {
   flex-wrap: wrap;
 }
 
-.pulse.page-shell .day-end {
+/* Day rows span the whole feed, so each day starts on its own row. */
+.pulse.page-shell .day-end,
+.pulse.page-shell .day-head,
+.pulse.page-shell .day-empty {
   grid-column: 1 / -1;
 }
 
@@ -13246,6 +13839,7 @@ fieldset.channel label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .todo-plan-label {
@@ -13253,12 +13847,19 @@ fieldset.channel label {
   align-items: flex-start;
   gap: 8px;
   cursor: pointer;
+  min-width: 0;
+}
+
+.todo-plan-label input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .todo-plan-open {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13269,6 +13870,13 @@ fieldset.channel label {
   cursor: pointer;
   min-width: 0;
   flex: 1;
+}
+
+.todo-plan-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .todo-plan-detail-window ul {
@@ -13290,6 +13898,27 @@ fieldset.channel label {
   justify-content: center;
 }
 
+.todo-plan-summary {
+  display: grid;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.todo-plan-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.todo-plan-summary-toggle {
+  font: inherit;
+  text-align: left;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;
@@ -13301,6 +13930,7 @@ fieldset.channel label {
 
 .todo-plan-state {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--font-caption);
   color: var(--muted);
 }
@@ -13313,6 +13943,7 @@ fieldset.channel label {
   padding-left: 24px;
   font-size: var(--font-caption);
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .todo-plan-work-head {
@@ -13321,12 +13952,14 @@ fieldset.channel label {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .todo-plan-expand {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13973,9 +14606,12 @@ fieldset.channel label {
   box-shadow: 0 0 0 2px var(--bg);
 }
 
+.activity-list {
+  padding: 12px;
+}
+
 .activity-list,
 .notice-menu {
-  padding: 12px;
   border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
   box-shadow: var(--elev-2);
   animation: rise-in var(--t-fast) var(--ease-out) backwards;

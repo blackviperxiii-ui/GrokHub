@@ -374,12 +374,14 @@ fn converge(quality: [f64; 3], turns: usize) -> [usize; 3] {
     let mut ctx = history(bandit::EXPLORE_AFTER, &[]);
     let mut rng = Rng::new(5);
     let mut last = [0; 3];
+    // Fixed settle clock so 14-day decay does not perturb this seed's trajectory.
+    const NOW: u64 = 1_700_000_000_000;
     for i in 0..turns {
         let c = choose(&t, &ctx, &mut rng);
         let a = &t.arms[c.arm];
         let r = bandit::reward(quality[c.arm], a.cost_usd);
         ctx.settled += 1;
-        ctx.arms.entry(a.id()).or_default().add(r);
+        ctx.arms.entry(a.id()).or_default().add_at(r, NOW);
         if i + 500 >= turns {
             last[c.arm] += 1;
         }

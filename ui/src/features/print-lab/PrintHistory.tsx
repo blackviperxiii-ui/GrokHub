@@ -89,23 +89,57 @@ function UseRow({ job, use, spools, busy, onCount }: {
   );
 }
 
+function outcomeLabel(outcome: Outcome): string {
+  return OUTCOMES.find((o) => o.id === outcome)?.label ?? outcome;
+}
+
 /** Asks once a print ended. The answer stays where it was asked, and a second
- * press takes it back. */
+ * press takes it back. Vision Guard detections show inline with one-click confirm or clear. */
 function Rating({ job, busy, onRate }: { job: PastPrint; busy: boolean; onRate: (outcome: Outcome | null) => void }) {
   const said = job.rating?.outcome ?? null;
+  const fromVision = job.rating?.source === "vision" && said !== null;
   return (
     <div className="ledger-rating" role="group" aria-label={`How did ${job.name} turn out?`}>
       <span className="ledger-muted">How did this print turn out?</span>
+      {fromVision && (
+        <div className="ledger-vision-row">
+          <span className="ledger-badge" data-source="vision">
+            Vision Guard: {outcomeLabel(said)}
+          </span>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            aria-label={`Confirm Vision Guard rating ${outcomeLabel(said)} for ${job.name}`}
+            onClick={() => onRate(said)}
+          >
+            Confirm
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            aria-label={`Clear Vision Guard rating for ${job.name}`}
+            onClick={() => onRate(null)}
+          >
+            Clear
+          </button>
+        </div>
+      )}
       <div className="ledger-chips">
         {OUTCOMES.map(({ id, label }) => (
           <button key={id} type="button" className="quiet" aria-pressed={said === id} disabled={busy}
-            onClick={() => onRate(said === id ? null : id)}>
+            onClick={() => onRate(said === id && !fromVision ? null : id)}>
             {label}
           </button>
         ))}
       </div>
       {said !== null && said !== "great" && job.spent.length > 0 && (
-        <span className="ledger-muted">The next Auto-Tune for this filament allows for it.</span>
+        <span className="ledger-muted">
+          {fromVision
+            ? "Detected by Vision Guard — confirm, override, or clear. Auto-Tune allows for it on the next tune."
+            : "The next Auto-Tune for this filament allows for it."}
+        </span>
       )}
     </div>
   );
@@ -121,6 +155,7 @@ function PrintRow({ job, spools, busy, onCount, onRate, onClone }: {
   onClone: () => void;
 }) {
   const when = new Date(job.started * 1000);
+  const runningVision = job.end === "running" && job.rating?.source === "vision" && job.rating.outcome;
   return (
     <li className="ledger-card" aria-label={job.name}>
       <div className="ledger-row">
@@ -131,6 +166,13 @@ function PrintRow({ job, spools, busy, onCount, onRate, onClone }: {
           {job.printSecs !== null && job.printSecs > 0 && ` · ${duration(job.printSecs)}`}
         </span>
       </div>
+      {runningVision && (
+        <div className="ledger-vision-row">
+          <span className="ledger-badge" data-source="vision">
+            Vision Guard detected: {outcomeLabel(runningVision)}
+          </span>
+        </div>
+      )}
       {job.cause && <p>{job.cause}</p>}
       {job.end === "unfinished" && !job.cause && <p>This printer doesn’t say why a print ended early.</p>}
       {job.end !== "running" && job.spent.length === 0 && (

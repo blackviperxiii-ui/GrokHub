@@ -3,7 +3,7 @@
 //! check command.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -279,9 +279,7 @@ pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<S
                 std::thread::sleep(Duration::from_millis(15));
             }
             _ => {
-                tree.kill_now();
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(child, &mut tree);
                 return None;
             }
         }
@@ -314,45 +312,30 @@ pub struct Captured {
 /// stream; the pipes are drained on side threads so a full pipe can't stall
 /// the child.
 pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<Captured> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_windows_console(cmd);
-    isolate_process_tree(cmd);
-    let mut child = cmd.spawn().ok()?;
-    let mut tree = TreeGuard::attach(&child);
-    let stdout = drain_capped(child.stdout.take()?, cap);
-    let stderr = drain_capped(child.stderr.take()?, cap);
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            _ => {
-                tree.kill_now();
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    match capture_cancellable(cmd, timeout, cap, || false) {
+        CaptureOutcome::Completed(captured) => Some(captured),
+        _ => None,
+    }
+}
+
+/// [`Command::output`] with a deadline and a size limit: the raw bytes, for a
+/// caller that parses or stores them. Fails with `TimedOut` past `timeout`, and
+/// when stdout is over `cap` bytes, so a cut-off output never passes for a
+/// whole one. stderr is cut at `cap`.
+pub fn output_whole(cmd: &mut Command, timeout: Duration, cap: u64) -> std::io::Result<Output> {
+    use std::io::{Error, ErrorKind};
+    let limit = usize::try_from(cap).unwrap_or(usize::MAX);
+    match run_raw(cmd, timeout, cap.saturating_add(1), || false, None) {
+        RawOutcome::Completed(out) if out.stdout.len() > limit => {
+            Err(Error::other(format!("more than {cap} bytes of output")))
         }
-    };
-    let Ok(stdout) = stdout.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
-        tree.kill_now();
-        return None;
-    };
-    let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
-        tree.kill_now();
-        return None;
-    };
-    tree.disarm();
-    Some(Captured {
-        success: status.success(),
-        code: status.code(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    })
+        RawOutcome::Completed(out) => Ok(out),
+        RawOutcome::Failed(err) => Err(err),
+        RawOutcome::TimedOut | RawOutcome::Cancelled => Err(Error::new(
+            ErrorKind::TimedOut,
+            format!("no answer in {} seconds", timeout.as_secs()),
+        )),
+    }
 }
 
 /// Outcome of [`capture_cancellable`].
@@ -384,8 +367,49 @@ pub fn capture_tapped(
     cancelled: impl Fn() -> bool,
     tap: Option<Sender<Vec<u8>>>,
 ) -> CaptureOutcome {
+    match run_raw(cmd, timeout, cap, cancelled, tap) {
+        RawOutcome::Completed(out) => CaptureOutcome::Completed(Captured {
+            success: out.status.success(),
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
+        RawOutcome::Cancelled => CaptureOutcome::Cancelled,
+        RawOutcome::TimedOut => CaptureOutcome::TimedOut,
+        RawOutcome::Failed(err) => CaptureOutcome::SpawnFailed(err.to_string()),
+    }
+}
+
+enum RawOutcome {
+    Completed(Output),
+    Cancelled,
+    TimedOut,
+    Failed(std::io::Error),
+}
+
+/// Kills the child and its tree, then reaps it. A child running as root
+/// (pkexec) can't be killed from here, so that one is reaped on a side thread:
+/// waiting for it would outlast the deadline.
+fn stop(mut child: Child, tree: &mut TreeGuard) {
+    tree.kill_now();
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    } else {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn run_raw(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancelled: impl Fn() -> bool,
+    tap: Option<Sender<Vec<u8>>>,
+) -> RawOutcome {
     if cancelled() {
-        return CaptureOutcome::Cancelled;
+        return RawOutcome::Cancelled;
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -394,30 +418,24 @@ pub fn capture_tapped(
     isolate_process_tree(cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return CaptureOutcome::SpawnFailed(err.to_string()),
+        Err(err) => return RawOutcome::Failed(err),
     };
     let mut tree = TreeGuard::attach(&child);
     let Some(stdout_pipe) = child.stdout.take() else {
-        tree.kill_now();
-        let _ = child.kill();
-        let _ = child.wait();
-        return CaptureOutcome::SpawnFailed("child stdout unavailable".into());
+        stop(child, &mut tree);
+        return RawOutcome::Failed(std::io::Error::other("child stdout unavailable"));
     };
     let Some(stderr_pipe) = child.stderr.take() else {
-        tree.kill_now();
-        let _ = child.kill();
-        let _ = child.wait();
-        return CaptureOutcome::SpawnFailed("child stderr unavailable".into());
+        stop(child, &mut tree);
+        return RawOutcome::Failed(std::io::Error::other("child stderr unavailable"));
     };
     let stdout = drain_tapped(stdout_pipe, cap, tap.clone());
     let stderr = drain_tapped(stderr_pipe, cap, tap);
     let start = Instant::now();
     let status = loop {
         if cancelled() {
-            tree.kill_now();
-            let _ = child.kill();
-            let _ = child.wait();
-            return CaptureOutcome::Cancelled;
+            stop(child, &mut tree);
+            return RawOutcome::Cancelled;
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -425,38 +443,29 @@ pub fn capture_tapped(
                 std::thread::sleep(Duration::from_millis(15));
             }
             Ok(None) => {
-                tree.kill_now();
-                let _ = child.kill();
-                let _ = child.wait();
-                return CaptureOutcome::TimedOut;
+                stop(child, &mut tree);
+                return RawOutcome::TimedOut;
             }
             Err(err) => {
-                tree.kill_now();
-                let _ = child.kill();
-                let _ = child.wait();
-                return CaptureOutcome::SpawnFailed(err.to_string());
+                stop(child, &mut tree);
+                return RawOutcome::Failed(err);
             }
         }
     };
     let Ok(stdout) = stdout.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
         tree.kill_now();
-        return CaptureOutcome::TimedOut;
+        return RawOutcome::TimedOut;
     };
     let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
         tree.kill_now();
-        return CaptureOutcome::TimedOut;
+        return RawOutcome::TimedOut;
     };
     tree.disarm();
-    CaptureOutcome::Completed(Captured {
-        success: status.success(),
-        code: status.code(),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    RawOutcome::Completed(Output {
+        status,
+        stdout,
+        stderr,
     })
-}
-
-fn drain_capped<R: Read + Send + 'static>(pipe: R, cap: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    drain_tapped(pipe, cap, None)
 }
 
 fn drain_tapped<R: Read + Send + 'static>(
@@ -629,6 +638,47 @@ mod tests {
         assert!(!out.success);
         assert_eq!(out.stdout.trim(), "out-text");
         assert_eq!(out.stderr.trim(), "err-text");
+    }
+
+    #[test]
+    fn output_whole_keeps_raw_bytes_and_the_exit_code() {
+        #[cfg(unix)]
+        {
+            let out = output_whole(
+                &mut shell("printf 'a\\377b'; echo why >&2; exit 3"),
+                Duration::from_secs(10),
+                3,
+            )
+            .expect("exactly the cap is whole");
+            assert_eq!(out.stdout, b"a\xffb");
+            assert_eq!(out.stderr, b"why\n");
+            assert_eq!(out.status.code(), Some(3));
+        }
+        let missing = output_whole(
+            &mut Command::new("nyx-no-such-program"),
+            Duration::from_secs(10),
+            64,
+        );
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn output_whole_refuses_output_over_the_cap() {
+        let err = output_whole(&mut shell("echo abcdef"), Duration::from_secs(10), 4).unwrap_err();
+        assert_eq!(err.to_string(), "more than 4 bytes of output");
+    }
+
+    #[test]
+    fn output_whole_times_out_a_stalled_command() {
+        #[cfg(windows)]
+        let mut cmd = shell("ping -n 30 127.0.0.1 >NUL");
+        #[cfg(not(windows))]
+        let mut cmd = shell("sleep 30");
+        let start = Instant::now();
+        let err = output_whole(&mut cmd, Duration::from_secs(1), 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "no answer in 1 seconds");
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

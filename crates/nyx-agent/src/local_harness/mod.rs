@@ -4,6 +4,7 @@
 //! machine has room for one.
 
 pub(crate) mod disclosure;
+pub(crate) mod edit_format;
 pub(crate) mod grammar;
 pub(crate) mod hashline;
 pub(crate) use crate::route::local_pool as pool;
@@ -100,9 +101,10 @@ impl Tier {
         }
     }
 
-    /// Smaller and mid models edit by line anchors they can copy.
+    /// Every on-device tier edits by line anchors it can copy: the 24B to
+    /// 35B models a T3 machine runs still miss exact-whitespace matches.
     pub(crate) fn hashline(self) -> bool {
-        self <= Tier::T2
+        matches!(self, Tier::T0 | Tier::T1 | Tier::T2 | Tier::T3)
     }
 
     /// Room for a small side model beside the main one.
@@ -182,6 +184,7 @@ pub(crate) struct Session {
     pub(crate) tools: Option<disclosure::Shown>,
     pub(crate) window: Option<window::Window>,
     pub(crate) repo_map: Option<(std::path::PathBuf, String)>,
+    pub(crate) model_id: Option<String>,
 }
 
 static SESSIONS: Mutex<LruMap<Session>> = Mutex::new(LruMap::new(64));

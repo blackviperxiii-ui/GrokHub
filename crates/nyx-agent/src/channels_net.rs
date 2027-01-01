@@ -16,7 +16,8 @@
 //!   nobody else is read or written to.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use std::net::{TcpStream, ToSocketAddrs};
 
@@ -43,6 +44,39 @@ pub const POLL_WAIT_S: u64 = 25;
 /// The error a refused bot token gives: polling again won't help.
 pub const TELEGRAM_TOKEN_REFUSED: &str =
     "Telegram refused the bot token. Paste it again from BotFather.";
+const TELEGRAM_SLOW_DOWN: &str = "Telegram asked the app to slow down.";
+const DISCORD_SLOW_DOWN: &str = "Discord asked the app to slow down.";
+/// Maximum retries per send on HTTP 429 (3 total attempts).
+const MAX_429_SEND_RETRIES: usize = 2;
+/// Maximum `retry_after` wait honored before giving up with the plain error.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+const RETRY_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+type TrustChangedFn = Box<dyn Fn(&Path) + Send + Sync>;
+
+static TRUST_CHANGED: OnceLock<Mutex<Option<TrustChangedFn>>> = OnceLock::new();
+
+fn trust_changed_slot() -> &'static Mutex<Option<TrustChangedFn>> {
+    TRUST_CHANGED.get_or_init(|| Mutex::new(None))
+}
+
+/// Register a desktop callback after a successful trust.json save on Telegram,
+/// Discord or Slack. Headless tests leave this unset.
+pub fn set_trust_changed(callback: Option<TrustChangedFn>) {
+    *trust_changed_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = callback;
+}
+
+fn notify_trust_changed(config_dir: &Path) {
+    if let Some(cb) = trust_changed_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        cb(config_dir);
+    }
+}
 
 /// The keychain account a channel's bot token is saved under.
 pub fn token_account(kind: ChannelKind) -> &'static str {
@@ -141,17 +175,288 @@ pub struct Polled {
     pub unsent: Vec<String>,
 }
 
+fn parse_positive_secs_f64(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let rounded = secs.ceil();
+    if rounded >= u64::MAX as f64 {
+        Some(Duration::from_secs(u64::MAX))
+    } else {
+        Some(Duration::from_secs(rounded as u64))
+    }
+}
+
+fn parse_retry_after_value(value: &Value) -> Option<Duration> {
+    if let Some(secs) = value.as_u64() {
+        return (secs > 0).then_some(Duration::from_secs(secs));
+    }
+    value.as_f64().and_then(parse_positive_secs_f64)
+}
+
+fn parse_retry_after_header(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then_some(Duration::from_secs(secs));
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .and_then(parse_positive_secs_f64)
+}
+
+/// Reads the largest positive `retry_after` (seconds, rounding fractions up)
+/// from Telegram's `parameters.retry_after`, Discord's `retry_after`, or the
+/// HTTP `Retry-After` header.
+fn parse_retry_after(body: &str, header: Option<&str>) -> Option<Duration> {
+    let header_wait = header.and_then(parse_retry_after_header);
+    let json = serde_json::from_str::<Value>(body).ok();
+    let telegram_wait = json
+        .as_ref()
+        .and_then(|v| v.pointer("/parameters/retry_after"))
+        .and_then(parse_retry_after_value);
+    let discord_wait = json
+        .as_ref()
+        .and_then(|v| v.get("retry_after"))
+        .and_then(parse_retry_after_value);
+    [header_wait, telegram_wait, discord_wait]
+        .into_iter()
+        .flatten()
+        .max()
+}
+
+fn retry_after_from_error(err: &http::Error) -> Option<Duration> {
+    match err {
+        http::Error::Status {
+            code: 429,
+            body,
+            retry_after,
+            ..
+        } => parse_retry_after(body, retry_after.as_deref()),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct TestClockInner {
+    now: Duration,
+    waits: Vec<Duration>,
+}
+
+/// Deterministic clock for channel 429 tests so waits never sleep in real time.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TestClock {
+    inner: Mutex<TestClockInner>,
+}
+
+impl TestClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn now(&self) -> Duration {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).now
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.now = inner.now.saturating_add(delta);
+    }
+
+    pub fn waits(&self) -> Vec<Duration> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waits
+            .clone()
+    }
+}
+
+#[derive(Default)]
+struct RateLimitState {
+    not_before: Option<Instant>,
+    not_before_virtual: Option<Duration>,
+    last_retry_after: Option<Duration>,
+}
+
+struct RateLimit {
+    state: Mutex<RateLimitState>,
+    test_clock: Option<Arc<TestClock>>,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self::with_clock(None)
+    }
+}
+
+impl RateLimit {
+    fn with_clock(test_clock: Option<Arc<TestClock>>) -> Self {
+        Self {
+            state: Mutex::new(RateLimitState::default()),
+            test_clock,
+        }
+    }
+
+    fn sleep_interruptible(total: Duration, stop: &dyn Fn() -> bool) -> bool {
+        if stop() {
+            return false;
+        }
+        let until = Instant::now() + total;
+        loop {
+            if stop() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return true;
+            }
+            std::thread::sleep((until - now).min(RETRY_WAIT_SLICE));
+        }
+    }
+
+    fn sleep(&self, total: Duration, stop: &dyn Fn() -> bool) -> bool {
+        if stop() {
+            return false;
+        }
+        if total.is_zero() {
+            return true;
+        }
+        if let Some(clock) = &self.test_clock {
+            let mut inner = clock.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.waits.push(total);
+            inner.now = inner.now.saturating_add(total);
+            return true;
+        }
+        Self::sleep_interruptible(total, stop)
+    }
+
+    fn clear_last_retry_after(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_retry_after = None;
+    }
+
+    fn last_retry_after(&self) -> Option<Duration> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_retry_after
+    }
+
+    fn record_429(&self, wait: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_retry_after = Some(wait);
+        if let Some(clock) = &self.test_clock {
+            let target = clock.now().saturating_add(wait);
+            state.not_before_virtual = Some(
+                state
+                    .not_before_virtual
+                    .map_or(target, |existing| existing.max(target)),
+            );
+        } else {
+            let target = Instant::now() + wait;
+            state.not_before = Some(
+                state
+                    .not_before
+                    .map_or(target, |existing| existing.max(target)),
+            );
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(clock) = &self.test_clock {
+            state
+                .not_before_virtual
+                .map_or(Duration::ZERO, |until| until.saturating_sub(clock.now()))
+        } else {
+            state.not_before.map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(Instant::now())
+            })
+        }
+    }
+
+    fn wait_not_before(&self, stop: &dyn Fn() -> bool) -> Result<(), ()> {
+        let rem = self.remaining();
+        if rem.is_zero() {
+            return Ok(());
+        }
+        if rem > MAX_RETRY_AFTER {
+            return Err(());
+        }
+        if !self.sleep(rem, stop) {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+fn send_with_retry<F, E>(
+    rate_limit: &RateLimit,
+    slow_down: &str,
+    stop: &dyn Fn() -> bool,
+    mut send_once: F,
+    map_err: E,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<http::Response, http::Error>,
+    E: Fn(&http::Error) -> String,
+{
+    rate_limit.clear_last_retry_after();
+    for attempt in 0..=MAX_429_SEND_RETRIES {
+        if stop() || rate_limit.wait_not_before(stop).is_err() {
+            return Err(slow_down.into());
+        }
+        match send_once() {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let plain = map_err(&err);
+                let Some(wait) = retry_after_from_error(&err) else {
+                    return Err(plain);
+                };
+                if wait > MAX_RETRY_AFTER {
+                    return Err(plain);
+                }
+                rate_limit.record_429(wait);
+                if attempt == MAX_429_SEND_RETRIES {
+                    return Err(plain);
+                }
+            }
+        }
+    }
+    Err(slow_down.into())
+}
+
 /// One bot's connection to the Bot API. Not `Debug`: it holds the token.
 pub struct TelegramLink {
     base: String,
     token: Zeroizing<String>,
     offset: Option<i64>,
     agent: http::Agent,
+    rate_limit: RateLimit,
 }
 
 impl TelegramLink {
     pub fn new(token: &str) -> Result<Self, String> {
         Self::at(TELEGRAM_API, token, true)
+    }
+
+    /// Loopback constructor with an optional deterministic clock for tests.
+    #[doc(hidden)]
+    pub fn at_for_test(
+        base: &str,
+        token: &str,
+        clock: Option<Arc<TestClock>>,
+    ) -> Result<Self, String> {
+        if !base.starts_with("http://127.0.0.1:") {
+            return Err("Test Telegram base must be loopback.".into());
+        }
+        let mut link = Self::at(base, token, false)?;
+        link.rate_limit = RateLimit::with_clock(clock);
+        Ok(link)
     }
 
     fn at(base: &str, token: &str, public_only: bool) -> Result<Self, String> {
@@ -172,7 +477,13 @@ impl TelegramLink {
             token: Zeroizing::new(token.to_string()),
             offset: None,
             agent,
+            rate_limit: RateLimit::default(),
         })
+    }
+
+    /// The `retry_after` duration from the last 429 response on this link, if any.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.rate_limit.last_retry_after()
     }
 
     fn method_url(&self, method: &str) -> String {
@@ -192,20 +503,39 @@ impl TelegramLink {
         match err.status() {
             Some(401 | 404) => TELEGRAM_TOKEN_REFUSED.into(),
             Some(409) => "Another program is reading this bot's messages (a webhook, or a second copy of the app). Stop it and try again.".into(),
-            Some(429) => "Telegram asked the app to slow down.".into(),
+            Some(429) => TELEGRAM_SLOW_DOWN.into(),
             Some(code) => format!("Telegram's {method} failed (status {code})."),
             None => format!("Couldn't reach Telegram for {method}."),
         }
     }
 
-    fn call(&self, config_dir: &Path, method: &str, query: &str) -> Result<Value, String> {
+    fn call_until(
+        &self,
+        config_dir: &Path,
+        method: &str,
+        query: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         self.guard(config_dir, method, &[])?;
+        self.rate_limit.clear_last_retry_after();
+        if stop() || self.rate_limit.wait_not_before(stop).is_err() {
+            return Err(TELEGRAM_SLOW_DOWN.into());
+        }
         self.agent
             .get(&format!("{}{query}", self.method_url(method)))
             .call()
-            .map_err(|e| Self::failed(method, &e))?
+            .map_err(|e| {
+                if let Some(wait) = retry_after_from_error(&e) {
+                    self.rate_limit.record_429(wait.min(MAX_RETRY_AFTER));
+                }
+                Self::failed(method, &e)
+            })?
             .into_json()
             .map_err(|_| format!("Telegram's {method} answer isn't JSON."))
+    }
+
+    fn call(&self, config_dir: &Path, method: &str, query: &str) -> Result<Value, String> {
+        self.call_until(config_dir, method, query, &|| false)
     }
 
     /// The bot's `@username`, to show the token works.
@@ -217,6 +547,28 @@ impl TelegramLink {
             .ok_or_else(|| "Telegram's getMe answer has no bot name.".into())
     }
 
+    /// Send `text` to a chat, honoring `retry_after` on 429 up to a fixed
+    /// retry count and maximum wait while checking `stop`.
+    pub fn send_until(
+        &self,
+        config_dir: &Path,
+        chat_id: i64,
+        text: &str,
+        data: &[DataClass],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        self.guard(config_dir, "sendMessage", data)?;
+        let url = Zeroizing::new(self.method_url("sendMessage"));
+        let body = msg_telegram::send_message_body(chat_id, text);
+        send_with_retry(
+            &self.rate_limit,
+            TELEGRAM_SLOW_DOWN,
+            stop,
+            || self.agent.post(url.as_str()).send_json(&body),
+            |e| Self::failed("sendMessage", e),
+        )
+    }
+
     /// Send `text` to a chat. `data` names what the text carries: nothing for
     /// the pairing text, chat for an answer the assistant wrote.
     pub fn send(
@@ -226,49 +578,59 @@ impl TelegramLink {
         text: &str,
         data: &[DataClass],
     ) -> Result<(), String> {
-        self.guard(config_dir, "sendMessage", data)?;
-        self.agent
-            .post(&self.method_url("sendMessage"))
-            .send_json(msg_telegram::send_message_body(chat_id, text))
-            .map_err(|e| Self::failed("sendMessage", &e))?;
-        Ok(())
+        self.send_until(config_dir, chat_id, text, data, &|| false)
     }
 
-    /// One long poll of up to `wait_s` seconds. The next poll starts past
-    /// every update this one read, but only once they are all saved.
-    pub fn poll(&mut self, config_dir: &Path, wait_s: u64, now_ms: u64) -> Result<Polled, String> {
+    /// One long poll of up to `wait_s` seconds, checking `stop` during any
+    /// rate-limit waits. The next poll starts past every update this one read,
+    /// but only once they are all saved.
+    pub fn poll_until(
+        &mut self,
+        config_dir: &Path,
+        wait_s: u64,
+        now_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Polled, String> {
         let mut query = format!("?timeout={wait_s}&allowed_updates=%5B%22message%22%5D");
         if let Some(offset) = self.offset {
             query.push_str(&format!("&offset={offset}"));
         }
-        let reply = self.call(config_dir, "getUpdates", &query)?;
+        let reply = self.call_until(config_dir, "getUpdates", &query, stop)?;
         let (messages, next) = msg_telegram::parse_updates(&reply);
         let mut polled = Polled::default();
         if !messages.is_empty() {
-            let mut trust = DmTrust::load(config_dir);
-            let mut replies = Vec::new();
-            for msg in messages {
-                match msg_telegram::step(&mut trust, msg, now_ms) {
-                    Step::Forward(m) => polled.queued.push(msg_channels::queue_message(
-                        config_dir,
-                        &Forwarded {
-                            channel: ChannelKind::Telegram,
-                            sender: &m.sender,
-                            label: &m.label,
-                            reply_to: &m.chat_id.to_string(),
-                            text: &m.text,
-                        },
-                        now_ms,
-                    )?),
-                    Step::Reply { chat_id, text } => replies.push((chat_id, text)),
-                    Step::Drop => polled.dropped += 1,
+            let replies = {
+                let _guard = msg_channels::trust_lock();
+                let mut trust = DmTrust::load(config_dir);
+                let mut replies = Vec::new();
+                for msg in messages {
+                    match msg_telegram::step(&mut trust, msg, now_ms) {
+                        Step::Forward(m) => polled.queued.push(msg_channels::queue_message(
+                            config_dir,
+                            &Forwarded {
+                                channel: ChannelKind::Telegram,
+                                sender: &m.sender,
+                                label: &m.label,
+                                reply_to: &m.chat_id.to_string(),
+                                text: &m.text,
+                            },
+                            now_ms,
+                        )?),
+                        Step::Reply { chat_id, text } => replies.push((chat_id, text)),
+                        Step::Drop => polled.dropped += 1,
+                    }
                 }
-            }
-            // The codes are saved before they're sent, so one the user is
-            // read out can always be approved.
-            trust.save(config_dir)?;
+                // The codes are saved before they're sent, so one the user is
+                // read out can always be approved.
+                trust.save(config_dir)?;
+                replies
+            };
+            notify_trust_changed(config_dir);
             for (chat_id, text) in replies {
-                match self.send(config_dir, chat_id, &text, &[]) {
+                if stop() {
+                    break;
+                }
+                match self.send_until(config_dir, chat_id, &text, &[], stop) {
                     Ok(()) => polled.replied += 1,
                     Err(why) => polled.unsent.push(why),
                 }
@@ -278,6 +640,12 @@ impl TelegramLink {
             self.offset = next;
         }
         Ok(polled)
+    }
+
+    /// One long poll of up to `wait_s` seconds. The next poll starts past
+    /// every update this one read, but only once they are all saved.
+    pub fn poll(&mut self, config_dir: &Path, wait_s: u64, now_ms: u64) -> Result<Polled, String> {
+        self.poll_until(config_dir, wait_s, now_ms, &|| false)
     }
 }
 
@@ -310,6 +678,7 @@ pub struct DiscordLink {
     public_only: bool,
     agent: http::Agent,
     last_problem: Option<String>,
+    rate_limit: RateLimit,
 }
 
 impl DiscordLink {
@@ -341,6 +710,7 @@ impl DiscordLink {
                 ..Default::default()
             }),
             last_problem: None,
+            rate_limit: RateLimit::default(),
         })
     }
 
@@ -353,7 +723,7 @@ impl DiscordLink {
         match err.status() {
             Some(401) => "Discord refused the bot token. Copy it again from the Bot page.".into(),
             Some(403) => "Discord won't let the bot message that person.".into(),
-            Some(429) => "Discord asked the app to slow down.".into(),
+            Some(429) => DISCORD_SLOW_DOWN.into(),
             Some(code) => format!("Discord's send failed (status {code})."),
             None => "Couldn't reach Discord to send a reply.".into(),
         }
@@ -363,18 +733,60 @@ impl DiscordLink {
     pub fn check(&self, config_dir: &Path) -> Result<String, String> {
         let url = format!("{}/users/@me", self.rest);
         guard_quiet(config_dir, &EgressReq::new(&url, &[]))?;
+        self.rate_limit.clear_last_retry_after();
+        if self.rate_limit.wait_not_before(&|| false).is_err() {
+            return Err(DISCORD_SLOW_DOWN.into());
+        }
         let me: Value = self
             .agent
             .get(&url)
             .header("Authorization", &format!("Bot {}", self.token.as_str()))
             .call()
-            .map_err(|e| Self::failed(&e))?
+            .map_err(|e| {
+                if let Some(wait) = retry_after_from_error(&e) {
+                    if wait <= MAX_RETRY_AFTER {
+                        self.rate_limit.record_429(wait);
+                    }
+                }
+                Self::failed(&e)
+            })?
             .into_json()
             .map_err(|_| "Discord's answer isn't JSON.".to_string())?;
         me.get("username")
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| "Discord's answer has no bot name.".into())
+    }
+
+    /// Send `text` to a DM channel, honoring `retry_after` on 429 up to a fixed
+    /// retry count and maximum wait while checking `stop`.
+    pub fn send_until(
+        &self,
+        config_dir: &Path,
+        channel_id: &str,
+        text: &str,
+        data: &[DataClass],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let path = msg_discord::messages_url(channel_id)
+            .ok_or("That isn't a Discord channel id.")?
+            .split_off(msg_discord::API_BASE.len());
+        let url = format!("{}{path}", self.rest);
+        guard_quiet(config_dir, &EgressReq::new(&url, data))?;
+        let auth = Zeroizing::new(format!("Bot {}", self.token.as_str()));
+        let body = msg_discord::message_body(text);
+        send_with_retry(
+            &self.rate_limit,
+            DISCORD_SLOW_DOWN,
+            stop,
+            || {
+                self.agent
+                    .post(&url)
+                    .header("Authorization", auth.as_str())
+                    .send_json(&body)
+            },
+            Self::failed,
+        )
     }
 
     /// Send `text` to a DM channel; `data` as [`TelegramLink::send`].
@@ -385,25 +797,27 @@ impl DiscordLink {
         text: &str,
         data: &[DataClass],
     ) -> Result<(), String> {
-        let path = msg_discord::messages_url(channel_id)
-            .ok_or("That isn't a Discord channel id.")?
-            .split_off(msg_discord::API_BASE.len());
-        let url = format!("{}{path}", self.rest);
-        guard_quiet(config_dir, &EgressReq::new(&url, data))?;
-        self.agent
-            .post(&url)
-            .header("Authorization", &format!("Bot {}", self.token.as_str()))
-            .send_json(msg_discord::message_body(text))
-            .map_err(|e| Self::failed(&e))?;
-        Ok(())
+        self.send_until(config_dir, channel_id, text, data, &|| false)
     }
 
     /// TCP, TLS for `wss`, then the WebSocket upgrade. Slack's socket opens
     /// the same way.
     fn connect(url: &str, public_only: bool) -> Result<GatewaySocket, String> {
-        let request = url.into_client_request().map_err(|e| e.to_string())?;
+        Self::connect_inner(url, public_only).map_err(|(why, _)| why)
+    }
+
+    fn connect_inner(
+        url: &str,
+        public_only: bool,
+    ) -> Result<GatewaySocket, (String, Option<Duration>)> {
+        let request = url
+            .into_client_request()
+            .map_err(|e| (e.to_string(), None))?;
         let uri = request.uri();
-        let host = uri.host().ok_or("no host")?.to_string();
+        let host = uri
+            .host()
+            .ok_or_else(|| ("no host".to_string(), None))?
+            .to_string();
         let tls = uri.scheme_str() == Some("wss");
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
         let mut last = String::from(if public_only {
@@ -414,7 +828,7 @@ impl DiscordLink {
         let mut stream = None;
         for addr in (host.as_str(), port)
             .to_socket_addrs()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| (e.to_string(), None))?
             .filter(|addr| !public_only || !nyx_core::ssrf::ip_blocked(addr.ip()))
             .take(4)
         {
@@ -426,25 +840,46 @@ impl DiscordLink {
                 Err(e) => last = e.to_string(),
             }
         }
-        let stream = stream.ok_or(last)?;
+        let stream = stream.ok_or((last, None))?;
         stream
             .set_read_timeout(Some(DISCORD_CONNECT))
             .and_then(|()| stream.set_write_timeout(Some(DISCORD_CONNECT)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), None))?;
         let connector = if tls {
-            Some(tungstenite::Connector::Rustls(crate::ws_mode::tls_config()?))
+            Some(tungstenite::Connector::Rustls(
+                crate::ws_mode::tls_config().map_err(|e| (e, None))?,
+            ))
         } else {
             None
         };
         let (socket, _) = tungstenite::client_tls_with_config(request, stream, None, connector)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let retry_after = match &e {
+                    tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))
+                        if resp.status().as_u16() == 429 =>
+                    {
+                        let header = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok());
+                        let body = resp
+                            .body()
+                            .as_deref()
+                            .map(String::from_utf8_lossy)
+                            .unwrap_or_default();
+                        parse_retry_after(&body, header)
+                    }
+                    _ => None,
+                };
+                (e.to_string(), retry_after)
+            })?;
         let tcp = match socket.get_ref() {
             MaybeTlsStream::Plain(s) => s,
             MaybeTlsStream::Rustls(s) => s.get_ref(),
-            _ => return Err("unknown stream".into()),
+            _ => return Err(("unknown stream".into(), None)),
         };
         tcp.set_read_timeout(Some(DISCORD_READ_POLL))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), None))?;
         Ok(socket)
     }
 
@@ -460,7 +895,7 @@ impl DiscordLink {
                 .unwrap_or_else(|| self.gateway.url());
             guard_quiet(config_dir, &EgressReq::new(&url, &[]))?;
             self.gateway.connecting();
-            match Self::connect(&url, self.public_only) {
+            let sleep_for = match Self::connect_inner(&url, self.public_only) {
                 Ok(mut socket) => {
                     let ended = self.session(config_dir, &mut socket, stop);
                     let _ = socket.close(None);
@@ -473,15 +908,22 @@ impl DiscordLink {
                                 self.gateway.forget_session();
                             }
                             backoff = Duration::from_secs(1);
+                            backoff
                         }
                     }
                 }
-                Err(_) => backoff = (backoff * 2).min(DISCORD_MAX_BACKOFF),
-            }
-            let until = std::time::Instant::now() + backoff;
-            while !stop() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+                Err((_, retry_after)) => {
+                    backoff = (backoff * 2).min(DISCORD_MAX_BACKOFF);
+                    if let Some(wait) = retry_after {
+                        let capped = wait.min(MAX_RETRY_AFTER);
+                        self.rate_limit.record_429(capped);
+                        backoff.max(capped)
+                    } else {
+                        backoff
+                    }
+                }
+            };
+            let _ = self.rate_limit.sleep(sleep_for, stop);
         }
         Ok(())
     }
@@ -529,7 +971,7 @@ impl DiscordLink {
                         }
                     }
                     Do::Message(msg) => {
-                        if let Err(why) = self.handle(config_dir, msg, now) {
+                        if let Err(why) = self.handle(config_dir, msg, now, stop) {
                             self.last_problem = Some(why);
                         }
                     }
@@ -544,9 +986,21 @@ impl DiscordLink {
         config_dir: &Path,
         msg: msg_discord::Incoming,
         now_ms: u64,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let mut trust = DmTrust::load(config_dir);
-        match msg_discord::step(&mut trust, msg, now_ms) {
+        let step = {
+            let _guard = msg_channels::trust_lock();
+            let mut trust = DmTrust::load(config_dir);
+            let step = msg_discord::step(&mut trust, msg, now_ms);
+            match &step {
+                msg_discord::Step::Reply { .. } | msg_discord::Step::Drop => {
+                    trust.save(config_dir)?;
+                }
+                msg_discord::Step::Forward(_) => {}
+            }
+            step
+        };
+        match step {
             msg_discord::Step::Forward(m) => {
                 msg_channels::queue_message(
                     config_dir,
@@ -563,10 +1017,13 @@ impl DiscordLink {
             }
             msg_discord::Step::Reply { channel_id, text } => {
                 // Saved before it's sent, as for Telegram.
-                trust.save(config_dir)?;
-                self.send(config_dir, &channel_id, &text, &[])
+                notify_trust_changed(config_dir);
+                self.send_until(config_dir, &channel_id, &text, &[], stop)
             }
-            msg_discord::Step::Drop => trust.save(config_dir),
+            msg_discord::Step::Drop => {
+                notify_trust_changed(config_dir);
+                Ok(())
+            }
         }
     }
 }
@@ -870,8 +1327,19 @@ impl SlackLink {
         msg: msg_slack::Incoming,
         now_ms: u64,
     ) -> Result<(), String> {
-        let mut trust = DmTrust::load(config_dir);
-        match msg_slack::step(&mut trust, msg, now_ms) {
+        let step = {
+            let _guard = msg_channels::trust_lock();
+            let mut trust = DmTrust::load(config_dir);
+            let step = msg_slack::step(&mut trust, msg, now_ms);
+            match &step {
+                msg_slack::Step::Reply { .. } | msg_slack::Step::Drop => {
+                    trust.save(config_dir)?;
+                }
+                msg_slack::Step::Forward(_) => {}
+            }
+            step
+        };
+        match step {
             msg_slack::Step::Forward(m) => {
                 msg_channels::queue_message(
                     config_dir,
@@ -888,10 +1356,13 @@ impl SlackLink {
             }
             msg_slack::Step::Reply { channel, text } => {
                 // Saved before it's sent, as for Telegram.
-                trust.save(config_dir)?;
+                notify_trust_changed(config_dir);
                 self.send(config_dir, &channel, &text, &[])
             }
-            msg_slack::Step::Drop => trust.save(config_dir),
+            msg_slack::Step::Drop => {
+                notify_trust_changed(config_dir);
+                Ok(())
+            }
         }
     }
 }
@@ -1272,43 +1743,111 @@ mod tests {
     /// `(status, body)` and hands back `"{request line}\n{body}"` for each,
     /// with ` [auth: …]` after the line when it sent an Authorization header.
     fn fake_api(answers: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<String>>) {
+        fake_api_with_headers(
+            answers
+                .into_iter()
+                .map(|(status, body)| (status, Vec::new(), body))
+                .collect(),
+        )
+    }
+
+    fn read_http_request(stream: TcpStream) -> (TcpStream, String) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut line = line.trim_end().to_string();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    line.push_str(&format!(" [auth: {}]", value.trim()));
+                }
+            }
+        }
+        let mut sent = vec![0; length];
+        reader.read_exact(&mut sent).unwrap();
+        let req = format!("{line}\n{}", String::from_utf8(sent).unwrap());
+        (reader.into_inner(), req)
+    }
+
+    fn write_http_response(
+        stream: &mut TcpStream,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) {
+        let text = body.to_string();
+        let mut extra = String::new();
+        for (name, value) in headers {
+            extra.push_str(&format!("{name}: {value}\r\n"));
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        )
+        .unwrap();
+    }
+
+    type FakeApiAnswer = (u16, Vec<(&'static str, &'static str)>, Value);
+
+    /// Loopback fake HTTP API supporting arbitrary response headers per reply.
+    fn fake_api_with_headers(answers: Vec<FakeApiAnswer>) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for (status, body) in answers {
+            for (status, headers, body) in answers {
                 let (stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let mut line = line.trim_end().to_string();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = header.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse().unwrap();
+                let (mut stream, req) = read_http_request(stream);
+                seen.push(req);
+                write_http_response(&mut stream, status, &headers, &body);
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    /// Loopback fake HTTP API that accepts requests until `done` is set,
+    /// signaling `first_seen` after serving the first request.
+    fn fake_api_until_done(
+        status: u16,
+        headers: Vec<(&'static str, &'static str)>,
+        body: Value,
+        done: Arc<std::sync::atomic::AtomicBool>,
+        first_seen: std::sync::mpsc::Sender<()>,
+    ) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut signaled = false;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (mut stream, req) = read_http_request(stream);
+                        seen.push(req);
+                        write_http_response(&mut stream, status, &headers, &body);
+                        if !signaled {
+                            signaled = true;
+                            let _ = first_seen.send(());
                         }
-                        if name.eq_ignore_ascii_case("authorization") {
-                            line.push_str(&format!(" [auth: {}]", value.trim()));
-                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
                 }
-                let mut sent = vec![0; length];
-                reader.read_exact(&mut sent).unwrap();
-                seen.push(format!("{line}\n{}", String::from_utf8(sent).unwrap()));
-                let text = body.to_string();
-                let mut stream = reader.into_inner();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                    text.len()
-                )
-                .unwrap();
             }
             seen
         });
@@ -1384,7 +1923,7 @@ mod tests {
         assert_eq!(line, format!("POST /bot{TOKEN}/sendMessage HTTP/1.1"));
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
-            json!({ "chat_id": 5001, "text": msg_telegram::pairing_text(&code) })
+            json!({ "chat_id": 5001, "text": msg_telegram::telegram_pairing_text(&code) })
         );
         // The second poll starts past the first update.
         assert_eq!(
@@ -1890,6 +2429,406 @@ mod tests {
         assert!(err.ends_with(msg_signal::DAEMON_COMMAND), "{err}");
         assert!(SignalLink::new(&format!("{ME} http://192.168.1.4:8080")).is_err());
         assert!(SignalLink::daemon("http://example.com:8080").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn telegram_with_clock(base: &str, clock: Arc<TestClock>) -> TelegramLink {
+        TelegramLink::at_for_test(base, TOKEN, Some(clock)).unwrap()
+    }
+
+    fn discord_with_clock(rest: &str, clock: Arc<TestClock>) -> DiscordLink {
+        let mut link = DiscordLink::at(None, rest, DISCORD_TOKEN, false).unwrap();
+        link.rate_limit = RateLimit::with_clock(Some(clock));
+        link
+    }
+
+    #[test]
+    fn telegram_send_waits_retry_after_then_resends() {
+        let dir = temp_dir("tg-retry-after");
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![
+            (
+                429,
+                Vec::new(),
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 7 } }),
+            ),
+            (
+                200,
+                Vec::new(),
+                json!({ "ok": true, "result": { "message_id": 2 } }),
+            ),
+        ]);
+        let link = telegram_with_clock(&base, clock.clone());
+        link.send(&dir, 5001, "hello", &[DataClass::Chat]).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(clock.waits(), vec![Duration::from_secs(7)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_not_before_applies_to_later_calls() {
+        let dir = temp_dir("tg-not-before");
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![
+            (
+                429,
+                Vec::new(),
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 7 } }),
+            ),
+            (
+                200,
+                Vec::new(),
+                json!({ "ok": true, "result": { "message_id": 3 } }),
+            ),
+        ]);
+        let mut link = telegram_with_clock(&base, clock.clone());
+        assert_eq!(link.poll(&dir, 0, NOW).unwrap_err(), TELEGRAM_SLOW_DOWN);
+        assert_eq!(link.retry_after(), Some(Duration::from_secs(7)));
+        link.send(&dir, 5001, "after poll", &[DataClass::Chat])
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(clock.waits(), vec![Duration::from_secs(7)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discord_send_waits_retry_after_then_resends() {
+        let dir = temp_dir("dc-retry-after");
+        // Body fractional seconds round up: 1.5 -> 2 s.
+        let clock = TestClock::new();
+        let (rest, server) = fake_api_with_headers(vec![
+            (429, Vec::new(), json!({ "retry_after": 1.5 })),
+            (200, Vec::new(), json!({ "id": "1" })),
+        ]);
+        let link = discord_with_clock(&rest, clock.clone());
+        link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(clock.waits(), vec![Duration::from_secs(2)]);
+
+        // Header-only Retry-After: 7.
+        let clock = TestClock::new();
+        let (rest, server) = fake_api_with_headers(vec![
+            (429, vec![("Retry-After", "7")], json!({})),
+            (200, Vec::new(), json!({ "id": "2" })),
+        ]);
+        let link = discord_with_clock(&rest, clock.clone());
+        link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(clock.waits(), vec![Duration::from_secs(7)]);
+
+        // Both body and header: pick the larger value (7 s over 1.5 s).
+        let clock = TestClock::new();
+        let (rest, server) = fake_api_with_headers(vec![
+            (
+                429,
+                vec![("Retry-After", "7")],
+                json!({ "retry_after": 1.5 }),
+            ),
+            (200, Vec::new(), json!({ "id": "3" })),
+        ]);
+        let link = discord_with_clock(&rest, clock.clone());
+        link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(clock.waits(), vec![Duration::from_secs(7)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_retries_are_bounded() {
+        let dir = temp_dir("bounded");
+        // Telegram: three 429s in a row -> 3 requests, 2 waits, plain error.
+        let clock = TestClock::new();
+        let body = json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 2 } });
+        let (base, server) = fake_api_with_headers(vec![
+            (429, Vec::new(), body.clone()),
+            (429, Vec::new(), body.clone()),
+            (429, Vec::new(), body),
+        ]);
+        let link = telegram_with_clock(&base, clock.clone());
+        assert_eq!(
+            link.send(&dir, 5001, "hello", &[DataClass::Chat])
+                .unwrap_err(),
+            TELEGRAM_SLOW_DOWN
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(
+            clock.waits(),
+            vec![Duration::from_secs(2), Duration::from_secs(2)]
+        );
+
+        // Discord: three 429s in a row -> 3 requests, 2 waits, plain error.
+        let clock = TestClock::new();
+        let (rest, server) = fake_api_with_headers(vec![
+            (429, Vec::new(), json!({ "retry_after": 1.5 })),
+            (429, Vec::new(), json!({ "retry_after": 1.5 })),
+            (429, Vec::new(), json!({ "retry_after": 1.5 })),
+        ]);
+        let link = discord_with_clock(&rest, clock.clone());
+        assert_eq!(
+            link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+                .unwrap_err(),
+            DISCORD_SLOW_DOWN
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(
+            clock.waits(),
+            vec![Duration::from_secs(2), Duration::from_secs(2)]
+        );
+
+        // Over-cap wait gives up immediately without waiting or retrying.
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![(
+            429,
+            Vec::new(),
+            json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 301 } }),
+        )]);
+        let link = telegram_with_clock(&base, clock.clone());
+        assert_eq!(
+            link.send(&dir, 5001, "hello", &[DataClass::Chat])
+                .unwrap_err(),
+            TELEGRAM_SLOW_DOWN
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(clock.waits().is_empty());
+
+        let clock = TestClock::new();
+        let (rest, server) =
+            fake_api_with_headers(vec![(429, Vec::new(), json!({ "retry_after": 300.5 }))]);
+        let link = discord_with_clock(&rest, clock.clone());
+        assert_eq!(
+            link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+                .unwrap_err(),
+            DISCORD_SLOW_DOWN
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(clock.waits().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_missing_keeps_current_behavior() {
+        let dir = temp_dir("missing");
+        let tg_cases = vec![
+            (429, Vec::new(), json!({})),
+            (
+                429,
+                Vec::new(),
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": -5 } }),
+            ),
+            (
+                429,
+                Vec::new(),
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 0 } }),
+            ),
+            (
+                429,
+                vec![("Retry-After", "garbage")],
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": "soon" } }),
+            ),
+        ];
+        let clock = TestClock::new();
+        let expected_len = tg_cases.len();
+        let (base, server) = fake_api_with_headers(tg_cases);
+        let link = telegram_with_clock(&base, clock.clone());
+        for _ in 0..expected_len {
+            assert_eq!(
+                link.send(&dir, 5001, "hello", &[DataClass::Chat])
+                    .unwrap_err(),
+                TELEGRAM_SLOW_DOWN
+            );
+        }
+        assert_eq!(server.join().unwrap().len(), expected_len);
+        assert!(clock.waits().is_empty());
+
+        let dc_cases = vec![
+            (429, Vec::new(), json!({})),
+            (429, Vec::new(), json!({ "retry_after": -1.5 })),
+            (429, Vec::new(), json!({ "retry_after": 0 })),
+            (
+                429,
+                vec![("Retry-After", "garbage")],
+                json!({ "retry_after": "soon" }),
+            ),
+        ];
+        let clock = TestClock::new();
+        let expected_len = dc_cases.len();
+        let (rest, server) = fake_api_with_headers(dc_cases);
+        let link = discord_with_clock(&rest, clock.clone());
+        for _ in 0..expected_len {
+            assert_eq!(
+                link.send(&dir, "1200000000000000002", "hi", &[DataClass::Chat])
+                    .unwrap_err(),
+                DISCORD_SLOW_DOWN
+            );
+        }
+        assert_eq!(server.join().unwrap().len(), expected_len);
+        assert!(clock.waits().is_empty());
+
+        // Non-429 status with Retry-After is unchanged and does not retry.
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![(
+            500,
+            vec![("Retry-After", "5")],
+            json!({ "ok": false }),
+        )]);
+        let link = telegram_with_clock(&base, clock.clone());
+        assert_eq!(
+            link.send(&dir, 5001, "hello", &[DataClass::Chat])
+                .unwrap_err(),
+            "Telegram's sendMessage failed (status 500)."
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(clock.waits().is_empty());
+
+        // Telegram poll 429 without retry_after leaves link.retry_after() as None.
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![(429, Vec::new(), json!({}))]);
+        let mut link = telegram_with_clock(&base, clock.clone());
+        assert_eq!(link.poll(&dir, 0, NOW).unwrap_err(), TELEGRAM_SLOW_DOWN);
+        assert_eq!(link.retry_after(), None);
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(clock.waits().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_stops_when_channel_disconnects() {
+        let dir = temp_dir("disconnect");
+        // Telegram real-clock disconnect during 5 s wait.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (base, server) = fake_api_until_done(
+            429,
+            Vec::new(),
+            json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 5 } }),
+            done.clone(),
+            tx,
+        );
+        let stop_flip = stop.clone();
+        let flipper = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stop_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let link = TelegramLink::at(&base, TOKEN, false).unwrap();
+        let started = Instant::now();
+        let res = link.send_until(&dir, 5001, "hello", &[DataClass::Chat], &|| {
+            stop.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let elapsed = started.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        flipper.join().unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(res.unwrap_err(), TELEGRAM_SLOW_DOWN);
+        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
+        assert_eq!(seen.len(), 1);
+
+        // Discord real-clock disconnect during 5 s wait.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (rest, server) = fake_api_until_done(
+            429,
+            Vec::new(),
+            json!({ "retry_after": 5 }),
+            done.clone(),
+            tx,
+        );
+        let stop_flip = stop.clone();
+        let flipper = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stop_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let link = DiscordLink::at(None, &rest, DISCORD_TOKEN, false).unwrap();
+        let started = Instant::now();
+        let res = link.send_until(
+            &dir,
+            "1200000000000000002",
+            "hi",
+            &[DataClass::Chat],
+            &|| stop.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        let elapsed = started.elapsed();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        flipper.join().unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(res.unwrap_err(), DISCORD_SLOW_DOWN);
+        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
+        assert_eq!(seen.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn errors_never_contain_the_bot_token() {
+        let dir = temp_dir("token-leak");
+        let assert_clean = |err: &str| {
+            assert_eq!(err, TELEGRAM_SLOW_DOWN);
+            assert!(!err.contains(TOKEN), "{err}");
+            assert!(!err.contains("api.telegram.org"), "{err}");
+            assert!(!err.contains("127.0.0.1"), "{err}");
+        };
+
+        // Synthetic http::Error::Status carrying the bot URL in message.
+        let synthetic = http::Error::Status {
+            code: 429,
+            body: format!("https://api.telegram.org/bot{TOKEN}/sendMessage"),
+            retry_after: Some("7".into()),
+            message: format!("https://api.telegram.org/bot{TOKEN}/sendMessage: status code 429"),
+        };
+        assert_clean(&TelegramLink::failed("sendMessage", &synthetic));
+
+        // Live loopback 429 paths: missing, exhausted, over-cap, disconnected, poll.
+        let retry_body =
+            json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 1 } });
+        let clock = TestClock::new();
+        let (base, server) = fake_api_with_headers(vec![
+            (429, Vec::new(), json!({})),
+            (429, Vec::new(), retry_body.clone()),
+            (429, Vec::new(), retry_body.clone()),
+            (429, Vec::new(), retry_body.clone()),
+            (
+                429,
+                Vec::new(),
+                json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 301 } }),
+            ),
+            (429, Vec::new(), retry_body),
+        ]);
+        let mut link = telegram_with_clock(&base, clock);
+        assert_clean(
+            &link
+                .send(&dir, 5001, "missing", &[DataClass::Chat])
+                .unwrap_err(),
+        );
+        assert_clean(
+            &link
+                .send(&dir, 5001, "exhausted", &[DataClass::Chat])
+                .unwrap_err(),
+        );
+        assert_clean(
+            &link
+                .send(&dir, 5001, "over-cap", &[DataClass::Chat])
+                .unwrap_err(),
+        );
+        assert_clean(
+            &link
+                .send_until(&dir, 5001, "stopped", &[DataClass::Chat], &|| true)
+                .unwrap_err(),
+        );
+        assert_clean(&link.poll(&dir, 0, NOW).unwrap_err());
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

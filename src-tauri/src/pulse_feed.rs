@@ -332,7 +332,13 @@ pub fn with_ideas_state<T>(
 /// The page's local clock, so quiet hours land on the person's own night.
 pub fn note_clock(config_dir: &Path, hour: u32, minute: u32, now_ms: u64) -> Result<(), String> {
     let offset = pw::utc_offset_min(hour, minute, now_ms);
-    // The learning engine counts habits in the same local hours.
+    note_offset_min(config_dir, offset)
+}
+
+/// Exact UTC offset in minutes from the window/scheduler. Newest value wins
+/// over a stale persisted Pulse offset; learning and ask-offers share it.
+pub fn note_offset_min(config_dir: &Path, offset_min: i32) -> Result<(), String> {
+    let offset = offset_min.clamp(-840, 840);
     nyx_core::learn::hub::set_utc_offset_min(offset);
     with_state(config_dir, |s| s.utc_offset_min = Some(offset))
 }
@@ -630,7 +636,33 @@ pub(crate) fn run_ideas_with_steam(
     with_ideas_state(config_dir, |s| s.last_run_ms = now_ms)?;
     let reply = ask(client, model, &messages)?;
     with_ideas_state(config_dir, |s| s.more_like.clear())?;
-    let written = pi::parse_ideas(&reply, &existing, &ideas.turned_down);
+    let dedup = nyx_core::surface_dedup::SurfaceDedupLedger::load(
+        &config_dir.join(nyx_core::surface_dedup::FILE_NAME),
+    );
+    let home_titles: Vec<String> = crate::home_center::read_snapshot(config_dir)
+        .map(|snap| {
+            snap.payload
+                .needs_attention
+                .items
+                .into_iter()
+                .map(|i| i.title)
+                .filter(|t| !t.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let written: Vec<pi::MuseIdea> =
+        pi::parse_ideas_with_sources(&reply, &existing, &ideas.turned_down, &chats)
+            .into_iter()
+            .filter(|idea| {
+                !dedup.is_blocked_for(
+                    nyx_core::surface_dedup::SURFACE_PULSE_IDEA,
+                    &idea.title,
+                    now_ms,
+                ) && !home_titles
+                    .iter()
+                    .any(|t| nyx_core::surface_dedup::matches_text(t, &idea.title))
+            })
+            .collect();
     crate::pulse::add_ideas(config_dir, &written, now_ms)
 }
 

@@ -160,7 +160,7 @@ impl TalkStyle {
                 "a longer task. Work through the checklist without narrating each step; the app shows a short progress note between phases. End with what changed and how it was checked, under {WRAP_UP_WORDS} words."
             ),
             Self::Findings => format!(
-                "a repair. Work through the checklist without narrating each step; the app shows a short progress note between phases. End by posting the findings card (report_findings): name each item checked, its root cause, and a one-tap fix for what is left. Then reply in two to four full sentences, under {AFTER_CARD_WORDS} words: what you found and what you would do next. The card carries the detail, so do not repeat it or only point to it."
+                "a repair. Run the checks, call report_findings with what you found, then write the final reply only; keep planning internal. End by posting the findings card: name each item checked, its root cause, and a one-tap fix for what is left. Then reply in two to four full sentences, under {AFTER_CARD_WORDS} words: what you found and what you would do next. The card carries the detail, so do not repeat it or only point to it."
             ),
             Self::Summary => format!(
                 "research. End with a summary under {SUMMARY_WORDS} words and the links you used. When the work checked named items, post the findings card (report_findings) with one-tap follow-ups."

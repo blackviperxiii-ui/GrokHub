@@ -8,6 +8,7 @@ export const ROUTE_WHY: Record<string, string> = {
   "adult:voice_local": "Voice stays on this computer for this chat.",
   "offline:local": "Ran on this computer because you are offline.",
   "local:no_keys": "Ran on this computer because no cloud sign-in is set up.",
+  "local:cloud_wanted_unsigned": "Ran on this computer because no cloud sign-in is set up.",
   "voice:local_only": "Voice replies are set to stay on this computer.",
   "code:local_only": "This project chat is set to local models only.",
   "local:coding_first": "Tried the local coding model first.",
@@ -63,7 +64,13 @@ export const ROUTE_WHY: Record<string, string> = {
   "openrouter:free_chain": "Used a free cloud model.",
   "stage3:cold": "Used the cloud because no local model was ready.",
   "stage3:fits": "Ran on this computer because the local model was ready and up to it.",
-  "stage4:two_strikes": "Moved to cloud after this computer's model missed twice in a row.",
+  "stage4:repeat_loop": "Moved to cloud after the local model got stuck in a repeated blocked tool loop.",
+  "stage4:tool_errors": "Moved to cloud after the local model hit repeated tool errors.",
+  "stage4:edit_misses": "Moved to cloud after the local model could not apply file edits cleanly.",
+  "stage4:check_failures": "Moved to cloud after the local model hit the same failing check repeatedly.",
+  "stage4:contended": "Moved to cloud because this computer is busy with a game or heavy workload.",
+  "stage4:no_capable_local": "Moved to cloud because no capable local coding model is installed.",
+  "stage4:two_strikes": "Moved to cloud after the local model hit repeated tool errors.",
   "cost:local_warm": "Ran locally — this computer could handle it.",
   "cost:free_local_cold": "Used a free cloud model — local model wasn't loaded.",
   "cost:free_local_limit": "Used a free cloud model — task exceeded the local limit.",
@@ -80,6 +87,38 @@ export const ROUTE_WHY: Record<string, string> = {
   "cost:strongest_free": "Used a free cloud model — the strongest model available right now.",
   "local:default": "Ran on this computer.",
   "cloud:default": "Ran on a cloud model.",
+  "auto:work_order_plan_execute":
+    "Planned once, then ran file edits and checks on this computer.",
+  "auto:work_order_rescue":
+    "Local edits failed twice; the planner revised the WorkOrder and tried again on this computer.",
+  "auto:plan_execute": "Planned once, then ran steps on this computer.",
+  "auto:plan_execute_escalate": "Local steps failed twice; escalated with the full error context.",
+  "sticky:switch:task_class": "Switched because this ask needs a different kind of model.",
+  "sticky:switch:failure": "Switched because the previous model failed or timed out.",
+  "sticky:switch:context": "Switched because this chat outgrew the previous model.",
+  "sticky:switch:hardware": "Switched because this computer is busy, gaming, or low on memory.",
+  "sticky:switch:user_pick": "Switched because you picked a model or retried on Frontier.",
+  "sticky:switch:unavailable": "Switched because the previous model is unavailable.",
+  "sticky:switch:leave_reasoner": "Switched back to the everyday chat model.",
+  "sticky:switch:task_start": "Picked a model for this conversation or task.",
+  "sticky:switch:vision":
+    "Switched because this ask has a picture the previous model can't read.",
+  "sticky:switch:complex":
+    "Switched because this ask needs a stronger model for multi-step work.",
+  "sticky:switch:coding":
+    "Switched to a coding model because this ask is a coding task.",
+  // SwapTrigger codes from the residency lock (card 2) → same route-why text.
+  "residency:swap:task_class": "Switched because this ask needs a different kind of model.",
+  "residency:swap:failure": "Switched because the previous model failed or timed out.",
+  "residency:swap:context": "Switched because this chat outgrew the previous model.",
+  "residency:swap:hardware": "Switched because this computer is busy, gaming, or low on memory.",
+  "residency:swap:user_pick": "Switched because you picked a model or retried on Frontier.",
+  "residency:swap:vision":
+    "Switched because this ask has a picture the previous model can't read.",
+  "residency:swap:complex":
+    "Switched because this ask needs a stronger model for multi-step work.",
+  "residency:swap:coding":
+    "Switched to a coding model because this ask is a coding task.",
 };
 
 export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.";
@@ -87,8 +126,11 @@ export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.
 export const ROUTE_REASON_CODES = Object.keys(ROUTE_WHY);
 
 export function routeWhy(code: string | undefined, why?: string | null): string {
-  if (code && ROUTE_WHY[code]) return ROUTE_WHY[code];
   const trimmed = why?.trim();
+  if ((code?.startsWith("stage4:") || code === "auto:gaming_online") && trimmed) {
+    return trimmed;
+  }
+  if (code && ROUTE_WHY[code]) return ROUTE_WHY[code];
   if (trimmed) return trimmed;
   return ROUTE_WHY_FALLBACK;
 }
@@ -98,8 +140,15 @@ export function savedLine(tokens: number | undefined): string | null {
   return tokens && tokens > 0 ? `Estimated ${tokens.toLocaleString("en-US")} frontier tokens saved` : null;
 }
 
+/** True only when a local turn wanted or tried cloud and had no cloud sign-in. */
+export function showCloudUnsignedNote(reason: string | undefined): boolean {
+  return reason === "local:cloud_wanted_unsigned";
+}
+
 export function pillLabel(place: string | undefined, model: string): string {
   const name = model.trim() || "model";
+  // Hybrid planner/executor turns already carry the quiet dual-lane label.
+  if (name.startsWith("Planned:")) return name;
   if (place === "cloud") return `Cloud · ${name}`;
   if (place === "free") return `Free · ${name}`;
   if (place === "local") return `Local · ${name}`;

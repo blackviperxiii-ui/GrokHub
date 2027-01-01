@@ -148,23 +148,52 @@ impl Part {
 
 /// Each line's part. `users` holds one entry per user line, in order
 /// ([`nyx_agent::user_lines`]); a user line past its end is an ask.
+///
+/// Compaction summary / ledger / rules can be model-only (absent from the
+/// transcript) while still listed in `user_lines`. Skip the extra Compaction
+/// entries so Ask / Note / ToolImage stay aligned with displayed user lines.
 fn parts(lines: &[Line], users: &[UserLine]) -> Vec<Part> {
-    let mut users = users.iter();
+    let artifact_lines = lines
+        .iter()
+        .filter(|line| {
+            line.role == Role::User && nyx_core::is_compaction_artifact_text(&line.text)
+        })
+        .count();
+    let compaction_users = users
+        .iter()
+        .filter(|u| matches!(u.kind, UserKind::Compaction))
+        .count();
+    let mut skip_extra = compaction_users.saturating_sub(artifact_lines);
+    let mut users = users.iter().peekable();
     lines
         .iter()
         .map(|line| match line.role {
-            Role::User => match users.next() {
-                Some(UserLine {
-                    kind: UserKind::ToolImage | UserKind::Note,
-                    at,
-                }) => Part::Aside(*at),
-                Some(UserLine {
-                    kind: UserKind::Compaction,
-                    at,
-                }) => Part::Made(*at),
-                Some(UserLine { at, .. }) => Part::Ask(*at),
-                None => Part::Ask(None),
-            },
+            Role::User => {
+                while skip_extra > 0
+                    && matches!(
+                        users.peek(),
+                        Some(UserLine {
+                            kind: UserKind::Compaction,
+                            ..
+                        })
+                    )
+                {
+                    users.next();
+                    skip_extra -= 1;
+                }
+                match users.next() {
+                    Some(UserLine {
+                        kind: UserKind::ToolImage | UserKind::Note,
+                        at,
+                    }) => Part::Aside(*at),
+                    Some(UserLine {
+                        kind: UserKind::Compaction,
+                        at,
+                    }) => Part::Made(*at),
+                    Some(UserLine { at, .. }) => Part::Ask(*at),
+                    None => Part::Ask(None),
+                }
+            }
             Role::Assistant => Part::Reply,
             Role::Tools | Role::Thought => Part::Tools,
         })

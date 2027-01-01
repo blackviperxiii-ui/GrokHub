@@ -1,10 +1,12 @@
 import {
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import {
   cancelDeleteAll,
@@ -34,6 +36,15 @@ import { Menu, MenuItem } from "./Menu";
 import { FluidGrid, PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useDismiss, useNote } from "./ui";
 import { REDACTED_LABEL } from "./features/trace-tree/trace";
+import {
+  VirtualList,
+  flattenGroups,
+  itemCount,
+  shouldVirtualize,
+  usePageShellScroll,
+  type FlatRow,
+  type VirtualListGroup,
+} from "./features/virtual-list";
 import { groupOf, whenLabel, type Group } from "./when";
 
 /** A search waits this long after the last key, like the cabin's History. */
@@ -225,6 +236,8 @@ export function History({
   const queryRef = useRef(query);
   const busyRef = useRef(false);
   const armedRef = useRef(false);
+  const listAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent, scrollMargin } = usePageShellScroll(listAnchor);
 
   useEffect(() => {
     queryRef.current = query;
@@ -402,65 +415,68 @@ export function History({
     }
   }
 
+  const chatBody = (row: ChatRow): ReactNode =>
+    renaming?.id === row.id ? (
+      <form className="card-buttons" onSubmit={saveName}>
+        <input
+          aria-label="Chat name"
+          value={renaming.title}
+          autoFocus
+          onKeyDown={renameKey}
+          onChange={(e) => setRenaming({ id: row.id, title: e.target.value })}
+        />
+        <button type="submit" disabled={!renaming.title.trim()}>
+          Save
+        </button>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => setRenaming(null)}
+        >
+          Cancel
+        </button>
+      </form>
+    ) : (
+      <div className="chat-row-head">
+        <button
+          type="button"
+          className="chat-open"
+          title={`Open ${row.title}`}
+          onClick={() => onOpen(row.id)}
+        >
+          <span className="card-title">
+            {row.title}
+            {row.project && (
+              <span className="badge history-project" title={`Project: ${row.project}`}>
+                {row.project}
+              </span>
+            )}
+          </span>
+          {(() => {
+            const status = [
+              row.pinned ? "Pinned" : "",
+              row.updated > 0 ? whenLabel(row.updated) : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return status ? <span className="card-status">{status}</span> : null;
+          })()}
+        </button>
+        <ChatMenu
+          title={row.title}
+          pinned={!!row.pinned}
+          main={!!row.main}
+          onPin={() => void act(async () => void (await pinChat(row.id)))}
+          onRename={() => setRenaming({ id: row.id, title: row.title })}
+          onExport={() => void saveCopy(row.id)}
+          onDelete={() => remove(row.id, row.title)}
+        />
+      </div>
+    );
+
   const renderRow = (row: ChatRow) => (
     <li key={row.id} className="card chat-row" aria-label={row.title}>
-      {renaming?.id === row.id ? (
-        <form className="card-buttons" onSubmit={saveName}>
-          <input
-            aria-label="Chat name"
-            value={renaming.title}
-            autoFocus
-            onKeyDown={renameKey}
-            onChange={(e) => setRenaming({ id: row.id, title: e.target.value })}
-          />
-          <button type="submit" disabled={!renaming.title.trim()}>
-            Save
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => setRenaming(null)}
-          >
-            Cancel
-          </button>
-        </form>
-      ) : (
-        <div className="chat-row-head">
-          <button
-            type="button"
-            className="chat-open"
-            title={`Open ${row.title}`}
-            onClick={() => onOpen(row.id)}
-          >
-            <span className="card-title">
-              {row.title}
-              {row.project && (
-                <span className="badge history-project" title={`Project: ${row.project}`}>
-                  {row.project}
-                </span>
-              )}
-            </span>
-            {(() => {
-              const status = [
-                row.pinned ? "Pinned" : "",
-                row.updated > 0 ? whenLabel(row.updated) : "",
-              ]
-                .filter(Boolean)
-                .join(" · ");
-              return status ? <span className="card-status">{status}</span> : null;
-            })()}
-          </button>
-          <ChatMenu
-            title={row.title}
-            pinned={!!row.pinned}
-            main={!!row.main}
-            onPin={() => void act(async () => void (await pinChat(row.id)))}
-            onRename={() => setRenaming({ id: row.id, title: row.title })}
-            onExport={() => void saveCopy(row.id)}
-            onDelete={() => remove(row.id, row.title)}
-          />
-        </div>
-      )}
+      {chatBody(row)}
     </li>
   );
 
@@ -469,6 +485,30 @@ export function History({
   const pinned = live.filter((r) => r.pinned);
   const rest = live.filter((r) => !r.pinned);
   const searching = query.trim() !== "";
+  const historyGroups = useMemo((): VirtualListGroup<ChatRow>[] => {
+    const groups: VirtualListGroup<ChatRow>[] = [];
+    if (pinned.length > 0) groups.push({ key: "pinned", label: "Pinned", items: pinned });
+    for (const [group, list] of grouped(rest)) {
+      groups.push({ key: group, label: group, items: list });
+    }
+    return groups;
+  }, [pinned, rest]);
+  const flatRows = useMemo(
+    () => flattenGroups(historyGroups, (row) => row.id),
+    [historyGroups],
+  );
+  const virtualizeMain = shouldVirtualize(itemCount(flatRows));
+
+  const renderFlatRow = (row: FlatRow<ChatRow>) => {
+    if (row.type === "header") {
+      return <h3 className="history-virtual-heading">{row.label}</h3>;
+    }
+    return (
+      <div className="card chat-row" aria-label={row.item.title}>
+        {chatBody(row.item)}
+      </div>
+    );
+  };
   const nothing =
     rows !== null &&
     live.length === 0 &&
@@ -556,18 +596,37 @@ export function History({
           )}
         </div>
       )}
-      {pinned.length > 0 && (
-        <section className="history-group" aria-label="Pinned">
-          <h3>Pinned</h3>
-          <FluidGrid as="ul" className="rows" minItemWidth="340px">{pinned.map(renderRow)}</FluidGrid>
-        </section>
+      {virtualizeMain ? (
+        <div ref={listAnchor} className="history-virtual">
+          <VirtualList
+            rows={flatRows}
+            getScrollElement={() => scrollParent}
+            scrollMargin={scrollMargin}
+            estimateSize={(_i, row) => (row?.type === "header" ? 40 : 72)}
+            renderRow={(row) => renderFlatRow(row)}
+            className="history-virtual-list"
+          />
+        </div>
+      ) : (
+        <>
+          {pinned.length > 0 && (
+            <section className="history-group" aria-label="Pinned">
+              <h3>Pinned</h3>
+              <FluidGrid as="ul" className="rows" minItemWidth="340px">
+                {pinned.map(renderRow)}
+              </FluidGrid>
+            </section>
+          )}
+          {grouped(rest).map(([group, list]) => (
+            <section key={group} className="history-group" aria-label={group}>
+              <h3>{group}</h3>
+              <FluidGrid as="ul" className="rows" minItemWidth="340px">
+                {list.map(renderRow)}
+              </FluidGrid>
+            </section>
+          ))}
+        </>
       )}
-      {grouped(rest).map(([group, list]) => (
-        <section key={group} className="history-group" aria-label={group}>
-          <h3>{group}</h3>
-          <FluidGrid as="ul" className="rows" minItemWidth="340px">{list.map(renderRow)}</FluidGrid>
-        </section>
-      ))}
       {steps.length > 0 && (
         <section className="history-group" aria-label="Tool steps">
           <h3>Tool steps</h3>

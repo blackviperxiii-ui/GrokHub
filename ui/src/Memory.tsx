@@ -14,6 +14,8 @@ import {
   forgetMemoryRow,
   getMemory,
   getMemoryFiles,
+  onMemoryDocsChanged,
+  onSyncApplied,
   pauseMemoryRow,
   pinMemoryRow,
   reflectMemory,
@@ -38,13 +40,22 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import "./features/memory/Memory.css";
 import { setDirtySource } from "./features/unsaved/editorDirty";
+import { SyncConflictBadge } from "./features/sync/SyncConflictBadge";
+import { findConflictForItem, useSyncConflicts } from "./features/sync/useSyncConflicts";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { Locations } from "./features/personal-locations/Locations";
 import { MemoryMap } from "./MemoryMap";
-import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
+import { NO_NOTICES, pushToastOnly, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
 import { Toggle } from "./Toggle";
+import {
+  VirtualList,
+  flattenGroups,
+  shouldVirtualize,
+  usePageShellScroll,
+  type VirtualListGroup,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { inShell } from "./transport";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
@@ -176,7 +187,7 @@ const SCOPES: Scope[] = ["workspace", "global"];
 
 /** One editor: the text it started from (sent as the save's base) and the edit. */
 type File = { base: string; draft: string };
-type SaveConflict = { diskText: string | null };
+type SaveConflict = { diskText: string | null; fromSync?: boolean };
 
 const EMPTY_TAB_FILES: Record<MemoryTab, File> = {
   "SOUL.md": { base: "", draft: "" },
@@ -276,6 +287,7 @@ export function Memory({
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
+  const { conflicts: syncConflicts, resolve: resolveSyncConflict } = useSyncConflicts();
   const [files, setFiles] = useState<Record<Scope, File>>({
     workspace: { base: "", draft: "" },
     global: { base: "", draft: "" },
@@ -305,6 +317,9 @@ export function Memory({
   const [lineGlobal, setLineGlobal] = useState(false);
   const [query, setQuery] = useState("");
   const searchEpoch = useRef(0);
+  const memoryListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: memoryScrollParent, scrollMargin: memoryScrollMargin } =
+    usePageShellScroll(memoryListAnchor);
   const [hits, setHits] = useState<MemoryHit[] | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [editId, setEditId] = useState<string | null>(null);
@@ -421,10 +436,60 @@ export function Memory({
       });
     }
     const unsubscribe = subscribePersonalChanges(refreshNotes);
+    let stopDocs: (() => void) | undefined;
+    const unlistenDocs = onMemoryDocsChanged(() => {
+      if (!live) return;
+      void getMemoryFiles().then(
+        (next) => {
+          if (!live) return;
+          setFilesFailed(false);
+          setMemFiles(next);
+          const current = tabFilesRef.current;
+          setTabFiles((now) => mergeTabFiles(now, next, []));
+          const syncedTabs: MemoryTab[] = ["SOUL.md", "USER.md"];
+          const nextConflicts: Partial<Record<MemoryTab, SaveConflict>> = {};
+          let hasConflict = false;
+          for (const name of syncedTabs) {
+            const entry = current[name];
+            const incoming = tabBody(next, name);
+            if (entry.draft !== entry.base && incoming !== entry.base) {
+              nextConflicts[name] = { diskText: incoming, fromSync: true };
+              hasConflict = true;
+            }
+          }
+          if (hasConflict) {
+            setTabConflicts((now) => ({ ...now, ...nextConflicts }));
+          }
+        },
+        () => {
+          /* Ignore transient background refresh errors. */
+        },
+      );
+    });
+    if (unlistenDocs && typeof unlistenDocs.then === "function") {
+      void unlistenDocs.then(
+        (fn) => {
+          if (!live) fn();
+          else stopDocs = fn;
+        },
+        () => {},
+      );
+    }
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (applied.memory) refreshNotes();
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
     refreshNotes();
     return () => {
       live = false;
+      dropped = true;
       unsubscribe();
+      stopDocs?.();
+      stopSync?.();
     };
   }, [fail, loadTry]);
 
@@ -757,14 +822,10 @@ export function Memory({
         onForget(id, text);
       } else {
         setLocalNotices((now) =>
-          pushNotice(
-            now,
-            "info",
-            `Forgot "${text}"`,
-            Date.now(),
-            { kind: "undoForget", label: "Undo", id },
-            "Personal",
-          ),
+          pushToastOnly(now, "info", `Forgot "${text}"`, Date.now(), {
+            action: { kind: "undoForget", label: "Undo", id },
+            from: "Personal",
+          }),
         );
       }
     } catch (err) {
@@ -879,9 +940,25 @@ export function Memory({
     );
   }
 
-  const conflictBanner = (label: string, onKeep: () => void, onLoad: () => void) => (
-    <div className="confirm" role="group" aria-label={`Save failed for ${label}`}>
-      <p className="note">Could not save {label}. Keep your edits or load the copy on disk.</p>
+  const conflictBanner = (
+    label: string,
+    onKeep: () => void,
+    onLoad: () => void,
+    conflict?: SaveConflict,
+  ) => (
+    <div
+      className="confirm"
+      role="group"
+      aria-label={conflict?.fromSync ? `Remote update for ${label}` : `Save failed for ${label}`}
+    >
+      <p className="note">
+        {conflict?.fromSync
+          ? `${label} changed on another device. Keep your edits or load the remote copy.`
+          : `Could not save ${label}. Keep your edits or load the copy on disk.`}
+      </p>
+      {conflict?.fromSync && conflict.diskText !== null && (
+        <pre className="card-detail">{conflict.diskText}</pre>
+      )}
       <div className="card-buttons">
         <button type="button" onClick={onKeep}>
           Keep mine
@@ -943,9 +1020,29 @@ export function Memory({
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
+  const sameNormalizedText = (a?: string | null, b?: string | null): boolean => {
+    const norm = (value?: string | null) =>
+      (value ?? "")
+        .trim()
+        .replace(/\s+/g, " ")
+        .replace(/[.!;]+$/g, "")
+        .toLowerCase();
+    const na = norm(a);
+    const nb = norm(b);
+    return Boolean(na && nb && na === nb);
+  };
   const row = (line: MemoryRow) => {
-    const whySaved = line.whySaved?.trim() ?? "";
-    const learned = line.learned?.trim() ?? "";
+    const catLabel = categoryName(line.category);
+    const showGroupBadge = Boolean(line.group?.trim()) && !sameNormalizedText(line.group, catLabel);
+    const rawWhySaved = line.whySaved?.trim() ?? "";
+    const rawLearned = line.learned?.trim() ?? "";
+    const learned = rawLearned && !sameNormalizedText(rawLearned, line.text) ? rawLearned : "";
+    const whySaved =
+      rawWhySaved &&
+      !sameNormalizedText(rawWhySaved, line.text) &&
+      !sameNormalizedText(rawWhySaved, learned)
+        ? rawWhySaved
+        : "";
     const continueLearning = line.continueLearning?.trim() ?? "";
     const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
     const stateLabel = line.paused
@@ -972,8 +1069,20 @@ export function Memory({
       >
         <div className="memory-card-head">
           <div className="memory-card-badges">
-            <span className="memory-badge memory-badge-category">{categoryName(line.category)}</span>
-            <span className="memory-badge">{line.group}</span>
+            <span className="memory-badge memory-badge-category">{catLabel}</span>
+            {showGroupBadge && <span className="memory-badge">{line.group}</span>}
+            {line.privateSensitive && (
+              <span
+                className="memory-badge memory-badge-private"
+                title="Private memory — kept off Home, Pulse, and dashboards"
+              >
+                Private
+              </span>
+            )}
+            <SyncConflictBadge
+              conflict={findConflictForItem(syncConflicts, "amr_node", line.id)}
+              onResolve={resolveSyncConflict}
+            />
           </div>
           <span className={stateClass}>{stateLabel}</span>
         </div>
@@ -1345,14 +1454,38 @@ export function Memory({
                     )}
                   </div>
                 )}
-                {groupRows(shown).map(([group, list]) => (
-                  <div key={group} className="memory-group">
-                    <h3>{group}</h3>
-                    <ul className="rows" aria-label={group}>
-                      {list.map(row)}
-                    </ul>
+                {shouldVirtualize(shown.length) ? (
+                  <div ref={memoryListAnchor} className="memory-virtual">
+                    <VirtualList
+                      rows={flattenGroups(
+                        groupRows(shown).map(
+                          ([group, list]): VirtualListGroup<MemoryRow> => ({
+                            key: group,
+                            label: group,
+                            items: list,
+                          }),
+                        ),
+                        (line) => line.id,
+                      )}
+                      getScrollElement={() => memoryScrollParent}
+                      scrollMargin={memoryScrollMargin}
+                      estimateSize={(_index, flat) => (flat?.type === "header" ? 40 : 120)}
+                      renderRow={(flat) =>
+                        flat.type === "header" ? <h3>{flat.label}</h3> : row(flat.item)
+                      }
+                      className="memory-virtual-list"
+                    />
                   </div>
-                ))}
+                ) : (
+                  groupRows(shown).map(([group, list]) => (
+                    <div key={group} className="memory-group">
+                      <h3>{group}</h3>
+                      <ul className="rows" aria-label={group}>
+                        {list.map(row)}
+                      </ul>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}
@@ -1522,6 +1655,10 @@ export function Memory({
         )}
         {memFiles ? (
           <div className="memory-file">
+            <SyncConflictBadge
+              conflict={findConflictForItem(syncConflicts, "memory_doc", tab)}
+              onResolve={resolveSyncConflict}
+            />
             <label>
               {tab}
               <textarea
@@ -1540,9 +1677,13 @@ export function Memory({
                 tab,
                 () => keepTabDraft(tab),
                 () => void loadTabFile(tab),
+                tabConflict,
               )}
             <div className="memory-file-foot">
               <code>{tabPath(memFiles, tab)}</code>
+              {(tab === "SOUL.md" || tab === "USER.md") && (
+                <span className="note">Synced across devices</span>
+              )}
               {tab === "MEMORY.md" && (
                 <button type="button" className="quiet" disabled={busy} onClick={() => void runTidyLedger()}>
                   Move Pulse history out of notes

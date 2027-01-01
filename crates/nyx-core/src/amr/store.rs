@@ -175,8 +175,8 @@ pub struct ForgetReport {
 }
 
 /// Every live node plus how many sealed ones stayed shut.
-pub(super) struct Loaded {
-    pub(super) nodes: Vec<Node>,
+pub(crate) struct Loaded {
+    pub(crate) nodes: Vec<Node>,
     pub(super) locked: usize,
     pub(super) why: Option<String>,
 }
@@ -231,6 +231,26 @@ impl AmrStore {
         self
     }
 
+    /// Seal `plain` with the store's sealer when configured (returns `(ciphertext, true)`),
+    /// otherwise returns `(plain, false)` for test stores without a sealer.
+    pub fn seal_optional(&self, aad: &str, plain: &str) -> Result<(String, bool), AmrError> {
+        match &self.sealer {
+            Some(sealer) => Ok((sealer.seal(aad, plain).map_err(AmrError::Paused)?, true)),
+            None => Ok((plain.to_string(), false)),
+        }
+    }
+
+    /// Open a value produced by [`Self::seal_optional`].
+    pub fn open_optional(&self, aad: &str, stored: &str, sealed: bool) -> Result<String, AmrError> {
+        if !sealed {
+            return Ok(stored.to_string());
+        }
+        let Some(sealer) = &self.sealer else {
+            return Err(AmrError::Paused("private memory sealer unavailable".into()));
+        };
+        sealer.open(aad, stored).map_err(AmrError::Paused)
+    }
+
     /// The store's directory, `{config}/amr`.
     pub fn root(&self) -> &Path {
         &self.root
@@ -248,6 +268,11 @@ impl AmrStore {
     /// Whether notes, edits and edges may be written. On by default.
     pub fn memory_writes(&self) -> bool {
         self.writes
+    }
+
+    /// True while a locked sealed node is waiting to export after unlock.
+    pub fn has_sealed_deferred(&self) -> bool {
+        !read_sealed_deferred(&self.root).is_empty()
     }
 
     /// The memory off switch. Later [`Self::remember`] and [`Self::link`]
@@ -491,7 +516,10 @@ impl AmrStore {
             fs::write(&marker, format!("forgotten: {stamp}\n{extra}")).map_err(io_err)?;
         }
         self.drop_wiki_pages(&|named| named == id.as_str())?;
-        self.unindex(id.as_str())
+        let _ = crate::amr::edge_orset::tombstone_incident(&self.root, id.as_str());
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// True when the node is stored sealed (`nodes/<id>.sealed`).
@@ -561,7 +589,9 @@ impl AmrStore {
                 quoted.as_deref() == Some(line)
             })?;
             self.drop_wiki_pages(&|named| named == id.as_str())?;
-            return self.unindex(id.as_str());
+            self.unindex(id.as_str())?;
+            crate::sync_signal::local_write();
+            return Ok(());
         }
         match fs::remove_file(&marker) {
             Ok(()) => {}
@@ -580,6 +610,7 @@ impl AmrStore {
                 }
             }
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -599,7 +630,9 @@ impl AmrStore {
                 Err(err) => return Err(io_err(err)),
             }
         }
-        self.unindex(id.as_str())
+        self.unindex(id.as_str())?;
+        crate::sync_signal::local_write();
+        Ok(())
     }
 
     /// A node recall leaves out though it is live: proposed, paused, or from
@@ -634,7 +667,10 @@ impl AmrStore {
         let id = NodeId::parse(id)?;
         let marker = self.node_path(&id)?.with_extension(TOMBSTONE_EXT);
         match fs::remove_file(&marker) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                crate::sync_signal::local_write();
+                Ok(())
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(err)),
         }
@@ -715,7 +751,7 @@ impl AmrStore {
 
     /// Every node that is not tombstoned, sorted by file name. Sealed nodes
     /// that can't be opened are counted in `locked`. A bad file is skipped.
-    pub(super) fn load_live(&self) -> Loaded {
+    pub(crate) fn load_live(&self) -> Loaded {
         self.load_nodes(false)
     }
 
@@ -865,7 +901,8 @@ impl AmrStore {
     }
 
     /// Rebuild `index.sqlite` from the plain recallable nodes. Sealed text
-    /// never goes in it. Refuses scratch.
+    /// never goes in it. Refuses scratch. Routes confirmed runtime corruption
+    /// (`SQLITE_CORRUPT` / `SQLITE_NOTADB`) through quarantine + rebuild.
     pub fn rebuild_index(&self) -> Result<AmrIndex, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
@@ -876,9 +913,37 @@ impl AmrStore {
             .into_iter()
             .filter(|n| !n.sensitivity.sealed())
             .collect();
-        let index = AmrIndex::open(&self.index_path())?;
-        index.replace_all(&plain)?;
-        Ok(index)
+        let db_path = self.index_path();
+        let build_once = || -> rusqlite::Result<AmrIndex> {
+            let index = AmrIndex::open_checked(&db_path)?;
+            index.replace_all_checked(&plain)?;
+            Ok(index)
+        };
+        match build_once() {
+            Ok(index) => Ok(index),
+            Err(err) if crate::sqlite_wal::is_corruption_error(&err) => {
+                let config_dir = self.root.parent().unwrap_or(&self.root);
+                let summary = format!("runtime index error: {err}");
+                let rebuilt = std::cell::RefCell::new(None);
+                crate::sqlite_wal::recover_corrupt_sqlite_runtime(
+                    config_dir,
+                    &db_path,
+                    "amr/index.sqlite",
+                    crate::now_ms(),
+                    &summary,
+                    || {
+                        let idx = build_once().map_err(|e| e.to_string())?;
+                        *rebuilt.borrow_mut() = Some(idx);
+                        Ok(())
+                    },
+                )
+                .map_err(AmrError::Io)?;
+                rebuilt
+                    .into_inner()
+                    .ok_or_else(|| AmrError::Io("index rebuild produced no handle".into()))
+            }
+            Err(err) => Err(AmrError::Io(format!("index: {err}"))),
+        }
     }
 
     /// Replace `index.sqlite`, when there is one, with a new file built from
@@ -1087,6 +1152,7 @@ impl AmrStore {
         if !draft.sensitivity.sealed() && self.index_path().is_file() && !is_proposed(&node) {
             AmrIndex::open(&self.index_path())?.add(&node)?;
         }
+        crate::sync_signal::local_write();
         Ok(id)
     }
 
@@ -1143,6 +1209,7 @@ impl AmrStore {
         {
             AmrIndex::open(&self.index_path())?.add(node)?;
         }
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1185,24 +1252,29 @@ impl AmrStore {
 
     /// Incorporate new evidence only into an eligible inferred card. A
     /// repeated inference cannot reopen a correction or write the metadata
-    /// of a private observation into a less restricted existing card.
+    /// of a private observation into a less restricted existing card. Says
+    /// whether the card took it in.
     pub(super) fn touch_context(
         &self,
         id: &str,
         meta: &ContextMeta,
         sensitivity: Sensitivity,
         now_ms: u64,
-    ) -> Result<u32, AmrError> {
+    ) -> Result<bool, AmrError> {
         self.with_root_lock(|| {
             let mut node = self
                 .live_node(id)
                 .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
             if node.source == "user"
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "edited" | "pinned"))
                 || self.is_paused(id)
                 || self.superseded_ids().contains(id)
                 || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)
             {
-                return Ok(node.profile.evidence());
+                return Ok(false);
             }
             node.add_evidence(1);
             let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
@@ -1225,7 +1297,7 @@ impl AmrStore {
                 }
             }
             self.rewrite_locked(&node)?;
-            Ok(node.profile.evidence)
+            Ok(true)
         })
     }
 
@@ -1270,6 +1342,15 @@ impl AmrStore {
             .open(dir.join("edges.jsonl"))
             .map_err(io_err)?;
         writeln!(file, "{line}").map_err(io_err)?;
+        let tag = format!("{}:{}", crate::now_ms(), &sha256_hex(line.as_bytes())[..12]);
+        let _ = crate::amr::edge_orset::add_local(
+            &self.root,
+            edge.from.as_str(),
+            edge.rel.as_str(),
+            edge.to.as_str(),
+            &tag,
+        );
+        crate::sync_signal::local_write();
         Ok(())
     }
 
@@ -1363,7 +1444,41 @@ impl AmrStore {
 
     /// Current local incremental sync cursor (`0` when no sync metadata exists yet).
     pub fn sync_cursor(&self) -> u64 {
-        read_sync_meta(&self.root).map(|m| m.cursor).unwrap_or(0)
+        read_or_recover_sync_meta(&self.root, crate::now_ms())
+            .map(|(m, _, _)| m.cursor)
+            .unwrap_or(0)
+    }
+
+    /// Persistent random UUID `logId` for this AMR sync log.
+    /// Creates and persists one on first read/migration if missing.
+    pub fn sync_log_id(&self) -> Result<String, AmrError> {
+        self.sync_cursor_and_log_id().map(|(_, id)| id)
+    }
+
+    /// Current `(cursor, logId)` for this AMR sync log, migrating or recovering
+    /// `sync-meta.json` under the root lock if needed.
+    pub fn sync_cursor_and_log_id(&self) -> Result<(u64, String), AmrError> {
+        self.with_root_lock(|| {
+            let (meta, migrated, recovered) =
+                read_or_recover_sync_meta(&self.root, crate::now_ms())?;
+            if (migrated || recovered) && !self.scratch {
+                write_sync_meta(&self.root, &meta)?;
+            }
+            Ok((meta.cursor, meta.log_id))
+        })
+    }
+
+    /// Rotate this AMR sync log's `logId` to a fresh UUID v4 (e.g. after a
+    /// local backup restore), forcing peers to take an explicit snapshot reset.
+    pub fn rotate_sync_log_id(&self) -> Result<String, AmrError> {
+        self.with_root_lock(|| {
+            let (mut meta, _, _) = read_or_recover_sync_meta(&self.root, crate::now_ms())?;
+            meta.log_id = crate::sync_recovery::new_uuid_v4();
+            if !self.scratch {
+                write_sync_meta(&self.root, &meta)?;
+            }
+            Ok(meta.log_id)
+        })
     }
 
     /// Sorted pre-merge backup folder names in `sync-backups/`.
@@ -1397,6 +1512,14 @@ impl AmrStore {
             }
         }
         Ok(())
+    }
+
+    fn sync_config_dir(&self) -> &Path {
+        if self.root.file_name().and_then(|n| n.to_str()) == Some("amr") {
+            self.root.parent().unwrap_or(&self.root)
+        } else {
+            &self.root
+        }
     }
 
     /// Restore AMR `nodes/` and `edges/edges.jsonl` from a `sync-backups/<backup_name>`
@@ -1499,9 +1622,27 @@ impl AmrStore {
         now_ms: u64,
         max_bytes: usize,
     ) -> Result<(AmrDelta, bool), AmrError> {
+        self.export_delta_page_for(since_cursor, source_device_id, now_ms, max_bytes, None)
+    }
+
+    /// Page export that skips AMR nodes this device received from `for_peer`.
+    pub fn export_delta_page_for(
+        &self,
+        since_cursor: u64,
+        source_device_id: &str,
+        now_ms: u64,
+        max_bytes: usize,
+        for_peer: Option<&str>,
+    ) -> Result<(AmrDelta, bool), AmrError> {
         self.with_root_lock(|| {
             let meta = self.refresh_sync_meta_locked(now_ms, &BTreeMap::new(), &[])?;
-            self.export_delta_page_with_meta(since_cursor, source_device_id, meta, max_bytes)
+            self.export_delta_page_with_meta(
+                since_cursor,
+                source_device_id,
+                meta,
+                max_bytes,
+                for_peer,
+            )
         })
     }
 
@@ -1511,7 +1652,7 @@ impl AmrStore {
         source_device_id: &str,
         meta: SyncMeta,
     ) -> Result<AmrDelta, AmrError> {
-        self.export_delta_page_with_meta(since_cursor, source_device_id, meta, usize::MAX)
+        self.export_delta_page_with_meta(since_cursor, source_device_id, meta, usize::MAX, None)
             .map(|(delta, _)| delta)
     }
 
@@ -1521,6 +1662,7 @@ impl AmrStore {
         source_device_id: &str,
         meta: SyncMeta,
         max_bytes: usize,
+        for_peer: Option<&str>,
     ) -> Result<(AmrDelta, bool), AmrError> {
         enum Change<'a> {
             Node(&'a str, &'a SyncNodeMeta),
@@ -1545,6 +1687,7 @@ impl AmrStore {
         let mut used = 0usize;
         let mut last_rev = since_cursor;
         let mut more = false;
+        let mut sealed_floor: Option<u64> = None;
         for (rev, change) in changes {
             let taken = !nodes.is_empty() || !edges.is_empty();
             match change {
@@ -1555,6 +1698,14 @@ impl AmrStore {
                     };
                     let local = self.read_local_sync_state(&id);
                     if local.sealed_locked {
+                        // Keep the public cursor behind this sealed node so it
+                        // is re-exported after unlock. Later public nodes still
+                        // travel on this page.
+                        mark_sealed_deferred(&self.root, id_str);
+                        sealed_floor = Some(sealed_floor.map_or(rev, |f| f.min(rev)));
+                        continue;
+                    }
+                    if for_peer.is_some_and(|p| node_meta.held_by.contains(p)) {
                         last_rev = rev;
                         continue;
                     }
@@ -1574,6 +1725,9 @@ impl AmrStore {
                         paused_at_ms: node_meta.paused_at_ms,
                         tombstone: local.tombstone,
                         rev: node_meta.rev,
+                        hlc: Some(nyx_proto::hub_sync::SyncHlc::from_ms(node_meta.updated_ms)),
+                        vv: node_meta.vv.clone(),
+                        resolution_for: node_meta.resolution_for.clone(),
                     };
                     let len = json_len(&node);
                     if taken && used.saturating_add(len) > max_bytes {
@@ -1597,6 +1751,13 @@ impl AmrStore {
             }
             last_rev = rev;
         }
+        if let Some(floor) = sealed_floor {
+            let cap = floor.saturating_sub(1).max(since_cursor);
+            last_rev = last_rev.min(cap);
+            if last_rev == since_cursor {
+                more = false;
+            }
+        }
         nodes.sort_by(|a, b| a.rev.cmp(&b.rev).then_with(|| a.id.cmp(&b.id)));
         edges.sort_by(|a, b| {
             a.from
@@ -1605,18 +1766,54 @@ impl AmrStore {
                 .then_with(|| a.to.cmp(&b.to))
         });
 
+        if let Ok(local_edges) = self.edges() {
+            let triples: Vec<(String, String, String)> = local_edges
+                .iter()
+                .map(|e| (e.from.clone(), e.rel.as_str().to_string(), e.to.clone()))
+                .collect();
+            let _ = crate::amr::edge_orset::ensure_legacy(&self.root, &triples);
+        }
+        let (or_edges, edge_tombstones) = crate::amr::edge_orset::export_edges(&self.root);
+        let edges = if or_edges.is_empty() {
+            edges
+        } else {
+            or_edges
+                .into_iter()
+                .filter(|e| {
+                    let key = format!("{}|{}|{}", e.from, e.rel, e.to);
+                    meta.edges.get(&key).copied().unwrap_or(u64::MAX) > since_cursor
+                })
+                .collect()
+        };
+        let edge_tombstones: Vec<_> = edge_tombstones
+            .into_iter()
+            .filter(|t| {
+                let key = format!("tomb|{}|{}|{}|{}", t.from, t.rel, t.to, t.tag);
+                meta.edge_tombs.get(&key).copied().unwrap_or(u64::MAX) > since_cursor
+            })
+            .collect();
+
         Ok((
             AmrDelta {
                 version: AMR_DELTA_VERSION,
                 source_device_id: source_device_id.trim().to_string(),
                 since_cursor,
-                next_cursor: if more { last_rev } else { meta.cursor },
+                next_cursor: if more || sealed_floor.is_some() {
+                    last_rev
+                } else {
+                    meta.cursor
+                },
+                amr_log_id: Some(meta.log_id),
+                items_log_id: None,
+                snapshot: false,
                 nodes,
                 edges,
                 skills: Vec::new(),
                 prefs: Vec::new(),
                 chats: Vec::new(),
                 attachments: Vec::new(),
+                edge_tombstones,
+                ..AmrDelta::default()
             },
             more,
         ))
@@ -1725,10 +1922,14 @@ impl AmrStore {
             return Ok(AmrMergeSummary::default());
         }
 
-        let current_meta = read_sync_meta(&self.root)?;
+        let (current_meta, _, _) = read_or_recover_sync_meta(&self.root, now_ms)?;
         let mut plan = MergePlan::default();
         let mut paused_overrides: BTreeMap<String, u64> = BTreeMap::new();
         let mut bump_tombstone_revs: Vec<String> = Vec::new();
+        let mut merged_vvs: BTreeMap<
+            String,
+            (Option<nyx_proto::hub_sync::VersionVector>, Option<String>),
+        > = BTreeMap::new();
         let mut seen_node_ids: BTreeMap<String, AmrSyncNode> = BTreeMap::new();
 
         for remote in &delta.nodes {
@@ -1803,12 +2004,185 @@ impl AmrStore {
 
             let (merged, is_new, changed) = match &local.node {
                 Some(l_node) => {
-                    let merged = merge_live_nodes(l_node, &r_node, remote.updated_ms);
-                    let content_differs = merged.to_markdown() != l_node.to_markdown()
-                        || merged.sensitivity.sealed() != local.has_sealed;
-                    (merged, false, content_differs)
+                    let local_md = l_node.to_markdown();
+                    let remote_md = r_node.to_markdown();
+                    let local_meta = current_meta.nodes.get(id_str);
+                    let local_vv = local_meta.and_then(|m| m.vv.clone());
+                    let remote_vv = remote.vv.clone();
+                    let mut out_vv = local_vv.clone();
+                    if let Some(rvv) = &remote_vv {
+                        let slot =
+                            out_vv.get_or_insert_with(nyx_proto::hub_sync::VersionVector::default);
+                        slot.merge(rvv);
+                    }
+                    let out_res = remote
+                        .resolution_for
+                        .clone()
+                        .or_else(|| local_meta.and_then(|m| m.resolution_for.clone()));
+                    if let Some(res_cid) = &remote.resolution_for {
+                        let cfg = self.sync_config_dir();
+                        let _ = crate::sync_conflicts::mark_conflict_resolved_remote(
+                            cfg,
+                            res_cid,
+                            remote.hlc.clone(),
+                            out_vv.clone(),
+                        );
+                    }
+                    if let (Some(lvv), Some(rvv)) = (&local_vv, &remote_vv) {
+                        match lvv.compare(rvv) {
+                            nyx_proto::hub_sync::CausalOrder::Before => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                let mut out = r_node;
+                                out.created = earlier_timestamp(&l_node.created, &out.created);
+                                out.sensitivity =
+                                    max_sensitivity(l_node.sensitivity, out.sensitivity);
+                                let content_differs = out.to_markdown() != local_md
+                                    || out.sensitivity.sealed() != local.has_sealed;
+                                (out, false, content_differs)
+                            }
+                            nyx_proto::hub_sync::CausalOrder::After => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                let mut out = l_node.clone();
+                                out.created = earlier_timestamp(&l_node.created, &r_node.created);
+                                out.sensitivity =
+                                    max_sensitivity(l_node.sensitivity, r_node.sensitivity);
+                                let content_differs = out.to_markdown() != local_md
+                                    || out.sensitivity.sealed() != local.has_sealed;
+                                (out, false, content_differs)
+                            }
+                            nyx_proto::hub_sync::CausalOrder::Equal => {
+                                merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                if local_md == remote_md && l_node.sensitivity == r_node.sensitivity
+                                {
+                                    (l_node.clone(), false, false)
+                                } else {
+                                    let merged =
+                                        merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                                    let content_differs = merged.to_markdown() != local_md
+                                        || merged.sensitivity.sealed() != local.has_sealed;
+                                    (merged, false, content_differs)
+                                }
+                            }
+                            nyx_proto::hub_sync::CausalOrder::Concurrent => {
+                                let local_hash = crate::sync_conflicts::body_hash(&local_md);
+                                let remote_hash = crate::sync_conflicts::body_hash(&remote_md);
+                                let l_ms = parse_node_updated_ms(l_node).unwrap_or(0);
+                                let r_ms = parse_node_updated_ms(&r_node)
+                                    .unwrap_or(0)
+                                    .max(remote.updated_ms);
+                                let l_digest = sha256_bytes(&local_md);
+                                let r_digest = sha256_bytes(&remote_md);
+                                let remote_wins = (r_ms, r_digest) > (l_ms, l_digest);
+                                let local_hlc = crate::sync_clock::Hlc::from_ms(
+                                    local_meta.map_or(l_ms, |m| m.updated_ms),
+                                    "local",
+                                );
+                                let remote_hlc = remote
+                                    .hlc
+                                    .as_ref()
+                                    .map(crate::sync_clock::Hlc::from)
+                                    .unwrap_or_else(|| {
+                                        crate::sync_clock::Hlc::from_ms(
+                                            remote.updated_ms,
+                                            &delta.source_device_id,
+                                        )
+                                    });
+                                let winner = merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                                if local_hash != remote_hash
+                                    && remote.resolution_for.is_none()
+                                    && local_meta
+                                        .and_then(|m| m.resolution_for.as_deref())
+                                        .is_none()
+                                {
+                                    let cfg = self.sync_config_dir();
+                                    let (
+                                        loser_body,
+                                        loser_hash,
+                                        loser_device,
+                                        loser_ms,
+                                        loser_hlc,
+                                        loser_vv,
+                                    ) = if remote_wins {
+                                        (
+                                            local_md.clone(),
+                                            local_hash.clone(),
+                                            crate::sync_clock::local_vv_node_id(cfg, ""),
+                                            local_meta.map_or(l_ms, |m| m.updated_ms),
+                                            nyx_proto::hub_sync::SyncHlc::from(&local_hlc),
+                                            lvv.clone(),
+                                        )
+                                    } else {
+                                        (
+                                            remote_md.clone(),
+                                            remote_hash.clone(),
+                                            delta.source_device_id.clone(),
+                                            remote.updated_ms,
+                                            nyx_proto::hub_sync::SyncHlc::from(&remote_hlc),
+                                            rvv.clone(),
+                                        )
+                                    };
+                                    let cid = crate::sync_conflicts::stable_conflict_id(
+                                        "amr_node",
+                                        id_str,
+                                        &local_hash,
+                                        &remote_hash,
+                                    );
+                                    let _ = crate::sync_conflicts::record_version_history(
+                                        cfg,
+                                        "amr_node",
+                                        id_str,
+                                        &loser_body,
+                                        &loser_hash,
+                                        &loser_device,
+                                        now_ms,
+                                    );
+                                    let _ = crate::sync_conflicts::record_conflict_copy(
+                                        cfg,
+                                        nyx_proto::hub_sync::SyncConflictCopy {
+                                            conflict_id: cid,
+                                            kind: "amr_node".into(),
+                                            item_id: id_str.clone(),
+                                            title: l_node.body.chars().take(80).collect(),
+                                            other_body: loser_body,
+                                            other_hash: loser_hash,
+                                            other_device: loser_device,
+                                            other_updated_ms: loser_ms,
+                                            other_hlc: Some(loser_hlc),
+                                            other_vv: Some(loser_vv),
+                                            blob_refs: Vec::new(),
+                                            resolved: false,
+                                            resolved_hlc: None,
+                                            resolved_vv: None,
+                                        },
+                                    );
+                                    let content_differs = winner.to_markdown() != local_md
+                                        || winner.sensitivity.sealed() != local.has_sealed;
+                                    merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                    (winner, false, content_differs)
+                                } else {
+                                    // Identical concurrent content or concurrent resolution: converge cleanly.
+                                    let content_differs = winner.to_markdown() != local_md
+                                        || winner.sensitivity.sealed() != local.has_sealed;
+                                    merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                                    (winner, false, content_differs)
+                                }
+                            }
+                        }
+                    } else {
+                        let merged = merge_live_nodes(l_node, &r_node, remote.updated_ms);
+                        let content_differs = merged.to_markdown() != local_md
+                            || merged.sensitivity.sealed() != local.has_sealed;
+                        merged_vvs.insert(id_str.clone(), (out_vv, out_res));
+                        (merged, false, content_differs)
+                    }
                 }
-                None => (r_node, true, true),
+                None => {
+                    merged_vvs.insert(
+                        id_str.clone(),
+                        (remote.vv.clone(), remote.resolution_for.clone()),
+                    );
+                    (r_node, true, true)
+                }
             };
 
             if changed {
@@ -1849,36 +2223,20 @@ impl AmrStore {
             }
         }
 
-        let existing_edges = self.edges()?;
-        let mut seen_edges: BTreeSet<String> = existing_edges.iter().map(edge_key).collect();
-        let mut new_edges: Vec<Edge> = Vec::new();
-        for remote_edge in &delta.edges {
-            let from = NodeId::parse(&remote_edge.from)?;
-            let to = NodeId::parse(&remote_edge.to)?;
-            let rel = EdgeRel::parse(&remote_edge.rel)?;
-            let edge = Edge {
-                from: from.as_str().to_string(),
-                to: to.as_str().to_string(),
-                rel,
-            };
-            let key = edge_key(&edge);
-            if seen_edges.insert(key) {
-                new_edges.push(edge);
-            }
-        }
-        new_edges.sort_by(|a, b| {
-            a.from
-                .cmp(&b.from)
-                .then_with(|| a.rel.as_str().cmp(b.rel.as_str()))
-                .then_with(|| a.to.cmp(&b.to))
-        });
+        let edges_added =
+            crate::amr::edge_orset::merge_remote(&self.root, &delta.edges, &delta.edge_tombstones)
+                .map_err(AmrError::Io)?;
 
         let mut summary = AmrMergeSummary::default();
-        if plan.is_empty() && new_edges.is_empty() {
+        if plan.is_empty() && edges_added == 0 && delta.edge_tombstones.is_empty() {
             if !bump_tombstone_revs.is_empty() || !paused_overrides.is_empty() {
                 let _ =
                     self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
             }
+            self.mark_nodes_from_peer(
+                &delta.source_device_id,
+                delta.nodes.iter().map(|n| n.id.as_str()),
+            )?;
             return Ok(summary);
         }
 
@@ -1887,8 +2245,9 @@ impl AmrStore {
         if !self.is_initialized() {
             self.init()?;
         }
-        if had_existing_state {
+        if had_existing_state && crate::mesh_sync_pass::take_amr_backup_slot() {
             summary.backup_dir = Some(self.create_sync_backup(now_ms)?);
+            crate::mesh_sync_pass::note_amr_backup();
         }
 
         let mut index_dirty = false;
@@ -1935,27 +2294,62 @@ impl AmrStore {
             index_dirty = true;
         }
 
-        if !new_edges.is_empty() {
-            let edges_dir = self.root.join("edges");
-            fs::create_dir_all(&edges_dir).map_err(io_err)?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(edges_dir.join("edges.jsonl"))
-                .map_err(io_err)?;
-            for edge in &new_edges {
-                let line = serde_json::to_string(edge)
-                    .map_err(|err| AmrError::BadEdge(err.to_string()))?;
-                writeln!(file, "{line}").map_err(io_err)?;
-            }
-            summary.edges_added = new_edges.len();
+        if edges_added > 0 {
+            summary.edges_added = edges_added;
         }
 
         if index_dirty {
             self.rebuild_sync_index()?;
         }
         self.refresh_sync_meta_locked(now_ms, &paused_overrides, &bump_tombstone_revs)?;
+        if !merged_vvs.is_empty()
+            && let Ok((mut post_meta, _, _)) =
+                read_or_recover_sync_meta(&self.root, crate::now_ms())
+        {
+            let mut dirty = false;
+            for (nid, (vv, res)) in &merged_vvs {
+                if let Some(entry) = post_meta.nodes.get_mut(nid) {
+                    if let Some(v) = vv {
+                        entry.vv = Some(v.clone());
+                        dirty = true;
+                    }
+                    if res.is_some() {
+                        entry.resolution_for = res.clone();
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = write_sync_meta(&self.root, &post_meta);
+            }
+        }
+        self.mark_nodes_from_peer(
+            &delta.source_device_id,
+            delta.nodes.iter().map(|n| n.id.as_str()),
+        )?;
         Ok(summary)
+    }
+
+    fn mark_nodes_from_peer<'a>(
+        &self,
+        peer_id: &str,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Result<(), AmrError> {
+        if peer_id.trim().is_empty() {
+            return Ok(());
+        }
+        let (mut meta, _, _) = read_or_recover_sync_meta(&self.root, crate::now_ms())?;
+        let mut dirty = false;
+        for id in ids {
+            if let Some(entry) = meta.nodes.get_mut(id) {
+                entry.origin_node = Some(peer_id.to_string());
+                dirty |= entry.held_by.insert(peer_id.to_string());
+            }
+        }
+        if dirty {
+            write_sync_meta(&self.root, &meta)?;
+        }
+        Ok(())
     }
 
     fn rebuild_sync_index(&self) -> Result<(), AmrError> {
@@ -1997,6 +2391,7 @@ impl AmrStore {
             Some(AmrSyncTombstone {
                 forgotten_at_ms,
                 raw,
+                hlc: Some(nyx_proto::hub_sync::SyncHlc::from_ms(forgotten_at_ms)),
             })
         } else {
             None
@@ -2055,8 +2450,8 @@ impl AmrStore {
         paused_overrides: &BTreeMap<String, u64>,
         bump_tombstones: &[String],
     ) -> Result<SyncMeta, AmrError> {
-        let mut meta = read_sync_meta(&self.root)?;
-        let mut changed = false;
+        let (mut meta, migrated, recovered) = read_or_recover_sync_meta(&self.root, now_ms)?;
+        let mut changed = migrated || recovered;
 
         let mut ids = BTreeSet::new();
         match fs::read_dir(self.root.join("nodes")) {
@@ -2083,7 +2478,16 @@ impl AmrStore {
             };
             let local = self.read_local_sync_state(&id);
             if local.sealed_locked {
+                mark_sealed_deferred(&self.root, id_str);
                 continue;
+            }
+            if take_sealed_deferred(&self.root, id_str) {
+                // Unlock: bump so peers that already advanced still pull it.
+                if let Some(prev) = meta.nodes.get_mut(id_str) {
+                    meta.cursor = meta.cursor.saturating_add(1);
+                    prev.rev = meta.cursor;
+                    changed = true;
+                }
             }
             let canonical_md = local
                 .node
@@ -2128,6 +2532,9 @@ impl AmrStore {
                 } else {
                     0
                 };
+                let mut vv = prev.as_ref().and_then(|p| p.vv.clone()).unwrap_or_default();
+                let node_id = crate::sync_clock::local_vv_node_id(self.sync_config_dir(), "");
+                vv.bump(&node_id);
                 meta.nodes.insert(
                     id_str.clone(),
                     SyncNodeMeta {
@@ -2137,6 +2544,10 @@ impl AmrStore {
                         paused: local.paused,
                         paused_at_ms,
                         tombstone_at_ms,
+                        origin_node: None,
+                        held_by: BTreeSet::new(),
+                        vv: Some(vv),
+                        resolution_for: prev.as_ref().and_then(|p| p.resolution_for.clone()),
                     },
                 );
                 changed = true;
@@ -2182,6 +2593,15 @@ impl AmrStore {
         if meta.edges.len() != before_edges {
             changed = true;
         }
+        let (_, tombs) = crate::amr::edge_orset::export_edges(&self.root);
+        for tomb in tombs {
+            let key = format!("tomb|{}|{}|{}|{}", tomb.from, tomb.rel, tomb.to, tomb.tag);
+            if !meta.edge_tombs.contains_key(&key) {
+                meta.cursor = meta.cursor.saturating_add(1);
+                meta.edge_tombs.insert(key, meta.cursor);
+                changed = true;
+            }
+        }
 
         if changed
             && !self.scratch
@@ -2196,9 +2616,13 @@ impl AmrStore {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct SyncMeta {
+    #[serde(rename = "logId", skip_serializing_if = "String::is_empty")]
+    log_id: String,
     cursor: u64,
     nodes: BTreeMap<String, SyncNodeMeta>,
     edges: BTreeMap<String, u64>,
+    #[serde(default)]
+    edge_tombs: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2210,6 +2634,14 @@ struct SyncNodeMeta {
     paused: bool,
     paused_at_ms: u64,
     tombstone_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_node: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    held_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vv: Option<nyx_proto::hub_sync::VersionVector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_for: Option<String>,
 }
 
 #[derive(Default)]
@@ -2243,15 +2675,56 @@ struct PlannedNodeWrite {
     is_new: bool,
 }
 
-fn read_sync_meta(root: &Path) -> Result<SyncMeta, AmrError> {
+/// Read `amr/sync-meta.json`, distinguishing OS/permission errors (returned
+/// without quarantining) from empty/invalid JSON (quarantined to
+/// `sync-meta.json.corrupt.<ts>` and replaced with a fresh `logId`).
+/// Returns `(meta, migrated_log_id, recovered_from_corrupt)`.
+fn read_or_recover_sync_meta(root: &Path, now_ms: u64) -> Result<(SyncMeta, bool, bool), AmrError> {
     let path = root.join(SYNC_META_FILE);
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMeta::default()),
-        Err(err) => return Err(io_err(err)),
-    };
-    serde_json::from_str(&raw)
-        .map_err(|err| AmrError::Io(format!("corrupt {SYNC_META_FILE}: {err}")))
+    match crate::sync_recovery::read_json_checked::<SyncMeta>(&path) {
+        Ok(None) => Ok((
+            SyncMeta {
+                log_id: crate::sync_recovery::new_uuid_v4(),
+                ..SyncMeta::default()
+            },
+            true,
+            false,
+        )),
+        Ok(Some(mut meta)) => {
+            let migrated = meta.log_id.trim().is_empty();
+            if migrated {
+                meta.log_id = crate::sync_recovery::new_uuid_v4();
+            }
+            Ok((meta, migrated, false))
+        }
+        Err(crate::sync_recovery::StoreReadError::Io(err)) => Err(io_err(err)),
+        Err(crate::sync_recovery::StoreReadError::Corrupt(why)) => {
+            let quarantined =
+                crate::sync_recovery::quarantine_file(&path, now_ms).map_err(AmrError::Io)?;
+            let q_name = quarantined
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let fresh = SyncMeta {
+                log_id: crate::sync_recovery::new_uuid_v4(),
+                ..SyncMeta::default()
+            };
+            write_sync_meta(root, &fresh)?;
+            if let Some(config_dir) = root.parent() {
+                crate::sync_recovery::record_store_repaired(
+                    config_dir,
+                    "amr/sync-meta.json",
+                    &q_name,
+                    now_ms,
+                    crate::sync_recovery::RecoveryPhase::Recovering,
+                    Some(why),
+                    true,
+                );
+            }
+            Ok((fresh, true, true))
+        }
+    }
 }
 
 fn write_sync_meta(root: &Path, meta: &SyncMeta) -> Result<(), AmrError> {
@@ -2407,6 +2880,47 @@ fn sha256_bytes(text: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+const SEALED_DEFERRED_FILE: &str = "mesh-sealed-cursors.json";
+
+fn sealed_deferred_path(root: &Path) -> PathBuf {
+    root.join(SEALED_DEFERRED_FILE)
+}
+
+fn read_sealed_deferred(root: &Path) -> BTreeSet<String> {
+    fs::read_to_string(sealed_deferred_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_sealed_deferred(root: &Path, ids: &BTreeSet<String>) {
+    let body = serde_json::to_vec_pretty(ids).unwrap_or_else(|_| b"[]".to_vec());
+    let _ = crate::work_file::write_private_atomic(&sealed_deferred_path(root), &body);
+}
+
+fn mark_sealed_deferred(root: &Path, id: &str) {
+    let mut ids = read_sealed_deferred(root);
+    if ids.insert(id.to_string()) {
+        write_sealed_deferred(root, &ids);
+    }
+}
+
+fn take_sealed_deferred(root: &Path, id: &str) -> bool {
+    let mut ids = read_sealed_deferred(root);
+    if ids.remove(id) {
+        write_sealed_deferred(root, &ids);
+        true
+    } else {
+        false
+    }
+}
+
 fn sensitivity_rank(s: Sensitivity) -> u8 {
     match s {
         Sensitivity::Plain => 0,
@@ -2536,7 +3050,13 @@ fn decode_edge_key(key: &str) -> Option<AmrSyncEdge> {
     if from.is_empty() || rel.is_empty() || to.is_empty() {
         return None;
     }
-    Some(AmrSyncEdge { from, to, rel })
+    Some(AmrSyncEdge {
+        from,
+        to,
+        rel,
+        tag: None,
+        removed: false,
+    })
 }
 
 /// How long a node file must sit untouched before a parse failure counts as damage.

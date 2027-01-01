@@ -805,15 +805,28 @@ fn project_settings(
     let filaments = &profiles.filaments;
     let keys = filaments.iter().flat_map(Map::keys).filter(|key| sets(key));
     for key in keys {
-        // A preset that leaves a key out prints with the first one's value.
+        // Never copy one spool's calibration into an unmeasured slot. A
+        // project requires an entry per filament, even with PA disabled.
         let of = |f: &Map<String, Value>| match f.get(key)? {
             Value::Array(list) => list.first().cloned(),
             value => Some(value.clone()),
         };
-        let first = filaments.iter().find_map(of).unwrap_or(json!(""));
+        let fallback = match key.as_str() {
+            "pressure_advance"
+            | "enable_pressure_advance"
+            | "adaptive_pressure_advance"
+            | "filament_max_volumetric_speed" => json!("0"),
+            // Creality Print 8 uses default_flush_multiplier; keep a sane fill
+            // when a multi-slot project copies the key across filaments.
+            "default_flush_multiplier" | "flush_multiplier" => json!("1"),
+            "filament_notes" => json!(""),
+            "filament_flow_ratio" => json!("1"),
+            "filament_shrink" | "filament_shrinkage_compensation_z" => json!("100%"),
+            _ => filaments.iter().find_map(of).unwrap_or(json!("")),
+        };
         let slots: Vec<Value> = filaments
             .iter()
-            .map(|f| of(f).unwrap_or_else(|| first.clone()))
+            .map(|f| of(f).unwrap_or_else(|| fallback.clone()))
             .collect();
         out.insert(key.clone(), Value::Array(slots));
     }

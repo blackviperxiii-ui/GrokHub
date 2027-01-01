@@ -115,7 +115,7 @@ export function SlicerTab({
   const [canvas, setCanvas] = useState<HTMLElement | null>(null);
   const [tuneFoot, setTuneFoot] = useState<HTMLElement | null>(null);
   const [sendFoot, setSendFoot] = useState<HTMLElement | null>(null);
-  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot }), [header, link, canvas, tuneFoot]);
+  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot, showPlate: () => setShowsPlate(true) }), [header, link, canvas, tuneFoot]);
   const railId = useId();
   const request = useRef(0);
   const shown = useRef("");
@@ -279,17 +279,25 @@ export function SlicerTab({
       setFlow({ kind: "running", id, step: "tune", after: job?.id ?? -1 });
       return id;
     },
-    onStep: (id: number, to: "tune" | "apply" | "slice" | "check") => setFlow((now) => step(now, id, { step: to })),
+    onStep: (id: number, to: import("./flowSteps").FlowStep) => setFlow((now) => step(now, id, { step: to })),
     onStop: (id: number, reason: string) => setFlow((now) => stop(now, id, reason)),
   };
 
   function cancelRun() {
-    if (flow?.kind === "running" && flow.step === "slice") {
+    if (flow?.kind === "running" && flow.step === "review") {
+      form.current?.cancelReview?.();
+    } else if (flow?.kind === "running" && flow.step === "slice") {
       if (job && job.id > flow.after) {
         if (job.state === "running") void slicing.stop(job.id);
       } else canceled.current = flow.id;
     }
     setFlow(null);
+  }
+
+  /** Starts the run that stopped once more, or says why it can't start now. */
+  function retryRun() {
+    const blocked = form.current ? form.current.prepare() : "The slice settings are still loading. Try again in a moment.";
+    if (blocked !== null) setFlow({ kind: "stopped", id: ++runs.current, reason: blocked });
   }
 
   function show(next: RailTab) {
@@ -471,6 +479,7 @@ export function SlicerTab({
                 onPick?.(name);
               }}
               onModels={onModels}
+              onSaved={onSaved}
               onInputs={setInputs}
               modelsKey={modelsKey}
               busy={slicing.starting || running}
@@ -537,6 +546,7 @@ export function SlicerTab({
               percent={running && shownFlow.kind === "running" && job.id > shownFlow.after ? job.percent : null}
               onCancel={cancelRun}
               onReview={rail === "send" ? undefined : () => show("send")}
+              onRetry={retryRun}
               onDismiss={() => setFlow(null)}
             />
           )}

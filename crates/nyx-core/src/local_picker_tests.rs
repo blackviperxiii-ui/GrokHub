@@ -460,7 +460,11 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
                     owner,
                     "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
                 ) || (owner == "bartowski"
-                    && m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"),
+                    && matches!(
+                        m.id,
+                        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+                            | "qwen2.5-coder-7b-instruct-q4_k_m"
+                    )),
                 "{}",
                 m.id
             );
@@ -1030,19 +1034,28 @@ fn lightning_requires_the_fixed_engine_and_enough_ram() {
 #[test]
 fn curated_chat_and_big_ids_match_the_keep_list() {
     const KEEP: &[&str] = &[
+        "qwen3-coder-next-80b-a3b-q4_k_m",
+        "qwen3-coder-next-80b-a3b-iq4_xs",
+        "qwen3-coder-next-80b-a3b-ud-iq4_xs",
         "qwen4-35b-a3b-uncensored-q4_k_m",
+        "nanbeige4.3-33b-iq4_xs",
+        "qwen3-coder-30b-a3b-instruct-q4_k_m",
         "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+        "nanbeige4.3-33b-q4_k_m",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "muse-glimmer-1.5-30b-q4_k",
         "devstral-small2-24b-q4_k_m",
+        "qwen2.5-coder-14b-instruct-q4_k_m",
         "nous-hermes4-14b-abliterated-q4_k_m",
         "mistral-ministral3-14b-reasoning-q4_k_m",
         "mistral-ministral3-8b-reasoning-q4_k_m",
         "gemma-4-e4b-it-abliterated-q4_k",
         "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
+        "qwen3-4b-q4_k_m",
+        "qwen2.5-coder-3b-instruct-q4_k_m",
         "qwen3.6-35b-a3b-cad-ud-q4_k_m",
         "qwen3.6-35b-a3b-cad-ud-iq3_s",
         "qwen3.5-9b-cad-q4_k_m",

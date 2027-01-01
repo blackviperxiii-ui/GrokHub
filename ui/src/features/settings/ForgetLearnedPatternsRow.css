@@ -1,0 +1,92 @@
+.forget-patterns-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+}
+
+.forget-patterns-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12) var(--space-16);
+  width: 100%;
+  min-width: 0;
+}
+
+.forget-patterns-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  flex: 1 1 280px;
+  min-width: 0;
+  max-width: min(100%, 68ch);
+}
+
+.forget-patterns-title {
+  margin: 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.forget-patterns-desc {
+  margin: 0;
+  overflow-wrap: break-word;
+}
+
+.forget-patterns-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.forget-patterns-actions button:focus-visible,
+.forget-patterns-confirm-actions button:focus-visible,
+.forget-patterns-error button:focus-visible {
+  outline: var(--field-focus-outline);
+  outline-offset: 2px;
+}
+
+.forget-patterns-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--raised);
+}
+
+.forget-patterns-confirm-actions,
+.forget-patterns-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.forget-patterns-status {
+  margin: 0;
+  overflow-wrap: break-word;
+}
+
+@media (max-width: 900px) {
+  .forget-patterns-actions {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .forget-patterns-row,
+  .forget-patterns-row button {
+    transition: none;
+    animation: none;
+  }
+}

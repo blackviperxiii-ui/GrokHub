@@ -198,6 +198,9 @@ pub struct BoardCard {
     /// The workflow whose gated steps this card runs ([`crate::workflow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<crate::workflow::CardWorkflow>,
+    /// Chat/Workboard plan id this card mirrors, when linked to a run plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
     /// How this hook put the card in Doing. Cleared on settle. Not persisted.
     #[serde(skip)]
     undo: Option<InflightUndo>,
@@ -441,14 +444,17 @@ pub fn automation_needs_follow_up(instructions: &str, reply: &str) -> bool {
     report || asks_you
 }
 
-/// Card title for an automation's follow-ups.
+/// Card title for an automation's follow-ups. Scrubs Tier A secrets and strips
+/// conversational filler prefixes on clean word boundaries.
 pub fn follow_up_title(name: &str) -> String {
-    let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let n: String = n.chars().take(100).collect();
-    if n.is_empty() {
+    if crate::text_quality::contains_tier_a(name) {
+        return "Scheduled run".into();
+    }
+    let clean = crate::text_quality::concise_title(name, 80);
+    if clean.is_empty() {
         "Scheduled run".into()
     } else {
-        n
+        clean
     }
 }
 
@@ -550,6 +556,7 @@ impl BoardCard {
             flow: None,
             user_steps: false,
             workflow: None,
+            plan_id: None,
             undo: None,
         }
     }
@@ -1516,5 +1523,42 @@ mod tests {
         let picked = active_card_for_thread(&cards, "t-1").unwrap();
         assert_eq!(picked.id, "run-1");
         assert!(active_card_for_thread(&cards, "").is_none());
+    }
+
+    #[test]
+    fn follow_up_title_cleans_fillers_scrubs_secrets_and_preserves_user_edited_cards() {
+        assert_eq!(
+            follow_up_title("Hey Nyx, can you check my morning build report?"),
+            "Check my morning build report"
+        );
+        assert_eq!(
+            follow_up_title("Check key sk-abcdefghijklmnopqrstuv"),
+            "Scheduled run"
+        );
+        assert_eq!(follow_up_title("   "), "Scheduled run");
+
+        let mut cards = Vec::new();
+        let (id, created) = file_follow_up(
+            &mut cards,
+            "auto-1",
+            "Hey Nyx, please check morning build logs",
+            "Two warnings found.",
+            100,
+        );
+        assert!(created);
+        assert_eq!(cards[0].title, "Check morning build logs");
+
+        // User manually edits the card title; subsequent follow-up updates preserve it.
+        cards[0].title = "My custom build tracker".into();
+        let (same_id, created_again) = file_follow_up(
+            &mut cards,
+            "auto-1",
+            "Hey Nyx, please check morning build logs",
+            "Three warnings found.",
+            200,
+        );
+        assert_eq!(same_id, id);
+        assert!(!created_again);
+        assert_eq!(cards[0].title, "My custom build tracker");
     }
 }

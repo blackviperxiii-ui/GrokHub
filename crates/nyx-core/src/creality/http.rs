@@ -201,14 +201,63 @@ pub(super) fn encode(raw: &str) -> String {
 
 const CAMERA_PORT: u16 = 8000;
 const SDP_CAP: usize = 64 * 1024;
+const MAX_CACHED_TOKENS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CameraTokenKey {
+    ip: IpAddr,
+    stock_port: u16,
+    camera_port: u16,
+}
+
+static CAMERA_TOKENS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<CameraTokenKey, super::stock::CameraToken>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn cached_camera_token(key: &CameraTokenKey) -> Option<super::stock::CameraToken> {
+    CAMERA_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn store_camera_token(key: CameraTokenKey, token: super::stock::CameraToken) {
+    let mut cache = CAMERA_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CACHED_TOKENS && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, token);
+}
+
+fn clear_camera_token(key: &CameraTokenKey) {
+    CAMERA_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+enum OfferAttempt {
+    Answer(String),
+    TokenRejected(String),
+    Failed(String),
+}
+
+fn body_has_token_error(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("token error")
+}
 
 /// Exchange a receive-only WebRTC offer with a saved printer's camera.
 pub fn camera_offer(target: &super::Target, offer: &str) -> Result<String, String> {
     camera_offer_at(target, offer, CAMERA_PORT)
 }
 
-fn camera_offer_at(target: &super::Target, offer: &str, port: u16) -> Result<String, String> {
-    let super::Link::Lan { ip, .. } = &target.link else {
+pub(super) fn camera_offer_at(
+    target: &super::Target,
+    offer: &str,
+    port: u16,
+) -> Result<String, String> {
+    let super::Link::Lan { ip, ports } = &target.link else {
         return Err("The chamber camera needs a network printer.".into());
     };
     if !crate::print_alerts::is_lan_ip(ip) {
@@ -218,45 +267,125 @@ fn camera_offer_at(target: &super::Target, offer: &str, port: u16) -> Result<Str
         return Err("The camera offer isn't valid.".into());
     }
     let offer = numeric_camera_candidates(offer, *ip, port);
-    let body = serde_json::to_vec(&serde_json::json!({"type": "offer", "sdp": offer}))
-        .map_err(|e| e.to_string())?;
-    let response = agent(READ)
-        .post(&url(*ip, port, "/call/webrtc_local"))
+    let cache_key = CameraTokenKey {
+        ip: *ip,
+        stock_port: ports.stock,
+        camera_port: port,
+    };
+    let cached = cached_camera_token(&cache_key);
+    match send_camera_offer(*ip, port, &offer, cached.as_ref()) {
+        OfferAttempt::Answer(sdp) => Ok(sdp),
+        OfferAttempt::Failed(err) => Err(err),
+        OfferAttempt::TokenRejected(err) => {
+            let Some(fresh) = super::stock::camera_token(*ip, ports.stock) else {
+                if cached.is_some() {
+                    clear_camera_token(&cache_key);
+                }
+                return Err(err);
+            };
+            store_camera_token(cache_key, fresh.clone());
+            match send_camera_offer(*ip, port, &offer, Some(&fresh)) {
+                OfferAttempt::Answer(sdp) => Ok(sdp),
+                OfferAttempt::TokenRejected(retry_err) => {
+                    clear_camera_token(&cache_key);
+                    Err(retry_err)
+                }
+                OfferAttempt::Failed(retry_err) => Err(retry_err),
+            }
+        }
+    }
+}
+
+fn send_camera_offer(
+    ip: IpAddr,
+    port: u16,
+    offer: &str,
+    token: Option<&super::stock::CameraToken>,
+) -> OfferAttempt {
+    let payload = match token {
+        Some(tok) => serde_json::json!({"type": "offer", "sdp": offer, "token": tok.as_str()}),
+        None => serde_json::json!({"type": "offer", "sdp": offer}),
+    };
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) => body,
+        Err(e) => return OfferAttempt::Failed(e.to_string()),
+    };
+    let response = match agent(READ)
+        .post(&url(ip, port, "/call/webrtc_local"))
         // Creality's camera service expects this literal content type.
         .header("Content-Type", "plain/text")
         .send_string(&STANDARD.encode(body))
-        .map_err(|e| format!("Couldn't reach the chamber camera: {e}"))?;
-    if !(200..300).contains(&response.status()) {
-        return Err(format!(
-            "The chamber camera answered HTTP {}.",
-            response.status()
-        ));
+    {
+        Ok(response) => response,
+        Err(Error::Status { code, body, .. }) => {
+            let msg = format!("The chamber camera answered HTTP {code}.");
+            return if code == 400 || body_has_token_error(&body) {
+                OfferAttempt::TokenRejected(msg)
+            } else {
+                OfferAttempt::Failed(msg)
+            };
+        }
+        Err(e) => {
+            return OfferAttempt::Failed(format!("Couldn't reach the chamber camera: {e}"));
+        }
+    };
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return OfferAttempt::Failed(format!("The chamber camera answered HTTP {status}."));
     }
     let mut encoded = String::new();
-    response
+    if let Err(e) = response
         .into_reader()
         .take((SDP_CAP * 2 + 1) as u64)
         .read_to_string(&mut encoded)
-        .map_err(|e| format!("Couldn't read the chamber camera's answer: {e}"))?;
+    {
+        return OfferAttempt::Failed(format!("Couldn't read the chamber camera's answer: {e}"));
+    }
     let invalid = || "The chamber camera didn't return a valid answer.".to_string();
     if encoded.len() > SDP_CAP * 2 {
-        return Err(invalid());
+        return OfferAttempt::Failed(invalid());
     }
     let compact: String = encoded
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
-    let decoded = STANDARD.decode(compact).map_err(|_| invalid())?;
-    let answer: Value = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+    let decoded = match STANDARD.decode(compact) {
+        Ok(decoded) => decoded,
+        Err(_) => {
+            return if body_has_token_error(&encoded) {
+                OfferAttempt::TokenRejected(format!("The chamber camera answered HTTP {status}."))
+            } else {
+                OfferAttempt::Failed(invalid())
+            };
+        }
+    };
+    let answer: Value = match serde_json::from_slice(&decoded) {
+        Ok(answer) => answer,
+        Err(_) => {
+            let text = String::from_utf8_lossy(&decoded);
+            return if body_has_token_error(&encoded) || body_has_token_error(&text) {
+                OfferAttempt::TokenRejected(format!("The chamber camera answered HTTP {status}."))
+            } else {
+                OfferAttempt::Failed(invalid())
+            };
+        }
+    };
     if answer.get("type").and_then(Value::as_str) != Some("answer") {
-        return Err(invalid());
+        let text = String::from_utf8_lossy(&decoded);
+        return if body_has_token_error(&encoded) || body_has_token_error(&text) {
+            OfferAttempt::TokenRejected(format!("The chamber camera answered HTTP {status}."))
+        } else {
+            OfferAttempt::Failed(invalid())
+        };
     }
-    answer
+    match answer
         .get("sdp")
         .and_then(Value::as_str)
         .filter(|sdp| sdp.len() <= SDP_CAP && sdp.starts_with("v=0"))
-        .map(str::to_string)
-        .ok_or_else(invalid)
+    {
+        Some(sdp) => OfferAttempt::Answer(sdp.to_string()),
+        None => OfferAttempt::Failed(invalid()),
+    }
 }
 
 /// Creality firmware may not resolve the mDNS names browsers put in ICE
@@ -425,5 +554,221 @@ mod camera_tests {
             camera_offer(&target("127.0.0.1"), "invalid").unwrap_err(),
             "The camera offer isn't valid."
         );
+    }
+
+    #[test]
+    fn camera_no_token_needed_makes_no_token_request() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        let answer = "v=0\r\ns=no-token-answer\r\n";
+        let mut fake = Fake::new();
+        fake.ports.stock = fake.stock(|_, _| true);
+        let cam_port = fake.camera(CameraTokenMode::NotRequired, answer);
+
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 1);
+        assert_eq!(fake.count("token=none"), 1);
+        assert_eq!(fake.count("get getToken"), 0);
+        assert_eq!(fake.count("set "), 0);
+    }
+
+    #[test]
+    fn camera_token_required_fetches_once_retries_once_and_caches() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        let answer = "v=0\r\ns=token-answer\r\n";
+        let mut fake = Fake::new();
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!("secret-tok-1"));
+        fake.ports.stock = fake.stock(|_, _| true);
+        let cam_port = fake.camera(CameraTokenMode::RequireStateToken, answer);
+
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake.count("token=none"), 1);
+        assert_eq!(fake.count("token=present"), 1);
+        assert_eq!(fake.count("get getToken"), 1);
+        assert_eq!(fake.count("set "), 0);
+
+        // Second call reuses cached token without hitting :9999 again.
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 3);
+        assert_eq!(fake.count("token=present"), 2);
+        assert_eq!(fake.count("get getToken"), 1);
+        assert_eq!(fake.count("set "), 0);
+    }
+
+    #[test]
+    fn camera_stale_cached_token_refreshes_once_and_succeeds() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        let answer = "v=0\r\ns=refreshed-answer\r\n";
+        let mut fake = Fake::new();
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!("secret-tok-1"));
+        fake.ports.stock = fake.stock(|_, _| true);
+        let cam_port = fake.camera(CameraTokenMode::RequireStateToken, answer);
+
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake.count("get getToken"), 1);
+
+        // Rotate token on the printer so the cached token is stale.
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!("secret-tok-2"));
+
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 4);
+        assert_eq!(fake.count("get getToken"), 2);
+
+        // Subsequent call uses the refreshed cached token immediately.
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 5);
+        assert_eq!(fake.count("get getToken"), 2);
+        assert_eq!(fake.count("set "), 0);
+    }
+
+    #[test]
+    fn camera_token_unavailable_preserves_http_status_error() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        // Case A: stock :9999 port is closed.
+        let fake_closed = Fake::new();
+        let cam_closed = fake_closed.camera(CameraTokenMode::RequireStateToken, "v=0\r\n");
+        let err_closed = camera_offer_at(&fake_closed.target(), "v=0\r\n", cam_closed).unwrap_err();
+        assert!(err_closed.contains("400"), "unexpected error: {err_closed}");
+        assert_eq!(fake_closed.count("POST /call/webrtc_local"), 1);
+
+        // Case B: stock :9999 port answers without a token.
+        let mut fake_null = Fake::new();
+        fake_null.ports.stock = fake_null.stock(|_, _| true);
+        let cam_null = fake_null.camera(CameraTokenMode::RequireStateToken, "v=0\r\n");
+        let err_null = camera_offer_at(&fake_null.target(), "v=0\r\n", cam_null).unwrap_err();
+        assert!(err_null.contains("400"), "unexpected error: {err_null}");
+        assert_eq!(fake_null.count("POST /call/webrtc_local"), 1);
+        assert_eq!(fake_null.count("get getToken"), 1);
+        assert_eq!(fake_null.count("set "), 0);
+    }
+
+    #[test]
+    fn camera_retry_fails_never_loops_and_never_leaks_token() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        let secret = "ultra-secret-tok-99";
+        let mut fake = Fake::new();
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!(secret));
+        fake.ports.stock = fake.stock(|_, _| true);
+        let cam_port = fake.camera(CameraTokenMode::AlwaysReject, "v=0\r\n");
+
+        let err = camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap_err();
+        assert!(err.contains("400"), "unexpected error: {err}");
+        assert!(!err.contains(secret));
+        assert_eq!(fake.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake.count("get getToken"), 1);
+
+        // Cached token that turns stale and refreshed token that still mismatches.
+        let first_tok = "first-secret-tok-77";
+        let wrong_tok = "still-wrong-tok-88";
+        let mut fake_stale = Fake::new();
+        fake_stale
+            .state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!(first_tok));
+        fake_stale.ports.stock = fake_stale.stock(|_, _| true);
+        let cam_stale = fake_stale.camera(CameraTokenMode::RequireStateToken, "v=0\r\n");
+        assert!(camera_offer_at(&fake_stale.target(), "v=0\r\n", cam_stale).is_ok());
+        assert_eq!(fake_stale.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake_stale.count("get getToken"), 1);
+
+        {
+            let mut state = fake_stale.state.lock().unwrap();
+            state.insert("cameraToken".into(), serde_json::json!("other-expected"));
+            state.insert("token".into(), serde_json::json!(wrong_tok));
+        }
+        let err_stale = camera_offer_at(&fake_stale.target(), "v=0\r\n", cam_stale).unwrap_err();
+        assert!(err_stale.contains("400"), "unexpected error: {err_stale}");
+        assert!(!err_stale.contains(first_tok));
+        assert!(!err_stale.contains(wrong_tok));
+        assert_eq!(fake_stale.count("POST /call/webrtc_local"), 4);
+        assert_eq!(fake_stale.count("get getToken"), 2);
+
+        // Server echoing the token back in an HTTP 400 body must never leak it.
+        let echoed = "echo-secret-tok-55";
+        let mut fake_echo = Fake::new();
+        fake_echo
+            .state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!(echoed));
+        fake_echo.ports.stock = fake_echo.stock(|_, _| true);
+        let cam_echo = fake_echo.camera(CameraTokenMode::RejectEchoingToken, "v=0\r\n");
+        let err_echo = camera_offer_at(&fake_echo.target(), "v=0\r\n", cam_echo).unwrap_err();
+        assert!(err_echo.contains("400"), "unexpected error: {err_echo}");
+        assert!(!err_echo.contains(echoed));
+        assert_eq!(fake_echo.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake_echo.count("get getToken"), 1);
+
+        // Debug representation of CameraToken must stay redacted.
+        let tok = super::super::stock::CameraToken::new("secret-xyz").unwrap();
+        assert!(!format!("{tok:?}").contains("secret-xyz"));
+        assert_eq!(format!("{tok:?}"), "CameraToken([redacted])");
+    }
+
+    #[test]
+    fn camera_non_400_with_token_error_body_retries_once_and_503_does_not() {
+        use super::super::fake::{CameraTokenMode, Fake};
+
+        let answer = "v=0\r\ns=recovered-401\r\n";
+        let mut fake = Fake::new();
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("token".into(), serde_json::json!("secret-401-tok"));
+        fake.ports.stock = fake.stock(|_, _| true);
+        let cam_port = fake.camera(CameraTokenMode::Non400TokenError, answer);
+
+        assert_eq!(
+            camera_offer_at(&fake.target(), "v=0\r\n", cam_port).unwrap(),
+            answer
+        );
+        assert_eq!(fake.count("POST /call/webrtc_local"), 2);
+        assert_eq!(fake.count("get getToken"), 1);
+
+        // 503 without "token error" fails immediately with zero getToken calls.
+        let (port_503, server_503) = serve("503 Service Unavailable", "busy".into());
+        let mut fake_503 = Fake::new();
+        fake_503.ports.stock = fake_503.stock(|_, _| true);
+        let err_503 = camera_offer_at(&fake_503.target(), "v=0\r\n", port_503).unwrap_err();
+        server_503.join().unwrap();
+        assert!(err_503.contains("503"), "unexpected error: {err_503}");
+        assert_eq!(fake_503.count("get getToken"), 0);
     }
 }

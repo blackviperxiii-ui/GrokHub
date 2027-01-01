@@ -50,7 +50,8 @@ pub fn pick(engine: &Engine, json: &str, target: Target) -> Result<PlatformAsset
         .assets
         .into_iter()
         .filter_map(|a| Some((score(&a.name, target)?, a)))
-        .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.cmp(&y.name)))
+        // Same score: prefer the newer build in the name (8.0.0.7738 over 7721).
+        .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.name.cmp(&x.name)))
         .map(|(_, a)| a)
         .ok_or_else(|| {
             format!(
@@ -122,12 +123,15 @@ fn score(name: &str, target: Target) -> Option<(u8, u8, u8)> {
     };
     let arm = has(&["arm64", "aarch64"]);
     let intel = has(&["x86_64", "x86-64", "x64", "amd64", "win64"]);
-    let cpu = match (target.arm, arm, intel) {
-        (false, true, false) => return None,
-        (true, true, _) | (false, _, true) => 0,
-        (_, false, false) if target.os != Os::Linux || !target.arm => 1,
+    let universal = has(&["universal"]);
+    let cpu = match (target.arm, arm, intel, universal) {
+        (false, true, false, false) => return None,
+        (true, true, _, _) | (false, _, true, _) => 0,
+        // Creality Print 8 ships one macOS DMG for Apple silicon and Intel.
+        (_, false, false, true) if target.os == Os::Macos => 1,
+        (_, false, false, _) if target.os != Os::Linux || !target.arm => 1,
         // Windows on ARM and Apple silicon run Intel programs.
-        (true, false, true) if target.os != Os::Linux => 2,
+        (true, false, true, _) if target.os != Os::Linux => 2,
         _ => return None,
     };
     let (new, old) = (has(&["24.04", "2404"]), has(&["22.04", "2204"]));

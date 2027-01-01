@@ -3,6 +3,7 @@ import {
   acceptSuggestion,
   cursorAtEnd,
   draftKey,
+  ghostAllowed,
   MIN_DRAFT_CHARS,
   normalizeSuggestion,
   shouldRequest,
@@ -18,6 +19,13 @@ describe("composerGhost", () => {
     expect("ab".length < MIN_DRAFT_CHARS).toBe(true);
     expect(shouldRequest("hello", true, false)).toBe(false);
     expect(shouldRequest("hello", false, true)).toBe(false);
+  });
+
+  it("allows a ghost only after the user has edited this composer", () => {
+    expect(ghostAllowed("hello there", false, false, true)).toBe(true);
+    expect(ghostAllowed("hello there", false, false, false)).toBe(false);
+    expect(ghostAllowed("", false, false, true)).toBe(false);
+    expect(ghostAllowed("  ", false, false, true)).toBe(false);
   });
 
   it("treats the cursor as at the end only past the last character", () => {

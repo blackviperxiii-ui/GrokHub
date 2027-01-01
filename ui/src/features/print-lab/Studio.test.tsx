@@ -14,7 +14,7 @@ import "./SlicePlate";
 vi.mock("./api", async (original) => ({
   ...(await original<typeof api>()),
   printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabImportDropped: vi.fn(),
-  printLabFleet: vi.fn(), printLabTelemetry: vi.fn(),
+  printLabFleet: vi.fn(), printLabTelemetry: vi.fn(), printLabRepairMesh: vi.fn(),
 }));
 vi.mock("./sendApi", async (original) => ({ ...(await original<typeof sendApi>()), sendFleet: vi.fn(), sendInspect: vi.fn() }));
 vi.mock("./sliceApi", () => ({
@@ -400,7 +400,7 @@ describe("the studio", () => {
   });
 
   it("picks the layout from the room it has", () => {
-    expect([0, 640, 1239, 1240, 1700, 1900, 3200].map((width) => studioLayout(width))).toEqual([
+    expect([0, 640, 1079, 1080, 1700, 1900, 3200].map((width) => studioLayout(width))).toEqual([
       "wide", "stacked", "stacked", "rail", "rail", "wide", "wide",
     ]);
     expect(studioLayout(1700, 679)).toBe("stacked");

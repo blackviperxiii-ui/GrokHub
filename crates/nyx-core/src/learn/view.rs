@@ -343,8 +343,10 @@ pub fn view(beliefs: &Beliefs, now_ms: u64) -> View {
             continue;
         }
         let (area, id) = subject.as_str().split_once(':').unwrap_or_default();
-        if area == "chip" && !wrong {
-            out.single_chips += 1;
+        if (area == "chip" || area == "chip-tx") && !wrong {
+            if area == "chip" {
+                out.single_chips += 1;
+            }
             continue;
         }
         out.rows.push(Row {

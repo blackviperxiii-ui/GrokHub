@@ -22,6 +22,27 @@ use crate::{CancelToken, ContentPart, InputItem, Usage};
 
 const ENGINE: &str = "native";
 
+/// Where a session's title came from (`Derived < LocalModel < User`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleProvenance {
+    #[default]
+    Derived,
+    LocalModel,
+    User,
+}
+
 /// A session file's first line: what a list of chats shows, read without
 /// the turns ([`list_session_heads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +53,7 @@ pub struct SessionHead {
     pub cwd: String,
     pub model: String,
     pub renamed: bool,
+    pub title_provenance: TitleProvenance,
     /// Parent session id when this chat was forked. Empty otherwise.
     /// Desktop `/bg` and `/send` start a fresh session; this field remains for
     /// older forked files and for `delete_forks_of` / tests.
@@ -57,7 +79,10 @@ enum Record {
         /// turns carried a time, and side-call usage, have none.
         at: Option<u64>,
     },
-    /// Replaces every earlier item. Later items append after this prefix.
+    /// Rebuilds the *model* context from `items`. The person's visible
+    /// transcript keeps every earlier saved line; only the turn's own
+    /// items (see `own`) that were never saved on their own lines are
+    /// recovered for display.
     Compaction {
         items: Vec<InputItem>,
         /// How many of the last items are the own items of a turn that
@@ -239,6 +264,11 @@ impl ThoughtMarks {
                 self.tool(id, "");
             }
             crate::LoopEvent::DraftDropped => self.draft_dropped(),
+            crate::LoopEvent::TextReplace { text, .. } => {
+                if let Some(run) = &mut self.run {
+                    run.text = text.clone();
+                }
+            }
             crate::LoopEvent::Meter { .. } => self.end_step(),
             _ => {}
         }
@@ -328,6 +358,7 @@ pub struct SessionInfo {
     pub cwd: String,
     pub model: String,
     pub renamed: bool,
+    pub title_provenance: TitleProvenance,
     pub usage: Usage,
     pub meter: String,
     /// The session this one was forked from. Empty when it wasn't.
@@ -393,12 +424,92 @@ fn tombs() -> &'static Mutex<HashSet<String>> {
     TOMBS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// One writer at a time for every session file. A rename, a deleted message,
-/// a new title or a torn-line repair reads the whole file and replaces it, so
-/// a turn appended in between would land in the replaced copy and be lost.
-fn file_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+/// Run `f` holding the shared per-session lock (in-process mutex + cross-process
+/// `<session>.jsonl.lock` file lock) shared with mesh sync merges. Never hold
+/// across network I/O.
+fn with_session_lock<R>(id: &str, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    nyx_core::mesh_chat::with_session_lock(&crate::perm::config_dir(), id, f)
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTurnStamp {
+    turn_id: String,
+    next_seq: u32,
+}
+
+fn active_turns() -> &'static Mutex<HashMap<String, ActiveTurnStamp>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, ActiveTurnStamp>>> = OnceLock::new();
+    TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Obtain `(turn_id, start_seq)` for a turn batch. When `open` is true, starts
+/// a fresh turn stamp. When `close` is true, removes the active turn stamp so
+/// the next turn gets a fresh ID. Never recomputes IDs for lines already written.
+fn reserve_turn_stamp(id: &str, open: bool, close: bool, count: u32) -> (String, u32) {
+    let mut map = active_turns().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = if open {
+        let fresh = ActiveTurnStamp {
+            turn_id: nyx_core::mesh_chat::new_sync_turn_id(),
+            next_seq: 0,
+        };
+        map.insert(id.to_string(), fresh.clone());
+        fresh
+    } else if let Some(existing) = map.get(id).cloned() {
+        existing
+    } else {
+        let fresh = ActiveTurnStamp {
+            turn_id: nyx_core::mesh_chat::new_sync_turn_id(),
+            next_seq: 0,
+        };
+        if !close {
+            map.insert(id.to_string(), fresh.clone());
+        }
+        fresh
+    };
+    if close {
+        map.remove(id);
+    } else {
+        map.insert(
+            id.to_string(),
+            ActiveTurnStamp {
+                turn_id: entry.turn_id.clone(),
+                next_seq: entry.next_seq.saturating_add(count),
+            },
+        );
+    }
+    (entry.turn_id, entry.next_seq)
+}
+
+fn stamp_values_for_turn(id: &str, values: &mut [Value], open: bool, close: bool, ts_ms: u64) {
+    if values.is_empty() {
+        if close {
+            active_turns()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+        return;
+    }
+    let non_open_count = values
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) != Some(TURN_OPEN_RECORD))
+        .count() as u32;
+    let (turn_id, mut seq) = reserve_turn_stamp(id, open, close, non_open_count);
+    for val in values.iter_mut() {
+        if val.get("type").and_then(Value::as_str) == Some(TURN_OPEN_RECORD) {
+            continue;
+        }
+        nyx_core::mesh_chat::stamp_record_value(val, &turn_id, seq, ts_ms);
+        seq = seq.saturating_add(1);
+    }
+}
+
+fn drain_pending_after_close(id: &str) {
+    if nyx_core::mesh_chat::drain_pending_merges_for_session(&crate::perm::config_dir(), id, false)
+        .unwrap_or(false)
+    {
+        bump_history();
+    }
 }
 
 fn next_stamp() -> u64 {
@@ -418,11 +529,46 @@ pub fn history_generation() -> u64 {
 
 /// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
 pub fn notify_history_changed() {
-    bump_history();
+    history_gen().fetch_add(1, Ordering::Relaxed);
 }
 
 fn bump_history() {
-    history_gen().fetch_add(1, Ordering::Relaxed);
+    notify_history_changed();
+    nyx_core::sync_signal::local_write();
+}
+
+fn memory_docs_gen() -> &'static AtomicU64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    &GEN
+}
+
+type MemoryDocsChangeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+fn memory_docs_hook() -> &'static Mutex<Option<MemoryDocsChangeHook>> {
+    static HOOK: OnceLock<Mutex<Option<MemoryDocsChangeHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Bumps when `SOUL.md` or `USER.md` changes via mesh sync.
+pub fn memory_docs_generation() -> u64 {
+    memory_docs_gen().load(Ordering::Relaxed)
+}
+
+/// Register a callback fired when synced memory docs change on disk.
+pub fn set_memory_docs_change_hook(cb: MemoryDocsChangeHook) {
+    *memory_docs_hook().lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Notify UI views and caches that `SOUL.md` or `USER.md` changed via mesh sync.
+pub fn notify_memory_docs_changed() {
+    memory_docs_gen().fetch_add(1, Ordering::Relaxed);
+    let cb = memory_docs_hook()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 fn tombstoned(id: &str) -> bool {
@@ -483,6 +629,7 @@ fn attach_run_with_hook(
     on_stop: Option<Box<dyn FnOnce() + Send>>,
 ) -> Option<RunGuard> {
     let id = safe_id(id).ok()?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     let stamp = next_stamp();
     runs().lock().unwrap_or_else(|err| err.into_inner()).insert(
         id.clone(),
@@ -564,30 +711,11 @@ fn safe_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
-/// First line of the first user message, capped at 80 characters. No model call.
+/// Instant deterministic chat title, stripped of wrappers and conversational
+/// filler prefixes, capped at 52 characters on a clean boundary, and neutered
+/// to `"Chat"` on Tier A/B or third-person text. No model call.
 pub fn local_title(text: &str) -> String {
-    let mut raw = nyx_core::chat_meta::parse_reply_context(text.trim())
-        .1
-        .trim();
-    if let Some(rest) = raw.strip_prefix("<user_query>") {
-        if let Some((body, _)) = rest.split_once("</user_query>") {
-            raw = nyx_core::chat_meta::parse_reply_context(body.trim())
-                .1
-                .trim();
-        }
-    }
-    let line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title: String = collapsed.chars().take(80).collect();
-    if title.is_empty() {
-        "Chat".to_string()
-    } else {
-        title
-    }
+    crate::session_title::deterministic_title(text)
 }
 
 /// A cost in xAI ticks as dollars. A tick is 1e-10 USD (docs.x.ai cost
@@ -746,8 +874,8 @@ fn read_head(path: &Path, fallback_id: &str) -> Option<SessionHead> {
 }
 
 pub fn load_session(id: &str) -> Result<SessionInfo, String> {
-    let _lock = file_lock();
-    load_locked(id)
+    let id = safe_id(id)?.to_string();
+    with_session_lock(&id, || load_locked(&id))
 }
 
 /// Create the originating chat when `/bg` is its first command, so the chat
@@ -776,74 +904,82 @@ pub enum BackgroundSave {
 pub fn record_background_result(id: &str, key: &str, text: &str) -> Result<BackgroundSave, String> {
     let id = safe_id(id)?.to_string();
     let path = session_file(&id)?;
-    let _lock = file_lock();
-    if tombstoned(&id) || !path.is_file() {
-        return Ok(BackgroundSave::ChatDeleted);
-    }
-    let info = load_locked(&id)?;
-    if info
-        .records
-        .iter()
-        .any(|r| matches!(r, Record::BackgroundDelivery(k) if k == key))
-    {
-        return Ok(BackgroundSave::AlreadySaved);
-    }
-    let item = InputItem::Message {
-        role: "assistant".into(),
-        content: vec![ContentPart::InputText(text.to_string())],
-    };
-    // Replace the whole file so a crash keeps either all three records or none.
-    let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
-    for value in [
-        record_json(&Record::Item(redact_reply(&id, &item))),
-        usage_json(&Usage::default(), "", Some(nyx_core::now_ms())),
-        record_json(&Record::BackgroundDelivery(key.to_string())),
-    ] {
-        push_line(&mut bytes, &value)?;
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "session path has no parent".to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("session.jsonl");
-    let tmp = parent.join(format!(".{name}.background.tmp"));
-    let written = (|| -> std::io::Result<()> {
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+    let saved = with_session_lock(&id, || {
+        if tombstoned(&id) || !path.is_file() {
+            return Ok(BackgroundSave::ChatDeleted);
         }
-        let permissions = fs::metadata(&path)?.permissions();
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+        let info = load_locked(&id)?;
+        if info
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::BackgroundDelivery(k) if k == key))
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            return Ok(BackgroundSave::AlreadySaved);
         }
-        let mut file = options.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.set_permissions(permissions)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, &path)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
+        let item = InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(text.to_string())],
+        };
+        let now_ms = nyx_core::now_ms();
+        let mut values = vec![
+            record_json(&Record::Item(redact_reply(&id, &item))),
+            usage_json(&Usage::default(), "", Some(now_ms)),
+            record_json(&Record::BackgroundDelivery(key.to_string())),
+        ];
+        stamp_values_for_turn(&id, &mut values, true, true, now_ms);
+        // Replace the whole file so a crash keeps either all three records or none.
+        let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        for value in &values {
+            push_line(&mut bytes, value)?;
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "session path has no parent".to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session.jsonl");
+        let tmp = parent.join(format!(".{name}.background.tmp"));
+        let written = (|| -> std::io::Result<()> {
+            match fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let permissions = fs::metadata(&path)?.permissions();
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.set_permissions(permissions)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        #[cfg(unix)]
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| err.to_string())?;
+        bump_history();
+        Ok(BackgroundSave::Saved)
+    })?;
+    if saved == BackgroundSave::Saved {
+        drain_pending_after_close(&id);
     }
-    #[cfg(unix)]
-    fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|err| err.to_string())?;
-    bump_history();
-    Ok(BackgroundSave::Saved)
+    Ok(saved)
 }
 
 /// [`load_session`] for a caller that holds [`file_lock`].
@@ -899,13 +1035,17 @@ pub(crate) fn record_turn_with(
     touch(&id, cwd, model)?;
     // The turn's lines go out in one write and one sync: a sync per item cost
     // a 10-tool turn about two dozen fsyncs before Done.
-    let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    let now_ms = nyx_core::now_ms();
+    let items = dedupe_assistant_progress(items);
+    let mut values: Vec<Value> = with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
-        .chain([usage_json(usage, meter, Some(nyx_core::now_ms()))])
-    {
-        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
+        .chain([usage_json(usage, meter, Some(now_ms))])
+        .collect();
+    stamp_values_for_turn(&id, &mut values, false, true, now_ms);
+    let mut lines = Vec::new();
+    for value in &values {
+        serde_json::to_writer(&mut lines, value).map_err(|err| err.to_string())?;
         lines.push(b'\n');
     }
     if tombstoned(&id) {
@@ -914,7 +1054,13 @@ pub(crate) fn record_turn_with(
         return Ok(());
     }
     append_lines(&id, &lines)?;
+    drain_pending_after_close(&id);
     if !tombstoned(&id) {
+        if let Ok(info) = load_session(&id) {
+            if user_ask_turn_count(&info) > 1 {
+                crate::session_title::cancel_upgrade(&id);
+            }
+        }
         let _ = note_title(&id, user_text);
     }
     if tombstoned(&id) {
@@ -932,11 +1078,50 @@ pub(crate) fn note_failed_calls(id: &str, failed: &[String]) -> Result<(), Strin
     if failed.is_empty() {
         return Ok(());
     }
-    let record = Record::FailedCalls(failed.to_vec());
-    append_lines(
-        safe_id(id)?,
-        format!("{}\n", record_json(&record)).as_bytes(),
-    )
+    let id = safe_id(id)?;
+    let now_ms = nyx_core::now_ms();
+    let mut value = record_json(&Record::FailedCalls(failed.to_vec()));
+    let turn_id = nyx_core::mesh_chat::new_sync_turn_id();
+    nyx_core::mesh_chat::stamp_record_value(&mut value, &turn_id, 0, now_ms);
+    let mut line = serde_json::to_vec(&value).map_err(|err| err.to_string())?;
+    line.push(b'\n');
+    append_lines(id, &line)
+}
+
+/// Close an open turn after cancellation, error, or crash recovery by appending
+/// a zero-token `usage` record stamped with the open turn's `turn_id` and next
+/// `seq`, preserving all earlier lines' IDs. Then drains any deferred merges.
+/// Returns `Ok(true)` if an open turn was closed.
+pub fn finalize_interrupted_turn(id: &str) -> Result<bool, String> {
+    let id = safe_id(id)?.to_string();
+    let closed = with_session_lock(&id, || {
+        let path = session_file(&id)?;
+        if tombstoned(&id) || !path.is_file() {
+            return Ok(false);
+        }
+        let info = load_locked(&id)?;
+        if !turn_is_open(&info) {
+            return Ok(false);
+        }
+        let now_ms = nyx_core::now_ms();
+        let mut val = usage_json(&Usage::default(), "", Some(now_ms));
+        stamp_values_for_turn(&id, std::slice::from_mut(&mut val), false, true, now_ms);
+        let mut line = serde_json::to_vec(&val).map_err(|err| err.to_string())?;
+        line.push(b'\n');
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|err| err.to_string())?;
+        file.write_all(&line).map_err(|err| err.to_string())?;
+        file.flush().map_err(|err| err.to_string())?;
+        let _ = file.sync_all();
+        Ok(true)
+    })?;
+    if closed {
+        drain_pending_after_close(&id);
+        bump_history();
+    }
+    Ok(closed)
 }
 
 /// Append turn items mid-run without a usage line. When `open` is true, also
@@ -958,19 +1143,24 @@ pub(crate) fn append_turn_progress(
     if tombstoned(&id) {
         return Ok(());
     }
+    crate::session_title::cancel_upgrade(&id);
     touch(&id, cwd, model)?;
-    let mut lines = Vec::new();
-    for value in with_thoughts(&id, items, thoughts)
+    let now_ms = nyx_core::now_ms();
+    let items = dedupe_assistant_progress(items);
+    let mut values: Vec<Value> = with_thoughts(&id, &items, thoughts)
         .iter()
         .map(record_json)
-        .chain(open.then(|| {
-            json!({
-                "type": TURN_OPEN_RECORD,
-                "at": nyx_core::now_ms(),
-            })
-        }))
-    {
-        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
+        .collect();
+    stamp_values_for_turn(&id, &mut values, open, false, now_ms);
+    if open {
+        values.push(json!({
+            "type": TURN_OPEN_RECORD,
+            "at": now_ms,
+        }));
+    }
+    let mut lines = Vec::new();
+    for value in &values {
+        serde_json::to_writer(&mut lines, value).map_err(|err| err.to_string())?;
         lines.push(b'\n');
     }
     if tombstoned(&id) {
@@ -1059,6 +1249,30 @@ pub(crate) fn with_typed_ask(id: &str, items: &[InputItem]) -> Vec<InputItem> {
         .cloned()
     {
         crate::route::cleanup::restore_typed(&mut out, &sent, &typed);
+    }
+    out
+}
+
+/// Drop a second assistant message whose trimmed text matches the previous
+/// assistant in the same batch, so a mid-run flush cannot save the same copy twice.
+fn dedupe_assistant_progress(items: &[InputItem]) -> Vec<InputItem> {
+    let mut out: Vec<InputItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if let InputItem::Message { role, content } = item {
+            if role == "assistant" {
+                let text = message_text(content);
+                if let Some(InputItem::Message {
+                    role: prev_role,
+                    content: prev,
+                }) = out.last()
+                {
+                    if prev_role == "assistant" && message_text(prev).trim() == text.trim() {
+                        out.pop();
+                    }
+                }
+            }
+        }
+        out.push(item.clone());
     }
     out
 }
@@ -1208,16 +1422,22 @@ fn write_compaction(
         return Ok(());
     }
     let mut lines = Vec::new();
-    let at = Some(nyx_core::now_ms());
-    let values = before
+    let at = nyx_core::now_ms();
+    let mut values: Vec<Value> = before
         .iter()
         .map(record_json)
-        .chain([compaction_json(items, turn), usage_json(usage, meter, at)]);
-    for value in values {
-        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
+        .chain([
+            compaction_json(items, turn),
+            usage_json(usage, meter, Some(at)),
+        ])
+        .collect();
+    stamp_values_for_turn(&id, &mut values, false, true, at);
+    for value in &values {
+        serde_json::to_writer(&mut lines, value).map_err(|err| err.to_string())?;
         lines.push(b'\n');
     }
     append_lines(&id, &lines)?;
+    drain_pending_after_close(&id);
     if tombstoned(&id) {
         let _ = take_typed_ask(&id);
         remove_chat_files(&id)?;
@@ -1247,7 +1467,11 @@ pub fn record_usage(
         remove_chat_files(&id)?;
         return Ok(());
     }
-    append_json(&id, &usage_json(usage, meter, None))?;
+    let now_ms = nyx_core::now_ms();
+    let mut val = usage_json(usage, meter, None);
+    stamp_values_for_turn(&id, std::slice::from_mut(&mut val), false, true, now_ms);
+    append_json(&id, &val)?;
+    drain_pending_after_close(&id);
     if tombstoned(&id) {
         remove_chat_files(&id)?;
         return Ok(());
@@ -1273,8 +1497,16 @@ pub fn append_reaction(id: &str, entry: &ReactionEntry, removed: bool) -> Result
         arm: trimmed(entry.arm.as_deref()),
         burst: entry.burst,
     };
+    let ts_ms = if entry.ts_ms > 0 {
+        entry.ts_ms
+    } else {
+        nyx_core::now_ms()
+    };
     touch(&id, "", entry.model.as_deref().unwrap_or(""))?;
-    append_json(&id, &record_json(&Record::Reaction { entry, removed }))?;
+    let mut val = record_json(&Record::Reaction { entry, removed });
+    let turn_id = nyx_core::mesh_chat::new_sync_turn_id();
+    nyx_core::mesh_chat::stamp_record_value(&mut val, &turn_id, 0, ts_ms);
+    append_json(&id, &val)?;
     bump_history();
     Ok(())
 }
@@ -1293,15 +1525,15 @@ pub fn append_reply_link(id: &str, message_id: &str, reply: &ReplyRef) -> Result
         return Ok(());
     }
     touch(&id, "", "")?;
-    append_json(
-        &id,
-        &record_json(&Record::ReplyLink {
-            message_id: message_id.trim().to_string(),
-            reply_to_id: reply.id.trim().to_string(),
-            reply_to_role: reply.role.trim().to_string(),
-            reply_to_text: reply.text.clone(),
-        }),
-    )?;
+    let mut val = record_json(&Record::ReplyLink {
+        message_id: message_id.trim().to_string(),
+        reply_to_id: reply.id.trim().to_string(),
+        reply_to_role: reply.role.trim().to_string(),
+        reply_to_text: reply.text.clone(),
+    });
+    let turn_id = nyx_core::mesh_chat::new_sync_turn_id();
+    nyx_core::mesh_chat::stamp_record_value(&mut val, &turn_id, 0, nyx_core::now_ms());
+    append_json(&id, &val)?;
     Ok(())
 }
 
@@ -1320,18 +1552,18 @@ pub fn append_turn_route(
         return Ok(());
     }
     touch(&id, "", model)?;
-    append_json(
-        &id,
-        &record_json(&Record::TurnRoute {
-            message_id: message_id.trim().to_string(),
-            origin: TurnOrigin {
-                model: model.trim().to_string(),
-                route: route.trim().to_string(),
-                kind: trimmed(kind),
-                arm: trimmed(arm),
-            },
-        }),
-    )?;
+    let mut val = record_json(&Record::TurnRoute {
+        message_id: message_id.trim().to_string(),
+        origin: TurnOrigin {
+            model: model.trim().to_string(),
+            route: route.trim().to_string(),
+            kind: trimmed(kind),
+            arm: trimmed(arm),
+        },
+    });
+    let turn_id = nyx_core::mesh_chat::new_sync_turn_id();
+    nyx_core::mesh_chat::stamp_record_value(&mut val, &turn_id, 0, nyx_core::now_ms());
+    append_json(&id, &val)?;
     Ok(())
 }
 
@@ -1438,44 +1670,49 @@ pub fn turn_routes(info: &SessionInfo) -> BTreeMap<String, TurnOrigin> {
 pub fn fork_session(id: &str) -> Result<SessionInfo, String> {
     let mut info = load_session(id)?;
     let new_id = format!("native-{}", nyx_core::uid("n"));
-    info.forked_from = std::mem::replace(&mut info.id, new_id);
+    info.forked_from = std::mem::replace(&mut info.id, new_id.clone());
     info.created = nyx_core::now_ms();
-    let _lock = file_lock();
-    write_session(&info)?;
+    with_session_lock(&new_id, || write_session(&info))?;
     bump_history();
     Ok(info)
 }
 
 pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
-    let title = local_title(title);
+    let title = crate::session_title::sanitize_user_rename(title);
     let id = safe_id(id)?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     if tombstoned(&id) {
         return Ok(());
     }
-    let lock = file_lock();
-    match load_locked(&id) {
-        Ok(mut info) => {
-            info.title = title;
-            info.renamed = true;
-            write_session(&info)?;
+    let now_ms = nyx_core::now_ms();
+    with_session_lock(&id, || {
+        let path = session_file(&id)?;
+        if path.is_file() {
+            // Existing sessions: never fall through to an empty write_session —
+            // a header-update failure must propagate so history is preserved.
+            update_header_in_place_locked(&path, |map| {
+                map.insert("title".into(), json!(title));
+                map.insert("renamed".into(), json!(true));
+                map.insert("titleProvenance".into(), json!(TitleProvenance::User));
+                map.insert("titleUpdatedMs".into(), json!(now_ms));
+            })?;
+            return Ok(());
         }
-        Err(_) => {
-            let info = SessionInfo {
-                id: id.clone(),
-                title,
-                created: nyx_core::now_ms(),
-                cwd: String::new(),
-                model: String::new(),
-                renamed: true,
-                usage: Usage::default(),
-                meter: String::new(),
-                forked_from: String::new(),
-                records: Vec::new(),
-            };
-            write_session(&info)?;
-        }
-    }
-    drop(lock);
+        let info = SessionInfo {
+            id: id.clone(),
+            title,
+            created: now_ms,
+            cwd: String::new(),
+            model: String::new(),
+            renamed: true,
+            title_provenance: TitleProvenance::User,
+            usage: Usage::default(),
+            meter: String::new(),
+            forked_from: String::new(),
+            records: Vec::new(),
+        };
+        write_session(&info)
+    })?;
     bump_history();
     Ok(())
 }
@@ -1508,6 +1745,7 @@ pub fn live_session_ids() -> HashSet<String> {
 /// Cancel any run bound to this id, then remove the file and its span trace.
 pub fn delete_session(id: &str) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
+    crate::session_title::cancel_upgrade(&id);
     let path = session_file(&id)?;
     let workspace = read_head(&path, &id)
         .map(|head| {
@@ -1529,15 +1767,21 @@ pub fn delete_session(id: &str) -> Result<(), String> {
         json!({"reason": "delete"}),
     );
     drop(_hooks);
-    let _lock = file_lock();
-    tombstone(&id);
-    crate::tools::lsp::shutdown_session(&id);
-    stop_run(&id);
-    if path.is_file() {
-        fs::remove_file(&path).map_err(|err| err.to_string())?;
-    }
-    let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
-    drop(_lock);
+    with_session_lock(&id, || {
+        tombstone(&id);
+        active_turns()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        crate::tools::lsp::shutdown_session(&id);
+        stop_run(&id);
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|err| err.to_string())?;
+        }
+        let _ =
+            crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
+        Ok(())
+    })?;
     let root = sessions_dir();
     let media = root.join(&id);
     let real_dir = fs::symlink_metadata(&media).is_ok_and(|meta| meta.is_dir());
@@ -1654,71 +1898,74 @@ pub fn forget_message(id: &str, what: Forget<'_>) -> Result<Forgotten, String> {
     if running || replying {
         return Err(FORGET_BUSY.into());
     }
-    let lock = file_lock();
-    if !session_file(&id)?.is_file() {
-        return Ok(Forgotten::NotSaved);
-    }
-    let mut info = load_locked(&id)?;
-    let visible = visible_slots(&info.records);
-    // An ask goes out as typed, or with a note the app put before or after it
-    // (a resume recap, a skill's follow-up). Exact matches win; the wrapped
-    // ones count only when there aren't enough exact ones to reach `later`.
-    let asks: Vec<(usize, String)> = visible
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (_, item))| user_text(item).map(|t| (i, squash(&t))))
-        .collect();
-    let ask_at = |text: &str, later: usize| -> Option<usize> {
-        let want = squash(text);
-        if want.is_empty() {
-            return None;
+    let forgot = with_session_lock(&id, || {
+        if !session_file(&id)?.is_file() {
+            return Ok(Forgotten::NotSaved);
         }
-        let pick = |hit: &dyn Fn(&str) -> bool| {
-            asks.iter()
-                .filter(|(_, t)| hit(t))
-                .map(|(i, _)| *i)
-                .rev()
-                .nth(later)
-        };
-        pick(&|t| t == want).or_else(|| pick(&|t| wraps(t, &want)))
-    };
-    let doomed: Vec<Slot> = match what {
-        Forget::Ask { text, later } => match ask_at(text, later) {
-            Some(i) => vec![visible[i].0],
-            None => Vec::new(),
-        },
-        Forget::Reply { ask } => {
-            let start = match ask {
-                Some((text, later)) => ask_at(text, later).map(|i| i + 1),
-                None => Some(0),
-            };
-            match start {
-                Some(start) => {
-                    let mut reply: Vec<Slot> = visible[start..]
-                        .iter()
-                        .take_while(|(_, item)| user_text(item).is_none())
-                        .filter(|(_, item)| is_reply_item(item))
-                        .map(|(slot, _)| *slot)
-                        .collect();
-                    let ask = start.checked_sub(1).map(|i| visible[i].0);
-                    let thoughts = reply_thoughts(&info.records, ask, &reply);
-                    reply.extend(thoughts);
-                    reply
-                }
-                None => Vec::new(),
+        let mut info = load_locked(&id)?;
+        let visible = visible_slots(&info.records);
+        // An ask goes out as typed, or with a note the app put before or after it
+        // (a resume recap, a skill's follow-up). Exact matches win; the wrapped
+        // ones count only when there aren't enough exact ones to reach `later`.
+        let asks: Vec<(usize, String)> = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, item))| user_text(item).map(|t| (i, squash(&t))))
+            .collect();
+        let ask_at = |text: &str, later: usize| -> Option<usize> {
+            let want = squash(text);
+            if want.is_empty() {
+                return None;
             }
+            let pick = |hit: &dyn Fn(&str) -> bool| {
+                asks.iter()
+                    .filter(|(_, t)| hit(t))
+                    .map(|(i, _)| *i)
+                    .rev()
+                    .nth(later)
+            };
+            pick(&|t| t == want).or_else(|| pick(&|t| wraps(t, &want)))
+        };
+        let doomed: Vec<Slot> = match what {
+            Forget::Ask { text, later } => match ask_at(text, later) {
+                Some(i) => vec![visible[i].0],
+                None => Vec::new(),
+            },
+            Forget::Reply { ask } => {
+                let start = match ask {
+                    Some((text, later)) => ask_at(text, later).map(|i| i + 1),
+                    None => Some(0),
+                };
+                match start {
+                    Some(start) => {
+                        let mut reply: Vec<Slot> = visible[start..]
+                            .iter()
+                            .take_while(|(_, item)| user_text(item).is_none())
+                            .filter(|(_, item)| is_reply_item(item))
+                            .map(|(slot, _)| *slot)
+                            .collect();
+                        let ask = start.checked_sub(1).map(|i| visible[i].0);
+                        let thoughts = reply_thoughts(&info.records, ask, &reply);
+                        reply.extend(thoughts);
+                        reply
+                    }
+                    None => Vec::new(),
+                }
+            }
+        };
+        if doomed.is_empty() {
+            return Ok(Forgotten::NotSaved);
         }
-    };
-    if doomed.is_empty() {
-        return Ok(Forgotten::NotSaved);
+        let id_map = message_id_remap(&visible, &doomed);
+        drop_slots(&mut info.records, &doomed);
+        remap_post_compaction_metadata(&mut info.records, &id_map);
+        write_session(&info)?;
+        Ok(Forgotten::Removed)
+    })?;
+    if forgot == Forgotten::Removed {
+        bump_history();
     }
-    let id_map = message_id_remap(&visible, &doomed);
-    drop_slots(&mut info.records, &doomed);
-    remap_post_compaction_metadata(&mut info.records, &id_map);
-    write_session(&info)?;
-    drop(lock);
-    bump_history();
-    Ok(Forgotten::Removed)
+    Ok(forgot)
 }
 
 fn message_id_remap(visible: &[(Slot, InputItem)], doomed: &[Slot]) -> HashMap<String, String> {
@@ -1871,6 +2118,47 @@ fn reply_thoughts(records: &[Record], ask: Option<Slot>, reply: &[Slot]) -> Vec<
         .collect()
 }
 
+/// Pair each Kept compaction item to the Top record it stands for, using the
+/// same newest-first occurrence matching as [`replay`]. Earlier duplicates
+/// map to earlier Tops; later duplicates map to later Tops.
+fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
+    let Some(Record::Compaction { items, own, .. }) = records.get(comp_i) else {
+        return HashMap::new();
+    };
+    let first_own = items.len() - *own;
+    let since = records[..comp_i]
+        .iter()
+        .rposition(|r| matches!(r, Record::Usage { .. }))
+        .map_or(0, |u| u + 1);
+    let mut map = HashMap::new();
+    let pair_region = |kept_js: &[usize],
+                       range: std::ops::Range<usize>,
+                       map: &mut HashMap<usize, usize>| {
+        let tops: Vec<usize> = records[range.clone()]
+            .iter()
+            .enumerate()
+            .filter_map(|(off, rec)| matches!(rec, Record::Item(_)).then_some(range.start + off))
+            .collect();
+        let mut left = tops.len();
+        for &j in kept_js.iter().rev() {
+            let Some(target) = items.get(j) else {
+                continue;
+            };
+            if let Some(pos) = tops[..left].iter().rposition(
+                |&ti| matches!(&records[ti], Record::Item(item) if shows_same(item, target)),
+            ) {
+                map.insert(j, tops[pos]);
+                left = pos;
+            }
+        }
+    };
+    let prior: Vec<usize> = (0..first_own).collect();
+    let own_js: Vec<usize> = (first_own..items.len()).collect();
+    pair_region(&prior, 0..since, &mut map);
+    pair_region(&own_js, since..comp_i, &mut map);
+    map
+}
+
 fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
     let mut kept: Vec<(usize, Vec<usize>)> = Vec::new();
     for slot in doomed {
@@ -1878,6 +2166,19 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
             match kept.iter_mut().find(|(at, _)| *at == i) {
                 Some((_, js)) => js.push(j),
                 None => kept.push((i, vec![j])),
+            }
+        }
+    }
+    // Display keeps the original Top lines across compaction. When a Kept
+    // copy is forgotten, drop the Top that stands for that same occurrence
+    // (occurrence-aligned), never every Top with the same text and never the
+    // wrong duplicate.
+    let mut also_top: Vec<usize> = Vec::new();
+    for &(comp_i, ref js) in &kept {
+        let paired = kept_to_top_map(records, comp_i);
+        for &j in js {
+            if let Some(&ti) = paired.get(&j) {
+                also_top.push(ti);
             }
         }
     }
@@ -1895,7 +2196,7 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
     }
     let mut i = 0;
     records.retain(|_| {
-        let keep = !doomed.contains(&Slot::Top(i));
+        let keep = !doomed.contains(&Slot::Top(i)) && !also_top.contains(&i);
         i += 1;
         keep
     });
@@ -1946,6 +2247,7 @@ fn squash(text: &str) -> String {
 pub fn export_markdown(id: &str) -> Result<String, String> {
     let info = load_session(id)?;
     let mut out = format!("# {}\n", info.title);
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, .. }) if role == "system" => {}
@@ -1960,8 +2262,12 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
                     continue;
                 }
                 let text = if shown_role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
+                    nyx_core::scrub_visible_assistant_text_for(
+                        &text,
+                        nyx_core::user_requested_writing(&last_user_ask),
+                    )
                 } else {
+                    last_user_ask = text.clone();
                     text
                 };
                 if text.trim().is_empty() {
@@ -2293,6 +2599,7 @@ pub enum ShownRow {
 /// call and result where it ran.
 pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
     let mut rows = Vec::new();
+    let mut last_user_ask = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
@@ -2306,12 +2613,41 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                 if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
                     continue;
                 }
-                let text = if role == "assistant" {
-                    nyx_core::scrub_visible_assistant_text(&text)
-                } else {
-                    text
-                };
+                if role == "assistant" {
+                    let writing = nyx_core::user_requested_writing(&last_user_ask);
+                    let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
+                    let parts = nyx_core::scrub_leaked_assistant_for(&text, writing);
+                    if parts.leaked && parts.answer.trim().is_empty() {
+                        if !parts.thought.trim().is_empty() {
+                            rows.push(ShownRow::Thought(parts.thought.into()));
+                        }
+                        continue;
+                    }
+                    let scrubbed = if parts.leaked {
+                        parts.answer
+                    } else {
+                        nyx_core::scrub_visible_assistant_text_for(&text, writing)
+                    };
+                    let text = nyx_core::collapse_exact_repeat_with(&scrubbed, keep);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    if rows.last().is_some_and(|row| {
+                        matches!(
+                            row,
+                            ShownRow::Message {
+                                role: "assistant",
+                                text: prev
+                            } if prev.trim() == text.trim()
+                        )
+                    }) {
+                        continue;
+                    }
+                    rows.push(ShownRow::Message { role, text });
+                    continue;
+                }
                 if !text.trim().is_empty() {
+                    last_user_ask = text.clone();
                     rows.push(ShownRow::Message { role, text });
                 }
             }
@@ -2394,24 +2730,129 @@ fn default_title(title: &str, id: &str) -> bool {
     title.is_empty() || title == "Chat" || title == id
 }
 
+/// Update only selected fields on line 0 (the JSON header) of a session file,
+/// preserving ALL unknown header keys and every subsequent line byte-for-byte
+/// (including `syncId`, `syncTs`, `syncTurn`, `syncSeq`, and `turn_open`).
+/// Caller must hold [`with_session_lock`].
+fn update_header_in_place_locked(
+    path: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> Result<(), String> {
+    let raw = fs::read(path).map_err(|err| err.to_string())?;
+    // Skip leading empty lines so this matches `split_kept_lines` / `read_session`.
+    let mut offset = 0usize;
+    loop {
+        if offset >= raw.len() {
+            return Err("session header line is incomplete".into());
+        }
+        let Some(rel_nl) = raw[offset..].iter().position(|&b| b == b'\n') else {
+            return Err("session header line is incomplete".into());
+        };
+        let line = &raw[offset..offset + rel_nl];
+        if line.iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r') {
+            offset += rel_nl + 1;
+            continue;
+        }
+        let head_str = std::str::from_utf8(line).map_err(|err| err.to_string())?;
+        let mut head: Value = serde_json::from_str(head_str).map_err(|err| err.to_string())?;
+        let Some(map) = head.as_object_mut() else {
+            return Err("session header is not a JSON object".into());
+        };
+        if map.get("engine").and_then(Value::as_str) != Some(ENGINE) {
+            return Err("not a native session".into());
+        }
+        mutate(map);
+        let mut buf = Vec::new();
+        if offset > 0 {
+            buf.extend_from_slice(&raw[..offset]);
+        }
+        buf.extend(serde_json::to_vec(&head).map_err(|err| err.to_string())?);
+        buf.extend_from_slice(&raw[offset + rel_nl..]);
+        return nyx_core::work_file::write_private_atomic(path, &buf);
+    }
+}
+
+fn user_ask_turn_count(info: &SessionInfo) -> usize {
+    user_lines(info)
+        .into_iter()
+        .filter(|l| l.kind == UserKind::Ask)
+        .count()
+}
+
+pub(crate) fn can_upgrade_title_after_turn_one(id: &str) -> bool {
+    let Ok(id) = safe_id(id) else {
+        return false;
+    };
+    if tombstoned(id) {
+        return false;
+    }
+    with_session_lock(id, || load_locked(id))
+        .map(|info| {
+            !info.renamed
+                && info.title_provenance == TitleProvenance::Derived
+                && user_ask_turn_count(&info) == 1
+        })
+        .unwrap_or(false)
+}
+
+/// Atomically recheck cancel flag, tombstone, provenance, and turn count before
+/// upgrading a session title from `Derived` to `LocalModel`.
+pub(crate) fn apply_local_model_title(
+    id: &str,
+    title: &str,
+    cancel: &CancelToken,
+) -> Result<bool, String> {
+    let id = safe_id(id)?.to_string();
+    let applied = with_session_lock(&id, || {
+        if cancel.is_cancelled() || tombstoned(&id) {
+            return Ok(false);
+        }
+        let info = load_locked(&id)?;
+        if info.renamed
+            || info.title_provenance >= TitleProvenance::LocalModel
+            || user_ask_turn_count(&info) != 1
+        {
+            return Ok(false);
+        }
+        let path = session_file(&id)?;
+        let now_ms = nyx_core::now_ms();
+        update_header_in_place_locked(&path, |map| {
+            map.insert("title".into(), json!(title));
+            map.insert("titleProvenance".into(), json!(TitleProvenance::LocalModel));
+            map.insert("titleUpdatedMs".into(), json!(now_ms));
+        })?;
+        Ok(true)
+    })?;
+    if applied {
+        bump_history();
+    }
+    Ok(applied)
+}
+
 fn note_title(id: &str, user_text: &str) -> Result<(), String> {
     if user_text.trim().is_empty() || tombstoned(id) {
         return Ok(());
     }
-    let _lock = file_lock();
-    let mut info = load_locked(id)?;
-    if info.renamed || !default_title(&info.title, id) {
-        return Ok(());
-    }
-    let title = local_title(user_text);
-    if title == info.title {
-        return Ok(());
-    }
-    info.title = title;
-    if tombstoned(id) {
-        return Ok(());
-    }
-    write_session(&info)
+    with_session_lock(id, || {
+        let info = load_locked(id)?;
+        if info.renamed
+            || info.title_provenance > TitleProvenance::Derived
+            || !default_title(&info.title, id)
+        {
+            return Ok(());
+        }
+        let title = local_title(user_text);
+        if title == info.title || tombstoned(id) {
+            return Ok(());
+        }
+        let path = session_file(id)?;
+        let now_ms = nyx_core::now_ms();
+        update_header_in_place_locked(&path, |map| {
+            map.insert("title".into(), json!(title));
+            map.insert("titleProvenance".into(), json!(TitleProvenance::Derived));
+            map.insert("titleUpdatedMs".into(), json!(now_ms));
+        })
+    })
 }
 
 fn touch(id: &str, cwd: &str, model: &str) -> Result<(), String> {
@@ -2419,44 +2860,46 @@ fn touch(id: &str, cwd: &str, model: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = session_file(id)?;
-    let _lock = file_lock();
-    if tombstoned(id) {
-        return Ok(());
-    }
-    // A file with no whole line yet (a header torn by a crash, or the empty
-    // file its repair leaves) gets the header again: a turn appended after
-    // it would otherwise read back as a chat with no header.
-    let headless = path.is_file() && !has_whole_line(&path);
-    if path.is_file() && !headless {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let header = header_json(&SessionHead {
-        id: id.to_string(),
-        title: "Chat".into(),
-        created: nyx_core::now_ms(),
-        cwd: cwd.to_string(),
-        model: model.to_string(),
-        renamed: false,
-        forked_from: String::new(),
-    });
-    let mut bytes = serde_json::to_vec(&header).map_err(|err| err.to_string())?;
-    bytes.push(b'\n');
-    if headless {
-        return replace_file(&path, &bytes);
-    }
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(&bytes).map_err(|err| err.to_string())?;
-            file.flush().map_err(|err| err.to_string())?;
-            let _ = file.sync_all();
-            Ok(())
+    with_session_lock(id, || {
+        if tombstoned(id) {
+            return Ok(());
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err.to_string()),
-    }
+        // A file with no whole line yet (a header torn by a crash, or the empty
+        // file its repair leaves) gets the header again: a turn appended after
+        // it would otherwise read back as a chat with no header.
+        let headless = path.is_file() && !has_whole_line(&path);
+        if path.is_file() && !headless {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let header = header_json(&SessionHead {
+            id: id.to_string(),
+            title: "Chat".into(),
+            created: nyx_core::now_ms(),
+            cwd: cwd.to_string(),
+            model: model.to_string(),
+            renamed: false,
+            title_provenance: TitleProvenance::Derived,
+            forked_from: String::new(),
+        });
+        let mut bytes = serde_json::to_vec(&header).map_err(|err| err.to_string())?;
+        bytes.push(b'\n');
+        if headless {
+            return replace_file(&path, &bytes);
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(&bytes).map_err(|err| err.to_string())?;
+                file.flush().map_err(|err| err.to_string())?;
+                let _ = file.sync_all();
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    })
 }
 
 /// The file holds a `\n`-ended line that is not blank: what
@@ -2490,21 +2933,22 @@ fn append_lines(id: &str, lines: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let path = session_file(id)?;
-    let _lock = file_lock();
-    if tombstoned(id) || !path.is_file() {
-        return Ok(());
-    }
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .map_err(|err| err.to_string())?;
-    file.write_all(lines).map_err(|err| err.to_string())?;
-    file.flush().map_err(|err| err.to_string())?;
-    let _ = file.sync_all();
-    Ok(())
+    with_session_lock(id, || {
+        if tombstoned(id) || !path.is_file() {
+            return Ok(());
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|err| err.to_string())?;
+        file.write_all(lines).map_err(|err| err.to_string())?;
+        file.flush().map_err(|err| err.to_string())?;
+        let _ = file.sync_all();
+        Ok(())
+    })
 }
 
-/// Replace the whole file. The caller holds [`file_lock`] from before it read
+/// Replace the whole file. The caller holds [`with_session_lock`] from before it read
 /// what it writes back.
 fn write_session(info: &SessionInfo) -> Result<(), String> {
     if tombstoned(&info.id) {
@@ -2521,6 +2965,7 @@ fn write_session(info: &SessionInfo) -> Result<(), String> {
             cwd: info.cwd.clone(),
             model: info.model.clone(),
             renamed: info.renamed,
+            title_provenance: info.title_provenance,
             forked_from: info.forked_from.clone(),
         }),
     )?;
@@ -2584,9 +3029,11 @@ fn read_session(path: &Path, fallback_id: &str, repair: bool) -> Result<SessionI
         }
     }
     if repair && torn {
-        let info = assemble(header, records);
-        write_session(&info)?;
-        return Ok(info);
+        // Rewrite ONLY the valid kept raw lines so unknown header keys,
+        // unknown record types, and write-time `sync*` stamps survive intact.
+        let mut repaired = lines.join("\n").into_bytes();
+        repaired.push(b'\n');
+        nyx_core::work_file::write_private_atomic(path, &repaired)?;
     }
     Ok(assemble(header, records))
 }
@@ -2614,6 +3061,7 @@ fn assemble(header: SessionHead, records: Vec<Record>) -> SessionInfo {
         cwd: header.cwd,
         model: header.model,
         renamed: header.renamed,
+        title_provenance: header.title_provenance,
         usage,
         meter,
         forked_from: header.forked_from,
@@ -2655,6 +3103,21 @@ fn parse_header(value: &Value, fallback_id: &str) -> Option<SessionHead> {
         id
     };
     let title = string_field(value, "title");
+    let raw_renamed = value
+        .get("renamed")
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let title_provenance = match value
+        .get("titleProvenance")
+        .and_then(Value::as_str)
+    {
+        Some("user") => TitleProvenance::User,
+        Some("local_model") => TitleProvenance::LocalModel,
+        Some("derived") => TitleProvenance::Derived,
+        _ if raw_renamed => TitleProvenance::User,
+        _ => TitleProvenance::Derived,
+    };
+    let renamed = raw_renamed || title_provenance == TitleProvenance::User;
     Some(SessionHead {
         id,
         title: if title.is_empty() {
@@ -2665,10 +3128,8 @@ fn parse_header(value: &Value, fallback_id: &str) -> Option<SessionHead> {
         created: u64_field(value, "created"),
         cwd: string_field(value, "cwd"),
         model: string_field(value, "model"),
-        renamed: value
-            .get("renamed")
-            .and_then(|flag| flag.as_bool())
-            .unwrap_or(false),
+        renamed,
+        title_provenance,
         forked_from: string_field(value, "forkedFrom"),
     })
 }
@@ -2821,42 +3282,28 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
     items
 }
 
-/// Items before a compaction marker drop out of the transcript. Usage lines stay.
+/// Display transcript: keep every original saved line. A compaction marker
+/// never drops or replaces earlier visible records. Non-artifact items from
+/// the compaction that were never saved on their own lines (the `own` tail,
+/// or a kept ask/reply with no Top copy) are appended once. Model context
+/// still uses [`replay_items`].
 fn visible_records(records: &[Record]) -> Vec<Record> {
     let mut out = Vec::new();
     for record in records {
         match record {
-            Record::Compaction { items, own, .. } => {
-                // The compacting turn's thoughts, saved just before it.
-                let since = out
-                    .iter()
-                    .rposition(|entry| matches!(entry, Record::Usage { .. }))
-                    .map_or(0, |at| at + 1);
-                let thoughts: Vec<Record> = if *own == 0 {
-                    Vec::new()
-                } else {
-                    out[since..]
-                        .iter()
-                        .filter(|entry| matches!(entry, Record::Thought(_)))
-                        .cloned()
-                        .collect()
-                };
-                out.retain(|entry| {
-                    matches!(
-                        entry,
-                        Record::Usage { .. }
-                            | Record::Reaction { .. }
-                            | Record::ReplyLink { .. }
-                            | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. }
-                            | Record::BackgroundDelivery(_)
-                            | Record::FailedCalls(_)
-                    )
-                });
-                let first_own = items.len() - own;
-                for (j, item) in items.iter().enumerate() {
-                    if j == first_own {
-                        out.extend(thoughts.iter().cloned());
+            Record::Compaction { items, .. } => {
+                // Thoughts of a mid-turn compact sit just before the marker
+                // and are already in `out`. Recover any compaction item that
+                // is not an artifact and not already present as a saved line.
+                for item in items {
+                    if crate::compact::is_compaction_message(item) {
+                        continue;
+                    }
+                    if out.iter().any(|entry| match entry {
+                        Record::Item(existing) => shows_same(existing, item),
+                        _ => false,
+                    }) {
+                        continue;
                     }
                     out.push(Record::Item(item.clone()));
                 }
@@ -2876,6 +3323,7 @@ fn header_json(header: &SessionHead) -> Value {
         "model": header.model,
         "engine": ENGINE,
         "renamed": header.renamed,
+        "titleProvenance": header.title_provenance,
     });
     if !header.forked_from.is_empty() {
         value["forkedFrom"] = json!(header.forked_from);
@@ -3200,6 +3648,17 @@ mod tests {
                             "{at} not in {before}..={after}"
                         );
                     }
+                    let obj = value.as_object_mut().unwrap();
+                    assert!(obj
+                        .remove("syncId")
+                        .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                        .unwrap_or(false));
+                    assert!(obj.remove("syncTs").and_then(|v| v.as_u64()).is_some());
+                    assert!(obj
+                        .remove("syncTurn")
+                        .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                        .unwrap_or(false));
+                    assert!(obj.remove("syncSeq").and_then(|v| v.as_u64()).is_some());
                     value
                 })
                 .collect()
@@ -3447,27 +3906,336 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let info = load_session(id).unwrap();
+        // Display keeps the full original transcript (minus the forgotten
+        // reply). Compaction artifacts never appear as chat lines.
         assert_eq!(
             message_pairs(&info)
                 .into_iter()
                 .map(|(_, text)| text)
                 .collect::<Vec<_>>(),
             [
-                format!(
-                    "{}\n[image]",
-                    crate::compact::message_text(&summary_of("Dock."))
-                ),
-                "and the bar\n[image]".to_string()
+                "fix the dock\n[image]".to_string(),
+                "On it.".to_string(),
+                "and the bar\n[image]".to_string(),
             ],
-            "the reply is gone"
+            "the reply is gone; summary stays model-only"
         );
         let times = user_turn_times(&info);
         assert_eq!(times.len(), 2, "{times:?}");
         assert_eq!(times[1], Some(2_000));
         assert_ne!(times[0], Some(2_000));
-        // The deleted reply's saved copy is still under the compaction, so it
-        // counts with what the compaction hid.
-        assert_eq!(compacted_messages(&info), 3);
+        // Forget removes the reply from both the compaction's kept items and
+        // its original Top line, so only the first ask+reply stay hidden.
+        assert_eq!(compacted_messages(&info), 2);
+    }
+
+    #[test]
+    fn forgetting_latest_duplicate_ask_after_compaction_keeps_the_earlier_one() {
+        let (_dir, _guard) = isolated("dup-continue");
+        let id = "native-dup-continue";
+        let first = [user("continue"), assistant("Step one done.")];
+        let second = [user("continue"), assistant("Step two done.")];
+        write_timed(id, &[(&first, 1_000), (&second, 2_000)]);
+        // Compaction keeps only the latest "continue" (and its reply).
+        let summary = summary_of("Two continues.");
+        let kept = [summary, second[0].clone(), second[1].clone()];
+        record_compaction(id, "/work", "grok-4.7", &kept, &Usage::default(), "").unwrap();
+        // Display still has both asks.
+        let before = message_pairs(&load_session(id).unwrap())
+            .into_iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            before,
+            [
+                "continue\n[image]".to_string(),
+                "continue\n[image]".to_string(),
+            ],
+            "{before:?}"
+        );
+        // Forget only the latest "continue" (model view has one; later=0).
+        let what = Forget::Ask {
+            text: "continue",
+            later: 0,
+        };
+        assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
+        let info = load_session(id).unwrap();
+        let asks = message_pairs(&info)
+            .into_iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asks,
+            ["continue\n[image]".to_string()],
+            "earlier continue must survive: {asks:?}"
+        );
+        assert!(
+            message_pairs(&info)
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step one done."),
+            "earlier reply stays: {:?}",
+            message_pairs(&info)
+        );
+        // Model context lost the kept ask; display still has the earlier Top.
+        let input_asks: Vec<_> = info
+            .input()
+            .iter()
+            .filter_map(user_text)
+            .filter(|t| {
+                let s = squash(t);
+                s == "continue" || wraps(&s, "continue")
+            })
+            .collect();
+        assert!(
+            input_asks.is_empty(),
+            "model no longer sees the forgotten kept ask: {input_asks:?}"
+        );
+    }
+
+    #[test]
+    fn forgetting_earlier_duplicate_ask_after_compaction_keeps_the_later_one() {
+        let (_dir, _guard) = isolated("dup-continue-earlier");
+        let id = "native-dup-continue-earlier";
+        let first = [user("continue"), assistant("Step one done.")];
+        let second = [user("continue"), assistant("Step two done.")];
+        write_timed(id, &[(&first, 1_000), (&second, 2_000)]);
+        // Compaction keeps both "continue" asks (and their replies).
+        let summary = summary_of("Two continues.");
+        let kept = [
+            summary,
+            first[0].clone(),
+            first[1].clone(),
+            second[0].clone(),
+            second[1].clone(),
+        ];
+        record_compaction(id, "/work", "grok-4.7", &kept, &Usage::default(), "").unwrap();
+        assert_eq!(
+            message_pairs(&load_session(id).unwrap())
+                .into_iter()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>(),
+            [
+                "continue
+[image]"
+                    .to_string(),
+                "continue
+[image]"
+                    .to_string(),
+            ]
+        );
+        // Forget the earlier "continue" (later=1 from the end of model asks).
+        let what = Forget::Ask {
+            text: "continue",
+            later: 1,
+        };
+        assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
+        let info = load_session(id).unwrap();
+        let pairs = message_pairs(&info);
+        let asks: Vec<_> = pairs
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(
+            asks,
+            ["continue
+[image]"
+                .to_string()],
+            "later continue must survive: {asks:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step two done."),
+            "later reply stays: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step one done."),
+            "earlier reply stays (ask-only forget): {pairs:?}"
+        );
+        // Model still has the later kept continue, not the earlier one.
+        let input_asks: Vec<_> = info
+            .input()
+            .iter()
+            .filter_map(user_text)
+            .filter(|t| {
+                let s = squash(t);
+                s == "continue" || wraps(&s, "continue")
+            })
+            .collect();
+        assert_eq!(
+            input_asks.len(),
+            1,
+            "exactly one continue left in model input: {input_asks:?}"
+        );
+    }
+
+    #[test]
+    fn shown_rows_keep_full_history_and_hide_compaction_artifacts() {
+        let (_dir, _guard) = isolated("display-keep");
+        let id = "native-display-keep";
+        let usage = Usage::default();
+        record_turn(id, "/work", "grok-4.7", &sample_items(), &usage, "", "fix").unwrap();
+        let second = [user("and the bar"), assistant("Done.")];
+        record_turn(id, "/work", "grok-4.7", &second, &usage, "", "bar").unwrap();
+        let ledger = user(
+            "<harness_ledger>\nKept by the app from the tool calls themselves.\n\
+             Files written:\n- /home/user/SPEC.md\n</harness_ledger>",
+        );
+        let rules = user(
+            "<standing_rules>\nKeep it short.\n\
+             <dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>",
+        );
+        let summary = summary_of("Fixed the dock and the bar.");
+        let roof = [user("now the roof"), assistant("Roof done.")];
+        let kept = [
+            summary.clone(),
+            ledger.clone(),
+            rules.clone(),
+            roof[0].clone(),
+            roof[1].clone(),
+        ];
+        record_compacted_turn(id, "/work", "grok-4.7", &kept, (2, 0), &[], &usage, "").unwrap();
+        let info = load_session(id).unwrap();
+
+        let texts: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("fix the dock")),
+            "original ask stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "On it."),
+            "original reply stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("and the bar")),
+            "second ask stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Done."),
+            "second reply stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("now the roof")),
+            "compacting turn's own ask is recovered: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Roof done."),
+            "compacting turn's own reply is recovered: {texts:?}"
+        );
+        for artifact in [
+            "This session is being continued",
+            "<harness_ledger>",
+            "<standing_rules>",
+            "<conversation_summary>",
+            "<dangerous_actions>",
+        ] {
+            assert!(
+                texts.iter().all(|t| !t.contains(artifact)),
+                "artifact {artifact:?} leaked into display: {texts:?}"
+            );
+        }
+
+        let md = export_markdown(id).unwrap();
+        assert!(md.contains("fix the dock"), "{md}");
+        assert!(md.contains("and the bar"), "{md}");
+        assert!(md.contains("now the roof"), "{md}");
+        assert!(!md.contains("<harness_ledger>"), "{md}");
+        assert!(!md.contains("<standing_rules>"), "{md}");
+        assert!(!md.contains("This session is being continued"), "{md}");
+
+        // Model context still gets the compacted rebuild.
+        let replay_text: String = info
+            .input()
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Message { content, .. } => Some(
+                    content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::InputText(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(
+            replay_text.contains("This session is being continued"),
+            "model still sees the summary: {replay_text}"
+        );
+        assert!(
+            replay_text.contains("<harness_ledger>"),
+            "model still sees the ledger: {replay_text}"
+        );
+        assert!(
+            replay_text.contains("<standing_rules>"),
+            "model still sees standing rules: {replay_text}"
+        );
+        assert!(
+            !replay_text.contains("fix the dock"),
+            "model context is compacted, not the full transcript: {replay_text}"
+        );
+    }
+
+    #[test]
+    fn shown_rows_keep_user_requested_repeats_on_reload() {
+        let (_dir, _guard) = isolated("display-keep-repeat");
+        let id = "native-display-keep-repeat";
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let doubled = format!("{unit}\n\n{unit}");
+        let usage = Usage::default();
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("please say it twice"), assistant(&doubled)],
+            &usage,
+            "",
+            "say it twice",
+        )
+        .unwrap();
+        let accidental = format!("{unit}\n\n{unit}");
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("what color would you pick"), assistant(&accidental)],
+            &usage,
+            "",
+            "color",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        let assistant: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant,
+            vec![doubled, unit.to_string()],
+            "requested double stays; accidental double folds: {assistant:?}"
+        );
     }
 
     #[test]
@@ -3879,7 +4647,9 @@ mod tests {
         assert_eq!(
             shown(id),
             pairs(&[
-                ("user", "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."),
+                ("user", "fix the dock"),
+                ("thought", "An old thought."),
+                ("assistant", "On it."),
                 ("thought", "Roof first."),
                 ("thought", "Roof checked."),
                 ("user", "now the roof"),
@@ -3892,8 +4662,16 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let after = shown(id);
-        assert_eq!(after.len(), 2, "{after:?}");
-        assert_eq!(after[1], ("user".to_string(), "now the roof".to_string()));
+        assert_eq!(
+            after,
+            pairs(&[
+                ("user", "fix the dock"),
+                ("thought", "An old thought."),
+                ("assistant", "On it."),
+                ("user", "now the roof"),
+            ]),
+            "{after:?}"
+        );
     }
 
     #[test]
@@ -4838,6 +5616,7 @@ mod tests {
             cwd: "/work".into(),
             model: "grok-4.7".into(),
             renamed: false,
+            title_provenance: TitleProvenance::Derived,
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 1,
@@ -4937,7 +5716,12 @@ mod tests {
         assert_eq!(loaded.usage.cost_in_usd_ticks, 12);
         let pairs = transcript_pairs(&loaded);
         assert!(pairs.iter().any(|(_, text)| text.contains("keep me")));
-        assert!(!pairs.iter().any(|(_, text)| text.contains("OLD_TOPIC")));
+        // Display keeps the original turns; only the model input is compacted.
+        assert!(pairs.iter().any(|(_, text)| text.contains("OLD_TOPIC")));
+        assert!(!loaded
+            .input()
+            .iter()
+            .any(|item| format!("{item:?}").contains("OLD_TOPIC")));
         let raw = fs::read_to_string(session_file(id).unwrap()).unwrap();
         assert!(raw.contains("\"type\":\"compaction\""), "{raw}");
     }
@@ -5134,15 +5918,18 @@ mod tests {
             file.contains(r#"{"digest":"User: OLD_TOPIC\nAssistant: old reply","raw":"{ \"id\":\"cmp_7\", \"type\":\"compaction\",\"encrypted_content\":\"gAAAAB+x/y==\\u00e9\" }","type":"server_compaction"}"#),
             "{file}"
         );
-        assert_eq!(
-            export_markdown(id).unwrap(),
-            "# Renamed\n\n## Usage\n\n0 in · 0 out · API credits\n\n\
-             _Earlier conversation compacted_\n\n## Assistant\n\nkeep me\n\n\
-             ## Usage\n\n0 in · 0 out · API credits\n"
-        );
+        let md = export_markdown(id).unwrap();
+        assert!(md.contains("OLD_TOPIC"), "{md}");
+        assert!(md.contains("old reply"), "{md}");
+        assert!(md.contains("keep me"), "{md}");
+        assert!(md.contains(&format!("_{COMPACTED_NOTE}_")), "{md}");
         assert_eq!(
             transcript_pairs(&loaded),
-            vec![("assistant".to_string(), "keep me".to_string())]
+            vec![
+                ("user".to_string(), "OLD_TOPIC\n[image]".to_string()),
+                ("assistant".to_string(), "old reply".to_string()),
+                ("assistant".to_string(), "keep me".to_string()),
+            ]
         );
     }
 
@@ -5170,10 +5957,32 @@ mod tests {
             vec![user("Q"), item, assistant("A")]
         );
         let file = fs::read_to_string(session_file(id).unwrap()).unwrap();
-        assert!(
-            file.contains(r#"{"model":"grok-4.7","raw":"{\"id\":\"rs_1\",\"summary\":[],\"type\":\"reasoning\",\"encrypted_content\":\"gAAAAB+x/y==\"}","type":"reasoning_item"}"#),
-            "{file}"
+        let reasoning_line = file
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("reasoning_item"))
+            .expect("reasoning_item line present");
+        assert_eq!(reasoning_line["model"], "grok-4.7");
+        assert_eq!(
+            reasoning_line["raw"],
+            r#"{"id":"rs_1","summary":[],"type":"reasoning","encrypted_content":"gAAAAB+x/y=="}"#
         );
+        assert!(reasoning_line
+            .get("syncId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()));
+        assert!(reasoning_line
+            .get("syncTs")
+            .and_then(Value::as_u64)
+            .is_some());
+        assert!(reasoning_line
+            .get("syncTurn")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()));
+        assert!(reasoning_line
+            .get("syncSeq")
+            .and_then(Value::as_u64)
+            .is_some());
         assert!(!export_markdown(id).unwrap().contains("gAAAA"));
     }
 
@@ -5200,6 +6009,7 @@ mod tests {
                 cwd: String::new(),
                 model: "grok-4".into(),
                 renamed: false,
+                title_provenance: TitleProvenance::Derived,
                 forked_from: String::new(),
             })
         };
@@ -5809,5 +6619,530 @@ mod tests {
             shown_pairs(&info).last().map(|(_, t)| t.as_str()),
             Some(INTERRUPTED_HERE)
         );
+    }
+
+
+    #[test]
+    fn rename_with_leading_empty_line_preserves_history() {
+        let (_dir, _guard) = isolated("rename-leading-empty");
+        let id = "shell-rename-empty";
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("keep me"), assistant("ok")],
+            &Usage::default(),
+            "",
+            "keep me",
+        )
+        .unwrap();
+        let path = session_file(id).expect("path");
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\n{body}")).unwrap();
+        rename_session(id, "Renamed Title").unwrap();
+        let info = load_session(id).unwrap();
+        assert_eq!(info.title, "Renamed Title");
+        assert!(
+            shown_pairs(&info)
+                .iter()
+                .any(|(r, t)| r == "user" && t.starts_with("keep me")),
+            "history must survive header update: {:?}",
+            shown_pairs(&info)
+        );
+    }
+
+    #[test]
+    fn sync_midturn_export_never_duplicates_messages() {
+        let (_dir, _guard) = isolated("midturn-export");
+        let cfg = crate::perm::config_dir();
+
+        // Case 1: Normal turn progress -> final record_turn.
+        let id_ok = "shell-midturn-ok";
+        append_turn_progress(id_ok, "/work", "grok-4.7", &[user("hello ok")], &[], true).unwrap();
+        let path_ok = nyx_core::mesh_chat::session_path(&cfg, id_ok);
+        let open_parsed = nyx_core::mesh_chat::parse_local_session(&path_ok, id_ok, &cfg).unwrap();
+        assert!(open_parsed.has_open_turn);
+        let orig_user_id = open_parsed
+            .messages
+            .iter()
+            .find(|m| m.payload.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .map(|m| m.id.clone())
+            .expect("open turn has stamped user message");
+        let (wire_open, deferred) =
+            nyx_core::mesh_chat::exportable_wire_messages(&open_parsed, &path_ok, &cfg);
+        assert!(
+            deferred,
+            "trailing open turn must be gated from wire export"
+        );
+        assert!(wire_open.is_empty());
+
+        record_turn(
+            id_ok,
+            "/work",
+            "grok-4.7",
+            &[assistant("reply ok")],
+            &Usage::default(),
+            "",
+            "hello ok",
+        )
+        .unwrap();
+        let closed_parsed =
+            nyx_core::mesh_chat::parse_local_session(&path_ok, id_ok, &cfg).unwrap();
+        assert!(!closed_parsed.has_open_turn);
+        let (wire_closed, deferred2) =
+            nyx_core::mesh_chat::exportable_wire_messages(&closed_parsed, &path_ok, &cfg);
+        assert!(!deferred2);
+        let user_ids: Vec<&str> = wire_closed
+            .iter()
+            .filter(|m| m.payload.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            user_ids,
+            vec![orig_user_id.as_str()],
+            "user message must keep its write-time syncId without duplication"
+        );
+
+        // Case 2: Cancelled/interrupted turn finalized explicitly via finalize_interrupted_turn.
+        let id_cancel = "shell-midturn-cancel";
+        append_turn_progress(
+            id_cancel,
+            "/work",
+            "grok-4.7",
+            &[user("hello cancel")],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(finalize_interrupted_turn(id_cancel).unwrap());
+        let path_cancel = nyx_core::mesh_chat::session_path(&cfg, id_cancel);
+        let cancel_parsed =
+            nyx_core::mesh_chat::parse_local_session(&path_cancel, id_cancel, &cfg).unwrap();
+        assert!(!cancel_parsed.has_open_turn);
+        assert!(!finalize_interrupted_turn(id_cancel).unwrap());
+        let (wire_cancel, deferred_cancel) =
+            nyx_core::mesh_chat::exportable_wire_messages(&cancel_parsed, &path_cancel, &cfg);
+        assert!(!deferred_cancel);
+        assert_eq!(
+            wire_cancel
+                .iter()
+                .filter(|m| m.payload.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .count(),
+            1
+        );
+
+        // Case 3: Crash recovery — re-opening and finalizing again stays idempotent.
+        let rec = nyx_core::hub_sync::ChatSyncRecord {
+            id: id_cancel.into(),
+            header: Some(nyx_core::mesh_chat::export_wire_header(
+                &cancel_parsed,
+                &cfg,
+            )),
+            messages: wire_cancel,
+            updated_ms: nyx_core::now_ms(),
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        let peer_dir = cfg.join("peer-recv");
+        std::fs::create_dir_all(peer_dir.join("sessions")).unwrap();
+        nyx_core::mesh_chat::apply_remote_chat_locked(&peer_dir, &rec, false).unwrap();
+        nyx_core::mesh_chat::apply_remote_chat_locked(&peer_dir, &rec, false).unwrap();
+        let recv_parsed = nyx_core::mesh_chat::parse_local_session(
+            &nyx_core::mesh_chat::session_path(&peer_dir, id_cancel),
+            id_cancel,
+            &peer_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            recv_parsed
+                .messages
+                .iter()
+                .filter(|m| m.payload.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .count(),
+            1
+        );
+    }
+
+    const LEAK_FIXTURE: &str =
+        include_str!("../../nyx-core/testdata/visible_reply/reported_tuneup_monologue.txt");
+
+    #[test]
+    fn legacy_leaked_session_reads_as_thought_without_rewriting() {
+        let (_dir, _guard) = isolated("legacy-leak-read");
+        let id = "legacy-leak-read";
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("Check this PC and suggest a tune-up."), assistant(LEAK_FIXTURE)],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        let path = session_file(id).expect("session path");
+        let before = std::fs::read_to_string(&path).expect("session file");
+        assert!(
+            before.contains("This turn's required elements"),
+            "fixture must stay on disk: {before}"
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let assistants: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for phrase in [
+            "This turn's required elements",
+            "Let me call report_findings",
+            "Sentence 1:",
+        ] {
+            assert!(
+                assistants.iter().all(|t| !t.contains(phrase)),
+                "leaked phrase still visible: {phrase} in {assistants:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. })
+                    if text.contains("This turn's required elements")
+                        || text.contains("Draft:")
+            )),
+            "leak should remapped to thought: {rows:?}"
+        );
+        let after = std::fs::read_to_string(&path).expect("session file after read");
+        assert_eq!(before, after, "read-time filter must not rewrite the file");
+    }
+
+    #[test]
+    fn new_filtered_turn_reloads_clean_and_preserves_message_ids() {
+        let (_dir, _guard) = isolated("filtered-reload");
+        let id = "filtered-reload";
+        let clean = "I checked disk and memory; numbers were unavailable.";
+        record_turn_with(
+            id,
+            "/work",
+            "grok-4.7",
+            &[
+                user("Check this PC and suggest a tune-up."),
+                assistant(clean),
+            ],
+            &[thought(0, 0, "Draft: Count: ~60 words. Let me call report_findings.")],
+            &Usage::default(),
+            "",
+            "Check this PC and suggest a tune-up.",
+        )
+        .unwrap();
+        // m-0 = user, m-1 = assistant — same index scheme the UI uses.
+        append_reaction(id, &react("👍", 1_700_000_000_001, Some(1)), false).unwrap();
+        let info = load_session(id).unwrap();
+        let shown = shown_rows(&info);
+        let assistants: Vec<_> = shown
+            .iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec![clean.to_string()]);
+        assert!(
+            shown.iter().any(|row| matches!(
+                row,
+                ShownRow::Thought(Thought { text, .. }) if text.contains("Draft:")
+            )),
+            "{shown:?}"
+        );
+        assert!(
+            active_reactions(&info).contains_key("m-1"),
+            "reaction must stay keyed to assistant message id: {:?}",
+            active_reactions(&info)
+        );
+        let info2 = load_session(id).unwrap();
+        assert!(
+            active_reactions(&info2).contains_key("m-1"),
+            "reload must preserve message ids for reactions"
+        );
+        assert_eq!(
+            shown_rows(&info2)
+                .iter()
+                .filter_map(|row| match row {
+                    ShownRow::Message {
+                        role: "assistant",
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![clean]
+        );
+    }
+
+    struct MockTitleRuntime {
+        warm: bool,
+        reply: Result<String, String>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl crate::route::local::LocalRuntime for MockTitleRuntime {
+        fn classify(&self, _: &str, _: &[&str]) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn difficulty(&self, _: &str) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn warmed(&self) -> bool {
+            self.warm
+        }
+        fn structured_json(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Value,
+            _: u32,
+            _: f32,
+            _: &CancelToken,
+        ) -> Result<String, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = &self.entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx_mu) = &self.release {
+                let _ = rx_mu.lock().unwrap().recv();
+            }
+            self.reply.clone()
+        }
+    }
+
+    #[test]
+    fn turn_one_deterministic_then_idle_local_upgrade_runs_once_and_ignores_turn_two() {
+        let (_dir, _guard) = isolated("title-upgrade-once");
+        let id = "shell-title-1";
+        crate::session_title::clear_attempted_for_test(id);
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user(opener), assistant("Check bed leveling.")],
+            &Usage::default(),
+            "",
+            opener,
+        )
+        .unwrap();
+
+        let immediate = load_session(id).unwrap();
+        assert_eq!(immediate.title, "Why my K2 Plus first layer fused");
+        assert_eq!(immediate.title_provenance, TitleProvenance::Derived);
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+            std::sync::Arc::new(MockTitleRuntime {
+                warm: true,
+                reply: Ok(r#"{"title":"K2 Plus first layer fused"}"#.into()),
+                calls: calls.clone(),
+                entered: None,
+                release: None,
+            });
+        let upgraded =
+            crate::session_title::upgrade_title_with_runtime(id, opener, rt.clone(), CancelToken::new())
+                .unwrap();
+        assert!(upgraded);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let after = load_session(id).unwrap();
+        assert_eq!(after.title, "K2 Plus first layer fused");
+        assert_eq!(after.title_provenance, TitleProvenance::LocalModel);
+
+        // Turn 2 must NOT trigger another upgrade pass.
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user("Try lower bed temp"), assistant("Sounds good.")],
+            &Usage::default(),
+            "",
+            "Try lower bed temp",
+        )
+        .unwrap();
+        let second = crate::session_title::upgrade_title_with_runtime(
+            id,
+            opener,
+            rt,
+            CancelToken::new(),
+        )
+        .unwrap();
+        assert!(!second);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(load_session(id).unwrap().title, "K2 Plus first layer fused");
+    }
+
+    #[test]
+    fn bad_model_outputs_and_reasoning_never_replace_deterministic_title() {
+        let (_dir, _guard) = isolated("title-bad-model");
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        for (i, reply) in [
+            Err("timeout".to_string()),
+            Ok("not json at all".to_string()),
+            Ok(r#"Sure! {"title":"K2 Plus first layer fused"}"#.to_string()),
+            Ok(r#"{"title":"Sure, here is the answer"}"#.to_string()),
+            Ok(r#"<think>thinking forever {"title":"Bad leak"}"#.to_string()),
+            Ok(r#"{"choices":[{"message":{"content":"","reasoning_content":"{\"title\":\"Leak\"}"}}]}"#.to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("shell-bad-title-{i}");
+            record_turn(
+                &id,
+                "/work",
+                "local:qwen",
+                &[user(opener), assistant("Answer.")],
+                &Usage::default(),
+                "",
+                opener,
+            )
+            .unwrap();
+            let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+                std::sync::Arc::new(MockTitleRuntime {
+                    warm: true,
+                    reply,
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                });
+            let upgraded =
+                crate::session_title::upgrade_title_with_runtime(&id, opener, rt, CancelToken::new())
+                    .unwrap();
+            assert!(!upgraded, "case {i} must not upgrade");
+            let loaded = load_session(&id).unwrap();
+            assert_eq!(loaded.title, "Why my K2 Plus first layer fused");
+            assert_eq!(loaded.title_provenance, TitleProvenance::Derived);
+        }
+    }
+
+    #[test]
+    fn user_rename_survives_inflight_local_pass_and_legacy_renamed_migrates() {
+        let (dir, _guard) = isolated("title-rename-race");
+        let id = "shell-rename-race";
+        let opener = "Hey Nyx, can you help me figure out why my K2 Plus first layer fused?";
+        record_turn(
+            id,
+            "/work",
+            "local:qwen",
+            &[user(opener), assistant("Check z-offset.")],
+            &Usage::default(),
+            "",
+            opener,
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+            std::sync::Arc::new(MockTitleRuntime {
+                warm: true,
+                reply: Ok(r#"{"title":"K2 Plus first layer fused"}"#.into()),
+                calls: calls.clone(),
+                entered: Some(entered_tx),
+                release: Some(std::sync::Mutex::new(release_rx)),
+            });
+        let cancel = CancelToken::new();
+        let handle = std::thread::spawn({
+            let id = id.to_string();
+            let cancel = cancel.clone();
+            let dir = dir.clone();
+            move || {
+                let _cfg = crate::perm::ConfigGuard::set(&dir);
+                crate::session_title::upgrade_title_with_runtime(&id, opener, rt, cancel).unwrap()
+            }
+        });
+        entered_rx.recv().unwrap();
+        // User renames while local pass is in flight (including a conversational phrase).
+        rename_session(id, "Hey Nyx, keep my exact title").unwrap();
+        release_tx.send(()).unwrap();
+        let upgraded = handle.join().unwrap();
+        assert!(!upgraded);
+        let loaded = load_session(id).unwrap();
+        assert_eq!(loaded.title, "Hey Nyx, keep my exact title");
+        assert_eq!(loaded.title_provenance, TitleProvenance::User);
+        assert!(loaded.renamed);
+
+        // Legacy session header with `renamed: true` and NO `titleProvenance` migrates to User.
+        let legacy_id = "native-legacy-renamed";
+        let legacy_path = session_file(legacy_id).unwrap();
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let legacy_header = json!({
+            "id": legacy_id,
+            "title": "Hey Nyx, my custom legacy title",
+            "created": 1000,
+            "cwd": "/work",
+            "model": "grok-4",
+            "engine": "native",
+            "renamed": true
+        });
+        fs::write(&legacy_path, format!("{legacy_header}\n")).unwrap();
+        let migrated = load_session(legacy_id).unwrap();
+        assert_eq!(migrated.title, "Hey Nyx, my custom legacy title");
+        assert_eq!(migrated.title_provenance, TitleProvenance::User);
+        assert!(migrated.renamed);
+        assert!(!can_upgrade_title_after_turn_one(legacy_id));
+    }
+
+    #[test]
+    fn tier_a_and_tier_b_chats_get_neutral_generated_title_while_user_rename_stays() {
+        let (_dir, _guard) = isolated("title-privacy");
+        for (id, ask) in [
+            ("shell-tier-a", "Rotate my key sk-abcdefghijklmnopqrstuv please"),
+            ("shell-tier-b", "Can you help me prep for my therapy appointment tomorrow?"),
+        ] {
+            record_turn(
+                id,
+                "/work",
+                "local:qwen",
+                &[user(ask), assistant("Okay.")],
+                &Usage::default(),
+                "",
+                ask,
+            )
+            .unwrap();
+            let loaded = load_session(id).unwrap();
+            assert_eq!(loaded.title, "Chat", "{id}");
+            assert_eq!(loaded.title_provenance, TitleProvenance::Derived);
+
+            let rt: std::sync::Arc<dyn crate::route::local::LocalRuntime> =
+                std::sync::Arc::new(MockTitleRuntime {
+                    warm: true,
+                    reply: Ok(r#"{"title":"Therapy appointment prep"}"#.into()),
+                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                });
+            let upgraded =
+                crate::session_title::upgrade_title_with_runtime(id, ask, rt, CancelToken::new())
+                    .unwrap();
+            assert!(!upgraded);
+            assert_eq!(load_session(id).unwrap().title, "Chat");
+        }
+
+        // User rename of a Tier B chat is left verbatim.
+        rename_session("shell-tier-b", "Tuesday therapy notes").unwrap();
+        let renamed = load_session("shell-tier-b").unwrap();
+        assert_eq!(renamed.title, "Tuesday therapy notes");
+        assert_eq!(renamed.title_provenance, TitleProvenance::User);
     }
 }

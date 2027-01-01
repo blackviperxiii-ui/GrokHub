@@ -390,6 +390,14 @@ const INTENT_ACTION_VERBS: &[(&str, &str)] = &[
     ("list", "list it"),
     ("find", "find it"),
     ("do", "do it"),
+    ("work", "work on it"),
+    ("finish", "finish it"),
+    ("build", "build it"),
+    ("create", "create it"),
+    ("start", "start it"),
+    ("implement", "implement it"),
+    ("complete", "complete it"),
+    ("handle", "handle it"),
 ];
 
 const NON_ANNOUNCEMENT_PREV: &[&str] = &[
@@ -565,6 +573,29 @@ pub fn is_pushback(text: &str) -> bool {
     .any(|phrase| low.contains(phrase))
 }
 
+/// Phrases that claim nothing further is required (a completion claim even
+/// when tools already ran).
+const NO_FURTHER_ACTION: &[&str] = &[
+    "no further action is needed",
+    "no further action needed",
+    "nothing further to do",
+    "no further action is required",
+    "no further action required",
+];
+
+/// True when the reply claims the work is finished (including "no further
+/// action is needed"). Used by [`unbacked_done`] and by a terminal
+/// [`Verdict::Blocked`] so a false "The task is done!" draft is dropped.
+pub fn claims_completion(reply: &str) -> bool {
+    let text = reply.to_lowercase();
+    if NO_FURTHER_ACTION.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    // Legitimate no-ops are not completion claims for a blocked turn either
+    // when they are the whole story — but "done" / "fixed" still are.
+    reply_claims_done(reply)
+}
+
 /// The line a change request's reply gets when it claims the work is done
 /// but no tool ran this run: nothing backs the claim, so the turn says so.
 pub fn unbacked_done(reply: &str, evidence: usize) -> Option<&'static str> {
@@ -589,10 +620,23 @@ pub fn unbacked_done(reply: &str, evidence: usize) -> Option<&'static str> {
     {
         return None;
     }
-    // Only a statement claims: a question asks, and "it isn't done" or
-    // "nothing was updated" says the opposite.
-    let text = text.replace('\u{2019}', "'").replace(" - ", " — ");
-    let claims = sentences(&text).into_iter().any(|sentence| {
+    if NO_FURTHER_ACTION.iter().any(|p| text.contains(p)) {
+        return Some(
+            "That isn't done yet: nothing ran this turn to make or check the change.",
+        );
+    }
+    reply_claims_done(reply)
+        .then_some("That isn't done yet: nothing ran this turn to make or check the change.")
+}
+
+/// Only a statement claims: a question asks, and "it isn't done" or
+/// "nothing was updated" says the opposite.
+fn reply_claims_done(reply: &str) -> bool {
+    let text = reply
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .replace(" - ", " — ");
+    sentences(&text).into_iter().any(|sentence| {
         // `**Which file?**` asks too.
         let bare = sentence.trim_end_matches(['*', '_', ')', '"', '\'', '`']);
         let clauses: Vec<&str> = bare.split([',', ';', ':', '—', '–']).collect();
@@ -615,8 +659,7 @@ pub fn unbacked_done(reply: &str, evidence: usize) -> Option<&'static str> {
                         .any(|w| NEGATORS.contains(w) || w.ends_with("n't"))
             })
         })
-    });
-    claims.then_some("That isn't done yet: nothing ran this turn to make or check the change.")
+    })
 }
 
 /// Words that, earlier in a clause, turn its claim around: `I couldn't get
@@ -863,6 +906,22 @@ mod tests {
     }
 
     #[test]
+    fn claims_completion_catches_done_and_no_further_action() {
+        assert!(claims_completion(
+            "The task is done! The local test repo has been found. No further action is needed at this time."
+        ));
+        assert!(claims_completion("No further action is needed."));
+        assert!(claims_completion("All set. Done."));
+        assert!(!claims_completion(
+            "Found the bluetooth stack in syslog. Still investigating the crash."
+        ));
+        assert!(!claims_completion("Not done yet: the checklist is still open."));
+        // Even after tools ran, the claim is still a completion claim.
+        assert!(claims_completion("The task is done!"));
+        assert_eq!(unbacked_done("The task is done!", 1), None);
+    }
+
+    #[test]
     fn a_done_claim_with_no_tool_run_gets_an_honest_line() {
         let line = "That isn't done yet: nothing ran this turn to make or check the change.";
         assert_eq!(
@@ -964,6 +1023,8 @@ mod tests {
             "On it now.",
             "Checking the folder now, want me to clean it?",
             "Fair. Trying a different command.",
+            "I'll work on that card next.",
+            "I'll finish up this task for you.",
         ] {
             assert!(
                 announced_not_done(reply, false).is_some(),

@@ -9,9 +9,13 @@ use nyx_agent::route::{local_sidecar, local_vision};
 use nyx_core::creality::Target;
 use nyx_core::gguf::split_shard_paths;
 use nyx_core::local_discover::{self, FoundModel, Source};
-use nyx_core::print_alerts::vision::{VisionConfig, VisionGuard, VisionJob, VisionStatus};
+use nyx_core::print_alerts::vision::{
+    probe_detector, VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
+};
+use nyx_core::print_ledger::{Outcome, VisionIngest};
 use tauri::State;
 
+use super::notice::PrintNotice;
 use super::require_print_lab;
 use crate::ShellState;
 
@@ -21,6 +25,8 @@ struct Session {
     target: Target,
     guard: Mutex<VisionGuard>,
     stopped: AtomicBool,
+    /// Alert still waiting for its active ledger job (missing sync).
+    pending_alert: Mutex<Option<VisionAlert>>,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
@@ -28,6 +34,47 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const ENDED: &str = "The vision failure guard is off.";
+
+/// Map a confirmed Vision Guard alert to the closest ledger outcome.
+fn classify_vision_outcome(alert: &VisionAlert) -> Outcome {
+    let reason = alert
+        .verdict
+        .as_ref()
+        .map(|v| v.reason.to_ascii_lowercase())
+        .unwrap_or_default();
+    if reason.contains("layer shift") || reason.contains("layershift") || reason.contains("shifted")
+    {
+        Outcome::LayerShift
+    } else if reason.contains("detach")
+        || reason.contains("came loose")
+        || reason.contains("lifted")
+        || reason.contains("adhesion")
+        || reason.contains("unstuck")
+        || reason.contains("unstick")
+        || reason.contains("off the bed")
+        || reason.contains("knocked over")
+    {
+        Outcome::Adhesion
+    } else {
+        Outcome::Spaghetti
+    }
+}
+
+/// Record a Vision Guard critical alert on the matching active ledger job.
+/// [`VisionIngest::Pending`] means retry once the job reaches the ledger;
+/// [`VisionIngest::Skipped`] means a person already rated it.
+fn ingest_vision_alert(
+    dir: &Path,
+    printer: &str,
+    alert: &VisionAlert,
+) -> Result<VisionIngest, String> {
+    super::ledger::tag_vision_failure(
+        dir,
+        printer,
+        alert.file.as_deref(),
+        classify_vision_outcome(alert),
+    )
+}
 
 fn start(dir: &Path, name: &str, config: VisionConfig) -> Result<String, String> {
     if !config.enabled {
@@ -52,6 +99,7 @@ fn start(dir: &Path, name: &str, config: VisionConfig) -> Result<String, String>
             target,
             guard: Mutex::new(guard),
             stopped: AtomicBool::new(false),
+            pending_alert: Mutex::new(None),
         }),
     );
     Ok(id)
@@ -93,6 +141,7 @@ fn frame(
     if s.stopped.load(Ordering::SeqCst) {
         return Err(ENDED.into());
     }
+    let prev_alert_id = guard.status().alert.as_ref().map(|a| a.id);
     let printing = guard.observe(&job);
     let result = if !printing {
         Ok(guard.status())
@@ -112,6 +161,30 @@ fn frame(
     };
     if s.stopped.load(Ordering::SeqCst) {
         return Err(ENDED.into());
+    }
+    if let Ok(ref status) = result {
+        let mut pending = s.pending_alert.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = status
+            .alert
+            .as_ref()
+            .filter(|a| prev_alert_id != Some(a.id))
+            .cloned();
+        if let Some(alert) = fresh {
+            *pending = Some(alert);
+        }
+        if let Some(alert) = pending.clone() {
+            match ingest_vision_alert(dir, &s.printer, &alert) {
+                Ok(VisionIngest::Recorded) | Ok(VisionIngest::Skipped) => {
+                    *pending = None;
+                }
+                Ok(VisionIngest::Pending) => {
+                    // Keep retrying on later frames until the active job syncs in.
+                }
+                Err(err) => {
+                    eprintln!("vision guard: couldn't record alert to ledger: {err}");
+                }
+            }
+        }
     }
     result
 }
@@ -174,6 +247,15 @@ pub(crate) async fn print_lab_vision_models(
     crate::off_main(move || installed_models(&dir)).await
 }
 
+/// Short loopback probe so turning the guard on can warn before a print.
+#[tauri::command]
+pub(crate) async fn print_lab_vision_probe(port: u16) -> Result<(), String> {
+    require_print_lab()?;
+    tauri::async_runtime::spawn_blocking(move || probe_detector(port))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn print_lab_vision_start(
     state: State<'_, ShellState>,
@@ -217,6 +299,43 @@ pub(crate) async fn print_lab_vision_dismiss(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The alert `id`'s session is showing now, as a notice for the bell, the
+/// toasts and the desktop notification. An ended session or a dismissed
+/// alert has nothing to announce.
+fn alert_notice(dir: &Path, id: &str) -> Result<Option<PrintNotice>, String> {
+    let s = session(dir, id)?;
+    let guard = s.guard.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard
+        .status()
+        .alert
+        .map(|alert| PrintNotice::vision(&s.printer, id, alert.id)))
+}
+
+/// The page saw a new vision alert: announce it like every other Print Lab
+/// alert. The session decides what is announced, never the caller.
+#[tauri::command]
+pub(crate) async fn print_lab_vision_notice(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    session: String,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    let notice = tauri::async_runtime::spawn_blocking(move || alert_notice(&dir, &session))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(notice) = notice {
+        #[cfg(desktop)]
+        crate::os_extras::print_notice(&app, &notice);
+        #[cfg(mobile)]
+        {
+            use tauri::Emitter as _;
+            let _ = app.emit(super::notice::PRINT_NOTICE_EVENT, &notice);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

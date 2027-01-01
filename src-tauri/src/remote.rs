@@ -222,6 +222,7 @@ pub const WEB_COMMANDS: &[&str] = &[
     // Chips read and teach chip memory only; a tap acts on the page.
     "quick_chips",
     "chip_outcome",
+    "settle_hidden_chip",
     // Scoped remote voice push-to-talk and bounded TTS reply audio.
     "transcribe_remote",
     "speak_remote",
@@ -237,6 +238,8 @@ pub enum Route {
     Events,
     Remember,
     Tts,
+    /// Authenticated loopback-only coding-task hand-off.
+    CodeTask,
     Call(String),
     /// Companion endpoint proxied over loopback to `NodeHost` (`/node/v1/*`, never `/mcp/*`).
     Node(String),
@@ -264,7 +267,8 @@ pub fn route(method: &Method, url: &str) -> Route {
             (Method::Get, "/events") => Route::Events,
             (Method::Post, "/remember") => Route::Remember,
             (Method::Post, "/tts") => Route::Tts,
-            (_, "/hello" | "/events" | "/remember" | "/tts") => Route::Wrong(405),
+            (Method::Post, "/code-task") => Route::CodeTask,
+            (_, "/hello" | "/events" | "/remember" | "/tts" | "/code-task") => Route::Wrong(405),
             (Method::Post, _) => match rest.strip_prefix("/call/") {
                 Some(name) if !name.is_empty() => Route::Call(name.to_string()),
                 _ => Route::Wrong(404),
@@ -568,6 +572,33 @@ fn chat_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// How many sent alert ids are remembered; the oldest drops first.
+const SENT_ALERTS_KEPT: usize = 512;
+
+/// The alert ids already sent, so a repeat goes out once. Bounded: past
+/// `SENT_ALERTS_KEPT` only the oldest id is forgotten, never the recent ones.
+#[derive(Default)]
+struct SentAlerts {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl SentAlerts {
+    /// True the first time `id` is seen; it is remembered from then on.
+    fn first_time(&mut self, id: &str) -> bool {
+        if !self.seen.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        while self.order.len() > SENT_ALERTS_KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct WebAccess {
     running: Mutex<Option<Running>>,
@@ -582,7 +613,7 @@ pub struct WebAccess {
     /// Config directory where `web-access/remembered-phones.json` lives.
     store_dir: Mutex<Option<PathBuf>>,
     /// Deduplication set for emitted remote alert ids.
-    sent_alerts: Mutex<HashSet<String>>,
+    sent_alerts: Mutex<SentAlerts>,
 }
 
 /// This device's Tailscale MagicDNS name, when Tailscale runs. Phones have
@@ -889,15 +920,13 @@ impl WebAccess {
                 return false;
             }
         }
+        if !self
+            .sent_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_time(&alert.id)
         {
-            let mut seen = self.sent_alerts.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.insert(alert.id.clone()) {
-                return false;
-            }
-            if seen.len() > 512 {
-                seen.clear();
-                seen.insert(alert.id.clone());
-            }
+            return false;
         }
         let payload = serde_json::to_value(alert).unwrap_or(Value::Null);
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,7 +1243,63 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
     let paired = paired_code || remembered_hit;
     match route(req.method(), req.url()) {
         Route::Hello => send_json(req, 200, &json!({ "kind": KIND, "version": VERSION })),
-        Route::Events | Route::Remember | Route::Tts if !paired => refuse(req),
+        Route::Events | Route::Remember | Route::Tts | Route::CodeTask if !paired => refuse(req),
+        Route::CodeTask => {
+            // Loopback-only: outside orchestrators attach over authenticated
+            // loopback when Web Access is on; LAN peers use the desktop app.
+            if !req.remote_addr().is_some_and(|addr| addr.ip().is_loopback()) {
+                return send_json(
+                    req,
+                    403,
+                    &json!({ "ok": false, "error": "code-task is loopback-only." }),
+                );
+            }
+            let mut body = Vec::new();
+            let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
+            if read.is_err() || body.len() > MAX_BODY {
+                return send_json(
+                    req,
+                    413,
+                    &json!({ "ok": false, "error": "That code-task request is too big." }),
+                );
+            }
+            let Ok(args) = serde_json::from_slice::<Value>(&body) else {
+                return send_json(req, 400, &json!({ "ok": false, "error": "Bad code-task JSON." }));
+            };
+            let repo = args["repo"].as_str().unwrap_or("").trim();
+            let branch = args["branch"].as_str().unwrap_or("").trim();
+            let spec = args["spec"].as_str().unwrap_or("").trim();
+            if repo.is_empty() || branch.is_empty() || spec.is_empty() {
+                return send_json(
+                    req,
+                    400,
+                    &json!({ "ok": false, "error": "code-task needs repo, branch, and spec." }),
+                );
+            }
+            let req_task = nyx_agent::code_task::CodeTaskRequest {
+                repo: PathBuf::from(repo),
+                branch: branch.to_string(),
+                spec: PathBuf::from(spec),
+                local_only: args["localOnly"].as_bool().unwrap_or(false)
+                    || args["local_only"].as_bool().unwrap_or(false),
+                json: true,
+            };
+            let config = match &job.store_dir {
+                Some(dir) => dir.clone(),
+                None => nyx_core::paths::config_dir(),
+            };
+            match nyx_agent::code_task::run(&req_task, &config, None) {
+                Ok(result) => match serde_json::to_value(&result) {
+                    Ok(v) => send_json(req, 200, &v),
+                    Err(e) => send_json(
+                        req,
+                        500,
+                        &json!({ "ok": false, "error": format!("encode failed: {e}") }),
+                    ),
+                },
+                Err(e) => send_json(req, 400, &json!({ "ok": false, "error": e.message })),
+            }
+        }
         Route::Events => {
             // A stream lasts as long as the tab; it doesn't hold a call's place.
             drop(slot);
@@ -1763,6 +1848,33 @@ mod tests {
     use std::net::TcpStream;
 
     #[test]
+    fn sent_alerts_forget_only_the_oldest_id_past_the_cap() {
+        let mut sent = SentAlerts::default();
+        for n in 0..SENT_ALERTS_KEPT {
+            assert!(sent.first_time(&format!("alert-{n}")));
+        }
+        assert!(!sent.first_time("alert-0"), "a repeat is not sent again");
+        assert!(!sent.first_time("alert-511"));
+        // One past the cap: the oldest id goes, every recent one stays.
+        assert!(sent.first_time("alert-512"));
+        assert_eq!(sent.order.len(), 512);
+        assert_eq!(sent.seen.len(), 512);
+        for n in 1..=512 {
+            assert!(
+                !sent.first_time(&format!("alert-{n}")),
+                "alert-{n} was forgotten"
+            );
+        }
+        // alert-0 is new again, and adding it drops alert-1 and nothing else.
+        assert!(sent.first_time("alert-0"), "only the oldest was dropped");
+        assert!(!sent.first_time("alert-2"));
+        assert!(!sent.first_time("alert-512"));
+        assert!(sent.first_time("alert-1"), "then the next oldest");
+        assert_eq!(sent.order.len(), 512);
+        assert_eq!(sent.seen.len(), 512);
+    }
+
+    #[test]
     fn routes_the_api_and_leaves_the_rest_to_the_page() {
         assert_eq!(route(&Method::Get, "/remote/v1/hello"), Route::Hello);
         assert_eq!(route(&Method::Get, "/remote/v1/events?x=1"), Route::Events);
@@ -1770,6 +1882,11 @@ mod tests {
             route(&Method::Post, "/remote/v1/call/send_chat"),
             Route::Call("send_chat".into())
         );
+        assert_eq!(
+            route(&Method::Post, "/remote/v1/code-task"),
+            Route::CodeTask
+        );
+        assert_eq!(route(&Method::Get, "/remote/v1/code-task"), Route::Wrong(405));
         assert_eq!(route(&Method::Post, "/remote/v1/call/"), Route::Wrong(404));
         assert_eq!(
             route(&Method::Get, "/remote/v1/call/send_chat"),
@@ -1795,6 +1912,10 @@ mod tests {
             "telegram_qr",
             "signal_link_start",
             "signal_link_finish",
+            "get_channel_pairing_requests",
+            "approve_channel_pairing",
+            "ignore_channel_pairing",
+            "mark_channel_pairing_notified",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
@@ -1809,6 +1930,7 @@ mod tests {
             "install_shell_update",
             "get_shell_update_phase",
             "restart_shell_update",
+            "go_back_shell_update",
         ] {
             assert!(!web_command(name), "{name} must stay on the desktop");
         }
@@ -2002,6 +2124,8 @@ mod tests {
             "save_github_token",
             "connect_github_token",
             "run_github",
+            "get_github_readiness",
+            "ensure_github_readiness",
             // Local model suggestions read this PC's hardware and models.
             "get_local_model_news",
             "set_local_model_news",
@@ -2020,10 +2144,6 @@ mod tests {
             "remove_permission_rule",
             "remember_grant",
             "forget_grant",
-            // Standing hub send grant: desktop only (needs this computer's hub).
-            "get_hub_send_grant",
-            "allow_hub_send_every_time",
-            "ask_hub_send_each_time",
             "get_personalities",
             "set_personality",
             "set_explicit_personalities",
@@ -2084,6 +2204,16 @@ mod tests {
             "save_browser_attach",
             "set_summon_hotkey",
             "set_notifications",
+            "set_print_critical_alerts",
+            "set_alert_chime",
+            "set_dnd",
+            "set_notify_important",
+            "set_notify_replies",
+            "set_notify_print_lab",
+            "set_notify_automations",
+            "set_notify_updates",
+            "set_notify_proactive",
+            "get_notification_status",
             "nyx_tiles",
             "get_library",
             "library_cover",
@@ -2287,7 +2417,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 124] = [
+        const REVIEWED: [&str; 125] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2394,6 +2524,7 @@ mod tests {
             "set_home_layout",
             "set_memory_retention",
             "set_memory_writes",
+            "settle_hidden_chip",
             "sign_out_connector",
             "slash_hits",
             "speak_remote",
@@ -2881,6 +3012,103 @@ mod tests {
         access.stop();
         assert!(!access.view().on);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err() || http_refused(port));
+    }
+
+    fn serve_recording(access: &WebAccess) -> (u16, String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let dispatch: Dispatch = Arc::new(move |command, args| {
+            recorded.lock().unwrap().push(command.to_string());
+            match command {
+                "get_settings" => Ok(json!({ "model": "grok-4.7" })),
+                "send_chat" => Ok(json!(format!(
+                    "got {}",
+                    args["text"].as_str().unwrap_or("")
+                ))),
+                _ => Err(format!("{command} failed")),
+            }
+        });
+        let assets: Assets = Arc::new(|path| match path {
+            "index.html" => Some((b"<html>app</html>".to_vec(), "text/html".into())),
+            _ => None,
+        });
+        let view = access
+            .start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None, dispatch, assets)
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("a localhost link");
+        (port, view.code, seen)
+    }
+
+    #[test]
+    fn paired_browser_cannot_manage_chat_channels() {
+        let access = WebAccess::default();
+        let (port, code, dispatched) = serve_recording(&access);
+        let commands = [
+            ("approve_channel_code", r#"{"code":"123456"}"#),
+            (
+                "connect_channel",
+                r#"{"kind":"telegram","token":"test-bot-token"}"#,
+            ),
+            ("disconnect_channel", r#"{"kind":"telegram"}"#),
+            ("get_channels", "{}"),
+            (
+                "unpair_channel_sender",
+                r#"{"kind":"telegram","sender":"user-1"}"#,
+            ),
+            (
+                "set_channel_asks",
+                r#"{"kind":"telegram","sender":"user-1","on":false}"#,
+            ),
+            ("add_channel_webhook", r#"{"name":"alerts"}"#),
+            ("remove_channel_webhook", r#"{"name":"alerts"}"#),
+            ("allow_email_sender", r#"{"sender":"user@example.com"}"#),
+            ("get_channel_pairing_requests", "{}"),
+            ("approve_channel_pairing", r#"{"id":"req-1"}"#),
+            ("ignore_channel_pairing", r#"{"id":"req-1"}"#),
+            ("mark_channel_pairing_notified", r#"{"ids":["req-1"]}"#),
+        ];
+
+        for (command, args) in commands {
+            let path = format!("/remote/v1/call/{command}");
+            assert_eq!(
+                http(port, "POST", &path, None, args).0,
+                401,
+                "{command} without pairing code"
+            );
+            let (status, _, body) = http(port, "POST", &path, Some(&code), args);
+            assert_eq!(
+                (status, parse(&body)),
+                (200, json!({ "ok": false, "error": refused(), "seq": 0 })),
+                "{command} returned {body}"
+            );
+        }
+
+        assert!(
+            dispatched.lock().unwrap().is_empty(),
+            "channel commands must not reach dispatch: {:?}",
+            *dispatched.lock().unwrap()
+        );
+
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/remote/v1/call/send_chat",
+            Some(&code),
+            r#"{"conversationId":"c1","text":"hi"}"#,
+        );
+        assert_eq!(
+            (status, parse(&body)),
+            (200, json!({ "ok": true, "value": "got hi", "seq": 0 }))
+        );
+        assert_eq!(*dispatched.lock().unwrap(), vec!["send_chat".to_string()]);
+
+        access.stop();
     }
 
     /// After `stop` the socket may linger briefly, but no request is served.

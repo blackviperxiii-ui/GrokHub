@@ -35,13 +35,19 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), SliceError> {
 /// filaments or pack a 3MF, so the job file says all of it.
 pub(super) struct CrealityPrint;
 
-/// The name and version a Creality Print project carries. With any other name
-/// it moves every model to the middle and joins the plates without a word, and
-/// it calls older versions unsupported.
-const CREALITY_PROJECT: &str = "Creality_Print V7.0.0.0";
+/// The Application metadata Creality Print trusts for plate placement.
+/// `V7.0.0.0` keeps 7.3.x from recentering; Creality Print 8.0 rejects that
+/// string as an "unsupported 3MF version", so 8.x uses `V8.0.0.0` (which still
+/// keeps the layout). Dashed names like `Creality_Print-V8…` recenter.
+fn creality_application(program: &Path) -> &'static str {
+    match detect::version_on_disk(program) {
+        Some((major, ..)) if major >= 8 => "Creality_Print V8.0.0.0",
+        _ => "Creality_Print V7.0.0.0",
+    }
+}
 
 impl SliceEngine for CrealityPrint {
-    fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+    fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
         if job.orient {
             return Err(invalid(format!("Creality Print {NO_ORIENT}")));
         }
@@ -58,8 +64,12 @@ impl SliceEngine for CrealityPrint {
             profiles: &profiles,
             ..*job
         };
-        let project =
-            project_for_engine(EngineId::CrealityPrint, job, CREALITY_PROJECT, &mut repairs)?;
+        let project = project_for_engine(
+            EngineId::CrealityPrint,
+            job,
+            creality_application(program),
+            &mut repairs,
+        )?;
         let (input, out) = (dir.join("job.3mf"), dir.join("out"));
         make(&out)?;
         save(&input, &project.package)?;
@@ -103,6 +113,9 @@ fn builds_supports(profiles: &ResolvedProfiles) -> bool {
 
 impl SliceEngine for OrcaSlicer {
     fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+        if job.orient {
+            return Err(invalid(format!("OrcaSlicer {NO_ORIENT}")));
+        }
         let mut repairs = Vec::new();
         let mut inspected = Vec::with_capacity(job.models.len());
         for model in &job.models {
@@ -128,7 +141,6 @@ impl SliceEngine for OrcaSlicer {
             output_dir: Some(dir.join("out")),
             plate: job.plate,
             arrange: Some(job.arranges()),
-            orient: job.orient.then_some(true),
             strict: takes_strict(program) && builds_supports(job.profiles),
             ..SliceRequest::default()
         };
@@ -155,7 +167,7 @@ impl SliceEngine for OrcaSlicer {
             let input = dir.join("job.3mf");
             save(&input, &project.package)?;
             // The models already stand where the prime tower leaves them room.
-            request.arrange = Some(job.orient);
+            request.arrange = Some(false);
             request.datadir = Some(dir.join("data"));
             request.inputs = vec![input];
         } else if single_foreign_3mf {
@@ -163,11 +175,11 @@ impl SliceEngine for OrcaSlicer {
                 Ok(project) => {
                     let input = dir.join("job.3mf");
                     save(&input, &project.package)?;
-                    request.arrange = Some(job.orient);
+                    request.arrange = Some(false);
                     request.datadir = Some(dir.join("data"));
                     request.inputs = vec![input];
                 }
-                Err(err) if job.arrange == Some(true) || job.orient => {
+                Err(err) if job.arrange == Some(true) => {
                     let Some((_, bytes)) = inspected.first().and_then(Option::as_ref) else {
                         return Err(err);
                     };
@@ -251,6 +263,9 @@ const BAMBU_PROJECT: &str = "BambuStudio-02.00.00.00";
 
 impl SliceEngine for BambuStudio {
     fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+        if job.orient {
+            return Err(invalid(format!("Bambu Studio {NO_ORIENT}")));
+        }
         let mut repairs = Vec::new();
         for model in job.models.iter().filter(|m| m.is_3mf()) {
             let bytes = fs::read(&model.path).map_err(|e| invalid(e.to_string()))?;
@@ -308,11 +323,7 @@ impl SliceEngine for BambuStudio {
             save(&path, &data)?;
             files.push(path.to_string_lossy().into_owned());
         }
-        let place: &[&str] = if job.orient {
-            &["--orient=1", "--arrange=1"]
-        } else {
-            &["--arrange=0"]
-        };
+        let place: &[&str] = &["--arrange=0"];
         let mut args = args(&["--slice", &job.plate.to_string()]);
         args.extend(place.iter().map(OsString::from));
         // The project's version is a fixed one, which may be ahead of a build.

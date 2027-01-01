@@ -34,13 +34,24 @@ pub(super) struct Strikes {
     spent: bool,
     /// This turn already left the free cloud models.
     left_free: bool,
+    /// Local models already tried during this turn so escalation steps forward.
+    tried_local: Vec<String>,
+    /// Edit format of the most recent failed edit call.
+    last_edit_format: Option<crate::local_harness::edit_format::EditFormat>,
+    /// Compact error text of the most recent failed edit call.
+    last_edit_failure: Option<String>,
+    /// One-time offline re-plan note already emitted for this turn.
+    replan_sent: bool,
 }
 
 impl Strikes {
     pub(super) fn reset(&mut self) {
+        let tried_local = std::mem::take(&mut self.tried_local);
         *self = Self {
             spent: self.spent,
             left_free: self.left_free,
+            tried_local,
+            replan_sent: self.replan_sent,
             ..Self::default()
         };
     }
@@ -130,7 +141,11 @@ impl Strikes {
 }
 
 fn bad_arguments(r: &Ran) -> bool {
-    r.error_kind == Some(ToolErrorKind::BadArguments) && !tools::file_ops::is_file_change(&r.name)
+    if r.error_kind != Some(ToolErrorKind::BadArguments) {
+        return false;
+    }
+    let empty_args = r.args.trim().is_empty() || r.args.trim() == "{}";
+    !tools::file_ops::is_file_change(&r.name) || empty_args
 }
 
 fn edit_missed(r: &Ran) -> bool {
@@ -245,10 +260,139 @@ pub(super) fn counts(state: &TurnState) -> bool {
     state.step_on_device || state.step_on_free
 }
 
+fn trigger_for(why: &str) -> crate::route::escalate::StrikeTrigger {
+    use crate::route::escalate::StrikeTrigger;
+    if why == EDITS {
+        StrikeTrigger::EditMisses
+    } else if why == CHECKS {
+        StrikeTrigger::CheckFailures
+    } else {
+        let low = why.to_ascii_lowercase();
+        if low.contains("repeat") || low.contains("loop") {
+            StrikeTrigger::RepeatLoop
+        } else {
+            StrikeTrigger::ToolErrors
+        }
+    }
+}
+
+fn local_model_display(conversation_id: &str, model_id: &str) -> String {
+    let bare = model_id
+        .strip_prefix(crate::route::local::LOCAL_PREFIX)
+        .unwrap_or(model_id);
+    if !crate::route::local::is_local(model_id) {
+        if let Some(m) = nyx_core::local_setup::model_by_id(bare) {
+            return m.name.to_string();
+        }
+        if !model_id.trim().is_empty() {
+            return model_id.to_string();
+        }
+    }
+    crate::route::local_live::current_local_display_name(conversation_id)
+        .unwrap_or_else(|| model_id.to_string())
+}
+
+fn current_local_model_id(input: &LoopIn<'_>, state: &TurnState) -> String {
+    if let Some(step) = state.step_model.as_deref() {
+        return step.to_string();
+    }
+    if let Some(loaded) = crate::route::local_sidecar::loaded() {
+        if let Some(m) = crate::route::local_swap::catalog_for(&loaded.model) {
+            return m.id.to_string();
+        }
+        if let Some(stem) = loaded.model.file_stem() {
+            let s = stem.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    input.model.to_string()
+}
+
+fn record_tried_local(tried: &mut Vec<String>, model: &str) {
+    if !model.is_empty() && !tried.iter().any(|t| t == model) {
+        tried.push(model.to_string());
+    }
+}
+
+/// Record every non-denied file-change call in `ran` against the local
+/// per-model, per-edit-format table. Returns a brief cabin note when a model
+/// repeatedly fails hashline edits so the harness switches it to search/replace.
+pub(super) fn note_edit_outcomes(
+    input: &LoopIn<'_>,
+    state: &mut TurnState,
+    ran: &[(&Ran, &str)],
+    denied: bool,
+) -> Option<String> {
+    if denied {
+        return None;
+    }
+    let app_dir = crate::perm::app_config_dir();
+    let model_id = current_local_model_id(input, state);
+    let mut switched = false;
+    for (r, output) in ran {
+        if !tools::file_ops::is_file_change(&r.name) {
+            continue;
+        }
+        let fmt = crate::local_harness::edit_format::detect_format(&r.name, &r.args);
+        let decision = crate::local_harness::edit_format::record(
+            &app_dir,
+            &model_id,
+            fmt,
+            r.ok,
+            (!r.ok).then_some(*output),
+        );
+        if !r.ok {
+            state.strikes.last_edit_format = Some(fmt);
+            state.strikes.last_edit_failure = Some(clip(output));
+            if decision.switched_to_search_replace {
+                switched = true;
+            }
+        }
+    }
+    switched.then(|| {
+        "Edit anchor retries missed repeatedly for this model; switching to exact search_replace text. Re-read the target lines and retry with plain search_replace.".to_string()
+    })
+}
+
+fn format_todo_lines(conversation_id: &str) -> Vec<String> {
+    if conversation_id.is_empty() {
+        return Vec::new();
+    }
+    crate::session_tools::todos_for(conversation_id)
+        .into_iter()
+        .map(|t| format!("[{}] {}", t.status, t.content))
+        .collect()
+}
+
+fn emit_offline_replan(history: &mut Vec<InputItem>, why: &str, state: &mut TurnState) {
+    if state.strikes.replan_sent {
+        return;
+    }
+    state.strikes.replan_sent = true;
+    let last_err = state
+        .strikes
+        .errors
+        .last()
+        .map(|e| format!(" Last error: {e}"))
+        .unwrap_or_default();
+    let note = format!(
+        "No stronger local or online model is available right now after {why}.{last_err} \
+         Re-read the failing file, shrink the next step to one small verifiable change, \
+         and try a different approach."
+    );
+    history.push(cabin_note(&note));
+    state.strikes.calls = 0;
+    state.strikes.edits = 0;
+    state.strikes.check = None;
+    state.repeats.clear_write_counts_for_handoff();
+}
+
 /// Moves the rest of the turn to a stronger model and tells it where the
 /// device or free model got stuck. False when nothing can take over (no model signed
 /// in or reachable, or the turn has to stay here): the turn then goes on
-/// locally as before.
+/// locally as before (with one re-plan note when offline/at the largest local model).
 pub(super) fn hand_off(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
@@ -262,35 +406,163 @@ pub(super) fn hand_off(
     } else {
         state.strikes.spent
     };
-    if !counts(state) || spent || input.depth > 0 || input.conversation_id.is_empty() {
+    if !counts(state) || spent || input.conversation_id.is_empty() {
         return false;
     }
-    let dir = crate::perm::app_config_dir();
-    let ready = if free {
-        crate::route::live::paid_ready(&dir, input.conversation_id, history)
-    } else {
-        crate::route::live::frontier_ready(&dir, input.conversation_id, history)
-    };
-    if !ready {
-        return false;
-    }
+    let app_dir = crate::perm::app_config_dir();
+    let cfg_dir = crate::perm::config_dir();
+    let todos = format_todo_lines(input.conversation_id);
+    let last_verify_error = state.edit_verify.last_failure_summary();
+    let last_edit = state
+        .strikes
+        .last_edit_format
+        .map(|f| (f.as_str(), state.strikes.last_edit_failure.as_deref()));
+
     if free {
+        if crate::route::action_escalate::stay_local_from_history(history) {
+            return false;
+        }
+        if !crate::route::live::paid_ready(&app_dir, input.conversation_id, history) {
+            return false;
+        }
         crate::route::cost_aware::leave_free(
             input.conversation_id,
             crate::route::cost_aware::Reason::EscalateFreeWeak,
         );
-    } else {
-        crate::route::escalate::strike_out(input.conversation_id);
+        let already_read = state.repeats.already_read_summary();
+        let note = escalation_context(
+            history,
+            changed,
+            "free cloud",
+            why,
+            &state.strikes.errors,
+            state.repeats.latest_steer(),
+            &already_read,
+            &todos,
+            last_verify_error.as_deref(),
+            last_edit,
+        );
+        history.push(cabin_note(&note));
+        let tried_local = std::mem::take(&mut state.strikes.tried_local);
+        let replan_sent = state.strikes.replan_sent;
+        state.strikes = Strikes {
+            spent: true,
+            left_free: true,
+            tried_local,
+            replan_sent,
+            ..Strikes::default()
+        };
+        state.coding_tokens.tracker.note_escalation();
+        state.repeats.clear_write_counts_for_handoff();
+        state.stall = crate::stall::Stall::default();
+        state.stall_tracker.reset();
+        state.schema_repairs = 0;
+        state.bad_args_streak = 0;
+        state.text_edit_retries = 0;
+        return true;
     }
-    let who = if free { "free cloud" } else { "on-device" };
-    let note = escalation_context(history, changed, who, why, &state.strikes.errors);
+
+    let stay_local = crate::route::escalate::local_only(&cfg_dir, input.conversation_id)
+        || crate::route::action_escalate::stay_local_from_history(history);
+    let current_local = current_local_model_id(input, state);
+    record_tried_local(&mut state.strikes.tried_local, &current_local);
+
+    let situational = if stay_local {
+        None
+    } else {
+        crate::route::action_escalate::situational_cloud_required()
+    };
+
+    if situational.is_none() {
+        if let Some(next_local) = crate::route::action_escalate::pick_stronger_local(
+            &current_local,
+            &state.strikes.tried_local,
+            true,
+        ) {
+            crate::route::escalate::hold(input.conversation_id, &next_local);
+            state.step_model = Some(next_local.clone());
+            record_tried_local(&mut state.strikes.tried_local, &next_local);
+            let already_read = state.repeats.already_read_summary();
+            let note = escalation_context(
+                history,
+                changed,
+                "smaller on-device",
+                why,
+                &state.strikes.errors,
+                state.repeats.latest_steer(),
+                &already_read,
+                &todos,
+                last_verify_error.as_deref(),
+                last_edit,
+            );
+            history.push(cabin_note(&note));
+            let tried_local = std::mem::take(&mut state.strikes.tried_local);
+            let replan_sent = state.strikes.replan_sent;
+            state.strikes = Strikes {
+                spent: false,
+                left_free: false,
+                tried_local,
+                replan_sent,
+                ..Strikes::default()
+            };
+            state.coding_tokens.tracker.note_escalation();
+            state.repeats.clear_write_counts_for_handoff();
+            state.stall = crate::stall::Stall::default();
+            state.stall_tracker.reset();
+            state.schema_repairs = 0;
+            state.bad_args_streak = 0;
+            state.text_edit_retries = 0;
+            return true;
+        }
+    }
+
+    if stay_local || !crate::route::live::frontier_ready(&app_dir, input.conversation_id, history) {
+        let offline = nyx_core::offline::enabled()
+            || matches!(
+                crate::route::connectivity::state(),
+                crate::route::connectivity::NetState::Offline
+            );
+        if offline {
+            emit_offline_replan(history, why, state);
+        }
+        return false;
+    }
+    let trigger = match situational {
+        Some(crate::route::action_escalate::SituationalCloud::Gaming) => {
+            crate::route::escalate::StrikeTrigger::Gaming
+        }
+        Some(crate::route::action_escalate::SituationalCloud::Contended) => {
+            crate::route::escalate::StrikeTrigger::Contended
+        }
+        None => trigger_for(why),
+    };
+    let local_name = local_model_display(input.conversation_id, &current_local);
+    crate::route::escalate::strike_out_with(input.conversation_id, trigger, Some(local_name));
+    let already_read = state.repeats.already_read_summary();
+    let note = escalation_context(
+        history,
+        changed,
+        "on-device",
+        why,
+        &state.strikes.errors,
+        state.repeats.latest_steer(),
+        &already_read,
+        &todos,
+        last_verify_error.as_deref(),
+        last_edit,
+    );
     history.push(cabin_note(&note));
+    let tried_local = std::mem::take(&mut state.strikes.tried_local);
+    let replan_sent = state.strikes.replan_sent;
     state.strikes = Strikes {
         spent: true,
-        left_free: free,
+        left_free: false,
+        tried_local,
+        replan_sent,
         ..Strikes::default()
     };
-    state.repeats.clear();
+    state.coding_tokens.tracker.note_escalation();
+    state.repeats.clear_write_counts_for_handoff();
     state.stall = crate::stall::Stall::default();
     state.stall_tracker.reset();
     state.schema_repairs = 0;
@@ -299,19 +571,39 @@ pub(super) fn hand_off(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn escalation_context(
     history: &[InputItem],
     changed: &[String],
     who: &str,
     why: &str,
     errors: &[String],
+    latest_steer: Option<&str>,
+    already_read: &[String],
+    todos: &[String],
+    last_verify_error: Option<&str>,
+    last_edit: Option<(&str, Option<&str>)>,
 ) -> String {
     let (ask, tried) = crate::route::handoff::goal_facts(history);
     let mut note = format!(
         "[Escalation Context] The {who} model got stuck on {why}. You finish this turn: \
          start from the work below, and don't repeat what failed.\nThe ask: {ask}"
     );
+    if let Some(steer) = latest_steer.filter(|s| !s.trim().is_empty()) {
+        note.push_str(&format!("\nLatest user instruction: {}", steer.trim()));
+    }
+    if let Some((fmt, err)) = last_edit {
+        match err.filter(|e| !e.trim().is_empty()) {
+            Some(e) => note.push_str(&format!("\nLast edit format: {fmt} ({e})")),
+            None => note.push_str(&format!("\nLast edit format: {fmt}")),
+        }
+    }
+    if let Some(verify_err) = last_verify_error.filter(|s| !s.trim().is_empty()) {
+        note.push_str(&format!("\nLast edit_verify failure: {verify_err}"));
+    }
     for (title, lines) in [
+        ("Active todos", todos),
+        ("Already fetched this turn", already_read),
         ("Tried", tried.as_slice()),
         ("Files changed so far", changed),
         ("Last errors", errors),
@@ -578,5 +870,409 @@ mod tests {
         let clipped = clip(&format!("{}the point", "x".repeat(2_000)));
         assert_eq!(clipped.chars().count(), 601);
         assert!(clipped.starts_with('…') && clipped.ends_with("the point"));
+    }
+
+    struct NoCalls;
+    impl crate::ModelClient for NoCalls {
+        fn stream(
+            &self,
+            _req: &crate::ResponsesRequest,
+            _cancel: &crate::CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            Ok(crate::TurnOutput::default())
+        }
+    }
+
+    struct NeverHalt;
+    impl crate::run::HaltCheck for NeverHalt {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    fn test_hand_off(
+        conv: &str,
+        model: &str,
+        history: &mut Vec<InputItem>,
+        why: &str,
+        reg: nyx_core::model_registry::Registry,
+    ) -> (bool, Option<String>, bool, Option<String>) {
+        let _reg_action = crate::route::action_escalate::RegistryForTests::set(reg);
+        let root = crate::harness::test_dir(conv);
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let _scope = crate::route::escalate::TurnScope::begin(conv);
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            crate::gate::ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &NoCalls,
+            workspace: &ws,
+            model,
+            effort: None,
+            system: "",
+            conversation_id: conv,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut state = TurnState::new(&input, "fix bug", false, None, false, 0);
+        state.step_on_device = true;
+        state.step_on_free = false;
+        let moved = hand_off(&input, history, &[], why, &mut state);
+        let held = crate::route::escalate::held(conv);
+        let struck_out = crate::route::escalate::frontier_turn(conv)
+            == Some(crate::route::escalate::Frontier::StruckOut);
+        let step_model = state.step_model.clone();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(held, step_model);
+        (
+            moved,
+            step_model,
+            struck_out,
+            state.strikes.spent.then(|| "spent".into()),
+        )
+    }
+
+    #[test]
+    fn explicit_stay_local_never_escalates_to_cloud_even_when_stuck() {
+        use nyx_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let mut history = vec![
+            crate::run::events::user_message("run this local coding task offline", None),
+            crate::run::events::user_message("keep going", None),
+        ];
+        let conv = format!("strikes-stay-local-{}", std::process::id());
+        let (moved, step_model, struck_out, spent) = test_hand_off(
+            &conv,
+            "qwen3-coder-30b-a3b",
+            &mut history,
+            "a repeated blocked tool loop",
+            reg,
+        );
+        assert!(!moved, "must not escalate to cloud when staying local");
+        assert_eq!(step_model, None);
+        assert!(!struck_out);
+        assert_eq!(spent, None);
+    }
+
+    #[test]
+    fn auto_mode_steps_up_to_stronger_local_coding_model_before_cloud() {
+        use nyx_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let mut history = vec![crate::run::events::user_message("fix the unit test", None)];
+        let conv = format!("strikes-local-first-{}", std::process::id());
+        let (moved, step_model, struck_out, spent) = test_hand_off(
+            &conv,
+            "qwen2.5-coder-7b",
+            &mut history,
+            "a repeated blocked tool loop",
+            reg,
+        );
+        assert!(moved, "should step up to stronger local model");
+        assert_eq!(step_model.as_deref(), Some("qwen3-coder-30b-a3b"));
+        assert!(
+            !struck_out,
+            "must not jump to cloud when stronger local exists"
+        );
+        assert_eq!(
+            spent, None,
+            "must keep strike budget open after local step-up"
+        );
+    }
+
+    #[test]
+    fn trigger_mapping_and_strike_detail_describe_real_cause() {
+        use crate::route::escalate::{StrikeDetail, StrikeTrigger};
+        assert_eq!(
+            trigger_for("a repeated blocked tool loop"),
+            StrikeTrigger::RepeatLoop
+        );
+        assert_eq!(trigger_for(super::EDITS), StrikeTrigger::EditMisses);
+        assert_eq!(trigger_for(super::CHECKS), StrikeTrigger::CheckFailures);
+        assert_eq!(trigger_for(super::CALLS), StrikeTrigger::ToolErrors);
+        let detail = StrikeDetail {
+            trigger: StrikeTrigger::RepeatLoop,
+            local_model: Some("Qwen3 Coder 30B".into()),
+        };
+        let why = detail.plain_why();
+        assert!(why.contains("Qwen3 Coder 30B"), "{why}");
+        assert!(why.contains("repeated blocked tool loop"), "{why}");
+        assert!(!why.contains("missed twice in a row"), "{why}");
+    }
+
+    #[test]
+    fn subagent_depth_one_escalates_without_clobbering_parent_pins() {
+        use nyx_core::model_registry::SourceKind;
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let _reg_action = crate::route::action_escalate::RegistryForTests::set(reg);
+        let root = crate::harness::test_dir("strikes-subagent");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let parent = format!("strikes-parent-{}", std::process::id());
+        let child = format!("strikes-child-{}", std::process::id());
+        let _parent_scope = crate::route::escalate::TurnScope::begin(&parent);
+        let _child_scope = crate::route::escalate::TurnScope::begin(&child);
+        crate::route::escalate::hold(&parent, "qwen2.5-coder-7b");
+
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            crate::gate::ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &NoCalls,
+            workspace: &ws,
+            model: "qwen2.5-coder-7b",
+            effort: None,
+            system: "",
+            conversation_id: &child,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 1,
+            agent_id: Some("worker-1"),
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = vec![crate::run::events::user_message("fix helper", None)];
+        let mut state = TurnState::new(&input, "fix helper", false, None, false, 0);
+        state.step_on_device = true;
+        let moved = hand_off(
+            &input,
+            &mut history,
+            &["src/lib.rs".into()],
+            super::EDITS,
+            &mut state,
+        );
+        assert!(moved, "subagent (depth == 1) must escalate on 2 strikes");
+        assert_eq!(
+            crate::route::escalate::held(&child).as_deref(),
+            Some("qwen3-coder-30b-a3b")
+        );
+        assert_eq!(
+            crate::route::escalate::held(&parent).as_deref(),
+            Some("qwen2.5-coder-7b"),
+            "parent pin must remain untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escalation_context_includes_todos_changed_files_verify_error_and_edit_format() {
+        let history = vec![crate::run::events::user_message("fix parser bug", None)];
+        let changed = vec!["src/parser.rs".to_string()];
+        let todos = vec![
+            "[completed] Read parser.rs".to_string(),
+            "[in_progress] Fix lifetime mismatch".to_string(),
+        ];
+        let errors = vec!["stale anchor".to_string()];
+        let note = escalation_context(
+            &history,
+            &changed,
+            "smaller on-device",
+            super::EDITS,
+            &errors,
+            None,
+            &[],
+            &todos,
+            Some("cargo test -p parser: error[E0502]"),
+            Some(("hashline", Some("stale tag 2:ab"))),
+        );
+        for expected in [
+            "Files changed so far:\n- src/parser.rs",
+            "Active todos:\n- [completed] Read parser.rs\n- [in_progress] Fix lifetime mismatch",
+            "Last edit_verify failure: cargo test -p parser: error[E0502]",
+            "Last edit format: hashline (stale tag 2:ab)",
+            "Last errors:\n- stale anchor",
+        ] {
+            assert!(note.contains(expected), "missing {expected:?} in:\n{note}");
+        }
+    }
+
+    #[test]
+    fn offline_mode_steps_up_local_then_emits_one_time_replan_note() {
+        use nyx_core::model_registry::SourceKind;
+        let _offline = crate::route::connectivity::ForceOffline::on();
+        let reg = crate::route::escalate::tests::reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("qwen3-coder-30b-a3b", SourceKind::Local),
+            ("grok-4.6", SourceKind::XaiApi),
+        ]);
+        let _reg_action = crate::route::action_escalate::RegistryForTests::set(reg);
+        let root = crate::harness::test_dir("strikes-offline-replan");
+        let cfg = root.join("cfg");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let conv = format!("strikes-offline-{}", std::process::id());
+        let _scope = crate::route::escalate::TurnScope::begin(&conv);
+
+        let (cancel, steer, permits) = (
+            crate::CancelToken::new(),
+            crate::SteerQueue::new(),
+            crate::gate::ClosedPermits,
+        );
+        let input = LoopIn {
+            client: &NoCalls,
+            workspace: &ws,
+            model: "qwen2.5-coder-7b",
+            effort: None,
+            system: "",
+            conversation_id: &conv,
+            max_turns: 4,
+            usage_base: crate::Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &NeverHalt,
+            gate: crate::gate::Gate {
+                mode: crate::gate::PermMode::Always,
+                readonly_session: false,
+                attended: false,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            context_length: 32_000,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: Default::default(),
+        };
+        let mut history = vec![crate::run::events::user_message("refactor parser", None)];
+        let mut state = TurnState::new(&input, "refactor parser", false, None, false, 0);
+        state.step_on_device = true;
+
+        // First 2-strike offline steps up to the larger local model, never cloud.
+        assert!(hand_off(
+            &input,
+            &mut history,
+            &[],
+            super::EDITS,
+            &mut state
+        ));
+        assert_eq!(state.step_model.as_deref(), Some("qwen3-coder-30b-a3b"));
+        assert_ne!(
+            crate::route::escalate::frontier_turn(&conv),
+            Some(crate::route::escalate::Frontier::StruckOut)
+        );
+
+        // Second 2-strike on the largest local model emits ONE re-plan cabin note and resets counters.
+        state.strikes.edits = 2;
+        state.strikes.keep("could not match anchor");
+        assert!(!hand_off(
+            &input,
+            &mut history,
+            &[],
+            super::EDITS,
+            &mut state
+        ));
+        assert_eq!(state.strikes.edits, 0);
+        let replans = history
+            .iter()
+            .filter(|item| match item {
+                InputItem::Message { content, .. } => content.iter().any(|p| match p {
+                    crate::ContentPart::InputText(t) => t.contains("Re-read the failing file"),
+                    _ => false,
+                }),
+                _ => false,
+            })
+            .count();
+        assert_eq!(replans, 1);
+
+        // Repeating again must NOT emit a second re-plan note.
+        assert!(!hand_off(
+            &input,
+            &mut history,
+            &[],
+            super::EDITS,
+            &mut state
+        ));
+        let replans_after = history
+            .iter()
+            .filter(|item| match item {
+                InputItem::Message { content, .. } => content.iter().any(|p| match p {
+                    crate::ContentPart::InputText(t) => t.contains("Re-read the failing file"),
+                    _ => false,
+                }),
+                _ => false,
+            })
+            .count();
+        assert_eq!(replans_after, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_args_bad_arguments_on_file_change_counts_as_tool_call_failure() {
+        let mut s = Strikes::default();
+        let empty_sr = Ran::new(
+            "search_replace",
+            "{}",
+            false,
+            "empty arguments",
+            Some(ToolErrorKind::BadArguments),
+        );
+        assert!(bad_arguments(&empty_sr));
+        assert_eq!(note(&mut s, &empty_sr), None);
+        assert_eq!(note(&mut s, &empty_sr), CALLS);
     }
 }

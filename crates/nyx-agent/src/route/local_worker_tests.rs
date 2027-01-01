@@ -8,9 +8,12 @@ fn order(size: Size, writes: &[&str], steps: usize) -> WorkOrder {
         context: Default::default(),
         steps: (0..steps).map(|i| format!("step {i}")).collect(),
         constraints: Vec::new(),
+        invariants: Vec::new(),
+        verify: String::new(),
         target: Target {
             writes: writes.iter().map(|s| (*s).to_string()).collect(),
             reads: Vec::new(),
+            symbols: Vec::new(),
         },
         acceptance: vec![crate::work_order::Check::File {
             path: "out.txt".into(),

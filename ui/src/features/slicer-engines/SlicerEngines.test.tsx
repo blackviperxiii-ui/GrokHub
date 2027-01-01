@@ -13,7 +13,7 @@ const engine = (over: Partial<SlicerEngine> = {}): SlicerEngine => ({
   licence: "AGPL-3.0",
   sourceUrl: "https://github.com/CrealityOfficial/CrealityPrint",
   default: true,
-  offeredVersion: "7.3.3",
+  offeredVersion: "8.0.0",
   canInstall: true,
   origin: null,
   path: null,
@@ -31,10 +31,10 @@ const engine = (over: Partial<SlicerEngine> = {}): SlicerEngine => ({
 const installed = (over: Partial<SlicerEngine> = {}) =>
   engine({
     origin: "managed",
-    path: "/home/user/.config/nyx/bin/slicers/crealityprint/7.3.3-1/CrealityPrint.AppImage",
-    version: "7.3.3",
+    path: "/home/user/.config/nyx/bin/slicers/crealityprint/8.0.0-1/CrealityPrint.AppImage",
+    version: "8.0.0",
     size: 209_715_200,
-    health: { ok: true, version: "7.3.3", detail: null },
+    health: { ok: true, version: "8.0.0", detail: null },
     ...over,
   });
 
@@ -73,7 +73,7 @@ describe("SlicerEngines", () => {
     render(<SlicerEngines />);
 
     const creality = await card("Creality Print");
-    for (const text of ["Default", "Installed", "7.3.3", "200.0 MB", "Installed by Nyx Agent"]) {
+    for (const text of ["Default", "Installed", "8.0.0", "200.0 MB", "Installed by Nyx Agent"]) {
       expect(within(creality).getByText(text)).toBeInTheDocument();
     }
     expect(within(creality).getByText(/AGPL-3\.0/)).toBeInTheDocument();
@@ -167,7 +167,7 @@ describe("SlicerEngines", () => {
   });
 
   it("says why an older Creality Print can't be used and offers a newer one", async () => {
-    const refusal = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+    const refusal = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 8.0.0 or choose OrcaSlicer under Slicer engines in Settings.";
     // It may have been checked as working by an earlier version of the app.
     const old = installed({
       origin: "found",
@@ -185,7 +185,7 @@ describe("SlicerEngines", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
 
     const install = within(c).getByRole("button", { name: "Install Creality Print" });
-    expect(install).toHaveTextContent("Install 7.3.3");
+    expect(install).toHaveTextContent("Install 8.0.0");
     await userEvent.click(install);
     expect(await within(c).findByText("Installed")).toBeInTheDocument();
     expect(within(c).queryByText(refusal)).toBeNull();
@@ -291,7 +291,7 @@ describe("SlicerEngines", () => {
     const button = await screen.findByRole("button", {
       name: "Update Creality Print",
     });
-    expect(button).toHaveTextContent("Update to 7.3.3");
+    expect(button).toHaveTextContent("Update to 8.0.0");
     await userEvent.click(button);
     expect(calls().at(-1)).toEqual(["slicer_engine_install", { id: "creality-print" }]);
   });

@@ -527,7 +527,10 @@ fn a_logged_shadow_starts_its_canary_only_when_its_offline_score_holds() {
             matched,
             live,
             ips: dr,
+            snips: dr,
             dr,
+            ess: f64::from(matched),
+            clipped: 0,
         },
         ..Evidence::default()
     };

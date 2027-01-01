@@ -12,8 +12,16 @@ const mocks = vi.hoisted(() => ({
   workboardResume: vi.fn<
     (id: string, chat: string) => Promise<{ conversationId: string; prompt: string; background: boolean }>
   >(),
+  actOnAgentRun: vi.fn<(id: number, action: string) => Promise<unknown[]>>(() => Promise.resolve([])),
   call: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(),
   dismissHomeOpenLoop: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
+  pinHomeOpenLoop: vi.fn<(key: string, pinned: boolean) => Promise<boolean>>(() =>
+    Promise.resolve(true),
+  ),
+  snoozeHomeOpenLoop: vi.fn<(key: string, untilMs?: number) => Promise<number>>(() =>
+    Promise.resolve(0),
+  ),
+  acceptHomeOpenLoop: vi.fn<(key: string) => Promise<boolean>>(() => Promise.resolve(true)),
 }));
 
 vi.mock("../../Chat", () => ({ newConversationId: () => "shell-new" }));
@@ -29,14 +37,26 @@ vi.mock("../../api", () => ({
   workboardResume: mocks.workboardResume,
 }));
 
+vi.mock("../agent-inbox/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../agent-inbox/api")>();
+  return {
+    ...actual,
+    actOnAgentRun: mocks.actOnAgentRun,
+  };
+});
+
 vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
   return {
     ...actual,
     dismissHomeOpenLoop: mocks.dismissHomeOpenLoop,
+    pinHomeOpenLoop: mocks.pinHomeOpenLoop,
+    snoozeHomeOpenLoop: mocks.snoozeHomeOpenLoop,
+    acceptHomeOpenLoop: mocks.acceptHomeOpenLoop,
   };
 });
 
+import homeCss from "./HomeCommandCenter.css?raw";
 import { HomeCommandCenter } from "./HomeCommandCenter";
 import { isConfirmAction, UNDO_TOAST_MS } from "./triage";
 
@@ -104,12 +124,17 @@ function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): Hom
             source: "open_loop",
             title: "Check gateway logs",
             detail: "Open loop",
+            whyNow: "Timeout seen in last run",
+            targetArtifact: "gateway.log",
+            pinned: false,
             severity: "normal",
             targetView: "chat",
             targetId: "check-logs",
             createdAtMs: 1_750_000_000_000,
             actions: [
               { id: "continue", label: "Continue", kind: "open", risk: "low" },
+              { id: "pin", label: "Pin", kind: "pin", risk: "low" },
+              { id: "snooze", label: "Snooze", kind: "snooze", risk: "low" },
               { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
             ],
           },
@@ -449,21 +474,21 @@ describe("HomeCommandCenter", () => {
     );
 
     const attention = screen.getByRole("region", { name: "Needs attention" });
-    const loopRow = within(attention).getByText("Check gateway logs").closest("li")!;
-    fireEvent.click(within(loopRow).getByRole("button", { name: "Dismiss" }));
+    const alertRow = within(attention).getByText("K2 Plus filament runout").closest("li")!;
+    fireEvent.click(within(alertRow).getByRole("button", { name: "Dismiss" }));
 
-    expect(within(attention).queryByText("Check gateway logs")).toBeNull();
-    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+    expect(within(attention).queryByText("K2 Plus filament runout")).toBeNull();
+    expect(mocks.pulseAct).not.toHaveBeenCalled();
 
     const undoBtn = screen.getByRole("button", { name: "Undo" });
     fireEvent.click(undoBtn);
 
-    expect(within(attention).getByText("Check gateway logs")).toBeInTheDocument();
+    expect(within(attention).getByText("K2 Plus filament runout")).toBeInTheDocument();
 
     await act(async () => {
       vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
     });
-    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+    expect(mocks.pulseAct).not.toHaveBeenCalled();
   });
 
   it("commits reversible triage after the Undo toast window expires", async () => {
@@ -484,15 +509,217 @@ describe("HomeCommandCenter", () => {
     );
 
     const attention = screen.getByRole("region", { name: "Needs attention" });
-    const loopRow = within(attention).getByText("Check gateway logs").closest("li")!;
-    fireEvent.click(within(loopRow).getByRole("button", { name: "Dismiss" }));
+    const alertRow = within(attention).getByText("K2 Plus filament runout").closest("li")!;
+    fireEvent.click(within(alertRow).getByRole("button", { name: "Dismiss" }));
 
-    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+    expect(mocks.pulseAct).not.toHaveBeenCalled();
     await act(async () => {
       vi.advanceTimersByTime(UNDO_TOAST_MS);
     });
-    expect(mocks.dismissHomeOpenLoop).toHaveBeenCalledWith("check-logs");
+    expect(mocks.pulseAct).toHaveBeenCalledWith("card-p1", "dismiss");
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("Resume and Dismiss Agent Inbox rows via agent_inbox_action with Undo, and Open chat deep-links", async () => {
+    vi.useFakeTimers();
+    const onDeepLink = vi.fn<(link: HomeDeepLink) => void>();
+    const onReload = vi.fn();
+    const paused: AttentionItem = {
+      id: "agent_inbox:7",
+      source: "agent_inbox",
+      title: "find the ferry time",
+      detail: "Paused",
+      severity: "high",
+      targetView: "chat",
+      targetId: "shell-paused",
+      createdAtMs: 1_750_000_000_000,
+      actions: [
+        { id: "resume", label: "Resume", kind: "resume", risk: "low" },
+        { id: "open_chat", label: "Open chat", kind: "openChat", risk: "low" },
+        { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+      ],
+    };
+    const failed: AttentionItem = {
+      id: "agent_inbox:9",
+      source: "agent_inbox",
+      title: "count the bolts",
+      detail: "Failed",
+      severity: "normal",
+      targetView: "chat",
+      targetId: "shell-failed",
+      createdAtMs: 1_750_000_000_000,
+      actions: [
+        { id: "open_chat", label: "Open chat", kind: "openChat", risk: "low" },
+        { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+      ],
+    };
+    const snapshot = sampleSnapshot({
+      needsAttention: {
+        total: 2,
+        counts: {
+          decisions: 0,
+          workboard: 0,
+          openLoops: 0,
+          helperQuestions: 0,
+          printerAlerts: 0,
+          agentInbox: 2,
+        },
+        items: [paused, failed],
+      },
+    });
+
+    render(
+      <HomeCommandCenter
+        snapshot={snapshot}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
+        onReload={onReload}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    expect(within(attention).queryByText(/All clear/i)).toBeNull();
+    const pausedRow = within(attention).getByText("find the ferry time").closest("li")!;
+    expect(pausedRow).toHaveClass("high");
+
+    fireEvent.click(within(pausedRow).getByRole("button", { name: "Open chat" }));
+    expect(onDeepLink).toHaveBeenCalledWith({
+      tab: "chat",
+      entityId: "shell-paused",
+      action: "open",
+    });
+    expect(mocks.actOnAgentRun).not.toHaveBeenCalled();
+
+    fireEvent.click(within(pausedRow).getByRole("button", { name: "Resume" }));
+    expect(within(attention).queryByText("find the ferry time")).toBeNull();
+    expect(mocks.actOnAgentRun).not.toHaveBeenCalled();
+    expect(screen.getByText(/Resumed: find the ferry time/)).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS);
+    });
+    expect(mocks.actOnAgentRun).toHaveBeenCalledWith(7, "resume");
+    expect(onReload).toHaveBeenCalled();
+
+    const failedRow = within(attention).getByText("count the bolts").closest("li")!;
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Dismiss" }));
+    expect(within(attention).queryByText("count the bolts")).toBeNull();
+    expect(mocks.actOnAgentRun).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS);
+    });
+    expect(mocks.actOnAgentRun).toHaveBeenCalledWith(9, "review");
+  });
+
+  it("open-loop Dismiss, Snooze, Pin/Unpin, and Continue run immediately with zero popups and zero self-action toasts", async () => {
+    const user = userEvent.setup();
+    const onReload = vi.fn();
+    const onDeepLink = vi.fn<(link: HomeDeepLink) => void>();
+    const onUndoToast = vi.fn();
+    const view = render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
+        onReload={onReload}
+        onUndoToast={onUndoToast}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    const loopRow = () => within(attention).getByText("Check gateway logs").closest("li")!;
+    expect(within(loopRow()).getByText("Open loop")).toBeInTheDocument();
+    expect(within(loopRow()).getByText("Timeout seen in last run")).toBeInTheDocument();
+    expect(
+      within(loopRow())
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual([
+      "Check gateway logsOpen loopTimeout seen in last run",
+      "Continue",
+      "Pin",
+      "Snooze",
+      "Dismiss",
+    ]);
+
+    // Pin -> Unpin: zero popup, zero toast, toggles aria-pressed.
+    const pinBtn = within(loopRow()).getByRole("button", { name: "Pin Check gateway logs" });
+    expect(pinBtn).toHaveAttribute("aria-pressed", "false");
+    await user.click(pinBtn);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onUndoToast).not.toHaveBeenCalled();
+    expect(mocks.pinHomeOpenLoop).toHaveBeenLastCalledWith("check-logs", true);
+    const unpinBtn = within(loopRow()).getByRole("button", { name: "Unpin Check gateway logs" });
+    expect(unpinBtn).toHaveAttribute("aria-pressed", "true");
+    await user.click(unpinBtn);
+    expect(mocks.pinHomeOpenLoop).toHaveBeenLastCalledWith("check-logs", false);
+
+    // Continue: calls acceptHomeOpenLoop and navigates with zero popup/toast.
+    await user.click(within(loopRow()).getByRole("button", { name: "Continue" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onUndoToast).not.toHaveBeenCalled();
+    expect(mocks.acceptHomeOpenLoop).toHaveBeenCalledWith("check-logs");
+    expect(onDeepLink).toHaveBeenCalledWith({ tab: "chat", action: "open" });
+
+    // Snooze: hides immediately, zero popup, zero toast.
+    await user.click(within(loopRow()).getByRole("button", { name: "Snooze" }));
+    expect(within(attention).queryByText("Check gateway logs")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onUndoToast).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(mocks.snoozeHomeOpenLoop).toHaveBeenCalledWith("check-logs");
+
+    // Fresh mount for Dismiss: hides immediately, zero popup, zero toast.
+    view.unmount();
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAskNow={vi.fn()}
+        onResumeRun={vi.fn()}
+        onReload={onReload}
+        onUndoToast={onUndoToast}
+      />,
+    );
+    const attention2 = screen.getByRole("region", { name: "Needs attention" });
+    const loopRow2 = within(attention2).getByText("Check gateway logs").closest("li")!;
+    await user.click(within(loopRow2).getByRole("button", { name: "Dismiss" }));
+    expect(within(attention2).queryByText("Check gateway logs")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(onUndoToast).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(mocks.dismissHomeOpenLoop).toHaveBeenCalledWith("check-logs");
+  });
+
+  it("keeps the Open loop metadata badge non-truncating and title clamped to two lines in CSS", () => {
+    const css = homeCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const detailRule = css.match(/\.home-attention-detail\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(detailRule).toMatch(/flex-shrink:\s*0/);
+    expect(detailRule).toMatch(/white-space:\s*nowrap/);
+    expect(detailRule).not.toMatch(/text-overflow:\s*ellipsis/);
+    expect(detailRule).not.toMatch(/overflow:\s*hidden/);
+
+    const titleRule = css.match(/\.home-attention-title\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(titleRule).toMatch(/-webkit-line-clamp:\s*2/);
+    expect(titleRule).toMatch(/overflow:\s*hidden/);
+
+    const actionsRule = css.match(/\.home-attention-actions\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(actionsRule).toMatch(/flex-wrap:\s*wrap/);
+    expect(actionsRule).toMatch(/flex-shrink:\s*0/);
   });
 
   function renderHome(snapshot: HomeCenterSnapshot) {

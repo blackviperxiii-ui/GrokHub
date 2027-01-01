@@ -53,10 +53,16 @@ const EXITS: &[&str] = &[
     "Invoke-WebRequest",
     "Command::new(\"curl",
     "Command::new(\"wget",
-    "\"clone\"",
-    "\"fetch\"",
-    "\"pull\"",
-    "\"ls-remote\"",
+    // Git remote steps: argv arrays or `"clone".to_string()` — not tool-name
+    // word lists like `contains("fetch")`.
+    "[\"clone\"",
+    "[\"fetch\"",
+    "[\"pull\"",
+    "[\"ls-remote\"",
+    "\"clone\".to_string()",
+    "\"fetch\".to_string()",
+    "\"pull\".to_string()",
+    "\"ls-remote\".to_string()",
 ];
 
 /// `(path from the repo root, exits in it, how it obeys Offline only)`.
@@ -87,7 +93,11 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-code/src/link.rs", 1, "clone_remote (git clone of a remote URL when linking a Code project): offline::refuse first, before any folder is made"),
     ("crates/nyx-code/src/ship.rs", 1, "origin_branch (ls-remote of the branch before a confirmed Open PR): offline::refuse first; the transports are pinned by PUSH_PINS"),
     ("src-tauri/src/github.rs", 1, "Connectors GitHub Who am I / List repos: guard_quiet (the token, no chat data) + public_only, no redirects; the test path is loopback only"),
+    ("src-tauri/src/github_readiness.rs", 1, "Connectors GitHub readiness / Who am I: offline::refuse first, then guard_quiet (token only) + public_only before http::agent"),
     ("crates/nyx-agent/src/board_github.rs", 1, "project-chat GitHub board watcher: guard_quiet (the saved token, no chat data) + public_only, api.github.com only, no redirects; the test path is loopback only"),
+    // Tool-intent / verb word lists that used to match bare `"fetch"` are no
+    // longer counted: EXITS only matches git argv arrays (`["fetch"`) and
+    // `.to_string()` forms, so those lexicon files stay out of GUARDED.
     ("src-tauri/src/voice.rs", 1, "push-to-talk speech to text: guard_quiet (chat data) before the POST; the test override is plain-http loopback only"),
     ("src-tauri/src/voice_live.rs", 1, "voice mode text to speech: guard_quiet (chat data) before the POST; the test override is plain-http loopback only"),
     ("src-tauri/src/stt_stream.rs", 2, "voice mode speech stream (TCP connect, then the WebSocket upgrade): guard_quiet (chat data) before the socket, and Offline only is checked again before each audio block; the test override is plain-ws loopback only"),
@@ -138,7 +148,8 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-hub/src/tls.rs", 1, "nyx-hub TLS front proxies decrypted LAN/Tailscale connections to its own loopback inner server"),
     ("src-tauri/src/hub_join.rs", 1, "Join another computer: pairs with and sends the machine card to a hub on this network or this computer only (number address checked before every call), no redirects"),
     ("crates/nyx-core/src/fleet_lan.rs", 1, "default_route_ip binds an ephemeral UDP socket to read the local interface IP via TEST-NET-1 (sends nothing); mDNS discovery stays on link-local LAN"),
-    ("crates/nyx-core/src/print_alerts/vision.rs", 1, "opt-in vision failure guard: loopback-only Obico and vision-model servers, no redirects"),
+    ("crates/nyx-core/src/print_alerts/vision.rs", 2, "opt-in vision failure guard: loopback TCP probe plus loopback-only Obico and vision-model http::agent, no redirects"),
+    ("crates/nyx-hub/src/sync_cli.rs", 1, "nyx-hub sync CLI: Offline only skips Cloudflare/Tailscale; LAN/mdns uses pinned TLS to paired hubs; Cloudflare uses public_only agent + CF Access (E2EE mesh only)"),
     ("crates/nyx-core/src/creality/http.rs", 2, "3D printers at an IP on this network only (router::probe's is_lan_ip check runs before every request; camera signaling checks the saved printer's LAN IP and uses a UDP socket only to select the local route), no redirects"),
     ("crates/nyx-core/src/creality/stock.rs", 1, "a 3D printer's WebSocket at an IP on this network only, after the same is_lan_ip check"),
     ("crates/nyx-core/src/blender/bridge.rs", 1, "the Nyx add-on in a Blender the person has open: 127.0.0.1 only, on the port in its session file"),
@@ -150,21 +161,6 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),
     ("crates/nyx-core/src/game_watch_gsi.rs", 1, "game state integration listener's self-wake on 127.0.0.1"),
-    // Words in lists, not spawns.
-    ("crates/nyx-agent/src/perm/risk.rs", 1, "downloader word list for shell risk"),
-    ("crates/nyx-agent/src/harness/approval.rs", 1, "asks_for matches words in the user's request (`\"fetch\"` in the Send verb list); opens no connection"),
-    ("crates/nyx-agent/src/auto_review/routine_git.rs", 2, "routine git verbs list"),
-    ("crates/nyx-agent/src/harness/git_words.rs", 11, "push guard's git verb and transport-option lists"),
-    ("crates/nyx-code/src/chat_push.rs", 2, "chat push guard's match on the fetch and pull verbs"),
-    ("crates/nyx-code/src/chat_merge.rs", 1, "chat merge guard's list of verbs that merge (merge, pull)"),
-    ("crates/nyx-core/src/companion/wardrobe.rs", 1, "tool-title mood word list"),
-    ("crates/nyx-agent/src/routine_draft.rs", 1, "saved-step tool label list (web_fetch is \"fetch\")"),
-    ("crates/nyx-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),
-    ("crates/nyx-agent/src/drive.rs", 1, "tool label word list (\"fetch\" for fetch_page)"),
-    ("crates/nyx-agent/src/mcp/rpc.rs", 1, "read-only MCP tool verb list (`\"fetch\"` in READ_VERBS)"),
-    ("crates/nyx-agent/src/route/intent.rs", 2, "intent keyword word list (`\"fetch\"` and `\"pull\"`)"),
-    ("crates/nyx-agent/src/post_check.rs", 1, "unread-card phrase check (`\"pull\"` + `\"request\"`)"),
-    ("src-tauri/src/sessions_board.rs", 1, "Sessions board PR link parser: the /pull/ segment of a github.com URL in transcript text"),
 ];
 
 /// Scanners name every exit pattern themselves.

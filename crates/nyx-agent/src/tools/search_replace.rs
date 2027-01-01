@@ -259,7 +259,7 @@ pub(super) fn utf8(bytes: Vec<u8>) -> Result<String, Missed> {
 
 fn apply(session: Option<&str>, path: &Path, raw: &str, swap: &Swap) -> Result<Replaced, Missed> {
     let text = utf8(load(session, path, raw)?)?;
-    let replaced = if crate::local_harness::hashline::active() && !swap.all {
+    let replaced = if crate::local_harness::hashline::active() {
         replace_anchored(&text, swap)?
     } else {
         replace(&text, swap)?
@@ -273,9 +273,46 @@ fn apply(session: Option<&str>, path: &Path, raw: &str, swap: &Swap) -> Result<R
     Ok(replaced)
 }
 
+/// A swap that names lines by their `read_file` labels, placed in `text`:
+/// where those lines start and end (in the text's `\n` form, as
+/// [`replace_at`] takes it) and the exact swap that replaces them.
+pub(super) struct Placed {
+    pub(super) at: usize,
+    pub(super) end: usize,
+    pub(super) swap: Swap,
+}
+
+/// Place `swap` in `text` when it names lines by label; `None` for a swap by
+/// text. A label that no longer matches its line is refused.
+pub(super) fn place_labeled(text: &str, swap: &Swap) -> Result<Option<Placed>, Missed> {
+    if swap.all || !crate::local_harness::hashline::names_lines(&swap.old) {
+        return Ok(None);
+    }
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let plain = body.replace("\r\n", "\n");
+    match crate::local_harness::hashline::resolve(&plain, &swap.old, &swap.new)? {
+        Some(r) if r.old == r.new => Err(Missed::from(
+            "Old string and new string are the same".to_string(),
+        )),
+        Some(r) => Ok(Some(Placed {
+            at: r.at,
+            end: r.at + r.old.len(),
+            swap: Swap {
+                old: r.old,
+                new: r.new,
+                all: false,
+            },
+        })),
+        None => Ok(None),
+    }
+}
+
 /// [`replace`] that also reads line labels and forgives copied labels or
-/// changed spacing.
-fn replace_anchored(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
+/// changed spacing. A swap of every match goes by exact text.
+pub(super) fn replace_anchored(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
+    if swap.all {
+        return replace(text, swap);
+    }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let plain = body.replace("\r\n", "\n");
     match crate::local_harness::hashline::resolve(&plain, &swap.old, &swap.new)? {
@@ -299,7 +336,9 @@ pub(super) fn replace(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
     replace_at(text, swap, None)
 }
 
-fn replace_at(text: &str, swap: &Swap, at: Option<usize>) -> Result<Replaced, Missed> {
+/// [`replace`], or with `at` the one swap at that offset of `text`'s `\n`
+/// form without its BOM.
+pub(super) fn replace_at(text: &str, swap: &Swap, at: Option<usize>) -> Result<Replaced, Missed> {
     // An explicit search for the BOM alone still addresses the BOM itself.
     let (bom, original) = match text.strip_prefix('\u{feff}') {
         Some(body) if swap.old != "\u{feff}" => ("\u{feff}", body),

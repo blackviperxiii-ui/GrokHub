@@ -588,23 +588,36 @@ pub fn table_snapshot(config_dir: &Path) -> Arc<RoutingTable> {
     }
 }
 
-/// D12: from here (prompt tokens) a chat pins its model between turns. Its
-/// history is big enough that a switch re-sends a lot uncached, so a cheaper
-/// model takes over only when [`super::policy::pin_switch`] says it pays.
+/// D12: from here (prompt tokens) a chat's pin also weighs switch cost more
+/// heavily — a cheaper model takes over only when [`super::policy::pin_switch`]
+/// says it pays. Session affinity itself no longer waits on this threshold:
+/// router-wide stickiness keeps the model from turn one unless a warrant fires.
 pub const SESSION_KEEP_TOKENS: u64 = 16_000;
 
-/// A chat's pin: the model its last typed turn went to, that turn, and how
-/// many typed turns the chat has had.
+/// A chat's pin: the model its last typed turn went to, that turn, how many
+/// typed turns the chat has had, and the last ask kind (for task-class warrants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionPin {
     model: String,
     turn: u64,
+    /// Typed turns in this chat (never resets on a model switch).
     turns: u32,
+    /// Consecutive turns on `model` (resets when the model changes).
+    dwell: u32,
     everyday_model: Option<String>,
     light_route: Option<nyx_core::model_registry::Route>,
+    /// Last ask kind id (`chat`, `code_small`, …) for task-class change detects.
+    ask_kind: Option<String>,
 }
 
 static SESSION_MODELS: Mutex<Option<BTreeMap<String, SessionPin>>> = Mutex::new(None);
+
+/// Forget session sticky pins (tests): warm-path / session_model must not mask
+/// the residency → episode_model keep path.
+#[cfg(test)]
+pub(crate) fn clear_session_models_for_test() {
+    *SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// The model a chat's last typed turn went to, and the chat's turns so far.
 pub(super) fn session_model(key: &str) -> Option<(String, u32)> {
@@ -613,6 +626,16 @@ pub(super) fn session_model(key: &str) -> Option<(String, u32)> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(key).map(|p| (p.model.clone(), p.turns)))
+}
+
+/// Consecutive turns on the sticky model (dwell for score-only swaps).
+pub(super) fn session_dwell(key: &str) -> u32 {
+    SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(key).map(|p| p.dwell))
+        .unwrap_or(0)
 }
 
 /// The chat's last non-heavy everyday model and light provider route.
@@ -629,7 +652,12 @@ pub(super) fn session_everyday(
         })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
+    keep_session_model_kind(key, turn, model, None);
+}
+
+pub(super) fn keep_session_model_kind(key: &str, turn: u64, model: &str, ask_kind: Option<&str>) {
     let mut g = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(BTreeMap::new);
     if m.len() >= EPISODES_CAP && !m.contains_key(key) {
@@ -639,14 +667,35 @@ pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
         model: String::new(),
         turn,
         turns: 1,
+        dwell: 1,
         everyday_model: None,
         light_route: None,
+        ask_kind: None,
     });
     if pin.turn != turn {
         pin.turn = turn;
         pin.turns = pin.turns.saturating_add(1);
+        if pin.model == model {
+            pin.dwell = pin.dwell.saturating_add(1);
+        } else {
+            pin.dwell = 1;
+        }
+    } else if pin.model != model {
+        pin.dwell = 1;
     }
     pin.model = model.to_string();
+    if let Some(k) = ask_kind {
+        pin.ask_kind = Some(k.to_string());
+    }
+}
+
+/// Prior ask kind id for this chat, when known.
+pub(super) fn session_ask_kind(key: &str) -> Option<String> {
+    SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(key).and_then(|p| p.ask_kind.clone()))
 }
 
 pub(super) fn keep_session_everyday(
@@ -664,8 +713,10 @@ pub(super) fn keep_session_everyday(
         model: model.to_string(),
         turn,
         turns: 1,
+        dwell: 1,
         everyday_model: None,
         light_route: None,
+        ask_kind: None,
     });
     pin.everyday_model = Some(model.to_string());
     pin.light_route = route;
@@ -886,7 +937,8 @@ const HELD_RULES: [&str; 10] = [
 
 /// Casual chat with no local model able to answer it.
 pub(crate) const CASUAL_NEEDS_LOCAL: &str = "casual:needs_local";
-pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str = "This conversation needs a local model. Enable or install one in Settings → Local AI.";
+pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str =
+    "This conversation needs a local model. Enable or install one in Settings → Local AI.";
 
 /// The first step of a user turn records whether it is casual; later steps
 /// of the same turn keep that answer through tools and compaction.
@@ -969,16 +1021,21 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
 }
 
 /// Light chat on the chat surface may take the warm device model only when
-/// Code doesn't hold it and the loaded model is the user's own pick: a
-/// stand-in (18+, battery, gaming, a best-for swap) goes back on its own
-/// schedule instead of staying on to answer chat. `loaded_stand_in` is
+/// Code doesn't hold it and the loaded model is the user's own pick or a
+/// light-start stand-in: a warm StartLight model counts as warm so casual
+/// turns reuse it without a reload. Other stand-ins (18+, battery, gaming,
+/// a best-for swap) go back on their own schedule. `loaded_stand_in` is
 /// `None` when no sidecar is loaded.
 fn chat_may_use_warm(
     light_chat: bool,
     code_holds_local: bool,
     loaded_stand_in: Option<Option<super::local_swap::StandIn>>,
 ) -> bool {
-    light_chat && !code_holds_local && loaded_stand_in.is_none_or(|s| s.is_none())
+    light_chat
+        && !code_holds_local
+        && loaded_stand_in.is_none_or(|s| {
+            s.is_none() || matches!(s, Some(super::local_swap::StandIn::StartLight))
+        })
 }
 
 pub(crate) fn is_chat_surface(
@@ -1087,6 +1144,11 @@ fn decide_inspect_inner(
     // A typed chat turn reads its own kind: the lane (its band and model
     // needs) and the effort to start at, blended with its nearest labeled
     // turns when the embedding model is on disk. Everything else keeps its class.
+    let prior_owned = call
+        .request
+        .map(|r| super::action_intent::prior_user_from_input(&r.input))
+        .unwrap_or_default();
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let ask = (base_row.is_some_and(|r| r.class == super::ask::CHAT_CLASS)
         && !call.text.trim().is_empty())
     .then(|| {
@@ -1096,6 +1158,8 @@ fn decide_inspect_inner(
             planned_tools: call.planned_tools,
             plan_mode: call.plan_mode,
             prior: super::ask::prior(key),
+            prior_keyword_only: super::ask::prior_keyword_only(key),
+            prior_user: &prior_refs,
         };
         let read = super::ask::read(call.text, &cx);
         // Sensitive text must not be embedded or retained by the learner.
@@ -1431,8 +1495,27 @@ fn decide_inspect_inner(
         escalate_bias,
         prior_escalated: same_turn_prior_escalated,
     });
-    let clear_change = !light_chat
-        || call.needs_image
+    // Warranted leave of the sticky model — not "anything that isn't light
+    // chat". Coding sessions used to set clear_change every turn and flap.
+    let prior_kind = if key.is_empty() {
+        None
+    } else {
+        session_ask_kind(key).and_then(|id| super::ask::AskKind::parse(&id))
+    };
+    let next_kind = ask.as_ref().map(|a| a.kind);
+    let class_shift = next_kind.is_some_and(|k| super::sticky::task_class_changed(prior_kind, k));
+    let ask_structural = ask.as_ref().is_some_and(|a| a.structural);
+    let ask_keyword_only = ask.as_ref().is_some_and(|a| a.keyword_only);
+    // Keyword-only class shifts need 2-turn hysteresis; structural may drop at once.
+    let sustained_class_shift = class_shift
+        && (ask_structural
+            || !ask_keyword_only
+            || super::sticky::residency(key)
+                .and_then(|s| s.pending_shift)
+                .is_some_and(|(_, n)| n + 1 >= super::sticky::KEYWORD_SHIFT_TURNS));
+    // Note: `to_frontier` is decided later (stage side); Retry on Frontier
+    // still drops a local sticky via the sticky filter below.
+    let clear_change = call.needs_image
         || steer == super::ladder::Steer::Harder
         || named_model.is_some()
         || heavy_cloud_override.is_some()
@@ -1441,7 +1524,9 @@ fn decide_inspect_inner(
         || code_local_only
         || local_gate.offline_switch
         || local_gate.offline
-        || attn.kind.breaks_episode_sticky();
+        || attn.kind.breaks_episode_sticky()
+        || sustained_class_shift
+        || contended;
     let loaded = super::local_sidecar::loaded();
     let warm_here = !off_device && super::local::warm_runtime().is_some();
     let may_use_warm = |takes: bool| {
@@ -1461,21 +1546,50 @@ fn decide_inspect_inner(
         .map(String::as_str)
         .filter(|id| super::local::is_local_model(&reg, id) && !user_bench.matches_model(id))
         .collect();
-    // What casual chat would start on a computer with nothing loaded yet.
-    let to_start = super::local_ladder::pick_for_tier(
-        super::local_ladder::LocalSurface::Chat,
-        super::local_ladder::LocalTier::Light,
-        &installed
-            .iter()
-            .copied()
-            .filter(|id| !super::local::TIERS.contains(id))
-            .collect::<Vec<_>>(),
-    );
+    let coding_turn = code_surface
+        || ask.as_ref().is_some_and(|a| {
+            matches!(
+                a.kind,
+                super::ask::AskKind::CodeSmall
+                    | super::ask::AskKind::CodeMulti
+                    | super::ask::AskKind::Debug
+                    | super::ask::AskKind::Plan
+                    | super::ask::AskKind::Design
+            )
+        })
+        || call.class.trim().starts_with("code:")
+        || call.class.trim() == "debug";
+    // What casual chat or a cold coding turn would start with nothing loaded yet.
+    let start_candidates: Vec<&str> = installed
+        .iter()
+        .copied()
+        .filter(|id| !super::local::TIERS.contains(id))
+        .collect();
+    let to_start = if coding_turn {
+        super::local_ladder::pick_for_tier(
+            super::local_ladder::LocalSurface::Code,
+            super::local_ladder::LocalTier::Standard,
+            &start_candidates,
+        )
+        .or_else(|| {
+            super::local_ladder::pick_for_tier(
+                super::local_ladder::LocalSurface::Chat,
+                super::local_ladder::LocalTier::Light,
+                &start_candidates,
+            )
+        })
+    } else {
+        super::local_ladder::pick_for_tier(
+            super::local_ladder::LocalSurface::Chat,
+            super::local_ladder::LocalTier::Light,
+            &start_candidates,
+        )
+    };
     let could_start = judged
         && !warm
         && super::local::installed()
         && !off_device
-        && !code_holds_local
+        && (!code_holds_local || !chat_online_first)
         && !installed.is_empty()
         && local_gate.enabled
         && !local_gate.hard_tool;
@@ -1547,6 +1661,7 @@ fn decide_inspect_inner(
                     }),
                 warm,
                 online_kind: ask.as_ref().is_some_and(|a| a.kind.online_only()),
+                coding: coding_turn,
                 throttled: matches!(
                     local_gate.capacity.level,
                     nyx_core::local_governor::Level::Throttle
@@ -1592,6 +1707,7 @@ fn decide_inspect_inner(
             && !user_bench.matches_model(em)
             && !cooling(config_dir, em, now_ms)
             && !code_local_only
+            && (!super::local::is_local(em) || super::local_ladder::fits_casual(em))
             && match &voice_reply {
                 None => true,
                 Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(em),
@@ -1618,26 +1734,49 @@ fn decide_inspect_inner(
         None
     } else if let Some(ep) = same_turn_sticky {
         Some(ep)
-    } else if ask.is_some() && call.ctx_tokens >= SESSION_KEEP_TOKENS {
-        // D12: a long chat keeps its model between turns: a switch
-        // re-sends the whole history uncached. Multi-agent is never kept,
-        // and casual turns drop heavy/flagship tiers back to everyday.
-        session_model(key).and_then(|(model, turns)| {
-            let drop_ma = super::is_multi_agent(&model);
-            let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
-            if drop_ma || drop_heavy {
-                if light_chat && !clear_change {
+    } else if ask.is_some() {
+        // Router-wide session affinity from turn one (not only past
+        // SESSION_KEEP_TOKENS). Switch only on warrants: task-class change,
+        // failure/stall, hardware, user pick, unavailable, leave-reasoner.
+        session_model(key)
+            .and_then(|(model, turns)| {
+                let drop_ma = super::is_multi_agent(&model);
+                let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
+                let drop_reasoner = light_chat
+                    && !class_shift
+                    && super::local::is_local(&model)
+                    && !super::local_ladder::fits_casual(&model);
+                if drop_ma || drop_heavy || drop_reasoner {
+                    if light_chat && drop_reasoner {
+                        if let Some(to) = healthy_everyday.as_deref() {
+                            super::sticky::note_switch(
+                                &model,
+                                to,
+                                super::sticky::SwitchReason::LeaveReasoner,
+                            );
+                        }
+                        healthy_everyday.clone()
+                    } else if light_chat && !clear_change {
+                        healthy_everyday.clone()
+                    } else {
+                        None
+                    }
+                } else if sustained_class_shift && !light_chat {
+                    // Casual → coding/reasoning: drop the everyday sticky once a
+                    // sustained (structural or 2-turn keyword) shift is confirmed.
+                    None
+                } else {
+                    pin_turns = Some(turns);
+                    Some(model)
+                }
+            })
+            .or_else(|| {
+                if !clear_change && light_chat {
                     healthy_everyday.clone()
                 } else {
                     None
                 }
-            } else {
-                pin_turns = Some(turns);
-                Some(model)
-            }
-        })
-    } else if !clear_change && light_chat && !will_use_warm_local {
-        healthy_everyday.clone()
+            })
     } else {
         None
     };
@@ -1756,9 +1895,10 @@ fn decide_inspect_inner(
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),
-        local: local_gate,
+        local: local_gate.clone(),
         goal: goal.clone(),
         text: call.text,
+        prior_user: &prior_refs,
         escalate_bias,
         prior_escalated,
         care_first,
@@ -1783,7 +1923,11 @@ fn decide_inspect_inner(
         local_coding_first: !chat_online_first
             && !code_local_only
             && !off_device
-            && super::local::warm_runtime().is_some()
+            && (super::local::warm_runtime().is_some()
+                || (local_gate.enabled
+                    && super::local::installed()
+                    && !installed.is_empty()
+                    && stage.is_none_or(super::stages::Verdict::takes_it_here)))
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
         // (PR 3) and the turn's explicitness, decided by the call site.
@@ -1844,10 +1988,109 @@ fn decide_inspect_inner(
         stage,
     };
     inspect(&input);
-    // The device is free again and the chat fits it: a new turn leaves the
-    // cloud model an earlier one kept, unless the pick is a cloud model
-    // anyway; then the kept one still has the warm prompt cache.
-    if stage_fits {
+    // Per-conversation residency: one local model per chat unless a warranted
+    // swap trigger fires. Evaluated once per user turn before choose.
+    let residency_lane = if call.adult {
+        super::sticky::ResidencyLane::Adult
+    } else if named_model.is_some() || heavy_cloud_override.is_some() {
+        super::sticky::ResidencyLane::UserPinned
+    } else {
+        next_kind
+            .map(super::sticky::ResidencyLane::from_ask)
+            .unwrap_or(super::sticky::ResidencyLane::Casual)
+    };
+    let loaded_fits_casual = loaded_local_model_owned
+        .as_deref()
+        .is_some_and(super::local_ladder::fits_casual);
+    let loaded_ctx_tokens = loaded
+        .as_ref()
+        .and_then(|l| l.launch.as_ref())
+        .map(|a| u64::from(a.ctx))
+        .filter(|&c| c > 0);
+    let context_overflow = loaded_ctx_tokens
+        .is_some_and(|w| call.ctx_tokens.saturating_mul(100) >= w.saturating_mul(85));
+    let hardware_contention = gaming_guard || contended || (auto_on && super::local::low_battery());
+    let active_local_resident = loaded_local_model_owned.as_deref().filter(|_| {
+        sticky
+            .as_deref()
+            .is_none_or(|s| super::local::is_local_model(&reg, s))
+    });
+    let structural_coding = ask_structural
+        || ask.as_ref().is_some_and(|a| {
+            matches!(
+                a.kind,
+                super::ask::AskKind::CodeSmall
+                    | super::ask::AskKind::CodeMulti
+                    | super::ask::AskKind::Debug
+            ) && a.structural
+        });
+    let coding_intent = !structural_coding
+        && !call.adult
+        && super::action_intent::prose_coding_intent(call.text, &prior_refs);
+    let residency = if key.is_empty() {
+        None
+    } else {
+        Some(super::sticky::evaluate_residency(
+            super::sticky::ResidencyInput {
+                conversation_id: key,
+                now_ms,
+                resident_model: active_local_resident.or(sticky.as_deref()),
+                proposed_model: sticky.as_deref().or(loaded_local_model_owned.as_deref()),
+                lane: residency_lane,
+                structural: structural_coding,
+                keyword_only_shift: ask_keyword_only && class_shift,
+                real_failure: stall_model.is_some() || (rejects.unwrap_or(0) > 0 && !verify_ok),
+                context_overflow,
+                hardware_contention,
+                user_pick: named_model.is_some() || heavy_cloud_override.is_some() || call.step_up,
+                loaded_fits_casual,
+                vision_required: call.needs_image || call.images > 0,
+                complex_task: {
+                    let agentic = call.hard_tool
+                        || super::action_intent::classify(call.text, &prior_refs).is_some_and(
+                            |i| matches!(i.kind, super::action_intent::ActionKind::Agentic),
+                        );
+                    let escalated =
+                        call.step_up || prior_escalated || steer == super::ladder::Steer::Harder;
+                    super::sticky::complex_task_signal(
+                        agentic,
+                        call.planned_tools,
+                        next_kind,
+                        ask_structural,
+                        d,
+                        escalated,
+                    )
+                },
+                coding_intent,
+            },
+        ))
+    };
+    let residency_model = residency
+        .as_ref()
+        .filter(|d| {
+            (d.keep_loaded || d.is_drop_back())
+                && !d.target_model.is_empty()
+                // Catalog ids (gemma-…, qwen-…) and `local:` tiers both count.
+                && super::local::is_local_model(&reg, &d.target_model)
+                // Only pin the resident local model when this turn is staying
+                // on-device. Cloud-bound turns (code holds GPU, Prefer Cloud,
+                // non-local sticky) must not be forced local by residency.
+                && (light_chat || stage_fits || casual_stay)
+                && !code_holds_local
+                && !off_device
+        })
+        .map(|d| d.target_model.clone());
+    // When residency says keep the resident local model, do not clear the
+    // episode pin — Router::choose must return that model.
+    if let Some(ref m) = residency_model {
+        input.episode_model = Some(m.as_str());
+        if pin_turns.is_none() {
+            input.pin_turns = Some(1);
+        }
+    } else if stage_fits {
+        // The device is free again and the chat fits it: a new turn leaves the
+        // cloud model an earlier one kept, unless the pick is a cloud model
+        // anyway; then the kept one still has the warm prompt cache.
         input.episode_model = None;
         input.pin_turns = None;
     }
@@ -1856,6 +2099,14 @@ fn decide_inspect_inner(
         input.episode_model = sticky.as_deref();
         input.pin_turns = pin_turns;
         route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    }
+    if sent_away == Some(super::escalate::Frontier::StruckOut) {
+        if let Some(detail) = super::escalate::strike_detail(call.session) {
+            let rule = detail.trigger.rule();
+            if !route.rule_ids.iter().any(|r| r == rule) {
+                route.rule_ids.push(rule.into());
+            }
+        }
     }
     if call.adult || super::adult::refusal_prone(call.text) {
         if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
@@ -2069,8 +2320,10 @@ fn decide_inspect_inner(
                 Router::choose(&ask_paid, &view, &profiles, &table, now_ms)
             })
             .filter(|r| !r.no_route && view.get(&r.model).is_some());
-        // Free-automatic never pays, even when a paid model is signed in.
-        let paid = paid_route.is_some() && !super::free_roster::on(config_dir);
+        // Free-automatic normally never pays; leaving the free lane on strikes
+        // still permits a signed-in paid provider to finish the turn.
+        let paid = paid_route.is_some()
+            && (!super::free_roster::on(config_dir) || matches!(pin, Pin::LeftFree(_)));
         let need = nyx_core::model_registry::free_roster::Need {
             tools: call.needs_tools,
             vision: call.needs_image || call.images > 0,
@@ -2102,7 +2355,8 @@ fn decide_inspect_inner(
             input.local.enabled && has_model,
             warm,
             off_device || (code_holds_local && chat_online_first),
-        );
+        )
+        .with_tier(limits.map(|l| l.tier));
         // The stages lock a loop to its side only where no pin or busy machine
         // speaks first. Away from this computer those change nothing.
         let looping = match stage.map(|v| v.reason) {
@@ -2200,9 +2454,11 @@ fn decide_inspect_inner(
                 ask_here.pin_turns = None;
                 let mut picked = Router::choose(&ask_here, &here, &profiles, &table, now_ms);
                 if is_local(&picked) {
-                    picked
-                        .rule_ids
-                        .retain(|r| r != "local:cloud_down" && r != "local:no_keys");
+                    picked.rule_ids.retain(|r| {
+                        r != "local:cloud_down"
+                            && r != "local:no_keys"
+                            && r != super::CLOUD_WANTED_UNSIGNED
+                    });
                     route = picked;
                     stage = Some(fits);
                 }
@@ -2234,6 +2490,32 @@ fn decide_inspect_inner(
             && !route.rule_ids.iter().any(|r| r == code)
         {
             route.rule_ids.push(code.into());
+        }
+        let cloud_unsigned = reg.entitlement.credential
+            == nyx_core::model_registry::Credential::None
+            && spend.providers.is_empty()
+            && !spend.chatgpt_plan;
+        let local_stay_only = casual_chat
+            || private
+            || call.adult
+            || code_local_only
+            || route_steer.force_local
+            || is_offline
+            || input.voice_reply.is_some();
+        let cost_wanted_cloud = !local_stay_only
+            && (reason == Some(Reason::StrongestLocal)
+                || task.hard
+                || matches!(pin, Pin::Paid | Pin::PreferCloud | Pin::LeftLocal)
+                || local.busy);
+        if lane == Lane::Local
+            && cloud_unsigned
+            && cost_wanted_cloud
+            && !route
+                .rule_ids
+                .iter()
+                .any(|r| r == super::CLOUD_WANTED_UNSIGNED)
+        {
+            route.rule_ids.push(super::CLOUD_WANTED_UNSIGNED.into());
         }
         placed = Some(Placed {
             lane,
@@ -2330,6 +2612,16 @@ fn decide_inspect_inner(
             placed = None;
         }
     }
+    if casual_chat
+        || private
+        || call.adult
+        || code_local_only
+        || route_steer.force_local
+        || is_offline
+        || input.voice_reply.is_some()
+    {
+        route.rule_ids.retain(|r| r != super::CLOUD_WANTED_UNSIGNED);
+    }
     if let Some(placed) = &placed {
         super::cost_aware::place(steer_key, turn, placed);
     }
@@ -2372,14 +2664,19 @@ fn decide_inspect_inner(
             } else {
                 None
             };
-            let no_sample = matches!(
-                a.kind,
-                super::ask::AskKind::Greeting
-                    | super::ask::AskKind::Chat
-                    | super::ask::AskKind::QuickFact
-                    | super::ask::AskKind::Creative
-                    | super::ask::AskKind::Explain
-            ) || d < 0.45;
+            // Casual never explores. Mid-conversation (including mid-coding
+            // task) never explores — stickiness holds the model. Exploration
+            // / learned steering only at conversation start for non-casual
+            // asks (#3653). Coding stickiness is the mid_conversation latch,
+            // not a blanket first-turn ban, so a learned arm can still steer
+            // the opening coding pick.
+            let session_turns = session_model(key).map(|(_, t)| t).unwrap_or(0);
+            let dwell = session_dwell(key);
+            let no_sample = super::sticky::is_casual_kind(a.kind)
+                || super::sticky::mid_conversation(session_turns)
+                // Score-only exploration also needs a dwell past MIN_DWELL.
+                || (session_turns > 0 && !super::sticky::score_swap_allowed(dwell))
+                || d < 0.45;
             let steer = super::bandit::Steer {
                 config_dir,
                 key,
@@ -2400,14 +2697,43 @@ fn decide_inspect_inner(
     }
     if let Some(a) = &ask {
         route.rule_ids.splice(0..0, a.rules.iter().cloned());
-        super::ask::remember(key, a.kind);
+        super::ask::remember_read(key, a.kind, a.keyword_only);
         if !route.no_route && !key.is_empty() && !call.adult && chosen.is_none() {
             let chosen_base = route.base.as_deref().unwrap_or(&route.model);
             if !super::is_multi_agent(chosen_base) {
-                keep_session_model(key, turn, chosen_base);
+                let prev = session_model(key).map(|(m, _)| m);
+                keep_session_model_kind(key, turn, chosen_base, Some(a.kind.id()));
+                if let Some(from) = prev.as_deref().filter(|m| *m != chosen_base) {
+                    let reason = if named_model.is_some() || to_frontier {
+                        super::sticky::SwitchReason::UserPick
+                    } else if class_shift {
+                        super::sticky::SwitchReason::TaskClass
+                    } else if stall_model.is_some() {
+                        super::sticky::SwitchReason::Failure
+                    } else if contended || gaming_guard {
+                        super::sticky::SwitchReason::Hardware
+                    } else if cooling(config_dir, from, now_ms)
+                        || super::user_bench::load(config_dir).matches_model(from)
+                    {
+                        super::sticky::SwitchReason::Unavailable
+                    } else if light_chat
+                        && super::local::is_local(from)
+                        && !super::local_ladder::fits_casual(from)
+                    {
+                        super::sticky::SwitchReason::LeaveReasoner
+                    } else {
+                        super::sticky::SwitchReason::TaskClass
+                    };
+                    super::sticky::note_switch(from, chosen_base, reason);
+                    route.rule_ids.insert(0, reason.code().to_string());
+                }
+                // Casual sticky: remember the everyday model for this chat,
+                // local or cloud. Local Reasoning variants stay out so the
+                // next small-talk turn returns to the fast chat model.
                 if light_chat
-                    && !super::local::is_local_model(&reg, chosen_base)
                     && !super::is_heavy_tier(&reg, chosen_base)
+                    && (!super::local::is_local_model(&reg, chosen_base)
+                        || super::local_ladder::fits_casual(chosen_base))
                 {
                     keep_session_everyday(
                         key,
@@ -2609,18 +2935,8 @@ pub fn heavy_skill_preflight(
 /// True when a cloud route can answer: network is not offline and there is a
 /// signed-in plan, API key, or an added provider with a key and grant.
 pub fn online_usable(config_dir: &Path) -> bool {
-    if matches!(
-        super::connectivity::state(),
-        super::connectivity::NetState::Offline
-    ) {
-        return false;
-    }
-    let (reg, _) = snapshot(config_dir);
-    if reg.entitlement.credential != nyx_core::model_registry::Credential::None {
-        return true;
-    }
-    !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
-        || crate::chatgpt_plan::usable(config_dir, super::providers::CALL_DATA)
+    let now_ms = nyx_core::now_ms();
+    super::online_availability::snapshot(config_dir, now_ms).any_available(now_ms)
 }
 
 /// Long-reasoning online/offline confirm when both sides are usable and no
@@ -3659,13 +3975,12 @@ pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputI
 
 /// Whether a paid model can take over from a free one ([`frontier_ready`]).
 pub(crate) fn paid_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
-    !super::free_roster::on(config_dir)
-        && super::providers::openrouter::pick(config_dir).is_none()
-        && cloud_takes_over(config_dir, session, history, true)
+    cloud_takes_over(config_dir, session, history, true)
 }
 
 fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], paid: bool) -> bool {
     if super::escalate::local_only(config_dir, session)
+        || super::action_escalate::stay_local_from_history(history)
         || super::refusal_retry::held(session)
         || super::adult::ask_explicit(history)
         || super::adult::ask_refusal_prone(history)
@@ -3676,6 +3991,14 @@ fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], pai
         return false;
     }
     let now_ms = nyx_core::now_ms();
+    let avail = super::online_availability::snapshot(config_dir, now_ms);
+    if paid {
+        if !avail.any_paid_available(now_ms) {
+            return false;
+        }
+    } else if !avail.any_available(now_ms) {
+        return false;
+    }
     let (reg, profiles) = snapshot(config_dir);
     let mut reg = paced(config_dir, reg, now_ms);
     if paid {
@@ -4279,6 +4602,8 @@ pub(crate) fn stream_routed_for_turn(
                             effort: active_effort.clone(),
                             decision: active_decision.clone(),
                         });
+                    }
+                    if fleet_streamed || !reply.shown().trim().is_empty() {
                         sink(StreamEvent::DraftDropped);
                         reply = nyx_core::adult_guard::ReplyGuard::default();
                     }
@@ -4608,6 +4933,7 @@ pub(crate) fn stream_routed_for_turn(
                         || (!active_alt && xai_cant_answer(&err)))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
+                    super::online_availability::note_failure(&dir, &active_model, retry_now);
                     if !active_alt {
                         super::grok_skip::note_failure(
                             &dir,
@@ -4765,7 +5091,7 @@ pub(crate) fn stream_routed_for_turn(
                         });
                     }
                 }
-                if left.is_some() && streamed {
+                if streamed {
                     sink(StreamEvent::DraftDropped);
                     reply = nyx_core::adult_guard::ReplyGuard::default();
                 }
@@ -4819,11 +5145,11 @@ pub(crate) fn stream_routed_for_turn(
             }
         }
     }
-    // Nobody else answered: what the free model said comes back.
+    // Nobody else answered: what the free model said comes back (at most once).
     if out.is_err()
         && !cancel.is_cancelled()
         && reply.shown().trim().is_empty()
-        && let Some(spare) = spare
+        && let Some(spare) = spare.take()
     {
         let text = spare.turn.as_ref().map_or(&spare.shown, |t| &t.text);
         let text = StreamEvent::TextDelta(text.clone());
@@ -4882,10 +5208,16 @@ pub(crate) fn stream_routed_for_turn(
                 codes.extend(super::route_mode::mode_rules(
                     super::route_mode::last_steer(&req.conversation_id),
                 ));
-                super::local_live::note_reason_code(
-                    &req.conversation_id,
-                    &super::route_mode::reason_code(&codes, false),
-                );
+                let reason_code = super::route_mode::reason_code(&codes, false);
+                super::local_live::note_reason_code(&req.conversation_id, &reason_code);
+                if codes
+                    .iter()
+                    .any(|r| r.starts_with("stage4:") || r == "auto:gaming_online")
+                {
+                    if let Some(detail) = super::escalate::strike_detail(&req.conversation_id) {
+                        super::local_live::note_why(&req.conversation_id, &detail.plain_why());
+                    }
+                }
                 let free = super::providers::is_free_model(&active_model);
                 let place = if free { "free" } else { "cloud" };
                 super::local_live::note_place(&req.conversation_id, place);
@@ -4906,7 +5238,12 @@ pub(crate) fn stream_routed_for_turn(
     // Failover PR 7: the step's hand-off chain learns how this call ended —
     // who served it, or who failed it last — for the resume packet.
     match &out {
-        Ok(_) => super::handoff::note_served(&req.conversation_id, call.model),
+        Ok(_) => {
+            super::handoff::note_served(&req.conversation_id, call.model);
+            if !active_on_device {
+                super::online_availability::note_success(&dir, call.model, nyx_core::now_ms());
+            }
+        }
         Err(e) if !matches!(e, ClientError::Cancelled) => {
             super::handoff::note_failure(&req.conversation_id, call.model, e)
         }
@@ -5504,6 +5841,17 @@ mod chat_warm_tests {
             Some(Some(StandIn::LowBattery))
         ));
         assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
+        // Card 2: a warm StartLight stand-in counts as warm for light chat.
+        assert!(chat_may_use_warm(
+            true,
+            false,
+            Some(Some(StandIn::StartLight))
+        ));
+        assert!(!chat_may_use_warm(
+            true,
+            true,
+            Some(Some(StandIn::StartLight))
+        ));
     }
 }
 

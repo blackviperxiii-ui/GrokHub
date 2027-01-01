@@ -211,7 +211,13 @@ fn verdict_from_rule(rule: &str, local: bool) -> Option<Verdict> {
         "stage3:cold" => (Side::Frontier, Reason::Cold),
         "stage3:cold_load" => (Side::Local, Reason::ColdLoad),
         "stage3:fits" => (Side::Local, Reason::Fits),
-        "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
+        "stage4:repeat_loop"
+        | "stage4:tool_errors"
+        | "stage4:edit_misses"
+        | "stage4:check_failures"
+        | "stage4:contended"
+        | "stage4:no_capable_local"
+        | "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
         _ => return None,
     };
     Some(Verdict { side, reason })
@@ -228,8 +234,18 @@ fn runtime_reason(rec: &RouteRecord, local: bool) -> Option<&'static str> {
     if local {
         return None;
     }
-    if rec.rule_ids.iter().any(|r| r == "stage4:two_strikes") {
-        return Some("stage4:two_strikes");
+    for rule in [
+        "stage4:repeat_loop",
+        "stage4:tool_errors",
+        "stage4:edit_misses",
+        "stage4:check_failures",
+        "stage4:contended",
+        "stage4:no_capable_local",
+        "stage4:two_strikes",
+    ] {
+        if rec.rule_ids.iter().any(|r| r == rule) {
+            return Some(rule);
+        }
     }
     if rec.rule_ids.iter().any(|r| r == "local:escalate_verify") {
         return Some("local:escalate_verify");
@@ -322,7 +338,26 @@ struct Lanes {
     band: Option<QuotaBand>,
 }
 
-fn enqueue_turn(config_dir: &Path, call: Call<'_>, now_ms: u64) -> bool {
+fn turn_telemetry_key(key: &str, id: u64) -> String {
+    format!("{key}\u{1f}{id}")
+}
+
+/// Schedules a non-blocking finalization command for a tracked root turn's
+/// persisted savings. Does not open a new database when none is already open
+/// for `config_dir`.
+pub fn finalize_turn(config_dir: &Path, key: &str, id: u64, succeeded: bool) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    let db_path = config_dir.join(core::DB_FILE);
+    let guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((p, w)) if *p == db_path => w.finalize_turn(turn_telemetry_key(key, id), succeeded),
+        _ => true,
+    }
+}
+
+fn enqueue_turn(config_dir: &Path, call: Call<'_>, now_ms: u64, turn_key: Option<String>) -> bool {
     let (hardware_tier, hardware_fingerprint) = current_tier_and_fp();
     let event = TelemetryEvent {
         timestamp: i64::try_from(now_ms).unwrap_or(i64::MAX),
@@ -352,7 +387,7 @@ fn enqueue_turn(config_dir: &Path, call: Call<'_>, now_ms: u64) -> bool {
         estimated_cost_saved_usd: call.lanes.saved.usd,
         free_quota_band: call.lanes.band,
     };
-    ensure_writer(config_dir, |w| w.enqueue(event))
+    ensure_writer(config_dir, |w| w.enqueue_for_turn(event, turn_key))
 }
 
 /// Records a completed routed turn from the stage verdict without blocking.
@@ -380,7 +415,7 @@ pub fn record_stage_turn(
         tool_failures,
         lanes: Lanes::default(),
     };
-    enqueue_turn(config_dir, call, now_ms)
+    enqueue_turn(config_dir, call, now_ms, None)
 }
 
 /// Records a completed turn from `live::route_log` via the async writer.
@@ -397,6 +432,10 @@ pub fn record_turn(
 ) -> bool {
     let tg_tps = rec.local.as_ref().and_then(|l| l.decode_tps);
     let tool_failures = call.failures.max(rec.signals.failures);
+    let key = super::live::chat_key(call);
+    let turn_id = super::live::call_turn(call);
+    let turn_key =
+        super::cost_aware::is_tracked(key, turn_id).then(|| turn_telemetry_key(key, turn_id));
     let lanes = lanes_of(call, rec, decision, done, |id| {
         super::live::snapshot(config_dir)
             .0
@@ -426,7 +465,7 @@ pub fn record_turn(
         let code = code.unwrap_or("runtime:handoff").to_string();
         let target = target_of(verdict_from_record(rec, decision).0.side);
         let call = row(target, RouteStage::Stage4RuntimeEscalation, code, weak);
-        return enqueue_turn(config_dir, call, now_ms);
+        return enqueue_turn(config_dir, call, now_ms, turn_key);
     }
     if let Some(runtime) = runtime_reason(rec, on_device(rec, decision)) {
         let call = row(
@@ -435,7 +474,7 @@ pub fn record_turn(
             code.unwrap_or(runtime).to_string(),
             true,
         );
-        return enqueue_turn(config_dir, call, now_ms);
+        return enqueue_turn(config_dir, call, now_ms, turn_key);
     }
     let (verdict, recognized) = verdict_from_record(rec, decision);
     let reason_code = match code {
@@ -453,7 +492,7 @@ pub fn record_turn(
         reason_code,
         recorded_auto_escalated(rec, decision),
     );
-    enqueue_turn(config_dir, call, now_ms)
+    enqueue_turn(config_dir, call, now_ms, turn_key)
 }
 
 /// Settles what the turn saved with this call and names its lanes.

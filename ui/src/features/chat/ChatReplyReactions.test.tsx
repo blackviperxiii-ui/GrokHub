@@ -35,14 +35,11 @@ vi.mock("../../autoSetupApi", () => ({
   settingAsk: api.settingAsk,
 }));
 
-vi.mock("../../api", () => ({
-  getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
-  getAiModels: () => Promise.reject(new Error("no providers")),
-  onTasksChanged: () => Promise.resolve(() => {}),
+vi.mock("../../api", async () => {
+  const { chatTabApiStubs } = await import("../../chatTabApiStubs");
+  return {
+  ...chatTabApiStubs(),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
-  steerTask: () => Promise.resolve({ todos: [], tasks: [] }),
-  stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
-  getDeviceGlance: vi.fn(() => Promise.resolve(null)),
   sendChat: api.sendChat,
   toggleMessageReaction: api.toggleMessageReaction,
   companionNote: vi.fn(() => Promise.resolve({ game: "", note: "" })),
@@ -95,6 +92,7 @@ vi.mock("../../api", () => ({
   listDeletedChats: vi.fn(() => Promise.resolve([])),
   chatTabSwitch: api.chatTabSwitch,
   chatTabPin: vi.fn(),
+  chatTabSetSync: vi.fn(),
   chatTabRename: vi.fn(),
   chatTabArchive: vi.fn(),
   chatTabUnarchive: vi.fn(),
@@ -145,7 +143,8 @@ vi.mock("../../api", () => ({
   onShellUpdateProgress: vi.fn(() => Promise.resolve(() => {})),
   installShellUpdate: vi.fn(() => Promise.resolve()),
   restartShellUpdate: vi.fn(() => Promise.resolve()),
-}));
+};
+});
 
 import { applyEvent, Chat, type Item } from "../../Chat";
 

@@ -306,7 +306,7 @@ fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
     assert_eq!(sent, before);
     // Asking twice cuts nothing for later: a real fit still starts clean.
     assert!(local_fit::would_fit(&sent, 8_192));
-    let (roomy, done) = local_fit::fit(&sent, 262_144);
+    let (roomy, done) = local_fit::fit(&sent, 262_144, false, false);
     assert_eq!(done.turns_dropped, 0);
     assert_eq!(roomy.input.len(), 122);
 }
@@ -346,10 +346,17 @@ fn any_installed_model_takes_casual_chat() {
         let _cold = cold_device();
         here(&both.route(&both.say(1, HOWS_YOUR_DAY)), GENERAL);
     }
-    // A coder that is already loaded answers rather than swap.
+    // Card 2 residency: turn 1 seeded GENERAL as the resident. A warm coder
+    // loaded beside it must not steal the casual turn — episode:keep holds.
     let _warm = warm_device();
     let _loaded = Loaded::set(CODER);
-    here(&both.route(&both.say(2, HOWS_YOUR_DAY)), CODER);
+    let kept = both.route(&both.say(2, HOWS_YOUR_DAY));
+    here(&kept, GENERAL);
+    assert!(
+        kept.rule_ids.iter().any(|r| r == "episode:keep"),
+        "Card 2: resident GENERAL must stay via episode:keep, got {:?}",
+        kept.rule_ids
+    );
 }
 
 #[test]
@@ -464,6 +471,64 @@ fn casual_chat_with_no_local_and_no_online_fails_without_asking_for_a_local_mode
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Counts replies from the loaded on-device model.
+struct CoderRt(Arc<AtomicUsize>);
+impl LocalRuntime for CoderRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.4 }))
+    }
+    fn chat_stream(
+        &self,
+        _m: &[local::ChatMessage],
+        d: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        d("fn add() {}");
+        Ok("fn add() {}".into())
+    }
+}
+
+/// `Nowhere` panics on any online call, so a reply proves none was made.
+#[test]
+fn offline_a_code_turn_is_answered_by_the_installed_coder_with_no_online_call() {
+    const CODER_30B: &str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+    let chat = Chat::new("lf-offline-coder", &[GENERAL, CODER_30B]);
+    let _offline = ForceOffline::on();
+    let _refuse = nyx_core::offline::force_for_thread(true);
+    super::connectivity::sync_from_core();
+    let replies = Arc::new(AtomicUsize::new(0));
+    let _device = ForceOn::with(Some(Arc::new(CoderRt(replies.clone()))));
+    let _loaded = Loaded::set(CODER_30B);
+    let ask = "write a rust function that adds two numbers";
+    let mut req = casual_ask(&chat.session);
+    req.input = vec![InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(ask.into())],
+    }];
+    let route = chat.route(&RouteCall {
+        class: "code:edit-small",
+        ..chat.say(1, ask)
+    });
+    assert_eq!(route.provider, "local", "{:?}", route.rule_ids);
+    assert_eq!(route.model, CODER_30B, "{:?}", route.rule_ids);
+    let out = live::stream_routed(
+        &Nowhere,
+        &req,
+        &CancelToken::new(),
+        &mut |_| {},
+        "code:edit-small",
+    )
+    .expect("answered here");
+    assert_eq!(out.text, "fn add() {}");
+    assert_eq!(replies.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 struct GovReset;
 impl Drop for GovReset {
     fn drop(&mut self) {
@@ -533,6 +598,96 @@ fn a_casual_turn_after_a_cloud_turn_comes_back_at_any_length() {
     }
 }
 
+/// An everyday cloud model is pinned to a long chat where a flagship isn't.
+#[test]
+fn a_long_chat_leaves_the_everyday_cloud_model_it_was_on() {
+    for warm in [false, true] {
+        let chat = Chat::new(&format!("lf-pin-{warm}"), &[GENERAL]);
+        let sent = long_chat(&chat.session, 40, HOWS_YOUR_DAY);
+        live::keep_session_model(&chat.session, 1, "grok-4.3");
+        let _device = if warm { warm_device() } else { cold_device() };
+        let _loaded = warm.then(|| Loaded::set(GENERAL));
+        let call = RouteCall {
+            ctx_tokens: 40_000,
+            request: Some(&sent),
+            ..chat.say(2, HOWS_YOUR_DAY)
+        };
+        here(&chat.route(&call), GENERAL);
+    }
+}
+
+#[test]
+fn a_question_about_what_was_said_before_needs_the_untrimmed_chat() {
+    let chat = Chat::new("lf-look-back", &[GENERAL]);
+    let _cold = cold_device();
+    let ask = "what did I say at the start of this conversation?";
+    let route = |turns, turn| {
+        let sent = long_chat(&chat.session, turns, ask);
+        chat.route(&RouteCall {
+            ctx_tokens: crate::compact::estimate_input_tokens(&sent.input),
+            request: Some(&sent),
+            ..chat.say(turn, ask)
+        })
+    };
+    // Look-back asks need the whole chat (`needs_whole_chat`), but casual
+    // chat still stays on this computer even when the untrimmed window is
+    // long — length never sends a casual turn to the cloud.
+    here(&route(2, 1), GENERAL);
+    here(&route(60, 2), GENERAL);
+}
+
+#[test]
+fn small_talk_never_asks_for_the_whole_chat() {
+    for text in [
+        POKING,
+        HOWS_YOUR_DAY,
+        "earlier today I went for a run",
+        "tell me a joke",
+    ] {
+        assert!(!super::ask::needs_whole_chat(text), "{text}");
+    }
+    for text in [
+        "What did I say at the start of this conversation?",
+        "what did we decide about the name",
+        "recap our chat",
+    ] {
+        assert!(super::ask::needs_whole_chat(text), "{text}");
+    }
+}
+
+#[test]
+fn a_coder_pinned_in_settings_may_chat() {
+    let dir = crate::harness::test_dir("lf-pinned-coder");
+    let requested = GENERAL;
+    assert!(super::local_swap::chat_avoids_coders(&dir, requested));
+    std::fs::write(
+        dir.join("local_ai.json"),
+        json!({ "preferredModel": CODER }).to_string(),
+    )
+    .unwrap();
+    assert!(!super::local_swap::chat_avoids_coders(&dir, requested));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_pinned_model_is_the_one_planned() {
+    let dir = std::env::temp_dir().join(format!("grokhub-lf-forced-{}", std::process::id()));
+    let forced = dir.join("mine.gguf");
+    let listed = dir.join("listed.gguf");
+    assert_eq!(
+        super::cold_start::file_to_start(true, forced.clone(), Some(listed.clone())),
+        forced
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), Some(listed.clone())),
+        listed
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), None),
+        forced
+    );
+}
+
 #[test]
 fn earlier_pictures_and_tool_output_do_not_send_a_text_turn_away() {
     let chat = Chat::new("lf-old-media", &[GENERAL]);
@@ -593,4 +748,228 @@ fn always_local_starts_a_coder_when_it_is_the_only_model() {
     let _cold = cold_device();
     route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
     here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), CODER);
+}
+
+/// Router-wide session affinity: coding turns keep the same model absent a
+/// warrant (failure, user pick, hardware, task-class change).
+#[test]
+fn coding_session_stays_on_one_local_model_across_turns() {
+    let chat = Chat::new("lf-code-sticky", &[CODER]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(CODER);
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    const CODE: &str = "fix the off-by-one in parse_args and add a unit test";
+    let first = chat.route(&chat.say(1, CODE));
+    here(&first, CODER);
+    let pinned = live::session_model(&chat.session).map(|(m, _)| m);
+    assert_eq!(pinned.as_deref(), Some(CODER));
+    for turn in 2..=5 {
+        let r = chat.route(&chat.say(turn, CODE));
+        here(&r, CODER);
+        assert_eq!(
+            live::session_model(&chat.session).map(|(m, _)| m).as_deref(),
+            Some(CODER),
+            "turn {turn} must keep coding sticky"
+        );
+        // No sticky switch reason on a keep.
+        assert!(
+            !r.rule_ids
+                .iter()
+                .any(|id| id.starts_with("sticky:switch:")),
+            "turn {turn} must not log a swap: {:?}",
+            r.rule_ids
+        );
+    }
+    assert!(live::session_dwell(&chat.session) >= 2);
+}
+
+#[test]
+fn session_dwell_resets_only_when_the_model_changes() {
+    let key = "lf-dwell-reset";
+    live::keep_session_model_kind(key, 1, "gemma-4-e2b", Some("chat"));
+    assert_eq!(live::session_dwell(key), 1);
+    live::keep_session_model_kind(key, 2, "gemma-4-e2b", Some("chat"));
+    assert_eq!(live::session_dwell(key), 2);
+    live::keep_session_model_kind(key, 3, "qwen-coder", Some("code_small"));
+    assert_eq!(live::session_dwell(key), 1);
+    assert_eq!(
+        live::session_model(key),
+        Some(("qwen-coder".into(), 3))
+    );
+}
+
+#[test]
+fn retry_on_frontier_still_leaves_a_coding_sticky_session() {
+    // Casual chat intentionally stays local even on Retry (stages::decide).
+    // Coding sticky must still honor Retry on Frontier as a user warrant.
+    let chat = Chat::new("lf-retry-frontier-sticky", &[CODER]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(CODER);
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    const CODE: &str = "refactor parse_args and add a failing unit test for the off-by-one";
+    here(&chat.route(&chat.say(1, CODE)), CODER);
+    assert_eq!(
+        live::session_model(&chat.session).map(|(m, _)| m).as_deref(),
+        Some(CODER)
+    );
+    route_mode::save(&chat.dir, RouteMode::Auto).unwrap();
+    route_mode::note_override(&chat.dir, &chat.session, TurnOverride::RetryFrontier).unwrap();
+    let retried = chat.route(&chat.say(2, CODE));
+    assert_eq!(
+        retried.provider, "xai",
+        "Retry on Frontier must leave coding sticky for the cloud: {:?}",
+        retried.rule_ids
+    );
+    assert!(
+        retried
+            .rule_ids
+            .iter()
+            .any(|id| id.contains("retry_frontier") || id.starts_with("sticky:switch:user_pick")),
+        "expected retry/user-pick reason: {:?}",
+        retried.rule_ids
+    );
+}
+
+#[test]
+fn ac1_live_decide_and_choose_keep_resident_local_on_casual() {
+    // F4: residency → episode_model must keep the resident id specifically.
+    // Seed residency on the heavier chat model; with session cleared and no
+    // sidecar, warm/cold choose picks light GENERAL. Only the residency
+    // episode pin keeps RESIDENT. Must fail if residency→episode_model
+    // (including is_local_model catalog ids) is reverted.
+    use super::sticky::{
+        self, clear_all_residency, evaluate_residency, ResidencyInput, ResidencyLane,
+    };
+
+    const RESIDENT: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    let chat = Chat::new("ac1-residency-keep", &[GENERAL, RESIDENT]);
+    clear_all_residency();
+    live::clear_session_models_for_test();
+    let _warm = warm_device();
+    let key = chat.session.as_str();
+
+    let seeded = evaluate_residency(ResidencyInput {
+        conversation_id: key,
+        now_ms: NOW,
+        resident_model: Some(RESIDENT),
+        proposed_model: Some(RESIDENT),
+        lane: ResidencyLane::Casual,
+        structural: false,
+        keyword_only_shift: false,
+        real_failure: false,
+        context_overflow: false,
+        hardware_contention: false,
+        user_pick: false,
+        loaded_fits_casual: true,
+        vision_required: false,
+        complex_task: false,
+        coding_intent: false,
+    });
+    assert_eq!(seeded.target_model, RESIDENT);
+    assert!(seeded.keep_loaded);
+    assert_eq!(
+        sticky::residency(key).map(|r| r.model_id),
+        Some(RESIDENT.into())
+    );
+
+    // No session sticky, no loaded sidecar → cold-start would pick GENERAL.
+    live::clear_session_models_for_test();
+    assert!(live::session_model(key).is_none());
+    local_sidecar::stop_global();
+    assert!(local_sidecar::loaded().is_none());
+
+    let d2 = live::decide(&chat.dir, &chat.say(2, POKING), NOW + 1_000);
+    here(&d2.route, RESIDENT);
+    assert!(
+        d2.route.rule_ids.iter().any(|r| r == "episode:keep"),
+        "F4: expected episode:keep from residency pin, got {:?}",
+        d2.route.rule_ids
+    );
+    assert_ne!(
+        d2.route.model.as_str(),
+        GENERAL,
+        "F4: residency episode pin must keep RESIDENT over cold-start GENERAL"
+    );
+    let last2 = sticky::last_decision(key).expect("keep decision");
+    assert!(last2.keep_loaded);
+    assert_eq!(last2.target_model, RESIDENT);
+    assert!(
+        d2.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "episode:keep" || r.starts_with("pin:") || r.contains("local")),
+        "F4: residency must pin episode / local route, got {:?}",
+        d2.route.rule_ids
+    );
+}
+
+#[test]
+fn ac2_start_light_warm_reused_via_live_decide_without_residency_lock() {
+    // F5: StartLight warm reuse through live::decide / chat_may_use_warm.
+    // No residency lock, no session pin, warm model is NOT the resident.
+    // Plant WARM as StandIn::StartLight. With StartLight in chat_may_use_warm
+    // the stage is Fits (warm reuse, no reload). If StartLight is stripped,
+    // the same turn falls to ColdLoad — even when the cold pick happens to
+    // keep the same model id — so stage3:fits uniquely proves the warm path.
+    use super::sticky::{self, clear_all_residency};
+
+    const WARM: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    let chat = Chat::new("ac2-startlight-warm", &[GENERAL, WARM]);
+    clear_all_residency();
+    live::clear_session_models_for_test();
+    let _warm = warm_device();
+    let file = nyx_core::local_setup::model_by_id(WARM)
+        .expect("catalog")
+        .file;
+    local_sidecar::plant_model_for_test_with_stand_in(
+        &Path::new("/home/user/models").join(file),
+        Some(super::local_swap::StandIn::StartLight),
+    );
+    assert_eq!(
+        local_sidecar::loaded().and_then(|l| l.stand_in),
+        Some(super::local_swap::StandIn::StartLight)
+    );
+    assert!(
+        sticky::residency(chat.session.as_str()).is_none(),
+        "F5: lock must not be armed"
+    );
+
+    let d = live::decide(&chat.dir, &chat.say(1, HOWS_YOUR_DAY), NOW);
+    here(&d.route, WARM);
+    assert!(
+        d.route.rule_ids.iter().any(|r| r == "stage3:fits"),
+        "F5: StartLight warm reuse must stage Fits (no reload), got {:?}",
+        d.route.rule_ids
+    );
+    assert!(
+        !d.route.rule_ids.iter().any(|r| r == "stage3:cold_load"),
+        "F5: must not ColdLoad when StartLight counts as warm: {:?}",
+        d.route.rule_ids
+    );
+    assert!(
+        d.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "route:light_chat_local" || r.contains("local")),
+        "F5: StartLight warm must stay local via chat_may_use_warm: {:?}",
+        d.route.rule_ids
+    );
+    local_sidecar::stop_global();
+}
+
+#[test]
+fn ac9_casual_stays_local_with_online_detection_cached() {
+    let chat = Chat::new("ac9-online-cached", &[GENERAL]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(GENERAL);
+    // Online detection already cached (not Unknown / not forcing a fresh probe).
+    super::connectivity::set_state(super::connectivity::NetState::Online);
+    let _online = nyx_core::offline::force_for_thread(false);
+    let route = chat.route(&chat.say(1, HOWS_YOUR_DAY));
+    here(&route, GENERAL);
+    assert!(
+        route.provider == "local",
+        "AC-9: casual stays local while online is cached: {:?}",
+        route.rule_ids
+    );
 }

@@ -260,7 +260,7 @@ fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
         "• Printer: 127.0.0.1",
         "• Material: filament 1 (PLA, #ff0000) from box 1 slot 1: PLA #ff0000",
         "• You confirm: The plate is on, clean and empty.",
-        "• It levels and calibrates first.",
+        "• Calibration: Printer calibration requested",
     ] {
         assert!(card.contains(shown), "{shown:?} is not in {card}");
     }
@@ -829,8 +829,10 @@ fn taps_are_made_only_here() {
     let send = std::fs::read_to_string(send_path)
         .unwrap()
         .replace("\r\n", "\n");
+    // Plate queue reuses this helper, so the signature is `pub(super)`.
     let (before, approval) = send
-        .split_once("\nfn approve_print_with_pace(")
+        .split_once("\npub(super) fn approve_print_with_pace(")
+        .or_else(|| send.split_once("\nfn approve_print_with_pace("))
         .expect("approve_print_with_pace");
     let (approval, after) = approval
         .split_once("\n}\n")

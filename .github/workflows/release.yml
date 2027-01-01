@@ -107,8 +107,8 @@ jobs:
     # Stable OIDC subject for Azure Artifact Signing federated credentials:
     # repo:...:environment:azure-signing (no required reviewers / protection).
     environment: azure-signing
-    # macOS builds are close to an hour; give them more time so they don't block publishing.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 60 }}
+    # Windows and macOS builds can exceed an hour; give them more time so they don't block publishing.
+    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && 120 || 60 }}
     permissions:
       contents: read
       # Windows Authenticode via Azure Artifact Signing (OIDC; no client secret).
@@ -141,7 +141,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
       # Windows and macOS bundle nyx-hub as a sidecar
       # (src-tauri/tauri.{windows,macos}.conf.json); it must exist before the
       # src-tauri build. Linux ships it as a package file instead. The script

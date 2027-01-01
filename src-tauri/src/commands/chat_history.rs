@@ -272,6 +272,17 @@ pub(crate) async fn chat_tab_pin(state: State<'_, ShellState>, id: String) -> Re
     off_main(move || chat_tabs::pin_tab(&dir, &id)).await?
 }
 
+/// Opt a regular chat out of (or back into) mesh and manual `/sync`. Desktop only.
+#[tauri::command]
+pub(crate) async fn chat_tab_set_sync(
+    state: State<'_, ShellState>,
+    id: String,
+    sync_disabled: bool,
+) -> Result<chat_tabs::ChatTab, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || chat_tabs::set_tab_sync(&dir, &id, sync_disabled)).await?
+}
+
 #[tauri::command]
 pub(crate) async fn chat_tab_rename(
     state: State<'_, ShellState>,

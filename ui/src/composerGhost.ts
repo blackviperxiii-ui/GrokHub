@@ -17,6 +17,20 @@ export function shouldRequest(
   return !(t.length === 0 || t.startsWith("/") || t.length < MIN_DRAFT_CHARS);
 }
 
+/**
+ * Shared gate for requesting, storing and rendering model ghost text.
+ * Requires the user to have entered text in this composer (not a restored
+ * draft, chip insert, or programmatic fill).
+ */
+export function ghostAllowed(
+  draft: string,
+  slashOpen: boolean,
+  turnRunning: boolean,
+  userEdited: boolean,
+): boolean {
+  return userEdited && shouldRequest(draft, slashOpen, turnRunning);
+}
+
 /** Cursor at the end of the draft (char index). */
 export function cursorAtEnd(draft: string, cursorIndex: number): boolean {
   return cursorIndex >= [...draft].length;

@@ -231,9 +231,11 @@
   background: var(--panel);
 }
 
+/* Three tabs and their badges go onto a second row before any is cut short. */
 .studio-tabs {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   margin: var(--space-8);
 }
 
@@ -288,7 +290,13 @@
 }
 
 .studio-job {
+  min-width: 0;
   scroll-margin-block: 130px;
+}
+
+/* A slicer's error can hold a path with nowhere to break. */
+.studio-job p {
+  overflow-wrap: anywhere;
 }
 
 .studio-actions {
@@ -323,8 +331,10 @@
 /* Auto-Tune */
 
 .auto-tune {
+  container: auto-tune / inline-size;
   display: grid;
   gap: var(--space-8);
+  min-width: 0;
   padding: var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -342,17 +352,78 @@
   font-weight: 600;
 }
 
+.auto-tune-alert {
+  min-width: 0;
+  max-width: 72ch;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-left: 3px solid var(--amber);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
 .auto-tune-summary {
   display: grid;
   gap: 2px;
+  min-width: 0;
 }
 
 .auto-tune-summary p {
   margin: 0;
+  max-width: 72ch;
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
   overflow-wrap: anywhere;
+}
+
+/* The pill sits on its own line, and the words under it keep their place. */
+.auto-tune-summary .studio-pill {
+  justify-self: start;
+}
+
+.auto-tune-summary .auto-tune-unmeasured {
+  color: var(--amber);
+}
+
+.auto-tune-summary .auto-tune-geometry-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  color: var(--text);
+}
+
+.auto-tune-repair {
+  flex: none;
+  min-height: 26px;
+  padding: 2px 10px;
+  font-size: var(--font-caption);
+  white-space: nowrap;
+}
+
+.auto-tune-repair-error {
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.auto-tune-summary .auto-tune-learned {
+  max-width: 72ch;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* Every button in the card shows where the keyboard is, inside the card's edge. */
+.auto-tune :is(button, summary):focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .auto-tune .slice-session {
@@ -361,12 +432,80 @@
 }
 
 .auto-tune .slice-session li {
-  flex-wrap: nowrap;
-  align-items: start;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 
 .auto-tune .slice-session li > span {
-  flex-basis: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slice-diff {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.slice-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-tune-skipped {
+  min-width: 0;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.auto-tune-skipped > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+}
+
+.auto-tune-skipped > summary::-webkit-details-marker {
+  display: none;
+}
+
+.auto-tune-skipped > summary:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.auto-tune-skipped ul {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+@container auto-tune (min-width: 460px) {
+  .auto-tune .slice-session li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 4px 12px;
+  }
+
+  .slice-row-actions {
+    justify-content: flex-end;
+  }
+}
+
+@container auto-tune (min-width: 680px) {
+  .auto-tune .slice-session li {
+    gap: 6px 16px;
+  }
+
+  .auto-tune .slice-session li > span {
+    max-width: 72ch;
+  }
 }
 
 /* Advanced settings */
@@ -599,6 +738,12 @@ button.setting-revert {
   height: 100%;
 }
 
+/* Without the chat's column the inspector can be narrower, so a laptop keeps
+   the canvas beside it. */
+.print-lab[data-studio="rail"] .studio {
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 28cqi, 520px);
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-head {
   grid-column: 1 / -1;
 }
@@ -626,11 +771,42 @@ button.setting-revert {
   height: max(260px, 100cqh - 210px);
 }
 
+/* Its height is the room the strip's long error is measured against. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-inspector {
+  container: studio-inspector / size;
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-scroll {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
+}
+
+/* On a laptop the header's fields take the stacked page's sizes, so the
+   printer and CFS pills stay on its one row. */
+@container print-panel (max-width: 1180px) {
+  .print-lab[data-studio="rail"] .studio-files {
+    flex-basis: 640px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-field {
+    flex-basis: 140px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-wide {
+    flex-basis: 210px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-slot {
+    flex-basis: 120px;
+  }
+}
+
+/* The buttons below don't lie over this scroll area, so what is scrolled to
+   needs no room kept clear for them, and fits a short laptop window whole. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) :is(.send-approval, .studio-job) {
+  scroll-margin-block: var(--space-8);
 }
 
 .studio-chat {
@@ -727,7 +903,7 @@ button.setting-revert {
 
 .studio-flow ol {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
   margin: 0;
   padding: 0;
@@ -767,6 +943,37 @@ button.setting-revert {
   font-variant-numeric: tabular-nums;
 }
 
+.studio-flow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+}
+
+/* "Copied" takes the room "Copy error" had, so the buttons beside it stay put. */
+.studio-flow-copy {
+  min-width: 7.5em;
+}
+
+/* All of a long error, wrapped to the strip. Past this height it scrolls by
+   itself, so the strip never pushes the buttons under it off the window. Beside
+   the canvas the height comes from the inspector, which leaves room for the
+   tabs, the strip's own buttons and the main button on a short laptop. */
+.studio-flow-more pre {
+  max-height: min(30vh, 16rem, max(4.5rem, 100cqh - 27rem));
+  margin: var(--space-4) 0 0;
+  padding: var(--space-8);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .studio-flow-note {
   min-width: 0;
   margin: 0;
@@ -776,13 +983,13 @@ button.setting-revert {
   overflow-wrap: anywhere;
 }
 
-.studio-flow-details {
+:is(.studio-flow-details, .studio-flow-more) {
   min-width: 0;
   padding-top: var(--space-4);
   border-top: 1px solid var(--border);
 }
 
-.studio-flow-details > summary {
+:is(.studio-flow-details, .studio-flow-more) > summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -794,16 +1001,16 @@ button.setting-revert {
   list-style: none;
 }
 
-.studio-flow-details > summary::-webkit-details-marker {
+:is(.studio-flow-details, .studio-flow-more) > summary::-webkit-details-marker {
   display: none;
 }
 
-.studio-flow-details > summary:hover {
+:is(.studio-flow-details, .studio-flow-more) > summary:hover {
   color: var(--text);
   background: var(--hover);
 }
 
-.studio-flow-details > summary::before {
+:is(.studio-flow-details, .studio-flow-more) > summary::before {
   content: "";
   flex: none;
   width: 5px;
@@ -813,7 +1020,7 @@ button.setting-revert {
   transform: rotate(-45deg);
 }
 
-.studio-flow-details[open] > summary::before {
+:is(.studio-flow-details, .studio-flow-more)[open] > summary::before {
   transform: rotate(45deg);
 }
 
@@ -854,6 +1061,12 @@ button.setting-revert {
   overflow-wrap: anywhere;
 }
 
+/* In the strip the raw output gets the room the full error gets, less its own
+   heading row, so the main button stays on a short laptop. */
+.studio-foot .studio-flow-details pre {
+  max-height: min(180px, 28vh, max(4.5rem, 100cqh - 29rem));
+}
+
 .studio-foot > .studio-flow:has(~ div:not([hidden])) {
   margin-bottom: var(--space-8);
 }
@@ -871,3 +1084,386 @@ button.setting-revert {
 .studio-foot > [data-running] .studio-promise {
   display: none;
 }
+
+/* AI pre-slice review & intent (fluid, container-query driven, no nested scroll traps) */
+
+:root {
+  --review-orange: #c2410c;
+  --review-orange-bg: rgba(194, 65, 12, 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --review-orange: #f1754e;
+    --review-orange-bg: rgba(241, 117, 78, 0.14);
+  }
+}
+
+.auto-tune-intent {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.auto-tune-intent input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.auto-tune-intent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.auto-tune-review {
+  container: review-panel / inline-size;
+  display: grid;
+  gap: var(--space-8);
+  min-width: 0;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px var(--space-12);
+  min-width: 0;
+}
+
+.review-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.review-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  min-height: 0;
+}
+
+.review-title {
+  font-weight: 600;
+}
+
+.review-count,
+.review-status,
+.review-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.review-source-pill,
+.review-pin-pill,
+.review-marker-tag,
+.review-confidence {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: var(--font-caption);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.review-marker-changed {
+  color: var(--review-orange);
+  font-weight: 600;
+}
+
+.review-marker-tag {
+  border-color: var(--review-orange);
+  background: var(--review-orange-bg);
+  color: var(--review-orange);
+}
+
+.review-pin-pill {
+  border-color: var(--muted);
+  color: var(--text);
+}
+
+.review-confidence {
+  justify-self: start;
+  width: fit-content;
+}
+
+.review-confidence[data-level="high"] {
+  border-color: #3fb950;
+}
+
+.review-confidence[data-level="medium"] {
+  border-color: #d9a441;
+}
+
+.review-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.review-body {
+  display: grid;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.review-blockers {
+  display: grid;
+  gap: 6px;
+}
+
+.review-blockers .slice-warning {
+  display: flex;
+  align-items: start;
+  gap: 6px;
+}
+
+.review-list {
+  display: grid;
+  gap: var(--space-8);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.review-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px 10px;
+  align-items: center;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+
+.review-row[data-decision="rejected"] {
+  opacity: 0.72;
+}
+
+.review-row[data-decision="accepted"] {
+  border-color: var(--review-orange);
+}
+
+.review-setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.review-values {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.review-val-from {
+  color: var(--muted);
+}
+
+.review-reason {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow-wrap: anywhere;
+}
+
+.review-reason-source,
+.review-clamp-inline {
+  color: var(--muted);
+}
+
+.review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.review-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: var(--font-caption);
+}
+
+.review-btn.active {
+  border-color: var(--text);
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.review-icon-btn {
+  padding-inline: 6px;
+}
+
+.review-safety-notes {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.review-safety-notes summary {
+  cursor: pointer;
+}
+
+.review-safety-notes ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.review-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.review-batch-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.review-primary {
+  font-weight: 600;
+}
+
+.review-diff-row {
+  align-items: start;
+}
+
+.review-diff-main {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.review-diff-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.review-diff-stages {
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.review-stage-label {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* Medium / 1440p inspector containers: align setting, values, confidence, actions */
+@container review-panel (min-width: 680px) {
+  .review-row {
+    grid-template-columns: minmax(130px, 1.1fr) minmax(130px, 1fr) auto auto;
+    grid-template-areas:
+      "setting values conf actions"
+      "reason reason reason reason";
+  }
+
+  .review-setting {
+    grid-area: setting;
+  }
+
+  .review-values {
+    grid-area: values;
+  }
+
+  .review-confidence {
+    grid-area: conf;
+    justify-self: start;
+  }
+
+  .review-actions {
+    grid-area: actions;
+    justify-self: end;
+  }
+
+  .review-reason {
+    grid-area: reason;
+  }
+}
+
+/* Wide / ultrawide containers: balanced single row with readable line lengths */
+@container review-panel (min-width: 980px) {
+  .review-row {
+    grid-template-columns: minmax(150px, 1.1fr) minmax(140px, 1fr) minmax(220px, 2fr) auto auto;
+    grid-template-areas: "setting values reason conf actions";
+  }
+
+  .review-reason {
+    max-width: 68ch;
+  }
+}
+
+/* Ultrawide stacked layout: keep proposals and full diff side by side */
+@container studio-form (min-width: 1200px) {
+  .studio-scroll .slice-form > .auto-tune {
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
+
+  .auto-tune-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-16);
+    align-items: start;
+  }
+
+  .auto-tune-columns > .slice-session {
+    border-top: 0;
+    padding-top: 0;
+    padding-left: var(--space-16);
+    border-left: 1px solid var(--border);
+  }
+}
+/* Keep the selected model visible while comparing placements on laptops.
+   Only the page scrolls. The inspector remains in the normal grid flow. */
+@media (min-width: 1080px) {
+  .print-lab[data-studio="stacked"] .studio:has(.studio-scroll:not([hidden]) [role="tabpanel"]:not([hidden]) .orientation[data-open="true"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 38%);
+    align-items: start;
+    & .studio-head, & .studio-foot { grid-column: 1 / -1; }
+    & .studio-canvas {
+      grid-row: 2 / span 2;
+      position: sticky;
+      top: 7rem;
+    }
+    & .studio-tabs, & .studio-scroll { grid-column: 2; min-width: 0; }
+    & .studio-scroll .slice-form { display: flex; flex-direction: column; }
+  }
+}
+.print-lab[data-studio="stacked"] .studio-scroll select { max-width: min(100%, 540px); }

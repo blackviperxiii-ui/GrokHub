@@ -507,7 +507,8 @@ fn run_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = crate::run::run_loop(&input, &mut history, ask, None, &mut |_| {});
     (out.stop, history)
@@ -1054,3 +1055,526 @@ fn off_holds_for_a_person_who_has_nothing_but_free_models() {
     assert_eq!(t.out.unwrap().text, "hello for free");
     assert_eq!(nobody.calls(), 0);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn run_turn_with(
+    grok: &Paid,
+    dir: &Path,
+    session: &str,
+    ask: &str,
+    max_turns: u32,
+    depth: u32,
+    gate: crate::gate::Gate,
+    cancel: &CancelToken,
+) -> (crate::run::LoopOut, Vec<InputItem>) {
+    let steer = crate::run::SteerQueue::new();
+    let input = crate::run::LoopIn {
+        client: grok,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "sys",
+        conversation_id: session,
+        max_turns,
+        usage_base: Usage::default(),
+        cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate,
+        desktop: None,
+        permits: &crate::gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth,
+        agent_id: (depth > 0).then_some("helper-1"),
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+        plan: Default::default(),
+    };
+    let mut history = Vec::new();
+    let out = crate::run::run_loop(&input, &mut history, ask, None, &mut |_| {});
+    (out, history)
+}
+
+fn auto_gate() -> crate::gate::Gate {
+    crate::gate::Gate {
+        mode: crate::gate::PermMode::Auto,
+        readonly_session: false,
+        attended: true,
+        desktop: false,
+    }
+}
+
+#[test]
+fn blocked_end_turn_zeroes_saved_tokens_and_persisted_telemetry_savings() {
+    use crate::route::telemetry;
+    use nyx_core::route_telemetry::{TelemetryStore, DB_FILE};
+
+    let (dir, wire) = auto("ac1-blocked");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    std::fs::write(dir.join("README.md"), "hello world").unwrap();
+    let step = AtomicUsize::new(0);
+    wire.answers(move |b| {
+        let n = step.fetch_add(1, Ordering::SeqCst);
+        let msg = if n == 0 {
+            let todos = r#"{"todos":[{"id":"chg","content":"the asked change is made","status":"pending"},{"id":"chk","content":"result checked","status":"pending"}]}"#;
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "todo_write", "arguments": todos}}]
+            })
+        } else if n == 1 {
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": "{\"target_file\":\"README.md\"}"}}]
+            })
+        } else {
+            json!({
+                "role": "assistant",
+                "content": "The task is done! No further action is needed."
+            })
+        };
+        let body = json!({
+            "model": b["model"],
+            "choices": [{"message": msg}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        });
+        (200, body.to_string())
+    });
+
+    let grok = Paid::default();
+    let cancel = CancelToken::new();
+    let conv = "cost-ac1-blocked";
+    let (out, history) = run_turn_with(
+        &grok,
+        &dir,
+        conv,
+        "fix the bug in README.md and run checks",
+        12,
+        0,
+        auto_gate(),
+        &cancel,
+    );
+    assert_eq!(out.stop, crate::run::StopReason::EndTurn);
+    assert!(out.completion_failed, "drive_blocked must mark completion_failed");
+    assert!(
+        history.iter().any(|item| matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "assistant"
+                    && content.iter().any(|p| matches!(p, ContentPart::InputText(t) if t.contains("Not done:")))
+        )),
+        "expected drive_blocked reply in history"
+    );
+    assert_eq!(cost_aware::tokens_saved(conv), 0);
+
+    assert!(telemetry::flush());
+    let rows = TelemetryStore::open(&dir.join(DB_FILE))
+        .unwrap()
+        .recent(20)
+        .unwrap();
+    assert!(!rows.is_empty(), "expected persisted telemetry rows");
+    for row in &rows {
+        assert_eq!(row.event.estimated_frontier_tokens_saved, 0);
+        assert_eq!(row.event.estimated_cost_saved_usd, 0.0);
+    }
+    assert!(rows.iter().any(|r| r.event.prompt_tokens > 0));
+    crate::session_tools::invalidate_todos(conv);
+}
+
+#[test]
+fn error_turn_cap_and_cancelled_turns_publish_zero_saved_tokens() {
+    use crate::route::telemetry;
+    use nyx_core::route_telemetry::{TelemetryStore, DB_FILE};
+
+    // 1) Turn cap (MaxTurns) after a successful free call.
+    {
+        let (dir, wire) = auto("ac2-cap");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _routing = Retain::on();
+        std::fs::write(dir.join("a.txt"), "abc").unwrap();
+        wire.answers(|b| {
+            let body = json!({
+                "model": b["model"],
+                "choices": [{"message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"target_file\":\"a.txt\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            });
+            (200, body.to_string())
+        });
+        let grok = Paid::default();
+        let cancel = CancelToken::new();
+        let (out, _) = run_turn_with(
+            &grok,
+            &dir,
+            "cost-ac2-cap",
+            ASK,
+            1,
+            0,
+            auto_gate(),
+            &cancel,
+        );
+        assert_eq!(out.stop, crate::run::StopReason::MaxTurns);
+        assert_eq!(cost_aware::tokens_saved("cost-ac2-cap"), 0);
+        assert!(telemetry::flush());
+        let rows = TelemetryStore::open(&dir.join(DB_FILE))
+            .unwrap()
+            .recent(10)
+            .unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|r| r.event.estimated_frontier_tokens_saved == 0));
+    }
+
+    // 2) Cancelled after a successful call.
+    {
+        let (dir, wire) = auto("ac2-cancel");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _routing = Retain::on();
+        std::fs::write(dir.join("b.txt"), "xyz").unwrap();
+        let cancel = CancelToken::new();
+        let cancel_on_second = cancel.clone();
+        let step = AtomicUsize::new(0);
+        wire.answers(move |b| {
+            if step.fetch_add(1, Ordering::SeqCst) == 1 {
+                cancel_on_second.cancel();
+            }
+            let body = json!({
+                "model": b["model"],
+                "choices": [{"message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"target_file\":\"b.txt\"}"}}]
+                }}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            });
+            (200, body.to_string())
+        });
+        let grok = Paid::default();
+        let (out, _) = run_turn_with(
+            &grok,
+            &dir,
+            "cost-ac2-cancel",
+            ASK,
+            6,
+            0,
+            auto_gate(),
+            &cancel,
+        );
+        assert_eq!(out.stop, crate::run::StopReason::Cancelled);
+        assert_eq!(cost_aware::tokens_saved("cost-ac2-cancel"), 0);
+    }
+
+    // 3) Error after a successful call (free engine fails on step 2 with no cloud fallback).
+    {
+        let (dir, wire) = auto("ac2-error");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _routing = Retain::on();
+        let mut reg = Registry::default();
+        let rows = [GLM].iter().map(|id| meta(&format!("openrouter/{id}"), 0));
+        reg.apply_refresh(
+            &[Listing::new(SourceKind::OpenAiCompatible, rows.collect())],
+            &[],
+            1,
+        );
+        save_registry(&dir, &reg).unwrap();
+        std::fs::write(dir.join("c.txt"), "err").unwrap();
+        let step = AtomicUsize::new(0);
+        wire.answers(move |b| {
+            if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                let body = json!({
+                    "model": b["model"],
+                    "choices": [{"message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"target_file\":\"c.txt\"}"}}]
+                    }}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                });
+                (200, body.to_string())
+            } else {
+                error(500)
+            }
+        });
+        let grok = Paid::default();
+        let cancel = CancelToken::new();
+        let (out, _) = run_turn_with(
+            &grok,
+            &dir,
+            "cost-ac2-error",
+            ASK,
+            6,
+            0,
+            auto_gate(),
+            &cancel,
+        );
+        assert!(matches!(out.stop, crate::run::StopReason::Error(_)), "{:?}", out.stop);
+        assert_eq!(cost_aware::tokens_saved("cost-ac2-error"), 0);
+    }
+}
+
+#[test]
+fn success_recovered_tool_reset_and_helper_isolation_preserve_accurate_savings() {
+    let (dir, wire) = auto("ac3-ok");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    std::fs::write(dir.join("ok.txt"), "content").unwrap();
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_wire = step.clone();
+    wire.answers(move |b| {
+        let n = step_wire.fetch_add(1, Ordering::SeqCst);
+        let msg = if n == 0 {
+            // One failed tool call (missing file) followed by recovery.
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "bad", "type": "function", "function": {"name": "read_file", "arguments": "{\"target_file\":\"missing.txt\"}"}}]
+            })
+        } else {
+            json!({
+                "role": "assistant",
+                "content": "Recovered and finished."
+            })
+        };
+        let body = json!({
+            "model": b["model"],
+            "choices": [{"message": msg}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        });
+        (200, body.to_string())
+    });
+
+    let grok = Paid::default();
+    let cancel = CancelToken::new();
+    let conv = "cost-ac3-conv";
+
+    // First, a turn that fails at turn cap leaves 0.
+    let (cap_out, _) = run_turn_with(&grok, &dir, conv, ASK, 1, 0, auto_gate(), &cancel);
+    assert_eq!(cap_out.stop, crate::run::StopReason::MaxTurns);
+    assert_eq!(cost_aware::tokens_saved(conv), 0);
+
+    // Next, a turn in the same chat that recovers from a failed tool call keeps savings.
+    step.store(0, Ordering::SeqCst);
+    let (ok_out, _) = run_turn_with(&grok, &dir, conv, ASK, 6, 0, auto_gate(), &cancel);
+    assert_eq!(ok_out.stop, crate::run::StopReason::EndTurn);
+    let parent_saved = cost_aware::tokens_saved(conv);
+    assert!(parent_saved > 0, "expected positive savings after recovery");
+
+    // A failing helper run (depth == 1) sharing the conversation id must not clear parent savings.
+    let cancel_helper = CancelToken::new();
+    cancel_helper.cancel();
+    let (helper_out, _) = run_turn_with(
+        &grok,
+        &dir,
+        conv,
+        "helper task",
+        2,
+        1,
+        crate::gate::Gate::phase_readonly(),
+        &cancel_helper,
+    );
+    assert_eq!(helper_out.stop, crate::run::StopReason::Cancelled);
+    assert_eq!(cost_aware::tokens_saved(conv), parent_saved);
+}
+
+#[test]
+fn signed_out_router_emits_cloud_wanted_unsigned_only_when_cloud_was_wanted() {
+    use crate::route::{route_mode, RouteInput, Router};
+
+    let dir = test_dir("ac5-unsigned-signal");
+    let mut reg = Registry::default();
+    let local_tiers: Vec<_> = local::TIERS.iter().map(|t| local::tier_meta(t)).collect();
+    let cloud_models = vec![meta("grok-4.7", 1)];
+    reg.apply_refresh(
+        &[
+            Listing::new(SourceKind::Local, local_tiers),
+            Listing::new(SourceKind::XaiApi, cloud_models),
+        ],
+        &[],
+        1,
+    );
+    reg.entitlement.credential = Credential::None;
+    save_registry(&dir, &reg).unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _plan = PlanForTests::set(plan(HardwareTier::Tier2));
+    let _on = local::ForceOn::with(Some(Arc::new(Cold)));
+
+    let ask_router = |class: &str, text: &str, light_chat: bool, sensitive: bool, offline: bool| {
+        let input = RouteInput {
+            provider: "xai",
+            class,
+            current_model: "grok-4.7",
+            current_effort: None,
+            d: if light_chat { 0.1 } else { 0.9 },
+            ctx_tokens: 2_000,
+            text,
+            light_chat,
+            local: local::LocalGate {
+                enabled: true,
+                tier: "local:small".into(),
+                sensitive,
+                cloud_grant: false,
+                offline,
+                ..local::LocalGate::default()
+            },
+            stage: if !light_chat && !sensitive && !offline {
+                Some(crate::route::stages::Verdict {
+                    side: crate::route::stages::Side::Frontier,
+                    reason: crate::route::stages::Reason::Difficulty,
+                })
+            } else {
+                None
+            },
+            ..RouteInput::default()
+        };
+        let picked = Router::choose(&input, &reg, &Default::default(), &Default::default(), 100);
+        route_mode::reason_code(&picked.rule_ids, true)
+    };
+
+    // Eligible non-casual task that wanted cloud without sign-in emits the dedicated signal.
+    assert_eq!(
+        ask_router(
+            "chat:default",
+            "Refactor the entire payment ledger across crates",
+            false,
+            false,
+            false
+        ),
+        crate::route::CLOUD_WANTED_UNSIGNED
+    );
+
+    // Non-casual PreferCloud, Contended/Throttle, and verify escalation also emit it.
+    for (label, stage_reason, throttle, verify_failed) in [
+        ("prefer_cloud", crate::route::stages::Reason::PreferCloud, false, false),
+        ("contended", crate::route::stages::Reason::Contended, true, false),
+        ("verify_escalate", crate::route::stages::Reason::Fits, false, true),
+    ] {
+        let mut gate = local::LocalGate {
+            enabled: true,
+            tier: "local:small".into(),
+            local_verify_failed: verify_failed,
+            ..local::LocalGate::default()
+        };
+        if throttle {
+            gate.capacity.level = nyx_core::local_governor::Level::Throttle;
+        }
+        let input = RouteInput {
+            provider: "xai",
+            class: "chat:default",
+            current_model: "grok-4.7",
+            d: 0.6,
+            ctx_tokens: 2_000,
+            text: "refactor the parser in src/lib.rs",
+            local: gate,
+            stage: Some(crate::route::stages::Verdict {
+                side: if verify_failed {
+                    crate::route::stages::Side::Local
+                } else {
+                    crate::route::stages::Side::Frontier
+                },
+                reason: stage_reason,
+            }),
+            ..RouteInput::default()
+        };
+        let picked = Router::choose(&input, &reg, &Default::default(), &Default::default(), 100);
+        assert_eq!(
+            route_mode::reason_code(&picked.rule_ids, true),
+            crate::route::CLOUD_WANTED_UNSIGNED,
+            "case {label}: {:?}",
+            picked.rule_ids
+        );
+    }
+
+    // Casual chat, ordinary local task, and privacy/offline tasks do NOT emit it.
+    assert_ne!(
+        ask_router("chat:default", "hi there", true, false, false),
+        crate::route::CLOUD_WANTED_UNSIGNED
+    );
+    assert_ne!(
+        ask_router("chat:default", "what is rust?", false, true, false),
+        crate::route::CLOUD_WANTED_UNSIGNED
+    );
+    assert_ne!(
+        ask_router("chat:default", "refactor everything", false, false, true),
+        crate::route::CLOUD_WANTED_UNSIGNED
+    );
+    let ordinary = RouteInput {
+        provider: "xai",
+        class: "chat:default",
+        current_model: "grok-4.7",
+        d: 0.2,
+        ctx_tokens: 1_000,
+        text: "rename this variable",
+        local: local::LocalGate {
+            enabled: true,
+            tier: "local:small".into(),
+            ..local::LocalGate::default()
+        },
+        stage: Some(crate::route::stages::Verdict {
+            side: crate::route::stages::Side::Local,
+            reason: crate::route::stages::Reason::Fits,
+        }),
+        ..RouteInput::default()
+    };
+    let ordinary_pick =
+        Router::choose(&ordinary, &reg, &Default::default(), &Default::default(), 100);
+    assert_ne!(
+        route_mode::reason_code(&ordinary_pick.rule_ids, true),
+        crate::route::CLOUD_WANTED_UNSIGNED
+    );
+
+    // live::decide on the same signed-out setup: hard non-casual emits, casual "hi" does not.
+    let hard_dec = live::decide(
+        &dir,
+        &live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            episode: "ac5-live-hard",
+            session: "ac5-live-hard",
+            turn_id: Some(1),
+            text: "Refactor the payment service and the ledger across every crate in the repo, migrate the database schema without downtime, and fix the race condition in the worker pool",
+            ctx_tokens: 2_000,
+            providers: true,
+            ..live::RouteCall::default()
+        },
+        nyx_core::now_ms(),
+    );
+    assert_eq!(
+        route_mode::reason_code(&hard_dec.route.rule_ids, true),
+        crate::route::CLOUD_WANTED_UNSIGNED,
+        "hard live::decide rules: {:?}",
+        hard_dec.route.rule_ids
+    );
+    let casual_dec = live::decide(
+        &dir,
+        &live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            episode: "ac5-live-casual",
+            session: "ac5-live-casual",
+            turn_id: Some(1),
+            text: "hi",
+            ctx_tokens: 500,
+            providers: true,
+            ..live::RouteCall::default()
+        },
+        nyx_core::now_ms(),
+    );
+    assert_ne!(
+        route_mode::reason_code(&casual_dec.route.rule_ids, true),
+        crate::route::CLOUD_WANTED_UNSIGNED,
+        "casual live::decide rules: {:?}",
+        casual_dec.route.rule_ids
+    );
+}
+

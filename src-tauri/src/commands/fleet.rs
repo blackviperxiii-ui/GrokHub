@@ -6,18 +6,24 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 #[cfg(desktop)]
-use crate::{agent, companions, fleet, hub_join, hub_send, hub_share};
-use crate::{capabilities, off_main, remote, remote_call, remote_devices, ShellState};
+use crate::{agent, companions, fleet, hub_join, hub_share};
+use crate::{
+    capabilities, off_main, off_main_in_turn, remote, remote_call, remote_devices, ShellState,
+};
 
 #[tauri::command]
-pub(crate) fn get_web_access(
-    app: AppHandle,
+pub(crate) async fn get_web_access(
+    state: State<'_, ShellState>,
     web: State<'_, Arc<remote::WebAccess>>,
-) -> remote::WebAccessView {
-    let mut view = web.view();
-    let config_dir = app.state::<ShellState>().config_dir.clone();
-    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-    view
+) -> Result<remote::WebAccessView, String> {
+    let dir = state.config_dir.clone();
+    let web = Arc::clone(&web);
+    off_main(move || {
+        let mut view = web.view();
+        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&dir);
+        view
+    })
+    .await
 }
 
 pub(crate) fn set_lan_listeners_in(
@@ -46,9 +52,9 @@ pub(crate) fn set_lan_listeners_in(
 }
 
 #[tauri::command]
-pub(crate) fn get_lan_listeners(app: AppHandle) -> bool {
-    let config_dir = &app.state::<ShellState>().config_dir;
-    nyx_core::fleet_lan::lan_bind_allowed(config_dir)
+pub(crate) async fn get_lan_listeners(state: State<'_, ShellState>) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::fleet_lan::lan_bind_allowed(&dir)).await
 }
 
 #[tauri::command]
@@ -122,25 +128,30 @@ pub(crate) async fn set_web_access(
 /// The Devices page (desktop only; not a web command): this computer, web
 /// access, and the browsers paired right now. Kept in memory only.
 #[tauri::command]
-pub(crate) fn get_devices(web: State<'_, Arc<remote::WebAccess>>) -> remote_devices::DevicesView {
-    web.devices()
+pub(crate) async fn get_devices(
+    web: State<'_, Arc<remote::WebAccess>>,
+) -> Result<remote_devices::DevicesView, String> {
+    let web = Arc::clone(&web);
+    off_main(move || web.devices()).await
 }
 
 /// Devices → Forget one remembered phone immediately. Desktop only.
 #[tauri::command]
-pub(crate) fn forget_device(
+pub(crate) async fn forget_device(
     web: State<'_, Arc<remote::WebAccess>>,
     id: String,
-) -> remote_devices::DevicesView {
-    web.forget_device(&id)
+) -> Result<remote_devices::DevicesView, String> {
+    let web = Arc::clone(&web);
+    off_main_in_turn(move || web.forget_device(&id)).await
 }
 
 /// Devices → Sign out all browsers: a new pairing code ends every pairing.
 #[tauri::command]
-pub(crate) fn forget_all_devices(
+pub(crate) async fn forget_all_devices(
     web: State<'_, Arc<remote::WebAccess>>,
-) -> remote_devices::DevicesView {
-    web.forget_all()
+) -> Result<remote_devices::DevicesView, String> {
+    let web = Arc::clone(&web);
+    off_main_in_turn(move || web.forget_all()).await
 }
 
 /// Devices → Start share: whether this computer's LAN hub is on, its pairing
@@ -283,36 +294,6 @@ pub(crate) async fn nearby_shares(
     off_main(move || hub_join::discover_nearby_all(&dir)).await?
 }
 
-/// Settings → Permissions → Paired computers: standing hub send grant.
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn get_hub_send_grant(
-    state: State<'_, ShellState>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::grant_row(&dir, "")).await
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn allow_hub_send_every_time(
-    state: State<'_, ShellState>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::allow_every_time(&dir)).await?
-}
-
-#[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn ask_hub_send_each_time(
-    state: State<'_, ShellState>,
-    share: State<'_, Arc<hub_share::HubShare>>,
-) -> Result<hub_send::HubGrantRow, String> {
-    let share = Arc::clone(&share);
-    let dir = state.config_dir.clone();
-    off_main(move || hub_send::ask_each_time(&dir, &share)).await?
-}
-
 #[cfg(desktop)]
 #[tauri::command]
 pub(crate) async fn new_share_code(
@@ -349,4 +330,289 @@ pub(crate) async fn get_device_glance(
         hub_share::device_glance(sharing, frames)
     })
     .await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_status(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::sync_status_snapshot(&dir)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn sync_all_fleet_peers(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    let local_id = share.fleet().0;
+    off_main(move || hub_join::sync_all_now(&dir, &local_id)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_fleet_peer_paused(
+    state: State<'_, ShellState>,
+    hub_id: String,
+    paused: bool,
+) -> Result<nyx_core::sync_status::SyncStatusSnapshot, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::set_peer_paused(&dir, &hub_id, paused)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_settings(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_settings::load_sync_settings(&dir)).await
+}
+
+fn parse_sync_category(raw: &str) -> Result<nyx_core::sync_settings::SyncCategory, String> {
+    use nyx_core::sync_settings::SyncCategory;
+    match raw.trim() {
+        "chats" => Ok(SyncCategory::Chats),
+        "attachments" => Ok(SyncCategory::Attachments),
+        "memory" => Ok(SyncCategory::Memory),
+        "skills" => Ok(SyncCategory::Skills),
+        "preferences" => Ok(SyncCategory::Preferences),
+        "workboard" => Ok(SyncCategory::Workboard),
+        "notifications" => Ok(SyncCategory::Notifications),
+        "printLab" | "print_lab" => Ok(SyncCategory::PrintLab),
+        "learning" => Ok(SyncCategory::Learning),
+        "routines" => Ok(SyncCategory::Routines),
+        "savedLocations" | "saved_locations" => Ok(SyncCategory::SavedLocations),
+        other => Err(format!("Unknown sync category: {other}")),
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_category(
+    state: State<'_, ShellState>,
+    category: String,
+    on: bool,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let cat = parse_sync_category(&category)?;
+        let next = nyx_core::sync_settings::set_category_enabled(&dir, cat, on)?;
+        // Keep Sync 05 mesh-collection gates in lockstep with Devices → What syncs.
+        if let Some(mesh_cat) = match cat {
+            nyx_core::sync_settings::SyncCategory::Workboard => {
+                Some(nyx_core::mesh_collections::SyncCategory::Workboard)
+            }
+            nyx_core::sync_settings::SyncCategory::Notifications => {
+                Some(nyx_core::mesh_collections::SyncCategory::Notices)
+            }
+            nyx_core::sync_settings::SyncCategory::PrintLab => {
+                Some(nyx_core::mesh_collections::SyncCategory::PrintLab)
+            }
+            nyx_core::sync_settings::SyncCategory::Learning => {
+                Some(nyx_core::mesh_collections::SyncCategory::Learning)
+            }
+            nyx_core::sync_settings::SyncCategory::Routines => {
+                Some(nyx_core::mesh_collections::SyncCategory::Routines)
+            }
+            nyx_core::sync_settings::SyncCategory::Chats => {
+                Some(nyx_core::mesh_collections::SyncCategory::ChatOrg)
+            }
+            _ => None,
+        } {
+            let _ = nyx_core::mesh_collections::set_category(&dir, mesh_cat, on);
+        }
+        if on {
+            hub_join::notify_wake();
+        }
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_attachment_max_mb(
+    state: State<'_, ShellState>,
+    mb: u32,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let next = nyx_core::sync_settings::set_attachment_max_mb(&dir, mb)?;
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn set_sync_auto_download_attachments(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<nyx_core::sync_settings::SyncSettings, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let next = nyx_core::sync_settings::set_auto_download_attachments(&dir, on)?;
+        hub_join::emit_sync_status(&dir, true);
+        Ok(next)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_activity(
+    state: State<'_, ShellState>,
+    filter: String,
+    peer_id: Option<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<nyx_core::sync_activity::ActivityPage, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let parsed = nyx_core::sync_activity::ActivityFilter::parse(&filter);
+        nyx_core::sync_activity::query_activity(&dir, parsed, peer_id.as_deref(), offset, limit)
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn clear_sync_activity(state: State<'_, ShellState>) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_activity::clear_activity(&dir)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_conflicts(
+    state: State<'_, ShellState>,
+) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_conflicts::list_unresolved_conflicts(&dir)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn resolve_sync_conflict(
+    state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
+    conflict_id: String,
+    choice: String,
+) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+    let dir = state.config_dir.clone();
+    let local_id = share.fleet().0;
+    off_main(move || {
+        let parsed = nyx_core::sync_conflicts::ConflictChoice::parse(&choice)
+            .ok_or_else(|| format!("Invalid conflict choice: {choice}"))?;
+        let store = nyx_core::amr::AmrStore::at(dir.join("amr"));
+        let _ = nyx_core::sync_conflicts::resolve_conflict(
+            &dir,
+            &store,
+            &conflict_id,
+            parsed,
+            &local_id,
+            nyx_core::now_ms(),
+        )?;
+        hub_join::notify_wake();
+        hub_join::emit_sync_status(&dir, true);
+        Ok(nyx_core::sync_conflicts::list_unresolved_conflicts(&dir))
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_sync_item_history(
+    state: State<'_, ShellState>,
+    kind: String,
+    item_id: String,
+) -> Result<Vec<nyx_core::sync_conflicts::VersionHistoryEntry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_core::sync_conflicts::list_version_history(&dir, &kind, &item_id)).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_share_qr(
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<hub_share::ShareQrView, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.share_qr()).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn parse_pair_qr(
+    raw: String,
+) -> Result<nyx_core::pair_verify::PairQrPayload, String> {
+    off_main(move || nyx_core::pair_verify::parse_pair_qr_payload(&raw)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn start_verified_join(
+    share: State<'_, Arc<hub_share::HubShare>>,
+    address: String,
+    code: String,
+    cf_access_id: Option<String>,
+    cf_access_secret: Option<String>,
+    cert_fp: Option<String>,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let share = Arc::clone(&share);
+    off_main(move || {
+        let (id, name, _) = share.fleet();
+        let cf = cf_access_id
+            .as_deref()
+            .zip(cf_access_secret.as_deref())
+            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
+        hub_join::start_verified_join(&address, &code, cf, cert_fp.as_deref(), (&id, &name))
+    })
+    .await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn confirm_verified_join(
+    state: State<'_, ShellState>,
+    session_id: String,
+    action: String,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::confirm_verified_join(&dir, &session_id, &action)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn poll_verified_join(
+    state: State<'_, ShellState>,
+    session_id: String,
+) -> Result<hub_join::VerifiedJoinView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || hub_join::poll_verified_join(&dir, &session_id)).await?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn get_share_pending_pair(
+    share: State<'_, Arc<hub_share::HubShare>>,
+) -> Result<Option<hub_share::PendingPairView>, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.pending_pair_view()).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn confirm_share_pair(
+    share: State<'_, Arc<hub_share::HubShare>>,
+    session_id: String,
+    accept: bool,
+) -> Result<Option<hub_share::PendingPairView>, String> {
+    let share = Arc::clone(&share);
+    off_main(move || share.confirm_pending_pair(&session_id, accept)).await?
 }

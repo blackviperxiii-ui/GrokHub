@@ -6,7 +6,9 @@ import { useLayoutEffect, useState, type RefObject } from "react";
 export type StudioLayout = "wide" | "rail" | "stacked";
 
 const WIDE = 1900;
-const RAIL = 1240;
+/** A 1366 to 1440 px laptop leaves about 1140 to 1220 px beside the app's own
+ * rail, which is room for the canvas and a 340 px inspector. */
+const RAIL = 1080;
 const SHORT = 680;
 
 export function studioLayout(width: number, height = Number.POSITIVE_INFINITY): StudioLayout {

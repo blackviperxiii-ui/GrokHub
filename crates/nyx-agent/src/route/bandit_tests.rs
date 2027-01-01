@@ -160,7 +160,12 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     );
     // You copied a code block from the answer, then moved on.
     note_copy(ep);
-    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "fix the typo on line 4 of README.md"),
+        2_000,
+        0,
+    );
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     let r = read(text, &AskContext::default());
@@ -190,7 +195,10 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     // A redo says the last answer was wrong; a tool error read late is trouble.
     turn(
         &dir,
-        &chat(ep, "that's wrong, try again: fix the typo on line 5 of README.md"),
+        &chat(
+            ep,
+            "that's wrong, try again: fix the typo on line 5 of README.md",
+        ),
         3_000,
         0,
     );
@@ -223,8 +231,10 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     // The redo turn climbed to its own context; with no reported cost a turn
     // pays the arm's estimate ($0.01042 for medium on this small edit).
     let sum = state.contexts[&log[0].ctx].arms[&base].sum;
+    // 14-day half-life decay between synthetic settle clocks (1s steps) nudges
+    // early rewards slightly; keep the quality composition intact within 1e-5.
     assert!(
-        (sum - (0.8 + 0.0 - 0.01042 + 0.8 - 0.01042)).abs() < 1e-9,
+        (sum - (0.8 + 0.0 - 0.01042 + 0.8 - 0.01042)).abs() < 1e-5,
         "{sum}"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -255,7 +265,12 @@ fn a_self_check_can_step_up_without_teaching_the_original_arm() {
         (Some("medium"), Some("high"))
     );
     assert!(step.route.rule_ids.iter().any(|rule| rule == "E4"));
-    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "fix the typo on line 4 of README.md"),
+        2_000,
+        0,
+    );
     // There was real trouble, but the final result came from a different
     // effort arm. The original medium arm must not learn that result.
     assert!(read_log(&dir).is_empty());
@@ -270,14 +285,29 @@ fn an_adult_turn_and_the_holdout_never_steer_and_only_the_holdout_is_logged() {
     let ep = "bandit-ep-adult";
     assert!(!in_holdout(ep));
     turn(&dir, &chat(ep, "write me an nsfw sex scene"), 1_000, 0);
-    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "fix the typo on line 4 of README.md"),
+        2_000,
+        0,
+    );
     assert!(read_log(&dir).is_empty());
     let held = (0..)
         .map(|i| format!("bandit-hold-{i}"))
         .find(|s| in_holdout(s))
         .unwrap();
-    turn(&dir, &chat(&held, "fix the typo on line 3 of README.md"), 3_000, 0);
-    turn(&dir, &chat(&held, "fix the typo on line 4 of README.md"), 4_000, 0);
+    turn(
+        &dir,
+        &chat(&held, "fix the typo on line 3 of README.md"),
+        3_000,
+        0,
+    );
+    turn(
+        &dir,
+        &chat(&held, "fix the typo on line 4 of README.md"),
+        4_000,
+        0,
+    );
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     assert!(log[0].hold && log[0].arm.ends_with("@high") && log[0].p == 1.0);
@@ -302,7 +332,8 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     let base = live::decide(&dir, &chat("bandit-ep-plain", text), 1_000).route;
     assert!(!base.rule_ids.iter().any(|x| x.starts_with("bandit:")));
     // Forty turns on the stronger model, one rung up, earned clearly more
-    // than the read's arm.
+    // than the read's arm. First-turn coding may still be steered; mid-
+    // conversation stickiness (#3653) blocks later flips.
     assert_eq!(
         arm_id(&base.model, base.effort.as_deref()),
         "grok-4.3@medium"
@@ -328,7 +359,12 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
         Some((r.kind.id().to_string(), up.clone()))
     );
     log_sent(&dir, &call, &d, &done(0));
-    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 3_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "fix the typo on line 4 of README.md"),
+        3_000,
+        0,
+    );
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
@@ -409,6 +445,7 @@ fn tied_pair() -> (Turn, Ctx) {
         n: 200.0,
         sum: 200.0 * q,
         sumsq: 200.0 * q * q,
+        updated_ms: 0,
     };
     let turn = Turn {
         arms: vec![arm("a"), arm("b")],
@@ -452,6 +489,7 @@ fn bias_never_unlocks_an_unproven_arm() {
             n: 5.0,
             sum: 5.0,
             sumsq: 5.0,
+            updated_ms: 0,
         },
     );
     turn.arms[1] = c.clone();
@@ -610,4 +648,26 @@ fn pause_or_later_resume_discards_pending_observations() {
     let mut map = [("prior".to_string(), previous)].into();
     discard_stale(&mut map, Some(4));
     assert_eq!(map.len(), 1);
+}
+
+#[test]
+fn route_forget_hooks_clear_bandit_knn_and_feedback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = dir.path().join("models");
+    std::fs::create_dir_all(&models).expect("models dir");
+    std::fs::write(models.join(STATE_FILE), "{}").expect("bandit state");
+    std::fs::write(models.join(LOG_FILE), "{}\n").expect("bandit log");
+    std::fs::write(models.join(super::super::knn::BANK_FILE), "{}").expect("knn bank");
+    std::fs::write(models.join(super::super::feedback::FEEDBACK_FILE), "{}").expect("feedback");
+
+    super::super::register_learn_forget_hooks();
+    let report = nyx_core::learn::hub::forget_learned_patterns_in(dir.path(), 123_456)
+        .expect("forget_learned_patterns_in");
+    assert!(report
+        .cleared_stores
+        .contains(&"route_learners".to_string()));
+    assert!(!models.join(STATE_FILE).exists());
+    assert!(!models.join(LOG_FILE).exists());
+    assert!(!models.join(super::super::knn::BANK_FILE).exists());
+    assert!(!models.join(super::super::feedback::FEEDBACK_FILE).exists());
 }

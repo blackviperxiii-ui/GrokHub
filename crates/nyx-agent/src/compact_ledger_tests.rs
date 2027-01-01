@@ -378,3 +378,51 @@ fn compact_ledger_drops_old_screenshots_and_keeps_hash_and_window() {
         "{blob}"
     );
 }
+
+#[test]
+fn failed_writes_stay_out_of_files_written_and_paths_dedupe() {
+    let items = vec![
+        call(
+            "fail",
+            "search_replace",
+            r#"{"file_path":"/C:/Users/user/Desktop/repo/SPEC.md","old_string":"","new_string":"x"}"#,
+        ),
+        out("fail", "old_string must not be empty"),
+        call(
+            "ok1",
+            "write",
+            r#"{"path":"C:/Users/user/Desktop/repo/a.rs","contents":"x"}"#,
+        ),
+        out("ok1", "wrote 1 bytes to C:/Users/user/Desktop/repo/a.rs"),
+        call(
+            "ok2",
+            "write",
+            r#"{"path":"/C:/Users/user/Desktop/repo/a.rs","contents":"y"}"#,
+        ),
+        out("ok2", "wrote 1 bytes to /C:/Users/user/Desktop/repo/a.rs"),
+        call(
+            "shell",
+            "run_terminal_command",
+            r#"{"command":"cargo test","working_directory":"C:/Users/user/Desktop/repo"}"#,
+        ),
+        out("shell", "exit 0"),
+    ];
+    let text = ledger_text("ledger-truth", &items, &[]);
+    assert!(
+        !text.contains("SPEC.md"),
+        "failed write must not appear: {text}"
+    );
+    assert_eq!(
+        text.matches("Users/user/Desktop/repo/a.rs").count(),
+        1,
+        "same file deduped: {text}"
+    );
+    assert!(
+        !text.contains("/C:/Users"),
+        "leading-slash drive form normalized: {text}"
+    );
+    assert!(
+        text.contains("cd 'C:/Users/user/Desktop/repo' && cargo test"),
+        "working folder in command line: {text}"
+    );
+}

@@ -10,9 +10,42 @@
 //!   (escalate when a turn needs it, de-escalate back to Light on calm
 //!   follow-ups).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
 use nyx_core::local_setup::{self, ModelKind, UseCase};
 
 use super::{ladder, local, local_scale, sizing};
+
+thread_local! {
+    /// Measured decode tok/s by model id (bare or prefixed). Used by
+    /// [`pick_fastest_casual`] when present; catalog priors fill in otherwise.
+    static MEASURED_TPS: RefCell<BTreeMap<String, f64>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Record a measured decode speed for casual cold-start ranking.
+pub fn note_measured_tps(id: &str, decode_tok_s: f64) {
+    let bare = bare_id(id.trim());
+    if bare.is_empty() || !decode_tok_s.is_finite() || decode_tok_s <= 0.0 {
+        return;
+    }
+    MEASURED_TPS.with(|m| {
+        m.borrow_mut().insert(bare.to_string(), decode_tok_s);
+    });
+}
+
+/// Clear measured speeds (tests / wiped profile).
+pub fn clear_measured_tps() {
+    MEASURED_TPS.with(|m| m.borrow_mut().clear());
+}
+
+fn measured_tps(id: &str) -> Option<f64> {
+    let bare = bare_id(id.trim());
+    MEASURED_TPS.with(|m| {
+        let map = m.borrow();
+        map.get(bare).or_else(|| map.get(id.trim())).copied()
+    })
+}
 
 /// Which product surface is requesting a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +118,112 @@ pub fn can_chat(id: &str) -> bool {
     fits_surface(LocalSurface::Chat, id) || fits_surface(LocalSurface::Code, id)
 }
 
+/// True when `id` is a Reasoning / thinking local variant (or catalog-tagged
+/// to avoid quick chat). Casual turns must not land here: they add "Thought
+/// for Ns" latency and flap VRAM off the fast everyday model.
+pub fn is_reasoning_local(id: &str) -> bool {
+    let bare = bare_id(id.trim());
+    if bare.is_empty() {
+        return false;
+    }
+    if let Some(m) = local_setup::model_by_id(bare) {
+        // Coding specialists may carry a reasoning badge for agentic work;
+        // they are not the "Reasoning" chat variants that flap casual turns.
+        if local_setup::use_case(m.id) == UseCase::Coding {
+            return false;
+        }
+        if local_setup::use_case(m.id) == UseCase::Reasoning {
+            return true;
+        }
+        if m.badges.contains(&"reasoning") {
+            return true;
+        }
+        if m.avoid_for.contains(&"chat_quick") && m.best_for.contains(&"reasoning") {
+            return true;
+        }
+        return false;
+    }
+    let low = bare.to_ascii_lowercase();
+    low.contains("reasoning") || low.contains("reasoner") || low.contains("thinking")
+}
+
+/// True when `id` is a good casual/small-talk local: chat-capable and not a
+/// reasoning variant. Coding specialists count here so a warm coder can answer
+/// without a reload; [`pick_fastest_casual`] still prefers Chat-surface
+/// everyday models when choosing what to start.
+pub fn fits_casual(id: &str) -> bool {
+    if !can_chat(id) {
+        return false;
+    }
+    !is_reasoning_local(id)
+}
+
+/// Catalog tok/s prior for ranking casual models (GPU when known, else CPU).
+fn casual_speed_prior(id: &str) -> u32 {
+    let bare = bare_id(id.trim());
+    local_setup::model_by_id(bare)
+        .map(|m| {
+            let gpu = m.tok_s.gpu;
+            if gpu > 0 {
+                gpu
+            } else if m.tok_s.unified > 0 {
+                m.tok_s.unified
+            } else {
+                m.tok_s.cpu
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Measured tok/s when known, else the catalog speed prior. No hardcoded
+/// model ids or hardware names — ranking is data-driven.
+fn casual_speed_score(id: &str) -> u32 {
+    measured_tps(id)
+        .map(|t| t.round() as u32)
+        .unwrap_or_else(|| casual_speed_prior(id))
+}
+
+/// The fastest capable casual chat model in `candidates` (hardware-agnostic:
+/// measured tok/s when available, else catalog speed prior, then lighter
+/// footprint). Prefers Chat-surface everyday models that [`fits_casual`]; if
+/// none remain, falls back to any [`fits_casual`] / [`can_chat`] candidate so a
+/// machine with only a reasoner or coder still answers.
+pub fn pick_fastest_casual<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    let casual: Vec<&'a str> = candidates
+        .iter()
+        .copied()
+        .filter(|id| fits_casual(id))
+        .collect();
+    // Everyday chat models first so a cold start with both gemma and a coder
+    // lands on gemma (#3651). Coders remain in the outer casual set so a warm
+    // coder can still be reused via fits_casual.
+    let everyday: Vec<&'a str> = casual
+        .iter()
+        .copied()
+        .filter(|id| fits_surface(LocalSurface::Chat, id))
+        .collect();
+    let pool: &[&'a str] = if !everyday.is_empty() {
+        &everyday
+    } else if !casual.is_empty() {
+        &casual
+    } else {
+        // Last resort: any chat-capable model, still preferring non-reasoners
+        // via the sort below when mixed.
+        candidates
+    };
+    pool.iter()
+        .copied()
+        .filter(|id| can_chat(id))
+        .max_by(|a, b| {
+            let reason_rank = |id: &str| !is_reasoning_local(id);
+            reason_rank(a)
+                .cmp(&reason_rank(b))
+                .then(casual_speed_score(a).cmp(&casual_speed_score(b)))
+                .then_with(|| rank_mb(b).cmp(&rank_mb(a)))
+                .then_with(|| b.cmp(a))
+        })
+}
+
 /// Classify a local model id into the surface's [`LocalTier::Light`] or
 /// [`LocalTier::Standard`] rung.
 pub fn model_tier(id: &str) -> LocalTier {
@@ -119,7 +258,7 @@ pub fn model_tier(id: &str) -> LocalTier {
 }
 
 /// Approximate memory footprint used to rank models within a tier.
-fn rank_mb(id: &str) -> u64 {
+pub(crate) fn rank_mb(id: &str) -> u64 {
     let raw = id.trim();
     let bare = bare_id(raw);
     if let Some(m) = local_setup::model_by_id(bare) {
@@ -139,9 +278,10 @@ fn rank_mb(id: &str) -> u64 {
 /// Choose [`LocalTier::Light`] or [`LocalTier::Standard`] for the current turn.
 ///
 /// Escalates to `Standard` when the turn asks for deeper reasoning, climbed
-/// the ladder, carries long context/text, or runs a heavy skill; drops back to
-/// `Light` on casual / calm follow-up turns so hot-swaps work in both
-/// directions.
+/// the ladder, or runs a heavy skill; drops back to `Light` on casual / calm
+/// follow-up turns so hot-swaps work in both directions. Context only
+/// escalates when the required tokens exceed 85% of the loaded model's real
+/// window (`loaded_ctx`); with no known window, length alone never escalates.
 #[allow(clippy::too_many_arguments)]
 pub fn tier_for_turn(
     text: &str,
@@ -152,15 +292,31 @@ pub fn tier_for_turn(
     pick: Option<&ladder::Pick>,
     size: Option<sizing::TaskSize>,
     heavy_skill: bool,
+    prior_user: &[&str],
+    loaded_ctx: Option<u64>,
 ) -> LocalTier {
     let tokens = (text.len() as u64).div_ceil(4);
-    let escalated = heavy_skill
+    // Card/task agentic asks escalate to Standard. Ordinary coding ("fix typo")
+    // stays on the Light↔Standard hot-swap from steer/difficulty/size alone.
+    let agentic_turn = matches!(
+        super::action_intent::classify(text, prior_user)
+            .as_ref()
+            .map(|i| i.kind),
+        Some(super::action_intent::ActionKind::Agentic)
+    );
+    // Escalate for context only past 85% of the loaded window. Unknown window
+    // → no context escalation (the old fixed 4_000-token / 220-char cliffs
+    // swapped casual chat for no real need).
+    let context_escalated = loaded_ctx
+        .filter(|&w| w > 0)
+        .is_some_and(|w| ctx_tokens.saturating_mul(100) >= w.saturating_mul(85));
+    let escalated = agentic_turn
+        || heavy_skill
         || steer == ladder::Steer::Harder
         || pick.is_some_and(|p| p.moved == ladder::Move::Up)
         || matches!(size, Some(sizing::TaskSize::Long))
         || difficulty >= 0.65
-        || ctx_tokens >= 4_000
-        || text.chars().count() >= 220
+        || context_escalated
         || local_scale::need(class, tokens, text) == local_scale::Need::Hard;
     if escalated {
         LocalTier::Standard
@@ -169,17 +325,82 @@ pub fn tier_for_turn(
     }
 }
 
+/// Known engine tool-call standing for a local model on `engine_build`.
+/// Reads catalog capability metadata first, then falls back to family guards
+/// for non-catalog ids (Qwen4 #34529 -> Held; Gemma 4 open tool bugs -> NotDefault).
+pub fn coding_tool_standing(
+    id: &str,
+    engine_build: Option<u32>,
+) -> nyx_core::local_facts::ToolStanding {
+    use nyx_core::local_facts::ToolStanding;
+    let bare = bare_id(id);
+    if let Some(f) = local_setup::facts(bare) {
+        return f.tool_standing(engine_build);
+    }
+    let low = bare.to_ascii_lowercase();
+    if low.contains("qwen4") {
+        ToolStanding::Held
+    } else if low.contains("gemma-4") || low.contains("gemma4") {
+        ToolStanding::NotDefault
+    } else {
+        ToolStanding::Clear
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENGINE_BUILD_FOR_TESTS: std::cell::Cell<Option<Option<u32>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct EngineBuildForTests(Option<Option<u32>>);
+
+#[cfg(test)]
+impl EngineBuildForTests {
+    pub(crate) fn set(build: Option<u32>) -> Self {
+        Self(ENGINE_BUILD_FOR_TESTS.with(|c| c.replace(Some(build))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for EngineBuildForTests {
+    fn drop(&mut self) {
+        ENGINE_BUILD_FOR_TESTS.with(|c| c.set(self.0));
+    }
+}
+
+/// Currently installed llama.cpp build number, when known.
+pub fn current_engine_build() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(over) = ENGINE_BUILD_FOR_TESTS.with(std::cell::Cell::get) {
+        return over;
+    }
+    nyx_core::runtime_download::marked_build(&crate::perm::app_config_dir())
+}
+
 /// Pick the best candidate for `(surface, tier)` from `candidates`.
 ///
-/// Filters `candidates` by [`fits_surface`]. Code never picks a non-coding
-/// model; Chat picks a coding one only when no general model is there. If the
-/// requested tier is not installed in `candidates`, falls back to the other
-/// tier within the same surface.
+/// Filters `candidates` by [`fits_surface`]. On [`LocalSurface::Code`],
+/// models with `ToolStanding::Held` (e.g. Qwen4 while llama.cpp #34529 applies)
+/// are skipped, and `ToolStanding::Clear` models are preferred over
+/// `ToolStanding::NotDefault` (e.g. Gemma 4).
 pub fn pick_for_tier<'a>(
     surface: LocalSurface,
     tier: LocalTier,
     candidates: &[&'a str],
 ) -> Option<&'a str> {
+    pick_for_tier_with_build(surface, tier, candidates, current_engine_build())
+}
+
+/// Pure variant of [`pick_for_tier`] parameterized by `engine_build`.
+pub fn pick_for_tier_with_build<'a>(
+    surface: LocalSurface,
+    tier: LocalTier,
+    candidates: &[&'a str],
+    engine_build: Option<u32>,
+) -> Option<&'a str> {
+    use nyx_core::local_facts::ToolStanding;
     let of = |kind: LocalSurface| -> Vec<&'a str> {
         candidates
             .iter()
@@ -191,8 +412,45 @@ pub fn pick_for_tier<'a>(
     if eligible.is_empty() && surface == LocalSurface::Chat {
         eligible = of(LocalSurface::Code);
     }
+    if surface == LocalSurface::Code {
+        eligible.retain(|id| coding_tool_standing(id, engine_build) != ToolStanding::Held);
+        let clear: Vec<&'a str> = eligible
+            .iter()
+            .copied()
+            .filter(|id| coding_tool_standing(id, engine_build) == ToolStanding::Clear)
+            .collect();
+        if !clear.is_empty() {
+            eligible = clear;
+        }
+    }
     if eligible.is_empty() {
         return None;
+    }
+    // Casual Light chat: never pick a Reasoning variant when a general chat
+    // model is installed. Prefer the fastest capable everyday model.
+    if surface == LocalSurface::Chat && tier == LocalTier::Light {
+        let casual: Vec<&'a str> = eligible
+            .iter()
+            .copied()
+            .filter(|id| fits_casual(id))
+            .collect();
+        let light_casual: Vec<&'a str> = casual
+            .iter()
+            .copied()
+            .filter(|id| model_tier(id) == LocalTier::Light)
+            .collect();
+        let pool: &[&'a str] = if !light_casual.is_empty() {
+            &light_casual
+        } else if !casual.is_empty() {
+            &casual
+        } else {
+            &eligible
+        };
+        return pick_fastest_casual(pool).or_else(|| {
+            pool.iter()
+                .copied()
+                .min_by(|a, b| rank_mb(a).cmp(&rank_mb(b)).then_with(|| a.cmp(b)))
+        });
     }
     let in_tier: Vec<&'a str> = eligible
         .iter()
@@ -235,6 +493,7 @@ mod tests {
     const CHAT_STANDARD: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
     const CODE_LIGHT: &str = "devstral-small2-24b-q4_k_m";
     const CODE_STANDARD: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
+    const REASON_8B: &str = "mistral-ministral3-8b-reasoning-q4_k_m";
     const CLOUD_MODEL: &str = "grok-4.7";
 
     struct FakeRt;
@@ -327,6 +586,114 @@ mod tests {
             chat_online_first: !code_surface,
             ..RouteInput::default()
         }
+    }
+
+    #[test]
+    fn go_ahead_with_prior_agentic_ask_escalates_to_standard() {
+        let prior = ["Please pick up the Ready card on the board and implement the fix."];
+        assert_eq!(
+            tier_for_turn(
+                "ok get it done",
+                "chat:default",
+                0,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &prior,
+                None,
+            ),
+            LocalTier::Standard,
+            "go-ahead that inherits a card ask must climb to Standard"
+        );
+        assert_eq!(
+            tier_for_turn(
+                "ok get it done",
+                "chat:default",
+                0,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                None,
+            ),
+            LocalTier::Light,
+            "bare go-ahead with no prior stays Light"
+        );
+    }
+
+    #[test]
+    fn ac8_context_escalation_uses_loaded_window_not_fixed_cliffs() {
+        // On an 8_192-token window: 4_500 and 6_000 stay Light; past 85% may escalate.
+        // The old 220-char rule no longer escalates casual chat.
+        let long_chars = "x".repeat(300);
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                4_500,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Light,
+            "4_500 / 8192 is under 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                6_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Light,
+            "6_000 / 8192 is under 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                "hi",
+                "chat:default",
+                7_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                Some(8_192),
+            ),
+            LocalTier::Standard,
+            "7_000 / 8192 is past 85%"
+        );
+        assert_eq!(
+            tier_for_turn(
+                &long_chars,
+                "chat:default",
+                6_000,
+                0.1,
+                ladder::Steer::None,
+                None,
+                None,
+                false,
+                &[],
+                None,
+            ),
+            LocalTier::Light,
+            "unknown window: no context escalation"
+        );
     }
 
     #[test]
@@ -808,4 +1175,108 @@ mod tests {
         assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-mmproj").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn coding_tool_standing_skips_qwen4_and_avoids_gemma4_as_default() {
+        use nyx_core::local_facts::ToolStanding;
+        assert_eq!(
+            coding_tool_standing("qwen4-35b-a3b-uncensored-q4_k_m", None),
+            ToolStanding::Held
+        );
+        assert_eq!(
+            coding_tool_standing("qwen4-custom-30b", None),
+            ToolStanding::Held
+        );
+        assert_eq!(
+            coding_tool_standing("gemma-4-26b-a4b-it-abliterated-q4_k", None),
+            ToolStanding::NotDefault
+        );
+        assert_eq!(
+            coding_tool_standing("devstral-small2-24b-q4_k_m", None),
+            ToolStanding::Clear
+        );
+        let cands = [
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "devstral-small2-24b-q4_k_m",
+        ];
+        assert_eq!(
+            pick_for_tier_with_build(LocalSurface::Code, LocalTier::Standard, &cands, None),
+            Some("devstral-small2-24b-q4_k_m")
+        );
+        assert_eq!(
+            pick_for_tier_with_build(
+                LocalSurface::Code,
+                LocalTier::Standard,
+                &["qwen4-35b-a3b-uncensored-q4_k_m"],
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reasoning_locals_are_not_casual_and_light_pick_prefers_fast_chat() {
+        assert!(is_reasoning_local(REASON_8B));
+        assert!(!fits_casual(REASON_8B));
+        assert!(fits_casual(CHAT_LIGHT));
+        assert!(!is_reasoning_local(CHAT_LIGHT));
+        // A coder is still "casual-capable" (warm reuse) but never preferred
+        // over an everyday chat model on a cold pick.
+        assert!(fits_casual(CODE_LIGHT));
+        assert!(fits_casual("qwen2.5-coder-7b-instruct-q4_k_m"));
+
+        let pool = [CHAT_LIGHT, REASON_8B, CHAT_STANDARD, CODE_LIGHT];
+        assert_eq!(
+            pick_for_tier(LocalSurface::Chat, LocalTier::Light, &pool),
+            Some(CHAT_LIGHT),
+            "Light casual must not pick the reasoning variant"
+        );
+        assert_eq!(
+            pick_fastest_casual(&pool),
+            Some(CHAT_LIGHT),
+            "fastest casual is the everyday chat model, not the reasoner or coder"
+        );
+        // Only a reasoner or coder installed: still answers rather than pausing.
+        assert_eq!(pick_fastest_casual(&[REASON_8B]), Some(REASON_8B));
+        assert_eq!(pick_fastest_casual(&[CODE_LIGHT]), Some(CODE_LIGHT));
+    }
+
+    #[test]
+    fn ac8_cold_casual_picks_by_measured_speed_then_catalog_prior_and_fit() {
+        clear_measured_tps();
+        // Catalog prior alone: the smaller everyday chat model outranks the
+        // larger one on tok/s prior + footprint (no hardcoded winner id in
+        // the picker — only fixture ids in this test).
+        let by_catalog = pick_fastest_casual(&[CHAT_STANDARD, CHAT_LIGHT]);
+        assert_eq!(
+            by_catalog,
+            Some(CHAT_LIGHT),
+            "catalog prior + fit picks the faster small chat model"
+        );
+        assert_eq!(
+            pick_fastest_casual(&[CHAT_LIGHT, CHAT_STANDARD]),
+            Some(CHAT_LIGHT),
+            "order of candidates must not matter"
+        );
+
+        // Measured tok/s overrides catalog: the larger model "measures" faster.
+        note_measured_tps(CHAT_STANDARD, 120.0);
+        note_measured_tps(CHAT_LIGHT, 20.0);
+        assert_eq!(
+            pick_fastest_casual(&[CHAT_LIGHT, CHAT_STANDARD]),
+            Some(CHAT_STANDARD),
+            "measured speed beats catalog prior"
+        );
+        clear_measured_tps();
+        // Reasoners still lose to chat-capable everyday models.
+        note_measured_tps(REASON_8B, 999.0);
+        assert_eq!(
+            pick_fastest_casual(&[REASON_8B, CHAT_LIGHT]),
+            Some(CHAT_LIGHT),
+            "fit (non-reasoner) still beats a fast reasoner"
+        );
+        clear_measured_tps();
+    }
+
 }
