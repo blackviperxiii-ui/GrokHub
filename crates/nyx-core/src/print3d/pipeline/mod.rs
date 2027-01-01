@@ -25,6 +25,8 @@ mod run;
 pub mod sanitize;
 mod settings;
 
+pub use gcode::support_near_model_warning;
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -397,7 +399,19 @@ fn slice_on_detailed(
     }
     fs::copy(&package, output)
         .map_err(|e| SliceError::InvalidOutput(format!("save {}: {e}", output.display())))?;
-    let repair_note = sanitize::format_repair_note(&repairs);
+    let mut repair_note = sanitize::format_repair_note(&repairs);
+    if let Ok(bytes) = fs::read(&package) {
+        if let Ok(Some((_name, raw))) = super::painted::extract_plate_gcode(&bytes) {
+            if let Ok(text) = String::from_utf8(raw) {
+                if let Some(warning) = support_near_model_warning(&text) {
+                    repair_note = Some(match repair_note {
+                        Some(existing) => format!("{existing} {warning}"),
+                        None => warning,
+                    });
+                }
+            }
+        }
+    }
     Ok(SliceOutcome {
         plates,
         repairs,

@@ -31,6 +31,7 @@ pub mod model_analysis;
 pub mod orient;
 pub mod paint;
 pub mod painted;
+pub mod pip_detect;
 pub mod pipeline;
 pub mod plate;
 pub mod plate_queue;

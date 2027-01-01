@@ -771,6 +771,133 @@ impl ResolvedProfiles {
         }
     }
 
+    /// Functional profile for print-in-place / articulated models. Forces
+    /// supports off unless the person explicitly pinned them on; scales gaps
+    /// and first-layer limits to the nozzle. Writes Orca-family process keys
+    /// (Prusa/Cura pipelines map them) and skips keys the engine rejects.
+    pub fn apply_pip_profile(
+        &mut self,
+        supports_forced: bool,
+        brim_forced: bool,
+        target: EngineTarget,
+    ) {
+        fn mm(value: f64) -> String {
+            let text = format!("{value:.3}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+        let n = self.nozzle();
+        let apply = |this: &mut Self, key: SettingKey, value: SettingValue| {
+            if matches!(
+                engine_keys::resolve(target, key, Some(&value)),
+                EngineKeySupport::Supported(_)
+            ) {
+                let _ = this.override_settings_for(
+                    target,
+                    &Overrides([(key, value)].into_iter().collect()),
+                );
+            }
+        };
+
+        if supports_forced {
+            apply(self, SettingKey::Supports, true.into());
+            let xy = (0.6_f64).max(1.5 * n);
+            let first_gap = (0.4_f64).max(n);
+            self.process
+                .insert("support_object_xy_distance".into(), serde_json::json!(mm(xy)));
+            self.process.insert(
+                "support_bottom_z_distance".into(),
+                serde_json::json!(mm(first_gap)),
+            );
+        } else {
+            apply(self, SettingKey::Supports, false.into());
+            self.process
+                .insert("enable_support".into(), serde_json::json!("0"));
+        }
+
+        // No brim unless the person pinned one (then ArticulatedBrim warns).
+        // Always keep one skirt loop 3 mm out.
+        if !brim_forced {
+            apply(self, SettingKey::BrimType, "none".into());
+            self.process
+                .insert("brim_type".into(), serde_json::json!("no_brim"));
+        } else {
+            // A pinned outer brim that fills gaps still has to leave clearance.
+            self.keep_moving_gaps_open(true);
+        }
+        self.process
+            .insert("skirt_loops".into(), serde_json::json!("1"));
+        self.process
+            .insert("skirt_distance".into(), serde_json::json!("3"));
+
+        let foot = string(&self.process, "elefant_foot_compensation")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if foot < 0.20 {
+            apply(self, SettingKey::ElephantFoot, 0.20.into());
+            self.process
+                .insert("elefant_foot_compensation".into(), serde_json::json!("0.2"));
+        }
+        self.process.insert(
+            "elefant_foot_compensation_layers".into(),
+            serde_json::json!("2"),
+        );
+
+        let line_cap = n + 0.02;
+        if self.first_layer_line_width() > line_cap + 1e-9 {
+            self.process.insert(
+                "initial_layer_line_width".into(),
+                serde_json::json!(mm(line_cap)),
+            );
+        }
+
+        let height_cap = 0.5 * n;
+        let layer = string(&self.process, "layer_height")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(height_cap);
+        if layer > height_cap + 1e-9 {
+            apply(self, SettingKey::LayerHeight, height_cap.into());
+            self.process
+                .insert("layer_height".into(), serde_json::json!(mm(height_cap)));
+        }
+        let first = string(&self.process, "initial_layer_print_height")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(height_cap);
+        if first > height_cap + 1e-9 {
+            apply(self, SettingKey::FirstLayerHeight, height_cap.into());
+            self.process.insert(
+                "initial_layer_print_height".into(),
+                serde_json::json!(mm(height_cap)),
+            );
+        }
+
+        let first_speed = string(&self.process, "initial_layer_speed")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(60.0);
+        if first_speed > 30.0 {
+            self.process
+                .insert("initial_layer_speed".into(), serde_json::json!("30"));
+        }
+        let first_infill = string(&self.process, "initial_layer_infill_speed")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(60.0);
+        if first_infill > 50.0 {
+            self.process
+                .insert("initial_layer_infill_speed".into(), serde_json::json!("50"));
+        }
+
+        apply(self, SettingKey::Ironing, "none".into());
+        self.process
+            .insert("ironing_type".into(), serde_json::json!("no ironing"));
+        if matches!(
+            engine_keys::resolve(target, SettingKey::PreciseOuterWall, Some(&true.into())),
+            EngineKeySupport::Supported(_)
+        ) {
+            apply(self, SettingKey::PreciseOuterWall, true.into());
+            self.process
+                .insert("precise_outer_wall".into(), serde_json::json!("1"));
+        }
+    }
+
     /// The selected preset names and the main settings, without printer G-code.
     pub fn summary(&self) -> Value {
         let machine = string(&self.machine, "name").unwrap_or_default();
@@ -1046,5 +1173,65 @@ mod tests {
         assert!(all
             .resolve(machine, Some("0.20mm Standard @Example"), &["Example PETG"])
             .is_ok());
+    }
+
+    #[test]
+    fn pip_profile_scales_with_nozzle_and_forces_supports_off() {
+        let c = ProfileRegistry::bundled().unwrap();
+        let target = EngineTarget::pinned(crate::print3d::engines::EngineId::CrealityPrint);
+        let mut k2_04 = c
+            .resolve(K2, Some("0.24mm Draft @Creality K2 Plus 0.4 nozzle"), &[PLA])
+            .unwrap();
+        k2_04
+            .tune(
+                Tuning {
+                    supports: true,
+                    brim: true,
+                    ..Tuning::default()
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(k2_04.process["enable_support"], json!("1"));
+        k2_04.apply_pip_profile(false, false, target);
+        assert_eq!(k2_04.process["enable_support"], json!("0"));
+        assert_eq!(k2_04.process["brim_type"], json!("no_brim"));
+        assert_eq!(k2_04.process["skirt_loops"], json!("1"));
+        assert_eq!(k2_04.process["skirt_distance"], json!("3"));
+        assert_eq!(k2_04.process["elefant_foot_compensation"], json!("0.2"));
+        assert_eq!(k2_04.process["elefant_foot_compensation_layers"], json!("2"));
+        assert_eq!(k2_04.process["initial_layer_speed"], json!("30"));
+        assert_eq!(k2_04.process["initial_layer_infill_speed"], json!("50"));
+        assert_eq!(k2_04.process["ironing_type"], json!("no ironing"));
+        assert_eq!(k2_04.process["precise_outer_wall"], json!("1"));
+        let line: f64 = k2_04.first_layer_line_width();
+        assert!(line <= 0.42 + 1e-9, "line width {line}");
+        let layer: f64 = string(&k2_04.process, "layer_height")
+            .and_then(|v| v.parse().ok())
+            .unwrap();
+        assert!(layer <= 0.2 + 1e-9, "layer {layer}");
+
+        let mut k2_06 = c
+            .resolve(
+                "Creality K2 Plus 0.6 nozzle",
+                Some("0.36mm Draft @Creality K2 Plus 0.6 nozzle"),
+                &[PLA],
+            )
+            .unwrap();
+        k2_06
+            .tune(
+                Tuning {
+                    supports: true,
+                    ..Tuning::default()
+                },
+                &[],
+            )
+            .unwrap();
+        k2_06.apply_pip_profile(true, false, target);
+        assert_eq!(k2_06.process["enable_support"], json!("1"));
+        assert_eq!(k2_06.process["support_object_xy_distance"], json!("0.9"));
+        assert_eq!(k2_06.process["support_bottom_z_distance"], json!("0.6"));
+        let line6 = k2_06.first_layer_line_width();
+        assert!(line6 <= 0.62 + 1e-9, "0.6 nozzle line {line6}");
     }
 }

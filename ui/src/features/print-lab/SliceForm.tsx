@@ -10,12 +10,13 @@ import { AutoTuneReview, type AutoTuneReviewDecisionPayload } from "./AutoTuneRe
 import { bandSlots, bandsOf, slotCount } from "./colorBands";
 import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
-import { SIDE_SPOOL, type SettingGroup, type SettingState, type SettingValue, type SlicerSession, type TuneGoal } from "./sessionApi";
+import { SIDE_SPOOL, type ModelAnalysis, type SettingGroup, type SettingState, type SettingValue, type SlicerSession, type TuneGoal } from "./sessionApi";
 import type { OrientationPreview, PlateReport } from "./SlicePlate";
 import {
   applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
 } from "./slotMapping";
+import { isPip } from "./pipDetect";
 import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
@@ -226,13 +227,17 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   // Null follows the purpose or the material until something else is chosen.
   const [supports, setSupports] = useState<boolean | null>(null);
   const [brim, setBrim] = useState<boolean | null>(null);
+  const [pipAnalysis, setPipAnalysis] = useState<ModelAnalysis | null>(null);
   const hintId = useId();
   // What the shared setup says about colors by height, as of its last answer.
   const [banded, setBanded] = useState(false);
 
   const chosen = filaments.map((f) => ({ name: f.name, pressureAdvance: readAdvance(f.advance) }));
   const materials = chosen.map((f) => materialOf(options.filaments, f.name));
-  const ownSupports = purpose !== "articulated";
+  const plateNames = board.plate.items.map((item) => item.model);
+  const modelNames = plateNames.length > 0 ? plateNames : (source ? [source] : []);
+  const detectedPip = isPip(modelNames, pipAnalysis);
+  const ownSupports = purpose !== "articulated" && !detectedPip;
   const ownBrim = options.filaments.some((o) => o.brim && chosen.some((f) => f.name === o.name));
   const useSupports = supports ?? ownSupports;
   const useBrim = brim ?? ownBrim;
@@ -277,6 +282,7 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
 
   function adopt(state: SlicerSession) {
     setSavedPa(!!state.recall?.measuredPa);
+    setPipAnalysis(state.analysis ?? null);
     const value = (key: string) => changedValue(state.settings, key);
     setDraft((shown) => {
       const next = draftOf({
@@ -580,11 +586,11 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
   }
 
   function pick(id: PresetId) {
-    const next = applyPreset(id, options.processes, options.process ?? "");
+    const next = applyPreset(id, options.processes, options.process ?? "", { pip: detectedPip });
     setPreset(id);
     setProcess(next.process);
     setPurpose(next.purpose);
-    setSupports(null);
+    setSupports(detectedPip ? false : null);
     setBrim(null);
     setPresetSettings(next.overrides);
     setDraft(draftOf(next.overrides));
@@ -825,7 +831,11 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
             Easy-removal supports
           </label>
           <SettingSource setting={stateOf("supports")} onRevert={live.revert} />
-          <p className="slice-note" id={`${hintId}-supports`}>Holds up parts that would print in the air.</p>
+          <p className="slice-note" id={`${hintId}-supports`}>
+            {detectedPip && !useSupports
+              ? "Off: moving parts"
+              : "Holds up parts that would print in the air."}
+          </p>
         </div>
         <div className="simple-check">
           <label className="slice-check">

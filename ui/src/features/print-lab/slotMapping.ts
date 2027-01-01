@@ -128,10 +128,16 @@ function nearest(processes: string[], fallback: string, height: number, word: Re
   return best?.name ?? fallback;
 }
 
-export function applyPreset(id: PresetId, processes: string[], standard: string): SlicePreset {
+export function applyPreset(
+  id: PresetId,
+  processes: string[],
+  standard: string,
+  opts?: { pip?: boolean },
+): SlicePreset {
   const base = standard || processes[0] || "";
   const layer = layerOf(base) ?? 0.2;
-  const plain: SlicePreset = { process: base, purpose: "standard", supports: true, overrides: {}, calibration: null };
+  const supports = opts?.pip ? false : true;
+  const plain: SlicePreset = { process: base, purpose: "standard", supports, overrides: {}, calibration: null };
   switch (id) {
     case "quality":
       return { ...plain, process: nearest(processes, base, layer * 0.6, /\b(detail|optimal|fine|high quality)\b/i), purpose: "decorative" };
@@ -140,7 +146,7 @@ export function applyPreset(id: PresetId, processes: string[], standard: string)
     case "strong":
       return { ...plain, process: nearest(processes, base, layer, /strength/i), purpose: "functional" };
     case "support":
-      return { ...plain, overrides: { supportStyle: "tree" } };
+      return { ...plain, supports: opts?.pip ? false : true, overrides: { supportStyle: "tree" } };
     case "calibration":
       return { ...plain, calibration: true };
     default: {

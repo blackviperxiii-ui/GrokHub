@@ -147,6 +147,129 @@ impl Names {
     }
 }
 
+/// Warn when support extrusion on layers 1–3 comes within this many mm of model.
+pub const SUPPORT_NEAR_MODEL_MM: f64 = 0.30;
+
+/// Scan sliced G-code for support that sits too close to the model on layers 1–3.
+/// Returns a plain-language warning, or `None` when the toolpaths look clear.
+pub fn support_near_model_warning(gcode: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Role {
+        Model,
+        Support,
+        Other,
+    }
+    let mut role = Role::Other;
+    let mut layer: u32 = 0;
+    let mut saw_layer_marker = false;
+    let mut model: Vec<(f64, f64, u32)> = Vec::new();
+    let mut support: Vec<(f64, f64, u32)> = Vec::new();
+    let mut x = 0.0_f64;
+    let mut y = 0.0_f64;
+    for raw in gcode.lines() {
+        let line = raw.trim();
+        let upper = line.to_ascii_uppercase();
+        if upper.starts_with(";LAYER:") || upper.starts_with(";LAYER_CHANGE") {
+            if saw_layer_marker {
+                layer = layer.saturating_add(1);
+            } else {
+                saw_layer_marker = true;
+                layer = 1;
+            }
+            continue;
+        }
+        if let Some(rest) = upper.strip_prefix(";Z:") {
+            if let Ok(value) = rest.trim().parse::<f64>() {
+                if !saw_layer_marker && value > 0.0 {
+                    // First real layer height marks layer 1 when ;LAYER is absent.
+                    layer = 1;
+                    saw_layer_marker = true;
+                }
+            }
+            continue;
+        }
+        if upper.starts_with(";TYPE:") || upper.starts_with(";FEATURE:") {
+            let label = upper.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+            role = if label.contains("SUPPORT") {
+                Role::Support
+            } else if matches!(
+                label,
+                "WALL-OUTER"
+                    | "WALL-INNER"
+                    | "OUTER WALL"
+                    | "INNER WALL"
+                    | "SKIN"
+                    | "TOP SURFACE"
+                    | "BOTTOM SURFACE"
+                    | "SOLID INFILL"
+                    | "INTERNAL INFILL"
+                    | "SPARSE INFILL"
+                    | "INFILL"
+                    | "BRIDGE"
+                    | "OVERHANG"
+            ) || label.contains("WALL")
+                || label.contains("INFILL")
+                || label.contains("SKIN")
+            {
+                Role::Model
+            } else {
+                Role::Other
+            };
+            continue;
+        }
+        if layer == 0 || layer > 3 || !upper.starts_with('G') {
+            continue;
+        }
+        let mut nx = x;
+        let mut ny = y;
+        let mut has_e = false;
+        let mut extruding = false;
+        for token in upper.split_whitespace().skip(1) {
+            let (key, value) = token.split_at(1);
+            let Ok(number) = value.parse::<f64>() else {
+                continue;
+            };
+            match key {
+                "X" => nx = number,
+                "Y" => ny = number,
+                "E" => {
+                    has_e = true;
+                    extruding = number > 0.0;
+                }
+                _ => {}
+            }
+        }
+        if has_e && extruding {
+            match role {
+                Role::Model => model.push((nx, ny, layer)),
+                Role::Support => support.push((nx, ny, layer)),
+                Role::Other => {}
+            }
+        }
+        x = nx;
+        y = ny;
+    }
+    let mut closest = f64::INFINITY;
+    for &(sx, sy, sl) in &support {
+        for &(mx, my, ml) in &model {
+            if sl != ml {
+                continue;
+            }
+            let d = ((sx - mx).hypot(sy - my)).abs();
+            if d < closest {
+                closest = d;
+            }
+            if d < SUPPORT_NEAR_MODEL_MM {
+                return Some(format!(
+                    "Support on layers 1–3 comes within {d:.2} mm of the model and may fuse moving parts."
+                ));
+            }
+        }
+    }
+    let _ = closest;
+    None
+}
+
 /// `template` with every placeholder filled in.
 pub(super) fn render(template: &str, names: &Names) -> Result<String, String> {
     let mut out = String::with_capacity(template.len());
@@ -507,5 +630,42 @@ mod tests {
             }
         }
         assert!(rendered > 2_000, "{rendered}");
+    }
+
+    #[test]
+    fn support_between_islands_warns_and_clean_gcode_stays_quiet() {
+        let fused = "\
+;LAYER:0
+;TYPE:Outer wall
+G1 X10 Y10 E1
+G1 X12 Y10 E1.1
+;TYPE:Support
+G1 X10.1 Y10 E1.2
+G1 X10.2 Y10 E1.3
+;LAYER:1
+;TYPE:Outer wall
+G1 X10 Y10 E2
+;TYPE:Support
+G1 X10.15 Y10 E2.1
+";
+        let warning = support_near_model_warning(fused).expect("fused support");
+        assert!(warning.contains("layers 1"), "{warning}");
+        assert!(warning.contains("fuse"), "{warning}");
+
+        let clean = "\
+;LAYER:0
+;TYPE:Outer wall
+G1 X0 Y0 E1
+G1 X10 Y0 E1.1
+;TYPE:Support
+G1 X40 Y40 E1.2
+G1 X41 Y40 E1.3
+;LAYER:1
+;TYPE:Outer wall
+G1 X0 Y0 E2
+;TYPE:Support
+G1 X40 Y40 E2.1
+";
+        assert_eq!(support_near_model_warning(clean), None);
     }
 }

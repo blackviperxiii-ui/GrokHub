@@ -1,5 +1,6 @@
 import { useId, type ReactNode } from "react";
 import { Sparkles } from "lucide-react";
+import { isPip } from "./pipDetect";
 import type { ModelAnalysis, SettingState, TuneGoal, TuneReport } from "./sessionApi";
 
 const GOAL_WORDS: Record<TuneGoal, string> = {
@@ -57,17 +58,21 @@ export function pickedWords(settings: SettingState[], tuned: TuneReport | null, 
   return `Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.${kept}`;
 }
 
-/** Plain words for an articulated model: brim off, or a note if the person kept one. */
+/** Plain words for an articulated / print-in-place model: brim/supports off, or a note if the person kept one. */
 export function articulatedWords(shape: ModelAnalysis, settings: SettingState[]): string | null {
-  if (!shape.joints.articulated) return null;
+  if (!isPip([], shape)) return null;
   const islands = shape.joints.bedIslands ?? shape.bodies;
   const gap = shape.joints.smallestLayer1GapMm;
   const gapWords = gap != null ? `${gap} mm` : "the measured gap";
   const brim = settings.find((s) => s.key === "brimType")?.value;
+  const supports = settings.find((s) => s.key === "supports")?.value;
   if (brim && brim !== "none") {
     return `This model has ${islands} parts that need to move. The smallest first-layer gap is ${gapWords}. A brim can fill those gaps and glue them together.`;
   }
-  return `This model has ${islands} parts that need to move, so the brim stays off. The smallest first-layer gap is ${gapWords}. A brim would fill those gaps and glue them together.`;
+  if (supports === true) {
+    return `This model has ${islands} parts that need to move. The smallest first-layer gap is ${gapWords}. Supports can fuse those moving parts.`;
+  }
+  return `This model has ${islands} parts that need to move, so the brim and supports stay off. The smallest first-layer gap is ${gapWords}. A brim or supports would fill those gaps and glue them together.`;
 }
 
 function formatAnalysisError(reason: string): string {
@@ -144,7 +149,7 @@ export function AutoTuneCard({
   const waiting = !syncing ? null
     : measuring ? "Auto-Tune is ready once your model is measured. Everything else works meanwhile."
     : "Syncing the plate and presets…";
-  const suggestion = analysis && !analysis.joints.printInPlace && !analysis.joints.articulated
+  const suggestion = analysis && !isPip([], analysis)
     && analysis.overhangs.unsupportedAreaMm2 > 100 ? analysis.overhangs.orientation : undefined;
   const moving = analysis ? articulatedWords(analysis, settings) : null;
   const skipped = tuned?.adjusted ?? [];

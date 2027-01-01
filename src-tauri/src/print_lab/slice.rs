@@ -359,14 +359,42 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
             filament: p.filament,
         })
         .collect();
-    let cached = session::cached_analysis(&config, &request.machine, &request.model, &placed);
+    let bed = registry.build_volume(&request.machine).map(|v| v.size);
+    let clearance = nyx_core::print3d::layer1_clearance_mm(profiles.nozzle(), 5.0, 0.15);
+    let analysis = session::analysis_or_compute(
+        &config,
+        &request.machine,
+        &request.model,
+        &placed,
+        &|name| library::library_path(&config, name),
+        bed,
+        clearance,
+    );
+    let model_names: Vec<&str> = if placed.is_empty() {
+        vec![request.model.as_str()]
+    } else {
+        placed.iter().map(|p| p.model.as_str()).collect()
+    };
+    if nyx_core::print3d::pip_detect::is_pip(model_names.iter().copied(), analysis.as_ref()) {
+        let supports_forced = request
+            .overrides
+            .0
+            .get(&SettingKey::Supports)
+            .is_some_and(|v| v.is_on());
+        let brim_forced = request.overrides.0.contains_key(&SettingKey::BrimType);
+        profiles.apply_pip_profile(
+            supports_forced,
+            brim_forced,
+            nyx_core::print3d::profiles::EngineTarget::pinned(engine),
+        );
+    }
     let capabilities = registry.capabilities(&request.machine)?;
     let job = safety::Job {
         preset: &preset,
         profiles: &profiles,
         filaments: &filaments,
         capabilities: &capabilities,
-        analysis: cached.as_ref(),
+        analysis: analysis.as_ref(),
     };
     safety::refuse(&job.check())?;
     let has_measured_pa = recall.measured_pa
@@ -380,7 +408,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         &request.overrides,
         &filaments,
         has_measured_pa,
-        cached.as_ref(),
+        analysis.as_ref(),
         request.brim,
     )?;
 

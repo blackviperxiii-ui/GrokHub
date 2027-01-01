@@ -298,6 +298,49 @@ fn overhangs_ask_for_supports_that_peel_off() {
 }
 
 #[test]
+fn pip_turns_supports_off_with_a_warning_and_flags_tight_gaps() {
+    let mut fidget = cube();
+    fidget.bodies = 4;
+    fidget.joints.bed_islands = 4;
+    fidget.joints.smallest_layer1_gap_mm = Some(0.2);
+    fidget.joints.articulated = true;
+    let preset = job(
+        &[PLA],
+        json!({"supports": true, "layerHeight": 0.24}),
+    );
+    // Effective profiles after the PIP profile cleared supports.
+    let mut profiles = preset.clone();
+    profiles.apply_pip_profile(
+        false,
+        false,
+        crate::print3d::profiles::EngineTarget::pinned(crate::print3d::engines::EngineId::CrealityPrint),
+    );
+    let capabilities = ProfileRegistry::bundled()
+        .unwrap()
+        .capabilities(K2)
+        .unwrap();
+    let found = Job {
+        preset: &preset,
+        profiles: &profiles,
+        filaments: &[],
+        capabilities: &capabilities,
+        analysis: Some(&fidget),
+    }
+    .check();
+    assert!(
+        found.iter().any(|f| f.rule == Rule::PipSupports),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|f| {
+            f.rule == Rule::PipTightGap && f.message.contains("0.2 mm")
+        }),
+        "{found:?}"
+    );
+    assert_eq!(profiles.raw_process_str("enable_support"), Some("0"));
+}
+
+#[test]
 fn parts_that_come_loose_get_a_brim() {
     let mut tall = cube();
     tall.stance.base_width_mm = 8.0;
@@ -446,27 +489,47 @@ fn articulated_parts_keep_the_first_layer_gaps_open() {
     };
     assert_eq!(only(check(&plain, &[], Some(&tall))).0, Rule::BedGrip);
 
-    let (rule, severity, message, fix) = only(check(&plain, &[], Some(&articulated(0.2))));
-    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
+    let tight = check(&plain, &[], Some(&articulated(0.2)));
+    let line = plain.first_layer_line_width();
+    assert!(
+        tight.iter().any(|f| {
+            f.rule == Rule::PipTightGap
+                && f.message.contains("0.2 mm")
+                && f.message.contains(&format!("{line} mm"))
+        }),
+        "{tight:?}"
+    );
+    let layer1 = tight
+        .iter()
+        .find(|f| f.rule == Rule::Layer1Gaps)
+        .expect("Layer1Gaps warning");
+    assert_eq!(layer1.severity, Severity::Warn);
     assert_eq!(
-        fix.as_ref().map(|f| f.label.as_str()),
+        layer1.fix.as_ref().map(|f| f.label.as_str()),
         Some("Set elephant-foot compensation to 0.2 mm")
     );
-    let line = plain.first_layer_line_width();
     assert_eq!(
-        message,
+        layer1.message,
         format!(
             "The smallest first-layer gap is 0.2 mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
         )
     );
-    assert!(!message.contains("minimum"));
+    assert!(!layer1.message.contains("minimum"));
 
     let raised = job(&[PLA], json!({"elephantFoot": 0.3}));
-    let (rule, severity, message, fix) = only(check(&raised, &[], Some(&articulated(0.2))));
-    assert_eq!((rule, severity), (Rule::Layer1Gaps, Severity::Warn));
-    assert_eq!(fix, None);
-    assert!(message.contains("already 0.3 mm"));
-    assert!(!message.contains("Set elephant-foot"));
+    let raised_findings = check(&raised, &[], Some(&articulated(0.2)));
+    assert!(
+        raised_findings.iter().any(|f| f.rule == Rule::PipTightGap),
+        "{raised_findings:?}"
+    );
+    let layer1 = raised_findings
+        .iter()
+        .find(|f| f.rule == Rule::Layer1Gaps)
+        .expect("Layer1Gaps warning");
+    assert_eq!(layer1.severity, Severity::Warn);
+    assert_eq!(layer1.fix, None);
+    assert!(layer1.message.contains("already 0.3 mm"));
+    assert!(!layer1.message.contains("Set elephant-foot"));
 
     let pinned = job(&[PLA], json!({"brimType": "outer"}));
     let (rule, _, message, fix) = only(check(&pinned, &[], Some(&articulated(1.5))));
