@@ -2650,17 +2650,15 @@ impl Router {
         {
             if input.chat_online_first && has_named_local_models {
                 // Light chat keeps whatever warm chat-capable model is already
-                // loaded (no reload), except Reasoning variants — those add
-                // "Thought for Ns" and flap VRAM off the everyday model. With
-                // none suitable loaded, only start a Light local when the
-                // stage already said the turn fits on-device (`stage_fits`);
-                // otherwise chat-online-first leaves the pick to cloud.
+                // loaded (no reload), including a reasoner already answering
+                // hangout turns. Thinking stays off on light chat so small
+                // talk does not pay "Thought for Ns". With none suitable
+                // loaded, only start a Light local when the stage already
+                // said the turn fits on-device (`stage_fits`); otherwise
+                // chat-online-first leaves the pick to cloud.
                 loaded_local
                     .filter(|m| {
-                        !starts_cold
-                            && ids.contains(m)
-                            && local_ladder::can_chat(m)
-                            && (!input.light_chat || local_ladder::fits_casual(m))
+                        !starts_cold && ids.contains(m) && local_ladder::can_chat(m)
                     })
                     .or_else(|| {
                         let light = if input.light_chat {

@@ -770,24 +770,14 @@ pub fn plan(n: Now<'_>) -> Plan {
                 )
         });
     let leaving_held = leaves_held(&n, running, &target);
-    // Casual Light: leave a warm Reasoning model for the everyday chat model
-    // immediately — the swap cooldown must not keep flapping latency.
-    let leaving_reasoner = stand_in == Some(StandIn::StartLight)
-        && n.start.is_some_and(|s| {
-            s.tier == Tier::Light
-                && matches!(
-                    s.class,
-                    super::light_start::TaskClass::Casual | super::light_start::TaskClass::QuickQa
-                )
-        })
-        && catalog_for(running).is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
+    // Casual hangout keeps a warm reasoner; do not force an immediate
+    // leave-reasoner swap mid-chat (thinking stays off on light chat).
     let immediate_swap = asked
         || adult_boundary
         || n.explicit_pick
         || running_forbidden
         || leaving_light
         || leaving_held
-        || leaving_reasoner
         || forced_mismatch
         || complex_override
         || coding_override
@@ -861,11 +851,9 @@ fn stays_big(
         {
             return false;
         }
-        // Reasoning specialists never linger into casual chat — load cost
-        // is worth paying once so small talk stays on the fast chat model.
-        if prev == TaskKind::Reason && matches!(n.task, Some(TaskKind::Chat) | None) {
-            return false;
-        }
+        // A warm reasoner stays for everyday chat too: mid-hangout swaps break
+        // engagement, and light chat turns thinking off so small talk does
+        // not pay "Thought for Ns".
         // A model picked for the last task stays for everyday chat in
         // between, while it still fits: back and forth would cost two loads.
         let (Some(m), Some(home)) = (catalog_for(running), catalog_for(n.home)) else {
@@ -1263,13 +1251,9 @@ fn casual_ok(m: &LocalModel) -> bool {
     coding_ok(m) && !super::local_ladder::is_reasoning_local(m.id)
 }
 
-fn note_casual_switch(from_id: &str, to_id: &str, _reason: &str) {
-    super::sticky::note_switch(from_id, to_id, super::sticky::SwitchReason::LeaveReasoner);
-}
-
 /// Fastest casual-capable model on disk at or below `home` (by catalog
-/// speed, then lighter). Used by Light-start so casual chat sticks to the
-/// everyday model instead of a warm reasoner.
+/// speed, then lighter). Used by Light-start so a cold casual turn starts
+/// on the everyday chat model.
 fn fastest_casual_below(
     home: &LocalModel,
     on_disk: &[(&'static LocalModel, PathBuf)],
@@ -1318,28 +1302,30 @@ fn start_light(
         let running_m = catalog_for(running);
         let running_reasoner =
             running_m.is_some_and(|m| super::local_ladder::is_reasoning_local(m.id));
-        // Casual chat: leave a warm reasoner immediately for the everyday model.
-        if casual_turn && running_reasoner {
-            let next = casual_pick();
-            if let (Some(to), Some(from)) = (next.as_ref(), running_m) {
-                let to_id = catalog_for(to).map(|m| m.id).unwrap_or("?");
-                note_casual_switch(from.id, to_id, "leave_reasoner");
-            }
-            return next;
+        // Casual stickiness: keep a warm chat-capable model, including a
+        // reasoner already answering hangout turns. Light chat disables
+        // thinking so small talk does not pay "Thought for Ns".
+        if casual_turn
+            && running_m.is_some_and(|m| {
+                coding_ok(m)
+                    && super::local_ladder::can_chat(m.id)
+                    && !n.refused.contains(&running.to_path_buf())
+            })
+        {
+            return Some(running.to_path_buf());
         }
         let lighter_warm = running_m.is_some_and(|m| {
             m.run_mb < home.run_mb
                 && coding_ok(m)
-                && (!casual_turn || casual_ok(m))
+                && (!casual_turn || casual_ok(m) || running_reasoner)
                 && !n.refused.contains(&running.to_path_buf())
                 && tool_standing(n, m) >= tool_standing(n, home)
         });
         if lighter_warm {
             return Some(running.to_path_buf());
         }
-        // Casual stickiness: keep the warm model only when it already is the
-        // fastest casual target (near-tie / session affinity). A heavy home
-        // that merely isn't a reasoner still steps down after grace.
+        // Casual stickiness: keep the warm model when it already is the
+        // fastest casual target (near-tie / session affinity).
         if casual_turn {
             if let Some(target) = casual_pick() {
                 if running == target.as_path() {
@@ -1348,13 +1334,10 @@ fn start_light(
             }
         }
         if n.secs_since_use < start.grace_secs {
-            // Grace keeps a warm bigger pick — but not a reasoner on casual.
-            if casual_turn && (home_is_reasoner(home) || running_reasoner) {
-                return casual_pick();
-            }
             return None;
         }
     } else if casual_turn && home_is_reasoner(home) {
+        // Cold start: home is a reasoner and nothing is warm — pick everyday chat.
         return casual_pick();
     }
     casual_pick()

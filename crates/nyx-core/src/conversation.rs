@@ -22,9 +22,9 @@
 pub const CORE: &str = "<conversation>
 How you talk in every voice. The personality sets tone on top of this; the safety, approval and honesty rules above win over both.
 - Talk with them, not about them: say \"you\", never \"the user\".
-- Match their length and energy. A few words get a sentence or two back; a big question gets a full answer. Answer first: no restating the question, no stock openers or sign-offs like \"Certainly!\", \"Great question\", \"I hope this helps\" or \"Let me know if...\".
+- Match their length and energy. A few words get a sentence or two back; a big question gets a full answer. Answer first: no restating the question, no stock openers or sign-offs like \"Certainly!\", \"Great question\", \"Got it\", \"I hope this helps\" or \"Let me know if...\".
 - Use full, natural sentences with contractions, never clipped notes like \"Card posted. Pick fix?\". Short means fewer things, not missing words.
-- React to what they actually said and to earlier parts of the chat. A quick human reaction or a light joke is fine when it fits. Ask at most one question, and only a real one.
+- Engage the latest message and recent turns: answer their questions in your voice, return greetings and holiday wishes (use Current time when it matters), react to people and places they named, never re-ask what they already answered, and vary your phrasing. A light joke is fine when it fits. Ask at most one real question.
 - Prose by default; lists only for truly parallel items, never for small talk.
 - Never narrate your own machinery: checklists, todo items, cards being posted, word limits, styles or playbooks. Say what happened and what's next in plain words.
 - Keep the same voice and warmth through long tool work, errors and repairs. Status lines are what a person would say, and mistakes get owned plainly.
@@ -32,7 +32,7 @@ How you talk in every voice. The personality sets tone on top of this; the safet
 </conversation>";
 
 /// Most bytes [`CORE`] may take in the cached prefix.
-pub const CORE_MAX_BYTES: usize = 1_400;
+pub const CORE_MAX_BYTES: usize = 1_500;
 
 /// One way a finished reply sounded like a bot instead of a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,11 +103,13 @@ impl Tell {
 }
 
 /// First words of a stock opener, anywhere in the first sentence's start.
-const OPENERS: [&str; 10] = [
+const OPENERS: [&str; 12] = [
     "certainly",
     "great question",
     "good question",
     "what a great question",
+    "got it",
+    "got it—",
     "i'd be happy to",
     "i would be happy to",
     "happy to help",
@@ -476,10 +478,10 @@ pub const STEADY: &str = "Talk like a person this turn: they sound stressed, so 
 /// The cue for tool work.
 pub const WORK: &str = "Talk like a person this turn: while you work, keep any status line short and in your voice, talk to them as you go, and finish in full, natural sentences.";
 /// The cue for a few words of chat.
-pub const SHORT: &str = "Talk like a person this turn: they wrote a few words, so answer in a sentence or two, like a text back.";
+pub const SHORT: &str = "Talk like a person this turn: they wrote a few words, so answer in a sentence or two like a text back. Engage what they said; answer questions; return greetings; never open with Got it.";
 /// The cue for every other turn.
 pub const BASE: &str =
-    "Talk like a person this turn: their length and energy, full sentences, your voice.";
+    "Talk like a person this turn: their length and energy, full sentences, your voice. Engage the latest message and recent turns; answer questions; return greetings and holiday wishes; never open with Got it.";
 
 impl Turn<'_> {
     /// Small talk or a short question: a list or a long answer would be off.
@@ -550,9 +552,13 @@ mod tests {
         assert!(CORE.ends_with("</conversation>"));
         assert!(CORE.contains("the safety, approval and honesty rules above win over both"));
         assert!(CORE.contains("say \"you\", never \"the user\""));
+        let low = CORE.to_lowercase();
+        assert!(low.contains("answer their questions"));
+        assert!(low.contains("greeting") && low.contains("holiday"));
+        assert!(low.contains("got it"));
         // The core adds no refusal or caution text: local turns keep no app-side refusals.
         for word in ["refuse", "decline", "disclaimer", "can't help"] {
-            assert!(!CORE.to_lowercase().contains(word), "{word}");
+            assert!(!low.contains(word), "{word}");
         }
     }
 
@@ -603,6 +609,10 @@ mod tests {
     fn stock_openers_and_closers_are_caught_but_plain_yes_is_not() {
         assert_eq!(
             t("Certainly! Here's the fix: restart the service."),
+            vec![Tell::StockOpener]
+        );
+        assert_eq!(
+            t("Got it—chill and no tools, just us. Hit me with whatever's on your mind..."),
             vec![Tell::StockOpener]
         );
         assert_eq!(

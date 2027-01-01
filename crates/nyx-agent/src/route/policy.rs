@@ -165,8 +165,10 @@ pub fn shows_thinking(class: &str) -> bool {
 
 /// The rung a step in `class` is sent at. One whose thoughts are shown
 /// always reasons a little: `none` would leave the person nothing to read.
+/// Light hangout chat (`chat:quick`) stays at the router's pick even when
+/// Show thinking is on, so small talk never burns a "Thought for Ns" delay.
 pub fn shown_rung(class: &str, rung: usize) -> usize {
-    if shows_thinking(class) {
+    if shows_thinking(class) && class != "chat:quick" {
         rung.max(super::LOW_RUNG)
     } else {
         rung

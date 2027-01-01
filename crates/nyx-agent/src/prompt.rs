@@ -2383,3 +2383,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "casual_chat_engage_tests.rs"]
+mod casual_chat_engage_tests;

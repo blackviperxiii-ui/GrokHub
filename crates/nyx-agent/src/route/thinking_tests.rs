@@ -676,10 +676,10 @@ fn a_host_that_refuses_a_thinking_field_gets_the_turn_without_it() {
     assert_eq!(host.wire.count(), 1);
 }
 
-/// With thinking shown, an easy chat question still reasons a little. Other
-/// work, and a chat with it off, keep the level the router picked.
+/// With thinking shown, hangout light chat stays at none so small talk does
+/// not pay "Thought for Ns". Other work still reasons a little when shown.
 #[test]
-fn a_light_chat_turn_reasons_at_low_when_its_thoughts_are_shown() {
+fn a_light_chat_turn_stays_at_none_even_when_thoughts_are_shown() {
     let effort = |class: &str, menu: &[&str]| {
         let mut reg = Registry::default();
         let mut model = xai("grok-4.7", 350_000);
@@ -698,12 +698,12 @@ fn a_light_chat_turn_reasons_at_low_when_its_thoughts_are_shown() {
     let full = ["none", "low", "medium", "high"];
     assert_eq!(effort("chat:quick", &full).as_deref(), Some("none"));
     let _shown = Shown::on();
-    assert_eq!(effort("chat:quick", &full).as_deref(), Some("low"));
-    // A model with no low goes up to its next level.
+    assert_eq!(effort("chat:quick", &full).as_deref(), Some("none"));
     assert_eq!(
         effort("chat:quick", &["none", "high"]).as_deref(),
-        Some("high")
+        Some("none")
     );
+    assert_eq!(effort("chat:default", &full).as_deref(), Some("low"));
     assert_eq!(
         effort("background:classify", &full).as_deref(),
         Some("none")
