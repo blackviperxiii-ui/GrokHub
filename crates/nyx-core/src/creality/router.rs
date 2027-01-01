@@ -63,6 +63,28 @@ impl Fingerprint {
     }
 }
 
+/// Whether device identity says this is a Creality K2 Plus.
+///
+/// Prefer firmware / board fields from probe (`GET /info` model `F008`,
+/// product strings like `K2 Plus` / `K2Plus`). The fleet display name is only
+/// a fallback — a user nickname alone is not proof, but a saved board code or
+/// hostname that encodes K2 Plus still counts. Bare `K2` (non-Plus) does not.
+pub fn is_k2_plus(model: Option<&str>, name: &str) -> bool {
+    model.is_some_and(looks_like_k2_plus) || looks_like_k2_plus(name)
+}
+
+fn looks_like_k2_plus(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if compact.contains("k2plus") {
+        return true;
+    }
+    // Creality K2 Plus board / product code from GET /info.
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "f008")
+}
+
 /// Why nothing was recognized. No command goes to such a printer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -122,4 +144,23 @@ pub fn probe(target: &Target) -> Result<Fingerprint, ProbeError> {
         return Ok(found(Bucket::OctoPrint, false, None));
     }
     Err(ProbeError::Unrecognized)
+}
+
+#[cfg(test)]
+mod k2_plus_id_tests {
+    use super::is_k2_plus;
+
+    #[test]
+    fn board_code_f008_marks_k2_plus_even_when_the_fleet_name_does_not() {
+        assert!(is_k2_plus(Some("F008"), "shop"));
+        assert!(is_k2_plus(Some("F008"), "F008"));
+        assert!(is_k2_plus(None, "F008"));
+        assert!(is_k2_plus(Some("Creality K2 Plus"), "bench"));
+        assert!(is_k2_plus(None, "ViperK2Plus"));
+        assert!(is_k2_plus(Some("K2Plus"), "corner"));
+        assert!(!is_k2_plus(Some("K1 Max"), "corner"));
+        assert!(!is_k2_plus(Some("K2"), "stock"));
+        assert!(!is_k2_plus(None, "Garage"));
+        assert!(!is_k2_plus(None, ""));
+    }
 }
