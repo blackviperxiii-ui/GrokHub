@@ -1,1 +1,0 @@
-- Print Lab: the vision failure guard stays on after app restarts and re-arms itself in the background for saved printers whose link has not changed.

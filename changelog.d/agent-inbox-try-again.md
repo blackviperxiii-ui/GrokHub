@@ -1,1 +1,0 @@
-- Agent Inbox: Try again re-queues a failed or stopped background task in the same chat, keeps saved progress as context, and marks the old row reviewed.

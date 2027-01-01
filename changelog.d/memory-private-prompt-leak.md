@@ -1,3 +1,0 @@
-- Keep `private:sensitive` (and legacy untagged Tier B) memories out of ordinary chat prompts; Chat may recall them only when the user explicitly asks.
-- Fix same-topic memory supersede vs duplicate Known, UTF-8-safe labeled ID scans, and technical false positives for words like collections/conservative.
-- Anti-echo no longer deletes edited, pinned, explicit, or user-added memories.

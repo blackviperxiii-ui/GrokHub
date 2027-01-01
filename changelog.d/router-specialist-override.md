@@ -1,1 +1,0 @@
-- Router: specialist residency overrides for vision, structural coding, and complex multi-step tasks (same-turn swap to the best capable installed model; Quiet Hours never forces a mid-conversation model change; deferred swap log records the model that actually started).

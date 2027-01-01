@@ -1,1 +1,0 @@
-- Agent post-check: flag replies claiming tests ran or passed when no real test or check command ran in the turn.

@@ -1,1 +1,0 @@
-- Print Lab: Creality Print stays the default on upgrade — a silent OrcaSlicer default from the old migration is cleared once; only an Orca choice made after this change sticks.

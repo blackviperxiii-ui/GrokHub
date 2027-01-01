@@ -1,1 +1,0 @@
-- Learning: log SituationalContext field changes to a local SQLite table (baseline on start, then diffs only), off the Chat/routing/printing paths, with 90-day / 50k retention and Forget support.

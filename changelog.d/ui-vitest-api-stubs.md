@@ -1,1 +1,0 @@
-- Tests: shared Chat/App API stubs cover sync and deferred attachments so Vitest stays green when new exports land.

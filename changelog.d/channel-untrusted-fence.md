@@ -1,1 +1,0 @@
-- Paired chat messages in the channel inbox prompt are now marked as untrusted data and wrapped in a backtick fence longer than any backtick run in the message.

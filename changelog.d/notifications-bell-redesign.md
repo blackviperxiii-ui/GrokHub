@@ -1,3 +1,0 @@
-- Notifications: opening the bell no longer treats everything as read. Only the entries on screen leave the number (the tray shows the same one), and each keeps its dot until you click it, use its button, or mark it read. You can also mark one unread again.
-- Notifications: dismiss one entry with ×, switch between All, Unread and Needs attention, and see which part of the app each entry is from. A dismissed update stays away after a restart until a newer version is out.
-- Notifications: open the bell with Ctrl+Shift+B (Cmd+Shift+B on a Mac), move with the arrow keys, dismiss with Delete, switch read and unread with U, and mark everything read with Alt+U. The panel grows with the window and only its list scrolls.

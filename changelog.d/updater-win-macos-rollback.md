@@ -1,1 +1,0 @@
-- Windows and macOS keep a signed previous version so a bad update can roll back automatically or from Updates.

@@ -1,1 +1,0 @@
-- Channel pairing: one-tap Pair / Ignore from a notification, the Channels page, and a Home badge.

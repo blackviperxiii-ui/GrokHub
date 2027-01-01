@@ -1,1 +1,0 @@
-- Pulse: "That's all for today" now sits after every post from today in your own time zone, earlier days get their own date headings, and the page and the sidebar's "new" count turn over at local midnight. A weather alert still in force stays on top.

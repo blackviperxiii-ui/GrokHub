@@ -1,1 +1,0 @@
-- Privacy & data: when no local model is ready, turning on Offline only now offers to download the recommended local model inline with progress before going offline, with a link to Local AI settings.

@@ -1,1 +1,0 @@
-- Workboard: Unlink a card from chat in one click, with an Undo toast that restores the link (confirmation stays on Delete card).

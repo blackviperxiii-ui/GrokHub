@@ -1,1 +1,0 @@
-Print Lab remembers measurements by spool, printer and nozzle. Auto-Tune explains recalled settings, keeps model-specific pins and can suggest an undoable rotation to reduce supports. Print checks distinguish a calibration request from a completed test.
