@@ -44,6 +44,8 @@ impl Drop for ForceGuard {
 /// `todo_write` is offered so a local Code turn can run the checklist the
 /// lean prompt asks for. `multi_edit` makes several hunks in one file in one
 /// call, so a local model spends one round trip on them, not one each.
+/// `apply_patch` applies a multi-file patch atomically in unified-diff or
+/// Codex patch format.
 pub const CODING_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -56,6 +58,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "write",
     "search_replace",
     "multi_edit",
+    "apply_patch",
     "run_terminal_command",
     "todo_write",
     "board_cards",
@@ -345,14 +348,16 @@ mod tests {
                 "write",
                 "search_replace",
                 "multi_edit",
+                "apply_patch",
                 "run_terminal_command",
                 "todo_write",
                 "board_cards",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 14);
+        assert_eq!(CODING_TOOLS_LIVE, 15);
         assert!(CODING_TOOLS.contains(&"repo_map"));
         assert!(CODING_TOOLS.contains(&"code_explore"));
+        assert!(CODING_TOOLS.contains(&"apply_patch"));
     }
 
     fn brief_domain(intent: Intent, domain: &str) -> Brief {
@@ -742,6 +747,7 @@ mod tests {
                 "write",
                 "search_replace",
                 "multi_edit",
+                "apply_patch",
                 "run_terminal_command",
                 "board_cards",
                 "todo_write",
@@ -805,5 +811,157 @@ mod tests {
             names.contains(&"notion__notion-search") && names.contains(&"notion__notion-fetch"),
             "expected Notion MCP tools in local-only project-bound Chat schema list: {names:?}"
         );
+    }
+
+    #[test]
+    fn local_coding_tool_set_and_filter_include_apply_patch() {
+        use crate::gate::{Gate, PermMode};
+        use crate::tools::schemas_for_job;
+
+        let set = tool_set();
+        assert!(set.allows("apply_patch"));
+
+        let write_gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: false,
+            attended: true,
+            desktop: false,
+        };
+        let offered: Vec<String> = schemas_for_job(&write_gate, &set)
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            offered.iter().any(|n| n == "apply_patch"),
+            "apply_patch missing from local coding schemas: {offered:?}"
+        );
+
+        let sample = vec![
+            json!({"name": "read_file"}),
+            json!({"name": "apply_patch"}),
+            json!({"name": "web_search"}),
+            json!({"name": "notion__notion-search"}),
+        ];
+        for keep_mcp in [false, true] {
+            let mut filtered = sample.clone();
+            filter_tools_keeping_mcp(&mut filtered, keep_mcp);
+            let names: Vec<&str> = filtered.iter().filter_map(|t| t["name"].as_str()).collect();
+            assert!(
+                names.contains(&"apply_patch"),
+                "keep_mcp={keep_mcp}: {names:?}"
+            );
+            assert!(
+                !names.contains(&"web_search"),
+                "keep_mcp={keep_mcp}: {names:?}"
+            );
+        }
+
+        let readonly_gate = Gate {
+            mode: PermMode::Always,
+            readonly_session: true,
+            attended: true,
+            desktop: false,
+        };
+        let readonly_names: Vec<String> = schemas_for_job(&readonly_gate, &set)
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        for edit in ["write", "search_replace", "multi_edit", "apply_patch"] {
+            assert!(
+                !readonly_names.iter().any(|n| n == edit),
+                "{edit} offered in read-only gate: {readonly_names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_coding_session_apply_patch_is_atomic_across_files() {
+        let id = "code-apply-patch-atomic";
+        crate::code_guard::set(id, Some(std::sync::Arc::new(|_, _, _| None)));
+        let set = tool_set_for_session(id);
+        let ws = crate::harness::test_dir(id);
+        let a = ws.join("a.rs");
+        let b = ws.join("b.rs");
+        let c = ws.join("c.rs");
+        std::fs::write(&a, "fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            &b,
+            "fn b_header() {}\nfn b() -> i32 { 2 }\nfn b_footer() {}\n",
+        )
+        .unwrap();
+
+        let call = |args: Value| {
+            let ctx = crate::tools::ToolCtx {
+                workspace: &ws,
+                desktop: None,
+                stop: &|| false,
+                tasks: None,
+                owner: None,
+                session: Some(id),
+                live: None,
+            };
+            crate::tools::dispatch_for_job(&ctx, "apply_patch", &args.to_string(), Some(&set))
+        };
+
+        let ok_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "@@\n",
+            "-fn a() -> i32 { 1 }\n",
+            "+fn a() -> i32 { 10 }\n",
+            "*** Update File: b.rs\n",
+            "@@\n",
+            " fn b_header() {}\n",
+            "-fn b() -> i32 { 2 }\n",
+            "+fn b() -> i32 { 20 }\n",
+            " fn b_footer() {}\n",
+            "*** Add File: c.rs\n",
+            "+fn c() -> i32 { 30 }\n",
+            "*** End Patch\n",
+        );
+        let out = call(json!({"patch": ok_patch}));
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b_header() {}\nfn b() -> i32 { 20 }\nfn b_footer() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&c).unwrap(),
+            "fn c() -> i32 { 30 }\n"
+        );
+
+        let bad_patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "@@\n",
+            "-fn a() -> i32 { 10 }\n",
+            "+fn a() -> i32 { 100 }\n",
+            "*** Update File: b.rs\n",
+            "@@\n",
+            " fn b_header() {}\n",
+            "-fn b() -> i32 { 999 }\n",
+            "+fn b() -> i32 { 200 }\n",
+            " fn b_footer() {}\n",
+            "*** End Patch\n",
+        );
+        let fail = call(json!({"patch": bad_patch}));
+        assert!(fail.failed, "expected atomic failure: {}", fail.text);
+        assert!(fail.text.contains("b.rs"), "{}", fail.text);
+        assert!(fail.text.contains("fn b() -> i32 { 20 }"), "{}", fail.text);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b_header() {}\nfn b() -> i32 { 20 }\nfn b_footer() {}\n"
+        );
+
+        crate::code_guard::set(id, None);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

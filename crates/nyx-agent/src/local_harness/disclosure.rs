@@ -64,6 +64,8 @@ const GROUPS: &[(&[&str], &[&str])] = &[
         ],
         // The first eight are a coding ask's whole list on the smallest
         // tier ([`Tier::tool_budget`]): read, edit, run, find, map.
+        // `apply_patch` joins from `Tier::T1` up (budget >= 10), while `T0`
+        // keeps all eight and reaches it via `tool_search` / `load_tool_schema`.
         &[
             "read_file",
             "search_replace",
@@ -73,6 +75,7 @@ const GROUPS: &[(&[&str], &[&str])] = &[
             "grep",
             "repo_map",
             "code_explore",
+            "apply_patch",
             "todo_write",
             "skill",
         ],
@@ -210,7 +213,7 @@ pub(crate) fn relevance(tool: &str, ask: &str) -> u32 {
             continue;
         }
         if let Some(at) = tools.iter().position(|t| *t == tool) {
-            score += hits * 10 + (10 - at as u32).max(1);
+            score += hits * 10 + 10u32.saturating_sub(at as u32).max(1);
         }
     }
     if tool == crate::tools::registry::IMAGE_GENERATE && crate::brain::is_picture_ask(ask) {
@@ -239,8 +242,9 @@ const CODING: usize = 1;
 /// The rows of the groups a coding ask also draws on: files and commands.
 const BESIDE_CODING: [usize; 2] = [0, 2];
 /// How many of the coding group's tools a coding ask is shown before any
-/// other, whatever else its words score: the smallest tier's whole budget.
-const CODING_FIRST: usize = 8;
+/// other, whatever else its words score (capped at the tier's budget: 8 on
+/// T0, all 9 including `apply_patch` from T1 up).
+const CODING_FIRST: usize = 9;
 
 /// The ask is about code: it uses the coding group's words, and more of
 /// them than of any group that is not about files or commands. One loose
@@ -280,7 +284,7 @@ pub(crate) fn relevant(tools: &[Value], ask: &str, budget: usize) -> Vec<String>
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let first: &[&str] = if coding_ask(ask) {
-        &GROUPS[CODING].1[..CODING_FIRST]
+        &GROUPS[CODING].1[..CODING_FIRST.min(budget)]
     } else {
         &[]
     };
@@ -334,7 +338,7 @@ pub(crate) fn disclose(
         // Some of a coding ask's tools wait behind `load_tool_schema` in a
         // plain chat. A small model spends a round trip it may not make on
         // loading one, so they join the end of the list here.
-        let waiting: Vec<&str> = GROUPS[CODING].1[..CODING_FIRST]
+        let waiting: Vec<&str> = GROUPS[CODING].1[..CODING_FIRST.min(budget)]
             .iter()
             .copied()
             .filter(|n| !offered.iter().any(|t| name(t) == *n))
@@ -658,41 +662,123 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_chat_is_shown_no_edit_tool() {
-        let id = "disclose-coding-readonly";
-        let mut req = request(id, chat_tools(id, &gate(true)));
-        assert!(disclose(
-            &mut req,
-            "fix the bug in src/parser.rs",
-            Tier::T0,
-            &[],
-            true
-        ));
-        let shown = names(&req.tools);
-        for edit in ["search_replace", "multi_edit", "write"] {
-            assert!(!shown.contains(&edit), "{edit}: {shown:?}");
+    fn coding_asks_from_t1_up_disclose_apply_patch_and_t0_loads_it_on_demand() {
+        for (tier, tag) in [(Tier::T1, "t1"), (Tier::T2, "t2"), (Tier::T3, "t3")] {
+            for (n, ask) in [
+                "fix the bug in src/parser.rs",
+                "run the tests",
+                "refactor the config loader and update its tests",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("disclose-apply-patch-{tag}-{n}");
+                let tools = chat_tools(&id, &gate(false));
+                let before = names(&tools);
+                assert!(!before.contains(&"apply_patch"), "{tag}: {before:?}");
+
+                let mut req = request(&id, tools);
+                assert!(disclose(&mut req, ask, tier, &[], true));
+                let shown: Vec<String> =
+                    names(&req.tools).into_iter().map(str::to_string).collect();
+                assert!(
+                    shown.iter().any(|name| name == "apply_patch"),
+                    "{tag} {ask}: {shown:?}"
+                );
+                for core in CODING_EIGHT {
+                    assert!(
+                        shown.iter().any(|name| name == core),
+                        "{tag} {ask} missing {core}: {shown:?}"
+                    );
+                }
+
+                registry::bind_session(&id);
+                let next = crate::tools::schemas_for(&gate(false));
+                let mut again = request(&id, next);
+                assert!(disclose(&mut again, ask, tier, &[], false));
+                let shown_again: Vec<String> = names(&again.tools)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(shown_again, shown, "{tag} {ask}");
+            }
         }
-        for read in ["read_file", "grep", "repo_map", "code_explore"] {
-            assert!(shown.contains(&read), "{read}: {shown:?}");
+
+        let id = "disclose-apply-patch-t0";
+        let ask = "fix the bug in src/parser.rs";
+        let tools = chat_tools(id, &gate(false));
+        let mut req = request(id, tools);
+        assert!(disclose(&mut req, ask, Tier::T0, &[], true));
+        let shown: Vec<String> = names(&req.tools).into_iter().map(str::to_string).collect();
+        assert_eq!(&shown[2..10], CODING_EIGHT);
+        assert!(!shown.iter().any(|n| n == "apply_patch"), "{shown:?}");
+        let search_desc = req.tools[0]["description"].as_str().unwrap_or("");
+        assert!(search_desc.contains("apply_patch"), "{search_desc}");
+
+        registry::bind_session(id);
+        let found = registry::run_tool_search(&serde_json::json!({
+            "query": "apply_patch",
+            "limit": 20
+        }));
+        assert!(
+            found.text.lines().any(|l| l.starts_with("apply_patch — ")),
+            "{}",
+            found.text
+        );
+        let loaded = registry::run_load_tool_schema(&serde_json::json!({
+            "name": "apply_patch"
+        }));
+        assert!(!loaded.failed, "{}", loaded.text);
+        let next_tools = crate::tools::schemas_for(&gate(false));
+        let mut next = request(id, next_tools);
+        assert!(disclose(&mut next, ask, Tier::T0, &[], false));
+        let next_shown: Vec<String> = names(&next.tools).into_iter().map(str::to_string).collect();
+        assert_eq!(&next_shown[..shown.len()], shown.as_slice());
+        assert_eq!(next_shown.last().map(String::as_str), Some("apply_patch"));
+    }
+
+    #[test]
+    fn a_read_only_chat_is_shown_no_edit_tool() {
+        for (tier, tag) in [
+            (Tier::T0, "t0"),
+            (Tier::T1, "t1"),
+            (Tier::T2, "t2"),
+            (Tier::T3, "t3"),
+        ] {
+            let id = format!("disclose-coding-readonly-{tag}");
+            let mut req = request(&id, chat_tools(&id, &gate(true)));
+            assert!(disclose(
+                &mut req,
+                "fix the bug in src/parser.rs",
+                tier,
+                &[],
+                true
+            ));
+            let shown = names(&req.tools);
+            for edit in ["search_replace", "multi_edit", "write", "apply_patch"] {
+                assert!(!shown.contains(&edit), "{tag} {edit}: {shown:?}");
+            }
+            for read in ["read_file", "grep", "repo_map", "code_explore"] {
+                assert!(shown.contains(&read), "{tag} {read}: {shown:?}");
+            }
         }
     }
 
     #[test]
     fn an_ask_that_is_not_about_code_keeps_its_own_tools() {
-        for (id, ask, first) in [
-            ("disclose-weather", "update me on the weather", "web_search"),
-            (
-                "disclose-memory",
-                "what do you remember about me",
-                "recall_memory",
-            ),
-        ] {
-            let mut req = request(id, chat_tools(id, &gate(false)));
-            assert!(disclose(&mut req, ask, Tier::T0, &[], true));
-            let shown = names(&req.tools);
-            assert!(shown.contains(&first), "{ask}: {shown:?}");
-            for code in ["multi_edit", "repo_map", "code_explore"] {
-                assert!(!shown.contains(&code), "{ask}: {code}: {shown:?}");
+        for (tier, tag) in [(Tier::T0, "t0"), (Tier::T1, "t1")] {
+            for (name, ask, first) in [
+                ("weather", "update me on the weather", "web_search"),
+                ("memory", "what do you remember about me", "recall_memory"),
+            ] {
+                let id = format!("disclose-{name}-{tag}");
+                let mut req = request(&id, chat_tools(&id, &gate(false)));
+                assert!(disclose(&mut req, ask, tier, &[], true));
+                let shown = names(&req.tools);
+                assert!(shown.contains(&first), "{tag} {ask}: {shown:?}");
+                for code in ["multi_edit", "apply_patch", "repo_map", "code_explore"] {
+                    assert!(!shown.contains(&code), "{tag} {ask}: {code}: {shown:?}");
+                }
             }
         }
     }
