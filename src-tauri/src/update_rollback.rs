@@ -246,7 +246,7 @@ fn verify_mac_codesign(app: &Path) -> Result<(), String> {
             // Test stand-in files skip codesign.
             return Ok(());
         }
-        let status = std::process::Command::new("codesign")
+        let status = nyx_core::proc_util::command("codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(app)
             .status()
@@ -463,7 +463,7 @@ pub fn prepare_mac(config_dir: &Path, app: &Path, from: &str, to: &str) -> Resul
 fn copy_mac_app(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("ditto")
+        let status = nyx_core::proc_util::command("ditto")
             .arg(src)
             .arg(dst)
             .status()
@@ -620,11 +620,9 @@ fn restore(config_dir: &Path, p: &Pending, automatic: bool) -> LaunchAction {
 fn start_windows_installer(installer: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new(installer)
+        // proc_util::command already hides the Windows console.
+        nyx_core::proc_util::command(installer)
             .args(WINDOWS_NSIS_ROLLBACK_ARGS)
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("couldn't start the previous installer: {e}"))?;
         Ok(())

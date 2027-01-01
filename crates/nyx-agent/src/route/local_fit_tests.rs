@@ -946,8 +946,12 @@ fn the_web_tools_and_the_code_tools_each_follow_their_own_switch() {
     let mut chat: Vec<&str> = FILE_AND_SHELL.to_vec();
     chat.extend(["web_search", "tool_search", "load_tool_schema"]);
     assert_eq!(kept_on_8k(false, false), chat);
-    // Online coding: both.
-    let mut coding: Vec<&str> = FILE_AND_SHELL.to_vec();
+    // Online coding: both. SPARE_TOOLS drops get_command_or_subagent_output
+    // first when the coding + web set no longer fits an 8k window.
+    let mut coding: Vec<&str> = FILE_AND_SHELL
+        .into_iter()
+        .filter(|n| *n != "get_command_or_subagent_output")
+        .collect();
     coding.extend([
         "web_search",
         "todo_write",

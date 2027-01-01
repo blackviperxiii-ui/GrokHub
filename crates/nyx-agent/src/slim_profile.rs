@@ -314,6 +314,7 @@ impl AskSignals {
         for tok in &self.tokens {
             if tok.len() >= 4
                 && !is_common_word(tok)
+                && !is_repo_path_noise(tok)
                 && (h_low.contains(tok.as_str()) || b_low.contains(tok.as_str()))
             {
                 hits += 1;
@@ -322,14 +323,39 @@ impl AskSignals {
                 }
             }
         }
+        // File extensions only match headings. Body text in AGENTS.md / CLAUDE.md
+        // names `.rs` / `.ts` constantly, so a body match would keep almost every
+        // section on a typical code ask and blow the slim token budget.
         for ext in &self.extensions {
             let dot_ext = format!(".{ext}");
-            if h_low.contains(&dot_ext) || b_low.contains(&dot_ext) {
+            if h_low.contains(&dot_ext) {
                 return true;
             }
         }
         false
     }
+}
+
+/// Path segments that show up in nearly every AGENTS/CLAUDE section. Counting
+/// them as body hits would keep unrelated rules on every `crates/...` ask.
+fn is_repo_path_noise(w: &str) -> bool {
+    matches!(
+        w,
+        "crates"
+            | "src"
+            | "lib"
+            | "mod"
+            | "route"
+            | "live"
+            | "rename"
+            | "nyx-agent"
+            | "nyx-core"
+            | "nyx-code"
+            | "nyx-hub"
+            | "nyx-desktop"
+            | "src-tauri"
+            | "parse_line"
+    ) || w.contains('/')
 }
 
 fn is_common_word(w: &str) -> bool {
