@@ -3015,7 +3015,7 @@ button.md-copy {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .settings .custom-chips-row {
@@ -3049,7 +3049,7 @@ button.md-copy {
 
 .settings .settings-subhead {
   margin: 8px 0 0;
-  font-size: var(--font-ui);
+  font-size: var(--font-body);
   font-weight: 600;
 }
 
@@ -3889,7 +3889,7 @@ button.danger:not(:disabled)::before {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 4px 6px;
+  gap: 4px 8px;
   min-width: 0;
 }
 
@@ -4051,7 +4051,7 @@ button.danger:not(:disabled)::before {
 .github-readiness {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
@@ -4098,7 +4098,7 @@ button.danger:not(:disabled)::before {
 .github-readiness-dl {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px 16px;
+  gap: 8px 16px;
   margin: 8px 0 0;
 }
 
@@ -4465,7 +4465,7 @@ button.danger:not(:disabled)::before {
   overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
@@ -4717,7 +4717,7 @@ textarea.code {
 .labs dl.diag-chip-metrics {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 10px 16px;
+  gap: 12px 16px;
   margin: 0;
 }
 
@@ -4730,7 +4730,7 @@ textarea.code {
 
 .labs dl.diag-chip-metrics dt {
   color: var(--muted);
-  font-size: var(--font-small, 0.875rem);
+  font-size: var(--font-body);
   overflow-wrap: anywhere;
 }
 
@@ -4743,7 +4743,7 @@ textarea.code {
 @media (min-width: 1400px) {
   .labs dl.diag-chip-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px 24px;
+    gap: 12px 24px;
   }
 }
 
@@ -6528,7 +6528,7 @@ a.feed-title:focus-visible {
   border: 1px solid var(--border);
   background: transparent;
   color: var(--muted);
-  font-size: var(--font-small, 0.8125rem);
+  font-size: var(--font-caption);
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -13900,10 +13900,10 @@ fieldset.channel label {
 
 .todo-plan-summary {
   display: grid;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
 .todo-plan-summary-head {

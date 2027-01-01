@@ -66,7 +66,7 @@ describe("ScreenshotOffer", () => {
   it("shows Explain this? and Not now for a fresh screenshot", async () => {
     chip();
     const explain = await screen.findByRole("button", { name: "Explain this?" });
-    expect(explain).toHaveAttribute("title", "Screenshot 1.png");
+    expect(explain).toHaveAttribute("title", "Screenshot 1.png  (Shift+Click to edit)");
     expect(screen.getByRole("button", { name: "Not now" })).toBeEnabled();
     expect(screen.getByRole("group", { name: "New screenshot" })).toBeInTheDocument();
   });

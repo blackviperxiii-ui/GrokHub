@@ -59,7 +59,7 @@
   overflow-wrap: anywhere;
   word-break: normal;
   color: var(--text);
-  font-size: var(--font-small, 0.875rem);
+  font-size: var(--font-body);
   line-height: 1.35;
 }
 
@@ -82,8 +82,8 @@
     gap: var(--space-8) var(--space-12);
     padding-bottom: var(--space-4);
     border-bottom: 1px solid var(--border);
-    color: var(--muted, var(--text-muted, #8b98a5));
-    font-size: var(--font-small, 0.875rem);
+    color: var(--muted);
+    font-size: var(--font-body);
     font-weight: 600;
   }
 
