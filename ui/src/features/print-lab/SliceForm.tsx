@@ -16,6 +16,7 @@ import {
   applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
 } from "./slotMapping";
+import { clampOverridesForPurpose, purposeConstraintNotes } from "./composeSlicePrefs";
 import { isPip } from "./pipDetect";
 import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
@@ -97,11 +98,11 @@ function changedValue(settings: SettingState[], key: string): SettingValue | nul
   return found && found.source !== "preset" ? found.value : null;
 }
 
-/** What the AI should aim for, from the preset or the purpose picked. */
+/** What the AI should aim for. Purpose safety goals win over priority chips. */
 export function goalOf(preset: PresetId | null, purpose: Purpose): TuneGoal {
-  if (preset === "speed") return "speed";
-  if (preset === "strong" || purpose === "functional") return "strength";
   if (purpose === "articulated") return "articulated";
+  if (purpose === "functional" || preset === "strong") return "strength";
+  if (preset === "speed") return "speed";
   if (preset === "quality" || purpose === "decorative") return "quality";
   return "balanced";
 }
@@ -587,15 +588,32 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
 
   function pick(id: PresetId) {
     const next = applyPreset(id, options.processes, options.process ?? "", { pip: detectedPip });
+    // Priority chip and Purpose stay independent: chip never rewrites Purpose.
+    const overrides = clampOverridesForPurpose(next.overrides, purpose);
     setPreset(id);
     setProcess(next.process);
-    setPurpose(next.purpose);
-    setSupports(detectedPip ? false : null);
+    // Null follows Purpose / PIP defaults so Articulated and print-in-place stay off.
+    setSupports(null);
     setBrim(null);
-    setPresetSettings(next.overrides);
-    setDraft(draftOf(next.overrides));
+    setPresetSettings(overrides);
+    setDraft(draftOf(overrides));
     setCalibration(null);
     live.revert(null, "preset");
+  }
+
+  function changePurpose(next: Purpose) {
+    // Purpose never clears the pressed priority chip; it only raises floors on
+    // whatever overrides are already in the form.
+    setPurpose(next);
+    const { overrides: fromDraft } = readOverrides(draft, nozzle);
+    const current: SliceOverrides = {
+      ...presetSettings,
+      ...fromDraft,
+      ...(draft.supportStyle ? { supportStyle: draft.supportStyle } : {}),
+    };
+    const overrides = clampOverridesForPurpose(current, next);
+    setPresetSettings(overrides);
+    setDraft(draftOf(overrides));
   }
 
   const profile = (
@@ -738,14 +756,16 @@ function Presets({ options, slicing, machine, printer, source, waste, board, blo
           ))}
         </div>
         <p className="slice-note">{PRESETS.find((p) => p.id === preset)?.hint ?? "Pick one, or keep the balanced default."}</p>
+        {purposeConstraintNotes(preset, purpose, detectedPip).map((note) => (
+          <p key={note} className="slice-note" role="status">{note}</p>
+        ))}
       </div>
       <div className="simple-field">
         <label className="slice-field">
           <span>Purpose</span>
           <select value={purpose} aria-describedby={`${hintId}-purpose`} onChange={(event) => {
             const next = PURPOSES.find((p) => p.id === event.target.value);
-            if (next) setPurpose(next.id);
-            setPreset(null);
+            if (next) changePurpose(next.id);
           }}>
             {PURPOSES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
           </select>

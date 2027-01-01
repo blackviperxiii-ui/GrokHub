@@ -222,6 +222,30 @@ describe("SlicerTab", () => {
     }));
   });
 
+  it("composes Speed with Articulated instead of overriding either", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", STANDARD, "0.24mm Draft"],
+      filaments: [{ name: ABS, material: "ABS", brim: true }, { name: HYPER, material: "PLA", brim: false }],
+      process: STANDARD, filament: HYPER,
+    });
+    render(<SlicerTab />);
+    const button = await sliceButton();
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Articulated");
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    expect(screen.getByLabelText("Purpose")).toHaveValue("articulated");
+    expect(screen.getByRole("button", { name: "Speed" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+    expect(screen.getByText("Supports stay off for Articulated")).toBeVisible();
+    await user.click(button);
+    expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({
+      purpose: "articulated",
+      supports: false,
+      process: "0.24mm Draft",
+      overrides: expect.objectContaining({ walls: 2, infill: 30 }),
+    }));
+  });
+
   it("explains a nozzle without filaments and offers to download the chosen slicer", async () => {
     const user = userEvent.setup();
     const catalog = await sliceApi.slicerCatalog();

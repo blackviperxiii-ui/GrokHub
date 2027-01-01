@@ -71,6 +71,74 @@ describe("SliceForm", () => {
     expect(goalOf(null, "decorative")).toBe("quality");
     expect(goalOf(null, "standard")).toBe("balanced");
   });
+
+  it("lets Purpose safety win over a Speed chip in goalOf", () => {
+    expect(goalOf("speed", "articulated")).toBe("articulated");
+    expect(goalOf("speed", "functional")).toBe("strength");
+    expect(goalOf("speed", "standard")).toBe("speed");
+  });
+});
+
+describe("priority chips and Purpose compose", () => {
+  it("keeps Articulated after Speed and leaves supports off with a note", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", "0.20mm Standard", "0.24mm Draft"],
+      filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+      process: "0.20mm Standard",
+      filament: "Hyper PLA @K2 Plus-all",
+    });
+    const onSlice = vi.fn();
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={onSlice} />);
+    await screen.findByRole("button", { name: "Slice" });
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Articulated");
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    expect(screen.getByLabelText("Purpose")).toHaveValue("articulated");
+    expect(screen.getByRole("button", { name: "Speed" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+    expect(screen.getByText("Supports stay off for Articulated")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Slice" }));
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({
+      purpose: "articulated",
+      supports: false,
+      overrides: expect.objectContaining({ walls: 2, infill: 30 }),
+    }), expect.any(String));
+  });
+
+  it("keeps the Speed chip pressed when Purpose changes", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", "0.20mm Standard", "0.24mm Draft"],
+      filaments: [{ name: "Hyper PLA @K2 Plus-all", material: "PLA", brim: false }],
+      process: "0.20mm Standard",
+      filament: "Hyper PLA @K2 Plus-all",
+    });
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    await screen.findByRole("button", { name: "Slice" });
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    expect(screen.getByRole("button", { name: "Speed" })).toHaveAttribute("aria-pressed", "true");
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Articulated");
+    expect(screen.getByRole("button", { name: "Speed" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Purpose")).toHaveValue("articulated");
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+  });
+
+  it("keeps supports off when Support follows Articulated", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    await screen.findByRole("button", { name: "Slice" });
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Articulated");
+    await user.click(screen.getByRole("button", { name: "Support" }));
+    expect(screen.getByLabelText("Purpose")).toHaveValue("articulated");
+    expect(screen.getByRole("button", { name: "Support" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+    expect(screen.getByText("Supports stay off for Articulated")).toBeVisible();
+  });
 });
 
 describe("print-in-place supports default", () => {
