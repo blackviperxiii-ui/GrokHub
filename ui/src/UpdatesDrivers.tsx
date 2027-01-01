@@ -37,7 +37,8 @@ function ownAppLabel(phase: ShellUpdatePhase, offerLabel: string, busy: boolean)
     case "downloading":
       return "Downloading…";
     case "ready":
-      return busy ? "Restarting…" : RESTART;
+      if (busy) return "Restarting…";
+      return phase.note ? "Install now" : RESTART;
     case "failed":
       return busy ? "Downloading…" : "Retry download";
     default: {
@@ -195,6 +196,9 @@ export function UpdatesDrivers() {
                 {g.offer && (
                   <div className="updates-foot">
                     {g.offer.held && <span className="card-status">{g.offer.held}</span>}
+                    {own && phase.kind === "ready" && phase.note && (
+                      <span className="card-status">{phase.note}</span>
+                    )}
                     {own && phase.kind === "failed" && <span className="card-status">{phase.note}</span>}
                     <div className="card-buttons">
                       <button

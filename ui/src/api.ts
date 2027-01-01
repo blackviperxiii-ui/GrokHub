@@ -5526,7 +5526,7 @@ export const UPDATE_PROGRESS_EVENT = "update://progress";
 export type ShellUpdatePhase =
   | { kind: "idle" }
   | { kind: "downloading"; version: string; pct: number | null }
-  | { kind: "ready"; version: string }
+  | { kind: "ready"; version: string; note?: string | null }
   | { kind: "failed"; version?: string | null; note: string };
 
 export function getUpdateStatus(): Promise<UpdateView> {

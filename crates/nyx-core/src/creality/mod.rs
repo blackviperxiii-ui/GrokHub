@@ -66,7 +66,7 @@ pub use preflight::{
 pub use preflight::{
     HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,
 };
-pub use router::{probe, Bucket, Fingerprint, ProbeError};
+pub use router::{is_k2_plus, probe, Bucket, Fingerprint, ProbeError};
 pub use stock::format_error;
 pub use telemetry::{
     snapshot, BoxStatus, ControlCapabilities, ExcludeObject, Fans, JobState, Limits, Snapshot,

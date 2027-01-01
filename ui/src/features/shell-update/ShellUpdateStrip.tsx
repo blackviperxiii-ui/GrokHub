@@ -1,5 +1,6 @@
 import {
   DOWNLOADING,
+  INSTALL_NOW,
   progressCaption,
   RESTART,
   RETRY,
@@ -39,13 +40,16 @@ export function ShellUpdateStrip({
   }
 
   if (phase.kind === "ready") {
+    const deferred = Boolean(phase.note);
     return (
       <section className="helper-strip" aria-label="App update" role="status">
         <ul>
           <li className="helper-strip-row">
-            <span className="helper-strip-title">{phase.version} is ready</span>
+            <span className="helper-strip-title">
+              {deferred ? phase.note : `${phase.version} is ready`}
+            </span>
             <button type="button" onClick={onRestart} disabled={restarting}>
-              {restarting ? "Restarting…" : RESTART}
+              {restarting ? "Restarting…" : deferred ? INSTALL_NOW : RESTART}
             </button>
           </li>
         </ul>

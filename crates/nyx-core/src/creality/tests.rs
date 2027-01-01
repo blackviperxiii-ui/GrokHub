@@ -170,6 +170,12 @@ fn a_k2_plus_is_moonraker_with_the_creality_socket_beside_it() {
     assert!(print.creality_ws);
     assert_eq!(print.mac.as_deref(), Some("aa:bb:cc:00:11:22"));
     assert_eq!(print.model.as_deref(), Some("F008"));
+    // Realistic K2 Plus /info board code, not the user-set hostname.
+    assert!(
+        is_k2_plus(print.model.as_deref(), "ViperK2Plus"),
+        "F008 from GET /info must mark K2 Plus"
+    );
+    assert!(is_k2_plus(print.model.as_deref(), "shop"));
 }
 
 #[test]

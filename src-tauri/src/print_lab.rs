@@ -205,10 +205,7 @@ fn link_label(link: &Link) -> String {
     }
 }
 
-fn is_k2_plus(model: Option<&str>, name: &str) -> bool {
-    let hay = format!("{} {}", model.unwrap_or(""), name).to_ascii_lowercase();
-    hay.contains("k2 plus") || hay.contains("k2plus")
-}
+pub(crate) use nyx_core::creality::is_k2_plus;
 
 pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
     let fleet = Fleet::load(config_dir)?;
@@ -1253,9 +1250,67 @@ mod tests {
 
     #[test]
     fn k2_plus_calibration_defaults_on() {
+        use nyx_core::creality::{Bucket, Fingerprint, JobState, Telemetry};
         assert!(is_k2_plus(Some("K2 Plus"), "shop"));
         assert!(is_k2_plus(None, "K2 Plus"));
         assert!(!is_k2_plus(Some("K1 Max"), "corner"));
+        // GET /info reports board code F008 for a real K2 Plus.
+        assert!(is_k2_plus(Some("F008"), "shop"));
+        assert!(is_k2_plus(None, "F008"));
+        assert!(telemetry_from_snapshot(
+            "F008",
+            Snapshot {
+                fingerprint: Fingerprint {
+                    bucket: Bucket::Moonraker,
+                    creality_ws: true,
+                    mac: Some("aa:bb:cc:00:11:22".into()),
+                    model: Some("F008".into()),
+                },
+                telemetry: Telemetry {
+                    state: JobState::Idle,
+                    file: None,
+                    progress_pct: None,
+                    eta_secs: None,
+                    layer: None,
+                    layers: None,
+                    nozzle: None,
+                    bed: None,
+                    chamber: None,
+                    limits: Default::default(),
+                    light: None,
+                    fans: Default::default(),
+                    speed_pct: None,
+                    flow_pct: None,
+                    capabilities: Default::default(),
+                    message: None,
+                    thumbnail: None,
+                    nozzle_material_status: None,
+                    exclude_object: None,
+                    box_status: None,
+                },
+                cfs: None,
+            },
+        )
+        .k2_plus);
+    }
+
+    #[test]
+    fn fleet_marks_saved_f008_board_code_as_k2_plus() {
+        let dir = temp_dir("fleet-f008");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "F008".into(),
+            link: Link::Lan {
+                ip: "192.168.1.178".parse().unwrap(),
+                ports: Ports::default(),
+            },
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+        let view = fleet_view(&dir).unwrap();
+        assert_eq!(view.printers[0].name, "F008");
+        assert!(view.printers[0].k2_plus);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A 400 x 40 x 40 mm bar, longer than the K2 Plus.
