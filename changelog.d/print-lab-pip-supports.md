@@ -1,0 +1,1 @@
+- Print Lab: detect print-in-place / fidget models and force supports off (with wider gaps if the person turns them back on) so first-layer supports no longer fuse moving parts.

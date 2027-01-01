@@ -72,3 +72,24 @@ describe("SliceForm", () => {
     expect(goalOf(null, "standard")).toBe("balanced");
   });
 });
+
+describe("print-in-place supports default", () => {
+  it("leaves supports on for a normal model name", async () => {
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    render(<SliceForm candidates={["bracket.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    const supports = await screen.findByLabelText("Easy-removal supports");
+    expect(supports).toBeChecked();
+    expect(screen.getByText("Holds up parts that would print in the air.")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("defaults supports off for a fidget file name without a modal", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "starfish fidget.3mf", format: "3mf" }]);
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
+    render(<SliceForm candidates={["starfish fidget.3mf"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    const supports = await screen.findByLabelText("Easy-removal supports");
+    expect(supports).not.toBeChecked();
+    expect(screen.getByText("Off: moving parts")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});

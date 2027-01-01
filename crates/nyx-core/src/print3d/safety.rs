@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::model_analysis::ModelAnalysis;
+use super::pip_detect;
 use super::profiles::{Capabilities, ResolvedProfiles, SettingKey, SettingValue};
 use crate::print_ledger::PastPrints;
 
@@ -47,6 +48,10 @@ pub enum Rule {
     ColorBleed,
     /// First-layer gaps between moving parts that may fuse.
     Layer1Gaps,
+    /// Supports were cleared so they would not fuse print-in-place parts.
+    PipSupports,
+    /// First-layer gaps on a print-in-place model that are too tight to stay open.
+    PipTightGap,
     /// A brim the person kept on an articulated model.
     ArticulatedBrim,
     /// A body that sits above the bed with nothing under it.
@@ -698,18 +703,32 @@ impl Job<'_> {
         }
         let on = |key| self.profiles.setting(key).is_some_and(|v| v.is_on());
         let supported = on(SettingKey::Supports);
+        let preset_supported = self
+            .preset
+            .setting(SettingKey::Supports)
+            .is_some_and(|v| v.is_on())
+            || self.preset.raw_process_str("enable_support") == Some("1");
+        let pip = pip_detect::geometry_suggests_pip(a);
         let area = a.overhangs.unsupported_area_mm2;
         let flat = a.flat_undersides.area_mm2 > SUPPORT_AREA_MM2;
         let dense = [
             (SettingKey::SupportInterfaceLayers, Some(3.0.into())),
             (SettingKey::SupportInterfaceSpacing, Some(0.2.into())),
         ];
+        if pip && !supported && preset_supported {
+            warn(
+                Rule::PipSupports,
+                &[SettingKey::Supports],
+                "Supports turned off: they would fuse the moving parts.".into(),
+                None,
+            );
+        }
         if area > SUPPORT_AREA_MM2 && !supported {
             let message = format!(
                 "{area:.0} mm² of the model hangs in the air at up to {:.0}°, with nothing under it.",
                 a.overhangs.steepest_deg
             );
-            if a.joints.print_in_place {
+            if a.joints.print_in_place || pip {
                 warn(
                     Rule::PrintInPlaceSupports,
                     &[SettingKey::Supports],
@@ -735,7 +754,7 @@ impl Job<'_> {
         let layers = self
             .number(SettingKey::SupportInterfaceLayers, 0)
             .unwrap_or(0.0);
-        if supported && flat && layers < 3.0 {
+        if supported && flat && layers < 3.0 && !pip {
             warn(
                 Rule::SupportInterface,
                 &[SettingKey::SupportInterfaceLayers],
@@ -756,10 +775,20 @@ impl Job<'_> {
             );
         let brim_not_none =
             explicit_brim || matches!(brim_choice, Some("auto")) || raw_brim == Some("auto_brim");
-        if a.joints.articulated {
+        if a.joints.articulated || pip {
+            let line = self.profiles.first_layer_line_width();
             if let Some(gap) = a.joints.smallest_layer1_gap_mm {
+                if gap < 0.30 || gap < line {
+                    warn(
+                        Rule::PipTightGap,
+                        &[SettingKey::ElephantFoot],
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. That is tighter than a safe open gap (0.30 mm or the {line} mm first-layer line width), so the moving parts may fuse."
+                        ),
+                        None,
+                    );
+                }
                 let nozzle = self.profiles.nozzle();
-                let line = self.profiles.first_layer_line_width();
                 if gap < super::model_analysis::layer1_expand_fuse_mm(line, nozzle) {
                     let foot = self
                         .profiles

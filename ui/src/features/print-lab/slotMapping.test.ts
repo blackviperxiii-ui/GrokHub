@@ -49,9 +49,11 @@ describe("slot mapping", () => {
 describe("presets and overrides", () => {
   it("picks a process and settings for each preset", () => {
     expect(applyPreset("quality", PROCESSES, STANDARD)).toMatchObject({ process: "0.12mm Detail @K2", purpose: "decorative" });
-    expect(applyPreset("speed", PROCESSES, STANDARD)).toMatchObject({ process: "0.24mm Draft @K2", overrides: { walls: 2, infill: 10 } });
+    expect(applyPreset("speed", PROCESSES, STANDARD)).toMatchObject({ process: "0.24mm Draft @K2", supports: true, overrides: { walls: 2, infill: 10 } });
+    expect(applyPreset("speed", PROCESSES, STANDARD, { pip: true })).toMatchObject({ process: "0.24mm Draft @K2", supports: false, overrides: { walls: 2, infill: 10 } });
     expect(applyPreset("strong", PROCESSES, STANDARD)).toMatchObject({ process: "0.20mm Strength @K2", purpose: "functional" });
     expect(applyPreset("support", PROCESSES, STANDARD)).toMatchObject({ process: STANDARD, supports: true, overrides: { supportStyle: "tree" } });
+    expect(applyPreset("support", PROCESSES, STANDARD, { pip: true })).toMatchObject({ supports: false });
     expect(applyPreset("calibration", PROCESSES, STANDARD)).toMatchObject({ process: STANDARD, calibration: true, overrides: {} });
     expect(applyPreset("speed", ["Custom"], "Custom").process).toBe("Custom");
   });

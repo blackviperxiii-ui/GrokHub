@@ -20,6 +20,7 @@ use super::ai_review::{
 use super::engines::{self, EngineId};
 use super::learned;
 use super::model_analysis::{analyze_with, layer1_clearance_mm, AnalysisSource, ModelAnalysis};
+use super::pip_detect;
 use super::plate::PlateMatrix;
 use super::profiles::{
     engine_keys, Capabilities, EngineTarget, Overrides, ProfileRegistry, Purpose, ResolvedProfiles,
@@ -422,12 +423,7 @@ impl Session {
         }
         let mut profiles = base.clone();
         apply_for_target(&mut profiles, self.target(), &Overrides(chosen))?;
-        if self.analysis().is_some_and(|a| a.joints.articulated) {
-            profiles.keep_moving_gaps_open(
-                self.user.contains_key(&SettingKey::BrimType)
-                    || self.pinned.contains_key(&SettingKey::BrimType),
-            );
-        }
+        self.apply_moving_parts_profile(&mut profiles);
         Ok(profiles)
     }
 
@@ -460,13 +456,38 @@ impl Session {
         }
         let mut profiles = base.clone();
         apply_for_target(&mut profiles, self.target(), &Overrides(chosen))?;
-        if self.analysis().is_some_and(|a| a.joints.articulated) {
+        self.apply_moving_parts_profile(&mut profiles);
+        Ok(profiles)
+    }
+
+    /// PIP profile when names or geometry say so; otherwise keep articulated gaps open.
+    fn apply_moving_parts_profile(&self, profiles: &mut ResolvedProfiles) {
+        let names = self.pip_names();
+        let analysis = self.analysis();
+        if pip_detect::is_pip(names.iter().map(String::as_str), analysis) {
+            let supports_forced = self
+                .user
+                .get(&SettingKey::Supports)
+                .or_else(|| self.pinned.get(&SettingKey::Supports))
+                .is_some_and(|v| v.is_on());
+            let brim_forced = self.user.contains_key(&SettingKey::BrimType)
+                || self.pinned.contains_key(&SettingKey::BrimType);
+            profiles.apply_pip_profile(supports_forced, brim_forced, self.target());
+        } else if analysis.is_some_and(|a| a.joints.articulated) {
             profiles.keep_moving_gaps_open(
                 self.user.contains_key(&SettingKey::BrimType)
                     || self.pinned.contains_key(&SettingKey::BrimType),
             );
         }
-        Ok(profiles)
+    }
+
+    fn pip_names(&self) -> Vec<String> {
+        let s = &self.selection;
+        if s.plate.is_empty() {
+            s.model.iter().cloned().collect()
+        } else {
+            s.plate.iter().map(|p| p.model.clone()).collect()
+        }
     }
 
     /// Active engine and version target (defaults to pinned Creality Print).
@@ -1719,6 +1740,39 @@ pub fn cached_analysis(
         .and_then(|all| all.get(config_dir))
         .filter(|s| s.selection.machine == machine && models(&s.selection) == req_models)
         .and_then(|s| s.analysis().cloned())
+}
+
+/// Prefer the live session's cached analysis; otherwise measure the plate now.
+pub fn analysis_or_compute(
+    config_dir: &Path,
+    machine: &str,
+    model: &str,
+    plate: &[PlacedModel],
+    find: &dyn Fn(&str) -> Result<PathBuf, String>,
+    bed: Option<[f64; 3]>,
+    clearance: f64,
+) -> Option<ModelAnalysis> {
+    if let Some(cached) = cached_analysis(config_dir, machine, model, plate) {
+        return Some(cached);
+    }
+    let mut sources = Vec::new();
+    if plate.is_empty() {
+        sources.push(AnalysisSource {
+            path: find(model).ok()?,
+            transform: None,
+        });
+    } else {
+        for placed in plate {
+            sources.push(AnalysisSource {
+                path: find(&placed.model).ok()?,
+                transform: Some(placed.matrix),
+            });
+        }
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    analyze_with(&sources, bed, clearance, None).ok()
 }
 
 type Observer = Box<dyn Fn(&SlicerSessionState) + Send + Sync>;

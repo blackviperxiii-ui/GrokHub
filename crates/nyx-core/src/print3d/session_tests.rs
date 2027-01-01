@@ -919,6 +919,25 @@ fn a_filament_default_brim_stays_off_articulated_parts() {
     );
 }
 
+#[test]
+fn speed_preset_with_supports_turns_off_for_multi_island_pip() {
+    let mut s = Session::new(&registry(), K2);
+    let mut next = s.selection().clone();
+    next.process = "0.24mm Draft @Creality K2 Plus 0.4 nozzle".into();
+    next.supports = true;
+    s.select(&registry(), next).unwrap();
+    // Multi-island geometry alone (no keyword) must trip PIP detection.
+    let mut islands = nested_star(0.75);
+    islands.joints.articulated = false;
+    islands.joints.print_in_place = false;
+    islands.joints.bed_islands = 4;
+    islands.bodies = 4;
+    s.see_shape(islands);
+    let ready = s.ready(&registry()).unwrap();
+    assert_eq!(ready.raw_process_str("enable_support"), Some("0"));
+    assert_eq!(ready.setting(SettingKey::Supports), Some(false.into()));
+}
+
 fn two_boxes(dir: &Path, gap: f64) -> PathBuf {
     let boxes = [
         slab_tris([10.0, 10.0, 8.0], [0.0; 3]),

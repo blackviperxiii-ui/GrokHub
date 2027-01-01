@@ -188,6 +188,28 @@ describe("the setup shared with Print Lab Chat", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("shows the print-in-place supports warning inline, with no dialog", async () => {
+    await open();
+    const warning: sessionApi.SafetyFinding = {
+      rule: "pipSupports", severity: "warn", settings: ["supports"],
+      message: "Supports turned off: they would fuse the moving parts.",
+    };
+    act(() => announce(next({
+      analysis: {
+        sizeMm: [40, 40, 10], fitsBed: true, bodies: 8, floatingBodies: 0,
+        overhangs: { steepestDeg: 0, unsupportedAreaMm2: 0 },
+        stance: { heightToBase: 1 }, thin: { thinnestWallMm: null },
+        joints: { printInPlace: true, articulated: true, bedIslands: 8, smallestLayer1GapMm: 0.75 },
+      },
+      settings: [setting("supports", "Supports", false, { source: "ai", why: "Moving parts." })],
+      warnings: [warning],
+    })));
+    expect(screen.getByText("Supports turned off: they would fuse the moving parts.")).toBeVisible();
+    expect(screen.getByLabelText("Easy-removal supports")).not.toBeChecked();
+    expect(screen.getByText("Off: moving parts")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("routes TPU to the side spool and tells what a picked slot holds", async () => {
     const user = userEvent.setup();
     const { slice, onSlice } = await open();
