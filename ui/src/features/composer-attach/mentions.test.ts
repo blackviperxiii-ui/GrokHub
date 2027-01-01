@@ -47,4 +47,18 @@ describe("composer @-mention helpers", () => {
       caret: 26,
     });
   });
+
+  it("shows why autocomplete must recompute the replace range from the live caret", () => {
+    // Stale end (one character short) leaves the leftover letter after the
+    // inserted mention — the flaky ChatToCode failure mode.
+    const draft = "@file:src/App.tsx nd @file:src/Cha";
+    expect(
+      insertFileMention(draft, draft.length, "src/Chat.tsx", { start: 21, end: 33 }).text,
+    ).toBe("@file:src/App.tsx nd @file:src/Chat.tsx a");
+    const live = activeFileMention(draft, draft.length);
+    expect(live).toEqual({ start: 21, end: 34, query: "src/Cha" });
+    expect(insertFileMention(draft, draft.length, "src/Chat.tsx", live!).text).toBe(
+      "@file:src/App.tsx nd @file:src/Chat.tsx ",
+    );
+  });
 });

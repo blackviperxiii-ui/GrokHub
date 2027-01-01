@@ -2095,6 +2095,10 @@ function ChatInner({
   const slashPick = Math.min(slashAt, slashRows.length - 1);
   const showMentionHint = !remote && !embedded && !hasProject && hasUnattachedMention(draft);
   const [draftCaret, setDraftCaret] = useState(0);
+  // Layout-synced caret after an @file insert. requestAnimationFrame ran after
+  // paint and could race the next keystroke, rotating the first typed character
+  // to the end of the draft (see ChatToCode @file autocomplete test).
+  const [mentionCaret, setMentionCaret] = useState<{ gen: number; at: number }>({ gen: 0, at: 0 });
   const [mentionShut, setMentionShut] = useState<string | null>(null);
   const [mentionAt, setMentionAt] = useState(0);
   const [mentionHits, setMentionHits] = useState<{ chat: string; query: string; files: string[] }>({
@@ -2129,19 +2133,29 @@ function ChatInner({
   const mentionOpen = Boolean(fileMention && mentionFiles.length > 0);
   const mentionPick = mentionOpen ? Math.min(mentionAt, mentionFiles.length - 1) : 0;
   function insertPickedFile(relPath: string, replaceRange?: { start: number; end: number }) {
-    const caret = composerRef.current?.selectionStart ?? draft.length;
-    const next = insertFileMention(draft, caret, relPath, replaceRange);
+    const el = composerRef.current;
+    // Read the live textarea. React's draft/draftCaret can lag one keystroke behind
+    // the DOM when an autocomplete pick races a typed character; replacing from a
+    // stale fileMention range leaves that character after the inserted token
+    // (e.g. "...Chat.tsx a" instead of "...Chat.tsx ").
+    const value = el?.value ?? draft;
+    const caret = el?.selectionStart ?? value.length;
+    const live = activeFileMention(value, caret);
+    const range = live ? { start: live.start, end: live.end } : replaceRange;
+    const next = insertFileMention(value, caret, relPath, range);
     setDraft(next.text);
     setDraftCaret(next.caret);
     setMentionShut(null);
     setMentionAt(0);
-    window.requestAnimationFrame(() => {
-      const el = composerRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(next.caret, next.caret);
-    });
+    setMentionCaret((prev) => ({ gen: prev.gen + 1, at: next.caret }));
   }
+  useLayoutEffect(() => {
+    if (mentionCaret.gen === 0) return;
+    const el = composerRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(mentionCaret.at, mentionCaret.at);
+  }, [mentionCaret]);
   // The game a "Leave a note" chip opened the note dialog for.
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteSaved, setNoteSaved] = useNoteStatus();
