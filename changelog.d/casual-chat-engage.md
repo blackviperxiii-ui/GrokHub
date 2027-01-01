@@ -1,0 +1,1 @@
+- Casual hangout chat engages the latest message and recent turns, keeps the same local model mid-conversation, and skips "Thought for Ns" on light chat.

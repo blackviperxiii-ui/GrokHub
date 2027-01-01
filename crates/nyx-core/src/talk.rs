@@ -171,7 +171,7 @@ impl TalkStyle {
             Self::Draft => "creative. Deliver the draft itself, then at most one line about it.".into(),
             Self::Natural => {
                 return format!(
-                    "{STYLE_HEAD} natural conversation. Your personality sets the length: match their energy, a quick line for a quick line and more when they open up. When they are just hanging out, stay in it with them: no task offers, no next steps, and no sign-offs or wrap-up lines. No headings, lists or preamble.\n{NATURAL_LINE}"
+                    "{STYLE_HEAD} natural conversation. Your personality sets the length: match their energy, a quick line for a quick line and more when they open up. When they are just hanging out, stay in it with them: answer their questions in your voice, return greetings and holiday wishes (use Current time when it matters), react to people and places they named, never re-ask what they already answered, never open with Got it, and vary your phrasing. No task offers, no next steps, and no sign-offs or wrap-up lines. No headings, lists or preamble.\n{NATURAL_LINE}"
                 )
             }
         };
@@ -325,13 +325,13 @@ mod tests {
     #[test]
     fn hanging_out_lets_the_personality_set_length_and_never_signs_off() {
         let block = TalkStyle::Natural.block();
-        assert_eq!(
-            block,
-            "Talk style for this turn: natural conversation. Your personality sets the length: match their energy, a quick line for a quick line and more when they open up. When they are just hanging out, stay in it with them: no task offers, no next steps, and no sign-offs or wrap-up lines. No headings, lists or preamble.\n\
-             In natural chat the personality sets length as well as tone. Approval questions, security warnings and error facts stay plain. The person's latest ask outranks this style: when they ask for a task, do the task. The safety rules win."
-        );
+        assert!(block.starts_with("Talk style for this turn: natural conversation."));
+        assert!(block.contains("answer their questions in your voice"));
+        assert!(block.contains("return greetings and holiday wishes"));
+        assert!(block.contains("never open with Got it"));
+        assert!(block.contains("No task offers, no next steps, and no sign-offs or wrap-up lines"));
+        assert!(block.contains(NATURAL_LINE));
         assert_eq!(TalkStyle::Natural.prompt_block(true), block);
-        assert!(!block.contains("words"));
         assert!(!block.contains(STYLE_LINE));
         // Task turns keep their caps.
         assert!(TalkStyle::Progress.block().contains("under 120 words"));

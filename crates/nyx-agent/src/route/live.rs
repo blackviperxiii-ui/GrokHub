@@ -1742,21 +1742,11 @@ fn decide_inspect_inner(
             .and_then(|(model, turns)| {
                 let drop_ma = super::is_multi_agent(&model);
                 let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
-                let drop_reasoner = light_chat
-                    && !class_shift
-                    && super::local::is_local(&model)
-                    && !super::local_ladder::fits_casual(&model);
-                if drop_ma || drop_heavy || drop_reasoner {
-                    if light_chat && drop_reasoner {
-                        if let Some(to) = healthy_everyday.as_deref() {
-                            super::sticky::note_switch(
-                                &model,
-                                to,
-                                super::sticky::SwitchReason::LeaveReasoner,
-                            );
-                        }
-                        healthy_everyday.clone()
-                    } else if light_chat && !clear_change {
+                // Keep a warm local reasoner sticky for hangout turns: mid-chat
+                // leave-reasoner swaps break engagement. Thinking stays off on
+                // light chat so small talk does not pay "Thought for Ns".
+                if drop_ma || drop_heavy {
+                    if light_chat && !clear_change {
                         healthy_everyday.clone()
                     } else {
                         None

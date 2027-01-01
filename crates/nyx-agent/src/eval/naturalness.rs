@@ -64,6 +64,12 @@ pub const PAIRS: &[Pair] = &[
         facts: &[],
     },
     Pair {
+        ask: "im just chillin, what do you have planned for tonight, also happy new year",
+        before: "Got it—no tools, no sweat. Let's keep it loose and just chat. What's on your mind?",
+        after: "Happy New Year to you too. I've got nothing planned tonight except hanging out here with you, so tell me how Discord with Justin is going.",
+        facts: &["happy new year", "justin"],
+    },
+    Pair {
         ask: "is my gpu driver current?",
         before: "Great question! Your GPU driver is version 566.36, which is the latest release. I hope this helps!",
         after: "Yep, you're on 566.36, which is the latest.",
@@ -185,10 +191,10 @@ mod tests {
             assert_eq!(tells(p.after, c), Vec::<Tell>::new(), "{}", p.after);
         }
         let s = score();
-        assert_eq!(s.pairs, 10);
-        assert_eq!(s.before_flagged, 10);
-        assert_eq!(s.after_clean, 10);
-        assert_eq!(s.facts_kept, 10);
+        assert_eq!(s.pairs, 11);
+        assert_eq!(s.before_flagged, 11);
+        assert_eq!(s.after_clean, 11);
+        assert_eq!(s.facts_kept, 11);
         assert_eq!(s.casual, s.short_fits, "{s:?}");
         // Every tell is exercised by at least one real or stock reply.
         for (t, n) in &s.by_tell {
@@ -200,7 +206,7 @@ mod tests {
     fn the_report_names_the_totals() {
         let text = render(&score());
         assert!(
-            text.starts_with("Naturalness set: 10 pairs. Flat replies flagged: 10/10. Fixed replies clean: 10/10, facts kept: 10/10,"),
+            text.starts_with("Naturalness set: 11 pairs. Flat replies flagged: 11/11. Fixed replies clean: 11/11, facts kept: 11/11,"),
             "{text}"
         );
         assert!(text.contains("- telegraph: "), "{text}");
