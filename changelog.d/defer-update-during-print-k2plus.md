@@ -1,0 +1,1 @@
+- Print Lab: defer app update install/relaunch while a known print is active, detect Creality K2 Plus from board code `F008`, and fix `@file` autocomplete leaving a stray letter after insert.
