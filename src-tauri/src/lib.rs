@@ -247,6 +247,7 @@ pub mod thread_otbr;
 pub(crate) mod turns;
 pub mod unattended;
 #[cfg(desktop)]
+mod update_defer;
 mod update_rollback;
 pub mod voice;
 mod voice_live;

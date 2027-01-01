@@ -102,7 +102,8 @@ pub(crate) async fn restart_shell_update(
         if !shell_update::UpdateView::now(&dir).updatable {
             return Err("This install doesn't update itself.".into());
         }
-        shell_update::plugin::apply(&app, &dir).await
+        // Manual Install / Restart: may proceed during a print, with a warning.
+        shell_update::plugin::apply(&app, &dir, true).await
     }
     #[cfg(not(desktop))]
     {
@@ -140,8 +141,8 @@ pub(crate) fn go_back_shell_update(state: State<'_, ShellState>) -> Result<(), S
     }
 }
 
-/// Look for an update now and then while the shell runs; tell the UI, never
-/// install without a click.
+/// Look for an update now and then while the shell runs; tell the UI.
+/// Auto-install only runs for a deferred update once every known print is idle.
 #[cfg(desktop)]
 pub(crate) fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
     tauri::async_runtime::spawn(async move {
@@ -160,8 +161,23 @@ pub(crate) fn watch_for_updates(app: AppHandle, config_dir: PathBuf) {
                 if view.available.is_some() || view.check_failed.is_some() || had_failed {
                     startup_timing::emit_or_queue(&app, shell_update::UPDATE_EVENT, &view);
                 }
+                // Deferred install after a print: once idle, finish the update.
+                if crate::update_defer::load_deferred(&config_dir).is_some() {
+                    if let Err(e) =
+                        shell_update::plugin::apply_if_deferred_and_idle(&app, &config_dir).await
+                    {
+                        eprintln!("deferred update install: {e}");
+                    }
+                }
             }
-            tokio::time::sleep(shell_update::CHECK_EVERY).await;
+            // While a print-deferred update is waiting, poll more often than
+            // the two-hour check so install happens soon after the job ends.
+            let wait = if crate::update_defer::load_deferred(&config_dir).is_some() {
+                Duration::from_secs(60)
+            } else {
+                shell_update::CHECK_EVERY
+            };
+            tokio::time::sleep(wait).await;
         }
     });
 }

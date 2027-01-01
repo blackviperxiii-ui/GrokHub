@@ -4,10 +4,12 @@
 //! alias), each minisign-signed with the
 //! release key in `packaging/minisign.pub`. This finds the channel's newest
 //! release on GitHub, hands its `latest.json` to `tauri-plugin-updater`, and
-//! installs only when the user clicks. AppImage installs, prebuilt user
-//! installs under `…/bin` (including Arch/CachyOS), `.deb` under `/usr`,
-//! Windows, and macOS `.app` update this way; AUR/`/usr` packages and
-//! `--from-source` clone installs don't.
+//! installs on Restart (or automatically after a deferred print). While Print
+//! Lab knows a print is active, auto-install waits; a manual Install may still
+//! proceed with an inline warning. AppImage installs, prebuilt user installs
+//! under `…/bin` (including Arch/CachyOS), `.deb` under `/usr`, Windows, and
+//! macOS `.app` update this way; AUR/`/usr` packages and `--from-source` clone
+//! installs don't.
 //!
 //! The channel is the `channel` receipt in the config folder, which
 //! `scripts/install.sh --channel` writes too, so the two are one setting.
@@ -69,6 +71,9 @@ pub enum UpdatePhase {
     },
     Ready {
         version: String,
+        /// Set while a known print is active and install is waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Failed {
         version: Option<String>,
@@ -718,7 +723,15 @@ pub mod plugin {
                     }
                     *staged = Some(Staged { update, bytes });
                 }
-                if !set_phase_for(app, epoch, UpdatePhase::Ready { version }) {
+                let note = ready_note_for(config_dir, &version);
+                if !set_phase_for(
+                    app,
+                    epoch,
+                    UpdatePhase::Ready {
+                        version,
+                        note,
+                    },
+                ) {
                     return Ok(());
                 }
                 Ok(())
@@ -743,7 +756,45 @@ pub mod plugin {
     /// Install the staged package and restart into it. On Windows the plugin
     /// starts the installer and exits after [`crate::before_update_exit`].
     /// Never called from download alone.
-    pub async fn apply(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+    ///
+    /// `force` is true for a manual Restart / Install tap (warns but proceeds
+    /// while a print is active). Auto install after a deferred print must pass
+    /// `force: false` so a still-busy printer keeps the package staged.
+    pub async fn apply(app: &AppHandle, config_dir: &Path, force: bool) -> Result<(), String> {
+        let version_hint = STAGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.update.version.clone())
+            .ok_or_else(|| "no update ready to restart into".to_string())?;
+        let busy = crate::update_defer::any_print_busy(config_dir);
+        let plan = crate::update_defer::plan_apply(busy, force);
+        crate::update_defer::record_plan(config_dir, &version_hint, &plan);
+        match plan {
+            crate::update_defer::ApplyPlan::Defer { note } => {
+                set_phase(
+                    app,
+                    UpdatePhase::Ready {
+                        version: version_hint,
+                        note: Some(note.to_string()),
+                    },
+                );
+                return Ok(());
+            }
+            crate::update_defer::ApplyPlan::Proceed { warn } => {
+                if let Some(warn) = warn {
+                    // Keep Ready visible with the warning until install restarts.
+                    set_phase(
+                        app,
+                        UpdatePhase::Ready {
+                            version: version_hint.clone(),
+                            note: Some(warn.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+
         let staged = STAGED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -816,8 +867,43 @@ pub mod plugin {
             );
             return Err(note);
         }
+        crate::update_defer::clear_deferred(config_dir);
         set_phase(app, UpdatePhase::Idle);
         app.restart()
+    }
+
+    /// When a print ends (or on launch), install a deferred staged update.
+    pub async fn apply_if_deferred_and_idle(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+        if crate::update_defer::load_deferred(config_dir).is_none() {
+            return Ok(());
+        }
+        if crate::update_defer::any_print_busy(config_dir) {
+            if let UpdatePhase::Ready { version, .. } = phase() {
+                set_phase(
+                    app,
+                    UpdatePhase::Ready {
+                        version,
+                        note: Some(crate::update_defer::DEFER_NOTE.to_string()),
+                    },
+                );
+            }
+            return Ok(());
+        }
+        if STAGED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            // Staged bytes are process-local; re-download then install.
+            download(app, config_dir).await?;
+        }
+        apply(app, config_dir, false).await
+    }
+
+    fn ready_note_for(config_dir: &Path, version: &str) -> Option<String> {
+        if crate::update_defer::any_print_busy(config_dir) {
+            let _ = crate::update_defer::save_deferred(config_dir, version);
+            Some(crate::update_defer::DEFER_NOTE.to_string())
+        } else {
+            crate::update_defer::clear_deferred(config_dir);
+            None
+        }
     }
 }
 

@@ -849,7 +849,12 @@ fn app_update_summary(view: UpdateView, phase: UpdatePhase) -> AppUpdateSummary 
     let (phase_name, target_version, download_pct, note) = match phase {
         UpdatePhase::Idle => ("idle", view.available, None, view.note),
         UpdatePhase::Downloading { version, pct } => ("downloading", Some(version), pct, view.note),
-        UpdatePhase::Ready { version } => ("ready", Some(version), Some(100), view.note),
+        UpdatePhase::Ready { version, note } => (
+            "ready",
+            Some(version),
+            Some(100),
+            note.or(view.note),
+        ),
         UpdatePhase::Failed { version, note } => ("failed", version, None, Some(note)),
     };
     AppUpdateSummary {
@@ -977,7 +982,10 @@ fn collect_whats_new(
                         .map(|v| format!(": {v}"))
                         .unwrap_or_default()
                 ),
-                "Restart when you are ready to install it.".to_string(),
+                app_update
+                    .note
+                    .clone()
+                    .unwrap_or_else(|| "Restart when you are ready to install it.".to_string()),
             ),
             "downloading" => (
                 format!(
@@ -1640,6 +1648,7 @@ mod tests {
                 updates_sources: Some(updates_sources),
                 update_phase: UpdatePhase::Ready {
                     version: "3.17.0".into(),
+                    note: None,
                 },
                 print_lab_enabled: true,
                 pulse_enabled: true,

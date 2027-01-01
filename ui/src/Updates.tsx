@@ -14,7 +14,7 @@ import {
   type UpdateChannel,
   type UpdateView,
 } from "./api";
-import { RESTART } from "./features/shell-update/phase";
+import { INSTALL_NOW, RESTART } from "./features/shell-update/phase";
 
 export const CHANNEL_NOTE =
   "Beta gets every new build first. Stable gets only full releases.";
@@ -202,9 +202,20 @@ export function Updates() {
             </p>
           )}
           {ready ? (
-            <button type="button" onClick={() => void restart()} disabled={busy !== null}>
-              {busy === "restart" ? "Restarting…" : RESTART}
-            </button>
+            <>
+              {phase.kind === "ready" && phase.note && (
+                <p className="note" role="status">
+                  {phase.note}
+                </p>
+              )}
+              <button type="button" onClick={() => void restart()} disabled={busy !== null}>
+                {busy === "restart"
+                  ? "Restarting…"
+                  : phase.kind === "ready" && phase.note
+                    ? INSTALL_NOW
+                    : RESTART}
+              </button>
+            </>
           ) : view.available ? (
             <button type="button" onClick={() => void download()} disabled={busy !== null || downloading}>
               {downloading

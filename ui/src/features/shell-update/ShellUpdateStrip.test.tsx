@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { DOWNLOADING, RESTART, RETRY } from "./phase";
+import { DOWNLOADING, INSTALL_NOW, RESTART, RETRY } from "./phase";
 import { ShellUpdateStrip } from "./ShellUpdateStrip";
 import type { ShellUpdatePhase } from "./phase";
 
@@ -37,6 +37,14 @@ describe("ShellUpdateStrip", () => {
     const { onRestart } = show({ kind: "ready", version: "3.5.0-beta.48" });
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: RESTART }));
+    expect(onRestart).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the defer note and Install now while a print is active", async () => {
+    const note = "Update ready, it will install after your print finishes";
+    const { onRestart } = show({ kind: "ready", version: "3.19.0", note });
+    expect(screen.getByRole("status")).toHaveTextContent(note);
+    await userEvent.click(screen.getByRole("button", { name: INSTALL_NOW }));
     expect(onRestart).toHaveBeenCalledTimes(1);
   });
 
