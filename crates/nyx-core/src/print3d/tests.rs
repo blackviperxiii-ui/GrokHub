@@ -133,7 +133,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         filament_profiles: vec![PathBuf::from("/cfg/f1.json"), PathBuf::from("/cfg/f2.json")],
         plate: 0,
         arrange: Some(true),
-        orient: Some(false),
         allow_rotations: Some(false),
         convert_unit: false,
         custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
@@ -151,7 +150,6 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         vec![
             "--slice=0",
             "--arrange=1",
-            "--orient=0",
             "--strict",
             "--allow-rotations=0",
             "--datadir",
@@ -801,8 +799,10 @@ mod auto_tune {
         ModelAnalysis {
             size_mm: [40.0; 3],
             fits_bed: Some(true),
+            fits_bed_rotated: Some(true),
             triangles: 12,
             bodies: 1,
+            floating_bodies: 0,
             filaments: 1,
             overhangs: Overhangs::default(),
             flat_undersides: FlatUndersides::default(),
@@ -824,12 +824,56 @@ mod auto_tune {
                 tightest_gap_mm,
                 ..Joints::default()
             },
+            mesh_issues: Default::default(),
             sloped_top_area_mm2: 0.0,
+            per_plate: Vec::new(),
         }
     }
 
     fn number(picks: &Picks, key: SettingKey) -> Option<f64> {
         picks.get(&key).and_then(|pick| pick.value.number())
+    }
+
+    #[test]
+    fn geometry_and_material_select_only_compatible_options() {
+        use SettingKey as K;
+        let mut shape = cube(Some(0.8), Some(0.25));
+        shape.bridges.longest_mm = 10.01;
+        shape.sloped_top_area_mm2 = 150.0;
+        let picks = |shape: &ModelAnalysis, filament, order: &str| {
+            tune(
+                Goal::Quality,
+                filament,
+                json!({
+                    "wallGenerator":"classic", "wallOrder":order, "preciseOuterWall":false,
+                    "supportOnBuildPlateOnly":false, "minLayerTime":3, "bridgeSpeed":60,
+                    "bridgeFan":30, "reduceCrossingWall":false, "scarfSeam":"none"
+                }),
+                Some(shape),
+                PastPrints::default(),
+            )
+        };
+        let detailed = picks(&shape, PLA, "innerOuter");
+        assert_eq!(detailed[&K::WallGenerator].value.choice(), Some("arachne"));
+        assert!(detailed[&K::PreciseOuterWall].value.is_on());
+        assert!(detailed[&K::SupportOnBuildPlateOnly].value.is_on());
+        assert_eq!(number(&detailed, K::MinLayerTime), Some(10.0));
+        assert_eq!(number(&detailed, K::BridgeSpeed), Some(25.0));
+        assert!(number(&detailed, K::BridgeFan).is_some_and(|fan| fan >= 80.0));
+        let rotated = picks(&shape, PLA, "outerInner");
+        assert_eq!(rotated[&K::WallOrder].value.choice(), Some("innerOuter"));
+        shape.joints = Joints::default();
+        shape.bridges.longest_mm = 10.0;
+        shape.thin.thinnest_wall_mm = None;
+        shape.thin.thinnest_pin_mm = Some(1.0);
+        for filament in [TPU, "Generic PETG @K2 Plus-all"] {
+            let selected = picks(&shape, filament, "innerOuter");
+            assert!(selected[&K::ReduceCrossingWall].value.is_on());
+            assert_eq!(selected[&K::WallGenerator].value.choice(), Some("arachne"));
+            assert_eq!(selected.contains_key(&K::ScarfSeam), filament != TPU);
+            assert!(!selected.contains_key(&K::BridgeSpeed));
+            assert!(!selected.contains_key(&K::BridgeFan));
+        }
     }
 
     #[test]
@@ -935,6 +979,7 @@ mod auto_tune {
         let past = PastPrints {
             filament: "Hyper PLA".into(),
             seen: [(Outcome::Adhesion, 1), (Outcome::Warping, 1)].into(),
+            ..PastPrints::default()
         };
         let picks = tune(Goal::Balanced, PLA, json!({"brimWidth": 2}), None, past);
         assert_eq!(number(&picks, SettingKey::BrimWidth), Some(8.0));

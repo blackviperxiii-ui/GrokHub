@@ -15,8 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::creality::{self, JobEnd, PastJob, PrinterLog, Slot, SlotState, Target, Totals};
 use crate::work_file::{lock_board, write_private_atomic};
 
+mod memory;
+pub use memory::{set_pin, Calibration, PaSource, Pin, SizeUnit};
 mod ratings;
-pub use ratings::{rate, Outcome, PastPrints, Rated, Rating, Wanted};
+pub use ratings::{
+    change_direction, forget_learned_ratings, link_ai_review_to_job, rate,
+    record_ai_review_decisions, record_vision_outcome, remove_review_pins, remove_setting_pin,
+    save_setting_pin, AiReviewDecision, ConfidenceLevel, Outcome, PastPrints, Rated, RatedFilament,
+    Rating, RatingSource, SettingPin, SettingPreferenceSummary, VisionIngest, Wanted,
+    MAX_AI_REVIEWS_PER_PAIR, PREFERENCE_HALF_LIFE_DECISIONS, RESOLVED_GREAT_STREAK,
+    SUPPRESS_SKIP_THRESHOLD,
+};
 
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 /// Jobs kept per printer. Each read of a printer asks for fewer than this.
@@ -72,6 +81,8 @@ pub struct Spool {
     /// When it last became this material and color on this printer. Prints that
     /// ended there before came off something else.
     pub placed: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calibrations: Vec<Calibration>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -152,6 +163,15 @@ pub struct Ledger {
     pub jobs: Vec<Job>,
     /// Ratings of jobs that are no longer listed.
     pub rated: Vec<Rated>,
+    /// Per-printer + filament AI pre-slice review decisions (accept / skip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_reviews: Vec<AiReviewDecision>,
+    /// Per-printer + model AI-review setting pins preserved across tunes and re-slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_pins: Vec<SettingPin>,
+    /// Per-model + printer calibration-memory pins (spool / process memory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<Pin>,
 }
 
 /// The saved ledger. A missing file is an empty one; a damaged file is an
@@ -270,6 +290,17 @@ fn put_capacity(into: &mut Option<f32>, given: Option<f32>) -> Result<(), String
 
 /// Add a spool, or change the one `change.id` names.
 pub fn save_spool(config_dir: &Path, change: SpoolEdit, now_ms: u64) -> Result<Spool, String> {
+    save_spool_with_measurements(config_dir, change, Vec::new(), now_ms)
+}
+
+/// Only the measurement editor may supply measurements. In particular,
+/// deserializing a chat tool's SpoolEdit cannot mark a guess as measured.
+pub fn save_spool_with_measurements(
+    config_dir: &Path,
+    change: SpoolEdit,
+    measurements: Vec<Calibration>,
+    now_ms: u64,
+) -> Result<Spool, String> {
     edit(config_dir, |ledger| {
         let mut spool = match change.id.as_deref() {
             Some(id) => ledger
@@ -297,6 +328,9 @@ pub fn save_spool(config_dir: &Path, change: SpoolEdit, now_ms: u64) -> Result<S
         put_capacity(&mut spool.capacity, change.capacity)?;
         if spool.material.is_empty() {
             return Err("Say what the spool is, like PLA or PETG.".into());
+        }
+        for measured in measurements {
+            spool.record(measured, now_ms)?;
         }
         if let Some(grams) = change.grams {
             spool.grams = amount(grams, "grams left")?;

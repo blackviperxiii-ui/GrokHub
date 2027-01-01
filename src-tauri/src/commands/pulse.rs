@@ -21,7 +21,41 @@ pub(crate) async fn get_learned() -> Result<nyx_core::learn::view::View, String>
 pub(crate) async fn learned_act(
     act: nyx_core::learn::view::Act,
 ) -> Result<nyx_core::learn::view::View, String> {
-    off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?
+    let forget_all = matches!(act, nyx_core::learn::view::Act::ForgetAll);
+    let out = off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?;
+    #[cfg(desktop)]
+    if forget_all {
+        crate::situational::bump_generation();
+        // Generation is part of the Forget contract for queued learning work.
+        let _ = crate::situational::generation();
+    }
+    out
+}
+
+/// Settings → Privacy & data → Forget learned patterns: clears all learned
+/// stores, resets caches, checkpoints WALs, and returns the refreshed view.
+#[tauri::command]
+pub(crate) async fn forget_learned_patterns(
+    state: State<'_, ShellState>,
+) -> Result<nyx_core::learn::view::View, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        crate::settings::forget_learned_patterns(&dir)?;
+        Ok(nyx_core::learn::hub::view(nyx_core::now_ms()))
+    })
+    .await?
+}
+
+/// Local-only playbook mismatch review (developer diagnostic). No Chat, no
+/// notifications — hashed ids and counts only.
+#[tauri::command]
+pub(crate) async fn playbook_mismatch_summary(
+    state: State<'_, ShellState>,
+    limit: Option<u32>,
+) -> Result<nyx_core::learn::playbook_log::MismatchSummary, String> {
+    let dir = state.config_dir.clone();
+    let lim = limit.unwrap_or(nyx_core::learn::playbook_log::MISMATCH_TOP_N as u32) as usize;
+    off_main(move || nyx_core::learn::playbook_log::summarize(&dir, lim)).await?
 }
 
 /// Local-only private learning timeline; not part of paired-web commands.

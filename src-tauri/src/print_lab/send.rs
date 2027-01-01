@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use nyx_core::creality::{
     preflight, snapshot, start, suggest_cfs_mapping, upload, Feed, Fleet, JobFacts, Link, Pace,
-    PreflightAsk, Receipt, SlotRef, StartPermit, Target, ToolNeed, UserTap, Verdict, RECEIPT_TTL,
-    UNMAPPED_MARK,
+    PreflightAsk, Receipt, SlotRef, Snapshot, StartPermit, Target, ToolNeed, UserTap, Verdict,
+    RECEIPT_TTL, UNMAPPED_MARK,
 };
 use nyx_core::print3d::{extract_plate_gcode, Painted, PaintedSummary, WasteReduction};
 use nyx_core::print_ledger::KNOWN_GOOD_DIR;
@@ -59,7 +59,7 @@ fn target_for(config: &Path, name: &str) -> Result<(String, Target), String> {
     fleet
         .known(config)
         .into_iter()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("Unknown printer: {name}"))
 }
 
@@ -91,7 +91,7 @@ pub(super) struct LoadedFile {
     summary: Option<PaintedSummary>,
     has_paint_color: bool,
     has_slice_info: bool,
-    prediction_s: Option<f64>,
+    pub(super) prediction_s: Option<f64>,
 }
 
 /// What the Send panel shows about a file. The G-code itself isn't kept, so an
@@ -141,13 +141,14 @@ pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile,
     let lower = file.to_ascii_lowercase();
     let upload_name = gcode_name_for(clone_name(file).unwrap_or(file));
     if lower.ends_with(".gcode") {
+        let estimate = nyx_core::print3d::estimate_from_gcode(1, &raw);
         return Ok(LoadedFile {
             upload_name,
             gcode_bytes: Some(raw),
             summary: None,
             has_paint_color: false,
-            has_slice_info: false,
-            prediction_s: None,
+            has_slice_info: estimate.prediction_s.is_some() || !estimate.filaments.is_empty(),
+            prediction_s: estimate.prediction_s,
         });
     }
     if lower.ends_with(".3mf") {
@@ -168,6 +169,26 @@ pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile,
     Err("Choose a .3mf, .gcode.3mf, or .gcode file.".into())
 }
 
+/// Fill missing material / color / grams on tools already in the job. Does not
+/// invent new tools — `JobFacts::from_gcode` already picks the used T numbers,
+/// and inventing unused comment slots breaks CFS auto-mapping.
+fn enrich_tool_needs(into: &mut [ToolNeed], extra: &[ToolNeed]) {
+    for tool in into.iter_mut() {
+        let Some(s) = extra.iter().find(|e| e.tool == tool.tool) else {
+            continue;
+        };
+        if tool.material.is_none() {
+            tool.material = s.material.clone();
+        }
+        if tool.color.is_none() {
+            tool.color = s.color.clone();
+        }
+        if tool.grams.is_none() {
+            tool.grams = s.grams;
+        }
+    }
+}
+
 fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
     let from_gcode = loaded
         .gcode_bytes
@@ -178,31 +199,45 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
         .as_ref()
         .map(PaintedSummary::to_tool_needs)
         .filter(|tools| !tools.is_empty());
+    // Creality Print 8.0 idx lines fill grams/type/color on tools the body uses.
+    let from_estimate = loaded.gcode_bytes.as_deref().map(|bytes| {
+        nyx_core::print3d::estimate_from_gcode(1, bytes)
+            .filaments
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
 
     match (from_gcode, from_summary) {
         (Some(mut facts), Some(extra)) => {
-            for tool in &mut facts.tools {
-                if let Some(s) = extra.iter().find(|e| e.tool == tool.tool) {
-                    if tool.material.is_none() {
-                        tool.material = s.material.clone();
-                    }
-                    if tool.color.is_none() {
-                        tool.color = s.color.clone();
-                    }
-                    if tool.grams.is_none() {
-                        tool.grams = s.grams;
-                    }
-                }
+            enrich_tool_needs(&mut facts.tools, &extra);
+            if let Some(est) = from_estimate.as_ref() {
+                enrich_tool_needs(&mut facts.tools, est);
             }
             Some(facts)
         }
-        (Some(facts), None) => Some(facts),
-        (None, Some(tools)) => Some(JobFacts {
+        (Some(mut facts), None) => {
+            if let Some(est) = from_estimate.as_ref() {
+                enrich_tool_needs(&mut facts.tools, est);
+            }
+            Some(facts)
+        }
+        (None, Some(mut tools)) => {
+            if let Some(est) = from_estimate.as_ref() {
+                enrich_tool_needs(&mut tools, est);
+            }
+            Some(JobFacts {
+                tools,
+                bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
+                manual_pa: false,
+            })
+        }
+        // Footer-only / estimate-only files (no T changes, no paint summary):
+        // use the comment slot list so CFS multicolor still gets every tool.
+        (None, None) => from_estimate.filter(|t| !t.is_empty()).map(|tools| JobFacts {
             tools,
             bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
             manual_pa: false,
         }),
-        (None, None) => None,
     }
 }
 
@@ -348,6 +383,9 @@ pub struct SendApprovalCard {
     pub checks: Vec<PreflightCheckView>,
     pub mappings: Vec<SlotMappingSummary>,
     pub waste_notes: Vec<String>,
+    /// Opt-in low-filament heads-up line, when a mapped spool looks short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_filament: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -495,10 +533,25 @@ fn waste_notes(waste: WasteReduction) -> Vec<String> {
     notes
 }
 
+/// Refuse a print the printer can't start now, before the file goes out.
+fn check_ready(printer: &str, seen: &Snapshot) -> Result<(), String> {
+    let now = &seen.telemetry;
+    if now.state.ready() {
+        return Ok(());
+    }
+    let mut why = format!(
+        "{printer} is {}, so nothing was uploaded.",
+        now.state.label()
+    );
+    if let Some(message) = &now.message {
+        why = format!("{why} {message}");
+    }
+    Err(why)
+}
+
 /// Refuse a print whose filaments have no slot, or a slot the printer can't
 /// read, before the file goes out.
-fn check_mappings(target: &Target, mappings: &[SlotMappingInput]) -> Result<(), String> {
-    let seen = snapshot(target)?;
+fn check_mappings(seen: &Snapshot, mappings: &[SlotMappingInput]) -> Result<(), String> {
     let Some(cfs) = seen.cfs.as_ref().filter(|_| seen.fingerprint.creality_ws) else {
         return Ok(());
     };
@@ -527,7 +580,7 @@ fn check_mappings(target: &Target, mappings: &[SlotMappingInput]) -> Result<(), 
     Ok(())
 }
 
-fn prepare_print_with_pace(
+pub(super) fn prepare_print_with_pace(
     config: &Path,
     request: SendPrepareRequest,
 ) -> Result<SendApprovalCard, String> {
@@ -540,8 +593,10 @@ fn prepare_print_with_pace(
     let (printer_name, target) = target_for(config, &request.printer)?;
     let address = address_of(&target);
 
+    let seen = snapshot(&target)?;
+    check_ready(&printer_name, &seen)?;
     if !request.use_spool_holder {
-        check_mappings(&target, &request.mappings)?;
+        check_mappings(&seen, &request.mappings)?;
     }
 
     upload(&target, &loaded.upload_name, &gcode).map_err(|e| e.to_string())?;
@@ -569,6 +624,9 @@ fn prepare_print_with_pace(
             Feed::Slots(pairs)
         }
     };
+
+    let low_filament =
+        super::low_filament::heads_up(config, &request, job.as_ref()).map(|n| n.line);
 
     let checked = preflight(
         &target,
@@ -598,16 +656,13 @@ fn prepare_print_with_pace(
     let (card_id, can_start) = match checked.receipt {
         Some(receipt) => {
             if summary_mappings.is_empty() {
-                if let Some(plan) = receipt.slot_plan() {
-                    for (idx, slot) in plan.slots.iter().enumerate() {
-                        let tool = u8::try_from(idx).unwrap_or(0);
-                        summary_mappings.push(SlotMappingSummary {
-                            tool,
-                            tool_id: tool_id_label(tool),
-                            slot_label: slot.at.label(),
-                            t_code: slot.at.t_code(),
-                        });
-                    }
+                for (tool, slot) in receipt.tool_slots() {
+                    summary_mappings.push(SlotMappingSummary {
+                        tool: *tool,
+                        tool_id: tool_id_label(*tool),
+                        slot_label: slot.at.label(),
+                        t_code: slot.at.t_code(),
+                    });
                 }
             }
             let id = NEXT_CARD_ID.fetch_add(1, Ordering::Relaxed);
@@ -636,10 +691,11 @@ fn prepare_print_with_pace(
         checks,
         mappings: summary_mappings,
         waste_notes: waste_notes(request.waste),
+        low_filament,
     })
 }
 
-fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, String> {
+pub(super) fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, String> {
     let pending = {
         let mut map = lock(&PENDING_STARTS);
         map.remove(&card_id)
@@ -655,7 +711,7 @@ fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, 
     })
 }
 
-fn discard_card(card_id: u64) {
+pub(super) fn discard_card(card_id: u64) {
     let mut map = lock(&PENDING_STARTS);
     map.remove(&card_id);
 }
@@ -684,12 +740,24 @@ pub(crate) async fn print_lab_send_upload(
 
 #[tauri::command]
 pub(crate) async fn print_lab_send_prepare_print(
+    app: tauri::AppHandle,
     state: State<'_, ShellState>,
     request: SendPrepareRequest,
 ) -> Result<SendApprovalCard, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || prepare_print_with_pace(&dir, request)).await?
+    let card = off_main(move || prepare_print_with_pace(&dir, request)).await??;
+    if let Some(line) = card.low_filament.as_deref() {
+        let notice = super::notice::PrintNotice::low_filament(&card.printer, line);
+        #[cfg(desktop)]
+        crate::os_extras::print_notice(&app, &notice);
+        #[cfg(mobile)]
+        {
+            use tauri::Emitter as _;
+            let _ = app.emit(super::notice::PRINT_NOTICE_EVENT, &notice);
+        }
+    }
+    Ok(card)
 }
 
 #[tauri::command]

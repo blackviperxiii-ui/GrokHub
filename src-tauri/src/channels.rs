@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -45,8 +45,9 @@ pub struct ChannelView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingView {
+    /// Stable request id for one-tap Pair / Ignore. Never a pairing code.
+    pub id: String,
     pub channel: ChannelKind,
-    pub code: String,
     /// `@username` or the name the sender shows.
     pub label: String,
     pub expires_ms: u64,
@@ -155,17 +156,36 @@ pub fn send_answer(
     }
     let token = channels_net::load_token(store, to.channel)?
         .ok_or_else(|| format!("{} isn't connected any more.", name(to.channel)))?;
+    let stop_generation = stop_gen(to.channel);
+    let start_gen = stop_generation.load(Ordering::SeqCst);
+    let worker_stop = workers().get(&to.channel).map(|w| Arc::clone(&w.stop));
+    let stopped = || {
+        stop_generation.load(Ordering::SeqCst) != start_gen
+            || worker_stop
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::SeqCst))
+    };
     match to.channel {
         ChannelKind::Telegram => {
             let chat: i64 = to
                 .to
                 .parse()
                 .map_err(|_| "That isn't a Telegram chat id.".to_string())?;
-            TelegramLink::new(&token)?.send(config_dir, chat, text, &[DataClass::Chat])
+            TelegramLink::new(&token)?.send_until(
+                config_dir,
+                chat,
+                text,
+                &[DataClass::Chat],
+                &stopped,
+            )
         }
-        ChannelKind::Discord => {
-            DiscordLink::new(&token)?.send(config_dir, &to.to, text, &[DataClass::Chat])
-        }
+        ChannelKind::Discord => DiscordLink::new(&token)?.send_until(
+            config_dir,
+            &to.to,
+            text,
+            &[DataClass::Chat],
+            &stopped,
+        ),
         ChannelKind::Slack => {
             SlackLink::new(&token)?.send(config_dir, &to.to, text, &[DataClass::Chat])
         }
@@ -215,6 +235,19 @@ fn workers() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, Worker>> {
     WORKERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn stop_gen(kind: ChannelKind) -> Arc<AtomicU64> {
+    static STOP_GEN: std::sync::OnceLock<Mutex<BTreeMap<ChannelKind, Arc<AtomicU64>>>> =
+        std::sync::OnceLock::new();
+    let mut map = STOP_GEN
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(kind)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+    )
+}
+
 fn stopping() -> std::sync::MutexGuard<'static, BTreeMap<ChannelKind, JoinHandle<()>>> {
     STOPPING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -252,15 +285,17 @@ pub fn view(config_dir: &Path, store: &dyn Backend, status: Option<String>) -> C
             }
         })
         .collect();
-    let trust = DmTrust::load(config_dir);
+    let trust = {
+        let _guard = msg_channels::trust_lock();
+        DmTrust::load_ensured(config_dir)
+    };
     let now = nyx_core::now_ms();
     let pending = trust
-        .pending
-        .iter()
-        .filter(|p| p.expires_ms > now)
+        .live_pending(now)
+        .into_iter()
         .map(|p| PendingView {
+            id: p.id.clone(),
             channel: p.channel,
-            code: p.code.clone(),
             label: p.label.clone(),
             expires_ms: p.expires_ms,
         })
@@ -333,23 +368,35 @@ pub fn remove_webhook(
 
 /// Waits `total` in short steps, so a stop is noticed soon.
 fn nap(stop: &AtomicBool, total: Duration) {
-    let until = std::time::Instant::now() + total;
-    while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(200));
+    let until = Instant::now() + total;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return;
+        }
+        std::thread::sleep((until - now).min(Duration::from_millis(200)));
     }
 }
 
 /// Telegram's loop: long polls back to back, waiting longer after each
-/// failure; a refused token ends it.
-fn telegram_loop(
+/// failure (and at least `retry_after` on 429); a refused token ends it.
+fn telegram_loop_with<F>(
     config_dir: &Path,
     mut link: TelegramLink,
+    wait_s: u64,
     stop: &AtomicBool,
     problem: &Mutex<Option<String>>,
-) {
+    mut sleep: F,
+) where
+    F: FnMut(&AtomicBool, Duration),
+{
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::SeqCst) {
-        match link.poll(config_dir, POLL_WAIT_S, nyx_core::now_ms()) {
+        let stopped = || stop.load(Ordering::SeqCst);
+        match link.poll_until(config_dir, wait_s, nyx_core::now_ms(), &stopped) {
             Ok(polled) => {
                 *problem.lock().unwrap_or_else(|e| e.into_inner()) = polled.unsent.last().cloned();
                 backoff = Duration::from_secs(1);
@@ -360,11 +407,23 @@ fn telegram_loop(
                 if fatal {
                     return;
                 }
-                nap(stop, backoff);
+                let wait = backoff.max(link.retry_after().unwrap_or(Duration::ZERO));
+                sleep(stop, wait);
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
         }
     }
+}
+
+/// Telegram's loop: long polls back to back, waiting longer after each
+/// failure; a refused token ends it.
+fn telegram_loop(
+    config_dir: &Path,
+    link: TelegramLink,
+    stop: &AtomicBool,
+    problem: &Mutex<Option<String>>,
+) {
+    telegram_loop_with(config_dir, link, POLL_WAIT_S, stop, problem, nap);
 }
 
 fn kind_lock(kind: ChannelKind) -> Arc<Mutex<()>> {
@@ -484,6 +543,7 @@ fn stop(kind: ChannelKind) {
 }
 
 fn stop_unlocked(kind: ChannelKind) {
+    stop_gen(kind).fetch_add(1, Ordering::SeqCst);
     let Some(worker) = workers().remove(&kind) else {
         return;
     };
@@ -579,7 +639,8 @@ pub fn connect(
 /// Signal reads only the person's own Note to Self, so their number is
 /// paired with no code: there is nobody else to approve.
 fn pair_owner(config_dir: &Path, account: &str) -> Result<(), String> {
-    let mut trust = DmTrust::load(config_dir);
+    let _guard = msg_channels::trust_lock();
+    let mut trust = DmTrust::load_ensured(config_dir);
     trust.pair(ChannelKind::Signal, account);
     trust.save(config_dir)
 }
@@ -599,22 +660,67 @@ pub fn disconnect(
     ))
 }
 
-/// Approve the code a stranger was sent: from now on their messages count.
-pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
-    let mut trust = DmTrust::load(config_dir);
-    let approved = trust.approve(code, nyx_core::now_ms());
-    // A wrong code still counts toward the limit, so save either way.
-    trust.save(config_dir)?;
-    let pending = approved?;
+fn paired_status(pending: &msg_channels::Pending) -> String {
     let who = if pending.label.is_empty() {
         pending.sender.clone()
     } else {
         pending.label.clone()
     };
+    format!("Paired {who} on {}.", name(pending.channel))
+}
+
+fn emit_pairing_changed(config_dir: &Path) {
+    crate::channel_pairing::emit_changed(config_dir);
+}
+
+/// Approve the code a stranger was sent: from now on their messages count.
+pub fn approve(config_dir: &Path, store: &dyn Backend, code: &str) -> Result<ChannelsView, String> {
+    let pending = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let approved = trust.approve(code, nyx_core::now_ms());
+        // A wrong code still counts toward the limit, so save either way.
+        trust.save(config_dir)?;
+        approved?
+    };
+    emit_pairing_changed(config_dir);
+    Ok(view(config_dir, store, Some(paired_status(&pending))))
+}
+
+/// Pair by the stable request id from a notification or inline Pair button.
+pub fn approve_pending(
+    config_dir: &Path,
+    store: &dyn Backend,
+    id: &str,
+) -> Result<ChannelsView, String> {
+    let pending = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let approved = trust.approve_pending(id, nyx_core::now_ms())?;
+        trust.save(config_dir)?;
+        approved
+    };
+    emit_pairing_changed(config_dir);
+    Ok(view(config_dir, store, Some(paired_status(&pending))))
+}
+
+/// Ignore a pending pairing request by id without pairing the sender.
+pub fn ignore_pending(
+    config_dir: &Path,
+    store: &dyn Backend,
+    id: &str,
+) -> Result<ChannelsView, String> {
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        trust.reject_pending(id, nyx_core::now_ms())?;
+        trust.save(config_dir)?;
+    }
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
-        Some(format!("Paired {who} on {}.", name(pending.channel))),
+        Some("Ignored that pairing request.".into()),
     ))
 }
 
@@ -629,9 +735,13 @@ pub fn allow_email_sender(
     if !msg_email::valid_address(&sender) {
         return Err("That isn't an email address.".into());
     }
-    let mut trust = DmTrust::load(config_dir);
-    trust.pair(ChannelKind::Email, &sender);
-    trust.save(config_dir)?;
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        trust.pair(ChannelKind::Email, &sender);
+        trust.save(config_dir)?;
+    }
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
@@ -648,12 +758,16 @@ pub fn unpair(
     kind: ChannelKind,
     sender: &str,
 ) -> Result<ChannelsView, String> {
-    let mut trust = DmTrust::load(config_dir);
-    if !trust.revoke(kind, sender) {
-        return Err("That sender isn't paired.".into());
+    {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        if !trust.revoke(kind, sender) {
+            return Err("That sender isn't paired.".into());
+        }
+        trust.save(config_dir)?;
     }
-    trust.save(config_dir)?;
     crate::channel_asks::set_approver(config_dir, kind, sender, false)?;
+    emit_pairing_changed(config_dir);
     Ok(view(
         config_dir,
         store,
@@ -687,12 +801,17 @@ pub fn telegram_qr(config_dir: &Path, store: &dyn Backend) -> Result<StartQr, St
 /// The link for `bot` is saved before it is shown, so any QR the page shows
 /// can pair. Each one replaces the last.
 fn start_qr(config_dir: &Path, bot: &str, now_ms: u64) -> Result<StartQr, String> {
-    let mut trust = DmTrust::load(config_dir);
-    let secret = trust.issue_start_link(ChannelKind::Telegram, now_ms);
-    let link = msg_telegram::start_link_url(bot, &secret)
-        .ok_or_else(|| format!("Telegram's bot name {bot} can't make a link."))?;
-    let svg = msg_channels::qr_svg(&link, QR_PX)?;
-    trust.save(config_dir)?;
+    let (link, svg) = {
+        let _guard = msg_channels::trust_lock();
+        let mut trust = DmTrust::load_ensured(config_dir);
+        let secret = trust.issue_start_link(ChannelKind::Telegram, now_ms);
+        let link = msg_telegram::start_link_url(bot, &secret)
+            .ok_or_else(|| format!("Telegram's bot name {bot} can't make a link."))?;
+        let svg = msg_channels::qr_svg(&link, QR_PX)?;
+        trust.save(config_dir)?;
+        (link, svg)
+    };
+    emit_pairing_changed(config_dir);
     Ok(StartQr {
         link,
         svg,
@@ -960,12 +1079,15 @@ mod tests {
         assert_eq!(
             before.pending,
             vec![PendingView {
+                id: trust.pending[0].id.clone(),
                 channel: ChannelKind::Telegram,
-                code: code.clone(),
                 label: "@user".into(),
                 expires_ms: trust.pending[0].expires_ms,
             }]
         );
+        let json = serde_json::to_value(&before.pending[0]).unwrap();
+        assert!(json.get("code").is_none());
+        assert!(json.get("id").is_some());
 
         assert_eq!(
             approve(&dir, &store, "WRONG-1").unwrap_err(),
@@ -1198,6 +1320,227 @@ mod tests {
                 },
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const TEST_TG_TOKEN: &str = "123456789:AAabcdefghijklmnopqrstuvwxyz0123456";
+
+    fn read_req_line(stream: &mut std::net::TcpStream) -> String {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        line.trim_end().to_string()
+    }
+
+    fn fake_tg_server(
+        answers: Vec<(u16, serde_json::Value)>,
+        stop_after_last: Option<Arc<AtomicBool>>,
+    ) -> (String, JoinHandle<Vec<String>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let last_idx = answers.len().saturating_sub(1);
+            for (idx, (status, body)) in answers.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                seen.push(read_req_line(&mut stream));
+                let text = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+                if idx == last_idx {
+                    if let Some(flag) = &stop_after_last {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn telegram_poll_429_waits_retry_after() {
+        let dir = std::env::temp_dir().join(format!("grokhub-tg-poll-429-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_tg_server(
+            vec![
+                (
+                    429,
+                    serde_json::json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 7 } }),
+                ),
+                (
+                    429,
+                    serde_json::json!({ "ok": false, "error_code": 429, "parameters": { "retry_after": 1 } }),
+                ),
+                (200, serde_json::json!({ "ok": true, "result": [] })),
+            ],
+            Some(stop.clone()),
+        );
+        let clock = channels_net::TestClock::new();
+        let link = TelegramLink::at_for_test(&base, TEST_TG_TOKEN, Some(clock.clone())).unwrap();
+        let problem = Mutex::new(None);
+        let mut recorded_waits = Vec::new();
+        telegram_loop_with(&dir, link, 0, &stop, &problem, |_stop, wait| {
+            recorded_waits.push(wait);
+            clock.advance(wait);
+        });
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|l| l.contains("/getUpdates?")));
+        assert_eq!(
+            recorded_waits,
+            vec![Duration::from_secs(7), Duration::from_secs(2)]
+        );
+        assert!(clock.waits().is_empty(), "must not double-wait");
+        assert_eq!(*problem.lock().unwrap(), None);
+
+        // 401 stops immediately with TELEGRAM_TOKEN_REFUSED and no sleep.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_tg_server(
+            vec![(
+                401,
+                serde_json::json!({ "ok": false, "error_code": 401, "description": "Unauthorized" }),
+            )],
+            None,
+        );
+        let clock = channels_net::TestClock::new();
+        let link = TelegramLink::at_for_test(&base, TEST_TG_TOKEN, Some(clock.clone())).unwrap();
+        let problem = Mutex::new(None);
+        let mut waits = Vec::new();
+        telegram_loop_with(&dir, link, 0, &stop, &problem, |_stop, wait| {
+            waits.push(wait);
+        });
+        server.join().unwrap();
+        assert!(waits.is_empty());
+        assert_eq!(
+            problem.lock().unwrap().as_deref(),
+            Some(TELEGRAM_TOKEN_REFUSED)
+        );
+
+        // 409 keeps the existing conflict message and uses generic backoff.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_tg_server(
+            vec![(
+                409,
+                serde_json::json!({ "ok": false, "error_code": 409, "description": "Conflict" }),
+            )],
+            Some(stop.clone()),
+        );
+        let clock = channels_net::TestClock::new();
+        let link = TelegramLink::at_for_test(&base, TEST_TG_TOKEN, Some(clock.clone())).unwrap();
+        let problem = Mutex::new(None);
+        let mut waits = Vec::new();
+        telegram_loop_with(&dir, link, 0, &stop, &problem, |_stop, wait| {
+            waits.push(wait);
+        });
+        server.join().unwrap();
+        assert!(problem
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Another program is reading")));
+        assert_eq!(waits, vec![Duration::from_secs(1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_poll_429_without_retry_after_uses_generic_backoff() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-tg-poll-no-ra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base, server) = fake_tg_server(
+            vec![
+                (429, serde_json::json!({})),
+                (200, serde_json::json!({ "ok": true, "result": [] })),
+            ],
+            Some(stop.clone()),
+        );
+        let clock = channels_net::TestClock::new();
+        let link = TelegramLink::at_for_test(&base, TEST_TG_TOKEN, Some(clock.clone())).unwrap();
+        let problem = Mutex::new(None);
+        let mut recorded_waits = Vec::new();
+        telegram_loop_with(&dir, link, 0, &stop, &problem, |_stop, wait| {
+            recorded_waits.push(wait);
+            clock.advance(wait);
+        });
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(recorded_waits, vec![Duration::from_secs(1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_loop_wait_stops_when_disconnected() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("grokhub-tg-loop-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done_srv = done.clone();
+        let server = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !done_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = read_req_line(&mut stream);
+                        count += 1;
+                        let body = serde_json::json!({
+                            "ok": false,
+                            "error_code": 429,
+                            "parameters": { "retry_after": 5 }
+                        })
+                        .to_string();
+                        write!(
+                            stream,
+                            "HTTP/1.1 429 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                        let _ = tx.send(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            count
+        });
+        let stop_flip = stop.clone();
+        let flipper = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stop_flip.store(true, Ordering::SeqCst);
+        });
+        let link = TelegramLink::at_for_test(&base, TEST_TG_TOKEN, None).unwrap();
+        let problem = Mutex::new(None);
+        let started = Instant::now();
+        telegram_loop_with(&dir, link, 0, &stop, &problem, nap);
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        flipper.join().unwrap();
+        let count = server.join().unwrap();
+        assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
+        assert_eq!(count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

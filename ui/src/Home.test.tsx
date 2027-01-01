@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomePage, HomeSlot, HomeTile, PulseAct, PulsePage, QuickChip, TileRow, TileView, Xp } from "./api";
@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   pulseAct: vi.fn<(id: string, act: PulseAct) => Promise<PulsePage>>(),
   quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
+  settleHiddenChip: vi.fn<(surface: string, id: string, answer: string) => Promise<boolean>>(),
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
   libraryCover: vi.fn<(appId: number, shape: string) => Promise<string | null>>(),
   homeOpenClip: vi.fn<(index: number) => Promise<void>>(),
@@ -31,6 +32,32 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+const pairingApi = vi.hoisted(() => ({
+  getChannelPairingRequests: vi.fn(async () => [] as Array<{
+    id: string;
+    channel: "telegram" | "discord" | "slack";
+    channelName: string;
+    label: string;
+    expiresMs: number;
+    notified: boolean;
+  }>),
+  markChannelPairingNotified: vi.fn(async () => null),
+  approveChannelPairing: vi.fn(),
+  ignoreChannelPairing: vi.fn(),
+}));
+vi.mock("./channelsApi", async () => {
+  const actual = await vi.importActual<typeof import("./channelsApi")>("./channelsApi");
+  return { ...actual, ...pairingApi };
+});
+const transportMock = vi.hoisted(() => ({
+  inShell: vi.fn(() => true),
+  subscribe: vi.fn(async () => () => {}),
+}));
+vi.mock("./transport", async () => {
+  const actual = await vi.importActual<typeof import("./transport")>("./transport");
+  return { ...actual, inShell: () => transportMock.inShell(), subscribe: transportMock.subscribe };
+});
+
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
 import {
   clearHomeSnapshotCache,
@@ -38,6 +65,7 @@ import {
   writeCachedHomePage,
 } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
+import { resetPendingPairsForTest } from "./features/channel-pairing/pairingStore";
 import homeTilesCss from "./features/home-tiles/home-tiles-visuals.css?raw";
 
 const XP: Xp = {
@@ -184,6 +212,11 @@ const tile = (name: string) => screen.getByRole("gridcell", { name });
 describe("Home", () => {
   beforeEach(() => {
     clearHomeSnapshotCache();
+    // Default off so remote openExternal still uses window.open in this file.
+    transportMock.inShell.mockReset().mockReturnValue(false);
+    transportMock.subscribe.mockReset().mockImplementation(async () => () => {});
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
+    pairingApi.markChannelPairingNotified.mockReset().mockResolvedValue(null);
     let lastPage: HomePage | null = null;
     api.getHome.mockReset();
     api.getHomeLayout.mockReset().mockImplementation(async (conversationId?: string) => {
@@ -200,6 +233,7 @@ describe("Home", () => {
     api.pulseAct.mockReset().mockResolvedValue({} as PulsePage);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
+    api.settleHiddenChip.mockReset().mockResolvedValue(true);
     api.libraryPlay.mockReset().mockResolvedValue("Starting");
     api.libraryCover.mockReset().mockResolvedValue(null);
     api.homeOpenClip.mockReset().mockResolvedValue();
@@ -210,6 +244,8 @@ describe("Home", () => {
     api.homeSetup.mockReset().mockResolvedValue("Frame Rate is set up and counting frames.");
     api.homeSetupSteps.mockReset().mockResolvedValue("sudo setcap cap_perfmon+ep /usr/local/lib/loadout/fps-probe");
     api.openUrl.mockReset().mockResolvedValue();
+    resetPendingPairsForTest();
+    pairingApi.getChannelPairingRequests.mockReset().mockResolvedValue([]);
   });
 
   it("renders the layout's tiles in order from the fixture", async () => {
@@ -733,6 +769,74 @@ describe("Home", () => {
     expect(screen.queryByText(/Telegram connected/)).not.toBeInTheDocument();
   });
 
+  it("shows a pending-pair badge on the phone tile even when nobody is paired yet", async () => {
+    transportMock.inShell.mockReturnValue(true);
+    api.getHome.mockResolvedValue(PAGE);
+    pairingApi.getChannelPairingRequests.mockResolvedValue([
+      {
+        id: "r1",
+        channel: "telegram",
+        channelName: "Telegram",
+        label: "@one",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+      {
+        id: "r2",
+        channel: "discord",
+        channelName: "Discord",
+        label: "@two",
+        expiresMs: Date.now() + 60_000,
+        notified: true,
+      },
+    ]);
+    render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+    const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+    await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("2 waiting to pair")));
+    expect(phoneBtn).toHaveTextContent("2");
+    expect(phoneBtn).toHaveTextContent("2 waiting to pair");
+  });
+
+  it("drops the Home phone badge from 1 to 0 when a pending request expires without busy polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      transportMock.inShell.mockReturnValue(true);
+      api.getHome.mockResolvedValue(PAGE);
+      const start = Date.now();
+      pairingApi.getChannelPairingRequests.mockResolvedValue([
+        {
+          id: "r-exp",
+          channel: "telegram",
+          channelName: "Telegram",
+          label: "@soon",
+          expiresMs: start + 60_000,
+          notified: true,
+        },
+      ]);
+      render(<Home {...routes()} onOpenChannels={vi.fn()} remote={false} />);
+      const phoneBtn = await screen.findByRole("button", { name: "Message me from my phone" });
+      await waitFor(() => expect(phoneBtn).toHaveAttribute("aria-description", expect.stringContaining("1 waiting to pair")));
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(59_000);
+      });
+      expect(phoneBtn.querySelector(".home-phone-badge")).toHaveTextContent("1");
+      expect(pairingApi.getChannelPairingRequests).toHaveBeenCalledTimes(1);
+
+      pairingApi.getChannelPairingRequests.mockResolvedValue([]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      await waitFor(() => expect(phoneBtn.querySelector(".home-phone-badge")).toBeNull());
+      expect(phoneBtn).not.toHaveTextContent("waiting to pair");
+      expect(phoneBtn.getAttribute("aria-description") ?? "").not.toContain("waiting to pair");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { app: "Telegram", lastDoneMs: Date.now() - 7_200_000, problem: false, status: "Telegram connected · last message 2h ago" },
     { app: "Discord", lastDoneMs: null, problem: false, status: "Discord connected · No messages yet" },
@@ -808,7 +912,10 @@ describe("Home", () => {
     render(<Home {...go} remote={false} />);
     expect(await screen.findByText(followUp.line)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Plan it" }));
-    expect(go.onAskNow).toHaveBeenCalledWith(followUp.prompt);
+    expect(go.onAskNow).toHaveBeenCalledWith(followUp.prompt, {
+      planOrigin: "nyx",
+      planTrigger: "follow_up",
+    });
     expect(go.onOpen).not.toHaveBeenCalled();
   });
 
@@ -830,6 +937,21 @@ describe("Home", () => {
     expect(go.onOpen).toHaveBeenCalledWith("automations");
     expect(go.onAskNow).toHaveBeenCalledTimes(1);
     expect(go.onAsk).not.toHaveBeenCalled();
+  });
+
+  it("Shift+click on Home's chip puts it in Chat's box, and × offers to undo or mute it", async () => {
+    api.getHome.mockResolvedValue(PAGE);
+    api.quickChips.mockResolvedValue([
+      { id: "pred-1", label: "Plan my day", value: "Plan my day", action: "ask", hint: "", primary: true },
+    ]);
+    const go = routes();
+    render(<Home {...go} remote={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Plan my day" }), { shiftKey: true, detail: 1 });
+    expect(go.onAsk).toHaveBeenCalledWith("Plan my day");
+    expect(go.onAskNow).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Plan my day" }));
+    await userEvent.click(screen.getByRole("button", { name: "Don't suggest again" }));
+    await waitFor(() => expect(api.settleHiddenChip.mock.calls).toEqual([["home", "pred-1", "mute"]]));
   });
 
   it("a game's note chip opens the note dialog instead of asking, and Save keeps the note", async () => {

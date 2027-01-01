@@ -10,18 +10,21 @@ import {
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { Item } from "../../Chat";
-import { onlyFoldsChanged, type Fold, type TraceItem } from "../trace-tree/trace";
+import { onlyFoldsChanged, type Fold, type TraceEntry } from "../trace-tree/trace";
 
 export type VirtualLogRow =
   | {
       type: "trace";
       key: string;
+      segmentKey: string;
       start: number;
       end: number;
-      items: TraceItem[];
+      itemIndices: number[];
+      items: TraceEntry[];
       fold: Fold | undefined;
       live: boolean;
       active: boolean;
+      grouped: boolean;
     }
   | {
       type: "single";
@@ -55,9 +58,12 @@ type VirtualizedTranscriptProps = {
   renderRow: (row: VirtualLogRow, lastRow: boolean) => ReactNode;
 };
 
-/** The log row a find match is on: each row sits right after its hidden
- * `data-row` marker. A tools group shares one card after several markers. */
+/** The log row a find match is on: an expanded commentary node inside a group
+ * matches directly; otherwise each row sits right after its hidden `data-row`
+ * marker. A tools group shares one card after several markers. */
 function findRow(log: HTMLElement, i: number): Element | null {
+  const commentary = log.querySelector(`[data-node="commentary"][data-row="${i}"]`);
+  if (commentary) return commentary;
   let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
   while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
   if (next?.classList.contains("msg-block")) {
@@ -102,14 +108,19 @@ export function estimateVirtualRowHeight(row: VirtualLogRow | undefined, stayOpe
     const media = row.items.filter((it) => it.kind === "tool" && (it.picture || it.video)).length * 280;
     if ((row.fold ?? (stayOpen ? "expanded" : "minimized")) === "minimized") return (row.live ? 56 : 38) + media;
     return row.items.reduce(
-      (sum, it) => sum + (it.kind === "thought" ? Math.ceil((it.text.length || 40) / 70) * 20 + 8 : 28),
+      (sum, it) =>
+        sum +
+        (it.kind === "thought" || it.kind === "commentary"
+          ? Math.ceil((it.text.length || 40) / 70) * 20 + 8
+          : 28),
       38 + media,
     );
   }
   const item = row.item;
   if (item.kind === "user" || item.kind === "assistant") {
-    const lineBreaks = item.text ? item.text.split("\n").length - 1 : 0;
-    const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
+    const text = item.text;
+    const lineBreaks = text ? text.split("\n").length - 1 : 0;
+    const approxLines = 1 + lineBreaks + Math.floor((text?.length ?? 0) / 72);
     return Math.min(480, Math.max(54, approxLines * 22 + 34));
   }
   if (item.kind === "halted" || item.kind === "interrupted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;

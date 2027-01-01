@@ -438,6 +438,17 @@ pub(crate) async fn set_local_dynamic(
     off_main(move || local_ai::set_dynamic(&dir, on)).await?
 }
 
+/// Settings → Local AI → Include a dedicated local coding model.
+#[tauri::command]
+pub(crate) async fn set_local_coding(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::set_coding(&dir, on)).await?
+}
+
 /// Settings → Local AI → Use Local AI on this computer.
 #[tauri::command]
 pub(crate) async fn set_local_use(
@@ -604,12 +615,13 @@ pub(crate) async fn compare_local_engines(state: State<'_, ShellState>) -> Resul
 }
 
 #[tauri::command]
-pub(crate) fn start_local_engine_download(
+pub(crate) async fn start_local_engine_download(
     app: AppHandle,
     state: State<'_, ShellState>,
 ) -> Result<local_engine::EngineInfo, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
-    local_engine::start_engine(app, state.config_dir.clone())
+    let dir = state.config_dir.clone();
+    off_main(move || local_engine::start_engine(app, dir)).await?
 }
 
 #[tauri::command]
@@ -619,13 +631,14 @@ pub(crate) fn cancel_local_engine_download() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) fn start_local_drafter_download(
+pub(crate) async fn start_local_drafter_download(
     app: AppHandle,
     state: State<'_, ShellState>,
     target_id: String,
 ) -> Result<Option<local_engine::DraftOffer>, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
-    local_engine::start_drafter(app, state.config_dir.clone(), target_id)
+    let dir = state.config_dir.clone();
+    off_main(move || local_engine::start_drafter(app, dir, target_id)).await?
 }
 
 #[tauri::command]

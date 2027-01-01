@@ -322,6 +322,7 @@ fn ac2_blocked_drafter_mmproj_absent_and_catalog_not_duplicated() {
 #[test]
 fn ac3_starter_caps_follow_size_table_and_are_provisional() {
     // Pure table: bigger bucket never scores lower (also covered in nyx-core).
+    use nyx_core::local_setup::UseCase;
     use nyx_core::local_starter::{raw_skills, SizeBucket};
     let xs = raw_skills(SizeBucket::Xs);
     let xl = raw_skills(SizeBucket::Xl);
@@ -329,13 +330,23 @@ fn ac3_starter_caps_follow_size_table_and_are_provisional() {
     assert!(xl.chat >= xs.chat);
     assert!(xl.code >= xs.code);
 
-    let card_s = local::starter_card(2_000);
-    let card_l = local::starter_card(10_000);
+    let card_s = local::starter_card(2_000, UseCase::GeneralChat);
+    let card_l = local::starter_card(10_000, UseCase::GeneralChat);
     assert!(card_l.intelligence >= card_s.intelligence);
     assert!(card_s.probation);
     assert!(card_s.roles.iter().any(|r| r == "starter"));
     assert!(card_l.probation);
     assert_eq!(card_s.caps.search, None);
+
+    // A coder the user added starts above a general model its size on code.
+    let code_of = |name: &str| {
+        local::discovered_model_meta(Path::new(name), None, 20_000 * 1_024 * 1_024)
+            .and_then(|m| m.card.caps.code)
+    };
+    assert_eq!(code_of("StarCoder2-33B-Q4_K_M.gguf"), Some(70));
+    assert_eq!(code_of("Devstral-Small-2-24B-custom.gguf"), Some(70));
+    assert_eq!(code_of("Some-General-34B-Q4_K_M.gguf"), Some(58));
+    assert_eq!(code_of("Qwen3-32B-Q4_K_M.gguf"), Some(58));
 
     let fx = Fixtures::build();
     let _env = EnvGuard::pin(&[
@@ -400,4 +411,19 @@ fn ac5_local_ai_off_lists_nothing() {
         LocalSource.fetch().is_err(),
         "off must list nothing (err), as today"
     );
+}
+
+#[test]
+fn a_general_model_a_coder_shares_its_family_with_is_not_a_coder() {
+    for general in ["local:qwen3:4b", "local:qwen3:30b"] {
+        assert!(!local::is_coding_local_id(general), "{general}");
+    }
+    for coder in [
+        "local:qwen3-coder:30b",
+        "local:qwen2.5-coder:14b",
+        "local:devstral",
+        "qwen3-coder-30b-a3b-instruct-q4_k_m",
+    ] {
+        assert!(local::is_coding_local_id(coder), "{coder}");
+    }
 }

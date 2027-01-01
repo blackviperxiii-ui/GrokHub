@@ -481,7 +481,8 @@ pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 /// How every refusal for a missing folder begins.
 pub(crate) const NO_WORKSPACE_START: &str = "No workspace in this chat";
 /// A tool that needs a folder, and this chat has none.
-pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
+pub const NO_WORKSPACE: &str =
+    "No workspace in this chat. Pick a folder or call project_folder to create or attach a working folder, then try this again.";
 
 pub fn decide(gate: &Gate, name: &str, latched_always: bool, desk: Option<DeskFlags>) -> Decision {
     decide_in(gate, name, latched_always, desk, false)

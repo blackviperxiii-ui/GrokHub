@@ -63,7 +63,8 @@ export interface SliceRequest {
   model: string;
   machine: string;
   process: string;
-  filaments: { name: string; pressureAdvance: number | null }[];
+  printer?: string;
+  filaments: { spoolId?: string; name: string; pressureAdvance: number | null }[];
   purpose: Purpose;
   supports: boolean;
   brim: boolean;
@@ -78,6 +79,8 @@ export interface SliceRequest {
   loaded?: string[];
   keepSlots?: boolean;
   skipCalibration?: boolean;
+  /** Optional AI review id to link accepted decisions to the sliced job. */
+  reviewId?: string;
 }
 
 export interface SettingRepair {

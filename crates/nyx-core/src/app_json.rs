@@ -23,13 +23,9 @@ const PREF_SYNC_META_FILE: &str = "sync-prefs-meta.json";
 pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     // Appearance
     "theme",
-    "textSize",
     "reduceMotion",
     "chatObjectives",
     "imagineWall",
-    "desktopNyx",
-    "desktopNyxAdult",
-    "desktopNyxOutfit",
     // Personality
     "personality",
     "explicitPersonalities",
@@ -40,26 +36,23 @@ pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     "behavior",
     "alwaysCollapseThoughts",
     "showThinking",
-    "dockPanels",
-    "notifications",
-    "notifyImportant",
     "promptCleanup",
     "focusHelp",
     "selfImproveQuiet",
-    "screenshotExplain",
     "autoFixes",
     "proactiveReminders",
     "pauseFailingAutomations",
     "skillCurator",
     "goalPin",
     "focusStep",
-    "memory_backend",
     "memory_writes",
     "dreamHour",
-    "dream_model",
     "amrRetentionDays",
     "personalLocations",
 ];
+
+/// Opt-in for syncing saved personal locations. Default false.
+pub const SYNC_PERSONAL_LOCATIONS_KEY: &str = "syncPersonalLocations";
 
 /// The key older builds kept a personality pick under. Nyx is the only
 /// voice, so it always reads, syncs and saves as empty (Nyx).
@@ -171,16 +164,80 @@ pub fn patch(config_dir: &Path, changes: &[(&str, Value)]) -> Result<(), String>
     })
 }
 
+fn snapshot_safe(map: &Map<String, Value>) -> BTreeMap<String, Option<Value>> {
+    let mut out = BTreeMap::new();
+    for key in SAFE_APP_PREF_KEYS {
+        out.insert((*key).to_string(), map.get(*key).cloned());
+    }
+    out
+}
+
+fn stamp_pref_edits(
+    config_dir: &Path,
+    before: &BTreeMap<String, Option<Value>>,
+    after: &Map<String, Value>,
+) {
+    let now = crate::now_ms();
+    let mut meta = read_pref_sync_meta(config_dir);
+    let mut dirty = false;
+    for key in SAFE_APP_PREF_KEYS {
+        let prev = before.get(*key).cloned().flatten();
+        let next = after.get(*key).cloned();
+        if prev == next {
+            continue;
+        }
+        let hlc = crate::sync_clock::tick_now(config_dir, "local", now)
+            .unwrap_or_else(|_| crate::sync_clock::Hlc::from_ms(now, "local"));
+        match next {
+            Some(val) => {
+                let hash = hex::encode(pref_value_hash(&val));
+                meta.keys.insert(
+                    (*key).to_string(),
+                    PrefSyncStamp {
+                        hash,
+                        updated_ms: hlc.physical_ms.max(now),
+                        hlc,
+                        gone: false,
+                    },
+                );
+            }
+            None => {
+                meta.keys.insert(
+                    (*key).to_string(),
+                    PrefSyncStamp {
+                        hash: String::new(),
+                        updated_ms: hlc.physical_ms.max(now),
+                        hlc,
+                        gone: true,
+                    },
+                );
+            }
+        }
+        dirty = true;
+    }
+    if dirty {
+        let _ = write_pref_sync_meta(config_dir, &meta);
+    }
+}
+
 /// Change the top-level object under the lock (set or remove keys); every
 /// key `change` leaves alone stays as it is.
 pub fn edit(config_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
     let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let _file = lock_file(config_dir)?;
     let mut map = read(config_dir)?;
+    let before = snapshot_safe(&map);
     change(&mut map);
     single_voice(&mut map);
-    let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
-    crate::pulse_writer::write_atomic(&path(config_dir), &text)
+    let wakes_sync = snapshot_safe(&map) != before;
+    let text =
+        serde_json::to_string_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
+    crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
+    stamp_pref_edits(config_dir, &before, &map);
+    if wakes_sync {
+        crate::sync_signal::local_write();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -194,6 +251,10 @@ struct PrefSyncMeta {
 struct PrefSyncStamp {
     hash: String,
     updated_ms: u64,
+    #[serde(default)]
+    hlc: crate::sync_clock::Hlc,
+    #[serde(default)]
+    gone: bool,
 }
 
 fn read_pref_sync_meta(config_dir: &Path) -> PrefSyncMeta {
@@ -226,9 +287,28 @@ fn value_contains_secret(val: &Value) -> bool {
 /// Export only allowlisted appearance, personality, and chip/behavior preferences
 /// from `app.json`. Device hardware, paths, `preferred_model`, `AccessMode`,
 /// `ConsentLedger`, and secrets are strictly excluded.
+///
+/// Stamps newly seen values into pref sync meta (for the wire).
 pub fn export_safe_app_prefs(
     config_dir: &Path,
     now_ms: u64,
+) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    export_safe_app_prefs_inner(config_dir, now_ms, true)
+}
+
+/// Scan allowlisted prefs without writing stamps. Used by item-log refresh before
+/// an inbound apply so a local HLC is not invented that would beat the peer's edit.
+pub fn scan_safe_app_prefs(
+    config_dir: &Path,
+    now_ms: u64,
+) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
+    export_safe_app_prefs_inner(config_dir, now_ms, false)
+}
+
+fn export_safe_app_prefs_inner(
+    config_dir: &Path,
+    now_ms: u64,
+    persist_stamps: bool,
 ) -> Result<Vec<crate::hub_sync::SyncPrefEntry>, String> {
     if !path(config_dir).is_file() {
         return Ok(Vec::new());
@@ -247,26 +327,38 @@ pub fn export_safe_app_prefs(
         if value_contains_secret(val) {
             continue;
         }
+        if *key == "personalLocations" && !bool_or(config_dir, SYNC_PERSONAL_LOCATIONS_KEY, false) {
+            continue;
+        }
         let hash = hex::encode(pref_value_hash(val));
-        let updated_ms = match meta.keys.get(*key) {
-            Some(prev) if prev.hash == hash => prev.updated_ms,
+        let (updated_ms, hlc) = match meta.keys.get(*key) {
+            Some(prev) if prev.hash == hash && !prev.gone => (prev.updated_ms, prev.hlc.clone()),
             prev => {
                 let ts = now_ms.max(prev.map_or(1, |p| p.updated_ms.saturating_add(1)));
-                meta.keys.insert(
-                    (*key).to_string(),
-                    PrefSyncStamp {
-                        hash,
-                        updated_ms: ts,
-                    },
-                );
-                meta_dirty = true;
-                ts
+                let hlc = prev
+                    .filter(|p| !p.hlc.is_zero() && p.hash == hash)
+                    .map(|p| p.hlc.clone())
+                    .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(ts, "local"));
+                if persist_stamps {
+                    meta.keys.insert(
+                        (*key).to_string(),
+                        PrefSyncStamp {
+                            hash,
+                            updated_ms: ts,
+                            hlc: hlc.clone(),
+                            gone: false,
+                        },
+                    );
+                    meta_dirty = true;
+                }
+                (ts, hlc)
             }
         };
         out.push(crate::hub_sync::SyncPrefEntry {
             key: (*key).to_string(),
             value: val.clone(),
             updated_ms,
+            hlc: Some((&hlc).into()),
         });
     }
     if meta_dirty {
@@ -293,9 +385,15 @@ pub fn merge_safe_app_prefs(
     let mut meta = read_pref_sync_meta(config_dir);
     let mut meta_dirty = false;
     let mut to_apply: Vec<(String, Value, String, u64)> = Vec::new();
+    let _ = now_ms;
 
     for entry in incoming {
         if !is_safe_pref_key(&entry.key) || value_contains_secret(&entry.value) {
+            continue;
+        }
+        if entry.key == "personalLocations"
+            && !bool_or(config_dir, SYNC_PERSONAL_LOCATIONS_KEY, false)
+        {
             continue;
         }
         let value = one_voice(&entry.key, &entry.value);
@@ -305,25 +403,25 @@ pub fn merge_safe_app_prefs(
         if let Some(local_val) = current.get(&entry.key) {
             let local_hash_bytes = pref_value_hash(local_val);
             let local_hash = hex::encode(local_hash_bytes);
-            let local_ms = match meta.keys.get(&entry.key) {
-                Some(prev) if prev.hash == local_hash => prev.updated_ms,
-                _ => {
-                    let ts = now_ms;
-                    meta.keys.insert(
-                        entry.key.clone(),
-                        PrefSyncStamp {
-                            hash: local_hash.clone(),
-                            updated_ms: ts,
-                        },
-                    );
-                    meta_dirty = true;
-                    ts
+            let (local_ms, local_hlc) = match meta.keys.get(&entry.key) {
+                Some(prev) if prev.hash == local_hash && !prev.gone => {
+                    (prev.updated_ms, prev.hlc.clone())
                 }
+                Some(prev) => (prev.updated_ms, prev.hlc.clone()),
+                // No stamp yet: treat the local value as older so the first
+                // inbound edit still lands. A later local `edit`/`patch` stamps.
+                None => (0, crate::sync_clock::Hlc::default()),
             };
             if local_val == &value {
                 continue;
             }
-            if (entry.updated_ms, inc_hash_bytes) <= (local_ms, local_hash_bytes) {
+            if let Some(remote) = entry.hlc.as_ref().map(crate::sync_clock::Hlc::from) {
+                if !local_hlc.is_zero()
+                    && remote.cmp_total(&local_hlc) != std::cmp::Ordering::Greater
+                {
+                    continue;
+                }
+            } else if (entry.updated_ms, inc_hash_bytes) <= (local_ms, local_hash_bytes) {
                 continue;
             }
         }
@@ -338,11 +436,18 @@ pub fn merge_safe_app_prefs(
             serde_json::to_string_pretty(&Value::Object(current)).map_err(|e| e.to_string())?;
         crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
         for (k, _, h, ts) in &to_apply {
+            let hlc = incoming
+                .iter()
+                .find(|e| e.key == *k)
+                .and_then(|e| e.hlc.as_ref().map(crate::sync_clock::Hlc::from))
+                .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(*ts, ""));
             meta.keys.insert(
                 k.clone(),
                 PrefSyncStamp {
                     hash: h.clone(),
                     updated_ms: *ts,
+                    hlc,
+                    gone: false,
                 },
             );
         }
@@ -353,6 +458,97 @@ pub fn merge_safe_app_prefs(
         write_pref_sync_meta(config_dir, &meta)?;
     }
     Ok(to_apply.len())
+}
+
+/// Tombstones for allowlisted keys that were removed locally.
+pub fn export_gone_prefs(config_dir: &Path) -> Vec<crate::hub_sync::GonePref> {
+    let meta = read_pref_sync_meta(config_dir);
+    let map = read(config_dir).unwrap_or_default();
+    let mut out = Vec::new();
+    for key in SAFE_APP_PREF_KEYS {
+        if map.contains_key(*key) {
+            continue;
+        }
+        if let Some(stamp) = meta.keys.get(*key)
+            && stamp.gone
+        {
+            out.push(crate::hub_sync::GonePref {
+                key: (*key).to_string(),
+                updated_ms: stamp.updated_ms,
+                hlc: Some((&stamp.hlc).into()),
+            });
+        }
+    }
+    out
+}
+
+/// Apply remote preference tombstones: remove the key so the default applies.
+pub fn merge_gone_prefs(
+    config_dir: &Path,
+    incoming: &[crate::hub_sync::GonePref],
+    now_ms: u64,
+) -> Result<usize, String> {
+    if incoming.is_empty() {
+        return Ok(0);
+    }
+    let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = lock_file(config_dir)?;
+    let mut current = read(config_dir)?;
+    let mut meta = read_pref_sync_meta(config_dir);
+    let mut applied = 0usize;
+    for gone in incoming {
+        if !is_safe_pref_key(&gone.key) {
+            continue;
+        }
+        if gone.key == "personalLocations"
+            && !current
+                .get(SYNC_PERSONAL_LOCATIONS_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let remote = gone
+            .hlc
+            .as_ref()
+            .map(crate::sync_clock::Hlc::from)
+            .unwrap_or_else(|| crate::sync_clock::Hlc::from_ms(gone.updated_ms, ""));
+        if let Some(local) = meta.keys.get(&gone.key)
+            && !local.hlc.is_zero()
+            && local.hlc.cmp_total(&remote) != std::cmp::Ordering::Less
+        {
+            continue;
+        }
+        current.remove(&gone.key);
+        meta.keys.insert(
+            gone.key.clone(),
+            PrefSyncStamp {
+                hash: String::new(),
+                updated_ms: gone.updated_ms.max(now_ms),
+                hlc: remote,
+                gone: true,
+            },
+        );
+        applied += 1;
+    }
+    if applied > 0 {
+        let text =
+            serde_json::to_string_pretty(&Value::Object(current)).map_err(|e| e.to_string())?;
+        crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
+        write_pref_sync_meta(config_dir, &meta)?;
+    }
+    Ok(applied)
+}
+
+/// Local receiver caps for handshake / pull query.
+pub fn local_sync_caps(config_dir: &Path) -> crate::hub_sync::SyncCaps {
+    crate::hub_sync::SyncCaps {
+        chat_state: true,
+        personal_locations: bool_or(config_dir, SYNC_PERSONAL_LOCATIONS_KEY, false),
+        attachment_max_bytes: Some(crate::sync_settings::effective_attachment_max_bytes(
+            config_dir,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +723,8 @@ mod tests {
         assert!(keys.contains(&"alwaysCollapseThoughts"));
         assert!(keys.contains(&"focusHelp"));
         assert!(SAFE_APP_PREF_KEYS.contains(&"personalLocations"));
+        assert!(!SAFE_APP_PREF_KEYS.contains(&"textSize"));
+        assert!(!SAFE_APP_PREF_KEYS.contains(&"dream_model"));
         for forbidden in [
             "preferred_model",
             "AccessMode",
@@ -544,16 +742,19 @@ mod tests {
             key: "AccessMode".into(),
             value: json!("Full"),
             updated_ms: 9_999_999_999_999,
+            hlc: None,
         });
         exported.push(crate::hub_sync::SyncPrefEntry {
             key: "preferred_model".into(),
             value: json!("evil-model"),
             updated_ms: 9_999_999_999_999,
+            hlc: None,
         });
         exported.push(crate::hub_sync::SyncPrefEntry {
             key: "ConsentLedger".into(),
             value: json!({"bypass":true}),
             updated_ms: 9_999_999_999_999,
+            hlc: None,
         });
 
         let count = merge_safe_app_prefs(&d_b, &exported, 1_791_500_001_000).unwrap();
@@ -601,6 +802,7 @@ mod tests {
                 key: "personality".into(),
                 value: json!("pirate"),
                 updated_ms: 9_999_999_999_999,
+                hlc: None,
             }],
             1_791_700_001_000,
         )
@@ -620,16 +822,19 @@ mod tests {
         .unwrap();
         let dir_a = d.clone();
         let dir_b = d.clone();
-        let t1 = std::thread::spawn(move || export_safe_app_prefs(&dir_a, 1_791_600_000_000));
+        let stamp = crate::now_ms().saturating_add(5_000);
+        let t1 =
+            std::thread::spawn(move || export_safe_app_prefs(&dir_a, stamp.saturating_sub(5_000)));
         let t2 = std::thread::spawn(move || {
             merge_safe_app_prefs(
                 &dir_b,
                 &[crate::hub_sync::SyncPrefEntry {
                     key: "theme".into(),
                     value: json!("ops-dark"),
-                    updated_ms: 1_791_600_005_000,
+                    updated_ms: stamp,
+                    hlc: None,
                 }],
-                1_791_600_005_000,
+                stamp,
             )
         });
         assert!(t1.join().unwrap().is_ok());

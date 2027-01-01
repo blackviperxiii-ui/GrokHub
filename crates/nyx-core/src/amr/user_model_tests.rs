@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
-use crate::hub_sync::{build_hub_snapshot, HubMemoryFile};
 
 const NOW: u64 = 1_791_374_400_000;
 
@@ -274,13 +273,6 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
     assert_eq!(index.search("keel").unwrap(), vec![gone.clone()]);
     drop(index);
     let user_md = "# You\n- My boat is called Keel\n- I like dark roast coffee\n";
-    let files = || {
-        vec![HubMemoryFile {
-            name: "USER.md".into(),
-            content: user_md.into(),
-            updated_at: 1,
-        }]
-    };
 
     forget_node(&store, &gone, UserForget::from_click(), NOW).unwrap();
 
@@ -288,22 +280,9 @@ fn forget_leaves_recall_the_index_and_the_hub_snapshot() {
     let index = AmrIndex::open(&store.index_path()).unwrap();
     assert_eq!(index.ids().unwrap(), vec![keep.id().unwrap().to_string()]);
     assert_eq!(index.search("keel").unwrap(), Vec::<String>::new());
-    let snap = build_hub_snapshot(
-        "d1",
-        "cabin",
-        9,
-        vec![],
-        serde_json::json!({}),
-        vec![],
-        vec![],
-        strip_forgotten(&store, files()),
-    );
-    assert_eq!(
-        snap.memory_files[0].content,
-        "# You\n- I like dark roast coffee\n"
-    );
-    let json = serde_json::to_string(&snap).unwrap();
-    assert!(!json.contains("Keel"), "{json}");
+    let stripped = strip_forgotten(&store, user_md);
+    assert_eq!(stripped, "# You\n- I like dark roast coffee\n");
+    assert!(!stripped.contains("Keel"), "{stripped}");
     let note =
         fs::read_to_string(store.root().join("dreams").join("forget-2026-10-07.md")).unwrap();
     assert_eq!(note, format!("- forgot {gone} (you asked)\n"));
@@ -420,6 +399,10 @@ fn secrets_passwords_and_codes_never_reach_a_node() {
     assert_eq!(store.node_file_count(), 1);
     assert_eq!(unsafe_to_learn("Book the 9:30 standup"), None);
     assert_eq!(unsafe_to_learn("Review code 4 PRs"), None);
+    assert_eq!(unsafe_to_learn("the pier pin is blue"), None);
+    assert_eq!(unsafe_to_learn("the quay lamp is green"), None);
+    assert!(unsafe_to_learn("my PIN is 4471").is_some());
+    assert!(unsafe_to_learn("ATM pin code 9912").is_some());
 }
 
 #[test]
@@ -805,21 +788,11 @@ fn a_line_a_live_node_still_holds_is_not_stripped_or_proposed_for_removal() {
     store.remember(&line("mem-bbbbbbbbbbbb")).unwrap();
     store.forget("import-aaaaaaaaaaaa").unwrap();
     let user_md = "# You\n- Prefers short commit titles\n";
-    let files = vec![HubMemoryFile {
-        name: "USER.md".into(),
-        content: user_md.into(),
-        updated_at: 1,
-    }];
-    assert_eq!(strip_forgotten(&store, files)[0].content, user_md);
+    assert_eq!(strip_forgotten(&store, user_md), user_md);
     assert!(reflect_diff(&store, user_md).remove.is_empty());
     // Once the live copy is forgotten too, the line goes.
     store.forget("mem-bbbbbbbbbbbb").unwrap();
-    let files = vec![HubMemoryFile {
-        name: "USER.md".into(),
-        content: user_md.into(),
-        updated_at: 1,
-    }];
-    assert_eq!(strip_forgotten(&store, files)[0].content, "# You\n");
+    assert_eq!(strip_forgotten(&store, user_md), "# You\n");
     assert_eq!(
         reflect_diff(&store, user_md).remove,
         vec!["- Prefers short commit titles".to_string()]
@@ -1642,6 +1615,69 @@ fn wipe_closes_both_cleanup_undos_and_preserves_unrelated_backup_nodes() {
         assert!(!path.join("nodes/noise-wipe-fixture.md").exists());
         assert!(path.join("nodes/project-wipe-fixture.md").is_file());
     }
+}
+
+#[test]
+fn same_topic_value_change_supersedes_unprotected_inferred_memory() {
+    use crate::amr::write::{remember_context, Remembered};
+
+    let tmp = Tmp::new("topic-value-change");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let first = ContextCard {
+        summary: "Uses 16 GB RAM".into(),
+        category: "hardware".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let old = remember_context(&store, &first, time).unwrap();
+    assert!(matches!(old, Remembered::New(_)), "{old:?}");
+    let updated = ContextCard {
+        summary: "Uses 32 GB RAM".into(),
+        category: "hardware".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let next = remember_context(&store, &updated, time + 1).unwrap();
+    assert!(matches!(next, Remembered::New(_)), "{next:?}");
+    assert_ne!(next.id(), old.id());
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].text, "Uses 32 GB RAM");
+    assert!(store.superseded_ids().contains(old.id()));
+}
+
+#[test]
+fn automatic_dedup_never_deletes_user_authored_memory() {
+    use crate::amr::write::{remember_context, Remembered};
+
+    let tmp = Tmp::new("user-authored-kept");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let user = remember_line(
+        &store,
+        &LineWrite {
+            text: "Uses 16 GB RAM",
+            source: "user",
+            tags: vec!["explicit".into()],
+            confidence: 0.95,
+            revive: false,
+        },
+        time,
+    )
+    .unwrap();
+    let auto = ContextCard {
+        summary: "Uses 32 GB RAM".into(),
+        source: "reflect:context".into(),
+        ..ContextCard::default()
+    };
+    let result = remember_context(&store, &auto, time + 1).unwrap();
+    assert_eq!(result.id(), user.id());
+    assert!(matches!(result, Remembered::Known(_)));
+    let saved = store.live_node(user.id()).unwrap();
+    assert_eq!(saved.body.trim(), "Uses 16 GB RAM");
+    assert_eq!(store.recallable().0.len(), 1);
+    assert!(!store.superseded_ids().contains(user.id()));
 }
 
 #[test]

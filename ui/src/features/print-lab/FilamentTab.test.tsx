@@ -105,6 +105,53 @@ describe("FilamentTab", () => {
     });
   });
 
+  it("saves measured values by nozzle without weighing the spool again", async () => {
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Edit Creality Hyper PLA" }));
+    const form = within(screen.getByRole("form", { name: "Edit spool" }));
+    await user.click(form.getByText("Calibration measurements (optional)"));
+    const diameter = form.getByLabelText("Nozzle diameter (mm)");
+    await user.type(diameter, "0.4");
+    await user.type(form.getByLabelText("Measured pressure advance (s)"), "0.032");
+    await user.type(form.getByLabelText("Flow ratio"), "0.98");
+    await user.type(form.getByLabelText("Max volumetric flow (mm³/s)"), "16");
+    await user.type(form.getByLabelText("Measured size (% of designed size)"), "99");
+    await user.clear(diameter);
+    await user.type(diameter, "0.6");
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(null);
+    await user.click(form.getByRole("button", { name: "0.4 mm" }));
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(0.98);
+    await user.click(form.getByRole("button", { name: "Save" }));
+    const [edit] = vi.mocked(ledgerApi.saveSpool).mock.calls[0];
+    expect(edit.grams).toBeUndefined();
+    expect(edit.measurements).toEqual([{
+      printer: "K2", material: "PLA", nozzle: 0.4, pressureAdvance: 0.032, flowRatio: 0.98,
+      maxVolumetricSpeed: 16, shrinkagePct: 99,
+    }]);
+  });
+
+  it("shows unitless measurements for correction and clears only the selected pair", async () => {
+    vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({ spools: [{
+      ...RED, calibrations: [
+        { printer: "K2", nozzle: 0.4, material: "PLA", flowRatio: 1.01, shrinkagePct: 1, measuredAtMs: 5 },
+        { printer: "K2", nozzle: 0.6, material: "PLA", flowRatio: 1.02, measuredAtMs: 6 },
+      ],
+    }], resins: [] });
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Edit Creality Hyper PLA" }));
+    const form = within(screen.getByRole("form", { name: "Edit spool" }));
+    await user.click(form.getByText("Calibration measurements (optional)"));
+    expect(form.getByText(/Unknown size units.*XY 1/)).toBeVisible();
+    expect(form.getByLabelText("Measured size (% of designed size)")).toHaveValue(null);
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(1.01);
+    await user.click(form.getByRole("button", { name: "Clear measurements" }));
+    expect(form.getByLabelText("Flow ratio")).toHaveValue(null);
+    await user.click(form.getByRole("button", { name: "Save" }));
+    expect(ledgerApi.saveSpool).toHaveBeenCalledWith(expect.objectContaining({
+      id: RED.id, measurements: [{ printer: "K2", material: "PLA", nozzle: 0.4 }],
+    }));
+  });
+
   it("shows an RFID mismatch and takes the RFID weight on request", async () => {
     const user = await open();
     const card = within(screen.getByRole("listitem", { name: "Creality Hyper PLA" }));
@@ -200,7 +247,17 @@ describe("FilamentTab", () => {
     const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
     expect(screen.queryByRole("group", { name: "How did vase turn out?" })).not.toBeInTheDocument();
     expect(within(asked).getAllByRole("button").map((b) => b.textContent)).toEqual([
-      "Great", "Stringing", "Adhesion issue", "Support marks", "Warping",
+      "Great",
+      "Stringing",
+      "Adhesion issue",
+      "Support marks",
+      "Warping",
+      "Fused joints",
+      "Poor overhangs",
+      "Under-extrusion",
+      "Over-extrusion",
+      "Layer shift",
+      "Spaghetti",
     ]);
 
     vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
@@ -216,5 +273,72 @@ describe("FilamentTab", () => {
     await user.click(within(asked).getByRole("button", { name: "Stringing" }));
     expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", null);
     await waitFor(() => expect(within(asked).getByRole("button", { name: "Stringing" })).toHaveAttribute("aria-pressed", "false"));
+  });
+
+  it("shows a Vision Guard badge with single-click Confirm without modals", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    const running: PastPrint = {
+      ...CUBE,
+      key: "creality:6:6",
+      name: "vase",
+      end: "running",
+      ended: null,
+      rating: { outcome: "layerShift", atMs: 13, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [running, tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([running, { ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    expect(await screen.findByText("Vision Guard detected: Layer shift")).toBeVisible();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    expect(within(asked).getByText("Vision Guard: Spaghetti")).toBeVisible();
+    expect(within(asked).getByText(/Detected by Vision Guard/)).toBeVisible();
+
+    await user.click(within(asked).getByRole("button", { name: "Confirm Vision Guard rating Spaghetti for cube" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "spaghetti");
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("clears or overrides a Vision Guard rating in one click", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([{ ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    await user.click(within(asked).getByRole("button", { name: "Clear Vision Guard rating for cube" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", null);
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("overrides a Vision Guard rating directly with another outcome pill", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([{ ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    await user.click(within(asked).getByRole("button", { name: "Layer shift" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "layerShift");
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(within(asked).getByRole("button", { name: "Layer shift" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

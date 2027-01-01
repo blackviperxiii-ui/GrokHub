@@ -111,7 +111,7 @@ fn a_tools_image_stays_in_its_turn_and_a_compactions_text_is_in_none() {
         ),
         line(
             Role::User,
-            "<standing-rules>Keep it short.</standing-rules>",
+            "<standing_rules>Keep it short.</standing_rules>",
         ),
         line(Role::User, "read the lisbon map"),
         line(Role::Tools, "read_file"),
@@ -295,15 +295,18 @@ fn a_compacted_chat_groups_from_its_kept_ask_not_the_summary() {
             )
         })
         .collect();
+    // Full history stays visible across compaction (#3595); summary/rules are
+    // model-only and never replace earlier turns, so the group starts at the
+    // original first ask.
     assert_eq!(
         shape,
         vec![(
-            2,
+            0,
             5,
-            "lisbon hotels near the river",
+            "plan the lisbon trip",
             Some(102 * MIN),
             Some(104 * MIN),
-            4
+            6
         )]
     );
     assert_eq!((zoom.lines, zoom.compacted), (6, 2));

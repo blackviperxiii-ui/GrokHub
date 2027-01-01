@@ -7,6 +7,8 @@
 //! [`ModelClient`]); a provider you added with your own key (R3b) goes over
 //! [`providers::call_model`], only under its key and your destination grant.
 
+pub mod action_escalate;
+pub mod action_intent;
 pub mod adult;
 pub mod ask;
 pub mod ask_set;
@@ -20,6 +22,7 @@ pub mod capabilities;
 pub mod check;
 pub mod cleanup;
 pub mod coaching;
+pub mod coding_tokens;
 mod cold_start;
 pub mod connectivity;
 pub mod contention;
@@ -92,6 +95,7 @@ mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
+pub mod sticky;
 pub mod local_task;
 pub mod local_tie;
 pub mod local_triage;
@@ -101,7 +105,9 @@ pub mod local_warm;
 pub mod local_worker;
 pub mod log;
 pub mod match_ask;
+pub mod online_availability;
 pub mod orchestration;
+pub mod planner_executor;
 pub mod policy;
 pub mod prefs;
 mod private_text;
@@ -112,9 +118,11 @@ pub mod refresh;
 pub mod refusal_retry;
 pub mod route_mode;
 pub mod score;
+pub mod sequence;
 pub mod session_metrics;
 pub mod signals;
 pub mod sizing;
+pub mod gru_gate;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
@@ -151,6 +159,19 @@ use crate::CancelToken;
 
 pub use intent::{read_intent, IntentCtx, UserIntent};
 pub use live::{route_log, RouteCall, RouteDone};
+
+/// Register routing learner reset hooks with the shared `nyx-core` learning hub.
+pub fn register_learn_forget_hooks() {
+    nyx_core::learn::hub::register_forget_hook("route_bandit", bandit::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_knn", knn::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_feedback", feedback::forget_all);
+    nyx_core::learn::hub::register_forget_hook("route_sequence", sequence::forget_all);
+    nyx_core::learn::hub::register_forget_hook("local_habit", local_habit::forget_all);
+    nyx_core::learn::hub::register_forget_hook("playbook_log", |_| {
+        nyx_core::learn::playbook_log::forget_sessions();
+        Ok(())
+    });
+}
 pub use log::{Chosen, RouteRecord};
 
 /// The provider [`call_model`] knows.
@@ -165,6 +186,10 @@ pub const CLASS_COMPACT: &str = "background:compact";
 
 /// Effort for background calls (judge and fold). A constant, not a setting.
 pub const BACKGROUND_EFFORT: &str = "low";
+
+/// Reason code emitted when a non-casual turn wanted or tried cloud and stayed
+/// local only because no cloud sign-in or provider key was configured.
+pub const CLOUD_WANTED_UNSIGNED: &str = "local:cloud_wanted_unsigned";
 
 /// Plain Chat reply when offline/no online route and Code holds the local sidecar.
 pub const CHAT_CODE_HOLDS_LOCAL_MSG: &str =
@@ -827,6 +852,8 @@ pub struct RouteInput<'a> {
     /// Newest user text for attention (risk / ambiguity / blast radius). Empty
     /// when the call site has none; never stored on the route record.
     pub text: &'a str,
+    /// Earlier user messages (oldest first) for go-ahead action inheritance.
+    pub prior_user: &'a [&'a str],
     /// Learned escalate bias (−2..=+2) from [`feedback`] for this class.
     pub escalate_bias: i8,
     /// This episode already escalated (stronger model mid-flow).
@@ -2367,6 +2394,10 @@ impl Router {
             .loaded_local_model
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let loaded_ctx = local_sidecar::loaded()
+            .and_then(|l| l.launch)
+            .map(|a| u64::from(a.ctx))
+            .filter(|&c| c > 0);
         let ladder_tier = local_ladder::tier_for_turn(
             input.text,
             input.class,
@@ -2376,6 +2407,8 @@ impl Router {
             pick.as_ref(),
             input.size.map(|s| s.size),
             input.heavy_skill,
+            input.prior_user,
+            loaded_ctx,
         );
         // No sign-in or key, and the pick is not a provider you added with its
         // own key and grant: no cloud route can answer this step.
@@ -2429,6 +2462,12 @@ impl Router {
                     || (coding_elig && local::admits_coding(&code_local_gate, id, device_tokens)))
                 && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
+        let engine_build = local_ladder::current_engine_build();
+        let held_for_tools = |id: &str| {
+            (input.needs_tools || surface == local_ladder::LocalSurface::Code)
+                && local_ladder::coding_tool_standing(id, engine_build)
+                    == nyx_core::local_facts::ToolStanding::Held
+        };
         let heavy_local_candidates: Vec<&str> = if input.code_local_only && input.heavy_skill {
             let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);
             reg.models
@@ -2439,6 +2478,7 @@ impl Router {
                         && !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
                         && local::is_code_local_candidate(id)
+                        && !held_for_tools(id)
                         && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                 })
                 .collect()
@@ -2481,7 +2521,8 @@ impl Router {
                 || input.class.trim() == "debug");
         let coding_local_candidates: Vec<&str> =
             if surface == local_ladder::LocalSurface::Code && has_named_local_models {
-                reg.models
+                let mut primary: Vec<&str> = reg
+                    .models
                     .keys()
                     .map(String::as_str)
                     .filter(|id| {
@@ -2489,9 +2530,43 @@ impl Router {
                             && !input.user_bench.matches_model(id)
                             && local::is_local_model(reg, id)
                             && local_ladder::fits_surface(local_ladder::LocalSurface::Code, id)
+                            && !held_for_tools(id)
                             && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
                     })
-                    .collect()
+                    .collect();
+                if primary.is_empty() && code_class_elig {
+                    // Prefer any other fitting non-Held local model before going online.
+                    let alt: Vec<&str> = reg
+                        .models
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|id| {
+                            !input.user_bench.matches_model(id)
+                                && local::is_local_model(reg, id)
+                                && !local::TIERS.contains(id)
+                                && local_ladder::can_chat(id)
+                                && !held_for_tools(id)
+                                && policy::fits(
+                                    reg,
+                                    profiles,
+                                    id,
+                                    code_local_fit,
+                                    &input.spend,
+                                    now_ms,
+                                )
+                        })
+                        .collect();
+                    let clear: Vec<&str> = alt
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            local_ladder::coding_tool_standing(id, engine_build)
+                                == nyx_core::local_facts::ToolStanding::Clear
+                        })
+                        .collect();
+                    primary = if clear.is_empty() { alt } else { clear };
+                }
+                primary
             } else {
                 Vec::new()
             };
@@ -2574,19 +2649,36 @@ impl Router {
             && warm_size
         {
             if input.chat_online_first && has_named_local_models {
-                // Light chat on the chat surface uses the model already
-                // loaded, whatever its kind, never a swap: a load would cost
-                // the turn its speed and step past Dynamic OFF or a model the
-                // user named. With none loaded it starts an installed one.
+                // Light chat keeps whatever warm chat-capable model is already
+                // loaded (no reload), except Reasoning variants — those add
+                // "Thought for Ns" and flap VRAM off the everyday model. With
+                // none suitable loaded, only start a Light local when the
+                // stage already said the turn fits on-device (`stage_fits`);
+                // otherwise chat-online-first leaves the pick to cloud.
                 loaded_local
-                    .filter(|m| !starts_cold && ids.contains(m) && local_ladder::can_chat(m))
+                    .filter(|m| {
+                        !starts_cold
+                            && ids.contains(m)
+                            && local_ladder::can_chat(m)
+                            && (!input.light_chat || local_ladder::fits_casual(m))
+                    })
                     .or_else(|| {
-                        local_ladder::pick_for_tier(
-                            local_ladder::LocalSurface::Chat,
-                            local_ladder::LocalTier::Light,
-                            &chat_local_candidates,
-                        )
-                        .filter(|_| stage_fits)
+                        let light = if input.light_chat {
+                            local_ladder::pick_fastest_casual(&chat_local_candidates).or_else(|| {
+                                local_ladder::pick_for_tier(
+                                    local_ladder::LocalSurface::Chat,
+                                    local_ladder::LocalTier::Light,
+                                    &chat_local_candidates,
+                                )
+                            })
+                        } else {
+                            local_ladder::pick_for_tier(
+                                local_ladder::LocalSurface::Chat,
+                                local_ladder::LocalTier::Light,
+                                &chat_local_candidates,
+                            )
+                        };
+                        light.filter(|_| stage_fits)
                     })
             } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()
@@ -2926,6 +3018,9 @@ impl Router {
                 // the device keeps the step when it may take it.
                 if let Some(id) = local_id.filter(|_| no_keys_ok) {
                     rules.push("local:no_keys".into());
+                    if !input.light_chat && !local_only_mode {
+                        rules.push(CLOUD_WANTED_UNSIGNED.into());
+                    }
                     pick = ModelPick {
                         model: id.to_string(),
                         no_route: false,
@@ -2988,6 +3083,24 @@ impl Router {
                 },
             }
         } else if let Some(id) = loop_local {
+            ModelPick {
+                model: id.to_string(),
+                no_route: false,
+                replaced: None,
+            }
+        } else if let Some(id) = input.episode_model.map(str::trim).filter(|m| {
+            // Residency → episode_model keep for an on-device resident: honor it
+            // before chat-online-first / warm-local so a catalog id pin is not
+            // dropped on the floor. `ids` may omit locals when episode_model is
+            // set (warm_chat requires episode_model.is_none()), so admit via
+            // the warm gate / install check instead of `ids.contains`.
+            !m.is_empty()
+                && local::is_local_model(reg, m)
+                && !input.user_bench.matches_model(m)
+                && (local::eligible(&input.local, input.class, device_tokens)
+                    || local::eligible(&warm_gate, input.class, device_tokens))
+        }) {
+            rules.push("episode:keep".into());
             ModelPick {
                 model: id.to_string(),
                 no_route: false,
@@ -3097,6 +3210,29 @@ impl Router {
                         }
                         .into(),
                     );
+                    if !cloud_benched
+                        && no_keys
+                        && !input.light_chat
+                        && !local_only_mode
+                        && !input.adult
+                        && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+                    {
+                        let cloud_wanted = input
+                            .stage
+                            .is_some_and(|v| v.side == stages::Side::Frontier)
+                            || too_hard
+                            || online_ask
+                            || (input.needs_image && !input.local.sees_pictures)
+                            || input.steer == ladder::Steer::Harder
+                            || matches!(
+                                input.local.capacity.level,
+                                nyx_core::local_governor::Level::Throttle
+                            )
+                            || input.named_model.is_some();
+                        if cloud_wanted {
+                            rules.push(CLOUD_WANTED_UNSIGNED.into());
+                        }
+                    }
                     if input.chat_online_first {
                         rules.push("chat:local_fallback".into());
                     }
@@ -3385,6 +3521,10 @@ mod r2b_tests;
 
 #[cfg(test)]
 mod local_first_tests;
+#[cfg(test)]
+mod swap_log_replay_tests;
+#[cfg(test)]
+mod specialist_override_tests;
 #[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]
@@ -4021,7 +4161,12 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", Some("xhigh"), &s, "fix the typo on line 3 of README.md"),
+                &req(
+                    "grok-4.7",
+                    Some("xhigh"),
+                    &s,
+                    "fix the typo on line 3 of README.md"
+                ),
                 "chat:default"
             )
             .as_deref(),

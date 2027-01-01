@@ -27,7 +27,16 @@ npm run colorshare -- --dir e2e/shots
 npm run colorshare -- --dir e2e/shots --baseline e2e/shots-before
 ```
 
-Linux CI runs this as the non-required `ui-shots` job (`continue-on-error: true`), split into three parallel parts with `SHOTS_PART=1/3` to `3/3`. Each part runs its share of the screens and fails if it skips one of its own; without `SHOTS_PART` one run does them all. Each part uploads its own `ui-shots-N` artifact.
+The disabled CI workflows define a non-required `ui-shots` job (`continue-on-error: true`), split into three parallel parts with `SHOTS_PART=1/3` to `3/3`. Each part runs its share of the screens and fails if it skips one of its own; without `SHOTS_PART` one run does them all. Each part uploads its own `ui-shots-N` artifact.
+
+## Notifications bell and toast layout (local-only)
+
+`notifications-bell-shot.mjs` raises notices through the stubbed shell's events at 1280x720, 1920x1080, 2560x1440, and 3440x1440. It fails when a toast is not bottom-right, touches the bell or the composer, or shows while the bell or the Activity list is open.
+
+```sh
+cd ui
+npm run shot:notifications-bell   # → e2e/shots/notifications-bell/*.png + metrics.json
+```
 
 ## WebKit smoke + axe + screenshots (Order 0.171, local-only)
 

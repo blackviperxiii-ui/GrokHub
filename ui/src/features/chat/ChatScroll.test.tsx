@@ -198,4 +198,50 @@ describe("Chat pinned bottom scroll", () => {
     expect(log.scrollTop).toBe(1100);
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
+
+  it("keeps scrollTop when scrolled up and stays pinned when expanding/collapsing grouped activity", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "chat-scroll-group",
+      title: "grouped scroll",
+      lines: [
+        { role: "user", text: "investigate" },
+        { role: "assistant", text: "Mid-run commentary line" },
+        { role: "tools", text: "read_file, grep_files" },
+        { role: "assistant", text: "Done." },
+      ],
+      earlier: 0,
+    });
+    let clientHeight = 500;
+    let scrollHeight = 1000;
+    render(<Chat onOpenSettings={() => {}} active />);
+    await screen.findByText("Done.");
+
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => clientHeight });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(500);
+
+    // Scroll up, expand grouped activity, verify user is not yanked down.
+    fireEvent.wheel(log, { deltaY: -40 });
+    log.scrollTop = 180;
+    fireEvent.scroll(log);
+    const toggle = screen.getByRole("button", { name: /Worked · 2 tools/ });
+    fireEvent.click(toggle);
+    await screen.findByText("Mid-run commentary line");
+    scrollHeight = 1300;
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(180);
+
+    // Re-pin and collapse: remains pinned at bottom.
+    log.scrollTop = 800;
+    fireEvent.scroll(log);
+    fireEvent.click(toggle);
+    scrollHeight = 1000;
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(500);
+  });
 });

@@ -481,6 +481,7 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
         more: String::new(),
         chips: Vec::new(),
         loved: false,
+        evidence: String::new(),
         skill,
     };
     let page = |skill: bool| crate::pulse::Page {

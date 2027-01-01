@@ -1,44 +1,38 @@
 ---
-description: "GrokHub repo gates for every chat: beta-first branches, merges, secrets, CI, test shape, how bots work, versions."
+description: "GrokHub repo gates for every chat: beta-first branches, merges, secrets, local verification, test shape, how bots work, versions."
 alwaysApply: true
 ---
 
 # GrokHub repo gates
 
-Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These rules apply to every Cursor, Claude, and Grok chat working here. `CLAUDE.md` holds the same rules.
+Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These rules apply to every Cursor, Claude, and Grok chat working here. For verification, hold labels, coding lanes and branch updates, AGENTS.md is the current instruction. `CLAUDE.md` holds the same rules. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, and paste the output in the PR body. The full command set, including the separate src-tauri workspace, lives in AGENTS.md under **Local build and proof**. Never add a hold label. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally. Never rebase or force-push.
 
 ## Branches, merges, releases
 - **Beta first.** Every new feature and fix PR from every bot (Cursor, Claude, GrokHub) branches off `beta` and targets `beta`. `beta` moves to `main` only with the maintainer's approval, as one squash-merged `beta` → `main` PR. Hotfixes go to `main` only with the maintainer's approval, and then `main` is merged back into `beta` (a merge commit, no force). Never push straight to `main` or `beta`, never force-push, never delete branches unless user asks.
-- **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) gets its PR into `beta` green (`ci-gate` passing; Windows and macOS run nightly in `ci-full.yml`) with the proof of work in the PR body, then stops. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (`ci-gate` green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
-- `.github/`, `clippy.toml`, and release scripts (`scripts/name-shell-bundles.sh`, `scripts/shell-update-manifest.sh`, `packaging/aur/`) ship in PRs like any other change: CI green, then the maintainer's integrator merges it into `beta`. Version bumps still only belong on a `release`-labeled promotion or hotfix (`cargo xtask bump`).
+- **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) opens the PR into beta without a hold label after local checks pass, puts the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stops. Builders do not merge their own PRs. The maintainer's integrator reviews the PR and its local proof, and a different agent than the builder reviews every PR before the integrator squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
+- `.github/`, `clippy.toml`, and release scripts (`scripts/name-shell-bundles.sh`, `scripts/shell-update-manifest.sh`, `packaging/aur/`) ship in PRs like any other change: local checks pass, then the maintainer's integrator merges it into `beta`. Version bumps still only belong on a `release`-labeled promotion or hotfix (`cargo xtask bump`).
 
 ## Secrets
 - Never commit `.env*` (only `.env.example`), tokens, keys, certs, `auth.json`, `secrets.json`, or credential files. Tests use obvious fakes (`sk-abcdefghijklmnopqrstuv`).
 - Never read, copy, link, or reuse `~/.grok/auth.json` or `~/.grok/config.toml`, or the Grok CLI's credentials. Imagine uses its own sign-in in the OS keychain.
 - If you find a committed secret, don't rewrite history. Report the file, commit, type, and first 4 characters, never the value.
 
-## Tests (CI is the gate)
-CI runs these on Linux for every PR, and on Windows and macOS in the nightly `ci-full.yml`, with the toolchain from `rust-toolchain.toml` (stable):
-
-```sh
-cargo nextest run --workspace --locked --profile ci
-cargo test --doc --workspace --locked
-cargo clippy --workspace --all-targets -- -D warnings
-```
+## Tests (local verification)
+Agents run these checks locally on Linux with the toolchain from `rust-toolchain.toml` (stable). CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. The full command set, including the separate src-tauri workspace, lives in AGENTS.md under **Local build and proof**. `cargo test --doc --workspace --locked` runs doctests. `--profile ci` is only the local nextest profile name in `.config/nextest.toml`.
 
 - nextest runs each test in its own process, in parallel (`.config/nextest.toml`). Without nextest, `cargo test --workspace --locked` runs the same tests one at a time (`.cargo/config.toml` sets `RUST_TEST_THREADS=1`). A test that only fails side by side goes in the `serial` group with a comment, never skipped.
 
-- Tests get a temp data folder instead of the app's own with no setup (`nyx_core::test_support::data_dir`, on through each crate's `[dev-dependencies]`), and fail when `NYX_CONFIG` or `GROKHUB_CONFIG` names the real one. They can still read the real `~/.grok`. Run only the crate or test you changed, or rely on CI.
+- Tests get a temp data folder instead of the app's own with no setup (`nyx_core::test_support::data_dir`, on through each crate's `[dev-dependencies]`), and fail when `NYX_CONFIG` or `GROKHUB_CONFIG` names the real one. They can still read the real `~/.grok`. Run only the crate or test you changed, then run the full local checks for the areas you changed before opening the PR.
 - **Test shape:** assert literal expected values, no tautologies (would it still pass if the code returned a default or stub?). Never skip, `#[ignore]`, delete, or loosen a test to get green; fix the code and report suspect tests. Don't add `#[allow(dead_code)]`; delete dead code.
 - Don't mass `cargo fmt`. Format only the lines you touch.
 
 ## How bots work
-- **Proof of work:** every PR body names the real run path exercised and what was seen (CI green is the floor, not the proof), plus a **Skipped / not verified** line.
+- **Proof of work:** every PR body names the real run path exercised and what was seen (passing local checks are the floor, not the proof), plus a **Skipped / not verified** line.
 - **Findings:** log non-blocking findings to the box findings log and fix them in batches; no per-finding or one-test PRs.
-- **Stacks:** order them so every PR ends green; one agent owns rebase and topology, others push only their own branch.
+- **Stacks:** order them so every PR ends with passing local checks; one agent owns stack topology by merging, others push only their own branch.
 - **Agent briefs** follow the template: intent, data shape, scope and non-goals, file boundaries, required evidence, file pointers, exact error plus at most 20 log lines.
-- **CI failures:** find and classify the cause before at most one rerun; a repeat failure is real.
-- **Latest base branch:** the base branch is `beta` for feature and fix PRs, and `main` for hotfixes and the `beta` → `main` promotion. Before touching a branch, fetch origin, confirm it is based on the latest base branch, and merge the base into it (a merge commit; no rebase or force-push). Fetch and re-check before reporting a PR ready, right before merging into `beta`, and again before a tag the maintainer asked for. Right before merging, merge a newer base in again only when GitHub reports a conflict or the new base commits touch a file the PR touches, a lockfile, or `.github/` (check with `git diff --name-only <base the PR last had> origin/beta`); otherwise merge as is and name the base SHA you checked, so an unrelated bump doesn't restart CI. Never render or screenshot from a stale checkout. Every PR body and report names the base branch and the SHA the work started from.
+- **Local check failures:** find and fix the cause, then rerun the failing check locally.
+- **Latest base branch:** the base branch is `beta` for feature and fix PRs, and `main` for hotfixes and the `beta` → `main` promotion. Before touching a branch, fetch origin, confirm it is based on the latest base branch, and merge the base into it with `git fetch origin && git merge origin/beta` (a merge commit; no rebase or force-push). For hotfixes and promotions, merge `origin/main` the same way. Fetch and re-check before reporting a PR ready, right before merging into `beta`, and again before a tag the maintainer asked for. Right before merging, merge a newer base in again only when GitHub reports a conflict or the new base commits touch a file the PR touches, a lockfile, or `.github/` (check with `git diff --name-only <base the PR last had> origin/beta`); otherwise merge as is and name the base SHA you checked, so an unrelated bump doesn't require rerunning the local checks. Never render or screenshot from a stale checkout. Every PR body and report names the base branch and the SHA the work started from.
 
 ## Commits, PRs, versions
 - Titles: a plain sentence for PRs into `beta`. A PR that bumps (a promotion or a hotfix) uses `Cabin X.Y.Z: <what changed>`, or a plain sentence ending in `(X.Y.Z)`. Add a short bullet body and the PR number when merged.
@@ -51,7 +45,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Auto-delete head branches on GitHub when the setting is on.
 
 ## Bot choice
-- Prefer Grok Build for coding/CI on this box; Cursor Cloud out until Oct 11. One bot per job.
+- Prefer Grok Build for coding on this box. Cursor / Grok Build cloud agents are an active coding lane. One bot per job.
 - Grok Build roles: explore, plan, implementer (no separate "build" role).
 
 ## Cross-platform recode
@@ -67,15 +61,15 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 - Never include a real name, nickname used as a person, personal email, phone, address, employer, city, machine name, or real home-folder path. Where a name is needed, write "user". Paths use `/home/user`.
 - Never mention the maintainer's other projects, personal bots or assistants, task boards, or personal workflow (Notion cards, Slack pings, approval habits). Examples use neutral names like `my-app`.
 - Commits use the GitHub no-reply email. Squash merges use a clean subject and body with no `Co-authored-by` lines.
-- `scripts/pii-guard/pii_guard.py` runs in CI as the required `pii-guard` check; run it locally before pushing.
+- Run `scripts/pii-guard/pii_guard.py` locally before pushing.
 
 ## PR quality gate (2026-12-09)
 
 - **One Ready card per PR.** Cards start Draft; only Ready cards (with clear done-criteria) get built. Fuzzy or large work gets a scout pass first. Keep PRs small; no grab-bag PRs.
-- **Current code.** Before starting, and again before merge, pull the latest and confirm you're on current code. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
+- **Current code.** Before starting, and again before merge, fetch origin and confirm the branch includes the latest base. Update with `git fetch origin && git merge origin/beta` (a merge commit); never rebase or force-push. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
-- **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
+- **Independent review.** A different agent than the builder reviews every PR before the integrator squash-merges it.
 - **No self-merging.** Builders never merge or approve their own PRs.
 - **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
-- **Hold.** Never merge or approve PRs labeled `hold`.
+- **Hold.** Never add a hold label. Never merge or approve a PR that already carries a legacy hold label.

@@ -488,6 +488,275 @@ fn po_box(c: &[char], i: usize) -> Option<usize> {
     (k > j && ends_clean(c, k)).then_some(k - i)
 }
 
+/// True when `text` contains a credit/debit card number, SSN, valid IBAN,
+/// UK NINO, labeled national/tax/passport ID, or labeled bank routing/account/SWIFT detail.
+///
+/// Designed for strict Tier A rejection (never stored even in sealed memory)
+/// without false-positiving on PR numbers, versions, hashes, timestamps, or benign codes.
+pub fn has_financial_or_gov_id(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len() {
+        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+        let clean = prev.is_none_or(|p| {
+            !(p.is_alphanumeric()
+                || matches!(p, '_' | '.' | '-' | '/' | '\\' | '#' | '$' | '@' | '+'))
+        });
+        if !clean {
+            continue;
+        }
+        if chars[i].is_ascii_digit() && (ssn(&chars, i).is_some() || card(&chars, i).is_some()) {
+            return true;
+        }
+        if chars[i].is_ascii_uppercase() && (iban(&chars, i) || uk_nino(&chars, i)) {
+            return true;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    has_labeled_ssn(&lower) || has_labeled_national_id(&lower) || has_labeled_bank_detail(&lower)
+}
+
+/// IBAN: 2 uppercase letters + 2 digits + 11..=30 alnum chars (optional single spaces),
+/// verified with ISO 13616 MOD-97-10 checksum.
+fn iban(c: &[char], i: usize) -> bool {
+    if i + 4 > c.len()
+        || !c[i].is_ascii_uppercase()
+        || !c[i + 1].is_ascii_uppercase()
+        || !c[i + 2].is_ascii_digit()
+        || !c[i + 3].is_ascii_digit()
+    {
+        return false;
+    }
+    let mut j = i;
+    let mut raw = String::new();
+    let mut last_space = false;
+    while j < c.len() && raw.len() <= 34 {
+        let ch = c[j];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            raw.push(ch);
+            last_space = false;
+            j += 1;
+        } else if ch == ' ' && !last_space && j + 1 < c.len() {
+            let next = c[j + 1];
+            if next.is_ascii_uppercase() || next.is_ascii_digit() {
+                last_space = true;
+                j += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !(15..=34).contains(&raw.len()) || !ends_clean(c, j) {
+        return false;
+    }
+    if !raw[4..].bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // ISO 13616 MOD-97-10: move first 4 chars to end, replace A-Z with 10-35, mod 97 == 1.
+    let mut rem: u32 = 0;
+    for b in raw.bytes().skip(4).chain(raw.bytes().take(4)) {
+        if b.is_ascii_digit() {
+            rem = (rem * 10 + u32::from(b - b'0')) % 97;
+        } else if b.is_ascii_uppercase() {
+            let val = u32::from(b - b'A') + 10;
+            rem = (rem * 100 + val) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
+/// UK National Insurance number: valid 2-letter prefix + 6 digits (optional single spaces) + A-D.
+fn uk_nino(c: &[char], i: usize) -> bool {
+    if i + 2 > c.len() || !c[i].is_ascii_uppercase() || !c[i + 1].is_ascii_uppercase() {
+        return false;
+    }
+    let p1 = c[i];
+    let p2 = c[i + 1];
+    if matches!(p1, 'D' | 'F' | 'I' | 'Q' | 'U' | 'V')
+        || matches!(p2, 'D' | 'F' | 'I' | 'O' | 'Q' | 'U' | 'V')
+    {
+        return false;
+    }
+    let pair = [p1, p2];
+    if matches!(
+        pair,
+        ['B', 'G'] | ['G', 'B'] | ['K', 'N'] | ['N', 'K'] | ['N', 'T'] | ['T', 'N'] | ['Z', 'Z']
+    ) {
+        return false;
+    }
+    let mut j = i + 2;
+    if c.get(j) == Some(&' ') {
+        j += 1;
+    }
+    let mut seen_digits = 0usize;
+    while seen_digits < 6 && j < c.len() {
+        if c[j].is_ascii_digit() {
+            seen_digits += 1;
+            j += 1;
+        } else if c[j] == ' ' && (seen_digits == 2 || seen_digits == 4) {
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    if seen_digits != 6 {
+        return false;
+    }
+    if c.get(j) == Some(&' ') {
+        j += 1;
+    }
+    matches!(c.get(j), Some('A'..='D')) && ends_clean(c, j + 1)
+}
+
+fn has_labeled_ssn(lower: &str) -> bool {
+    for label in ["ssn", "social security"] {
+        let Some(after) = slice_after_word_phrase(lower, label) else {
+            continue;
+        };
+        if has_id_token(after, 9, 9) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_labeled_national_id(lower: &str) -> bool {
+    const LABELS: &[&str] = &[
+        "national id",
+        "passport number",
+        "passport no",
+        "passport #",
+        "tax id",
+        "tin #",
+        "sin #",
+        "social insurance",
+        "aadhaar",
+        "nino",
+        "curp",
+        "cpf",
+        "driver's license",
+        "drivers license",
+    ];
+    LABELS.iter().any(|label| {
+        slice_after_word_phrase(lower, label)
+            .is_some_and(|after| has_id_token(after, 4, 24) || has_alnum_id_token(after))
+    })
+}
+
+fn has_labeled_bank_detail(lower: &str) -> bool {
+    const NUM_LABELS: &[&str] = &[
+        "routing number",
+        "routing #",
+        "aba routing",
+        "bank account",
+        "account number",
+        "checking account",
+        "savings account",
+        "sort code",
+    ];
+    if NUM_LABELS.iter().any(|label| {
+        slice_after_word_phrase(lower, label).is_some_and(|after| has_id_token(after, 4, 24))
+    }) {
+        return true;
+    }
+    const CODE_LABELS: &[&str] = &["swift code", "swift/bic", "bic code", "iban"];
+    CODE_LABELS.iter().any(|label| {
+        slice_after_word_phrase(lower, label)
+            .is_some_and(|after| has_id_token(after, 4, 34) || has_swift_or_iban_token(after))
+    })
+}
+
+fn slice_after_word_phrase<'a>(hay: &'a str, needle: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before_ok = hay[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = hay[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return Some(trunc_at_char_boundary(&hay[end..], 48));
+        }
+        from = start + 1;
+        if from >= hay.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// First `max_bytes` of `s`, cut on a UTF-8 character boundary (never mid-codepoint).
+fn trunc_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn has_id_token(after: &str, min_digits: usize, max_digits: usize) -> bool {
+    // Allow separator words like "is", "no", "number" between label and digits.
+    let mut run = 0usize;
+    let mut started = false;
+    let mut chars = after.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            started = true;
+            run += 1;
+        } else if started && matches!(ch, '-' | ' ') {
+            if chars.peek().is_some_and(char::is_ascii_digit) {
+                continue;
+            }
+            if (min_digits..=max_digits).contains(&run) {
+                return true;
+            }
+            run = 0;
+            started = false;
+        } else {
+            if started && (min_digits..=max_digits).contains(&run) {
+                return true;
+            }
+            run = 0;
+            started = false;
+        }
+    }
+    started && (min_digits..=max_digits).contains(&run)
+}
+
+fn has_alnum_id_token(after: &str) -> bool {
+    after
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|tok| {
+            let clean: String = tok.chars().filter(|c| *c != '-').collect();
+            clean.len() >= 6
+                && clean.len() <= 24
+                && clean.bytes().filter(|b| b.is_ascii_digit()).count() >= 3
+        })
+}
+
+fn has_swift_or_iban_token(after: &str) -> bool {
+    after
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            (tok.len() == 8 || tok.len() == 11) && tok[..6].bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +861,44 @@ mod tests {
         assert_eq!((out.as_str(), n), ("already [redacted] here", 0));
         let unicode = "café ☕ at 10 Rue Street — naïve";
         assert_eq!(redact_recall(unicode).0, "café ☕ at [address] — naïve");
+    }
+
+    #[test]
+    fn has_financial_or_gov_id_catches_tier_a_without_false_positives() {
+        for secret in [
+            "IBAN DE89 3704 0044 0532 0130 00",
+            "UK NINO QQ 12 34 56 C",
+            "my SSN is 123-45-6789",
+            "national id: 99887766",
+            "bank routing number 110000000",
+            "card number 4111 1111 1111 1111",
+        ] {
+            assert!(
+                has_financial_or_gov_id(secret),
+                "expected financial/gov ID match for: {secret}"
+            );
+        }
+        for safe in [
+            "Keep the harbor code 4419 and speak plainly.",
+            "PR #3555 checks passed on beta",
+            "Always use K2 Plus calibration except for TPU",
+            "version 2.10.3 and port 48988",
+        ] {
+            assert!(
+                !has_financial_or_gov_id(safe),
+                "unexpected financial/gov ID match for: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn labeled_id_scan_truncates_on_utf8_char_boundary() {
+        // Non-ASCII after a label used to panic when the 48-byte cutoff landed
+        // inside a multi-byte character (é is two bytes).
+        let text = format!("ssn {}é", "a".repeat(46));
+        assert!(!has_financial_or_gov_id(&text));
+        let text = format!("national id {}é", "b".repeat(40));
+        assert!(!has_financial_or_gov_id(&text));
+        assert!(has_financial_or_gov_id("ssn 123-45-6789"));
     }
 }

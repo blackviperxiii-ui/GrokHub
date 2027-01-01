@@ -1,6 +1,7 @@
-// Safe defaults for Chat / ChatTabs tab-strip API exports in vitest
-// mocks. Spread into every `vi.mock("./api", …)` that mounts `<Chat />` (or
-// App, which keeps Chat mounted).
+// Safe defaults for Chat / App API exports in vitest mocks. Spread into every
+// `vi.mock("./api", …)` (or `../../api`) that mounts `<Chat />`, `<App />`, or
+// another host that keeps Chat mounted. Add new Chat/App-read exports here so
+// one missing stub does not break dozens of files.
 
 const emptyTab = { id: "", title: "", pinned: false, updated: 0, main: false };
 
@@ -12,6 +13,7 @@ export function chatTabApiStubs() {
     listDeletedChats: () => Promise.resolve([] as typeof emptyTab[]),
     chatTabSwitch: () => Promise.resolve({ ...emptyTab }),
     chatTabPin: () => Promise.resolve(false),
+    chatTabSetSync: () => Promise.resolve({ ...emptyTab }),
     chatTabRename: () => Promise.resolve(),
     chatTabArchive: () => Promise.resolve({ ...emptyTab }),
     chatTabUnarchive: () => Promise.resolve({ ...emptyTab }),
@@ -32,6 +34,7 @@ export function chatTabApiStubs() {
           autocomplete: false,
           composerGlow: false,
           suggestions: true,
+          sendReplyChips: false,
           quietStart: "",
           quietEnd: "",
           lane: "coding",
@@ -62,6 +65,7 @@ export function chatTabApiStubs() {
     codeProjects: () => Promise.resolve({ bound: "", projects: [] }),
     onRemoteAlert: () => Promise.resolve(() => {}),
     setViewedChat: () => Promise.resolve(),
+    setTrayUnread: () => Promise.resolve(),
     // Held follow-ups and Steer/Queue stay empty unless a suite drives them.
     loadHeldFollowups: () => Promise.resolve([] as string[]),
     saveHeldFollowups: () => Promise.resolve(),
@@ -73,5 +77,11 @@ export function chatTabApiStubs() {
       Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false }),
     wakeWordAct: () =>
       Promise.resolve({ phase: "off", listeningActive: false, voiceBusy: false, gameMuted: false }),
+    // App + Chat hosts subscribe to fleet sync; DeferredAttachments lists pending blobs.
+    onSyncApplied: () => Promise.resolve(() => {}),
+    listChatDeferredAttachments: () => Promise.resolve([] as never[]),
+    ensureChatAttachment: () => Promise.resolve("unavailableOffline" as const),
+    // Learned → Details mounts PlaybookMismatchReview; empty unless a suite drives it.
+    playbookMismatchSummary: () => Promise.resolve({ rows: [], total: 0, hasMore: false }),
   };
 }

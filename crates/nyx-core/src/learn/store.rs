@@ -9,10 +9,15 @@
 //!   ([`super::backup`]), until it is put back or everything is forgotten.
 //! - `paused`: an empty file that is there while the user has learning
 //!   paused, so both apps on the folder stop together.
+//! - `forgotten`: when the user last forgot everything, in Unix
+//!   milliseconds, so a signal from before then never brings a line back.
 //! - `learn.lock`: held while the beliefs are read, changed and written, so
 //!   two apps on one folder never write over each other.
 //!
-//! Local only. Nothing here is synced or sent anywhere.
+//! Portable beliefs and habits may sync across paired computers when the
+//! Adaptive Learning category is opted in (Devices → What syncs). Raw
+//! `signals.jsonl`, `decisions.json`, GPU calibration, health/location
+//! beliefs, and live situational context stay on this computer.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -28,6 +33,8 @@ pub const BELIEFS: &str = "beliefs.json";
 pub const LOCK: &str = "learn.lock";
 /// Present while the user has learning paused. Empty.
 pub const PAUSED: &str = "paused";
+/// When the user last forgot everything, in Unix milliseconds.
+pub const FORGOTTEN: &str = "forgotten";
 /// Size of the active signal file at which it rotates, in bytes.
 pub const SIGNAL_BYTES: u64 = 384 * 1024;
 /// The most the engine's files may take together, in bytes.
@@ -63,10 +70,12 @@ pub fn append_signals(config_dir: &Path, batch: &[Signal]) -> std::io::Result<()
     file.write_all(text.as_bytes())
 }
 
-/// Removes every file the engine keeps.
-pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+/// Removes every file the engine keeps, and notes that `now_ms` is when.
+pub fn forget_all(config_dir: &Path, now_ms: u64) -> Result<(), String> {
     let _lock = hold_lock(config_dir);
     let dir = dir(config_dir);
+    let at = now_ms.max(forgotten_at(config_dir));
+    crate::pulse_writer::write_atomic(&dir.join(FORGOTTEN), &at.to_string())?;
     for name in [SIGNALS, SIGNALS_OLD, BELIEFS, super::backup::RESTORE] {
         match fs::remove_file(dir.join(name)) {
             Ok(()) => {}
@@ -106,12 +115,22 @@ pub fn read_signals(config_dir: &Path) -> Vec<Signal> {
         .collect()
 }
 
+/// When the user last forgot everything, 0 for never.
+pub fn forgotten_at(config_dir: &Path) -> u64 {
+    fs::read_to_string(dir(config_dir).join(FORGOTTEN))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The saved beliefs. A missing or unreadable file reads as none.
 pub fn load_beliefs(config_dir: &Path) -> Beliefs {
-    fs::read_to_string(dir(config_dir).join(BELIEFS))
+    let mut beliefs: Beliefs = fs::read_to_string(dir(config_dir).join(BELIEFS))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    beliefs.forget_before(forgotten_at(config_dir));
+    beliefs
 }
 
 pub fn save_beliefs(config_dir: &Path, beliefs: &Beliefs) -> Result<(), String> {

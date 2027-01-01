@@ -159,8 +159,13 @@ commit_pr
 run_guard pass "quoted multi-word echo in a test file passes"
 
 # ---- 22/27 baselines hold no line numbers: a shifted hit is not a new hit ---
-# crates/nyx-agent/src/elevate.rs holds one baselined `.output();` hit.
+# The real baseline is empty, so each case adds the one hit it needs.
+baseline_one_output() {
+  printf 'crates/nyx-agent/src/elevate.rs:unbounded-command:.output();\n' \
+    >>"$W/scripts/ci-guards.d/baselines/27-unbounded-commands.txt"
+}
 fresh_pr
+baseline_one_output
 mkdir -p "$W/crates/nyx-agent/src"
 printf '// a\n// b\nfn one() {\n    let _ = proc_util::command("x")\n        .output();\n}\n' \
   >"$W/crates/nyx-agent/src/elevate.rs"
@@ -168,6 +173,21 @@ commit_pr
 run_guard pass "a baselined unbounded-command hit at a new line number passes"
 
 fresh_pr
+mkdir -p "$W/crates/nyx-agent/src"
+printf 'fn one() {\n    let _ = Command::new("x")\n        .output();\n}\n' \
+  >"$W/crates/nyx-agent/src/elevate.rs"
+commit_pr
+run_guard fail "an unbounded command outside the baseline fails"
+
+fresh_pr
+mkdir -p "$W/crates/nyx-core/src"
+printf 'fn one(b: &B) -> &[u8] {\n    &b.output()[..2]\n}\n' \
+  >"$W/crates/nyx-core/src/buffer.rs"
+commit_pr
+run_guard pass "a byte buffer named output is not a child process"
+
+fresh_pr
+baseline_one_output
 mkdir -p "$W/crates/nyx-agent/src"
 printf 'fn one() {\n    let _ = Command::new("x")\n        .output();\n}\nfn two() {\n    let _ = Command::new("y")\n        .output();\n}\n' \
   >"$W/crates/nyx-agent/src/elevate.rs"

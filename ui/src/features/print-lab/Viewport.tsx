@@ -11,7 +11,6 @@ import {
   printLabPurge,
   printLabRename,
   printLabRestore,
-  printLabRepairMesh,
   printLabSplit,
   type MeshWorkerProgress,
   type ModelFile,
@@ -27,6 +26,7 @@ import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { sliceable, type PlateStart } from "./SliceForm";
+import { useMeshRepair } from "./useMeshRepair";
 import { DEFAULT_BUILD_VOLUME, formatSize, type BuildVolume } from "./volume";
 import type { Object3D } from "three";
 import type { FitVerdict, ModelPose } from "./ViewportScene";
@@ -133,6 +133,8 @@ function PickedModel({
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [history, setHistory] = useState<History>(() => ({ past: [], present: ZERO, future: [] }));
   const editGroup = useRef<string | null>(null);
+  const [previewPose, setPreviewPose] = useState<ModelPose | null>(null);
+  const [picker, setPicker] = useState<import("./OrientationSuggestion").Picker | null>(null);
   const [picking, setPicking] = useState(false);
   const [copyPrinter, setCopyPrinter] = useState<string | null>(null);
   const pose = history.present;
@@ -242,7 +244,7 @@ function PickedModel({
       {load.kind === "ready" && (
         <div className="print-lab-scene">
           <PreviewBoundary hint="The size and fit check still work.">
-            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
+            <load.scene.ViewportScene object={load.object} highlight={picker?.highlight} pose={previewPose ?? pose} volume={volume} onFace={picker?.select ?? (picking && !plateBusy ? face : undefined)} />
           </PreviewBoundary>
         </div>
       )}
@@ -283,7 +285,7 @@ function PickedModel({
             {model && (
               <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
             )}
-            <PlateTools
+            <PlateTools onPreview={setPreviewPose} onPick={setPicker}
               model={model}
               format={load.format}
               object={load.object}
@@ -337,7 +339,9 @@ export function Viewport({
   const [localPicked, setLocalPicked] = useState<string>("");
   const picked = controlledPicked ?? localPicked;
   const currentPicked = useRef(picked);
-  currentPicked.current = picked;
+  useEffect(() => {
+    currentPicked.current = picked;
+  }, [picked]);
   const actions = useRef<PlateActions>(null);
   const [setup, setSetup] = useState<PlateSetup | null>(null);
   const [selectedVolume, setSelectedVolume] = useState<BuildVolume>(DEFAULT_BUILD_VOLUME);
@@ -351,7 +355,14 @@ export function Viewport({
   const [revision, setRevision] = useState(0);
   const [previewRevision, setPreviewRevision] = useState(0);
   const [mutating, setMutating] = useState(false);
-  const [repairing, setRepairing] = useState(false);
+  const { repairing, repair: repairMesh } = useMeshRepair({
+    onStart: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSaved: (saved, source) => savedCopy(saved, source),
+    onError: setActionError,
+  });
   const [notice, setNotice] = useState<string | null>(null);
   const listRequest = useRef(0);
   const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
@@ -598,20 +609,9 @@ export function Viewport({
     }
   }
 
-  async function repairModel(volume: BuildVolume) {
+  function repairModel(volume: BuildVolume) {
     if (busy || !picked) return;
-    const source = picked;
-    setRepairing(true);
-    setActionError(null);
-    setNotice(null);
-    try {
-      const saved = await printLabRepairMesh(source, volume.size);
-      await savedCopy(saved, source);
-    } catch (err) {
-      setActionError(errorText(err));
-    } finally {
-      setRepairing(false);
-    }
+    void repairMesh(picked, volume.size);
   }
 
   async function openFolder() {

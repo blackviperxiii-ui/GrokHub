@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 // These values are supplied by component inline styles and have CSS fallbacks.
 // No palette, spacing or typography token should depend on an inline value.
-const INLINE = new Set(["--art-hue", "--bar-w", "--fill", "--grid-min", "--nyx-hop", "--ring-size", "--split-cols"]);
+const INLINE = new Set(["--art-hue", "--bar-w", "--fill", "--grid-min", "--nyx-hop", "--ring-size", "--split-cols", "--toast-clearance"]);
 // The embedded project chat's optional layout override already has a fallback.
 const OPTIONAL = new Set(["--code-agent-pct"]);
 

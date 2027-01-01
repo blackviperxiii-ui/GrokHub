@@ -133,6 +133,16 @@ pub struct IdeaInput<'a> {
     pub existing: &'a [String],
 }
 
+fn is_pulse_safe_input(s: &str) -> bool {
+    is_plain_text(s)
+        && !crate::text_quality::contains_tier_a(s)
+        && crate::text_quality::classify_sensitivity(s)
+            != crate::text_quality::Sensitivity::PersonalSensitive
+        && !s
+            .to_ascii_lowercase()
+            .contains(crate::text_quality::PRIVATE_SENSITIVE_TAG)
+}
+
 fn push_list_filtered(
     out: &mut String,
     head: &str,
@@ -143,7 +153,7 @@ fn push_list_filtered(
     let picked: Vec<&str> = items
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && is_plain_text(s) && filter(s))
+        .filter(|s| !s.is_empty() && is_pulse_safe_input(s) && filter(s))
         .take(max)
         .collect();
     if picked.is_empty() {
@@ -168,7 +178,7 @@ pub fn idea_messages(input: &IdeaInput) -> Option<Vec<(String, String)>> {
     push_list(&mut user, "Their PC", input.pc, 6);
     push_list(&mut user, "Their goals", input.goals, 8);
     let topics = input.topics.trim();
-    if !topics.is_empty() && is_plain_text(topics) {
+    if !topics.is_empty() && is_pulse_safe_input(topics) {
         user.push_str(&format!("\n{topics}\n"));
     }
     push_list_filtered(
@@ -243,9 +253,22 @@ fn clean(s: &str) -> String {
 
 /// The JSON array in the reply. Items that break a rule are dropped: no
 /// "I can" line, a category outside the five, a title out of range, a
-/// secret-looking value, or the same topic as an existing or turned-down
+/// secret-looking or Tier B sensitive value, third-person narration, an echo
+/// of a recent chat turn, or the same topic as an existing or turned-down
 /// idea or one earlier in the reply.
 pub fn parse_ideas(raw: &str, existing: &[String], turned_down: &[String]) -> Vec<MuseIdea> {
+    parse_ideas_with_sources(raw, existing, turned_down, &[])
+}
+
+/// [`parse_ideas`] also gating generated titles, descriptions, and actions
+/// against `recent_chats` via `text_quality`.
+pub fn parse_ideas_with_sources(
+    raw: &str,
+    existing: &[String],
+    turned_down: &[String],
+    recent_chats: &[String],
+) -> Vec<MuseIdea> {
+    use crate::text_quality::{self, QualityVerdict, Sensitivity, Surface};
     let (Some(start), Some(end)) = (raw.find('['), raw.rfind(']')) else {
         return Vec::new();
     };
@@ -255,6 +278,11 @@ pub fn parse_ideas(raw: &str, existing: &[String], turned_down: &[String]) -> Ve
     let Ok(items) = serde_json::from_str::<Vec<RawIdea>>(&raw[start..=end]) else {
         return Vec::new();
     };
+    let sources: Vec<&str> = recent_chats
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !text_quality::contains_tier_a_secret(s))
+        .collect();
     let mut out: Vec<MuseIdea> = Vec::new();
     for item in items {
         if out.len() >= PER_RUN {
@@ -273,9 +301,27 @@ pub fn parse_ideas(raw: &str, existing: &[String], turned_down: &[String]) -> Ve
         {
             continue;
         }
-        if ![&title, &description, &action]
-            .iter()
-            .all(|s| is_plain_text(s))
+        if !matches!(
+            text_quality::evaluate_with(Surface::PulseIdea, &title, &sources, false),
+            QualityVerdict::Accept { .. }
+        ) {
+            continue;
+        }
+        if !matches!(
+            text_quality::evaluate_with(Surface::PulseIdea, &description, &sources, false),
+            QualityVerdict::Accept { .. }
+        ) {
+            continue;
+        }
+        let desc_body = description[6..].trim();
+        if sources.iter().any(|s| text_quality::is_echo(desc_body, s)) {
+            continue;
+        }
+        if !is_plain_text(&action)
+            || text_quality::contains_tier_a(&action)
+            || text_quality::classify_sensitivity(&action) == Sensitivity::PersonalSensitive
+            || text_quality::is_third_person_user_narration(&action)
+            || sources.iter().any(|s| text_quality::is_echo(&action, s))
         {
             continue;
         }
@@ -564,5 +610,43 @@ mod tests {
         assert!(!user_msg.contains("QA check"));
         assert!(!user_msg.contains("shell command"));
         assert!(!user_msg.contains("\n- lol\n"));
+    }
+
+    #[test]
+    fn tier_a_tier_b_and_private_sensitive_inputs_are_excluded_from_prompt() {
+        assert_eq!(
+            idea_messages(&IdeaInput {
+                goals: &["Manage my diabetes insulin doses".to_string()],
+                chats: &[
+                    "I'm going through a divorce right now".to_string(),
+                    "Rotate API token sk-abcdefghijklmnopqrstuv".to_string(),
+                    "private:sensitive prefers quiet check-ins".to_string(),
+                ],
+                memory_context: &[
+                    "[personal] Attends therapy on Tuesdays".to_string(),
+                    "[private:sensitive] Keeps medical notes private".to_string(),
+                    "[contact] alice@example.com".to_string(),
+                ],
+                topics: "therapy counseling",
+                ..Default::default()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_ideas_drops_chat_echoes_and_rescues_novel_four_word_overlap() {
+        let recent_chats = vec![
+            "I ran a K2 Plus bed mesh calibration before printing PETG".to_string(),
+            "My camera stream dropped frames again".to_string(),
+        ];
+        let reply = r#"[
+            {"title":"Camera stream dropped frames","description":"I can note that your camera stream dropped frames again.","emoji":"📷","category":"pc","action":"camera stream dropped frames again"},
+            {"title":"Monthly mesh drift check","description":"I can automate monthly reminders comparing K2 Plus bed mesh drift across nozzle swaps.","emoji":"🛠️","category":"automations","action":"remind me monthly to compare K2 Plus bed mesh drift across nozzle swaps"},
+            {"title":"Therapy check-in tracker","description":"I can track your therapy sessions every Tuesday.","emoji":"💡","category":"automations","action":"track my therapy sessions"}
+        ]"#;
+        let got = parse_ideas_with_sources(reply, &[], &[], &recent_chats);
+        let titles: Vec<&str> = got.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["Monthly mesh drift check"]);
     }
 }

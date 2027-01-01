@@ -23,6 +23,7 @@ import {
   type TileView,
 } from "./api";
 import { engineStripChips, QuickChips, useChipRow } from "./Chips";
+import { HiddenChipNote } from "./features/composer-chips/HiddenChipNote";
 import { errorText } from "./errorText";
 import { ago } from "./ago";
 import { FollowUpRow } from "./Goals";
@@ -41,6 +42,7 @@ import { useReroll } from "./features/home-tiles/useReroll";
 import "./features/home-tiles/home-tiles-visuals.css";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
+import { pendingPairCount, usePendingPairs } from "./features/channel-pairing/pairingStore";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { COMPANION_NAME } from "./brand";
@@ -654,12 +656,12 @@ export function Home({
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
   const row = useChipRow({ surface: "home" });
 
-  function tapChip(chip: QuickChip) {
+  function tapChip(chip: QuickChip, insert: boolean) {
     row.picked(chip);
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
     } else if (chip.action === "go" && chip.view) go.onOpen(chip.view as View);
-    else if (chip.action === "ask") go.onAskNow(chip.value);
+    else if (chip.action === "ask" && !insert) go.onAskNow(chip.value);
     else go.onAsk(chip.value);
   }
   // The game a "Leave a note" chip opened the note dialog for.
@@ -833,10 +835,15 @@ export function Home({
   }, [conversationId, reads]);
 
   const phone = remote ? null : page?.phone;
+  const pendingPairs = usePendingPairs();
+  const waiting = remote ? 0 : pendingPairCount(pendingPairs);
   const phoneStatus = phone
     ? `${phone.app} connected · ${phone.lastDoneMs === null ? "No messages yet" : `last message ${ago(phone.lastDoneMs, now)}`}`
     : "Easiest: Telegram · Scan QR to pair";
   const phoneWarning = phone?.problem ? "There was a problem with the last message." : undefined;
+  const phoneDescription = [phoneStatus, phoneWarning, waiting > 0 ? `${waiting} waiting to pair` : ""]
+    .filter(Boolean)
+    .join(". ");
 
   // Ask again at the fastest tile's cadence, re-arming only after a read
   // cycle completes so slow probes can never pile up.
@@ -931,15 +938,17 @@ export function Home({
       <QuickChips
         chips={engineStripChips(row.chips)}
         reserve
-        onTap={(item) => {
+        onHold={row.hold}
+        onTap={(item, { insert }) => {
           const chip = row.chips.find((c) => c.id === item.id);
-          if (chip) tapChip(chip);
+          if (chip) tapChip(chip, insert);
         }}
         onHide={(item) => {
           const chip = row.chips.find((c) => c.id === item.id);
           if (chip) row.hide(chip);
         }}
       />
+      <HiddenChipNote row={row} place="page" />
       {note && (
         <p className="note status--error" role="status">
           {note}{" "}
@@ -1112,12 +1121,20 @@ export function Home({
                 </h3>
                 <Go
                   label="Message me from my phone"
-                  description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
+                  description={phoneDescription}
                   onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
                 >
-                  <span className="home-strong">Message me from my phone</span>
+                  <span className="home-strong">
+                    Message me from my phone
+                    {waiting > 0 && (
+                      <span className="home-phone-badge" aria-hidden="true">
+                        {waiting}
+                      </span>
+                    )}
+                  </span>
                   <span className="home-muted">{phoneStatus}</span>
                   {phoneWarning && <span className="home-muted">{phoneWarning}</span>}
+                  {waiting > 0 && <span className="home-muted">{waiting} waiting to pair</span>}
                 </Go>
               </div>
             )}

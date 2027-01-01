@@ -148,6 +148,58 @@ impl JobFacts {
     }
 }
 
+fn indexed_f32(value: &str) -> Vec<f32> {
+    let mut pairs: Vec<(u8, f32)> = Vec::new();
+    for part in value.split(';') {
+        let Some((idx, raw)) = part.split_once(':') else {
+            continue;
+        };
+        let Ok(tool) = idx.trim().parse::<u8>() else {
+            continue;
+        };
+        let Ok(n) = raw.trim().parse::<f32>() else {
+            continue;
+        };
+        if n.is_finite() {
+            pairs.push((tool, n));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let max = pairs.iter().map(|(t, _)| *t).max().unwrap_or(0);
+    let mut out = vec![0.0; usize::from(max) + 1];
+    for (tool, n) in pairs {
+        out[usize::from(tool)] = n;
+    }
+    out
+}
+
+fn indexed_words(value: &str) -> Vec<String> {
+    let mut pairs: Vec<(u8, String)> = Vec::new();
+    for part in value.split(';') {
+        let Some((idx, raw)) = part.split_once(':') else {
+            continue;
+        };
+        let Ok(tool) = idx.trim().parse::<u8>() else {
+            continue;
+        };
+        let word = raw.trim().trim_matches('"');
+        if !word.is_empty() {
+            pairs.push((tool, word.to_string()));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let max = pairs.iter().map(|(t, _)| *t).max().unwrap_or(0);
+    let mut out = vec![String::new(); usize::from(max) + 1];
+    for (tool, word) in pairs {
+        out[usize::from(tool)] = word;
+    }
+    out
+}
+
 impl Lists {
     fn note(&mut self, key: &str, value: &str) {
         let numbers = || {
@@ -169,6 +221,16 @@ impl Lists {
             "filament used [g]" => self.grams = numbers(),
             "nozzle_temperature" => self.temps = numbers(),
             "filament_notes" => self.notes = words(),
+            // Creality Print 8.0 per-slot indexes: `0:8.11;1:7.81`.
+            "filament_used_g_idx" if self.grams.is_empty() => {
+                self.grams = indexed_f32(value);
+            }
+            "filament_type_idx" if self.materials.iter().all(String::is_empty) => {
+                self.materials = indexed_words(value);
+            }
+            "filament_colour_idx" | "filament_color_idx" if self.colors.is_empty() => {
+                self.colors = indexed_words(value);
+            }
             _ => {}
         }
     }

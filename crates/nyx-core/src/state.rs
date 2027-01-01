@@ -3,7 +3,7 @@ use crate::inhabit::InhabitBundle;
 use crate::pair::{ct_eq, make_pair_code, normalize_code, PAIR_TTL_MS};
 use crate::task::{HubTask, Receipt};
 use crate::{new_token, now_ms, uid};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
 use std::sync::Arc;
@@ -139,6 +139,44 @@ impl Peer {
     }
 }
 
+/// In-memory-only pending mutual-verification pairing handshake. Never written
+/// to `hub-state.json` and cleared/zeroized on cancel, mismatch, expiry, or completion.
+#[derive(Clone)]
+pub struct PendingHubPair {
+    pub session_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_os: Option<String>,
+    pub peer_public_key: Option<String>,
+    pub server_sync_pk_hex: String,
+    pub root_key: Arc<crate::fleet_sync_crypto::SyncRootKey>,
+    pub sas: crate::pair_verify::VerificationSas,
+    pub expires_at: u64,
+    pub attempts: u32,
+    pub local_confirmed: bool,
+    pub remote_confirmed: bool,
+    pub state: crate::pair_verify::PairSessionState,
+    pub issued_token: Option<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for PendingHubPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHubPair")
+            .field("session_id", &self.session_id)
+            .field("peer_id", &self.peer_id)
+            .field("peer_name", &self.peer_name)
+            .field("state", &self.state)
+            .field("local_confirmed", &self.local_confirmed)
+            .field("remote_confirmed", &self.remote_confirmed)
+            .field("root_key", &"[REDACTED]")
+            .field(
+                "issued_token",
+                &self.issued_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubState {
@@ -149,12 +187,6 @@ pub struct HubState {
     pub pair: Option<PairCode>,
     pub peers: Vec<Peer>,
     pub inbox: Vec<HubTask>,
-    #[serde(
-        default,
-        serialize_with = "ser_arc_value",
-        deserialize_with = "de_arc_value"
-    )]
-    pub snapshot: Option<Arc<Value>>,
     pub last_incoming_at: u64,
     pub inhabit: Option<InhabitBundle>,
     #[serde(skip)]
@@ -170,6 +202,9 @@ pub struct HubState {
     /// Monotonic E2EE sync epoch counter; incremented whenever a peer is revoked.
     #[serde(default = "default_sync_epoch")]
     pub sync_epoch: u64,
+    /// In-memory pending verified pairing handshake (never persisted).
+    #[serde(skip)]
+    pub pending_pair: Option<PendingHubPair>,
 }
 
 impl HubState {
@@ -182,13 +217,13 @@ impl HubState {
             pair: None,
             peers: vec![],
             inbox: vec![],
-            snapshot: None,
             last_incoming_at: 0,
             inhabit: None,
             last_frame: None,
             fleet: vec![],
             identity_public_key: None,
             sync_epoch: 1,
+            pending_pair: None,
         }
     }
 
@@ -303,6 +338,149 @@ impl HubState {
             peer.public_key = stored.public_key.clone();
         }
         Ok(peer)
+    }
+
+    /// Validate a pairing code and device identity for verified pairing without
+    /// inserting into `self.peers` or clearing `self.pair` yet.
+    pub fn validate_pair_for_verify(
+        &mut self,
+        code: &str,
+        device_id: &str,
+        device_name: &str,
+    ) -> Result<(String, String), PairError> {
+        let want = self
+            .pair
+            .as_ref()
+            .filter(|p| p.expires_at >= now_ms())
+            .map(|p| normalize_code(&p.code))
+            .unwrap_or_default();
+        if want.is_empty() {
+            return Err(PairError::NoCode);
+        }
+        if !ct_eq(normalize_code(code).as_bytes(), want.as_bytes()) {
+            if let Some(p) = self.pair.as_mut() {
+                p.tries = p.tries.saturating_add(1);
+                if p.tries >= crate::pair::PAIR_MAX_TRIES {
+                    self.pair = None;
+                }
+            }
+            return Err(PairError::Mismatch);
+        }
+        let id = if device_id.trim().is_empty() {
+            uid("d")
+        } else {
+            device_id.trim().to_string()
+        };
+        if id == self.device_id {
+            return Err(PairError::ReservedId);
+        }
+        if is_phone_name(device_name) {
+            return Err(PairError::Phone);
+        }
+        let name: String = {
+            let n = device_name.trim();
+            let n = if n.is_empty() { "Computer" } else { n };
+            n.chars().take(48).collect()
+        };
+        Ok((id, name))
+    }
+
+    /// Clear and zeroize any pending mutual-verification pairing session.
+    pub fn clear_pending_pair(&mut self) {
+        if let Some(mut pending) = self.pending_pair.take() {
+            pending.issued_token = None;
+            pending.state = crate::pair_verify::PairSessionState::Cancelled;
+        }
+    }
+
+    /// Record local user confirmation on the pending verified pairing session.
+    pub fn confirm_pending_pair_local(&mut self, session_id: &str) -> bool {
+        let now = now_ms();
+        let Some(p) = self.pending_pair.as_mut() else {
+            return false;
+        };
+        if p.session_id != session_id || now >= p.expires_at {
+            if now >= p.expires_at {
+                p.state = crate::pair_verify::PairSessionState::Expired;
+            }
+            return false;
+        }
+        if p.state != crate::pair_verify::PairSessionState::Verifying {
+            return false;
+        }
+        p.local_confirmed = true;
+        true
+    }
+
+    /// Reject/cancel a pending verified pairing session locally and drop secrets.
+    pub fn reject_pending_pair_local(&mut self, session_id: &str) -> bool {
+        let matches = self
+            .pending_pair
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id);
+        if matches {
+            self.clear_pending_pair();
+        }
+        matches
+    }
+
+    /// Promote a mutually confirmed `PendingHubPair` into `self.peers` and
+    /// return the issued `Peer` (with plaintext token in memory for the reply).
+    /// Does not disturb already-paired peers.
+    pub fn finalize_pending_pair_peer(
+        &mut self,
+        session_id: &str,
+    ) -> Option<(Peer, Arc<crate::fleet_sync_crypto::SyncRootKey>)> {
+        let pending = self.pending_pair.as_ref()?;
+        if pending.session_id != session_id
+            || !pending.local_confirmed
+            || !pending.remote_confirmed
+            || now_ms() >= pending.expires_at
+        {
+            return None;
+        }
+        let pending = self.pending_pair.take()?;
+        let token = pending
+            .issued_token
+            .as_ref()
+            .map(|t| t.to_string())
+            .unwrap_or_else(new_token);
+        let token_sha256 = crate::companion_nodes::token_hash(&token);
+        let now = now_ms();
+        let sync_epoch = self.sync_epoch.max(1);
+        let key_id = pending.root_key.key_id();
+        let out_peer =
+            if let Some(existing) = self.peers.iter_mut().find(|p| p.id == pending.peer_id) {
+                existing.name = pending.peer_name;
+                existing.token = token;
+                existing.token_sha256 = token_sha256;
+                if pending.peer_public_key.is_some() {
+                    existing.public_key = pending.peer_public_key;
+                }
+                existing.sync_key_id = Some(key_id);
+                existing.sync_epoch = sync_epoch;
+                existing.last_seen = now;
+                existing.last_heartbeat_ms = now;
+                existing.mesh_link = false;
+                existing.clone()
+            } else {
+                let peer = Peer {
+                    id: pending.peer_id,
+                    name: pending.peer_name,
+                    token,
+                    token_sha256,
+                    public_key: pending.peer_public_key,
+                    sync_key_id: Some(key_id),
+                    sync_epoch,
+                    last_seen: now,
+                    last_heartbeat_ms: now,
+                    mesh_link: false,
+                };
+                self.peers.push(peer.clone());
+                peer
+            };
+        self.pair = None;
+        Some((out_peer, pending.root_key))
     }
 
     /// Open this hub to a computer it joined (a mesh link), so that computer
@@ -475,13 +653,6 @@ impl HubState {
     pub fn install_frame(&mut self, frame: PresenceFrame) {
         self.last_frame = Some(Arc::new(frame));
     }
-
-    pub fn put_snapshot(&mut self, snap: Value) -> Result<(), String> {
-        let merged = merge_put_snapshot(self.snapshot.as_deref(), snap)?;
-        self.snapshot = Some(Arc::new(merged));
-        self.last_incoming_at = now_ms();
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,40 +680,6 @@ pub fn clear_pending_after_complete(err: Option<CompleteError>) -> bool {
     }
 }
 
-/// Merge a peer PUT without holding hub.lock() across from_value of 8MB JSON.
-pub fn merge_put_snapshot(local: Option<&Value>, snap: Value) -> Result<Value, String> {
-    let kind = snap.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    if kind != HUB_KIND {
-        return Err(format!(
-            "Not a {product} hub snapshot.",
-            product = crate::brand::product_name()
-        ));
-    }
-    Ok(match (local, crate::hub_sync::is_hub_snapshot(&snap)) {
-        (Some(local_v), true) => {
-            if let (Ok(local), Ok(remote)) = (
-                serde_json::from_value::<crate::hub_sync::HubSnapshot>(local_v.clone()),
-                serde_json::from_value::<crate::hub_sync::HubSnapshot>(snap.clone()),
-            ) {
-                serde_json::to_value(crate::hub_sync::merge_hub_snapshots(&local, &remote))
-                    .unwrap_or(snap)
-            } else {
-                snap
-            }
-        }
-        _ => snap,
-    })
-}
-
-/// serde has no `rc` feature here — wrap Value in Arc without changing hub-state.json.
-fn ser_arc_value<S: Serializer>(v: &Option<Arc<Value>>, s: S) -> Result<S::Ok, S::Error> {
-    v.as_deref().serialize(s)
-}
-
-fn de_arc_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<Value>>, D::Error> {
-    Option::<Value>::deserialize(d).map(|o| o.map(Arc::new))
-}
-
 pub fn state_for_disk(st: &HubState) -> HubState {
     HubState {
         device_id: st.device_id.clone(),
@@ -552,22 +689,20 @@ pub fn state_for_disk(st: &HubState) -> HubState {
         pair: st.pair.clone(),
         peers: st.peers.iter().map(Peer::redacted_for_disk).collect(),
         inbox: st.inbox.clone(),
-        snapshot: st.snapshot.clone(),
         last_incoming_at: st.last_incoming_at,
         inhabit: st.inhabit.clone(),
         last_frame: None,
         fleet: vec![],
         identity_public_key: None,
         sync_epoch: st.sync_epoch.max(1),
+        pending_pair: None,
     }
 }
 
-pub fn save_hub_state(path: &std::path::Path, st: &HubState) -> Result<(), String> {
+fn write_hub_state_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let disk = state_for_disk(st);
-    let s = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     // The cabin and the standalone `grokhub-hub` daemon both persist this path. A temp
     // name derived only from the destination means they interleave writes into one file
     // and rename a torn result into place, so keep the pid in the name.
@@ -578,9 +713,9 @@ pub fn save_hub_state(path: &std::path::Path, st: &HubState) -> Result<(), Strin
             .unwrap_or("hub-state.json"),
         std::process::id()
     ));
-    // Every peer's bearer token is in `s`, so the temp must be private before the bytes
-    // land, not after the rename.
-    write_private_synced(&tmp, s.as_bytes()).inspect_err(|_| {
+    // Every peer's hashed bearer token is in `bytes`, so the temp must be private before
+    // the bytes land, not after the rename.
+    write_private_synced(&tmp, bytes).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     std::fs::rename(&tmp, path).map_err(|e| {
@@ -599,6 +734,12 @@ pub fn save_hub_state(path: &std::path::Path, st: &HubState) -> Result<(), Strin
         crate::win_acl::restrict_user_only(path);
     }
     Ok(())
+}
+
+pub fn save_hub_state(path: &std::path::Path, st: &HubState) -> Result<(), String> {
+    let disk = state_for_disk(st);
+    let s = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    write_hub_state_bytes_atomic(path, s.as_bytes())
 }
 
 pub fn write_private_synced(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
@@ -683,37 +824,126 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "This computer".into())
 }
 
-/// How often [`swap_hub_snapshot`] merges off the lock before it merges
-/// under it.
-const SWAP_TRIES: usize = 3;
+/// Summary of cleaning legacy plaintext `snapshot` fields from `hub-state.json`
+/// and app-managed copies or temp files. Error strings never include contents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HubSnapshotPurgeReport {
+    pub files_cleaned: usize,
+    pub temps_removed: usize,
+    pub failed: Vec<String>,
+}
 
-/// Sets the hub's snapshot to `merge(current)`. The merge reads megabytes of
-/// JSON, so it runs off the lock the LAN server answers under; when another
-/// write landed meanwhile, it merges again with that one, and after
-/// [`SWAP_TRIES`] it merges under the lock. No write is lost either way.
-pub fn swap_hub_snapshot<E>(
-    state: &std::sync::Mutex<HubState>,
-    mut merge: impl FnMut(Option<&Value>) -> Result<Value, E>,
-) -> Result<(), E> {
-    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
-    for _ in 0..SWAP_TRIES {
-        let held = lock().snapshot.clone();
-        let merged = merge(held.as_deref())?;
-        let mut st = lock();
-        let same = match (&st.snapshot, &held) {
-            (Some(now), Some(then)) => Arc::ptr_eq(now, then),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            st.snapshot = Some(Arc::new(merged));
-            return Ok(());
+const GENERIC_PURGE_ERR: &str = "Could not clean legacy snapshot from hub-state.json.";
+
+fn is_hub_state_temp_name(name: &str) -> bool {
+    name.starts_with(".hub-state.json.") && name.ends_with(".tmp")
+}
+
+fn is_hub_state_copy_name(name: &str) -> bool {
+    if name == "hub-state.json" {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("hub-state") || lower.contains("hub-state.json"))
+        && (lower.ends_with(".json")
+            || lower.ends_with(".bak")
+            || lower.ends_with(".prev")
+            || lower.ends_with(".old"))
+}
+
+fn strip_snapshot_from_file(path: &std::path::Path) -> Result<bool, ()> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(()),
+    };
+    let mut raw = String::new();
+    let read = file
+        .take(HUB_STATE_CAP.saturating_add(1))
+        .read_to_string(&mut raw)
+        .map_err(|_| ())?;
+    if (read as u64) > HUB_STATE_CAP {
+        return Err(());
+    }
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut value: Value = serde_json::from_str(&raw).map_err(|_| ())?;
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(false);
+    };
+    if obj.remove("snapshot").is_none() {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|_| ())?;
+    write_hub_state_bytes_atomic(path, &bytes).map_err(|_| ())?;
+    Ok(true)
+}
+
+/// Idempotently remove only the legacy plaintext `snapshot` key from
+/// `hub-state.json` and app-managed backup/recovered copies, and delete any
+/// leftover `.hub-state.json.*.tmp` files. Preserves paired peers, hashed
+/// tokens, and every other `HubState` field verbatim. Never creates a new
+/// quarantine copy and never logs file contents or secrets.
+pub fn purge_legacy_hub_snapshots(hub_state_path: &std::path::Path) -> HubSnapshotPurgeReport {
+    let mut report = HubSnapshotPurgeReport::default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut temps = Vec::new();
+
+    if hub_state_path.is_file() && seen.insert(hub_state_path.to_path_buf()) {
+        candidates.push(hub_state_path.to_path_buf());
+    }
+    if let Some(dir) = hub_state_path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_hub_state_temp_name(name) {
+                    temps.push(p);
+                } else if is_hub_state_copy_name(name) && seen.insert(p.clone()) {
+                    candidates.push(p);
+                }
+            }
+        }
+        let recovered = dir.join("recovered");
+        if let Ok(entries) = std::fs::read_dir(&recovered) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_hub_state_temp_name(name) {
+                    temps.push(p);
+                } else if is_hub_state_copy_name(name) && seen.insert(p.clone()) {
+                    candidates.push(p);
+                }
+            }
         }
     }
-    let mut st = lock();
-    let merged = merge(st.snapshot.as_deref())?;
-    st.snapshot = Some(Arc::new(merged));
-    Ok(())
+
+    for tmp in temps {
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => report.temps_removed += 1,
+            Err(_) => report.failed.push(GENERIC_PURGE_ERR.to_string()),
+        }
+    }
+    for path in candidates {
+        match strip_snapshot_from_file(&path) {
+            Ok(true) => report.files_cleaned += 1,
+            Ok(false) => {}
+            Err(()) => report.failed.push(GENERIC_PURGE_ERR.to_string()),
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -721,52 +951,119 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_snapshot_written_during_a_merge_is_merged_again_not_lost() {
-        let state = std::sync::Mutex::new(HubState::empty());
-        state.lock().unwrap().snapshot = Some(Arc::new(serde_json::json!(["a"])));
-        let mut seen = Vec::new();
-        swap_hub_snapshot(&state, |held| {
-            let held = held.cloned().unwrap_or(Value::Null);
-            seen.push(held.clone());
-            if seen.len() == 1 {
-                // Another writer lands while this merge runs.
-                state.lock().unwrap().snapshot = Some(Arc::new(serde_json::json!(["a", "b"])));
-            }
-            let mut rows = held.as_array().cloned().unwrap_or_default();
-            rows.push("mine".into());
-            Ok::<_, ()>(Value::Array(rows))
-        })
-        .unwrap();
-        assert_eq!(
-            seen,
-            vec![serde_json::json!(["a"]), serde_json::json!(["a", "b"])]
-        );
-        assert_eq!(
-            state.lock().unwrap().snapshot.as_deref(),
-            Some(&serde_json::json!(["a", "b", "mine"]))
-        );
-    }
+    fn sync_migration_removes_plaintext_snapshot_preserves_hub_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-purge-snapshot-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("recovered")).unwrap();
+        let path = dir.join("hub-state.json");
+        let bak = dir.join("hub-state.json.bak");
+        let rec = dir.join("recovered").join("hub-state-old.json");
+        let tmp = dir.join(".hub-state.json.99999.tmp");
 
-    #[test]
-    fn a_merge_that_keeps_racing_runs_under_the_lock() {
-        let state = std::sync::Mutex::new(HubState::empty());
-        let mut calls = 0;
-        swap_hub_snapshot(&state, |held| {
-            calls += 1;
-            if calls <= SWAP_TRIES {
-                state.lock().unwrap().snapshot =
-                    Some(Arc::new(serde_json::json!({ "other": calls })));
-            }
-            let mut v = held.cloned().unwrap_or_else(|| serde_json::json!({}));
-            v["mine"] = true.into();
-            Ok::<_, ()>(v)
-        })
-        .unwrap();
-        assert_eq!(calls, SWAP_TRIES + 1);
-        assert_eq!(
-            state.lock().unwrap().snapshot.as_deref(),
-            Some(&serde_json::json!({ "other": SWAP_TRIES, "mine": true }))
+        let fake_mesh_token = "mesh_0123456789abcdef0123456789abcdef";
+        let fake_api_key = "sk-testsecretvalue123456789";
+        let peer_token_hash = crate::companion_nodes::token_hash("pair-secret-keep");
+        let fixture = serde_json::json!({
+            "deviceId": "d-hub-keep",
+            "deviceName": "Workstation",
+            "sharing": true,
+            "port": 18766,
+            "pair": null,
+            "peers": [{
+                "id": "d-peer-1",
+                "name": "Laptop",
+                "tokenSha256": peer_token_hash,
+                "publicKey": "pk-abc",
+                "syncEpoch": 4,
+                "lastSeen": 1234,
+                "lastHeartbeatMs": 1235
+            }],
+            "inbox": [],
+            "snapshot": {
+                "kind": HUB_KIND,
+                "threads": [{
+                    "id": "shell-old",
+                    "messages": [{
+                        "role": "user",
+                        "content": format!("path /home/user/secret C:\\Users\\user\\key {fake_mesh_token} {fake_api_key}")
+                    }]
+                }],
+                "automations": [{ "id": "auto-1", "cmd": "curl -H secret https://example.invalid" }]
+            },
+            "lastIncomingAt": 777,
+            "inhabit": null,
+            "syncEpoch": 4,
+            "extraUnknownField": "kept"
+        });
+        let raw_fixture = serde_json::to_string_pretty(&fixture).unwrap();
+        std::fs::write(&path, &raw_fixture).unwrap();
+        std::fs::write(&bak, &raw_fixture).unwrap();
+        std::fs::write(&rec, &raw_fixture).unwrap();
+        std::fs::write(&tmp, &raw_fixture).unwrap();
+
+        let report = purge_legacy_hub_snapshots(&path);
+        assert_eq!(report.files_cleaned, 3);
+        assert_eq!(report.temps_removed, 1);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(
+            !tmp.exists(),
+            "temp file with legacy snapshot must be removed"
         );
+
+        for p in [&path, &bak, &rec] {
+            let text = std::fs::read_to_string(p).unwrap();
+            assert!(!text.contains("\"snapshot\""), "snapshot key left in {p:?}");
+            assert!(!text.contains(fake_mesh_token), "mesh token left in {p:?}");
+            assert!(!text.contains(fake_api_key), "api key left in {p:?}");
+            assert!(!text.contains("/home/user/secret"), "path left in {p:?}");
+            assert!(!text.contains("auto-1"), "automation left in {p:?}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["deviceId"], "d-hub-keep");
+            assert_eq!(v["syncEpoch"], 4);
+            assert_eq!(v["lastIncomingAt"], 777);
+            assert_eq!(v["extraUnknownField"], "kept");
+            assert_eq!(v["peers"][0]["id"], "d-peer-1");
+            assert_eq!(v["peers"][0]["tokenSha256"], peer_token_hash);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{p:?} must stay private");
+            }
+        }
+        let loaded = load_hub_state(&path).expect("migrated state loads");
+        assert_eq!(loaded.device_id, "d-hub-keep");
+        assert!(loaded.peer_for_token("pair-secret-keep").is_some());
+
+        // Second run is strictly idempotent and does not rewrite files.
+        let before = std::fs::read(&path).unwrap();
+        let second = purge_legacy_hub_snapshots(&path);
+        assert_eq!(second.files_cleaned, 0);
+        assert_eq!(second.temps_removed, 0);
+        assert!(second.failed.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Simulate a failed write by making the destination temp path a directory.
+        let fail_dir = dir.join("fail-case");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let fail_path = fail_dir.join("hub-state.json");
+        std::fs::write(&fail_path, &raw_fixture).unwrap();
+        let blocker = fail_dir.join(format!(".hub-state.json.{}.tmp", std::process::id()));
+        std::fs::create_dir_all(&blocker).unwrap();
+        let failed = purge_legacy_hub_snapshots(&fail_path);
+        assert!(!failed.failed.is_empty(), "expected write failure");
+        for err in &failed.failed {
+            assert!(!err.contains(fake_mesh_token));
+            assert!(!err.contains(fake_api_key));
+            assert!(!err.contains("/home/user/secret"));
+            assert_eq!(err, GENERIC_PURGE_ERR);
+        }
+        assert_eq!(std::fs::read_to_string(&fail_path).unwrap(), raw_fixture);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -847,11 +1144,20 @@ mod tests {
         let save = src
             .split("pub fn save_hub_state(")
             .nth(1)
-            .and_then(|s| s.split("fn write_private_synced(").next())
+            .and_then(|s| s.split("pub fn write_private_synced(").next())
             .expect("save_hub_state");
         assert!(
-            save.contains("restrict_user_only") || save.contains("set_permissions"),
-            "hub-state rename must re-assert private perms: {save}"
+            save.contains("write_hub_state_bytes_atomic("),
+            "save_hub_state must write through write_hub_state_bytes_atomic: {save}"
+        );
+        let atomic = src
+            .split("fn write_hub_state_bytes_atomic(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn save_hub_state(").next())
+            .expect("write_hub_state_bytes_atomic");
+        assert!(
+            atomic.contains("restrict_user_only") || atomic.contains("set_permissions"),
+            "hub-state rename must re-assert private perms: {atomic}"
         );
     }
 
@@ -870,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn hub_snapshot_and_frame_are_arc_so_get_clone_is_a_refcount() {
+    fn hub_frame_is_arc_and_snapshot_field_is_retired() {
         let src = include_str!("state.rs");
         let hub = src
             .split("pub struct HubState")
@@ -878,35 +1184,17 @@ mod tests {
             .and_then(|s| s.split("impl HubState").next())
             .expect("HubState");
         assert!(
-            hub.contains("snapshot: Option<Arc<Value>>") && hub.contains("ser_arc_value"),
-            "GET /v1/snapshot must clone an Arc, not 8MB of JSON under hub.lock(): {hub}"
+            !hub.contains("pub snapshot:"),
+            "legacy plaintext snapshot field must be retired from HubState: {hub}"
         );
         assert!(
             hub.contains("last_frame: Option<Arc<PresenceFrame>>"),
             "GET /v1/frame must clone an Arc, not a 400KB JPEG under hub.lock(): {hub}"
         );
-        let put = src
-            .split("pub fn put_snapshot")
-            .nth(1)
-            .and_then(|s| s.split("pub fn state_for_disk").next())
-            .expect("put_snapshot");
-        assert!(
-            put.contains("Arc::new") && put.contains("merge_put_snapshot"),
-            "put_snapshot must store Arc so persist/GET do not deep-clone under the lock: {put}"
-        );
-        let merge = src
-            .split("pub fn merge_put_snapshot")
-            .nth(1)
-            .and_then(|s| s.split("fn ser_arc_value").next())
-            .expect("merge_put_snapshot");
-        assert!(
-            merge.contains("from_value") && merge.contains("merge_hub_snapshots"),
-            "PUT merge must LWW peer threads off the hub lock: {merge}"
-        );
         let install = src
             .split("pub fn install_frame")
             .nth(1)
-            .and_then(|s| s.split("pub fn put_snapshot").next())
+            .and_then(|s| s.split("pub enum PairError").next())
             .expect("install_frame");
         assert!(
             install.contains("Arc::new") && !install.contains("store_frame("),

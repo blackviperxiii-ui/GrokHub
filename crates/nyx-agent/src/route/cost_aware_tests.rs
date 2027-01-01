@@ -85,7 +85,7 @@ fn local(task: &Task, tier: HardwareTier, model: LocalModel) -> Local {
         }),
         ..StageInput::default()
     });
-    Local::read(stage, true, warm, false)
+    Local::read(stage, true, warm, false).with_tier(Some(tier))
 }
 
 fn free(task: &Task, model: &str) -> Option<Free> {
@@ -219,18 +219,12 @@ fn casual_chat_stays_here_even_when_a_pin_or_a_busy_machine_would_leave() {
     };
     assert_eq!(stays(warm), Some((Lane::Local, "cost:local_warm")));
     assert_eq!(
-        stays(Local {
-            busy: true,
-            ..warm
-        }),
+        stays(Local { busy: true, ..warm }),
         Some((Lane::Local, "cost:local_warm"))
     );
     // No local model: Prefer Cloud still takes the free lane.
     assert_eq!(stays(Local::default()), Some((Lane::FreeCloud, "")));
-    let hard = Task {
-        hard: true,
-        ..task
-    };
+    let hard = Task { hard: true, ..task };
     assert_eq!(
         went(Input {
             casual: true,
@@ -240,6 +234,137 @@ fn casual_chat_stays_here_even_when_a_pin_or_a_busy_machine_would_leave() {
         }),
         Some((Lane::Frontier, "cost:frontier_hard"))
     );
+}
+
+#[test]
+fn gaming_or_busy_small_ask_takes_free_cloud_before_a_paid_plan() {
+    let task = task(TaskClass::ShortEdit);
+    let busy = Local {
+        busy: true,
+        ..local(&task, HardwareTier::Tier2, LocalModel::Warm)
+    };
+    assert_eq!(
+        went(Input {
+            local: busy,
+            ..input(&task)
+        }),
+        Some((Lane::FreeCloud, "cost:free_local_busy"))
+    );
+    assert_eq!(
+        went(Input {
+            local: busy,
+            free: None,
+            ..input(&task)
+        }),
+        Some((Lane::Frontier, "")),
+        "no free lane left: a paid plan still answers"
+    );
+    assert_eq!(
+        went(Input {
+            local: busy,
+            free: None,
+            paid: false,
+            ..input(&task)
+        }),
+        None,
+        "no cloud connected: nothing to escalate to while the GPU is busy"
+    );
+}
+
+#[test]
+fn hard_ask_with_cloud_takes_frontier_past_free_and_local() {
+    let hard = Task {
+        hard: true,
+        ..task(TaskClass::Chat)
+    };
+    let warm = local(&hard, HardwareTier::Tier3, LocalModel::Warm);
+    assert_eq!(
+        went(Input {
+            local: warm,
+            ..input(&hard)
+        }),
+        Some((Lane::Frontier, "cost:frontier_hard"))
+    );
+}
+
+#[test]
+fn hard_coding_tries_local_first_on_tier2_and_tier3_and_escalates_on_tier0_and_tier1() {
+    let hard_coding = Task {
+        hard: true,
+        ..task(TaskClass::Coding)
+    };
+    // Tier 2/3 warm or cold tries Local first when fitting and not busy.
+    for tier in [HardwareTier::Tier2, HardwareTier::Tier3] {
+        for model in [LocalModel::Warm, LocalModel::Cold] {
+            let loc = local(&hard_coding, tier, model);
+            assert!(loc.fits, "{tier:?} {model:?} should fit");
+            assert_eq!(
+                went(Input {
+                    local: loc,
+                    ..input(&hard_coding)
+                }),
+                Some((Lane::Local, "cost:local_warm")),
+                "{tier:?} {model:?} hard coding should try local first"
+            );
+        }
+        // Busy Tier 2/3 still leaves local.
+        let busy = Local {
+            busy: true,
+            ..local(&hard_coding, tier, LocalModel::Warm)
+        };
+        assert_eq!(
+            went(Input {
+                local: busy,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::Frontier, "cost:frontier_hard")),
+            "{tier:?} busy hard coding should escalate"
+        );
+    }
+    // Tier 0/1 hard coding prefers capable FreeCloud -> Frontier online, and Local offline.
+    for tier in [HardwareTier::Tier0, HardwareTier::Tier1] {
+        let loc = local(&hard_coding, tier, LocalModel::Warm);
+        let capable_free = Some(Free {
+            bar: 80,
+            quota: quota(0, 50),
+        });
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: capable_free,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::FreeCloud, "cost:free_local_limit")),
+            "{tier:?} hard coding should prefer free cloud before paid"
+        );
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: None,
+                paid: true,
+                ..input(&hard_coding)
+            }),
+            Some((Lane::Frontier, "cost:frontier_hard")),
+            "{tier:?} hard coding without free cloud goes to paid frontier"
+        );
+        assert_eq!(
+            went(Input {
+                local: loc,
+                free: None,
+                paid: false,
+                ..input(&hard_coding)
+            }),
+            Some((
+                Lane::Local,
+                if loc.fits {
+                    "cost:local_warm"
+                } else {
+                    "cost:strongest_local"
+                }
+            )),
+            "{tier:?} hard coding with no cloud stays local"
+        );
+    }
 }
 
 #[test]
@@ -933,4 +1058,73 @@ fn every_reason_says_what_the_chat_shows() {
         assert_eq!(reason.code(), code);
         assert_eq!(reason.text(), text);
     }
+}
+
+#[test]
+fn tracked_turn_hides_provisional_savings_until_finalized_and_zeroes_on_failure() {
+    let prices = Prices {
+        prompt: Some(20_000),
+        completion: Some(100_000),
+        ..Prices::default()
+    };
+    let key = "tracked-outcome";
+    begin_turn(key, 10);
+    place(key, 10, &on(Lane::Local, Some(Reason::LocalWarm)));
+    let (_, prov) = settle(key, 10, Lane::Local, true, (1_000, 200), Some(&prices));
+    assert_eq!(prov.tokens, 1_200);
+    assert!(prov.usd > 0.0);
+    assert_eq!(
+        tokens_saved(key),
+        0,
+        "pending turn hides provisional savings"
+    );
+
+    // Helper/side call with a different turn id must not clobber the active pending root turn.
+    place(key, 99, &on(Lane::FreeCloud, Some(Reason::FreeLocalCold)));
+    assert_eq!(
+        placed(key, 10).map(|p| p.lane),
+        Some(Lane::Local),
+        "pending root turn stays intact"
+    );
+    assert_eq!(placed(key, 99), None);
+
+    // Concurrent chat stays isolated.
+    begin_turn("tracked-other", 11);
+    place(
+        "tracked-other",
+        11,
+        &on(Lane::Local, Some(Reason::LocalWarm)),
+    );
+    settle(
+        "tracked-other",
+        11,
+        Lane::Local,
+        true,
+        (500, 100),
+        Some(&prices),
+    );
+    assert_eq!(finalize_turn("tracked-other", 11, false), Saved::default());
+    assert_eq!(tokens_saved("tracked-other"), 0);
+    assert_eq!(tokens_saved(key), 0, "other chat failure does not leak");
+
+    // Finalizing the first chat as succeeded publishes its provisional savings.
+    let kept = finalize_turn(key, 10, true);
+    assert_eq!(kept.tokens, 1_200);
+    assert!(kept.usd > 0.0);
+    assert_eq!(tokens_saved(key), 1_200);
+
+    // A later failed turn in the same chat resets and publishes zero.
+    begin_turn(key, 12);
+    assert_eq!(tokens_saved(key), 0);
+    place(key, 12, &on(Lane::Local, Some(Reason::LocalWarm)));
+    settle(key, 12, Lane::Local, true, (800, 200), Some(&prices));
+    assert_eq!(finalize_turn(key, 12, false), Saved::default());
+    assert_eq!(tokens_saved(key), 0);
+
+    // And a subsequent successful turn starts cleanly with no leaked failure.
+    begin_turn(key, 13);
+    place(key, 13, &on(Lane::Local, Some(Reason::LocalWarm)));
+    settle(key, 13, Lane::Local, true, (400, 100), Some(&prices));
+    assert_eq!(finalize_turn(key, 13, true).tokens, 500);
+    assert_eq!(tokens_saved(key), 500);
 }

@@ -360,7 +360,12 @@ fn a_model_that_is_gone_or_down_hands_the_same_turn_to_the_next_free_one() {
         all_free(&wire.sent());
         assert_eq!(grok.0.load(Ordering::SeqCst), 0);
         // The next turn doesn't start on the one that just failed.
-        say(&grok, &format!("after-{status}"), "solve for x: 3x + 7 = 22").unwrap();
+        say(
+            &grok,
+            &format!("after-{status}"),
+            "solve for x: 3x + 7 = 22",
+        )
+        .unwrap();
         assert_eq!(wire.asked()[2], expect);
     }
 }

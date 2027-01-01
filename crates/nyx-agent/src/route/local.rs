@@ -193,6 +193,7 @@ pub const LOCAL_CLASSES: &[&str] = &[
     // Routine / scheduled upkeep (preferred pin and Local AI on).
     "background:memory",
     "background:dream",
+    "print_lab:autotune_review",
 ];
 /// Extra classes allowed on-device while offline (chat + summaries + routine
 /// upkeep; not cloud-only). Preferred-model mode sets `offline` so these run
@@ -207,6 +208,7 @@ pub const OFFLINE_CLASSES: &[&str] = &[
     "chat:quick",
     "chat:default",
     "desktop:soft",
+    "print_lab:autotune_review",
 ];
 /// Tiers, strongest first. The downshift ladder moves down this list.
 pub const TIERS: &[&str] = &["local:small", "local:tiny"];
@@ -785,8 +787,14 @@ pub fn is_coding_local_id(id: &str) -> bool {
     nyx_core::local_setup::local_models()
         .iter()
         .filter(|m| nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding)
+        .filter(|m| !nyx_core::local_setup::facts(m.id).is_some_and(|f| f.general_model))
         .any(|m| {
             let cat = coding_key(m.id);
+            // Qwen3 is not Qwen3-Coder: a coder of a general family is only
+            // matched by a name that says so.
+            if cat.contains("coder") && !needle.contains("coder") {
+                return false;
+            }
             let name = coding_key(m.name);
             let file = coding_key(m.shards.first().map_or(m.file, |s| s.file));
             // Stock gpt-oss builds suffered Harmony tool-call parse failures;
@@ -1232,9 +1240,10 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
 }
 
 /// Provisional card for a non-catalog GGUF: size-bucket starter scores,
-/// `probation`, and the `starter` role. See [`nyx_core::local_starter`].
-pub fn starter_card(file_mb: u64) -> ModelCard {
-    let s = nyx_core::local_starter::starter_skills(file_mb);
+/// `probation`, and the `starter` role. `job` lifts a coding specialist's
+/// `code` score. See [`nyx_core::local_starter`].
+pub fn starter_card(file_mb: u64, job: nyx_core::local_setup::UseCase) -> ModelCard {
+    let s = nyx_core::local_starter::starter_skills(file_mb, job);
     ModelCard {
         caps: CapabilityScores {
             chat: Some(s.chat),
@@ -1247,6 +1256,22 @@ pub fn starter_card(file_mb: u64) -> ModelCard {
         roles: vec!["starter".into()],
         probation: true,
         ..ModelCard::default()
+    }
+}
+
+/// What a GGUF the user added is for, from its file name: a catalog coding
+/// family, or a name that says it codes.
+fn discovered_job(path: &std::path::Path) -> nyx_core::local_setup::UseCase {
+    use nyx_core::local_setup::UseCase;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let key = coding_key(stem);
+    let says_so = ["coder", "devstral", "codestral", "codellama", "codegemma"]
+        .iter()
+        .any(|w| key.contains(w));
+    if says_so || is_coding_local_id(stem) {
+        UseCase::Coding
+    } else {
+        UseCase::GeneralChat
     }
 }
 
@@ -1313,7 +1338,7 @@ pub fn discovered_model_meta(
             completion: Some(0),
             ..Prices::default()
         },
-        card: starter_card(file_mb),
+        card: starter_card(file_mb, discovered_job(path)),
         fingerprint: sha256.map(str::to_string),
         ..ModelMeta::default()
     })
@@ -1506,6 +1531,21 @@ pub trait LocalRuntime: Send + Sync {
     ) -> Result<TurnOutput, String> {
         self.chat_tools(req, cancel)
     }
+
+    /// Ask for a single grammar-constrained JSON response with low temperature
+    /// and no tool calls. Returns the raw content string.
+    fn structured_json(
+        &self,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        max_tokens: u32,
+        temperature: f32,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let _ = (system, user, schema, max_tokens, temperature, cancel);
+        Err("structured JSON generation is not available on this runtime".into())
+    }
 }
 
 /// The installed runtime: test fake, else HTTP client to a loopback sidecar.
@@ -1555,6 +1595,20 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
     super::local_sidecar::global_endpoint()?;
     super::local_http::from_global_sidecar(super::local_sidecar::busy())
         .map(super::local_pair::orchestrator)
+}
+
+/// Already-loaded AND currently idle local runtime for optional background
+/// polish (such as turn-1 chat titles). Never starts, switches, waits for, or
+/// evicts a model, and never touches cloud routes.
+pub fn idle_background_runtime() -> Option<Arc<dyn LocalRuntime>> {
+    if !available() {
+        return None;
+    }
+    if let Some(rt) = test_runtime() {
+        return rt.warmed().then_some(rt);
+    }
+    let busy = super::local_sidecar::try_hybrid_background(|_| true)?;
+    super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
 /// The chat should say [`LOCAL_LOADING_NOTE`]: this turn will cold-start the
@@ -1748,6 +1802,7 @@ fn start_for_turn(
     picture: bool,
     conversation_id: &str,
     own: Own,
+    prior_user: &[&str],
 ) -> super::light_start::Start {
     use super::light_start as ls;
     if own != Own::NewTurn {
@@ -1769,6 +1824,7 @@ fn start_for_turn(
         ctx_tokens,
         coding,
         picture,
+        prior_user,
     });
     let own_cpu =
         super::local_sidecar::secs_since_reply(now_ms).saturating_mul(1_000) < ls::OWN_CPU_QUIET_MS;
@@ -1788,6 +1844,11 @@ fn start_for_turn(
         info.turn,
     );
     start.triaged = answer.is_some();
+    // Structural coding is filled here (text is available) so local_swap can
+    // refuse a BestFor(Code) upgrade on casual/general turns that ask::read
+    // only scored as Debug from everyday words.
+    start.structural_coding =
+        classified.class == ls::TaskClass::Coding || ls::structural_coding_evidence(text, coding);
     if own == Own::NewTurn {
         ls::remember(start);
     }
@@ -1803,6 +1864,20 @@ enum Own {
     Step,
     /// A background helper's step: never a person's turn.
     Helper,
+}
+
+/// Arms the sidecar residency lock from the last [`super::sticky::evaluate_residency`]
+/// decision for this conversation — including `swap_trigger` overrides — not a
+/// synthetic always-keep. Helper / background turns clear the lock.
+pub(crate) fn arm_residency_for_serve(
+    class: &str,
+    conversation_id: &str,
+) -> super::sticky::ResidencyLockGuard {
+    let helper = super::local_scale::helper_turn(class, conversation_id);
+    match super::sticky::last_decision(conversation_id) {
+        Some(d) if !helper => super::sticky::ResidencyLockGuard::arm(&d),
+        _ => super::sticky::ResidencyLockGuard::clear(),
+    }
 }
 
 /// Chat path that keeps function tools (cabin `web_search` / `web_fetch`) so the
@@ -1931,6 +2006,10 @@ pub(super) fn serve_request_streaming(
         super::local_scale::NeedGuard::set(super::local_scale::need(class_norm, tokens, &text));
     let kind = request_kind(class_norm, tokens, &text, picture, &req.input);
     let _kind = super::local_task::KindGuard::set(kind);
+    // Honor the real evaluate_residency decision from live::decide (including
+    // swap_trigger / keep_loaded), so RealFailure / ContextOverflow /
+    // HardwareContention / UserPick reach the sidecar lock guard.
+    let _residency_lock = arm_residency_for_serve(class, &req.conversation_id);
     let helper = super::local_scale::helper_turn(class, &req.conversation_id);
     let own = if helper {
         Own::Helper
@@ -1942,6 +2021,8 @@ pub(super) fn serve_request_streaming(
     } else {
         Own::Step
     };
+    let prior_owned = super::action_intent::prior_user_from_input(&req.input);
+    let prior_refs = super::action_intent::prior_refs(&prior_owned);
     let _start = super::light_start::StartGuard::set(Some(start_for_turn(
         class_norm,
         &text,
@@ -1949,6 +2030,7 @@ pub(super) fn serve_request_streaming(
         picture,
         &req.conversation_id,
         own,
+        &prior_refs,
     )));
     // The chat's tier: the person's words this turn, else the chat's setting.
     // The router decides the model from it; the model never picks it.
@@ -1990,8 +2072,13 @@ pub(super) fn serve_request_streaming(
         || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
             && super::local_sidecar::loaded().is_some()
             && TIERS.contains(&req.model.trim()));
+    let coding_override = matches!(
+        super::sticky::residency_lock_override(),
+        Some(super::sticky::SwapTrigger::CodingIntent)
+    );
     let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(
         !is_code_turn
+            && !coding_override
             && !local_only_reuse
             && super::local_swap::chat_avoids_coders(&config_dir, &req.model),
     );
@@ -2054,6 +2141,9 @@ pub(super) fn serve_request_streaming(
     };
     let machine = crate::local_harness::tier_for(n_ctx);
     let coding = crate::tools::coding::wants_on_device(&req.conversation_id);
+    // The cached network state, never a probe: an offline turn spends no
+    // window on web or connector tools it can't reach.
+    let offline = crate::tools::coding::offline();
     if coding {
         if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
@@ -2066,6 +2156,9 @@ pub(super) fn serve_request_streaming(
                 crate::tools::coding::prefer_notion_mcp_first(&mut req.tools, &text);
             }
             crate::tools::coding::apply_lean_prompt(&mut req.input);
+        }
+        if offline {
+            crate::tools::coding::drop_unreachable_mcp(&mut req.tools);
         }
     }
     // A picture ask, or a computer that can draw, keeps the picture tool
@@ -2084,7 +2177,7 @@ pub(super) fn serve_request_streaming(
     // tool. An engine that refuses a required tool call answers as usual.
     let forced = super::local_image::picture_step(&req, can_draw, ask).then(|| {
         let narrow = super::local_image::only_picture_tool(&req);
-        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep, coding, offline);
         prefix::settle_fit(&mut fitted.input);
         let _force = super::local_image::ForceGuard::set();
         // Not shown live: when this step fails, the usual one thinks again.
@@ -2095,17 +2188,27 @@ pub(super) fn serve_request_streaming(
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
             if !harness_id.is_empty() {
+                let model_name = super::local_sidecar::model_name(&crate::perm::app_config_dir());
+                crate::local_harness::with_session(&harness_id, |s| {
+                    s.model_id = model_name.clone();
+                });
+                let prefer_sr = model_name.as_deref().is_some_and(|m| {
+                    crate::local_harness::edit_format::prefer_search_replace(
+                        &crate::perm::app_config_dir(),
+                        m,
+                    )
+                });
                 if coding {
                     disclosure::steady(&harness_id, &mut req.tools);
                 } else if !disclosure::disclose(&mut req, &text, machine, keep, own == Own::NewTurn)
                 {
                     disclosure::release(&harness_id);
                 }
-                if machine.hashline() {
+                if machine.hashline() && !prefer_sr {
                     hashline::describe(&mut req.tools);
                 }
             }
-            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep, coding, offline);
             prefix::settle_fit(&mut fitted.input);
             if !harness_id.is_empty() {
                 disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);
@@ -2421,6 +2524,155 @@ pub fn scan_pii(text: &str, rt: Option<&dyn LocalRuntime>) -> PiiScan {
         redacted: out,
         regex_hits: hits,
         model_flag,
+    }
+}
+
+#[cfg(test)]
+mod residency_serve_tests {
+    use super::*;
+    use crate::route::local_swap::{self, Plan, StandIn};
+    use crate::route::sticky::{
+        self, clear_all_residency, evaluate_residency, residency_lock_override, ResidencyInput,
+        ResidencyLane, SwapTrigger,
+    };
+    use nyx_core::local_skills::TaskKind;
+    use nyx_core::local_setup;
+    use std::path::PathBuf;
+
+    static NO_MARKS: super::super::local_task::Marks = super::super::local_task::Marks::new();
+
+    fn file(id: &str) -> PathBuf {
+        PathBuf::from("/models").join(
+            local_setup::model_by_id(id)
+                .expect("catalog model")
+                .file,
+        )
+    }
+
+    #[test]
+    fn f1_last_decision_override_reaches_guard_and_plan() {
+        // Production must arm from last_decision (real swap_trigger). A
+        // synthetic keep_loaded:true / swap_trigger:None from residency()
+        // alone must not pass this test.
+        clear_all_residency();
+        let id = "f1-last-decision-override";
+        let _ = evaluate_residency(ResidencyInput {
+            conversation_id: id,
+            now_ms: 1_000,
+            resident_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            proposed_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            lane: ResidencyLane::Casual,
+            structural: false,
+            keyword_only_shift: false,
+            real_failure: false,
+            context_overflow: false,
+            hardware_contention: false,
+            user_pick: false,
+            loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
+            coding_intent: false,
+        });
+        let overflow = evaluate_residency(ResidencyInput {
+            conversation_id: id,
+            now_ms: 2_000,
+            resident_model: Some("gemma-4-e2b-it-abliterated-q4_k"),
+            proposed_model: Some("qwen2.5-coder-7b-instruct-q4_k_m"),
+            lane: ResidencyLane::Casual,
+            structural: false,
+            keyword_only_shift: false,
+            real_failure: false,
+            context_overflow: true,
+            hardware_contention: false,
+            user_pick: false,
+            loaded_fits_casual: true,
+            vision_required: false,
+            complex_task: false,
+            coding_intent: false,
+        });
+        assert_eq!(overflow.swap_trigger, Some(SwapTrigger::ContextOverflow));
+        assert!(!overflow.keep_loaded);
+
+        let _g = arm_residency_for_serve("chat:default", id);
+        assert_eq!(
+            residency_lock_override(),
+            Some(SwapTrigger::ContextOverflow),
+            "F1: serve arming must surface ContextOverflow from last_decision"
+        );
+        assert!(sticky::residency_locked());
+
+        // Plan with structural coding: override must allow BestFor(Code).
+        let light = file("gemma-4-e2b-it-abliterated-q4_k");
+        let coder = file("qwen2.5-coder-7b-instruct-q4_k_m");
+        let home = file("gemma-4-26b-a4b-it-abliterated-q4_k");
+        let disk: Vec<_> = [
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "gemma-4-e2b-it-abliterated-q4_k",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
+        ]
+        .iter()
+        .map(|id| {
+            (
+                local_setup::model_by_id(id).expect("catalog"),
+                file(id),
+            )
+        })
+        .collect();
+        let start = crate::route::light_start::Start {
+            class: crate::route::light_start::TaskClass::Coding,
+            tier: crate::route::light_start::Tier::Standard,
+            pressure: crate::route::light_start::Pressure::Normal,
+            escalated: false,
+            weak: false,
+            ambiguous: false,
+            triaged: false,
+            grace_secs: 120,
+            turn: 2,
+            structural_coding: true,
+        };
+        let n = local_swap::Now {
+            home: &home,
+            loaded: Some((&light, Some(StandIn::StartLight))),
+            on_disk: &disk,
+            loaded_paired: false,
+            refused: &[],
+            low_battery: false,
+            kept_loaded: false,
+            forced: false,
+            in_flight: 0,
+            background_in_flight: 0,
+            secs_since_swap: u64::MAX,
+            need: crate::route::local_scale::Need::Normal,
+            scale: crate::route::local_scale::Scale {
+                room: Some(crate::route::local_scale::Room {
+                    free_vram_mb: Some(80_000),
+                    free_ram_mb: 120_000,
+                    cpu_busy_pct: Some(10),
+                    on_battery: false,
+                    unified: false,
+                }),
+                ..crate::route::local_scale::Scale::default()
+            },
+            task: Some(TaskKind::Code),
+            dynamic: true,
+            marks: &NO_MARKS,
+            chat: None,
+            explicit_pick: false,
+            start: Some(start),
+            secs_since_use: u64::MAX,
+            load_ms_per_gb: None,
+            tier_model: None,
+            engine_build: Some(13_695),
+            residency_lock: true,
+        };
+        match local_swap::plan(n) {
+            Plan::Load { model, stand_in } | Plan::Later { model, stand_in } => {
+                assert_eq!(model, coder);
+                assert_eq!(stand_in, Some(StandIn::BestFor(TaskKind::Code)));
+            }
+            other => panic!("F1: ContextOverflow override must leave Keep, got {other:?}"),
+        }
+        clear_all_residency();
     }
 }
 

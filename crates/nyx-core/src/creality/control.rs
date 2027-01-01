@@ -105,6 +105,58 @@ pub enum Axes {
     Z,
 }
 
+/// Safe bounds for print speed and flow multipliers (percent).
+pub const SPEED_MIN: u16 = 10;
+pub const SPEED_MAX: u16 = 200;
+pub const FLOW_MIN: u16 = 10;
+pub const FLOW_MAX: u16 = 200;
+
+/// Controllable enclosure/cooling fan channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fan {
+    Part,
+    Aux,
+    Case,
+}
+
+impl Fan {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Aux => "auxiliary",
+            Self::Case => "chamber",
+        }
+    }
+}
+
+/// Convert a 0–100% fan duty cycle into a 0–255 PWM byte, rounded to nearest.
+pub fn fan_percent_to_pwm(percent: u8) -> u8 {
+    let p = u16::from(percent.min(100));
+    ((p * 255 + 50) / 100) as u8
+}
+
+/// Stock Creality OS `:9999` `gcodeCmd` for setting a fan's percentage.
+/// Part/model = `P0`, case/chamber = `P1`, auxiliary = `P2`.
+pub fn stock_fan_gcode(fan: Fan, percent: u8) -> String {
+    let idx = match fan {
+        Fan::Part => 0,
+        Fan::Case => 1,
+        Fan::Aux => 2,
+    };
+    format!("M106 P{idx} S{}", fan_percent_to_pwm(percent))
+}
+
+/// Compare fan readback against requested percent, allowing 1% rounding slack
+/// for 0–255 PWM conversion while requiring exact 0 for off.
+pub fn fan_percent_matches(actual: u8, expected: u8) -> bool {
+    if expected == 0 {
+        actual == 0
+    } else {
+        actual.abs_diff(expected) <= 1
+    }
+}
+
 /// A command that is not the start of a print.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Action {
@@ -128,6 +180,19 @@ pub enum Action {
     Gcode(String),
     /// The Creality printer's light (`lightSw`).
     Light(bool),
+    /// Fan duty cycle (0–100%, or 0/100 on toggle-only printers).
+    Fan {
+        fan: Fan,
+        percent: u8,
+    },
+    /// Print speed multiplier in percent (`M220 S<pct>`).
+    Speed {
+        percent: u16,
+    },
+    /// Extrusion flow multiplier in percent (`M221 S<pct>`).
+    Flow {
+        percent: u16,
+    },
     /// Skip one named object of the current print, through Moonraker.
     ExcludeObject(String),
 }
@@ -337,21 +402,33 @@ pub fn act(
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
         same_job(&seen.telemetry, &ws.telemetry())?;
+        let mut latest = ws.telemetry();
+        latest.merge_moonraker(now.telemetry.clone());
         if desktop {
-            // Fill fields the socket left out from the read just before it.
-            let mut latest = ws.telemetry();
-            latest.merge_moonraker(now.telemetry.clone());
             desktop_unchanged(&action, &seen.telemetry, &latest)?;
             let fresh = Snapshot {
                 fingerprint: now.fingerprint.clone(),
-                telemetry: latest,
+                telemetry: latest.clone(),
                 cfs: None,
             };
             allowed(&action, &fresh)?;
             tap.check()?;
         }
+        let fan_percent = latest.capabilities.fan_percent;
         halted(stop)?;
-        let sent = act_stock(&mut ws, &action, pace);
+        let mut sent = act_stock(&mut ws, &action, fan_percent, pace);
+        if let Ok(ref mut outcome) = sent {
+            if !outcome.confirmed
+                && now.fingerprint.bucket == Bucket::Moonraker
+                && matches!(
+                    action,
+                    Action::Fan { .. } | Action::Speed { .. } | Action::Flow { .. }
+                )
+            {
+                outcome.confirmed = moonraker::status(ip, ports.moonraker, key)
+                    .is_some_and(|t| telemetry_confirms(&action, &t, fan_percent));
+            }
+        }
         if jog && sent.is_err() {
             if let Ok(mut ws) = stock::Session::open(ip, ports.stock) {
                 let _ = ws.set(json!({"gcodeCmd": "G90"}));
@@ -371,7 +448,7 @@ pub fn act(
             },
         ),
         Bucket::Moonraker => {
-            let path = match action {
+            let path = match &action {
                 Action::Pause => "/printer/print/pause".to_string(),
                 Action::Resume => "/printer/print/resume".to_string(),
                 Action::Cancel => "/printer/print/cancel".to_string(),
@@ -381,8 +458,8 @@ pub fn act(
                     chamber: Some(chamber),
                 } if desktop => {
                     let mut lines = Action::Temps {
-                        nozzle,
-                        bed,
+                        nozzle: *nozzle,
+                        bed: *bed,
                         chamber: None,
                     }
                     .gcode();
@@ -394,6 +471,16 @@ pub fn act(
                         http::encode(&lines.join("\n"))
                     )
                 }
+                Action::Fan { fan, percent } => format!(
+                    "/printer/gcode/script?script={}",
+                    http::encode(&moonraker::fan_gcode(
+                        ip,
+                        ports.moonraker,
+                        key,
+                        *fan,
+                        *percent
+                    ))
+                ),
                 _ => format!(
                     "/printer/gcode/script?script={}",
                     http::encode(&action.gcode().join("\n"))
@@ -403,6 +490,16 @@ pub fn act(
             if jog && sent.is_err() {
                 let back = "/printer/gcode/script?script=G90";
                 let _ = http::post(ip, ports.moonraker, back, key, None);
+            }
+            if sent.is_ok()
+                && matches!(
+                    action,
+                    Action::Fan { .. } | Action::Speed { .. } | Action::Flow { .. }
+                )
+            {
+                let confirmed = moonraker::status(ip, ports.moonraker, key)
+                    .is_some_and(|t| telemetry_confirms(&action, &t, true));
+                return Ok(Sent { confirmed });
             }
             sent
         }
@@ -474,6 +571,36 @@ pub fn allowed(action: &Action, now: &Snapshot) -> Result<(), ControlError> {
                 return no("the printer didn't report its light".into());
             }
             true
+        }
+        Action::Fan { fan, percent } => {
+            if *percent > 100 {
+                return no("fan speed takes 0 to 100%".into());
+            }
+            if !now.telemetry.capabilities.has_fan(*fan) {
+                return no(format!("this printer didn't report a {} fan", fan.label()));
+            }
+            if !now.telemetry.capabilities.fan_percent && !matches!(*percent, 0 | 100) {
+                return no("this printer only supports turning this fan on or off".into());
+            }
+            *percent == 0 || state.ready() || state.busy()
+        }
+        Action::Speed { percent } => {
+            if !(SPEED_MIN..=SPEED_MAX).contains(percent) {
+                return no(format!("print speed takes {SPEED_MIN} to {SPEED_MAX}%"));
+            }
+            if !now.telemetry.capabilities.speed {
+                return no("this printer didn't report print speed".into());
+            }
+            state.ready() || state.busy()
+        }
+        Action::Flow { percent } => {
+            if !(FLOW_MIN..=FLOW_MAX).contains(percent) {
+                return no(format!("flow takes {FLOW_MIN} to {FLOW_MAX}%"));
+            }
+            if !now.telemetry.capabilities.flow {
+                return no("this printer didn't report flow".into());
+            }
+            state.ready() || state.busy()
         }
         Action::ExcludeObject(name) => {
             if bucket != Bucket::Moonraker {
@@ -667,13 +794,40 @@ impl Action {
             // `allowed` turned down anything that is not one plain command a
             // line, before anything is sent.
             Self::Gcode(code) => bare_lines(code),
+            Self::Fan { fan, percent } => one(&stock_fan_gcode(*fan, *percent)),
+            Self::Speed { percent } => one(&format!("M220 S{percent}")),
+            Self::Flow { percent } => one(&format!("M221 S{percent}")),
             // Sent over their own connections in `act`.
             Self::Light(_) | Self::ExcludeObject(_) => Vec::new(),
         }
     }
 }
 
-fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sent, ControlError> {
+fn telemetry_confirms(action: &Action, t: &Telemetry, fan_percent: bool) -> bool {
+    match action {
+        Action::Fan { fan, percent } => {
+            if fan_percent {
+                t.fans
+                    .get(*fan)
+                    .is_some_and(|actual| fan_percent_matches(actual, *percent))
+            } else {
+                t.fans
+                    .get(*fan)
+                    .is_some_and(|actual| (actual > 0) == (*percent > 0))
+            }
+        }
+        Action::Speed { percent } => t.speed_pct == Some(*percent),
+        Action::Flow { percent } => t.flow_pct == Some(*percent),
+        _ => false,
+    }
+}
+
+fn act_stock(
+    ws: &mut stock::Session,
+    action: &Action,
+    fan_percent: bool,
+    pace: Pace,
+) -> Result<Sent, ControlError> {
     let sets: Vec<Value> = match action {
         Action::Pause => vec![json!({"pause": 1})],
         Action::Resume => vec![json!({"pause": 0})],
@@ -703,6 +857,21 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
             Axes::Z => vec![json!({"autohome": "Z"})],
         },
         Action::Light(on) => vec![json!({"lightSw": u8::from(*on)})],
+        Action::Fan { fan, percent } => {
+            if fan_percent {
+                vec![json!({"gcodeCmd": stock_fan_gcode(*fan, *percent)})]
+            } else {
+                let on = u8::from(*percent > 0);
+                let key = match fan {
+                    Fan::Part => "fan",
+                    Fan::Aux => "fanAuxiliary",
+                    Fan::Case => "fanCase",
+                };
+                vec![json!({key: on})]
+            }
+        }
+        Action::Speed { percent } => vec![json!({"gcodeCmd": format!("M220 S{percent}")})],
+        Action::Flow { percent } => vec![json!({"gcodeCmd": format!("M221 S{percent}")})],
         Action::ExcludeObject(_) => {
             return Err(ControlError::not_sent(
                 "objects are excluded through Moonraker",
@@ -733,6 +902,9 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
                 chamber,
             } => at(t.nozzle, nozzle) && at(t.bed, bed) && at(t.chamber, chamber),
             Action::Light(on) => t.light == Some(*on),
+            Action::Fan { .. } | Action::Speed { .. } | Action::Flow { .. } => {
+                telemetry_confirms(action, &t, fan_percent)
+            }
             // Nothing in the status says a move ran.
             _ => false,
         }
@@ -845,7 +1017,7 @@ pub fn start(
         Plan::Spool { path, self_test } => start_stock(
             &target,
             Before::SelfTest(json!({"enableSelfTest": self_test.wire()})),
-            json!({"opGcodeFile": format!("printprt:{path}")}),
+            json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
             pace,
             stop,
         ),
@@ -1099,7 +1271,7 @@ fn pause_once(target: &Target, seen: &Snapshot, plan: &SlotPlan, pace: Pace) -> 
         return None;
     }
     slot_fault(&now, plan)?;
-    Some(act_stock(&mut ws, &Action::Pause, pace).is_ok_and(|sent| sent.confirmed))
+    Some(act_stock(&mut ws, &Action::Pause, false, pace).is_ok_and(|sent| sent.confirmed))
 }
 
 /// A file name that means the same in a path, a form and a G-code line.
@@ -1528,7 +1700,14 @@ impl ControlDraft {
         let seen = snapshot(&target).map_err(ControlError::not_sent)?;
         let t = &seen.telemetry;
         if t.state.label() != shown_state
-            || ((t.state.busy() || !matches!(action, Action::Light(_)))
+            || ((t.state.busy()
+                || !matches!(
+                    action,
+                    Action::Light(_)
+                        | Action::Fan { .. }
+                        | Action::Speed { .. }
+                        | Action::Flow { .. }
+                ))
                 && t.file.as_deref() != shown_file)
         {
             return Err(ControlError::refused(

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use nyx_core::anticipation::{self, LoopStatus, ROUTINE_MIN};
+use nyx_core::anticipation::{self, ROUTINE_MIN};
 use serde::{Deserialize, Serialize};
 
 use crate::dialogue_reflect::{self, CandidateSourceKind};
@@ -161,16 +161,16 @@ pub fn list(config: &Path, now: u64) -> Vec<Entry> {
     for l in anticipated
         .loops
         .iter()
-        .filter(|l| l.status == LoopStatus::Open && now < l.expires_ms)
+        .filter(|l| anticipation::is_loop_visible(&anticipated, l, now))
     {
         rows.push(Entry {
             id: format!("loop:{}", l.key),
             kind: Kind::OpenLoop,
-            title: bounded(&l.summary),
+            title: bounded(l.display_text()),
             why: "A recent conversation left this open.".into(),
             at_ms: l.opened_ms,
             actions: vec![Action::Wrong],
-            pinned: false,
+            pinned: l.pinned,
             diff: Vec::new(),
         });
     }
@@ -391,6 +391,7 @@ mod tests {
             key: "check-task".into(),
             summary: "Check task".into(),
             status: "open".into(),
+            ..Default::default()
         }];
         anticipation::update_store(dir, |s| {
             anticipation::ingest(s, &input, &[], now);

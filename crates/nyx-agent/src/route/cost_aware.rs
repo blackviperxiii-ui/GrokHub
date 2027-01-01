@@ -428,6 +428,8 @@ pub struct Local {
     pub start: bool,
     /// A game, heat, the battery or another app has this computer.
     pub busy: bool,
+    /// Detected hardware tier when profiled; `None` before profiling.
+    pub tier: Option<nyx_core::hardware_tier::HardwareTier>,
 }
 
 impl Local {
@@ -447,7 +449,14 @@ impl Local {
                 || (said.is_none() && ready),
             start: said == Some(Stage::ColdLoad) || (said.is_none() && ready && !warm),
             busy: busy || said == Some(Stage::Contended),
+            tier: None,
         }
+    }
+
+    /// Attach the machine's profiled hardware tier to this local summary.
+    pub fn with_tier(mut self, tier: Option<nyx_core::hardware_tier::HardwareTier>) -> Self {
+        self.tier = tier;
+        self
     }
 }
 
@@ -690,6 +699,42 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
         Pin::LeftLocal if free(false) => go(Lane::FreeCloud, Some(Reason::EscalateLocalToFree)),
         Pin::PreferCloud if free(false) => go(Lane::FreeCloud, None),
         Pin::LeftLocal | Pin::PreferCloud => beyond(),
+        Pin::Auto
+            if task.hard
+                && task.classes.contains(&TaskClass::Coding)
+                && here
+                && matches!(
+                    local.tier,
+                    Some(
+                        nyx_core::hardware_tier::HardwareTier::Tier2
+                            | nyx_core::hardware_tier::HardwareTier::Tier3
+                    )
+                ) =>
+        {
+            go(Lane::Local, Some(Reason::LocalWarm))
+        }
+        Pin::Auto
+            if task.hard
+                && task.classes.contains(&TaskClass::Coding)
+                && matches!(
+                    local.tier,
+                    Some(
+                        nyx_core::hardware_tier::HardwareTier::Tier0
+                            | nyx_core::hardware_tier::HardwareTier::Tier1
+                    )
+                ) =>
+        {
+            if i.free.is_some_and(|f| {
+                i.free_on
+                    && task.score <= f.bar
+                    && task.calls <= MOST_FREE_CALLS
+                    && f.quota.allows(task, false, i.paid)
+            }) {
+                go(Lane::FreeCloud, Some(Reason::FreeLocalLimit))
+            } else {
+                beyond()
+            }
+        }
         Pin::Auto if task.hard => beyond(),
         // Installed, fits, not busy: local whether warm or cold.
         Pin::Auto if here => go(Lane::Local, Some(Reason::LocalWarm)),
@@ -902,14 +947,28 @@ impl Placed {
     }
 }
 
+/// Whether a turn's savings are final and safe to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Standalone call outside `run_loop_from`; publish savings immediately.
+    Untracked,
+    /// Active root `run_loop_from` turn; savings are provisional until finalized.
+    Pending,
+    /// Tracked root turn finished successfully; publish final savings.
+    Succeeded,
+    /// Tracked root turn failed, blocked, capped, or cancelled; publish zero.
+    Failed,
+}
+
 /// One chat's newest turn.
 #[derive(Debug, Clone)]
 struct Turn {
     id: u64,
-    placed: Placed,
+    placed: Option<Placed>,
     /// The lane that had the turn before `placed` did.
     from: Option<Lane>,
     saved: Saved,
+    outcome: Outcome,
     /// When it was last placed, counted in placements.
     at: u64,
 }
@@ -928,16 +987,74 @@ fn turns() -> std::sync::MutexGuard<'static, BTreeMap<String, Turn>> {
     TURNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn evict_one(all: &mut BTreeMap<String, Turn>) {
+    let victim = all
+        .iter()
+        .filter(|(_, t)| t.outcome != Outcome::Pending)
+        .min_by_key(|(_, t)| t.at)
+        .or_else(|| all.iter().min_by_key(|(_, t)| t.at))
+        .map(|(k, _)| k.clone());
+    if let Some(oldest) = victim {
+        all.remove(&oldest);
+    }
+}
+
+/// Starts tracking a root run-loop turn so its per-call savings remain
+/// provisional until [`finalize_turn`] runs.
+pub(crate) fn begin_turn(key: &str, id: u64) {
+    if key.is_empty() {
+        return;
+    }
+    let mut all = turns();
+    if all.len() >= TURNS_KEPT && !all.contains_key(key) {
+        evict_one(&mut all);
+    }
+    all.insert(
+        key.to_string(),
+        Turn {
+            id,
+            placed: None,
+            from: None,
+            saved: Saved::default(),
+            outcome: Outcome::Pending,
+            at: Turn::tick(),
+        },
+    );
+}
+
+/// Finalizes a tracked root turn's provisional savings from its outcome.
+pub(crate) fn finalize_turn(key: &str, id: u64, succeeded: bool) -> Saved {
+    let mut all = turns();
+    let Some(turn) = all.get_mut(key).filter(|t| t.id == id) else {
+        return Saved::default();
+    };
+    if succeeded {
+        turn.outcome = Outcome::Succeeded;
+        turn.saved
+    } else {
+        turn.outcome = Outcome::Failed;
+        turn.saved = Saved::default();
+        Saved::default()
+    }
+}
+
+/// Whether `(key, id)` is a tracked root run-loop turn (pending or finalized).
+pub(super) fn is_tracked(key: &str, id: u64) -> bool {
+    turns()
+        .get(key)
+        .is_some_and(|t| t.id == id && t.outcome != Outcome::Untracked)
+}
+
 /// Where the turn `id` of the chat `key` runs now.
 pub(super) fn placed(key: &str, id: u64) -> Option<Placed> {
     let all = turns();
     let turn = all.get(key).filter(|t| t.id == id)?;
-    Some(turn.placed.clone())
+    turn.placed.clone()
 }
 
 /// Where the newest turn of the chat `key` ran.
 pub(super) fn last(key: &str) -> Option<Placed> {
-    turns().get(key).map(|t| t.placed.clone())
+    turns().get(key).and_then(|t| t.placed.clone())
 }
 
 /// Whether the newest turn of the chat `key` is with a free model the router
@@ -948,7 +1065,10 @@ pub(crate) fn on_free_lane(key: &str) -> bool {
 
 /// Paid tokens the newest turn of the chat `key` did not need, for its pill.
 pub fn tokens_saved(key: &str) -> u64 {
-    turns().get(key).map_or(0, |t| t.saved.tokens)
+    turns().get(key).map_or(0, |t| match t.outcome {
+        Outcome::Succeeded | Outcome::Untracked => t.saved.tokens,
+        Outcome::Pending | Outcome::Failed => 0,
+    })
 }
 
 /// The reason that turn left the free lane, if it did.
@@ -958,10 +1078,12 @@ pub(super) fn left_free(key: &str, id: u64) -> Option<Reason> {
 
 /// The rest of the chat's turn stays off the free lane.
 pub(crate) fn leave_free(key: &str, reason: Reason) {
-    if let Some(turn) = turns().get_mut(key) {
-        turn.from = Some(turn.placed.lane);
-        turn.placed.lane = Lane::Frontier;
-        turn.placed.reason = Some(reason);
+    if let Some(turn) = turns().get_mut(key)
+        && let Some(placed) = turn.placed.as_mut()
+    {
+        turn.from = Some(placed.lane);
+        placed.lane = Lane::Frontier;
+        placed.reason = Some(reason);
     }
 }
 
@@ -970,29 +1092,34 @@ pub(super) fn place(key: &str, id: u64, placed: &Placed) {
         return;
     }
     let mut all = turns();
-    if let Some(turn) = all.get_mut(key).filter(|t| t.id == id) {
-        // `leave_free` already said where the turn came from.
-        let told = turn.from.is_some() && turn.placed.reason.is_some_and(Reason::is_left_free);
-        if turn.placed.lane != placed.lane && !told {
-            turn.from = Some(turn.placed.lane);
+    if let Some(turn) = all.get_mut(key) {
+        if turn.id == id {
+            if let Some(prev) = turn.placed.as_ref() {
+                // `leave_free` already said where the turn came from.
+                let told = turn.from.is_some() && prev.reason.is_some_and(Reason::is_left_free);
+                if prev.lane != placed.lane && !told {
+                    turn.from = Some(prev.lane);
+                }
+            }
+            turn.placed = Some(placed.clone());
+            turn.at = Turn::tick();
+            return;
         }
-        turn.placed = placed.clone();
-        turn.at = Turn::tick();
-        return;
+        if turn.outcome == Outcome::Pending {
+            return;
+        }
     }
-    if all.len() >= TURNS_KEPT
-        && !all.contains_key(key)
-        && let Some(oldest) = all.iter().min_by_key(|(_, t)| t.at).map(|(k, _)| k.clone())
-    {
-        all.remove(&oldest);
+    if all.len() >= TURNS_KEPT && !all.contains_key(key) {
+        evict_one(&mut all);
     }
     all.insert(
         key.to_string(),
         Turn {
             id,
-            placed: placed.clone(),
+            placed: Some(placed.clone()),
             from: None,
             saved: Saved::default(),
+            outcome: Outcome::Untracked,
             at: Turn::tick(),
         },
     );
@@ -1030,8 +1157,9 @@ pub(super) fn settle(
         .map_or(0.0, |(prompt, _, completion)| {
             (input as f64 * prompt as f64 + output as f64 * completion as f64) / 1e10
         });
+    let stood_in = turn.placed.as_ref().is_some_and(|p| p.instead_of.is_some());
     match lane {
-        Lane::Local | Lane::FreeCloud if ok && turn.placed.instead_of.is_some() => {
+        Lane::Local | Lane::FreeCloud if ok && turn.outcome != Outcome::Failed && stood_in => {
             turn.saved.tokens += all_tokens;
             turn.saved.usd += usd;
         }

@@ -243,7 +243,7 @@ describe("Chat message list virtualization", () => {
     expect(log.scrollTop).toBe(120400);
   });
 
-  it("reveals off-screen matches via Find-in-chat, preserves Copy before and after, and keeps Steered badges", async () => {
+  it("reveals off-screen matches via Find-in-chat, preserves Copy before and after, and renders steered messages without a Steered badge", async () => {
     api.getStartChat.mockResolvedValue({
       id: "chat-virtual-find-copy",
       title: "find copy chat",
@@ -268,7 +268,9 @@ describe("Chat message list virtualization", () => {
 
     fireEvent.change(composer, { target: { value: "steer now" } });
     fireEvent.keyDown(composer, { key: "Enter" });
-    await screen.findByText("Steered");
+    await screen.findByText("steer now");
+    expect(container.querySelector(".steer-badge")).toBeNull();
+    expect(screen.queryByText("Steered")).toBeNull();
 
     // Open Find-in-chat and search for off-screen message #7.
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
@@ -319,5 +321,28 @@ describe("Chat message list virtualization", () => {
 
     await screen.findByText(/chunk-19/);
     expect(markdownRenderCounts.get("Untouched prior reply")).toBe(rendersBeforeStreaming);
+  });
+
+  it("auto-expands and highlights grouped commentary when found via Find-in-chat", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "chat-virtual-grouped-find",
+      title: "grouped find",
+      lines: [
+        { role: "user", text: "refactor it" },
+        { role: "assistant", text: "Intermediate unique-commentary-token step." },
+        { role: "tools", text: "read_file, edit_file" },
+        { role: "assistant", text: "All done." },
+      ],
+    });
+    render(<Chat onOpenSettings={() => {}} active />);
+    await screen.findByText("All done.");
+    expect(screen.queryByText(/unique-commentary-token/)).toBeNull();
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const findInput = await screen.findByPlaceholderText(/Find/i);
+    fireEvent.change(findInput, { target: { value: "unique-commentary-token" } });
+
+    const commentary = await screen.findByText(/unique-commentary-token/);
+    expect(commentary.closest('[data-node="commentary"]')).not.toBeNull();
   });
 });

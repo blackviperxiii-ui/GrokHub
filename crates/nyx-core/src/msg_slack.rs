@@ -439,6 +439,10 @@ mod tests {
         assert_eq!(channel, "D0DM");
         let code = trust.pending[0].code.clone();
         assert_eq!(text, crate::msg_telegram::pairing_text(&code));
+        assert!(text.contains(&code));
+        assert!(text.contains("approve it from the notification"));
+        assert!(text.contains("Connectors → Phone and chat apps"));
+        assert!(!text.contains("Telegram QR"));
         assert_eq!(step(&mut trust, msg.clone(), NOW + 1), Step::Drop);
         // A stranger's mention in a channel hears nothing at all.
         let mention = Incoming {

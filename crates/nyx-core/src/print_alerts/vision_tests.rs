@@ -175,12 +175,12 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>) {
         }
         _ => (404, "{}".into()),
     };
-    write!(
+    // Client may hang up once it has the status line; BrokenPipe is fine.
+    let _ = write!(
         stream,
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
         reply.len()
-    )
-    .unwrap();
+    );
 }
 
 fn printing(file: &str) -> VisionJob {
@@ -425,4 +425,30 @@ fn snapshot_server_rejects_other_paths() {
     assert!(!server.served.load(Ordering::SeqCst));
     assert!(fetch(&server.url).ends_with(JPEG));
     assert!(server.served.load(Ordering::SeqCst));
+}
+
+#[test]
+fn probe_detector_succeeds_when_something_listens() {
+    let fake = Fake::new();
+    probe_detector(fake.port).expect("listening port should answer");
+}
+
+#[test]
+fn probe_detector_fails_when_nothing_listens() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let error = probe_detector(port).expect_err("closed port should fail");
+    assert!(
+        error.starts_with("Couldn't reach the local Obico detector:"),
+        "{error}"
+    );
+}
+
+#[test]
+fn probe_detector_rejects_port_zero() {
+    assert_eq!(
+        probe_detector(0).unwrap_err(),
+        "Enter a local port between 1 and 65535."
+    );
 }

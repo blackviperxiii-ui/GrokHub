@@ -11,6 +11,7 @@ import {
   saveActivityDensity,
   type ActivityDensity,
 } from "./features/activity-density/density";
+import { CustomChipsEditor } from "./features/settings/CustomChips";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
 import { saveStayOpen, useStayOpen } from "./features/trace-tree/prefs";
 import { ToastStack } from "./features/toasts/ToastStack";
@@ -21,7 +22,9 @@ export const AUTOCOMPLETE_NOTE =
   "Muted ghost text finishes your line in the composer; Tab accepts. Off by default.";
 export const COMPOSER_GLOW_NOTE = "Soft light around the composer while a reply comes in. Off by default.";
 export const SUGGESTIONS_NOTE =
-  "A few next steps to tap under the chat header, on Home and after replies. They learn from what you pick.";
+  "A few next steps to tap in the composer, on Home and after replies. They learn from what you pick.";
+export const SEND_REPLY_CHIPS_NOTE =
+  "Off puts a reply's own suggestions in the box, so you can edit them before you send. Other chips send on click. Shift+click or Alt+click always puts a chip's text in the box.";
 export const ACTIVITY_DENSITY_NOTE =
   "How much tool and thinking activity the chat log shows. Formerly under the chat header.";
 export const LANE_NOTE =
@@ -33,7 +36,7 @@ const LANES: { value: Lane; label: string }[] = [
 const laneLabel = (lane: Lane) => LANES.find((l) => l.value === lane)?.label ?? "Coding";
 export const QUIET_NOTE = "Leave both empty for no quiet hours.";
 export const SCHEDULE_NOTE =
-  "Quiet hours hold back Pulse digests and suggestions. PC alerts, such as low disk, and scheduled automations still go ahead.";
+  "Quiet hours pause in-app toasts and non-critical OS notifications, and hold back Pulse digests and suggestions. Safety-critical Print Lab failures can still break through when that setting is on. Scheduled automations still run.";
 export const DOCK_NOTE =
   "Main pages become rearrangeable tabs in side-by-side panes: drag a tab to move it, drop it on a pane's edge to split, drag the divider to resize. Off keeps today's fixed layout. Your layout is saved on this computer.";
 
@@ -130,8 +133,11 @@ export function Behavior({
         <dd>{b.suggestions ? "On" : "Off"}</dd>
         {b.suggestions && (
           <>
+            <dt>Send reply suggestions on click</dt>
+            <dd>{b.sendReplyChips ? "On" : "Off"}</dd>
             <dt>Suggestions lean toward</dt>
             <dd>{laneLabel(b.lane)}</dd>
+            <CustomChipsEditor readOnly />
           </>
         )}
         <dt>Sentence autocomplete</dt>
@@ -146,7 +152,7 @@ export function Behavior({
 
   function enqueueSave(
     build: (base: BehaviorPage) => { closeToTray: boolean; next: Shape },
-    done: string,
+    done: string | null,
     scope: "chat" | "notifications",
     syncQuiet = false,
   ) {
@@ -164,7 +170,7 @@ export function Behavior({
     return run;
   }
 
-  function change(over: Partial<Shape>, done: string) {
+  function change(over: Partial<Shape>, done: string | null) {
     void enqueueSave(
       (base) => ({ closeToTray: base.closeToTray, next: { ...base.behavior, ...over } }),
       done,
@@ -197,6 +203,13 @@ export function Behavior({
         <p className="note">{SUGGESTIONS_NOTE}</p>
         {b.suggestions && (
           <>
+            <Toggle
+              checked={b.sendReplyChips}
+              onChange={(on) => change({ sendReplyChips: on }, null)}
+            >
+              Send reply suggestions on click
+            </Toggle>
+            <p className="note">{SEND_REPLY_CHIPS_NOTE}</p>
             <label>
               Suggestions lean toward
               <select
@@ -211,6 +224,7 @@ export function Behavior({
               </select>
             </label>
             <p className="note">{LANE_NOTE}</p>
+            <CustomChipsEditor onSaved={(msg) => notifySaved(msg)} />
           </>
         )}
         <Toggle checked={b.autocomplete} onChange={(on) => change({ autocomplete: on }, "Sentence autocomplete saved")}>

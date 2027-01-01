@@ -214,8 +214,9 @@ fn job_line(now: &Ledger, j: &Job) -> String {
         JobEnd::Failed => "failed",
         JobEnd::Unfinished => "didn't finish, and the printer doesn't say why",
     };
-    let went = j.rating.map_or(String::new(), |r| {
-        format!(". The person said: {}", r.outcome.words())
+    let went = j.rating.map_or(String::new(), |r| match r.source {
+        ledger::RatingSource::User => format!(". The person said: {}", r.outcome.words()),
+        ledger::RatingSource::Vision => format!(". Vision Guard detected: {}", r.outcome.words()),
     });
     let cause = j
         .job

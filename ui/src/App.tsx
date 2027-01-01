@@ -20,24 +20,40 @@ import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
 import { answerPlanNudge, type PlanNudge } from "./features/plan-notice/api";
 import { FREE_CLOUD_QUESTION, useFreeCloudNotice } from "./features/free-cloud/useFreeCloudNotice";
+import {
+  LOW_FILAMENT_QUESTION,
+  useLowFilamentNotice,
+} from "./features/print-lab/useLowFilamentNotice";
+import {
+  clearPairingNotice,
+  ignorePending,
+  pairPending,
+  refreshPendingPairs,
+  useChannelPairingNotices,
+} from "./features/channel-pairing/pairingStore";
+import { setLowFilamentPrefs } from "./features/print-lab/lowFilamentApi";
 import { announceProviders } from "./features/openrouter/providersChanged";
 import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
 import {
   CORE_ONLY,
   getCapabilities,
   getProfile,
+  getNotificationStatus,
   getSettings,
   getWorkboard,
   haltDesktop,
   listChats,
   onAutomationRan,
   onChatEvent,
+  setDnd,
+  setTrayUnread,
   setViewedChat,
   onCompanionEvent,
   onHalt,
   onLocalEngineEvent,
   onRemoteAlert,
   onSkillInstallOffer,
+  onSyncApplied,
   onUpdateAvailable,
   saveDockLayout,
   shareSchedulerClock,
@@ -52,9 +68,16 @@ import {
   type MemoryNotes,
   type Profile,
   type RemoteAlert,
+  type Settings as ShellSettings,
   type SkillInstallPreview,
   setFreeCloud,
 } from "./api";
+import {
+  NO_HUSH,
+  toastAllowed,
+  type NotifyHush,
+  type NotifyPrefs,
+} from "./features/notices/notifyDelivery";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
 import { onGameCompanionNotice } from "./gameSession";
 import {
@@ -71,22 +94,32 @@ import { CreativeMomentsPrompt } from "./features/creative-moments/CreativeMomen
 import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
+import { SyncStatusChip } from "./features/sync/SyncStatusChip";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { printLabChat } from "./features/print-lab/chatStore";
 import { listenToPrintLab } from "./features/print-lab/printLabEvents";
+import { onPrintLabNotice, printNoticeEntry } from "./features/print-lab/printNotice";
+import { onNoticeNavigate, type NavigateTarget } from "./features/notices/navigate";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
   clearNotices,
-  markRead,
-  NO_NOTICES,
+  loadNotices,
+  markAllRead,
+  markNoticeRead,
+  markNoticeUnread,
+  markSeen,
   pushNotice,
+  pushUpdateNotice,
   removeNotice,
   pushToastOnly,
+  saveNotices,
   spendAction,
+  unreadCount,
   type Notice,
   type NoticeAction,
   type NoticeKind,
+  type NoticeOptions,
   type Notices,
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
@@ -171,6 +204,13 @@ const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
 
+type NoticeMore = Omit<NoticeOptions, "action" | "decline" | "from" | "durationMs">;
+/** Background work that ended. Finished work earns a toast as well as the
+ * bell; work that died is critical, so its toast waits to be dismissed. */
+function ended(ok: boolean): NoticeMore {
+  return ok ? { delivery: "toast+bell" } : { priority: "critical" };
+}
+
 /** A page that stays mounted once it has opened. Hidden, it keeps its state
  * (a half-typed form stays) and its effects stop; they run again when it
  * shows, so its lists reload. Reload is read-only: Connectors never closes
@@ -190,6 +230,11 @@ export const NOTICE_CHARS = 200;
 export function runNoticeText(run: RunNotice): string {
   const text = run.text.length > NOTICE_CHARS ? `${run.text.slice(0, NOTICE_CHARS).trimEnd()}…` : run.text;
   return `${run.name} ${run.ok ? "finished" : "failed"}${text ? `: ${text}` : ""}`;
+}
+
+/** A failed run also links straight to its log on Automations. */
+export function runNoticeSecondary(run: RunNotice): NoticeAction | undefined {
+  return run.ok ? undefined : { kind: "automations", label: "Open Automations" };
 }
 
 export function runNoticeAction(run: RunNotice): NoticeAction {
@@ -244,11 +289,13 @@ export function App() {
     tab: "viewport" | "printers";
     modelPath?: string;
     libraryModel?: string;
+    /** The printer a notification named. */
+    printer?: string;
     n: number;
   }>({ tab: "viewport", n: 0 });
   const openPrintLab = useCallback(
-    (tab: "viewport" | "printers", modelPath?: string) => {
-      setPrintLabJump((now) => ({ tab, modelPath, n: now.n + 1 }));
+    (tab: "viewport" | "printers", modelPath?: string, printer?: string) => {
+      setPrintLabJump((now) => ({ tab, modelPath, printer, n: now.n + 1 }));
       if (hasPage(caps, "print-lab")) setView("print-lab");
     },
     [caps, setView],
@@ -292,7 +339,24 @@ export function App() {
   const [memoryFocus, setMemoryFocus] = useState<{ n: number }>();
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
-  const [notices, setNotices] = useState<Notices>(NO_NOTICES);
+  const [notices, setNotices] = useState<Notices>(loadNotices);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [notifyPrefs, setNotifyPrefs] = useState<NotifyPrefs>({
+    notifications: true,
+    notifyImportant: false,
+    dnd: false,
+    notifyReplies: true,
+    notifyPrintLab: true,
+    notifyAutomations: true,
+    notifyUpdates: true,
+    notifyProactive: true,
+    printCriticalAlerts: true,
+  });
+  const [notifyHush, setNotifyHush] = useState<NotifyHush>(NO_HUSH);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [hushLoaded, setHushLoaded] = useState(false);
+  const hushReady = capsLoaded && settingsLoaded && (!caps.notifications || hushLoaded);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
     typeof Notification !== "undefined" ? Notification.permission : "denied",
   );
@@ -363,18 +427,46 @@ export function App() {
   useOverscroll();
   const homeUndoRef = useRef<Map<string, () => void>>(new Map());
   const homeUndoSeqRef = useRef(0);
+  /** An Undo toast that left the screen can no longer be pressed. */
+  const forgetHomeUndo = useCallback((gone: Notice) => {
+    if (gone.action?.kind === "undoHomeTriage") homeUndoRef.current.delete(gone.action.id);
+  }, []);
+  /** Something worth keeping: it goes in the bell, with a toast when it matters. */
   const notify = useCallback(
-    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
-      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs));
+    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, more?: NoticeMore) => {
+      setNotices((now) => pushNotice(now, kind, text, Date.now(), { action, from, ...more }));
     },
     [],
   );
+  /** The echo of the user's own click: a toast, never in the bell. */
+  const toast = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
+    setNotices((now) => pushToastOnly(now, kind, text, Date.now(), { action, from, durationMs }));
+  }, []);
+  // A paired browser keeps nothing in its storage: the bell there lasts the visit.
+  useEffect(() => {
+    if (!caps.remote) saveNotices(notices);
+  }, [notices, caps.remote]);
+  // The tray's tooltip shows the same number as the bell.
+  const unread = unreadCount(notices);
+  const hasTray = inShell() && caps.tray && !caps.remote;
+  useEffect(() => {
+    if (hasTray) void setTrayUnread(unread).catch(() => {});
+  }, [unread, hasTray]);
   usePlanNotice(
     inShell() && !caps.remote,
     useCallback((nudge: PlanNudge) => {
       const details: NoticeAction = { kind: "planDetails", label: nudge.primary };
       const mute: NoticeAction = { kind: "planMute", label: nudge.secondary };
-      setNotices((now) => pushNotice(now, "info", nudge.title, Date.now(), details, "Your plan", undefined, mute));
+      setNotices((now) =>
+        pushNotice(now, "info", nudge.title, Date.now(), {
+          action: details,
+          decline: mute,
+          from: "Your plan",
+          category: "system",
+          dedupKey: "plan-nudge",
+          once: true,
+        }),
+      );
     }, []),
   );
   useFreeCloudNotice(
@@ -382,9 +474,36 @@ export function App() {
     useCallback(() => {
       const yes: NoticeAction = { kind: "freeCloudYes", label: "Yes" };
       const no: NoticeAction = { kind: "freeCloudNo", label: "No" };
-      setNotices((now) => pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), yes, "AI models", undefined, no));
+      setNotices((now) =>
+        pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), {
+          action: yes,
+          decline: no,
+          from: "AI models",
+          category: "system",
+          dedupKey: "free-cloud",
+          once: true,
+        }),
+      );
     }, []),
   );
+  useLowFilamentNotice(
+    inShell() && Boolean(caps.printLab) && !caps.remote,
+    useCallback(() => {
+      const yes: NoticeAction = { kind: "lowFilamentYes", label: "Yes" };
+      const no: NoticeAction = { kind: "lowFilamentNo", label: "No" };
+      setNotices((now) =>
+        pushNotice(now, "info", LOW_FILAMENT_QUESTION, Date.now(), {
+          action: yes,
+          decline: no,
+          from: "Print Lab",
+          category: "printLab",
+          dedupKey: "print-lab-low-filament",
+          once: true,
+        }),
+      );
+    }, []),
+  );
+  useChannelPairingNotices(inShell() && !caps.remote, setNotices, hushReady);
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
     (kind: NoticeKind, conversationId: string, words: (name: string) => string, label: string) => {
@@ -392,7 +511,10 @@ export function App() {
       const id = conversationId.split("~side-")[0];
       const post = (title?: string) => {
         const name = title?.trim();
-        notify(kind, words(name ? `"${name}"` : "your chat"), { kind: "chat", label, id }, chatFrom(name));
+        notify(kind, words(name ? `"${name}"` : "your chat"), { kind: "chat", label, id }, chatFrom(name), {
+          ...ended(kind !== "error"),
+          category: "chat",
+        });
       };
       listChats().then(
         (rows) => post(rows.find((row) => row.id === id)?.title),
@@ -404,7 +526,11 @@ export function App() {
   /** An automation run ended: its result, with a one-tap follow-up. */
   const notifyRun = useCallback(
     (run: RunNotice) =>
-      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations"),
+      notify(run.ok ? "success" : "error", runNoticeText(run), runNoticeAction(run), "Automations", {
+        ...ended(run.ok),
+        secondary: runNoticeSecondary(run),
+        category: "automations",
+      }),
     [notify],
   );
   // A Workboard tidy, read at start and whenever the Workboard loads.
@@ -421,7 +547,11 @@ export function App() {
         return;
       }
       swept.current = sweep.at;
-      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard");
+      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard", {
+        dedupKey: `sweep:${sweep.at}`,
+        once: true,
+        category: "workboard",
+      });
     },
     [notify],
   );
@@ -441,13 +571,33 @@ export function App() {
         setCaps(next);
         setCapsLoaded(true);
       });
+    const applyNotify = (s: ShellSettings) => {
+      setNotifyPrefs({
+        notifications: s.notifications,
+        notifyImportant: s.notifyImportant,
+        dnd: s.dnd,
+        notifyReplies: s.notifyReplies,
+        notifyPrintLab: s.notifyPrintLab,
+        notifyAutomations: s.notifyAutomations,
+        notifyUpdates: s.notifyUpdates,
+        notifyProactive: s.notifyProactive,
+        printCriticalAlerts: s.printCriticalAlerts,
+      });
+      if (typeof s.dnd === "boolean") {
+        setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+      }
+    };
     getSettings().then(
       (s) => {
         applyTheme(s.theme);
         setDockPanels(s.dockPanels ?? false);
         if (s.dockLayout) setDockLayout(s.dockLayout);
+        applyNotify(s);
+        if (!dropped) setSettingsLoaded(true);
       },
-      () => {},
+      () => {
+        if (!dropped) setSettingsLoaded(true);
+      },
     );
     // A local read, so a chat's dock item can open its work card.
     getWorkboard().then(
@@ -457,16 +607,83 @@ export function App() {
       },
       () => {},
     );
+    let stopSync: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      getSettings().then(
+        (s) => {
+          applyTheme(s.theme);
+          setDockPanels(s.dockPanels ?? false);
+          if (s.dockLayout) setDockLayout(s.dockLayout);
+          applyNotify(s);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopSync = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stopSync?.();
+    };
   }, [noteSweep]);
   // Settings may have turned desktop control on or off; read it again when
   // the view changes (leaving Settings included).
   useEffect(() => {
     if (!canHalt) return;
     getSettings().then(
-      (s) => setDesktopOn(s.desktopControl),
+      (s) => {
+        setDesktopOn(s.desktopControl);
+        setNotifyPrefs({
+          notifications: s.notifications,
+          notifyImportant: s.notifyImportant,
+          dnd: s.dnd,
+          notifyReplies: s.notifyReplies,
+          notifyPrintLab: s.notifyPrintLab,
+          notifyAutomations: s.notifyAutomations,
+          notifyUpdates: s.notifyUpdates,
+          notifyProactive: s.notifyProactive,
+          printCriticalAlerts: s.printCriticalAlerts,
+        });
+        if (typeof s.dnd === "boolean") {
+          setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+        }
+      },
       () => {},
     );
   }, [canHalt, view]);
+  // Quiet Hours / gaming can start or end without a restart; keep the Bell
+  // muted mark and toast gate in sync.
+  useEffect(() => {
+    if (!caps.notifications || caps.remote) return;
+    let alive = true;
+    const read = () =>
+      getNotificationStatus().then(
+        (status) => {
+          if (!alive) return;
+          if (status && typeof status.dnd === "boolean") {
+            setNotifyHush({
+              dnd: status.dnd,
+              quiet: Boolean(status.quiet),
+              gaming: Boolean(status.gaming),
+            });
+            setNotifyPrefs((now) => (now.dnd === status.dnd ? now : { ...now, dnd: status.dnd }));
+          }
+          setHushLoaded(true);
+        },
+        () => {
+          if (alive) setHushLoaded(true);
+        },
+      );
+    void read();
+    const stop = startPoll(() => void read(), { intervalMs: 30_000 });
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, [caps.notifications, caps.remote]);
   // Read the name and picture again with each view, as above; Settings and
   // Get to know you also hand over a change the moment it lands.
   const readProfile = useCallback(() => {
@@ -560,17 +777,8 @@ export function App() {
       else stops.push(unlisten);
     };
     const updateReady = onUpdateAvailable((update) => {
-      if (update.available)
-        notify(
-          "info",
-          `Version ${update.available} is ready to install.`,
-          {
-            kind: "settings",
-            label: "Open About",
-            section: "about",
-          },
-          "Settings › About",
-        );
+      const version = update.available;
+      if (version) setNotices((now) => pushUpdateNotice(now, version, Date.now()));
     }).then(keep);
     let downloading = false;
     const engineReady = onLocalEngineEvent((event) => {
@@ -581,6 +789,7 @@ export function App() {
           `Local AI: ${event.error}`,
           { kind: "settings", label: "Open Local AI", section: "localAi" },
           "Settings › Local AI",
+          { ...ended(false), category: "system" },
         );
       } else if (event.state === "downloading") {
         downloading = true;
@@ -591,6 +800,7 @@ export function App() {
           event.message ?? "Local AI is ready.",
           { kind: "settings", label: "Open Local AI", section: "localAi" },
           "Settings › Local AI",
+          { ...ended(true), category: "system" },
         );
       }
     }).then(keep);
@@ -625,7 +835,10 @@ export function App() {
         setPrefill((now) => ({ text: event.text, n: (now?.n ?? 0) + 1, send: true }));
       } else {
         setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: newConversationId() }));
-        notify("info", `${event.name} woke this app.`, undefined, "Devices");
+        notify("info", `${event.name} woke this app.`, { kind: "chat", label: "Open chat" }, "Devices", {
+          priority: "low",
+          category: "system",
+        });
       }
       setView("chat");
     }).then((unlisten) => {
@@ -642,7 +855,9 @@ export function App() {
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    void onAutoResumeStopped(({ text }) => notify("info", text, undefined, "Workboard")).then((unlisten) => {
+    void onAutoResumeStopped(({ text }) =>
+      notify("info", text, { kind: "workboard", label: "Open Workboard" }, "Workboard", { category: "workboard" }),
+    ).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
     }).catch(() => {});
@@ -657,7 +872,7 @@ export function App() {
       onCreativePicture(({ conversationId: id }) => {
         if (remoteRef.current || viewedChatRef.current === id) return;
         const action: NoticeAction = { kind: "chat", label: "Open picture", id };
-        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments");
+        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments", { category: "chat" });
       }),
     [notify],
   );
@@ -665,7 +880,9 @@ export function App() {
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
-    void onGameCompanionNotice((line) => notify("info", line, undefined, "Pulse")).then(
+    void onGameCompanionNotice((line) =>
+      notify("info", line, { kind: "pulse", label: "Open Pulse" }, "Pulse", { priority: "low", category: "system" }),
+    ).then(
       (unlisten) => {
         if (dropped) unlisten();
         else stop = unlisten;
@@ -677,6 +894,45 @@ export function App() {
       stop?.();
     };
   }, [notify]);
+  // A Print Lab alert (a printer poll's, or the vision failure guard's): the
+  // bell and a toast, with one press to the printer. The desktop sends the OS
+  // notification itself.
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onPrintLabNotice((alert) => {
+      const entry = printNoticeEntry(alert);
+      notify(entry.kind, entry.text, entry.action, "Print Lab", entry.extras);
+    }).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, [notify]);
+  // A clicked desktop notification: the window is already up, and this opens
+  // the chat, printer or page the notification was about.
+  const followTarget = useRef<(target: NavigateTarget) => void>(() => {});
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onNoticeNavigate((target) => followTarget.current(target)).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, []);
   // A scheduled run ended: the bell keeps the result and the Activity Dock
   // shows it for a while.
   useEffect(() => {
@@ -701,7 +957,10 @@ export function App() {
       stop?.();
     };
   }, [notifyRun]);
+  // Alerts the host sends its web app. The desktop hears the same events
+  // first-hand, so here they would only repeat what the bell already holds.
   useEffect(() => {
+    if (!caps.remote) return;
     let dropped = false;
     let stop: (() => void) | undefined;
     void onRemoteAlert((alert: RemoteAlert) => {
@@ -717,9 +976,12 @@ export function App() {
         alert.body,
         action,
         alert.title,
+        {
+          ...(alert.kind === "needs_you" ? { priority: "high" } : ended(alert.kind !== "run_error")),
+          category: "chat",
+        },
       );
       if (
-        caps.remote &&
         typeof Notification !== "undefined" &&
         Notification.permission === "granted"
       ) {
@@ -839,8 +1101,19 @@ export function App() {
   }
 
   /** A task the person typed and ran on another page: Chat opens and sends it. */
-  function askNow(text: string) {
-    setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, send: true }));
+  function askNow(
+    text: string,
+    plan?: import("./api").SendChatPlanCtx,
+    opts?: { typed?: boolean },
+  ) {
+    setPrefill((now) => ({
+      text,
+      n: (now?.n ?? 0) + 1,
+      send: true,
+      typed: opts?.typed,
+      planOrigin: plan?.planOrigin,
+      planTrigger: plan?.planTrigger,
+    }));
     setView("chat");
   }
 
@@ -938,19 +1211,75 @@ export function App() {
     // A lost answer is harmless: the shell already waits 30 days to ask again.
     answerPlanNudge(primary).catch(() => {});
   }
+  /** × on a bell entry. Waving away the plan question is its Not now, as in Clear all. */
+  function dismissNotice(picked: Notice) {
+    if (picked.decline?.kind === "planMute") answerPlan(picked, false);
+    else setNotices((now) => removeNotice(now, picked.id));
+  }
   function clearBell() {
     const asked = notices.items.find((n) => n.decline?.kind === "planMute");
     if (asked) answerPlan(asked, false);
     setNotices(clearNotices);
   }
-  function noticeAction(picked: Notice, action: NoticeAction) {
-    setNotices((now) => spendAction(now, picked.id));
-    if (action.kind === "draft") ask(action.text);
-    else if (action.kind === "chat") {
-      if (action.id) openSaved(action.id);
+  /** Opens what a bell button or a clicked desktop notification points at. A
+   * page this build doesn't have leaves the view where it is. */
+  function openAndFocusChannels() {
+    setChannelsFocus((n) => n + 1);
+    openView("connectors");
+  }
+  function openTarget(target: NavigateTarget | { kind: "chat" } | { kind: "printLab"; printer?: string }) {
+    if (target.kind === "chat") {
+      if ("id" in target && target.id) openSaved(target.id);
       else setView("chat");
     }
-    else if (action.kind === "automations") setView("automations");
+    else if (target.kind === "printLab") openPrintLab("printers", undefined, target.printer || undefined);
+    else if (target.kind === "automations") openView("automations");
+    else if (target.kind === "workboard") openView("workboard");
+    else if (target.kind === "channels") openAndFocusChannels();
+    else openView("pulse");
+  }
+  useEffect(() => {
+    followTarget.current = openTarget;
+  });
+  function noticeAction(picked: Notice, action: NoticeAction) {
+    // Used from the bell or from its toast, an entry is read.
+    setNotices((now) => markNoticeRead(spendAction(now, picked.id), picked.id));
+    if (action.kind === "draft") ask(action.text);
+    else if (action.kind === "channels") {
+      setNoticeOpen(false);
+      openAndFocusChannels();
+    }
+    else if (action.kind === "channelPair" || action.kind === "channelIgnore") {
+      const id = action.id;
+      const run = action.kind === "channelPair" ? pairPending(id) : ignorePending(id);
+      void run.then(
+        () => {
+          setNotices((now) => clearPairingNotice(now, id));
+          void refreshPendingPairs();
+        },
+        (err) => {
+          const text = err instanceof Error ? err.message : String(err);
+          notify(
+            "error",
+            text.toLowerCase().includes("expired")
+              ? "This pairing request expired. Ask the sender to message again."
+              : `Pairing update failed: ${errorText(err)}`,
+            undefined,
+            "Phone and chat apps",
+            { category: "system" },
+          );
+          void refreshPendingPairs();
+        },
+      );
+    }
+    else if (
+      action.kind === "chat" ||
+      action.kind === "printLab" ||
+      action.kind === "automations" ||
+      action.kind === "workboard" ||
+      action.kind === "pulse"
+    )
+      openTarget(action);
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
     else if (action.kind === "planDetails") {
       answerPlan(picked, true);
@@ -960,7 +1289,19 @@ export function App() {
     else if (action.kind === "freeCloudYes" || action.kind === "freeCloudNo") {
       setNotices((now) => removeNotice(now, picked.id));
       setFreeCloud(action.kind === "freeCloudYes").then(announceProviders, (err) =>
-        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models"),
+        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models", { category: "system" }),
+      );
+    }
+    else if (action.kind === "lowFilamentYes" || action.kind === "lowFilamentNo") {
+      setNotices((now) => removeNotice(now, picked.id));
+      setLowFilamentPrefs(action.kind === "lowFilamentYes").catch((err) =>
+        notify(
+          "error",
+          `Low-filament heads-ups weren't changed: ${errorText(err)}`,
+          undefined,
+          "Print Lab",
+          { category: "printLab" },
+        ),
       );
     }
     else if (action.kind === "undoHomeTriage") {
@@ -974,15 +1315,15 @@ export function App() {
       undoForgetMemoryRow(action.id).then(
         (restored) => {
           setMemoryRestored((now) => ({ notes: restored, n: (now?.n ?? 0) + 1 }));
-          notify("success", "Restored to Personal.", undefined, "Personal");
+          toast("success", "Restored to Personal.", undefined, "Personal");
         },
-        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
+        (err) => toast("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Personal"),
       );
     }
     else
       workboardSweepUndo().then(
-        () => notify("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
-        (err) => notify("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
+        () => toast("success", "Put the archived cards back in Todo.", undefined, "Workboard"),
+        (err) => toast("error", `Undo didn't go through: ${errorText(err)}`, undefined, "Workboard"),
       );
   }
   /** One page's node, mounted only once it has opened and this platform has
@@ -1082,24 +1423,18 @@ export function App() {
               onAskNow={askNow}
               onResumeRun={sendResumed}
               onSettings={(section, failure) => {
-                if (failure) notify("error", failure, undefined, "Home");
+                if (failure) notify("error", failure, undefined, "Home", { category: "system" });
                 run({ kind: "settings", section });
               }}
-              onOpenChannels={() => {
-                setChannelsFocus((n) => n + 1);
-                openView("connectors");
-              }}
+              onOpenChannels={openAndFocusChannels}
               activity={Object.values(activity)}
               onUndoToast={(message, onUndo, durationMs) => {
                 const id = `home:${++homeUndoSeqRef.current}`;
                 homeUndoRef.current.set(id, onUndo);
-                const undo: NoticeAction = { kind: "undoHomeTriage", label: "Undo", id };
-                setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
+                toast("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Home", durationMs);
               }}
-              onErrorToast={(message) => notify("error", message, undefined, "Home")}
-              onClickFailed={(message) =>
-                setNotices((now) => pushToastOnly(now, "error", message, Date.now(), undefined, "Home"))
-              }
+              onErrorToast={(message) => notify("error", message, undefined, "Home", { category: "system" })}
+              onClickFailed={(message) => toast("error", message, undefined, "Home")}
             />
           </Page>
         ) : null;
@@ -1150,6 +1485,11 @@ export function App() {
                 setView("chat");
               }}
               onResume={sendResumed}
+              onUndoToast={(message, onUndo, durationMs) => {
+                const id = `workboard:${++homeUndoSeqRef.current}`;
+                homeUndoRef.current.set(id, onUndo);
+                toast("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Workboard", durationMs);
+              }}
             />
           </Page>
         ) : null;
@@ -1193,12 +1533,7 @@ export function App() {
               soulFocus={memoryFocus}
               onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
-                notify(
-                  "info",
-                  `Forgot "${text}"`,
-                  { kind: "undoForget", label: "Undo", id },
-                  "Personal",
-                )
+                toast("info", `Forgot "${text}"`, { kind: "undoForget", label: "Undo", id }, "Personal")
               }
               restored={memoryRestored}
             />
@@ -1254,6 +1589,7 @@ export function App() {
             <PrintLab
               key={printLabJump.n}
               startTab={printLabJump.tab}
+              focusPrinter={printLabJump.printer}
               importPath={printLabJump.modelPath}
               initialModel={printLabJump.libraryModel}
               onOpenChat={openSaved}
@@ -1270,7 +1606,7 @@ export function App() {
               onClose={() => setView(before)}
               backTo={VIEW_LABELS[before]}
               onProfile={setProfile}
-              onToast={notify}
+              onToast={toast}
               onOpenStore={() => setView("skills")}
               onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
               onOpenPersonal={() => setView("memory")}
@@ -1284,7 +1620,7 @@ export function App() {
             <Devices
               shown={shown}
               onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
-              onRun={askNow}
+              onRun={(text) => askNow(text, undefined, { typed: true })}
             />
           </Page>
         ) : null;
@@ -1314,6 +1650,8 @@ export function App() {
     sheet ||
     Boolean(skillInstall) ||
     Boolean(caps.autoSetup && auto.reply?.firstRun);
+  // Nothing floats over an open dialog, the bell's menu or the Activity list.
+  const floatsHidden = modalOpen || noticeOpen || activityOpen;
 
   return (
     <div className={barAway ? "app bar-away" : "app"}>
@@ -1332,6 +1670,10 @@ export function App() {
             refresh={`${view === "settings"}:${busy}`}
             onSettings={(section) => run({ kind: "settings", section })}
           />
+          <SyncStatusChip
+            remote={Boolean(caps.remote)}
+            onOpenDevices={() => setView("devices")}
+          />
           {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
           <ActivityDock
             items={Object.values(activity)}
@@ -1342,6 +1684,7 @@ export function App() {
               setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 }));
               setView("workboard");
             }}
+            onOpenChange={setActivityOpen}
           />
           {canHalt && (
             <MicPrivacyIndicator
@@ -1356,6 +1699,7 @@ export function App() {
                   event.text,
                   event.chat ? { kind: "chat", label: "Open report", id: event.chat } : undefined,
                   event.kind === "audio" ? "Audio check" : "Screen recording",
+                  { ...(event.ok ? ended(true) : {}), category: "system" },
                 )
               }
               onLive={setRecLive}
@@ -1375,9 +1719,30 @@ export function App() {
           )}
           <NoticeBell
             notices={notices}
-            onOpen={() => setNotices(markRead)}
+            onSeen={(ids) => setNotices((now) => markSeen(now, ids))}
+            onOpenChange={setNoticeOpen}
+            onRead={(id) => setNotices((now) => markNoticeRead(now, id))}
+            onUnread={(id) => setNotices((now) => markNoticeUnread(now, id))}
+            onMarkAllRead={() => setNotices(markAllRead)}
+            onDismiss={dismissNotice}
             onClear={clearBell}
             onAction={noticeAction}
+            dnd={notifyPrefs.dnd === true}
+            hushActive={notifyHush.quiet || notifyHush.gaming}
+            onDndChange={(on) => {
+              setNotifyPrefs((now) => ({ ...now, dnd: on }));
+              setNotifyHush((now) => ({ ...now, dnd: on }));
+              void setDnd(on).then(
+                (s) => {
+                  setNotifyPrefs((now) => ({ ...now, dnd: s.dnd === true }));
+                  setNotifyHush((now) => ({ ...now, dnd: s.dnd === true }));
+                },
+                () => {
+                  setNotifyPrefs((now) => ({ ...now, dnd: !on }));
+                  setNotifyHush((now) => ({ ...now, dnd: !on }));
+                },
+              );
+            }}
           />
           <button
             type="button"
@@ -1508,7 +1873,7 @@ export function App() {
           onDone={(note) => {
             setSkillInstall(null);
             setView("skills");
-            setNotices((now) => pushNotice(now, "success", note, Date.now()));
+            toast("success", note);
           }}
           onCancel={() => setSkillInstall(null)}
         />
@@ -1516,11 +1881,19 @@ export function App() {
       <CloseDirtyPrompt />
       {!caps.remote && (
         <>
-          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
-          <CreativeMomentsPrompt suppressed={modalOpen} />
+          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={floatsHidden} />
+          <CreativeMomentsPrompt suppressed={floatsHidden} />
         </>
       )}
-      <ToastStack notices={notices} onAction={(n) => n.action && noticeAction(n, n.action)} suppressed={modalOpen} />
+      <ToastStack
+        notices={notices}
+        onAction={noticeAction}
+        onDismiss={forgetHomeUndo}
+        suppressed={modalOpen || activityOpen}
+        bellOpen={noticeOpen}
+        allowToast={(n) => toastAllowed(n, notifyPrefs, notifyHush)}
+        ready={hushReady}
+      />
     </div>
   );
 }

@@ -8,7 +8,7 @@
 //! hard per-tier anti-collapse clamps so `Auto (Local-First)` never silently
 //! turns into 100% cloud on healthy hardware.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -533,6 +533,57 @@ impl TelemetryStore {
         Ok(events.len())
     }
 
+    /// Inserts a batch of telemetry events inside a single `IMMEDIATE`
+    /// transaction and returns the inserted row ids in input order.
+    pub fn insert_batch_returning_ids(
+        &mut self,
+        events: &[TelemetryEvent],
+    ) -> Result<Vec<i64>, String> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut ids = Vec::with_capacity(events.len());
+        for event in events {
+            ids.push(insert_with(&tx, event)?);
+        }
+        tx.commit().map_err(err)?;
+        Ok(ids)
+    }
+
+    /// Writes finalized estimated savings onto previously inserted rows for a
+    /// succeeded tracked turn inside one `IMMEDIATE` transaction.
+    pub fn apply_turn_savings(&mut self, updates: &[(i64, u64, f64)]) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE routing_telemetry
+                     SET estimated_frontier_tokens_saved = ?1,
+                         estimated_cost_saved_usd = ?2
+                     WHERE id = ?3",
+                )
+                .map_err(err)?;
+            for &(row_id, tokens, usd) in updates {
+                let safe_tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+                let safe_usd = if usd.is_finite() { usd.max(0.0) } else { 0.0 };
+                stmt.execute(params![safe_tokens, safe_usd, row_id])
+                    .map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(())
+    }
+
     /// Returns the total number of stored telemetry rows.
     pub fn count(&self) -> Result<usize, String> {
         let n: i64 = self
@@ -599,6 +650,37 @@ impl TelemetryStore {
         self.prune(now_ms, RETENTION_MS, MAX_ROWS)
     }
 
+    /// Clear all routing telemetry rows and metadata and truncate the WAL.
+    pub fn clear_all(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM routing_telemetry;
+                 DELETE FROM telemetry_meta;
+                 COMMIT;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(err)
+    }
+}
+
+/// Forget learned routing telemetry and tuned thresholds under `config_dir`.
+pub fn forget_learned(config_dir: &Path) -> Result<(), String> {
+    let db = config_dir.join(DB_FILE);
+    if db.exists() {
+        let store = TelemetryStore::open(&db)?;
+        store.clear_all()?;
+    }
+    let thresholds = config_dir.join(THRESHOLDS_FILE);
+    match std::fs::remove_file(&thresholds) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
+    }
+    Ok(())
+}
+
+impl TelemetryStore {
     pub fn meta_u64(&self, key: &str) -> Result<Option<u64>, String> {
         let val: Option<String> = self
             .conn
@@ -940,11 +1022,79 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
 /// Receives the cumulative number of inserted rows on this writer instance.
 pub type BatchCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
+const PENDING_TURNS_CAP: usize = 256;
+
 enum WriteCmd {
-    Record(Box<TelemetryEvent>),
-    Prune { now_ms: u64 },
+    Record {
+        event: Box<TelemetryEvent>,
+        turn_key: Option<String>,
+    },
+    FinalizeTurn {
+        turn_key: String,
+        succeeded: bool,
+    },
+    Prune {
+        now_ms: u64,
+    },
     Flush(mpsc::Sender<()>),
     Shutdown,
+}
+
+fn flush_record_batch(
+    store: &mut TelemetryStore,
+    batch: &mut Vec<(TelemetryEvent, Option<String>)>,
+    pending: &mut HashMap<String, Vec<(i64, u64, f64)>>,
+    pending_order: &mut VecDeque<String>,
+    written: &mut u64,
+    since_prune: &mut u64,
+    on_batch: &Option<BatchCallback>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut to_insert = Vec::with_capacity(batch.len());
+    let mut tracked = Vec::with_capacity(batch.len());
+    for (mut ev, turn_key) in batch.drain(..) {
+        if let Some(key) = turn_key {
+            let provisional = (
+                ev.estimated_frontier_tokens_saved,
+                ev.estimated_cost_saved_usd,
+            );
+            ev.estimated_frontier_tokens_saved = 0;
+            ev.estimated_cost_saved_usd = 0.0;
+            tracked.push(Some((key, provisional)));
+        } else {
+            tracked.push(None);
+        }
+        to_insert.push(ev);
+    }
+    if let Ok(ids) = store.insert_batch_returning_ids(&to_insert) {
+        for (row_id, meta) in ids.into_iter().zip(tracked) {
+            if let Some((key, (tokens, usd))) = meta
+                && (tokens > 0 || usd > 0.0)
+            {
+                if !pending.contains_key(&key) {
+                    if pending.len() >= PENDING_TURNS_CAP
+                        && let Some(oldest) = pending_order.pop_front()
+                    {
+                        pending.remove(&oldest);
+                    }
+                    pending_order.push_back(key.clone());
+                }
+                pending.entry(key).or_default().push((row_id, tokens, usd));
+            }
+        }
+        let added = to_insert.len() as u64;
+        *written = written.saturating_add(added);
+        *since_prune = since_prune.saturating_add(added);
+        if *since_prune >= PRUNE_EVERY_WRITES {
+            *since_prune = 0;
+            let _ = store.prune_default(crate::now_ms());
+        }
+        if let Some(cb) = on_batch {
+            cb(*written);
+        }
+    }
 }
 
 /// Non-blocking, off-hot-path writer backed by a single named worker thread.
@@ -973,55 +1123,96 @@ impl AsyncTelemetryWriter {
             .spawn(move || {
                 let mut written: u64 = 0;
                 let mut since_prune: u64 = 0;
-                let mut batch: Vec<TelemetryEvent> = Vec::new();
-                while let Ok(cmd) = rx.recv() {
-                    let mut flush_acks: Vec<mpsc::Sender<()>> = Vec::new();
-                    let mut prune_now: Option<u64> = None;
-                    let mut shutdown = false;
-
-                    match cmd {
-                        WriteCmd::Record(ev) => batch.push(*ev),
-                        WriteCmd::Prune { now_ms } => prune_now = Some(now_ms),
-                        WriteCmd::Flush(ack) => flush_acks.push(ack),
-                        WriteCmd::Shutdown => shutdown = true,
+                let mut batch: Vec<(TelemetryEvent, Option<String>)> = Vec::new();
+                let mut pending: HashMap<String, Vec<(i64, u64, f64)>> = HashMap::new();
+                let mut pending_order: VecDeque<String> = VecDeque::new();
+                while let Ok(first) = rx.recv() {
+                    let mut cmds = vec![first];
+                    // Drain queued commands so contiguous writes commit in one
+                    // transaction while preserving strict FIFO order.
+                    while let Ok(next) = rx.try_recv() {
+                        let is_shutdown = matches!(next, WriteCmd::Shutdown);
+                        cmds.push(next);
+                        if is_shutdown {
+                            break;
+                        }
                     }
 
-                    // Drain queued commands so bursts commit in one transaction.
-                    while let Ok(next) = rx.try_recv() {
-                        match next {
-                            WriteCmd::Record(ev) => batch.push(*ev),
-                            WriteCmd::Prune { now_ms } => prune_now = Some(now_ms),
-                            WriteCmd::Flush(ack) => flush_acks.push(ack),
+                    let mut shutdown = false;
+                    for cmd in cmds {
+                        match cmd {
+                            WriteCmd::Record { event, turn_key } => {
+                                batch.push((*event, turn_key));
+                            }
+                            WriteCmd::FinalizeTurn {
+                                turn_key,
+                                succeeded,
+                            } => {
+                                flush_record_batch(
+                                    &mut store,
+                                    &mut batch,
+                                    &mut pending,
+                                    &mut pending_order,
+                                    &mut written,
+                                    &mut since_prune,
+                                    &on_batch,
+                                );
+                                if let Some(entries) = pending.remove(&turn_key) {
+                                    pending_order.retain(|k| k != &turn_key);
+                                    if succeeded && !entries.is_empty() {
+                                        let _ = store.apply_turn_savings(&entries);
+                                    }
+                                }
+                            }
+                            WriteCmd::Prune { now_ms } => {
+                                flush_record_batch(
+                                    &mut store,
+                                    &mut batch,
+                                    &mut pending,
+                                    &mut pending_order,
+                                    &mut written,
+                                    &mut since_prune,
+                                    &on_batch,
+                                );
+                                let _ = store.prune_default(now_ms);
+                            }
+                            WriteCmd::Flush(ack) => {
+                                flush_record_batch(
+                                    &mut store,
+                                    &mut batch,
+                                    &mut pending,
+                                    &mut pending_order,
+                                    &mut written,
+                                    &mut since_prune,
+                                    &on_batch,
+                                );
+                                let _ = ack.send(());
+                            }
                             WriteCmd::Shutdown => {
+                                flush_record_batch(
+                                    &mut store,
+                                    &mut batch,
+                                    &mut pending,
+                                    &mut pending_order,
+                                    &mut written,
+                                    &mut since_prune,
+                                    &on_batch,
+                                );
                                 shutdown = true;
                                 break;
                             }
                         }
                     }
 
-                    if !batch.is_empty() {
-                        if let Ok(n) = store.insert_batch(&batch) {
-                            let added = n as u64;
-                            written = written.saturating_add(added);
-                            since_prune = since_prune.saturating_add(added);
-                            if since_prune >= PRUNE_EVERY_WRITES {
-                                since_prune = 0;
-                                let _ = store.prune_default(crate::now_ms());
-                            }
-                            if let Some(cb) = &on_batch {
-                                cb(written);
-                            }
-                        }
-                        batch.clear();
-                    }
-
-                    if let Some(now_ms) = prune_now {
-                        let _ = store.prune_default(now_ms);
-                    }
-
-                    for ack in flush_acks {
-                        let _ = ack.send(());
-                    }
+                    flush_record_batch(
+                        &mut store,
+                        &mut batch,
+                        &mut pending,
+                        &mut pending_order,
+                        &mut written,
+                        &mut since_prune,
+                        &on_batch,
+                    );
 
                     if shutdown {
                         break;
@@ -1039,7 +1230,30 @@ impl AsyncTelemetryWriter {
     /// Enqueues an event without blocking. Returns `false` if the queue is
     /// full or closed.
     pub fn enqueue(&self, event: TelemetryEvent) -> bool {
-        match self.tx.try_send(WriteCmd::Record(Box::new(event))) {
+        self.enqueue_for_turn(event, None)
+    }
+
+    /// Enqueues an event without blocking. When `turn_key` is `Some`, savings
+    /// are held as zero on insert until [`Self::finalize_turn`] runs.
+    pub fn enqueue_for_turn(&self, event: TelemetryEvent, turn_key: Option<String>) -> bool {
+        match self.tx.try_send(WriteCmd::Record {
+            event: Box::new(event),
+            turn_key,
+        }) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Enqueues a non-blocking finalization command for `turn_key`.
+    pub fn finalize_turn(&self, turn_key: String, succeeded: bool) -> bool {
+        match self.tx.try_send(WriteCmd::FinalizeTurn {
+            turn_key,
+            succeeded,
+        }) {
             Ok(()) => true,
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);

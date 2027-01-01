@@ -157,7 +157,8 @@ fn run_named(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let _ = run_loop(&input, &mut history, "go", None, on_event);
     history
@@ -1081,7 +1082,8 @@ fn mcp_apps_host_loads_ui_resource_and_hides_app_only_tools() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut apps = Vec::new();
     let _ = run_loop(&input, &mut history, "show stock", None, &mut |ev| {
@@ -1501,7 +1503,8 @@ fn a_finished_task_does_not_count_as_tool_approval() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut on_event = events_cb;
     let _ = run_loop(&input, &mut history, "go", None, &mut on_event);

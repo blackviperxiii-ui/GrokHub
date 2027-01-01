@@ -74,6 +74,9 @@ pub fn invalidate_discover_cache() {
     if let Ok(mut guard) = DISCOVER_CACHE.lock() {
         *guard = None;
     }
+    // Skills were added, changed or removed here; a peer's apply holds the
+    // remote guard, so this never echoes.
+    nyx_core::sync_signal::local_write();
 }
 
 fn active_synced_root() -> Option<PathBuf> {

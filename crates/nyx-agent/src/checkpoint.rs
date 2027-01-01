@@ -1018,6 +1018,11 @@ impl Fresh {
     pub fn note_findings(&mut self) {
         self.findings = true;
     }
+
+    /// Whether a findings card was posted this run.
+    pub fn posted_findings(&self) -> bool {
+        self.findings
+    }
 }
 
 /// A careful or critical repair or research run that did tool work ends with
@@ -1034,10 +1039,15 @@ fn owes_findings(brief: Option<&Brief>, evidence: usize) -> bool {
 /// has not covered in its checklist (an item completed or cancelled whose text
 /// names it). Empty for other runs and before the run did any tool work.
 pub fn uncovered(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize) -> Vec<String> {
+    // Chat-only / scheduling turns never nudge todo_write for done-list gaps.
+    if todos.is_empty() && brief.is_some_and(|b| b.done.is_empty()) {
+        return Vec::new();
+    }
     let Some(b) = brief.filter(|b| {
         evidence > 0
             && b.care >= Care::Careful
             && matches!(b.intent, Intent::Task | Intent::Repair | Intent::Research)
+            && !b.done.is_empty()
     }) else {
         return Vec::new();
     };
@@ -1607,6 +1617,32 @@ pub fn turn_playbook(session: &str) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner())
         .get(session)
         .cloned()
+}
+
+/// Per-session flag: this turn switched topics away from unfinished prior work.
+/// When set, prepare skips re-injecting old intentions/plan skills/ledger resume,
+/// and tool step check-off must not mutate the prior checklist.
+static TOPIC_SWITCH: Mutex<LruMap<bool>> = Mutex::new(LruMap::new(BRIEFS_CAP));
+
+pub fn set_topic_switch(session: &str, on: bool) {
+    if session.is_empty() {
+        return;
+    }
+    let mut m = TOPIC_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        m.insert(session, true);
+    } else {
+        m.remove(session);
+    }
+}
+
+pub fn topic_switch(session: &str) -> bool {
+    TOPIC_SWITCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .copied()
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

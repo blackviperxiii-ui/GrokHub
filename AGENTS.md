@@ -1,7 +1,7 @@
 # AGENTS.md — GrokHub notes
 
 ## Base branch
-Feature/fix PRs → `beta`. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (`ci-gate` green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. `.github/`, clippy, and release-script changes go the same way. Only `beta` → `main` promotion, tags, and releases need the maintainer's approval. Hotfixes → `main` only with the maintainer's approval, then merge-back PR into beta (merge commit). No version bump on beta PRs — add `changelog.d/<slug>.md`; promotions run `cargo xtask bump`.
+Feature/fix PRs → `beta`. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, and paste the output in the PR body. Never add a hold label. Builders open the PR into beta without a hold label, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Builders do not merge their own PRs. The maintainer's integrator reviews the PR and its local proof, and a different agent than the builder reviews every PR before the integrator squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally. Never rebase or force-push. `.github/`, clippy, and release-script changes go the same way. Only `beta` → `main` promotion, tags, and releases need the maintainer's approval. Hotfixes → `main` only with the maintainer's approval, then merge-back PR into beta (merge commit). No version bump on beta PRs — add `changelog.d/<slug>.md`; promotions run `cargo xtask bump`. For verification, hold labels, coding lanes and branch updates, `AGENTS.md` is the current instruction.
 
 ## Product & UX Guardrails (Allowed / Not Allowed)
 
@@ -36,7 +36,7 @@ These rules are non-negotiable for every Nyx Agent change, including Print Lab. 
 - **Not allowed:** Linking AGPL slicer code into Rust, or removing the optional engines.
 
 ## Bot
-Prefer Grok Build on the box (roles: explore, plan, implementer). Cursor Cloud paused until Oct 11. One bot per job.
+Prefer Grok Build on the box (roles: explore, plan, implementer). Cursor / Grok Build cloud agents are an active coding lane. One bot per job.
 
 ## Compass files
 Read the compass file before editing a module: `docs/compass/README.md` lists one short map per crate and hot module (owns, change recipe, what breaks, gotchas). Fix it in the same PR when you move code; `compass_paths` fails on stale paths.
@@ -57,8 +57,8 @@ Semgrep before Ready. dyl-review quick for draft asks — never dyl-ready-pr mer
 Reach for these coding skills at the matching moment (same practice by hand if a skill is not installed). Cues only — do not vendor plugin or skill files into the repo.
 
 - **check-compiler-errors** after Rust or TypeScript edits, before pushing
-- **loop-on-ci** or **fix-ci** once a PR is open, until it is green
-- **fix-merge-conflicts** when a PR is behind `beta`
+- Rerun the relevant local checks when local verification fails or when new changes are merged in
+- **fix-merge-conflicts** while merging `origin/beta` when a PR is behind `beta`
 - **verify-this** or **run-smoke-tests** before marking work Done
 - **blast-radius** before changing shared code (router, agent loop, memory, local model launcher)
 - **tdd** for logic with clear behavior
@@ -94,7 +94,7 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 - Never include a real name, nickname used as a person, personal email, phone, address, employer, city, machine name, or real home-folder path. Where a name is needed, write "user". Paths use `/home/user`.
 - Never mention the maintainer's other projects, personal bots or assistants, task boards, or personal workflow (Notion cards, Slack pings, approval habits). Examples use neutral names like `my-app`.
 - Commits use the GitHub no-reply email. Squash merges use a clean subject and body with no `Co-authored-by` lines.
-- `scripts/pii-guard/pii_guard.py` runs in CI as the required `pii-guard` check; run it locally before pushing.
+- Run `scripts/pii-guard/pii_guard.py` locally before pushing.
 
 ## Command Centre board guide (GitHub access only)
 
@@ -134,13 +134,10 @@ You don't need Notion access: the issue is your copy of the card.
 ### Repo rules
 - PRs target beta only. Never main or genesis.
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
-- No force-pushes.
-- Run fmt, lint and tests locally before pushing, then push once.
+- Never rebase or force-push. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally.
+- CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, paste the output in the PR body, then push once.
 - There is no open-PR count cap.
-- Merges: open the PR with the hold label and stop; auto-merge skips held PRs
-  and runs only for a PR labelled `merge-ok`. The builder never creates or applies
-  `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
-  and squash-merges once required checks pass. Never merge into main.
+- Merges: Never add a hold label. Builders open the PR into beta without a hold label, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Builders do not merge their own PRs. The maintainer's integrator reviews the PR and its local proof, and a different agent than the builder reviews every PR before the integrator squash-merges it. Never merge into main.
 - No personal info in the repo: write 'user' for names and /home/user for paths.
 
 Coders with Notion access: see `docs/agents/board-guide-notion.md`.
@@ -148,13 +145,49 @@ Coders with Notion access: see `docs/agents/board-guide-notion.md`.
 ## PR quality gate (2026-12-09)
 
 - **One Ready card per PR.** Cards start Draft; only Ready cards (with clear done-criteria) get built. Fuzzy or large work gets a scout pass first. Keep PRs small; no grab-bag PRs.
-- **Current code.** Before starting, and again before merge, pull the latest and confirm you're on current code. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
+- **Current code.** Before starting, and again before merge, fetch origin and confirm the branch includes the latest base. Update with `git fetch origin && git merge origin/beta` (a merge commit); never rebase or force-push. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
-- **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
+- **Independent review.** A different agent than the builder reviews every PR before the integrator squash-merges it.
 - **No self-merging.** Builders never merge or approve their own PRs.
 - **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
-- **Hold.** Never merge or approve PRs labeled `hold`.
+- **Hold.** Never add a hold label. Never merge or approve a PR that already carries a legacy hold label.
+
+## Local build and proof
+
+There is no root `package.json`. Run all commands from the repo root. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, paste the output in the PR body, and list anything skipped. A shell or `src-tauri` change is never merged without the shell build. `--profile ci` is only the local nextest profile name in `.config/nextest.toml`.
+
+```bash
+# Install UI dependencies. There is no root package.json; run all commands from the repo root.
+npm ci --prefix ui
+
+# UI
+npm --prefix ui run lint
+npm --prefix ui run build          # tsc --noEmit && vite build
+npm --prefix ui run test
+
+# Formatting, both Cargo workspaces (check only)
+cargo fmt --all -- --check && cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+# Root Rust workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked --profile ci
+# Fallback when cargo-nextest is not installed:
+cargo test --workspace --locked
+
+# src-tauri is a separate Cargo workspace and must be checked on its own
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --config-file .config/nextest.toml --profile ci
+
+# Repo guards
+bash scripts/ci-guards.sh
+
+# UI layout changes
+npm --prefix ui run layout-sweep
+
+# Shell or src-tauri changes
+node scripts/stage-hub-sidecar.mjs && ui/node_modules/.bin/tauri build -- --locked
+```
 
 ## UI verification
 

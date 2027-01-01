@@ -1,20 +1,20 @@
 ---
-description: Agents open feature and fix PRs against beta with the hold label, post proof, and stop; the maintainer's integrator merges them. Promote beta to main, tag, or release only on the maintainer's explicit approval.
+description: Agents open feature and fix PRs against beta without a hold label, post proof, and stop; the maintainer's integrator merges them. Promote beta to main, tag, or release only on the maintainer's explicit approval.
 alwaysApply: true
 ---
 
 # Merges, tags, releases
 
-A green, verified PR into `beta` is ready to land, and the maintainer's integrator lands it. Agents open the PR, post proof, and stop; promoting to `main`, tagging, and releasing stay with the maintainer's approval:
+A locally verified and reviewed PR into `beta` is ready to land, and the maintainer's integrator lands it. Agents open the PR, post proof, and stop; promoting to `main`, tagging, and releasing stay with the maintainer's approval. For verification, hold labels, coding lanes and branch updates, AGENTS.md is the current instruction. CI is intentionally disabled for PRs. Do not wait for GitHub Actions or status checks, and do not treat missing checks as a failure. Run the local checks for every area you changed before pushing, and paste the output in the PR body. The full command set, including the separate src-tauri workspace, lives in AGENTS.md under **Local build and proof**. Never add a hold label. Update a PR branch with `git fetch origin && git merge origin/beta` (a merge commit), rerun the relevant local checks, and push normally. Never rebase or force-push.
 
 - **Beta first:** every new feature and fix PR, from every bot (Cursor, Claude, GrokHub), targets `beta`. `beta` moves to `main` only with the maintainer's approval, as one squash-merged `beta` → `main` PR. A hotfix goes to `main` only with the maintainer's approval, and `main` is then merged back into `beta` (merge commit, no force).
 
-- **Green and ready:** `ci-gate` passes (find the cause before at most one rerun), and the PR body carries the proof of work, the base branch and its starting SHA, and a Skipped / not verified section. Report the PR link, the starting base SHA, the head SHA, and the CI run and its results, then stop (next bullet).
-- **Open the PR, prove it, stop:** open the PR into `beta` with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (CI green is its condition), removes hold, applies `merge-ok` and squash-merges it. The builder never creates or applies `merge-ok`. Only an explicit instruction in the task lets an agent merge its own PR. **Never** promote `beta` to `main`, push to `main`, tag, or release without the maintainer's explicit approval.
-- **Latest base branch:** the base is `beta` for feature and fix PRs and `main` for hotfixes and the promotion. Fetch origin and re-check that the branch holds the latest base before reporting it ready, right before merging, and again before a tag the maintainer asked for; merge the base in first when it doesn't and GitHub reports a conflict or the new base commits touch a file the PR touches, a lockfile, or `.github/`, and get it green again. When the new base commits touch none of those, merge as is and name the base SHA you checked. Name the base branch and its starting SHA in the PR body and the report.
+- **Verified and ready:** local checks pass, and the PR body carries the proof of work, the base branch and its starting SHA, and a Skipped / not verified section. Report the PR link, the starting base SHA, the head SHA, and the local check results, then stop (next bullet).
+- **Open the PR, prove it, stop:** open the PR into `beta` without a hold label, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator reviews the PR and its local proof, and a different agent than the builder reviews every PR before the integrator squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. **Never** promote `beta` to `main`, push to `main`, tag, or release without the maintainer's explicit approval.
+- **Latest base branch:** the base is `beta` for feature and fix PRs and `main` for hotfixes and the promotion. Fetch origin and re-check that the branch holds the latest base before reporting it ready, right before merging, and again before a tag the maintainer asked for; merge the base in first when it doesn't and GitHub reports a conflict or the new base commits touch a file the PR touches, a lockfile, or `.github/`, and rerun the relevant local checks. When the new base commits touch none of those, merge as is and name the base SHA you checked. Name the base branch and its starting SHA in the PR body and the report.
 - **Merge order:** the integrator squash-merges into `beta` in stack order. Leave PRs the maintainer has parked open and untouched. Merges to `main` only with the maintainer's approval.
-- **Main CI** must pass after a merge before any tag the maintainer asked for (find the cause before at most one rerun).
-- **Tag and release**, only when the maintainer approves: tag `vX.Y.Z` at the bumped commit on `main` (a promotion or a hotfix) and `git push origin vX.Y.Z`; `.github/workflows/release.yml` publishes the Release. Check the shell bundles (the Linux AppImage and `.deb`, `GrokHub-Shell-Setup-*.exe`, and the macOS `.dmg` on tags), `latest.json` and `SHA256SUMS` are attached and non-empty, write the notes, mark it Latest, and report the live Release link, asset sizes, PR and merge commit, main CI run, and Skipped / not verified.
+- **Check before tagging:** before tagging after a merge to main, only when the maintainer has approved the tag, run the local checks for the changes on that commit and confirm they pass; fix any failure locally.
+- **Tag and release**, only when the maintainer approves: tag `vX.Y.Z` at the bumped commit on `main` (a promotion or a hotfix) and `git push origin vX.Y.Z`; `.github/workflows/release.yml` publishes the Release. Check the shell bundles (the Linux AppImage and `.deb`, `GrokHub-Shell-Setup-*.exe`, and the macOS `.dmg` on tags), `latest.json` and `SHA256SUMS` are attached and non-empty, write the notes, mark it Latest, and report the live Release link, asset sizes, PR and merge commit, local check results, and Skipped / not verified.
 - **Branches:** delete your own merged PR branch. Never force-push or push to `main`.
 - **Versions:** PRs into `beta` don't bump — add `changelog.d/<slug>.md`; promotions run `cargo xtask bump`. Semver: **PATCH** (`x.y.Z`) is a fix or polish rollout; **MINOR** (`x.Y.0`, patch back to 0) is a promotion with at least one new user-facing feature; **MAJOR** (`X.0.0`) is a big milestone, only with the maintainer's approval. No cap on any part (`2.10.99` was followed by `2.11.0` because it added features, not because of a cap). Each `beta` → `main` promotion carries exactly one bump (PATCH or MINOR by that rule) and one release. A hotfix to `main` is a PATCH bump and is merged back into `beta`. Beta builds carry `-beta.N` (e.g. `2.11.0-beta.3`) so beta never burns release numbers: `VERSION` stays plain and `src-tauri/build.rs` labels `X.Y.Z-beta.N` with N = commits since the newest stable `vX.Y.Z` tag; never edit the Cargo version for it. The file list is in `repo-gates.mdc`. Docs (`README.md`, `/help` text, specs under `docs/`) must match what ships.
 
@@ -25,7 +25,7 @@ A green, verified PR into `beta` is ready to land, and the maintainer's integrat
 - Auto-delete head branches on GitHub when the setting is on.
 
 ## Bot choice
-- Prefer Grok Build for coding/CI on this box; Cursor Cloud out until Oct 11. One bot per job.
+- Prefer Grok Build for coding on this box. Cursor / Grok Build cloud agents are an active coding lane. One bot per job.
 - Grok Build roles: explore, plan, implementer (no separate "build" role).
 
 ## Semgrep / dyl-review / Continual Learning
@@ -38,15 +38,15 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 - Never include a real name, nickname used as a person, personal email, phone, address, employer, city, machine name, or real home-folder path. Where a name is needed, write "user". Paths use `/home/user`.
 - Never mention the maintainer's other projects, personal bots or assistants, task boards, or personal workflow (Notion cards, Slack pings, approval habits). Examples use neutral names like `my-app`.
 - Commits use the GitHub no-reply email. Squash merges use a clean subject and body with no `Co-authored-by` lines.
-- `scripts/pii-guard/pii_guard.py` runs in CI as the required `pii-guard` check; run it locally before pushing.
+- Run `scripts/pii-guard/pii_guard.py` locally before pushing.
 
 ## PR quality gate (2026-12-09)
 
 - **One Ready card per PR.** Cards start Draft; only Ready cards (with clear done-criteria) get built. Fuzzy or large work gets a scout pass first. Keep PRs small; no grab-bag PRs.
-- **Current code.** Before starting, and again before merge, pull the latest and confirm you're on current code. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
+- **Current code.** Before starting, and again before merge, fetch origin and confirm the branch includes the latest base. Update with `git fetch origin && git merge origin/beta` (a merge commit); never rebase or force-push. Each PR states the `beta` (or default-branch) SHA it started from and exactly what it was tested on.
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
-- **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
+- **Independent review.** A different agent than the builder reviews every PR before the integrator squash-merges it.
 - **No self-merging.** Builders never merge or approve their own PRs.
 - **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
-- **Hold.** Never merge or approve PRs labeled `hold`.
+- **Hold.** Never add a hold label. Never merge or approve a PR that already carries a legacy hold label.

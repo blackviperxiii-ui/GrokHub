@@ -63,6 +63,9 @@ export const COMMANDS: readonly Command[] = [
 /** The Settings page answers to Ctrl+, as well. */
 export const SETTINGS_KEYS = "Ctrl+,";
 
+/** Opens and closes the Notifications bell. */
+export const NOTICE_KEYS = "Ctrl+Shift+B";
+
 /** One chat from the chat history, newest first. */
 export interface ChatHit {
   id: string;
@@ -149,6 +152,7 @@ export function shellKeys(
         : [],
     ),
     { keys: keyLabel(SETTINGS_KEYS), action: "Settings" },
+    { keys: keyLabel(NOTICE_KEYS), action: "Notifications" },
     // The chat's own keys, worded as nyx_core::shortcuts words them. The
     // web app has no chat tabs to archive.
     { keys: keyLabel("Ctrl+F"), action: "Find in this chat (Enter next, Shift+Enter previous, Esc close)" },

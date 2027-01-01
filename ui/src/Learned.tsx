@@ -24,7 +24,9 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { GrowthTimeline } from "./features/growth/GrowthTimeline";
+import { PlaybookMismatchReview } from "./features/learn/PlaybookMismatchReview";
 import { subscribePersonalChanges } from "./features/memory/personalChanges";
+import { ForgetLearnedPatternsRow } from "./features/settings/ForgetLearnedPatternsRow";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
 export const LEARNED_PAUSED = "Activity learning is paused. Existing patterns stay in place. Personal cards, Pulse preferences, and local model tuning have separate controls.";
@@ -227,7 +229,6 @@ export function Learned() {
   const [loopDraft, setLoopDraft] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const [importing, setImporting] = useState(false);
   const [said, setSaid] = useState<string | null>(null);
 
@@ -313,7 +314,6 @@ export function Learned() {
 
   async function run(act: LearnedAct, done: string) {
     setBusy(true);
-    setConfirming(false);
     try {
       setView(await learnedAct(act));
       setNote(done);
@@ -429,24 +429,13 @@ export function Learned() {
             Plus counts for {view.singleChips === 1 ? "1 single quick chip" : `${view.singleChips} single quick chips`}, which rank the chip rows.
           </p>
         )}
-        {view && !empty && !confirming && (
-          <div className="card-buttons">
-            <button type="button" className="quiet" disabled={busy} onClick={() => setConfirming(true)}>
-              Clear activity learning…
-            </button>
-          </div>
-        )}
-        {confirming && (
-          <div className="confirm">
-            <p className="note warn">This clears the activity patterns and decision history shown here. It does not erase personal cards, chat history, Pulse preferences, or separate model tuning. It can't be undone.</p>
-            <button type="button" disabled={busy} onClick={() => void run({ kind: "forgetAll" }, "Cleared activity learning.")}>
-              Clear activity learning
-            </button>
-            <button type="button" className="quiet" onClick={() => setConfirming(false)}>
-              Cancel
-            </button>
-          </div>
-        )}
+        <ForgetLearnedPatternsRow
+          busy={busy}
+          onCleared={(next) => {
+            setView(next);
+            setNote(null);
+          }}
+        />
       </div>
       {view && (
         <div className="settings-group">
@@ -457,6 +446,7 @@ export function Learned() {
         <details className="learned-details">
           <summary>Details</summary>
           <div className="learned-details-body">
+            <PlaybookMismatchReview />
             {loopReadError && (
               <div role="status">
                 <p className="note">Couldn't read Personal learning loops: {loopReadError}</p>

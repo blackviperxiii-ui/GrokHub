@@ -17,6 +17,7 @@ import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
 import { nextPollMs } from "./pollBackoff";
+import { PlateQueue } from "./PlateQueue";
 import { PrinterControls } from "./PrinterControls";
 import { usePrintLabChanges } from "./printLabEvents";
 import { safePrintThumbnail } from "./thumbnail";
@@ -224,11 +225,18 @@ function PrinterCard({
   card,
   refreshToken,
   onRemoved,
+  focused = false,
 }: {
   card: FleetCard;
   refreshToken: number;
   onRemoved: (next: FleetView) => void;
+  /** A notification led here: the card scrolls into view. */
+  focused?: boolean;
 }) {
+  const cardRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (focused) cardRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [focused]);
   const [telemetry, setTelemetry] = useState<TelemetryView | null>(null);
   const [lastCameraJob, setLastCameraJob] = useState<{ thumbnail: string | null } | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -403,7 +411,7 @@ function PrinterCard({
   );
 
   return (
-    <article className="print-lab-card" aria-label={card.name}>
+    <article ref={cardRef} className="print-lab-card" aria-label={card.name} data-focused={focused || undefined}>
       <div className="print-lab-card-head">
         <h3>{card.name}</h3>
         {card.lan && (
@@ -413,6 +421,7 @@ function PrinterCard({
         )}
       </div>
       <p>{card.link}</p>
+      <div className="print-lab-card-body">
       <div className="print-lab-printer">
         <div className="print-lab-printer-status">
           {!loaded && !problem && !usbNote && <p role="status">Checking this printer…</p>}
@@ -553,6 +562,14 @@ function PrinterCard({
           )}
         </div>
       </div>
+      {card.lan && (
+        <PlateQueue
+          printer={card.name}
+          telemetry={telemetry}
+          onStarted={() => pollNowRef.current?.()}
+        />
+      )}
+      </div>
       {/* The rule each print follows (nyx-core SelfTest). Nothing saves a choice per printer. */}
       {(telemetry?.calibrationDefault ?? card.k2Plus) && (
         <p>
@@ -605,7 +622,8 @@ function PrinterCard({
   );
 }
 
-export function PrintersTab() {
+export function PrintersTab({ focus }: { /** The printer a notification named. */ focus?: string } = {}) {
+  const wanted = focus?.trim().toLowerCase();
   const [fleet, setFleet] = useState<FleetState>({ kind: "loading" });
   const [refreshToken, setRefreshToken] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
@@ -797,6 +815,7 @@ export function PrintersTab() {
                 card={card}
                 refreshToken={refreshToken}
                 onRemoved={(next) => setFleet({ kind: "ready", value: next })}
+                focused={Boolean(wanted) && card.name.trim().toLowerCase() === wanted}
               />
             ))}
           </div>

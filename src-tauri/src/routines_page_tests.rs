@@ -92,6 +92,10 @@ fn rows_show_triggers_changes_and_broken_routines() {
             last_line: None,
             problems: Vec::new(),
             fix: None,
+            owner_device_id: None,
+            owner_device_name: None,
+            runs_here: true,
+            ownership_pending: false,
         }
     );
     let inbox = row(&rows, "inbox");

@@ -2,6 +2,7 @@
 //! on-device model fits it. Pure: the cabin reads the hardware (memory, disk,
 //! `nvidia-smi`) and hands the text here.
 
+use crate::local_facts::Facts;
 pub use crate::local_picker::CpuSimd;
 use crate::local_picker::{self, Profile};
 use serde::Deserialize;
@@ -461,6 +462,8 @@ struct CatalogRow {
     added_after: Option<u32>,
     #[serde(default)]
     fit: bool,
+    #[serde(flatten)]
+    facts: Facts,
 }
 
 /// `[[model.shards]]`: one GGUF shard in a split model.
@@ -566,8 +569,9 @@ pub(crate) fn valid_rel_file(file: &str) -> bool {
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
+fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase, Facts)> {
     let job = r.use_case;
+    let facts = r.facts;
     // The older `role = "drafter"` still marks a drafter.
     let kind = r.kind.unwrap_or(if r.role.as_deref() == Some("drafter") {
         ModelKind::Drafter
@@ -709,6 +713,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             fit: r.fit,
         },
         job,
+        facts,
     ))
 }
 
@@ -719,6 +724,7 @@ struct LoadedCatalog {
     version: u32,
     models: Vec<LocalModel>,
     jobs: HashMap<&'static str, UseCase>,
+    facts: HashMap<&'static str, Facts>,
 }
 
 fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
@@ -726,9 +732,11 @@ fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
     let version = file.version;
     let mut models = Vec::new();
     let mut jobs = HashMap::new();
+    let mut facts = HashMap::new();
     for row in file.model {
-        let (model, job) = to_parsed(row)?;
+        let (model, job, known) = to_parsed(row)?;
         jobs.insert(model.id, job);
+        facts.insert(model.id, known);
         models.push(model);
     }
     crate::local_draft::auto_pair(&mut models);
@@ -739,6 +747,7 @@ fn parse_loaded(text: &str) -> Option<LoadedCatalog> {
             version,
             models,
             jobs,
+            facts,
         })
 }
 
@@ -759,6 +768,7 @@ fn active_catalog() -> &'static LoadedCatalog {
                 version: 0,
                 models: Vec::new(),
                 jobs: HashMap::new(),
+                facts: HashMap::new(),
             })
     });
     &LOADED
@@ -787,6 +797,12 @@ pub fn use_case(id: &str) -> UseCase {
         .get(id)
         .copied()
         .unwrap_or(UseCase::GeneralChat)
+}
+
+/// The licence, score and engine-bug records of the catalog row `id`; none
+/// when `id` was built by hand and never parsed.
+pub fn facts(id: &str) -> Option<&'static Facts> {
+    active_catalog().facts.get(id)
 }
 
 impl LocalModel {
@@ -853,6 +869,36 @@ const OFFICIAL_PUBLISHERS: &[&str] = &[
     "zai-org",
 ];
 
+/// Community quants of the publisher's own unmodified weights, pinned by id,
+/// repo and hash. Their uploader isn't trusted wholesale.
+const CLEAN_COMMUNITY_QUANTS: &[(&str, &str, &str)] = &[
+    (
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
+        "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+        "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a",
+    ),
+    (
+        "nanbeige4.3-33b-q4_k_m",
+        "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF",
+        "2cef79855ca47ee6571e166db32a07089e34f3cf78e0397b262d124ddb814c37",
+    ),
+    (
+        "nanbeige4.3-33b-iq4_xs",
+        "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF",
+        "510cb2e07497ee3e9b7cb20aae3f50998adb29d95a71e363ba342544a47647a3",
+    ),
+    (
+        "qwen2.5-coder-14b-instruct-q4_k_m",
+        "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
+        "2946d28c9e1bb2bcae6d42e8678863a31775df6f740315c7d7e6d6b6411f5937",
+    ),
+    (
+        "qwen2.5-coder-7b-instruct-q4_k_m",
+        "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6",
+    ),
+];
+
 /// True when `m` is an official (non-abliterated, official-publisher) build
 /// rather than an uncensored or community re-upload.
 pub fn is_official_build(m: &LocalModel) -> bool {
@@ -860,11 +906,9 @@ pub fn is_official_build(m: &LocalModel) -> bool {
         return false;
     }
     let owner = m.repo.split('/').next().unwrap_or("");
-    // This pinned community quant uses clean publisher weights, rather than a
-    // modified/abliterated checkpoint. Do not classify the uploader wholesale.
-    if m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
-        && m.repo == "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
-        && m.sha256 == "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a"
+    if CLEAN_COMMUNITY_QUANTS
+        .iter()
+        .any(|(id, repo, sha256)| (m.id, m.repo, m.sha256) == (*id, *repo, *sha256))
     {
         return true;
     }
@@ -1418,7 +1462,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 42, "catalog parsed");
+        assert_eq!(all.len(), 51, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1448,6 +1492,15 @@ mod tests {
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
             "mistral-ministral3-8b-reasoning-q4_k_m",
+            "qwen3-coder-next-80b-a3b-q4_k_m",
+            "qwen3-coder-next-80b-a3b-iq4_xs",
+            "qwen3-coder-next-80b-a3b-ud-iq4_xs",
+            "qwen3-coder-30b-a3b-instruct-q4_k_m",
+            "qwen3-4b-q4_k_m",
+            "qwen2.5-coder-3b-instruct-q4_k_m",
+            "nanbeige4.3-33b-q4_k_m",
+            "nanbeige4.3-33b-iq4_xs",
+            "qwen2.5-coder-14b-instruct-q4_k_m",
         ];
         for m in all.iter().filter(|m| {
             matches!(
@@ -1462,17 +1515,25 @@ mod tests {
                 assert!(m.abliterated.is_none(), "{}", m.id);
                 let want = match m.id {
                     "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
-                    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" => "bartowski",
+                    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+                    | "qwen2.5-coder-7b-instruct-q4_k_m"
+                    | "nanbeige4.3-33b-q4_k_m"
+                    | "nanbeige4.3-33b-iq4_xs"
+                    | "qwen2.5-coder-14b-instruct-q4_k_m" => "bartowski",
                     "qwen4-35b-a3b-mtp"
                     | "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
                     | "nvidia-nemotron3.5-lightning-30b-a3b-mtp" => "ggml-org",
-                    "qwen2.5-coder-7b-instruct-q4_k_m" | "qwen3-vl-8b-instruct-cad-q4_k_m" => {
-                        "Qwen"
-                    }
+                    "qwen3-vl-8b-instruct-cad-q4_k_m" => "Qwen",
                     "qwen3.6-35b-a3b-cad-ud-q4_k_m"
                     | "qwen3.6-35b-a3b-cad-ud-iq3_s"
                     | "qwen3.5-9b-cad-q4_k_m" => "unsloth",
-                    "devstral-small2-24b-q4_k_m" => "unsloth",
+                    "devstral-small2-24b-q4_k_m"
+                    | "qwen3-coder-next-80b-a3b-q4_k_m"
+                    | "qwen3-coder-next-80b-a3b-iq4_xs"
+                    | "qwen3-coder-next-80b-a3b-ud-iq4_xs"
+                    | "qwen3-coder-30b-a3b-instruct-q4_k_m"
+                    | "qwen3-4b-q4_k_m"
+                    | "qwen2.5-coder-3b-instruct-q4_k_m" => "unsloth",
                     "mistral-ministral3-14b-reasoning-q4_k_m"
                     | "mistral-ministral3-8b-reasoning-q4_k_m" => "mistralai",
                     other => panic!("unexpected official stock id {other}"),
@@ -1646,7 +1707,7 @@ mod tests {
             Some((
                 "T3",
                 "d14ba9edee1bb4c4996a726deb81e49ae81800a3216f0774634238c380aee496",
-                12_288,
+                16_384,
                 UseCase::Coding,
                 true,
             ))
@@ -1731,7 +1792,7 @@ mod tests {
             )),
             Some((
                 "T2",
-                "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
+                "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6",
                 UseCase::Coding,
                 true,
             ))
@@ -1888,7 +1949,7 @@ bytes = 9
             let f: CatalogFile = toml::from_str(&row(part)).expect("parses");
             f.model
                 .into_iter()
-                .filter_map(|row| to_parsed(row).map(|(model, _)| model))
+                .filter_map(|row| to_parsed(row).map(|(model, _, _)| model))
                 .collect::<Vec<_>>()
         };
         let m = load(r#"git_oid = "ab""#);
@@ -2047,12 +2108,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 27);
+        assert_eq!(v_base, 28);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 5);
+        assert_eq!(big_models_in(&catalog).count(), 14);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -2070,7 +2131,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 7);
+        assert_eq!(big_models_in(&combined).count(), 16);
     }
 
     #[test]
@@ -2203,7 +2264,7 @@ place = "disk"
 
     #[test]
     fn s6_big_catalog_rows_pin_shards_build_and_trusted_uploaders() {
-        // Flash-Next was curated out; the only Big row is Qwen4 Uncensored.
+        // Flash-Next was curated out.
         assert!(model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").is_none());
         assert!(model_by_id("qwen3.5-0.8b-heretic-drafter-q4_k_m").is_none());
 
@@ -2211,7 +2272,7 @@ place = "disk"
         assert_eq!(STANDARD_MODEL_CAP, 12);
         assert_eq!(standard_models().count(), 12);
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 5);
+        assert_eq!(big_models().count(), 14);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -2406,15 +2467,22 @@ place = "disk"
     fn curated_chat_and_big_ids_match_the_keep_list() {
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
+            "qwen3-coder-next-80b-a3b-q4_k_m",
+            "qwen3-coder-next-80b-a3b-iq4_xs",
+            "qwen3-coder-next-80b-a3b-ud-iq4_xs",
             "qwen4-35b-a3b-uncensored-q4_k_m",
             "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+            "nanbeige4.3-33b-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "nanbeige4.3-33b-iq4_xs",
+            "qwen3-coder-30b-a3b-instruct-q4_k_m",
             "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",
             "devstral-small2-24b-q4_k_m",
             "qwen3.6-35b-a3b-cad-ud-iq3_s",
+            "qwen2.5-coder-14b-instruct-q4_k_m",
             "nous-hermes4-14b-abliterated-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
             "qwen3.5-9b-cad-q4_k_m",
@@ -2423,6 +2491,8 @@ place = "disk"
             "gemma-4-e4b-it-abliterated-q4_k",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "gemma-4-e2b-it-abliterated-q4_k",
+            "qwen3-4b-q4_k_m",
+            "qwen2.5-coder-3b-instruct-q4_k_m",
         ];
         let got: Vec<&str> = local_models()
             .iter()

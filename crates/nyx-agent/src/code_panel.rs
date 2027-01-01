@@ -17,10 +17,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use nyx_core::proc_util::hide_windows_console;
+use nyx_core::proc_util::output_whole;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -978,17 +978,19 @@ pub fn action_label(kind: RiskyActionKind, name: &str, arguments: &str) -> Strin
 
 // ---- Git & Folder Backup / Checkpoint / Restore ----
 
+/// How long one git call may run. A push of a big branch runs here too.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// The most one git call may print.
+const GIT_OUTPUT_CAP: u64 = 256 * 1024 * 1024;
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     let mut cmd = nyx_core::git_cmd::git();
     cmd.args(["-c", "core.quotepath=false", "-c", "core.hooksPath="])
         .args(args)
         .current_dir(dir)
-        .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0");
-    hide_windows_console(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("git could not start: {e}"))?;
+    let out = output_whole(&mut cmd, GIT_TIMEOUT, GIT_OUTPUT_CAP)
+        .map_err(|e| format!("git gave no answer: {e}"))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok((out.status.code().unwrap_or(-1), text))

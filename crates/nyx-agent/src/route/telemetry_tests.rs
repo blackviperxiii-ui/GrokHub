@@ -345,3 +345,146 @@ fn maybe_tune_updates_threshold_and_requests_reprobe_on_tps_drop() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn persisted_telemetry_finalizes_savings_for_tracked_turns_and_preserves_history() {
+    let dir = crate::harness::test_dir("route-telemetry-finalize-savings");
+    let db_path = dir.join(core::DB_FILE);
+
+    // Pre-existing historical row keeps its stored savings untouched.
+    let store = TelemetryStore::open(&db_path).unwrap();
+    let historical = TelemetryEvent {
+        timestamp: 1_000,
+        hardware_tier: HardwareTier::Tier2,
+        hardware_fingerprint: "fp-hist".to_string(),
+        os_backend: "linux/cuda".to_string(),
+        task_class: "chat:default".to_string(),
+        route_target: RouteTarget::Local,
+        route_stage: RouteStage::Stage3StickyWarm,
+        route_reason_code: "cost:local_warm".to_string(),
+        was_warm: true,
+        prompt_tokens: 111,
+        ttft_ms: None,
+        tg_tps: None,
+        tool_failures: 0,
+        auto_escalated: false,
+        user_override: None,
+        contention_state: ContentionState::Idle,
+        route_lane: RouteLane::Local,
+        origin_lane: None,
+        task_kind: "chat".to_string(),
+        model_id: "local:small".to_string(),
+        estimated_frontier_tokens_saved: 777,
+        estimated_cost_saved_usd: 0.007,
+        free_quota_band: None,
+    };
+    store.insert(&historical).unwrap();
+    drop(store);
+
+    let make_ev =
+        |ts: i64, prompt_tokens: u64, tool_failures: u32, saved: u64, usd: f64| TelemetryEvent {
+            timestamp: ts,
+            prompt_tokens,
+            tool_failures,
+            estimated_frontier_tokens_saved: saved,
+            estimated_cost_saved_usd: usd,
+            ..historical.clone()
+        };
+
+    // Enqueue tracked failed turn, tracked succeeded turn, and untracked call.
+    let fail_key = Some(turn_telemetry_key("chat-fail", 1));
+    let ok_key = Some(turn_telemetry_key("chat-ok", 2));
+    assert!(ensure_writer(&dir, |w| {
+        w.enqueue_for_turn(make_ev(2_000, 321, 2, 1_500, 0.015), fail_key.clone())
+            && w.finalize_turn(fail_key.clone().unwrap(), false)
+            && w.enqueue_for_turn(make_ev(3_000, 654, 1, 2_400, 0.024), ok_key.clone())
+            && w.finalize_turn(ok_key.clone().unwrap(), true)
+            && w.enqueue_for_turn(make_ev(4_000, 222, 0, 900, 0.009), None)
+    }));
+    assert!(flush());
+
+    let store = TelemetryStore::open(&db_path).unwrap();
+    let rows: Vec<_> = store.recent(10).unwrap().into_iter().rev().collect();
+    assert_eq!(rows.len(), 4);
+
+    // Historical row untouched.
+    assert_eq!(rows[0].event.prompt_tokens, 111);
+    assert_eq!(rows[0].event.estimated_frontier_tokens_saved, 777);
+    assert!((rows[0].event.estimated_cost_saved_usd - 0.007).abs() < 1e-9);
+
+    // Failed tracked turn: zero saved tokens & usd, actual prompt_tokens & tool_failures kept.
+    assert_eq!(rows[1].event.prompt_tokens, 321);
+    assert_eq!(rows[1].event.tool_failures, 2);
+    assert_eq!(rows[1].event.estimated_frontier_tokens_saved, 0);
+    assert_eq!(rows[1].event.estimated_cost_saved_usd, 0.0);
+
+    // Succeeded tracked turn: final savings persisted.
+    assert_eq!(rows[2].event.prompt_tokens, 654);
+    assert_eq!(rows[2].event.tool_failures, 1);
+    assert_eq!(rows[2].event.estimated_frontier_tokens_saved, 2_400);
+    assert!((rows[2].event.estimated_cost_saved_usd - 0.024).abs() < 1e-9);
+
+    // Untracked call: written immediately unchanged.
+    assert_eq!(rows[3].event.prompt_tokens, 222);
+    assert_eq!(rows[3].event.estimated_frontier_tokens_saved, 900);
+    assert!((rows[3].event.estimated_cost_saved_usd - 0.009).abs() < 1e-9);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn telemetry_finalize_turn_zeroes_pending_even_when_flushed_between_call_and_end() {
+    let dir = crate::harness::test_dir("route-telemetry-finalize-mid-flush");
+    let db_path = dir.join(core::DB_FILE);
+    let key = "chat-mid-flush";
+    let turn_id = 42u64;
+    let tk = turn_telemetry_key(key, turn_id);
+
+    let ev = TelemetryEvent {
+        timestamp: 5_000,
+        hardware_tier: HardwareTier::Tier2,
+        hardware_fingerprint: "fp-mid".to_string(),
+        os_backend: "linux/cuda".to_string(),
+        task_class: "code:edit".to_string(),
+        route_target: RouteTarget::Local,
+        route_stage: RouteStage::Stage3StickyWarm,
+        route_reason_code: "cost:local_warm".to_string(),
+        was_warm: true,
+        prompt_tokens: 400,
+        ttft_ms: None,
+        tg_tps: None,
+        tool_failures: 1,
+        auto_escalated: false,
+        user_override: None,
+        contention_state: ContentionState::Idle,
+        route_lane: RouteLane::Local,
+        origin_lane: None,
+        task_kind: "coding".to_string(),
+        model_id: "local:std".to_string(),
+        estimated_frontier_tokens_saved: 1_234,
+        estimated_cost_saved_usd: 0.012,
+        free_quota_band: None,
+    };
+
+    assert!(ensure_writer(&dir, |w| w.enqueue_for_turn(ev, Some(tk))));
+    assert!(flush());
+    // Before finalize_turn, persisted row holds 0 (not premature provisional savings).
+    let store = TelemetryStore::open(&db_path).unwrap();
+    let mid = store.recent(1).unwrap();
+    assert_eq!(mid[0].event.estimated_frontier_tokens_saved, 0);
+    assert_eq!(mid[0].event.estimated_cost_saved_usd, 0.0);
+    assert_eq!(mid[0].event.prompt_tokens, 400);
+    drop(store);
+
+    // Finalizing as succeeded writes the finalized savings onto the existing row.
+    assert!(finalize_turn(&dir, key, turn_id, true));
+    assert!(flush());
+    let store = TelemetryStore::open(&db_path).unwrap();
+    let done = store.recent(1).unwrap();
+    assert_eq!(done[0].event.estimated_frontier_tokens_saved, 1_234);
+    assert!((done[0].event.estimated_cost_saved_usd - 0.012).abs() < 1e-9);
+    assert_eq!(done[0].event.prompt_tokens, 400);
+    assert_eq!(done[0].event.tool_failures, 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

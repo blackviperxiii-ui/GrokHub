@@ -216,6 +216,21 @@ export function Diagnostics() {
           </button>
         </div>
       )}
+      <section className="diag-chips" aria-label="Quick Chips">
+        <h4>Quick Chips</h4>
+        {!page.chipHealth?.hasData ? (
+          <p className="note">Not enough chip data yet.</p>
+        ) : (
+          <dl className="diag-chip-metrics">
+            {page.chipHealth.metrics.map((m) => (
+              <div className="diag-chip-metric" key={m.label}>
+                <dt>{m.label}</dt>
+                <dd>{m.value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </section>
     </div>
   );
 }

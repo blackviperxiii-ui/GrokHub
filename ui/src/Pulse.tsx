@@ -1,5 +1,13 @@
 import { errorText } from "./errorText";
-import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -22,6 +30,7 @@ import {
   type PulseChip,
   type PulseIdea,
   type PulsePage,
+  type PulsePost,
   type PulseReviewDone,
   type PulseTidyPreview,
 } from "./api";
@@ -31,9 +40,23 @@ import { externalUrlOk, openExternal } from "./external";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { PulsePrints } from "./features/pulse-prints/PulsePrints";
+import {
+  groupPulseByLocalDay,
+  pulseDayMarkers,
+  recheckPulseClock,
+  usePulseClock,
+  type PulseDayMarker,
+} from "./features/pulse-days/pulseDays";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
+import {
+  VirtualList,
+  shouldVirtualize,
+  usePageShellScroll,
+  type FlatRow,
+  type VirtualListHandle,
+} from "./features/virtual-list";
 import { PageShell } from "./LayoutPrimitives";
 import { reducedMotion } from "./rubberBand";
 import { Shortcuts } from "./Shortcuts";
@@ -54,6 +77,8 @@ export const UNDO_NOTE = "Restored.";
 export const SKILL_ADDED = "Skill added. It is on the Skills page.";
 export const FOR_YOU_LABEL = "For You";
 export const DAY_END = "That's all for today";
+/** Shown in Today's place when the feed has posts but none dated today. */
+export const NO_POSTS_TODAY = "No posts yet today";
 export const ADD_INTERESTS = "Add interests";
 export const IGNORED_NOTE = "Hidden for now.";
 /** While Pulse is open, how often it looks for new posts. */
@@ -100,6 +125,27 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 type Tab = "feed" | "ideas" | "saved" | "prints";
+
+/** Before the first page lands: one shared empty feed, so grouping stays memoized. */
+const NO_POSTS: readonly PulsePost[] = [];
+
+/** A day heading, the day-end divider or the empty-today line, as a feed list row.
+ * None of them is a tab stop, so j/k and Tab pass straight over. */
+function DayMarker({ marker }: { marker: PulseDayMarker }) {
+  if (marker.kind === "divider") {
+    return (
+      <li className="day-end" role="separator" aria-label={DAY_END}>
+        {DAY_END}
+      </li>
+    );
+  }
+  if (marker.kind === "emptyToday") return <li className="day-empty">{NO_POSTS_TODAY}</li>;
+  return (
+    <li className="day-head" data-day={marker.key}>
+      <h3>{marker.label}</h3>
+    </li>
+  );
+}
 
 /** The Feed instructions sheet: one free-text box, Cancel and Save. */
 function Instructions({
@@ -206,7 +252,65 @@ function Instructions({
 
 /** Watch feed rows and send a quiet dwell after 8 s at ≥60% visible.
  * Nothing while the document is hidden, and nothing without IntersectionObserver. */
-function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: string, enabled: boolean) {
+type PulseVirtualCell =
+  | { kind: "marker"; marker: PulseDayMarker }
+  | { kind: "post"; post: PulsePost; feedIndex: number };
+
+function buildPulseFeedRows(
+  visibleFeed: readonly PulsePost[],
+  markers: readonly PulseDayMarker[],
+  total: number,
+  more: boolean,
+): FlatRow<PulseVirtualCell>[] {
+  const rows: FlatRow<PulseVirtualCell>[] = [];
+  for (let i = 0; i < visibleFeed.length; i++) {
+    for (const marker of markers) {
+      if (marker.at === i) {
+        rows.push({
+          type: "item",
+          key: `pulse-marker-${marker.kind}-${marker.at}${
+            marker.kind === "heading" ? `-${marker.key}` : ""
+          }`,
+          item: { kind: "marker", marker },
+          itemIndex: rows.length,
+          setSize: visibleFeed.length,
+          posInSet: rows.length + 1,
+        });
+      }
+    }
+    const post = visibleFeed[i]!;
+    rows.push({
+      type: "item",
+      key: post.id,
+      item: { kind: "post", post, feedIndex: i },
+      itemIndex: rows.length,
+      setSize: visibleFeed.length,
+      posInSet: rows.length + 1,
+    });
+  }
+  if (!more && total > 0) {
+    for (const marker of markers) {
+      if (marker.at === total) {
+        rows.push({
+          type: "item",
+          key: `pulse-marker-trail-${marker.kind}-${marker.at}`,
+          item: { kind: "marker", marker },
+          itemIndex: rows.length,
+          setSize: visibleFeed.length,
+          posInSet: rows.length + 1,
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+function useFeedDwell(
+  listRef: { current: HTMLElement | null },
+  idsKey: string,
+  enabled: boolean,
+  layoutVirtual: boolean,
+) {
   const sent = useRef(new Set<string>());
   useEffect(() => {
     const root = listRef.current;
@@ -263,7 +367,7 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
       seen.disconnect();
       for (const t of timers.values()) clearTimeout(t);
     };
-  }, [idsKey, enabled, listRef]);
+  }, [idsKey, enabled, listRef, layoutVirtual]);
 }
 
 /** The cabin's Pulse: Feed first, Ideas second. `onRun` puts text in the
@@ -319,6 +423,10 @@ export function Pulse({
   const tidyBox = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLLIElement>(null);
   const feedList = useRef<HTMLUListElement>(null);
+  const feedVirtualRef = useRef<VirtualListHandle>(null);
+  const feedListAnchor = useRef<HTMLDivElement>(null);
+  const { scrollParent: feedScrollParent, scrollMargin: feedScrollMargin } =
+    usePageShellScroll(feedListAnchor);
   const polls = useRef<ReturnType<typeof setTimeout>[]>([]);
   /** Pulse has closed: a look still out must not start another. */
   const closed = useRef(false);
@@ -338,6 +446,8 @@ export function Pulse({
   /** A look that found the page: the first-look error, if any, goes with it. */
   const landed = useCallback(
     (next: PulsePage) => {
+      // A page that arrives on a new day is grouped for that day at once.
+      recheckPulseClock();
       setPage(next);
       if (failedLoad.current) {
         failedLoad.current = false;
@@ -411,6 +521,9 @@ export function Pulse({
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
     return startPoll(() => {
+      // The date or the time zone may have changed since the last look; this
+      // regroups the posts already loaded even when the look below fails.
+      recheckPulseClock();
       if (acting.current) return;
       const seq = loadSeq.current;
       getPulse().then(
@@ -422,22 +535,39 @@ export function Pulse({
     }, { intervalMs: REFRESH_MS });
   }, [landed]);
 
-  const total = page?.feed.length ?? 0;
-  const today = page?.today ?? 0;
+  // The backend ranks the feed; which calendar day a post is shown under
+  // comes from its own timestamp in the viewer's time zone. Everything below
+  // (paging, selection, j/k, deep links, dwell) reads this one order.
+  const clock = usePulseClock();
+  const feed = page?.feed ?? NO_POSTS;
+  const days = useMemo(() => groupPulseByLocalDay(feed, clock.nowMs), [feed, clock]);
+  const markers = useMemo(() => pulseDayMarkers(days.groups), [days]);
+  const total = days.ordered.length;
+  // A regroup can move the selected card past the page count (at midnight a
+  // day turns newest-first). The page grows to keep it, so focus and the
+  // keyboard's place stay on that card.
+  const selectedAt = selected ? days.ordered.findIndex((p) => p.id === selected.id) : -1;
   // Without IntersectionObserver nothing can tell when the end is in view, so every post shows.
-  const shown = typeof IntersectionObserver === "undefined" ? total : paged;
+  const shown = typeof IntersectionObserver === "undefined" ? total : Math.max(paged, selectedAt + 1);
   const more = tab === "feed" && shown < total;
   useEffect(() => {
     const el = end.current;
     if (!more || !el) return;
     const seen = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) setPaged((n) => n + PAGE_SIZE);
+      // From what is shown, which a kept selection can put ahead of `paged`.
+      if (entries.some((e) => e.isIntersecting)) setPaged(shown + PAGE_SIZE);
     });
     seen.observe(el);
     return () => seen.disconnect();
   }, [more, shown]);
 
-  const visibleFeed = page?.feed.slice(0, shown) ?? [];
+  const visibleFeed = days.ordered.slice(0, shown);
+  const virtualizeFeed = shouldVirtualize(visibleFeed.length);
+  const pulseFlatRows = useMemo(
+    () => buildPulseFeedRows(visibleFeed, markers, total, more),
+    [visibleFeed, markers, total, more],
+  );
+  const feedDwellRoot = virtualizeFeed ? feedListAnchor : feedList;
   const activeIndex = (() => {
     if (!selected || visibleFeed.length === 0) return -1;
     const exact = visibleFeed.findIndex((p) => p.id === selected.id);
@@ -448,27 +578,29 @@ export function Pulse({
   const tabStopIndex = activeIndex >= 0 ? activeIndex : 0;
 
   const dwellIds = visibleFeed.map((p) => p.id).join(",");
-  useFeedDwell(feedList, dwellIds, tab === "feed" && page !== null);
+  useFeedDwell(feedDwellRoot, dwellIds, tab === "feed" && page !== null, virtualizeFeed);
 
-  function focusCard(id: string) {
-    const list = feedList.current;
-    if (!list) return;
-    const el = Array.from(list.children).find(
-      (child): child is HTMLElement => child instanceof HTMLElement && child.dataset.cardId === id,
-    );
+  const focusCard = useEffectEvent((id: string) => {
+    if (virtualizeFeed) {
+      feedVirtualRef.current?.scrollToItemKey(id);
+    }
+    const root = virtualizeFeed ? feedListAnchor.current : feedList.current;
+    if (!root) return;
+    const safeId = typeof CSS !== "undefined" && "escape" in CSS ? CSS.escape(id) : id;
+    const el = root.querySelector<HTMLElement>(`[data-card-id="${safeId}"]`);
     if (!el) return;
     el.focus({ preventScroll: true });
-    if (typeof el.scrollIntoView === "function") {
+    if (!virtualizeFeed && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
     }
-  }
+  });
 
   const handledFocus = useRef<{ id: string; n: number } | null>(null);
   const refreshedFocus = useRef<{ id: string; n: number } | null>(null);
 
   useEffect(() => {
     if (!focus || !page || handledFocus.current === focus) return;
-    const index = page.feed.findIndex((post) => post.id === focus.id);
+    const index = days.ordered.findIndex((post) => post.id === focus.id);
     const idea = page.ideas.some((group) => group.ideas.some((item) => item.id === focus.id));
     const wanted: Tab | null = index >= 0 ? "feed" : idea ? "ideas" : null;
     const timer = window.setTimeout(() => {
@@ -513,7 +645,7 @@ export function Pulse({
     }, 0);
     return () => window.clearTimeout(timer);
     // focusCard reads the current DOM; the listed values determine when the target renders.
-  }, [focus, page, tab, shown, landed]);
+  }, [focus, page, days, tab, shown, landed]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({
@@ -533,6 +665,52 @@ export function Pulse({
       onOpenModel(post.model);
       void pulseAct(post.id, "opened").catch(() => {});
     }
+  }
+
+  function renderFeedPost(post: PulsePost, i: number) {
+    return (
+      <FeedCard
+        post={post}
+        busy={busy}
+        tabIndex={i === tabStopIndex ? 0 : -1}
+        selected={i === activeIndex}
+        open={openById[post.id] ?? Boolean(post.review)}
+        onToggleOpen={() => togglePostOpen(post)}
+        onSelect={() => setSelected({ id: post.id, index: i })}
+        onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
+        onDiscuss={() => void discuss(post.id)}
+        onDismiss={() => void act(post.id, "dismiss")}
+        onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
+        onOpenFailed={fail}
+        onOpenModel={
+          onOpenModel &&
+          (() => {
+            onOpenModel(post.model);
+            void pulseAct(post.id, "opened").catch(() => {});
+          })
+        }
+        onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
+        onLess={() => {
+          void act(post.id, "less", LESS_NOTE).then((okAct) => {
+            if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+          });
+        }}
+        onMute={() => {
+          void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+            if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+          });
+        }}
+        onWhy={() => pulseWhy(post.id)}
+        onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
+        onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
+        onMoreLike={() => void act(post.id, "moreLike", MORE_LIKE_POST_NOTE)}
+        onChip={(c) => void chip(post.id, c)}
+        onReview={() => void review(post.id)}
+        onIssue={() => copyIssue(post.id)}
+        onUndo={() => void apply(() => pulseDoneUndo(post.id))}
+        onStop={() => void apply(() => pulseDoneStop())}
+      />
+    );
   }
 
   async function act(id: string, what: PulseAct, done?: string) {
@@ -726,7 +904,7 @@ export function Pulse({
 
   const onFeedKey = useEffectEvent((event: KeyboardEvent) => {
     if (tab !== "feed") return;
-    const list = feedList.current;
+    const list = virtualizeFeed ? feedListAnchor.current : feedList.current;
     if (!list || list.closest("[hidden]")) return;
     if (event.defaultPrevented) return;
     if (event.isComposing || event.keyCode === 229) return;
@@ -765,9 +943,10 @@ export function Pulse({
       const nextPost = visibleFeed[nextIndex];
       if (!nextPost) return;
       if (nextIndex >= visibleFeed.length - 1 && more) {
-        setPaged((n) => n + PAGE_SIZE);
+        setPaged(shown + PAGE_SIZE);
       }
       setSelected({ id: nextPost.id, index: nextIndex });
+      if (virtualizeFeed) feedVirtualRef.current?.scrollToItemKey(nextPost.id);
       focusCard(nextPost.id);
       return;
     }
@@ -941,71 +1120,84 @@ export function Pulse({
         )
       )}
       {tab === "feed" && (
-        <ul
-          className="rows feed"
-          aria-label="Pulse feed"
-          aria-busy={page === null && !loadFailed}
-          ref={feedList}
-        >
-          {page === null && !note && !loadFailed && <SkeletonRows />}
-          {visibleFeed.map((post, i) => (
-            <Fragment key={post.id}>
-              <FeedCard
-                post={post}
-                busy={busy}
-                tabIndex={i === tabStopIndex ? 0 : -1}
-                selected={i === activeIndex}
-                open={openById[post.id] ?? Boolean(post.review)}
-                onToggleOpen={() => togglePostOpen(post)}
-                onSelect={() => setSelected({ id: post.id, index: i })}
-                onLove={() => void act(post.id, post.loved ? "unlove" : "love")}
-                onDiscuss={() => void discuss(post.id)}
-                onDismiss={() => void act(post.id, "dismiss")}
-                // Opening the source counts as engagement for card taste; quietly.
-                onOpen={() => void pulseAct(post.id, "opened").catch(() => {})}
-                onOpenFailed={fail}
-                onOpenModel={
-                  onOpenModel &&
-                  (() => {
-                    onOpenModel(post.model);
-                    void pulseAct(post.id, "opened").catch(() => {});
-                  })
-                }
-                onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
-                onLess={() => {
-                  void act(post.id, "less", LESS_NOTE).then((okAct) => {
-                    if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
-                  });
-                }}
-                onMute={() => {
-                  void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
-                    if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
-                  });
-                }}
-                onWhy={() => pulseWhy(post.id)}
-                onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
-                onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
-                onMoreLike={() => void act(post.id, "moreLike", MORE_LIKE_POST_NOTE)}
-                onChip={(c) => void chip(post.id, c)}
-                onReview={() => void review(post.id)}
-                onIssue={() => copyIssue(post.id)}
-                onUndo={() => void apply(() => pulseDoneUndo(post.id))}
-                onStop={() => void apply(() => pulseDoneStop())}
-              />
-              {i === today - 1 && i < total - 1 && (
-                <li className="day-end" role="separator">
-                  {DAY_END}
+        <>
+          {virtualizeFeed ? (
+            <>
+              <div
+                ref={feedListAnchor}
+                className="pulse-feed-virtual"
+                role="list"
+                aria-label="Pulse feed"
+                aria-busy={page === null && !loadFailed}
+              >
+                {page === null && !note && !loadFailed && <SkeletonRows />}
+                {page !== null && (
+                  <VirtualList
+                    ref={feedVirtualRef}
+                    rows={pulseFlatRows}
+                    getScrollElement={() => feedScrollParent}
+                    scrollMargin={feedScrollMargin}
+                    stickyHeader={false}
+                    estimateSize={(_index, row) =>
+                      row?.type === "item" && row.item.kind === "marker" ? 48 : 220
+                    }
+                    renderRow={(row) => {
+                      if (row.type !== "item") return null;
+                      if (row.item.kind === "marker") {
+                        return <DayMarker marker={row.item.marker} />;
+                      }
+                      return renderFeedPost(row.item.post, row.item.feedIndex);
+                    }}
+                    className="rows feed"
+                    role="presentation"
+                  />
+                )}
+              </div>
+              {more && (
+                <ul className="rows feed" aria-hidden="true">
+                  <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
+                    <span className="skeleton-line wide" />
+                    <span className="skeleton-line short" />
+                  </li>
+                </ul>
+              )}
+            </>
+          ) : (
+            <ul
+              className="rows feed"
+              aria-label="Pulse feed"
+              aria-busy={page === null && !loadFailed}
+              ref={feedList}
+            >
+              {page === null && !note && !loadFailed && <SkeletonRows />}
+              {visibleFeed.map((post, i) => (
+                <Fragment key={post.id}>
+                  {markers.map(
+                    (marker) =>
+                      marker.at === i && (
+                        <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />
+                      ),
+                  )}
+                  {renderFeedPost(post, i)}
+                </Fragment>
+              ))}
+              {!more &&
+                total > 0 &&
+                markers.map(
+                  (marker) =>
+                    marker.at === total && (
+                      <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />
+                    ),
+                )}
+              {more && (
+                <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
+                  <span className="skeleton-line wide" />
+                  <span className="skeleton-line short" />
                 </li>
               )}
-            </Fragment>
-          ))}
-          {more && (
-            <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
-              <span className="skeleton-line wide" />
-              <span className="skeleton-line short" />
-            </li>
+            </ul>
           )}
-        </ul>
+        </>
       )}
       {page && tab === "feed" && total === 0 && (
         <div className="feed-empty">

@@ -74,6 +74,7 @@ const BEHAVIOR = {
     autocomplete: false,
     composerGlow: false,
     suggestions: true,
+    sendReplyChips: false,
     quietStart: "",
     quietEnd: "",
     dailyTokenBudget: 0,
@@ -973,6 +974,12 @@ export function initScript(theme = "ops-dark") {
           // Settings → Account (#2324). Default off; null here blew ui-shots
           // with "Cannot read properties of null (reading 'on')".
           return { on: false };
+        case "get_notification_status":
+          return { dnd: false, quiet: false, gaming: false };
+        case "get_channel_pairing_requests":
+          return [];
+        case "mark_channel_pairing_notified":
+          return null;
         case "get_settings":
           return { ...fix.settings, theme: fix.theme };
         case "get_profile":
@@ -1085,6 +1092,18 @@ export function initScript(theme = "ops-dark") {
             };
           }
           return { summary: "Signed in as octo (Robin Lee) · 3 public repos", repos: [] };
+        case "get_github_readiness":
+        case "ensure_github_readiness":
+          return {
+            state: "ready",
+            summary: "GitHub connected · Git identity & push ready",
+            git: { state: "ready", message: "Git is installed." },
+            gh: { state: "ready", message: "GitHub CLI is signed in." },
+            identity: { state: "ready", message: "Git identity is set." },
+            push: { state: "ready", message: "HTTPS push credentials are ready." },
+            details: [],
+            checking: false,
+          };
         case "get_hooks":
           return fix.hooks;
         case "set_hooks_trust": {
@@ -1466,6 +1485,13 @@ export function initScript(theme = "ops-dark") {
           return { ...fix.tab, id: (args && args.id) || fix.tab.id };
         case "chat_tab_pin":
           return false;
+        case "chat_tab_set_sync":
+          return {
+            ...fix.tab,
+            id: (args && args.id) || fix.tab.id,
+            syncDisabled: !!(args && args.syncDisabled),
+            syncLocked: false,
+          };
         case "episode_state":
           return null;
         case "episode_armed":

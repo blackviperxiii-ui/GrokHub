@@ -226,25 +226,53 @@ fn sync_inner(
     dirty: &HashSet<String>,
 ) -> Result<(Connection, SyncStats), String> {
     let db = super::db_path(workspace, config_dir);
-    let conn = schema::open(&db)?;
+    let mut conn = schema::open(&db)?;
+    if schema::needs_migration(&conn) {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        match schema::migrate_if_needed(&tx) {
+            Ok(()) => {
+                let stats = sync_tx(&tx, workspace, focus, limit, dirty)?;
+                tx.commit().map_err(|e| e.to_string())?;
+                return Ok((conn, stats));
+            }
+            Err(_) => {
+                drop(tx);
+                drop(conn);
+                schema::wipe(&db);
+                conn = schema::open(&db)?;
+            }
+        }
+    }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    set_meta(&tx, "root", workspace.to_string_lossy().as_ref())?;
+    let stats = sync_tx(&tx, workspace, focus, limit, dirty)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((conn, stats))
+}
 
-    let stored = load_stored(&tx)?;
+fn sync_tx(
+    tx: &Connection,
+    workspace: &Path,
+    focus: &[String],
+    limit: usize,
+    dirty: &HashSet<String>,
+) -> Result<SyncStats, String> {
+    set_meta(tx, "root", workspace.to_string_lossy().as_ref())?;
+
+    let stored = load_stored(tx)?;
     let now = now_ms();
-    let last_hash = meta(&tx, "last_full_hash_ms")?.and_then(|v| v.parse::<i64>().ok());
+    let last_hash = meta(tx, "last_full_hash_ms")?.and_then(|v| v.parse::<i64>().ok());
     let expired = match last_hash {
         Some(last) => now < last || now - last >= HASH_TTL_MS,
         None => true,
     };
-    let resolver_current = meta(&tx, "resolver_version")?.as_deref() == Some(RESOLVER_VERSION);
-    let previous_total = meta(&tx, "capped_total")?
+    let resolver_current = meta(tx, "resolver_version")?.as_deref() == Some(RESOLVER_VERSION);
+    let previous_total = meta(tx, "capped_total")?
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     let previous_capped = previous_total > 0;
     let focus_key = serde_json::to_string(focus).map_err(|e| e.to_string())?;
     let focus_changed =
-        previous_capped && meta(&tx, "sample_focus")?.as_deref() != Some(focus_key.as_str());
+        previous_capped && meta(tx, "sample_focus")?.as_deref() != Some(focus_key.as_str());
 
     let mut dirty_only = None;
     if !dirty.is_empty() && !expired && resolver_current && !focus_changed {
@@ -323,13 +351,13 @@ fn sync_inner(
             continue;
         };
         if let Some(row) = stored.get(rel) {
-            delete_file(&tx, row.id, &mut changes)?;
+            delete_file(tx, row.id, &mut changes)?;
             stats.changed += 1;
         } else {
             changes.added_or_removed.push(rel.clone());
             stats.indexed += 1;
         }
-        let file_id = insert_file(&tx, rel, lang.as_str(), mtime, size, &hash, &parsed)?;
+        let file_id = insert_file(tx, rel, lang.as_str(), mtime, size, &hash, &parsed)?;
         changes.files.insert(file_id);
         changes
             .names
@@ -338,35 +366,34 @@ fn sync_inner(
 
     for rel in &removed {
         if let Some(row) = stored.get(rel) {
-            delete_file(&tx, row.id, &mut changes)?;
+            delete_file(tx, row.id, &mut changes)?;
             changes.added_or_removed.push(rel.clone());
             stats.removed += 1;
         }
     }
 
     if !resolver_current || (stored.is_empty() && stats.indexed > 0) {
-        resolve::resolve_all(&tx)?;
-        set_meta(&tx, "resolver_version", RESOLVER_VERSION)?;
+        resolve::resolve_all(tx)?;
+        set_meta(tx, "resolver_version", RESOLVER_VERSION)?;
     } else if stats.indexed + stats.changed + stats.removed > 0 {
-        resolve::resolve_changed(&tx, &changes)?;
+        resolve::resolve_changed(tx, &changes)?;
     }
 
-    stats.files = count_files(&tx)?;
+    stats.files = count_files(tx)?;
     if !partial {
         // Only a sync that actually rehashed every file restarts the TTL.
         if expired {
-            set_meta(&tx, "last_full_hash_ms", &now.to_string())?;
+            set_meta(tx, "last_full_hash_ms", &now.to_string())?;
         }
         set_meta(
-            &tx,
+            tx,
             "capped_total",
             &if capped { total_files } else { 0 }.to_string(),
         )?;
-        set_meta(&tx, "sample_focus", &focus_key)?;
+        set_meta(tx, "sample_focus", &focus_key)?;
     }
-    set_meta(&tx, "last_sync_ms", &now.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok((conn, stats))
+    set_meta(tx, "last_sync_ms", &now.to_string())?;
+    Ok(stats)
 }
 
 fn delete_file(conn: &Connection, id: i64, changes: &mut resolve::Changes) -> Result<(), String> {
@@ -471,11 +498,12 @@ fn insert_file(
     )
     .map_err(|e| e.to_string())?;
     let file_id = conn.last_insert_rowid();
+    let path_toks = schema::path_tokens(rel);
     let mut ids = Vec::with_capacity(parsed.symbols.len());
     for sym in &parsed.symbols {
         conn.execute(
-            "INSERT INTO symbols(file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            "INSERT INTO symbols(file_id, name, qualified, kind, signature, start_line, end_line, parent_id, exported, path_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
             params![
                 file_id,
                 sym.name,
@@ -484,7 +512,8 @@ fn insert_file(
                 sym.signature,
                 sym.start_line as i64,
                 sym.end_line as i64,
-                i64::from(sym.exported)
+                i64::from(sym.exported),
+                path_toks
             ],
         )
         .map_err(|e| e.to_string())?;

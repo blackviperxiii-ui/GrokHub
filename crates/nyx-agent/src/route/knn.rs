@@ -51,6 +51,16 @@ pub const AGREE: f64 = 0.7;
 pub const LANE_TRUST: f64 = 0.35;
 /// Chats with a turn waiting on its outcome.
 const PENDING_CAP: usize = 256;
+/// Pending turns file beside `ask_bank.json`.
+pub const PENDING_FILE: &str = "ask_pending.json";
+pub const PENDING_SCHEMA: u32 = 1;
+/// 30-day half-life for neighbour vote weights.
+const AGE_HALF_LIFE_MS: u64 = 30 * 86_400_000;
+/// Drop bank entries whose age weight falls below this.
+const AGE_WEIGHT_FLOOR: f64 = 0.01;
+/// Timestamps below this are treated as unusable / pre-migration counters
+/// (shipped seeds use 0; older fixtures used small ordinals). 2015-01-01 UTC.
+const PLAUSIBLE_AT_MS: u64 = 1_420_070_400_000;
 
 /// One labeled turn: where it went and how it ended. Never its words.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +120,23 @@ fn rung(e: &str) -> usize {
     EFFORT_LADDER.iter().position(|r| *r == e).unwrap_or(0)
 }
 
+/// Stamp unusable timestamps to `now_ms` (legacy seeds and ordinal fixtures).
+pub fn usable_at(at: u64, now_ms: u64) -> u64 {
+    if at < PLAUSIBLE_AT_MS {
+        now_ms
+    } else {
+        at
+    }
+}
+
+/// Age weight `2^(-age / 30 days)`. Legacy / unusable `at` uses `now_ms` once
+/// (migration time) so they start fading from first load after this change.
+pub fn age_weight(at: u64, now_ms: u64) -> f64 {
+    let at = usable_at(at, now_ms);
+    let age = now_ms.saturating_sub(at);
+    nyx_core::learn::sequence::decay_weight(1.0, age, AGE_HALF_LIFE_MS)
+}
+
 /// The `k` closest entries at or above [`SIM_FLOOR`], closest first.
 /// Stakes-lane entries vote only on a stakes turn: their effort came from
 /// words this turn doesn't have.
@@ -118,11 +145,33 @@ pub fn neighbours<'a>(
     bank: impl IntoIterator<Item = &'a Entry>,
     stakes: bool,
 ) -> Vec<(f32, &'a Entry)> {
+    neighbours_at(v, bank, stakes, 0)
+}
+
+/// [`neighbours`] with age-weighted vote mass at `now_ms` (0 = ignore age).
+/// Similarity still gates membership at [`SIM_FLOOR`]; the returned score is
+/// `sim * age_weight` so older neighbours vote less.
+pub fn neighbours_at<'a>(
+    v: &[f32],
+    bank: impl IntoIterator<Item = &'a Entry>,
+    stakes: bool,
+    now_ms: u64,
+) -> Vec<(f32, &'a Entry)> {
     let mut near: Vec<(f32, &Entry)> = bank
         .into_iter()
         .filter(|e| stakes || e.lane != STAKES_LANE)
-        .map(|e| (cosine(v, &e.v), e))
-        .filter(|(s, _)| *s >= SIM_FLOOR)
+        .filter(|e| now_ms == 0 || age_weight(e.at, now_ms) >= AGE_WEIGHT_FLOOR)
+        .map(|e| {
+            let sim = cosine(v, &e.v);
+            let w = if now_ms == 0 {
+                1.0
+            } else {
+                age_weight(e.at, now_ms)
+            };
+            (sim, (sim as f64 * w) as f32, e)
+        })
+        .filter(|(sim, _, _)| *sim >= SIM_FLOOR)
+        .map(|(_, score, e)| (score, e))
         .collect();
     near.sort_by(|a, b| b.0.total_cmp(&a.0));
     near.truncate(K);
@@ -137,15 +186,26 @@ fn top<T: Ord + Copy>(w: &BTreeMap<T, f64>, total: f64) -> Option<(T, f64)> {
 }
 
 /// The rule read blended with its neighbours in `bank` (`v` is the turn's
-/// embedding). Pure.
+/// embedding). Pure. Pass `now_ms` via [`blend_at`] so neighbour votes decay.
 pub fn blend<'a>(
+    read: AskRead,
+    v: &[f32],
+    bank: impl IntoIterator<Item = &'a Entry>,
+    cx: &AskContext<'_>,
+) -> AskRead {
+    blend_at(read, v, bank, cx, 0)
+}
+
+/// [`blend`] with an explicit clock for age-weighted neighbour votes.
+pub fn blend_at<'a>(
     mut read: AskRead,
     v: &[f32],
     bank: impl IntoIterator<Item = &'a Entry>,
-    cx: &AskContext,
+    cx: &AskContext<'_>,
+    now_ms: u64,
 ) -> AskRead {
     let stakes = read.stakes != Stakes::None;
-    let near = neighbours(v, bank, stakes);
+    let near = neighbours_at(v, bank, stakes, now_ms);
     if near.len() < MIN_CLOSE {
         read.rules.push(Verdict::Thin.id().into());
         return read;
@@ -353,24 +413,46 @@ impl DiskEntry {
 }
 
 /// The learned turns, oldest first. A file for another model width loads empty.
+/// Entries whose age weight is below the floor are pruned; legacy `at == 0`
+/// rows receive the load time once so they start fading.
 pub fn load_bank(config_dir: &Path, dim: usize) -> VecDeque<Entry> {
     let file: BankFile = read_json(&bank_path(config_dir)).unwrap_or_default();
     if file.dim != dim {
         return VecDeque::new();
     }
-    let mut out: VecDeque<Entry> = file.entries.iter().filter_map(|e| e.entry(dim)).collect();
+    let now_ms = nyx_core::now_ms();
+    let mut out: VecDeque<Entry> = file
+        .entries
+        .iter()
+        .filter_map(|e| e.entry(dim))
+        .map(|mut e| {
+            e.at = usable_at(e.at, now_ms);
+            e
+        })
+        .filter(|e| age_weight(e.at, now_ms) >= AGE_WEIGHT_FLOOR)
+        .collect();
     while out.len() > BANK_CAP {
         out.pop_front();
     }
     out
 }
 
-/// Write the learned turns (tmp file, then rename).
+/// Write the learned turns (tmp file, then rename). Prunes faded entries.
 pub fn save_bank(config_dir: &Path, dim: usize, entries: &VecDeque<Entry>) -> Result<(), String> {
+    let now_ms = nyx_core::now_ms();
+    let kept: Vec<DiskEntry> = entries
+        .iter()
+        .filter(|e| age_weight(e.at, now_ms) >= AGE_WEIGHT_FLOOR)
+        .map(|e| {
+            let mut d = DiskEntry::of(e);
+            d.at = usable_at(d.at, now_ms);
+            d
+        })
+        .collect();
     let file = BankFile {
         schema: BANK_SCHEMA,
         dim,
-        entries: entries.iter().map(DiskEntry::of).collect(),
+        entries: kept,
     };
     write_json(&bank_path(config_dir), &file)
 }
@@ -417,6 +499,179 @@ struct Pending {
     /// C10: a step of the turn hit trouble (a tool error, a failed check, a
     /// loop, a reject, an answer cut off by its budget).
     trouble: bool,
+    /// When this pending entry was created (for eviction / persistence).
+    at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingDisk {
+    schema: u32,
+    entries: Vec<PendingDiskEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingDiskEntry {
+    key: String,
+    turn: u64,
+    v: String,
+    kind: String,
+    lane: String,
+    stakes: String,
+    d: f64,
+    effort: usize,
+    confidence: f64,
+    start: Option<usize>,
+    peak: usize,
+    last: usize,
+    ok: bool,
+    cancelled: bool,
+    trouble: bool,
+    at: u64,
+}
+
+fn pending_path(config_dir: &Path) -> PathBuf {
+    models_dir(config_dir).join(PENDING_FILE)
+}
+
+fn encode_v(v: &[f32]) -> String {
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn decode_v(s: &str, dim_hint: usize) -> Option<Vec<f32>> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    if dim_hint > 0 && out.len() != dim_hint {
+        return None;
+    }
+    Some(out)
+}
+
+fn persist_pending(config_dir: &Path, map: &BTreeMap<String, Pending>) {
+    let entries: Vec<PendingDiskEntry> = map
+        .iter()
+        .map(|(key, p)| PendingDiskEntry {
+            key: key.clone(),
+            turn: p.turn,
+            v: encode_v(&p.v),
+            kind: p.read.kind.id().into(),
+            lane: p.read.lane().into(),
+            stakes: p.read.stakes.id().unwrap_or("none").into(),
+            d: p.read.d,
+            effort: p.read.effort,
+            confidence: p.read.confidence,
+            start: p.start,
+            peak: p.peak,
+            last: p.last,
+            ok: p.ok,
+            cancelled: p.cancelled,
+            trouble: p.trouble,
+            at: p.at,
+        })
+        .collect();
+    let file = PendingDisk {
+        schema: PENDING_SCHEMA,
+        entries,
+    };
+    let _ = write_json(&pending_path(config_dir), &file);
+}
+
+/// Restore pending turns after restart (idempotent settle still applies).
+pub fn restore_pending(config_dir: &Path) {
+    let file: PendingDisk = read_json(&pending_path(config_dir)).unwrap_or(PendingDisk {
+        schema: PENDING_SCHEMA,
+        entries: Vec::new(),
+    });
+    if file.schema != PENDING_SCHEMA {
+        return;
+    }
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.clear();
+    for e in file.entries {
+        let Some(v) = decode_v(&e.v, 0) else {
+            continue;
+        };
+        let Some(kind) = AskKind::parse(&e.kind) else {
+            continue;
+        };
+        let stakes = match e.stakes.as_str() {
+            "destructive" => Stakes::Destructive,
+            "security" => Stakes::Security,
+            _ => Stakes::None,
+        };
+        pending.insert(
+            e.key,
+            Pending {
+                turn: e.turn,
+                v,
+                read: AskRead {
+                    kind,
+                    stakes,
+                    d: e.d,
+                    effort: e.effort,
+                    confidence: e.confidence,
+                    rules: vec![format!("ask:{}", kind.id())],
+                    structural: false,
+                    keyword_only: false,
+                },
+                start: e.start,
+                peak: e.peak,
+                last: e.last,
+                ok: e.ok,
+                cancelled: e.cancelled,
+                trouble: e.trouble,
+                at: e.at,
+            },
+        );
+    }
+}
+
+fn evict_oldest_pending(
+    map: &mut BTreeMap<String, Pending>,
+    new_key: &str,
+    config_dir: &Path,
+    now_ms: u64,
+) {
+    if map.len() < PENDING_CAP || map.contains_key(new_key) {
+        return;
+    }
+    let Some(oldest_key) = map.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone()) else {
+        return;
+    };
+    if let Some(old) = map.remove(&oldest_key) {
+        // Settle if an observed outcome exists; otherwise mark censored.
+        let entry = settled(&old, false, now_ms);
+        if nyx_core::learn::events::started() {
+            let ep_hash = nyx_core::learn::events::hash_subject("ep", &oldest_key);
+            let did = format!("knn:{ep_hash}:{}", old.turn);
+            let (outcome, outcome_kind, settled_at_ms) = match &entry {
+                Some(e) => (
+                    Some(if e.ok { 1.0 } else { 0.0 }),
+                    nyx_core::learn::events::OutcomeKind::Implicit,
+                    Some(now_ms),
+                ),
+                None => (None, nyx_core::learn::events::OutcomeKind::Censored, None),
+            };
+            nyx_core::learn::events::settle_decision(nyx_core::learn::events::DecisionSettlement {
+                decision_id: did,
+                settled_at_ms,
+                outcome,
+                outcome_kind,
+                component: nyx_core::learn::events::AttributionComponent::Knn,
+                supersedes: false,
+                recording_gen: nyx_core::learn::hub::recording_generation().unwrap_or(0),
+            });
+        }
+        if let Some(entry) = entry {
+            record(config_dir, entry);
+        }
+    }
 }
 
 static PENDING: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
@@ -450,7 +705,7 @@ pub fn blend_turn(
     key: &str,
     text: &str,
     turn: u64,
-    cx: &AskContext,
+    cx: &AskContext<'_>,
     read: AskRead,
     now_ms: u64,
 ) -> AskRead {
@@ -468,8 +723,34 @@ pub fn blend_turn(
             }
         };
         let redo = nyx_core::outcome::is_correction(text) || ask::asks_redo(text);
-        if let Some(entry) = prev.and_then(|p| settled(&p, redo, now_ms)) {
-            record(config_dir, entry);
+        if let Some(prev_p) = prev {
+            let entry = settled(&prev_p, redo, now_ms);
+            if nyx_core::learn::events::started() {
+                let ep_hash = nyx_core::learn::events::hash_subject("ep", key);
+                let did = format!("knn:{ep_hash}:{}", prev_p.turn);
+                let (outcome, outcome_kind, settled_at_ms) = match &entry {
+                    Some(e) => (
+                        Some(if e.ok { 1.0 } else { 0.0 }),
+                        nyx_core::learn::events::OutcomeKind::Implicit,
+                        Some(now_ms),
+                    ),
+                    None => (None, nyx_core::learn::events::OutcomeKind::Censored, None),
+                };
+                nyx_core::learn::events::settle_decision(
+                    nyx_core::learn::events::DecisionSettlement {
+                        decision_id: did,
+                        settled_at_ms,
+                        outcome,
+                        outcome_kind,
+                        component: nyx_core::learn::events::AttributionComponent::Knn,
+                        supersedes: false,
+                        recording_gen: nyx_core::learn::hub::recording_generation().unwrap_or(0),
+                    },
+                );
+            }
+            if let Some(entry) = entry {
+                record(config_dir, entry);
+            }
         }
     }
     // 18+ and banned turns never touch the bank.
@@ -481,13 +762,58 @@ pub fn blend_turn(
     };
     let seed = seed_for(&model);
     let read = with_grown(config_dir, v.len(), |grown| {
-        blend(read, &v, seed.iter().chain(grown.iter()), cx)
+        blend_at(read, &v, seed.iter().chain(grown.iter()), cx, now_ms)
     });
     if !key.is_empty() {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.len() >= PENDING_CAP {
-            pending.clear();
+        if nyx_core::learn::events::started() {
+            let ep_hash = nyx_core::learn::events::hash_subject("ep", key);
+            let did = format!("knn:{ep_hash}:{turn}");
+            let ctx_hash = nyx_core::learn::hub::context().context_hash();
+            let rec_gen = nyx_core::learn::hub::recording_generation().unwrap_or(0);
+            let stakes = read.stakes != Stakes::None;
+            let action = read.lane().to_string();
+            let rec = nyx_core::learn::events::DecisionRecord::new(
+                did.clone(),
+                now_ms,
+                "route_knn",
+                BANK_SCHEMA,
+                action.clone(),
+                vec![action.clone()],
+                None,
+                false,
+                ctx_hash,
+                nyx_core::learn::events::CONTEXT_SCHEMA_VERSION,
+                format!(r#"{{"stakes":{stakes}}}"#),
+                vec![nyx_core::learn::events::ShadowPick {
+                    learner: "route_knn".into(),
+                    action,
+                    p: 0.0,
+                }],
+                nyx_core::learn::events::EligibilityFlags {
+                    guard: stakes,
+                    holdout: false,
+                    privacy_stage: 0,
+                },
+                rec_gen,
+                true,
+                None,
+            );
+            nyx_core::learn::events::record_decision(rec);
+            nyx_core::learn::events::put_pending_decision(
+                nyx_core::learn::events::PendingDecision {
+                    decision_id: did,
+                    learner: "route_knn".into(),
+                    scope_key: ep_hash,
+                    created_at_ms: now_ms,
+                    expires_at_ms: None,
+                    shown_or_delivered: true,
+                    recording_gen: rec_gen,
+                    payload_json: format!(r#"{{"turn":{turn}}}"#),
+                },
+            );
         }
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        evict_oldest_pending(&mut pending, key, config_dir, now_ms);
         pending.insert(
             key.to_string(),
             Pending {
@@ -500,8 +826,10 @@ pub fn blend_turn(
                 ok: false,
                 cancelled: false,
                 trouble: false,
+                at: now_ms,
             },
         );
+        persist_pending(config_dir, &pending);
     }
     read
 }
@@ -571,4 +899,22 @@ pub fn forget(key: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(key);
+}
+
+/// Clear all kNN learned bank entries, pending turns, and in-memory caches.
+pub fn forget_all(config_dir: &Path) -> Result<(), String> {
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.clear();
+    }
+    if let Ok(mut grown) = GROWN.lock() {
+        *grown = None;
+    }
+    for path in [bank_path(config_dir), pending_path(config_dir)] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }

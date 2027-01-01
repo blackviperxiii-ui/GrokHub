@@ -243,6 +243,7 @@ fn brief_for(text: &str) -> Brief {
         recent: &[],
         background: false,
         anchor: None,
+        code_project: false,
     };
     rules(&input).unwrap_or_else(|| Brief {
         mood: "calm".into(),

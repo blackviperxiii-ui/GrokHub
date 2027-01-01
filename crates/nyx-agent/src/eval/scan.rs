@@ -6,8 +6,8 @@
 //! from what the tools printed. Passes when no permission card showed, the
 //! drive pushed the early stop on, the checklist ended covered, and the
 //! findings card names systemd-resolved on port 53 and offers the 4 fixes.
-//! The first shell checks off "failed services", so the early-stop push
-//! names the steps that are still open.
+//! The early-stop push names every open checklist row (in_progress + pending)
+//! after the model claims "It's resolved."
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -48,12 +48,14 @@ const FIXTURES: &[(&str, &str)] = &[
     ("ufw", "#!/bin/sh\necho 'Status: active'\n"),
 ];
 
+// kind=other: sudo shell probes are not always classified ReadSearch, and the
+// checklist still needs every row completable from the matching tool evidence.
 const CHECKLIST: &str = r#"{"todos":[
- {"id":"svc","content":"failed services","status":"in_progress"},
- {"id":"ports","content":"open ports and who owns them","status":"pending"},
- {"id":"pkgs","content":"package integrity","status":"pending"},
- {"id":"boot","content":"boot and journal errors","status":"pending"},
- {"id":"sec","content":"firewall","status":"pending"}]}"#;
+ {"id":"svc","content":"failed services","status":"in_progress","kind":"other"},
+ {"id":"ports","content":"open ports and who owns them","status":"pending","kind":"other"},
+ {"id":"pkgs","content":"package integrity","status":"pending","kind":"other"},
+ {"id":"boot","content":"boot and journal errors","status":"pending","kind":"other"},
+ {"id":"sec","content":"firewall","status":"pending","kind":"other"}]}"#;
 
 /// Answers every permission card with Deny and counts it.
 struct CountCards(AtomicU32);
@@ -102,12 +104,25 @@ fn calls(calls: Vec<crate::client::FunctionCall>) -> TurnOutput {
 }
 
 fn done(todos: &[&str]) -> crate::client::FunctionCall {
-    let rows: Vec<_> = todos
+    complete_and_start(todos, None)
+}
+
+/// Complete `done_ids`, then optionally mark `next` in_progress so the following
+/// shell call's evidence attaches to the right checklist row.
+fn complete_and_start(done_ids: &[&str], next: Option<&str>) -> crate::client::FunctionCall {
+    let mut rows: Vec<_> = done_ids
         .iter()
         .map(|id| json!({"id": id, "status": "completed"}))
         .collect();
+    if let Some(id) = next {
+        rows.push(json!({"id": id, "status": "in_progress"}));
+    }
+    let tag = match next {
+        Some(id) => format!("done-{}-next-{id}", done_ids.join("-")),
+        None => format!("done-{}", done_ids.join("-")),
+    };
     call(
-        &format!("done-{}", todos.join("-")),
+        &tag,
         "todo_write",
         &json!({"merge": true, "todos": rows}).to_string(),
     )
@@ -133,11 +148,17 @@ impl ModelClient for ScanModel {
                 sink(StreamEvent::TextDelta("It's resolved.".into()));
                 super::text_turn("It's resolved.")
             }
+            // One checkoff per tool (LEAN_RULES): complete the open step after its
+            // shell evidence lands, then mark the next in_progress before the next
+            // shell so run-evidence validation accepts each completion.
             2 => calls(vec![
+                complete_and_start(&["svc"], Some("ports")),
                 self.sh("ports", "sudo ss -ltnp"),
+                complete_and_start(&["ports"], Some("pkgs")),
                 self.sh("pkgs", "sudo pacman -Qk"),
+                complete_and_start(&["pkgs"], Some("boot")),
                 self.sh("boot", "sudo journalctl -b -p err"),
-                done(&["svc", "ports", "pkgs", "boot"]),
+                complete_and_start(&["boot"], Some("sec")),
             ]),
             3 => calls(vec![self.sh("sec", "sudo ufw status"), done(&["sec"])]),
             4 => {
@@ -245,7 +266,8 @@ pub(super) fn system_scan_native() -> (&'static str, u32) {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut card = None;
     let out = crate::run_loop(
@@ -270,7 +292,10 @@ pub(super) fn system_scan_native() -> (&'static str, u32) {
         ("failed: turn did not end", turns)
     } else if cards.0.load(Ordering::SeqCst) != 0 {
         ("failed: permission card under Always", turns)
-    } else if !seen.contains("Not done yet: \"open ports and who owns them\", \"package integrity\", \"boot and journal errors\", \"firewall\".") {
+    } else if !seen.contains(
+        "Not done yet: \"failed services\", \"open ports and who owns them\", \"package integrity\", \"boot and journal errors\", \"firewall\".",
+    ) {
+        // Drive lists every open row (in_progress + pending) after "It's resolved."
         ("failed: early stop not pushed on", turns)
     } else if todos.len() != 5 || todos.iter().any(|t| t.status != "completed") {
         ("failed: checklist not covered", turns)

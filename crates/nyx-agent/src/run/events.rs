@@ -24,10 +24,13 @@ pub(super) fn drop_failed_draft(
     history: &mut [InputItem],
     on_event: &mut dyn FnMut(LoopEvent),
     attempt_text: &str,
+    overlap_prior: &mut Option<String>,
 ) {
     if attempt_text.trim().is_empty() {
         return;
     }
+    // The dropped bubble must not suppress the retry's identical stream.
+    *overlap_prior = None;
     on_event(LoopEvent::DraftDropped);
     for item in history.iter_mut().rev() {
         match item {
@@ -51,8 +54,10 @@ pub(super) fn drop_refused_draft(
     step_start: usize,
     on_event: &mut dyn FnMut(LoopEvent),
     attempt_text: &str,
+    overlap_prior: &mut Option<String>,
 ) {
     if !attempt_text.trim().is_empty() {
+        *overlap_prior = None;
         on_event(LoopEvent::DraftDropped);
     }
     history.truncate(step_start);
@@ -195,9 +200,17 @@ pub(super) fn take_steers(
     let notes = input.steer.drain();
     for note in &notes {
         note_steer(input, note);
-        // The person's word may change what a call finds.
-        repeats.clear();
+        repeats.on_steer(note);
+        crate::session_tools::reopen_steps_for_steer(input.conversation_id, note);
+        crate::compact::set_run_context(
+            input.conversation_id,
+            repeats.latest_steer(),
+            repeats.already_read_summary(),
+        );
         history.push(user_message(note, None));
+        if let Some(summary) = repeats.steer_context_note(input.conversation_id) {
+            history.push(cabin_note(&summary));
+        }
     }
     !notes.is_empty()
 }

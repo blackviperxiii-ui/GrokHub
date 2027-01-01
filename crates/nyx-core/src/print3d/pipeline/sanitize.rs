@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use super::super::engines::EngineId;
 use super::super::layout::main_entry;
 use super::super::painted::{attr, broken, open, read_named};
-use super::super::profiles::{ResolvedProfiles, SettingKind, SETTINGS};
+use super::super::profiles::{engine_keys, ResolvedProfiles, SettingKind, SETTINGS};
 use super::super::slicer::SliceError;
 use super::job::{MAX_INFLATED, PARTS, PRESET_ONLY, PROJECT_SETTINGS};
 use super::settings::{plain, text};
@@ -72,6 +72,13 @@ const RANGE_RULES: &[RangeRule] = &[
         unit: "×",
         orca_bambu_only: false,
     },
+    RangeRule {
+        key: "default_flush_multiplier",
+        min: 0.0,
+        max: 10.0,
+        unit: "×",
+        orca_bambu_only: false,
+    },
 ];
 
 struct EnumRule {
@@ -86,7 +93,11 @@ const ENUM_RULES: &[EnumRule] = &[
         key: "filament_map_mode",
         bad: &["AutoForSaving", "Auto For Saving"],
         fallback: "Auto For Flush",
-        engines: &[EngineId::OrcaSlicer, EngineId::BambuStudio],
+        engines: &[
+            EngineId::OrcaSlicer,
+            EngineId::BambuStudio,
+            EngineId::CrealityPrint,
+        ],
     },
     EnumRule {
         key: "curr_bed_type",
@@ -314,13 +325,38 @@ pub fn sanitize_map(
         }
     }
 
-    if matches!(engine, EngineId::OrcaSlicer | EngineId::BambuStudio) {
+    if matches!(
+        engine,
+        EngineId::OrcaSlicer | EngineId::BambuStudio | EngineId::CrealityPrint
+    ) {
+        // Creality Print 8 renamed the process flush multiplier.
+        if engine == EngineId::CrealityPrint {
+            if let Some(value) = map.remove("flush_multiplier") {
+                if !map.contains_key("default_flush_multiplier") {
+                    map.insert("default_flush_multiplier".into(), value);
+                    let (label, _) = setting_label_and_unit("flush_multiplier");
+                    record_repair(
+                        repairs,
+                        SettingRepair {
+                            key: "flush_multiplier".into(),
+                            label,
+                            old_value: "flush_multiplier".into(),
+                            new_value: "default_flush_multiplier".into(),
+                            reason: "renamed for Creality Print 8".into(),
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
         let unknown: Vec<String> = map
             .keys()
             .filter(|k| {
-                FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
-                    || k.starts_with("creality_")
-                    || k.starts_with("slic3rpe_")
+                engine_keys::unsupported_json(engine, k)
+                    || (engine != EngineId::CrealityPrint
+                        && (FOREIGN_UNKNOWN_KEYS.contains(&k.as_str())
+                            || k.starts_with("creality_")
+                            || k.starts_with("slic3rpe_")))
             })
             .cloned()
             .collect();

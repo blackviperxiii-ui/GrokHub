@@ -11,7 +11,6 @@ pub const MAX_TOASTS_PER_DAY: u32 = 2;
 pub const QUNS_ACCEPTS_NOTIFICATIONS: i32 = 5;
 const ACTIVE_SECS: u64 = 60;
 const AWAY_SECS: u64 = 15 * 60;
-const KEEP_MS: u64 = 14 * DAY_MS;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,10 +126,16 @@ impl Outreach {
     }
 }
 
+const SEEN_CAP: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
     key: String,
     at: u64,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    due_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +172,20 @@ fn key(topic: &str) -> String {
     hex::encode(&digest[..12])
 }
 
+fn content_fingerprint(c: &Candidate) -> String {
+    let normalized = format!(
+        "{}\0{}\0{}",
+        line(&c.action, 240).to_ascii_lowercase(),
+        line(&c.why, 240).to_ascii_lowercase(),
+        c.ask
+            .as_deref()
+            .map(|a| line(a, 240).to_ascii_lowercase())
+            .unwrap_or_default()
+    );
+    let digest = Sha256::digest(normalized.as_bytes());
+    hex::encode(&digest[..12])
+}
+
 fn provenance(c: &Candidate) -> String {
     let source = match c.source {
         CandidateSource::Pulse => "an update on Pulse",
@@ -188,28 +207,155 @@ fn provenance(c: &Candidate) -> String {
     }
 }
 
-fn opener(c: &Candidate) -> String {
+/// True when `c` is time-sensitive enough for a proactive conversation/toast.
+pub fn is_time_sensitive(c: &Candidate) -> bool {
+    c.due_at.is_some()
+        || matches!(
+            c.source,
+            CandidateSource::Calendar
+                | CandidateSource::AutomationHealth
+                | CandidateSource::SystemState
+        )
+        || crate::text_quality::has_time_bound_hint(&c.action)
+        || crate::text_quality::has_time_bound_hint(&c.topic)
+        || crate::text_quality::has_time_bound_hint(&c.why)
+        || c.ask
+            .as_deref()
+            .is_some_and(crate::text_quality::has_time_bound_hint)
+}
+
+fn lowercase_first_if_regular(s: &str) -> String {
+    let first_word = s.split_whitespace().next().unwrap_or("");
+    let clean_word = first_word.trim_matches(|c: char| !c.is_alphanumeric());
+    if clean_word.is_empty() {
+        return s.to_string();
+    }
+    let is_acronym = clean_word.len() >= 2
+        && clean_word
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let is_mixed_case = clean_word.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    if is_acronym || is_mixed_case {
+        return s.to_string();
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first.is_ascii_uppercase() {
+        let mut out = String::with_capacity(s.len());
+        out.push(first.to_ascii_lowercase());
+        out.push_str(chars.as_str());
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn capitalize_first_ascii(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first.is_ascii_lowercase() {
+        let mut out = String::with_capacity(s.len());
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+/// Format a grammatically natural question for a validated proactive candidate.
+pub fn opener(c: &Candidate) -> String {
     if let Some(ask) = c.ask.as_deref().filter(|s| !s.trim().is_empty()) {
         return line(ask, 300);
     }
-    let action = line(&c.action, 240);
-    let action = action.trim_end_matches(['.', '?']);
-    format!("Should we {action}?")
+    let raw = line(&c.action, 240);
+    let mut trimmed = raw.trim().trim_end_matches(['.', '?', '!']).trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const QUESTION_PREFIXES: &[&str] = &[
+        "should we ",
+        "should i ",
+        "want to ",
+        "want me to ",
+        "do we ",
+        "can we ",
+        "could we ",
+        "would you ",
+        "which ",
+        "what ",
+    ];
+    if QUESTION_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return format!("{}?", capitalize_first_ascii(trimmed));
+    }
+    for waiting in ["waiting on ", "waiting for ", "waiting until "] {
+        if lower.starts_with(waiting) {
+            let rest = trimmed[waiting.len()..].trim();
+            if !rest.is_empty() {
+                return format!("Any update on {}?", lowercase_first_if_regular(rest));
+            }
+        }
+    }
+    if lower.starts_with("whether to ") {
+        let rest = format!("w{}", &trimmed[1..]);
+        return format!("Should we decide {rest}?");
+    }
+    for lead in ["to ", "please "] {
+        if lower.starts_with(lead) {
+            trimmed = trimmed[lead.len()..].trim();
+            break;
+        }
+    }
+    let normalized = lowercase_first_if_regular(trimmed);
+    if crate::text_quality::starts_with_imperative(&normalized.to_ascii_lowercase()) {
+        format!("Should we {normalized}?")
+    } else {
+        format!("Want to pick up {normalized}?")
+    }
 }
 
-fn safe(c: &Candidate) -> bool {
-    c.class == CandidateClass::Soft
-        && !c.topic.trim().is_empty()
-        && !c.action.trim().is_empty()
-        && [
-            Some(c.action.as_str()),
-            Some(c.topic.as_str()),
-            Some(c.why.as_str()),
-            c.ask.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|s| crate::redact::redact_secrets(s) == s)
+/// True when `c` passes safety, Tier A/B privacy, non-third-person,
+/// actionability, and time-sensitivity gates for proactive outreach/toasts.
+pub fn safe(c: &Candidate) -> bool {
+    use crate::text_quality::{self, QualityVerdict, Sensitivity, Surface};
+    if c.class != CandidateClass::Soft
+        || c.topic.trim().is_empty()
+        || c.action.trim().is_empty()
+        || !is_time_sensitive(c)
+    {
+        return false;
+    }
+    let fields_ok = [
+        Some(c.action.as_str()),
+        Some(c.topic.as_str()),
+        Some(c.why.as_str()),
+        c.ask.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|s| {
+        crate::redact::redact_secrets(s) == s
+            && !text_quality::contains_tier_a(s)
+            && text_quality::classify_sensitivity(s) != Sensitivity::PersonalSensitive
+            && !text_quality::is_third_person_user_narration(s)
+    });
+    if !fields_ok {
+        return false;
+    }
+    let primary = c
+        .ask
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&c.action);
+    matches!(
+        text_quality::evaluate(Surface::ProactiveOutreach, primary),
+        QualityVerdict::Accept { .. }
+    )
 }
 
 impl State {
@@ -273,11 +419,20 @@ impl State {
             .into_iter()
             .filter(safe)
             .filter(|c| {
-                let k = key(&c.topic);
-                !self
-                    .seen
-                    .iter()
-                    .any(|s| s.key == k && cx.now_ms.saturating_sub(s.at) < KEEP_MS)
+                let dk = crate::text_quality::dedup_key(&c.topic);
+                let legacy = key(&c.topic);
+                let fp = content_fingerprint(c);
+                match self.seen.iter().find(|s| s.key == dk || s.key == legacy) {
+                    None => true,
+                    Some(seen) => {
+                        let materially_changed =
+                            !seen.fingerprint.is_empty() && seen.fingerprint != fp;
+                        let newly_due = c
+                            .due_at
+                            .is_some_and(|d| d <= cx.now_ms && seen.due_at != Some(d) && seen.at < d);
+                        materially_changed || newly_due
+                    }
+                }
             })
             .map(|c| (unit(c.value) * unit(c.confidence), c))
             .filter(|(value, _)| *value > 0.0 && *value >= required)
@@ -319,7 +474,13 @@ impl State {
                 ),
             )
         } else {
-            (line(&first.topic, 80), opener(first), provenance(first))
+            let clean_title = crate::text_quality::concise_title(&first.topic, 60);
+            let title = if clean_title.is_empty() {
+                line(&first.topic, 60)
+            } else {
+                clean_title
+            };
+            (title, opener(first), provenance(first))
         };
         let notify = self.dial.allows_toasts() && cx.toasts_sent < MAX_TOASTS_PER_DAY;
         let id = format!("shell-proactive-{}-{}", cx.now_ms, key(&first.topic));
@@ -332,13 +493,21 @@ impl State {
             notify,
             delivered: false,
         };
-        self.seen
-            .retain(|s| cx.now_ms.saturating_sub(s.at) < KEEP_MS);
         for c in &chosen {
+            let dk = crate::text_quality::dedup_key(&c.topic);
+            let legacy = key(&c.topic);
+            let fp = content_fingerprint(c);
+            self.seen.retain(|s| s.key != dk && s.key != legacy);
             self.seen.push(Seen {
-                key: key(&c.topic),
+                key: dk,
                 at: cx.now_ms,
+                fingerprint: fp,
+                due_at: c.due_at,
             });
+        }
+        if self.seen.len() > SEEN_CAP {
+            let drop = self.seen.len() - SEEN_CAP;
+            self.seen.drain(0..drop);
         }
         self.sent_today = self.today(cx.day) + 1;
         self.day = cx.day.to_string();
@@ -401,14 +570,16 @@ mod tests {
     }
 
     fn cand(topic: &str, value: f64) -> Candidate {
-        Candidate::soft(
+        let mut c = Candidate::soft(
             CandidateSource::Workboard,
             &format!("finish {topic}"),
             topic,
             value,
             1.0,
             "It is blocked on your board.",
-        )
+        );
+        c.due_at = Some(NOW);
+        c
     }
 
     #[test]
@@ -615,5 +786,105 @@ mod tests {
             sent.message(),
             "Should we finish domain renewal?\n\nWhy I'm reaching out: your workboard. It is blocked on your board."
         );
+    }
+
+    #[test]
+    fn safe_rejects_sensitive_third_person_passive_and_non_time_sensitive() {
+        let mut tier_b = cand("therapy notes", 1.0);
+        tier_b.action = "Review therapy notes tomorrow".into();
+        assert!(!safe(&tier_b));
+
+        let mut tier_a = cand("deploy check", 1.0);
+        tier_a.action = "Email alice@example.com about deploy".into();
+        assert!(!safe(&tier_a));
+
+        let mut third_person = cand("job hunt", 1.0);
+        third_person.action = "Job hunting while employer builds a case to fire them.".into();
+        assert!(!safe(&third_person));
+
+        let mut passive = cand("usage reset", 1.0);
+        passive.action = "Waiting on Grok usage to reset before getting more done.".into();
+        assert!(!safe(&passive));
+
+        let mut not_due = Candidate::soft(
+            CandidateSource::Workboard,
+            "Review PR #3555 camera reconnect fixes",
+            "camera reconnect",
+            0.9,
+            1.0,
+            "Open task.",
+        );
+        not_due.due_at = None;
+        assert!(!safe(&not_due));
+
+        let mut good = cand("camera reconnect", 0.9);
+        good.action = "Review PR #3555 camera reconnect fixes".into();
+        assert!(safe(&good));
+    }
+
+    #[test]
+    fn opener_normalizes_capitalization_and_leading_forms() {
+        let mut review = cand("camera", 0.9);
+        review.action = "Review PR #3555 camera reconnect fixes".into();
+        assert_eq!(
+            opener(&review),
+            "Should we review PR #3555 camera reconnect fixes?"
+        );
+
+        let mut already_q = cand("ship", 0.9);
+        already_q.action = "should we ship beta on Friday?".into();
+        assert_eq!(opener(&already_q), "Should we ship beta on Friday?");
+
+        let mut waiting = cand("vendor quote", 0.9);
+        waiting.action = "Waiting on vendor quote by Friday 3:00 PM".into();
+        assert_eq!(
+            opener(&waiting),
+            "Any update on vendor quote by Friday 3:00 PM?"
+        );
+
+        let mut whether = cand("auto compact", 0.9);
+        whether.action = "Whether to enable auto-compact".into();
+        assert_eq!(
+            opener(&whether),
+            "Should we decide whether to enable auto-compact?"
+        );
+
+        let mut acronym = cand("pr", 0.9);
+        acronym.action = "PR #3555 camera reconnect check".into();
+        assert_eq!(
+            opener(&acronym),
+            "Want to pick up PR #3555 camera reconnect check?"
+        );
+    }
+
+    #[test]
+    fn ignored_unchanged_topic_is_not_repeated_until_changed_or_newly_due() {
+        let mut s = State::default();
+        let first = cand("domain renewal", 0.8);
+        assert!(s.start(vec![first.clone()], &cx(NOW)).is_some());
+
+        // Same topic unchanged is NOT repeated even 30 days later.
+        let mut later = cx(NOW + 30 * DAY_MS);
+        later.day = "2027-02-14";
+        assert_eq!(s.start(vec![first.clone()], &later), None);
+
+        // Materially changed action/why allows ONE repeat.
+        let mut changed = first.clone();
+        changed.action = "Renew domain renewal invoice before Friday".into();
+        changed.why = "Expires tomorrow.".into();
+        assert!(s.start(vec![changed.clone()], &later).is_some());
+        let mut day_after = cx(NOW + 31 * DAY_MS);
+        day_after.day = "2027-02-15";
+        assert_eq!(s.start(vec![changed.clone()], &day_after), None);
+
+        // Newly due timestamp past `seen.at` allows ONE repeat.
+        let mut newly_due = changed;
+        newly_due.due_at = Some(NOW + 32 * DAY_MS);
+        let mut due_cx = cx(NOW + 32 * DAY_MS);
+        due_cx.day = "2027-02-16";
+        assert!(s.start(vec![newly_due.clone()], &due_cx).is_some());
+        let mut due_after = cx(NOW + 33 * DAY_MS);
+        due_after.day = "2027-02-17";
+        assert_eq!(s.start(vec![newly_due], &due_after), None);
     }
 }

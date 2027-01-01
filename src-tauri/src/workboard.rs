@@ -289,6 +289,10 @@ pub enum Act {
     Cancel,
     /// Unlink the card from its conversation, leaving both copies intact.
     Unlink,
+    /// Restore a chat link cleared by Unlink (the Undo toast).
+    Relink {
+        chat: String,
+    },
     /// Into `to`, just above `before` (a card there), or at its end.
     Place {
         to: Lane,
@@ -838,6 +842,17 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             c.run = false;
             had
         }
+        Act::Relink { chat } => {
+            let chat = chat.trim();
+            if chat.is_empty() {
+                false
+            } else {
+                let c = &mut cards[i];
+                let changed = c.thread_id.as_deref() != Some(chat);
+                c.thread_id = Some(chat.to_string());
+                changed
+            }
+        }
         Act::Due { due_at } => {
             let changed = cards[i].due_at != *due_at;
             cards[i].due_at = *due_at;
@@ -899,6 +914,7 @@ fn apply(cards: &mut Vec<BoardCard>, id: &str, act: &Act, now: u64) -> Result<bo
             | Act::ToggleStep { .. }
             | Act::Cancel
             | Act::Unlink
+            | Act::Relink { .. }
             | Act::Due { .. }
     );
     if changed && yours {
@@ -1033,6 +1049,7 @@ pub fn work_in(config_dir: &Path, id: &str, conversation_id: Option<&str>) -> Re
 
 /// Mirror a session's todo list onto every non-dismissed board card linked to
 /// `conversation_id`. Returns true if any card changed.
+/// Prefer plan-linked cards (`plan_id`) so one conversation's plans stay separate.
 pub fn sync_session_todos(
     config_dir: &Path,
     conversation_id: &str,
@@ -1045,10 +1062,11 @@ pub fn sync_session_todos(
     let now = nyx_core::now_ms();
     let (changed, _) = change(config_dir, |cards| {
         let mut any = false;
-        for c in cards
-            .iter_mut()
-            .filter(|c| c.status != BoardStatus::Dismissed && c.thread_id.as_deref() == Some(conv))
-        {
+        for c in cards.iter_mut().filter(|c| {
+            c.status != BoardStatus::Dismissed
+                && c.thread_id.as_deref() == Some(conv)
+                && c.plan_id.is_none()
+        }) {
             if nyx_core::work_run::mirror_todo_rows(c, todos, now) {
                 any = true;
             }
@@ -1056,6 +1074,147 @@ pub fn sync_session_todos(
         Ok(any)
     })?;
     Ok(changed)
+}
+
+/// Mirror rows onto the board card that already holds `plan_id`.
+pub fn sync_plan_card(
+    config_dir: &Path,
+    plan_id: &str,
+    todos: &[(String, String, Option<String>)],
+) -> Result<bool, String> {
+    let plan_id = plan_id.trim();
+    if plan_id.is_empty() {
+        return Ok(false);
+    }
+    let now = nyx_core::now_ms();
+    let (changed, _) = change(config_dir, |cards| {
+        let mut any = false;
+        for c in cards
+            .iter_mut()
+            .filter(|c| c.status != BoardStatus::Dismissed && c.plan_id.as_deref() == Some(plan_id))
+        {
+            if !c.touched && nyx_core::work_run::mirror_todo_rows(c, todos, now) {
+                any = true;
+            }
+        }
+        Ok(any)
+    })?;
+    Ok(changed)
+}
+
+/// Upsert a Nyx/legacy run plan onto Workboards, matched only by `plan_id`.
+pub fn upsert_run_plan(
+    config_dir: &Path,
+    plan: &nyx_core::wire::PlanMeta,
+    todos: &[(String, String, Option<String>)],
+) -> Result<Option<String>, String> {
+    use nyx_core::wire::{PlanState, PlanTrigger};
+    use nyx_core::{BoardStatus, KanbanColumn, WorkKind, WorkOrigin};
+
+    if plan.plan_id.trim().is_empty() || todos.is_empty() {
+        return Ok(plan.board_card_id.clone());
+    }
+    // Scratch chats stay ephemeral.
+    if plan.conversation_id.starts_with("scratch-") {
+        return Ok(None);
+    }
+    let now = nyx_core::now_ms();
+    let title = {
+        let head = todos
+            .first()
+            .map(|(c, _, _)| c.as_str())
+            .unwrap_or("Agent plan");
+        clip(head, TITLE_MAX)
+    };
+    let kind = match plan.trigger {
+        Some(PlanTrigger::Routine) => WorkKind::Automation,
+        Some(PlanTrigger::Workflow) => WorkKind::Flow,
+        _ => WorkKind::Background,
+    };
+    let waiting = matches!(plan.state, PlanState::Waiting);
+    let finished = matches!(
+        plan.state,
+        PlanState::Completed | PlanState::Dismissed | PlanState::Retired
+    );
+    let stopped = matches!(plan.state, PlanState::Stopped);
+    let follow_up = matches!(
+        plan.trigger,
+        Some(PlanTrigger::FollowUp | PlanTrigger::Routine | PlanTrigger::Proactive)
+    ) && finished;
+    let (col, status) = if follow_up {
+        (KanbanColumn::FollowUp, BoardStatus::FollowUp)
+    } else if finished {
+        (KanbanColumn::Done, BoardStatus::Done)
+    } else if waiting || stopped {
+        (KanbanColumn::Blocked, BoardStatus::Blocked)
+    } else if todos.iter().any(|(_, s, _)| s == "in_progress")
+        || matches!(plan.state, PlanState::Active)
+    {
+        (KanbanColumn::Doing, BoardStatus::InProgress)
+    } else {
+        (KanbanColumn::Todo, BoardStatus::Todo)
+    };
+
+    let (card_id, _) = change(config_dir, |cards| {
+        // Never recreate a card the user archived/deleted for this plan.
+        if cards.iter().any(|c| {
+            c.plan_id.as_deref() == Some(plan.plan_id.as_str())
+                && c.status == BoardStatus::Dismissed
+        }) {
+            return Ok(None);
+        }
+        if let Some(existing) = cards.iter_mut().find(|c| {
+            c.plan_id.as_deref() == Some(plan.plan_id.as_str())
+                && c.status != BoardStatus::Dismissed
+        }) {
+            if !existing.touched {
+                nyx_core::work_run::mirror_todo_rows(existing, todos, now);
+                existing.status = status;
+                existing.kind = kind;
+                existing.active_ms = now;
+                existing.updated_ms = now;
+                if waiting || stopped {
+                    let mut checkpoint = existing.checkpoint.clone().unwrap_or_default();
+                    checkpoint.blocker = if waiting {
+                        "Waiting on you".into()
+                    } else {
+                        "Plan stopped".into()
+                    };
+                    existing.checkpoint = Some(checkpoint);
+                }
+            }
+            return Ok(Some(existing.id.clone()));
+        }
+        let mut new = BoardCard::new(&title, "", "");
+        new.origin = Some(WorkOrigin::Agent);
+        new.kind = kind;
+        new.touched = false;
+        new.fresh = false;
+        new.queued_ms = 0;
+        new.created_ms = now;
+        new.active_ms = now;
+        new.updated_ms = now;
+        new.thread_id = Some(plan.conversation_id.clone());
+        new.result_chat = Some(plan.conversation_id.clone());
+        new.plan_id = Some(plan.plan_id.clone());
+        new.status = status;
+        new.rank = end_rank(cards, col);
+        if waiting || stopped {
+            new.checkpoint = Some(nyx_core::Checkpoint {
+                blocker: if waiting {
+                    "Waiting on you".into()
+                } else {
+                    "Plan stopped".into()
+                },
+                ..Default::default()
+            });
+        }
+        nyx_core::work_run::mirror_todo_rows(&mut new, todos, now);
+        let id = new.id.clone();
+        cards.push(new);
+        Ok(Some(id))
+    })?;
+    Ok(card_id)
 }
 
 /// Create (or refresh) a Workboard card linked to `conversation_id` from its to-do list.
@@ -1178,15 +1337,55 @@ pub(crate) async fn session_toggle_todo(
                 }),
         })
         .collect();
-    let event = crate::agent::UiEvent::Todos { todos: wire };
+    let plan = nyx_agent::chat_plan_for(&conversation_id)
+        .map(|p| p.meta)
+        .unwrap_or_else(|| {
+            nyx_core::wire::PlanMeta::new(
+                &conversation_id,
+                "toggle",
+                nyx_core::wire::PlanOrigin::User,
+                Some(nyx_core::wire::PlanTrigger::Composer),
+            )
+        });
+    let event = crate::agent::UiEvent::Todos {
+        todos: wire,
+        plan,
+    };
     let _ = app.emit(
         crate::CHAT_EVENT,
-        crate::ChatEvent {
-            conversation_id: &conversation_id,
-            event: &event,
-        },
+        crate::ChatEvent::new(&conversation_id, &event),
     );
     Ok(rows)
+}
+
+/// Persist Mark done for one plan. Idempotent; unknown plan ids leave the
+/// current plan unchanged.
+#[tauri::command]
+pub(crate) async fn session_mark_plan_done(
+    state: tauri::State<'_, crate::ShellState>,
+    conversation_id: String,
+    plan_id: String,
+) -> Result<nyx_core::wire::PlanMeta, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || {
+        let meta = nyx_agent::mark_plan_done(&conversation_id, &plan_id)?;
+        if let Some(card_id) = meta.board_card_id.as_deref() {
+            let _ = change(&dir, |cards| {
+                if let Some(card) = cards
+                    .iter_mut()
+                    .find(|c| c.plan_id.as_deref() == Some(meta.plan_id.as_str()) || c.id == card_id)
+                {
+                    if !card.touched {
+                        card.status = BoardStatus::Done;
+                        card.active_ms = nyx_core::now_ms();
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(meta)
+    })
+    .await?
 }
 
 pub fn work(config_dir: &Path, id: &str) -> Result<Work, String> {
@@ -2588,32 +2787,42 @@ mod tests {
     }
 
     fn seed_session_todos(cfg: &Path, session: &str, items: &[(&str, &str, &str, &str)]) {
-        let json_rows: Vec<serde_json::Value> = items
-            .iter()
-            .map(|(id, content, status, how)| {
-                serde_json::json!({
-                    "id": id,
-                    "content": content,
-                    "status": status,
-                    "how": how,
-                })
-            })
-            .collect();
-        let args = serde_json::json!({ "merge": false, "todos": json_rows }).to_string();
+        let _guard = nyx_agent::perm::ConfigGuard::set(cfg);
         nyx_agent::record_turn(
             session,
             &cfg.display().to_string(),
             "grok-4.7",
-            &[nyx_agent::InputItem::FunctionCall {
-                call_id: "c1".into(),
-                name: "todo_write".into(),
-                arguments: args,
-            }],
+            &[],
             &nyx_agent::Usage::default(),
             "API credits",
             "seed todos",
         )
         .unwrap();
+        let rows: Vec<nyx_agent::TodoItem> = items
+            .iter()
+            .map(|(id, content, status, how)| nyx_agent::TodoItem {
+                id: (*id).into(),
+                content: (*content).into(),
+                status: (*status).into(),
+                how: Some((*how).into()),
+                evidence: (*status == "completed").then(|| "test".into()),
+                ..nyx_agent::TodoItem::default()
+            })
+            .collect();
+        let meta = nyx_core::wire::PlanMeta::new(
+            session,
+            "test-run",
+            nyx_core::wire::PlanOrigin::User,
+            Some(nyx_core::wire::PlanTrigger::Composer),
+        );
+        let path = nyx_agent::session_file(session)
+            .expect("session")
+            .with_extension("todos.json");
+        let body = serde_json::json!({
+            "version": 2,
+            "plans": [{ "meta": meta, "todos": rows }]
+        });
+        std::fs::write(path, body.to_string()).expect("todos sidecar");
     }
 
     #[test]
@@ -2810,6 +3019,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(nyx_agent::todos_for(&conv)[4].status, "pending");
+
+        let page = act(
+            &dir,
+            &card_id,
+            Act::Relink {
+                chat: conv.clone(),
+            },
+        )
+        .unwrap();
+        let card = lane(&page, Lane::Todo)
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap();
+        assert_eq!(card.chat.as_deref(), Some(conv.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2874,6 +3097,83 @@ mod tests {
         assert_eq!(todos[0].status, "in_progress");
         assert_eq!(todos[1].status, "pending");
         assert_eq!(todos[2].status, "pending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_run_plan_is_idempotent_and_keyed_by_plan_id() {
+        let dir = temp_dir("upsert-plan-id");
+        let mut meta = nyx_core::wire::PlanMeta::new(
+            "chat-main",
+            "run-1",
+            nyx_core::wire::PlanOrigin::Nyx,
+            Some(nyx_core::wire::PlanTrigger::Background),
+        );
+        let rows = vec![
+            ("hardware read".into(), "completed".into(), None),
+            ("settings fit".into(), "in_progress".into(), None),
+        ];
+        let first = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("card");
+        meta.board_card_id = Some(first.clone());
+        let second = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("same");
+        assert_eq!(first, second);
+        let cards = raw(&dir);
+        let matches: Vec<_> = cards
+            .iter()
+            .filter(|c| c.plan_id.as_deref() == Some(meta.plan_id.as_str()))
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].origin, Some(WorkOrigin::Agent));
+        assert_eq!(matches[0].status, BoardStatus::InProgress);
+
+        // A second plan in the same conversation gets its own card.
+        let other = nyx_core::wire::PlanMeta::new(
+            "chat-main",
+            "run-2",
+            nyx_core::wire::PlanOrigin::Nyx,
+            Some(nyx_core::wire::PlanTrigger::FollowUp),
+        );
+        let other_id = upsert_run_plan(&dir, &other, &rows).unwrap().expect("other");
+        assert_ne!(first, other_id);
+        let cards = raw(&dir);
+        assert_eq!(
+            cards
+                .iter()
+                .filter(|c| c.thread_id.as_deref() == Some("chat-main"))
+                .count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_run_plan_does_not_recreate_dismissed_card() {
+        let dir = temp_dir("upsert-no-recreate");
+        let meta = nyx_core::wire::PlanMeta::new(
+            "chat-x",
+            "run-x",
+            nyx_core::wire::PlanOrigin::LegacyUnknown,
+            Some(nyx_core::wire::PlanTrigger::Migration),
+        );
+        let rows = vec![("legacy step".into(), "completed".into(), None)];
+        let id = upsert_run_plan(&dir, &meta, &rows).unwrap().expect("card");
+        change(&dir, |cards| {
+            let i = find(cards, &id)?;
+            cards[i].status = BoardStatus::Dismissed;
+            Ok(())
+        })
+        .unwrap();
+        let again = upsert_run_plan(&dir, &meta, &rows).unwrap();
+        assert_eq!(again, None);
+        let raw_cards = raw(&dir);
+        assert_eq!(
+            raw_cards
+                .iter()
+                .filter(|c| c.plan_id.as_deref() == Some(meta.plan_id.as_str())
+                    && c.status != BoardStatus::Dismissed)
+                .count(),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

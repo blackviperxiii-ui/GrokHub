@@ -3,8 +3,9 @@
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    automations, background, capabilities, credential, current, diagnostics, error_reports, export,
-    off_main, privacy, settings, view, SettingsView, ShellSettings, ShellState,
+    automations, background, capabilities, change_settings, credential, current, diagnostics,
+    error_reports, export, off_main, off_main_in_turn, privacy, settings, view, SettingsView,
+    ShellSettings, ShellState,
 };
 
 /// Settings → Behavior: the tray, the composer and the limits on scheduled work.
@@ -14,52 +15,61 @@ pub(crate) fn get_behavior(state: State<'_, ShellState>) -> settings::BehaviorVi
 }
 
 #[tauri::command]
-pub(crate) fn save_behavior(
-    state: State<'_, ShellState>,
+pub(crate) async fn save_behavior(
+    app: AppHandle,
     close_to_tray: bool,
     behavior: settings::Behavior,
 ) -> Result<settings::BehaviorView, String> {
-    let next = ShellSettings {
-        close_to_tray: close_to_tray && capabilities::current().tray,
-        behavior: behavior.checked()?,
-        ..current(&state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(settings::behavior_view(&next))
+    let behavior = behavior.checked()?;
+    let close_to_tray = close_to_tray && capabilities::current().tray;
+    off_main_in_turn(move || {
+        let next = change_settings(&app.state::<ShellState>(), |now| {
+            Ok(ShellSettings {
+                close_to_tray,
+                behavior,
+                ..now
+            })
+        })?;
+        Ok(settings::behavior_view(&next))
+    })
+    .await?
 }
 
 /// Settings → Defaults: the work folder, how chat handles changes, and
 /// whether thoughts start folded.
 #[tauri::command]
-pub(crate) fn save_defaults(
-    state: State<'_, ShellState>,
+pub(crate) async fn save_defaults(
+    app: AppHandle,
     workspace: String,
     approvals: settings::Approvals,
     always_collapse_thoughts: bool,
     show_thinking: bool,
 ) -> Result<SettingsView, String> {
-    let trimmed = workspace.trim();
-    let base = current(&state);
-    if !trimmed.is_empty() && trimmed != base.workspace {
-        let path = std::path::Path::new(trimmed);
-        if !path.is_absolute() {
-            return Err(format!("{trimmed} isn't a full folder path."));
+    off_main_in_turn(move || {
+        let state = app.state::<ShellState>();
+        let trimmed = workspace.trim();
+        // Before the settings lock: a folder on a dead network share can take long.
+        if !trimmed.is_empty() && trimmed != current(&state).workspace {
+            let path = std::path::Path::new(trimmed);
+            if !path.is_absolute() {
+                return Err(format!("{trimmed} isn't a full folder path."));
+            }
+            if !path.is_dir() {
+                return Err(format!("{trimmed} isn't a folder on this PC."));
+            }
         }
-        if !path.is_dir() {
-            return Err(format!("{trimmed} isn't a folder on this PC."));
-        }
-    }
-    let next = with_defaults(
-        base,
-        trimmed,
-        approvals,
-        always_collapse_thoughts,
-        show_thinking,
-    );
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+        let next = change_settings(&state, |now| {
+            Ok(with_defaults(
+                now,
+                trimmed,
+                approvals,
+                always_collapse_thoughts,
+                show_thinking,
+            ))
+        })?;
+        Ok(view(&next))
+    })
+    .await?
 }
 
 /// Generic folder picker for Settings inputs. Returns `None` when cancelled.
@@ -138,18 +148,22 @@ pub(crate) async fn set_offline_only(
 
 /// Settings → Labs → Diagnostics mode: the two switches and what a Save holds.
 #[tauri::command]
-pub(crate) fn get_diagnostics(state: State<'_, ShellState>) -> diagnostics::Page {
-    diagnostics::page(&state.config_dir)
+pub(crate) async fn get_diagnostics(
+    state: State<'_, ShellState>,
+) -> Result<diagnostics::Page, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || diagnostics::page(&dir)).await
 }
 
 #[tauri::command]
-pub(crate) fn set_diagnostics(
+pub(crate) async fn set_diagnostics(
     state: State<'_, ShellState>,
     mode: bool,
     include_logs: bool,
 ) -> Result<diagnostics::Page, String> {
     capabilities::needs(capabilities::current().plugins, "Diagnostics")?;
-    diagnostics::set(&state.config_dir, mode, include_logs)
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || diagnostics::set(&dir, mode, include_logs)).await?
 }
 /// Builds the redacted bundle and keeps it for Save; nothing is written yet.
 /// `chat` is the one chat whose text goes in (none: no chat text at all).
@@ -202,13 +216,14 @@ pub(crate) async fn get_error_report(
 }
 
 #[tauri::command]
-pub(crate) fn report_error(
+pub(crate) async fn report_error(
     state: State<'_, ShellState>,
     category: String,
     message: String,
     stack: String,
 ) -> Result<nyx_core::ErrorReport, String> {
-    error_reports::report(&state.config_dir, &category, &message, &stack)
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || error_reports::report(&dir, &category, &message, &stack)).await?
 }
 
 #[tauri::command]
@@ -307,11 +322,14 @@ pub(crate) fn reveal_saved(state: State<'_, ShellState>, token: String) -> Resul
 
 /// Settings → Background: who fires automations, and when each runs.
 #[tauri::command]
-pub(crate) fn get_background(state: State<'_, ShellState>) -> Result<background::Page, String> {
-    let list = automations::load(&state.config_dir)?;
-    Ok(background::page(
-        &list,
-        &current(&state).behavior,
-        nyx_core::now_ms(),
-    ))
+pub(crate) async fn get_background(
+    state: State<'_, ShellState>,
+) -> Result<background::Page, String> {
+    let behavior = current(&state).behavior;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let list = automations::load(&dir)?;
+        Ok(background::page(&list, &behavior, nyx_core::now_ms()))
+    })
+    .await?
 }

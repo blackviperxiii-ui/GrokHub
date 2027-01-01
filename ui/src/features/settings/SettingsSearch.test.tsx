@@ -23,6 +23,10 @@ const api = vi.hoisted(() => ({
   getLibrary: vi.fn(() => Promise.resolve({ steamFound: false, games: [] })),
   getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
   decisionInbox: vi.fn(() => Promise.resolve([])),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
+  getCustomChips: vi.fn(() => Promise.resolve([])),
+  setCustomChips: vi.fn((chips: unknown) => Promise.resolve(chips)),
+  reportError: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("../../api", () => api);
@@ -84,6 +88,7 @@ function behaviorShape(): BehaviorPage {
       lane: "coding",
       autocomplete: false,
       composerGlow: false,
+      sendReplyChips: false,
       quietStart: "22:00",
       quietEnd: "07:00",
     },
@@ -223,5 +228,12 @@ describe("Settings search & jump", () => {
     expect(searchSettings(withCode, "workflows", { showDeveloper: true }).map((e) => e.id)).toContain(
       "playbooks-workflows",
     );
+  });
+
+  it("finds Forget learned patterns in Privacy & data search", () => {
+    const hits = searchSettings(DESKTOP, "forget learned patterns");
+    expect(hits[0]?.id).toBe("privacy-forget-learned-patterns");
+    expect(hits[0]?.section).toBe("privacy");
+    expect(hits[0]?.label).toBe("Forget learned patterns");
   });
 });

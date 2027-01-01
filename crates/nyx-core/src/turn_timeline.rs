@@ -507,6 +507,17 @@ fn is_fence(line: &str) -> bool {
 /// alone. When there is nothing but thought, the thought is the reply, so an
 /// answer never vanishes. Text with no label comes back unchanged.
 pub fn strip_turn_labels(text: &str) -> String {
+    strip_turn_labels_inner(text, true)
+}
+
+/// Like [`strip_turn_labels`], but never promotes thought-only text into the
+/// visible reply. Used by [`crate::visible_reply`] so leaked reasoning cannot
+/// become the answer when nothing else remains.
+pub fn strip_turn_labels_keep_blank(text: &str) -> String {
+    strip_turn_labels_inner(text, false)
+}
+
+fn strip_turn_labels_inner(text: &str, promote_thought: bool) -> String {
     if !has_turn_label(text) {
         return text.to_string();
     }
@@ -615,7 +626,7 @@ pub fn strip_turn_labels(text: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    if reply.is_empty() && !saw_tool {
+    if reply.is_empty() && !saw_tool && promote_thought {
         return thoughts.join("\n").trim().to_string();
     }
     reply
@@ -745,6 +756,107 @@ pub fn tool_status_failed(status: &str) -> bool {
     )
 }
 
+/// True when a shell/verification tool exited non-zero because of test failures
+/// in clean test output (e.g. reproducing a baseline failing test before fixing
+/// it), rather than a broken command, timeout, cancellation, or tool error.
+pub fn is_expected_test_exit(title: &str, status: &str, detail: &str) -> bool {
+    if !tool_status_failed(status) {
+        return false;
+    }
+    let t = title.trim().to_ascii_lowercase();
+    let is_shell = matches!(
+        t.as_str(),
+        "run_terminal_command"
+            | "run terminal command"
+            | "shell"
+            | "bash"
+            | "terminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "edit_verify"
+            | "edit verify"
+    );
+    if !is_shell {
+        return false;
+    }
+    let low = detail.to_ascii_lowercase();
+    const INFRA_SIGNS: &[&str] = &[
+        "exit 126",
+        "exit 127",
+        "exit 9009",
+        "timed out",
+        "cancelled",
+        "canceled",
+        "command not found",
+        "is not recognized as",
+        "commandnotfoundexception",
+        "parsererror",
+        "denied by permission policy",
+        "no workspace in this chat",
+        "not executed:",
+    ];
+    if INFRA_SIGNS.iter().any(|s| low.contains(s)) {
+        return false;
+    }
+    let mut lines = low.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let body = if first.starts_with("exit ") {
+        lines.collect::<Vec<_>>().join("\n")
+    } else {
+        low.trim().to_string()
+    };
+    if body.is_empty() {
+        return false;
+    }
+    let structured = [
+        "test result: failed",
+        "failed (failures=",
+        "=== failures ===",
+        "--- fail:",
+        "test files ",
+        "assertionerror",
+        "short test summary info",
+        "failing tests:",
+    ]
+    .iter()
+    .any(|s| body.contains(s));
+    if structured {
+        return true;
+    }
+    let has_failed_count = contains_number_then(&body, "failed");
+    let has_test_word = [
+        "passed",
+        "tests",
+        "test ",
+        "specs",
+        "assertions",
+        "failures",
+    ]
+    .iter()
+    .any(|w| body.contains(w));
+    has_failed_count && has_test_word
+}
+
+fn contains_number_then(text: &str, word: &str) -> bool {
+    let mut prev_digits = false;
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if prev_digits && tok == word {
+            return true;
+        }
+        prev_digits = tok.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// True when a tool step should count toward `"X failed"` badges and recap failures.
+pub fn tool_row_failed(title: &str, status: &str, detail: &str) -> bool {
+    tool_status_failed(status) && !is_expected_test_exit(title, status, detail)
+}
+
 pub fn tool_status_running(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
@@ -805,7 +917,7 @@ pub fn tool_group_label<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, &'
     let mut only_detail = "";
     for (title, status, detail) in rows {
         n += 1;
-        if tool_status_failed(status) {
+        if tool_row_failed(title, status, detail) {
             failed += 1;
         }
         let name = tool_display_title(title);
@@ -1149,6 +1261,57 @@ mod tests {
         }];
         assert_eq!(decode_tool_rows(&encode_tool_rows(&rows)), Some(rows));
         assert_eq!(decode_tool_rows("Click Settings"), None);
+    }
+
+    #[test]
+    fn expected_baseline_test_exits_do_not_inflate_failed_counts() {
+        let cargo_fail = "exit 101\ntest result: FAILED. 2 passed; 1 failed; 0 ignored";
+        let pytest_fail =
+            "exit 1\n=== FAILURES ===\nAssertionError: expected 1 == 2\n1 failed, 3 passed";
+        let vitest_fail = "exit 1\nTest Files  1 failed (1)\nTests  1 failed | 4 passed (5)";
+        assert!(is_expected_test_exit(
+            "run_terminal_command",
+            "failed",
+            cargo_fail
+        ));
+        assert!(is_expected_test_exit("Shell", "failed", pytest_fail));
+        assert!(is_expected_test_exit("edit_verify", "failed", vitest_fail));
+        assert!(!tool_row_failed(
+            "run_terminal_command",
+            "failed",
+            cargo_fail
+        ));
+
+        // Broken commands, empty exits, and non-test tools still count as failed.
+        assert!(!is_expected_test_exit(
+            "run_terminal_command",
+            "failed",
+            "exit 127\nbash: pytest: command not found\n1 failed, 0 passed"
+        ));
+        assert!(!is_expected_test_exit(
+            "run_terminal_command",
+            "failed",
+            "exit 1"
+        ));
+        assert!(!is_expected_test_exit(
+            "grep",
+            "failed",
+            "test result: FAILED"
+        ));
+        assert_eq!(
+            tool_group_label([
+                ("run_terminal_command", "failed", cargo_fail),
+                ("read_file", "completed", ""),
+            ]),
+            "2 steps · Run terminal command, Read file"
+        );
+        assert_eq!(
+            tool_group_label([
+                ("run_terminal_command", "failed", cargo_fail),
+                ("grep", "failed", "no access"),
+            ]),
+            "2 steps · Run terminal command, Grep · 1 failed"
+        );
     }
 
     #[test]

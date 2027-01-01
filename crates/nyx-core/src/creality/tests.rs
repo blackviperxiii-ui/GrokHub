@@ -508,6 +508,19 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
     assert_eq!(SelfTest::for_job(&["TPU 95A"], false).wire(), 0);
     assert_eq!(SelfTest::for_job(&["PLA"], true).wire(), 0);
 
+    for name in [
+        "eSUN TPU-95A",
+        "tpe",
+        "Generic FLEX",
+        "PEBA",
+        "Soft 85A",
+        "Soft 95A",
+    ] {
+        assert_eq!(SelfTest::for_job(&[name], false), SelfTest::Off);
+    }
+    for name in ["ABS", "Reflex", "Output", "PETG"] {
+        assert_eq!(SelfTest::for_job(&[name], false), SelfTest::On);
+    }
     // On the wire too: TPU from the spool holder, which takes no match.
     let fake = k2("TPU", prints);
     let holder = PreflightAsk {
@@ -521,7 +534,7 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
         sets(&fake),
         [
             json!({"enableSelfTest": 0}),
-            json!({"opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode"}),
+            json!({"opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode", "enableSelfTest": 0}),
         ]
     );
     assert_eq!(fake.count("colorMatch"), 0);
@@ -946,6 +959,7 @@ fn a_job_of_two_filaments_is_never_cut_down_to_what_the_listing_says() {
 #[test]
 fn a_moonraker_behind_a_key_gets_it_with_every_request() {
     let mut fake = Fake::new();
+    fake.ports.web = web(&fake, "K2 Plus", "aa:bb:cc:00:00:02");
     fake.ports.moonraker = fake.http_for(Some("abc123"), |line, _| match line {
         "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
         "GET /server/files/roots" => Some((
@@ -971,6 +985,11 @@ fn a_moonraker_behind_a_key_gets_it_with_every_request() {
     assert_eq!(probe(&target).unwrap().bucket, Bucket::Moonraker);
     upload(&target, "cube.gcode", b"G28\n;").unwrap();
     let checks = preflight(&target, ask()).unwrap();
+    assert!(checks
+        .checks
+        .iter()
+        .any(|check| check.detail.contains("Moonraker/Fluidd")));
+    assert_eq!(checks.receipt.as_ref().unwrap().self_test(), None);
     let permit = StartPermit::new(checks.receipt.unwrap(), tapped()).unwrap();
     assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
     let seen = snapshot(&target).unwrap();
@@ -1564,6 +1583,12 @@ fn a_lost_color_match_is_not_retried_and_never_starts_the_print() {
 fn two_materials_are_matched_together_before_one_start() {
     let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
     let checks = receipt(&fake, ask());
+    let tools: Vec<(u8, i64)> = checks
+        .tool_slots()
+        .iter()
+        .map(|(tool, slot)| (*tool, slot.at.slot_id))
+        .collect();
+    assert_eq!(tools, [(0, 0), (1, 1)]);
     let slots = checks.slot_plan().unwrap().slots;
     assert_eq!(
         slots.iter().map(|s| s.at.slot_id).collect::<Vec<_>>(),

@@ -305,6 +305,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
             None
         }
     };
+    let mut last_user_ask = String::new();
     for row in nyx_agent::shown_rows(info) {
         match row {
             ShownRow::Thought(thought) => out.push(Line {
@@ -379,13 +380,19 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                         .then(|| (caption.to_string(), picture.to_string()))
                     },
                 );
+                let writing = nyx_core::user_requested_writing(&last_user_ask);
+                let keep = nyx_core::user_asked_to_repeat(&last_user_ask);
                 let (text, picture) = match creative {
                     Some((caption, picture)) => (caption, Some(picture)),
                     None => (
-                        nyx_core::scrub_visible_assistant_text(
-                            &nyx_core::objectives::without_markers(
-                                &nyx_core::split_chip_trailer(&text).0,
+                        nyx_core::collapse_exact_repeat_with(
+                            &nyx_core::scrub_visible_assistant_text_for(
+                                &nyx_core::objectives::without_markers(
+                                    &nyx_core::split_chip_trailer(&text).0,
+                                ),
+                                writing,
                             ),
+                            keep,
                         ),
                         None,
                     ),
@@ -406,6 +413,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 if nyx_core::hide_from_transcript("user", &text) {
                     continue;
                 }
+                last_user_ask = text.clone();
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
                 // The automatic Print Lab snapshot is for the model; the person
                 // sees the message they sent.
@@ -1480,14 +1488,16 @@ mod tests {
     fn a_chat_lists_loads_and_resumes_with_its_first_turn() {
         let (config, workspace) = (temp_dir("resume-cfg"), temp_dir("resume-ws"));
         let id = "shell-history-resume";
+        // Greeting-only first asks become "Chat" (#3645); use a topic ask so the
+        // derived title stays meaningful while resume still replays turn one.
         let first = Model::new("Hello back.", false);
-        turn(id, &config, &workspace, Arc::clone(&first), "hello there");
+        turn(id, &config, &workspace, Arc::clone(&first), "fix the dock crash");
 
         let rows = list(&config);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(
             (rows[0].id.as_str(), rows[0].title.as_str()),
-            (id, "hello there")
+            (id, "fix the dock crash")
         );
         assert!(rows[0].updated >= rows[0].created, "{rows:?}");
 
@@ -1496,9 +1506,9 @@ mod tests {
             shown,
             Transcript {
                 id: id.into(),
-                title: "hello there".into(),
+                title: "fix the dock crash".into(),
                 lines: vec![
-                    msg("m-0", Role::User, "hello there"),
+                    msg("m-0", Role::User, "fix the dock crash"),
                     msg("m-1", Role::Assistant, "Hello back.")
                 ],
                 earlier: 0,
@@ -1513,15 +1523,15 @@ mod tests {
             &config,
             &workspace,
             Arc::clone(&second),
-            "are you there?",
+            "try the other monitor",
         );
         let sent = second.messages(0);
         let texts: Vec<&str> = sent.iter().map(|(_, text)| text.as_str()).collect();
         let at = |needle: &str| texts.iter().position(|text| text.ends_with(needle));
         let (hello, back, again) = (
-            at("hello there").expect("first question resent"),
+            at("fix the dock crash").expect("first question resent"),
             at("Hello back.").expect("first reply resent"),
-            at("are you there?").expect("new question"),
+            at("try the other monitor").expect("new question"),
         );
         assert!(hello < back && back < again, "{sent:?}");
         assert_eq!(sent[back].0, "assistant");
@@ -1530,9 +1540,9 @@ mod tests {
         assert_eq!(
             shown.lines,
             vec![
-                msg("m-0", Role::User, "hello there"),
+                msg("m-0", Role::User, "fix the dock crash"),
                 msg("m-1", Role::Assistant, "Hello back."),
-                msg("m-2", Role::User, "are you there?"),
+                msg("m-2", Role::User, "try the other monitor"),
                 msg("m-3", Role::Assistant, "Still here."),
             ]
         );
@@ -1543,7 +1553,7 @@ mod tests {
             (
                 2,
                 vec![
-                    msg("m-2", Role::User, "are you there?"),
+                    msg("m-2", Role::User, "try the other monitor"),
                     msg("m-3", Role::Assistant, "Still here.")
                 ]
             )
@@ -2886,6 +2896,93 @@ mod tests {
     }
 
     #[test]
+    fn compacted_chat_lines_keep_full_history_and_hide_artifacts() {
+        let (config, workspace) = (temp_dir("compact-hist-cfg"), temp_dir("compact-hist-ws"));
+        let id = "shell-compact-history";
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("On it.", false),
+            "fix the dock",
+        );
+        turn(
+            id,
+            &config,
+            &workspace,
+            Model::new("Done.", false),
+            "and the bar",
+        );
+        {
+            let _guard = ConfigGuard::set(&config);
+            let summary = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "This session is being continued from a previous conversation that ran out of context. \
+                     The summary below covers the earlier portion of the conversation.\n\n\
+                     <conversation_summary>\nFixed the dock and the bar.\n</conversation_summary>"
+                        .into(),
+                )],
+            };
+            let ledger = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "<harness_ledger>\nKept by the app from the tool calls themselves.\n\
+                     Files written:\n- /home/user/SPEC.md\n</harness_ledger>"
+                        .into(),
+                )],
+            };
+            let rules = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText(
+                    "<standing_rules>\nKeep it short.\n\
+                     <dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>"
+                        .into(),
+                )],
+            };
+            let roof_ask = nyx_agent::InputItem::Message {
+                role: "user".into(),
+                content: vec![nyx_agent::ContentPart::InputText("now the roof".into())],
+            };
+            let roof_reply = nyx_agent::InputItem::Message {
+                role: "assistant".into(),
+                content: vec![nyx_agent::ContentPart::InputText("Roof done.".into())],
+            };
+            nyx_agent::record_compacted_turn(
+                id,
+                "",
+                "grok-4.20",
+                &[summary, ledger, rules, roof_ask, roof_reply],
+                (2, 0),
+                &[],
+                &nyx_agent::Usage::default(),
+                "",
+            )
+            .expect("compaction");
+        }
+        let transcript = load(&config, id, LOAD_CAP).expect("load compacted");
+        let texts: Vec<&str> = transcript.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(texts.contains(&"fix the dock"), "{texts:?}");
+        assert!(texts.contains(&"On it."), "{texts:?}");
+        assert!(texts.contains(&"and the bar"), "{texts:?}");
+        assert!(texts.contains(&"Done."), "{texts:?}");
+        assert!(texts.contains(&"now the roof"), "{texts:?}");
+        assert!(texts.contains(&"Roof done."), "{texts:?}");
+        for artifact in [
+            "This session is being continued",
+            "<harness_ledger>",
+            "<standing_rules>",
+            "<conversation_summary>",
+            "<dangerous_actions>",
+        ] {
+            assert!(
+                texts.iter().all(|t| !t.contains(artifact)),
+                "artifact {artifact:?} in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reactions_remap_on_forget_clear_on_compaction_and_toggle_pin_is_concurrent_safe() {
         let (config, workspace) = (temp_dir("remap-pin-cfg"), temp_dir("remap-pin-ws"));
         let id = "shell-remap-drift";
@@ -2941,7 +3038,19 @@ mod tests {
             .expect("compaction");
         }
         let after_compact = load(&config, id, LOAD_CAP).expect("load after compact");
-        assert!(after_compact.lines[0].reactions.is_empty());
+        // Full history stays; pre-compaction reaction ids were cleared.
+        assert!(
+            after_compact
+                .lines
+                .iter()
+                .any(|line| line.text == "first answer"),
+            "{:?}",
+            after_compact.lines
+        );
+        assert!(after_compact
+            .lines
+            .iter()
+            .all(|line| line.reactions.is_empty()));
 
         // Concurrent toggle_pin across 8 chats loses zero pins.
         let mut chat_ids = Vec::new();

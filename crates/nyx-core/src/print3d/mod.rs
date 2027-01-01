@@ -19,6 +19,7 @@
 //! slicers saved. No slicer source was read or copied, and none may be: the
 //! slicers that share this code are AGPL.
 
+pub mod ai_review;
 pub mod cad;
 pub mod engines;
 pub mod estimates;
@@ -27,10 +28,12 @@ mod layout;
 mod learned;
 pub mod mesh_worker;
 pub mod model_analysis;
+pub mod orient;
 pub mod paint;
 pub mod painted;
 pub mod pipeline;
 pub mod plate;
+pub mod plate_queue;
 pub mod profiles;
 pub mod recommend;
 pub mod safety;
@@ -71,6 +74,10 @@ pub use mesh_worker::{
 };
 pub use model_analysis::{
     analyze_with, layer1_clearance_mm, layer1_expand_fuse_mm, layer1_fuse_mm,
+};
+pub use estimates::{
+    estimate_from_gcode, low_filament_from_ledger, read_estimates, read_gcode_comments,
+    LowFilamentNotice, LowFilamentSource, PlateEstimate,
 };
 pub use painted::{extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament};
 pub use profiles::{ProfileRegistry, ResolvedProfiles, WasteReduction};

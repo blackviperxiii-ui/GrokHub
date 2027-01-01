@@ -203,6 +203,41 @@ fn collect_unsupported_keywords(root: &Value, schema: &Value, path: &str, out: &
     }
 }
 
+/// Detect a multi-parameter tool call whose arguments are empty (`""` or `{}`).
+/// Catches engine bugs like llama.cpp #34529 that emit blank calls for tools
+/// that declare required fields. Tools with all-optional parameters (for
+/// example `board_cards` filter queries) still accept `{}`.
+pub fn empty_multi_param_call(tools: &[Value], name: &str, arguments: &str) -> Option<String> {
+    let params = tool_parameters(tools, name)?;
+    let prop_count = params
+        .get("properties")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    if prop_count < 2 {
+        return None;
+    }
+    let required_count = params
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if required_count == 0 {
+        return None;
+    }
+    let is_empty = if arguments.trim().is_empty() {
+        true
+    } else {
+        matches!(
+            serde_json::from_str::<Value>(arguments),
+            Ok(Value::Object(ref map)) if map.is_empty()
+        )
+    };
+    is_empty.then(|| {
+        format!(
+            "empty arguments for multi-parameter tool `{name}` ({prop_count} parameters defined)"
+        )
+    })
+}
+
 /// Why `arguments` miss the schema of `name` in `tools`.
 ///
 /// `None` when the call is not a schema problem: the tool is not in the list
@@ -221,7 +256,9 @@ pub fn schema_miss(tools: &[Value], name: &str, arguments: &str) -> Option<Strin
     if let Err(err) = validate_schema_subset(&params) {
         return Some(err);
     }
-    check_value(&params, &params, &value, "", 0).err()
+    check_value(&params, &params, &value, "", 0)
+        .err()
+        .or_else(|| empty_multi_param_call(tools, name, arguments))
 }
 
 /// [`schema_miss`] against the grammar-safe schema the device was sent.
@@ -782,5 +819,51 @@ mod tests {
             "built-in tools using unsupported JSON Schema keywords:\n{}",
             bad.join("\n")
         );
+    }
+
+    #[test]
+    fn empty_multi_param_call_rejects_empty_args_when_required_fields_exist() {
+        let tools = vec![
+            serde_json::json!({
+                "name": "required_multi",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }),
+            serde_json::json!({
+                "name": "optional_multi",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    }
+                }
+            }),
+            serde_json::json!({
+                "name": "single_param",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"}
+                    },
+                    "required": ["query"]
+                }
+            }),
+        ];
+        assert!(empty_multi_param_call(&tools, "required_multi", "").is_some());
+        assert!(empty_multi_param_call(&tools, "required_multi", "{}").is_some());
+        assert!(schema_miss(&tools, "required_multi", "{}").is_some());
+        assert!(empty_multi_param_call(&tools, "required_multi", r#"{"path":"a.rs"}"#).is_none());
+        // All-optional multi-param tools (board_cards filters) accept {}.
+        assert!(empty_multi_param_call(&tools, "optional_multi", "").is_none());
+        assert!(empty_multi_param_call(&tools, "optional_multi", "{}").is_none());
+        assert!(schema_miss(&tools, "optional_multi", "{}").is_none());
+        assert!(empty_multi_param_call(&tools, "single_param", "{}").is_none());
     }
 }

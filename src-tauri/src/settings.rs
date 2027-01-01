@@ -126,6 +126,34 @@ pub struct ShellSettings {
     /// Notifications only for what needs you: an OK to give or a reply, not
     /// a finished automation (auto setup's "only important").
     pub notify_important: bool,
+    /// Settings → General → Do Not Disturb: pause toasts and non-critical OS
+    /// notifications while the Bell still records them. Off by default.
+    #[serde(default)]
+    pub dnd: bool,
+    /// Settings → General → Replies & agent runs. On until turned off.
+    #[serde(default = "on")]
+    pub notify_replies: bool,
+    /// Settings → General → Print Lab alerts. On until turned off. Off also
+    /// silences safety-critical print alerts (Bell only).
+    #[serde(default = "on")]
+    pub notify_print_lab: bool,
+    /// Settings → General → Automations. On until turned off.
+    #[serde(default = "on")]
+    pub notify_automations: bool,
+    /// Settings → General → App updates. On until turned off.
+    #[serde(default = "on")]
+    pub notify_updates: bool,
+    /// Settings → General → Pulse & proactive. On until turned off.
+    #[serde(default = "on")]
+    pub notify_proactive: bool,
+    /// Settings → General → a failing print alerts in quiet hours and
+    /// mid-game. On until the person turns it off.
+    #[serde(default = "on")]
+    pub print_critical_alerts: bool,
+    /// Settings → General → Print Lab alerts play a chime. Off until the
+    /// person turns it on.
+    #[serde(default)]
+    pub alert_chime: bool,
     /// Settings → Code → Pushes and PRs. An unreadable block loads as Ask.
     #[serde(deserialize_with = "crate::code_ship::lenient")]
     pub code_ship: crate::code_ship::CodeShip,
@@ -275,6 +303,10 @@ pub struct Behavior {
     /// chips block leaves the chat's rules.
     #[serde(default = "on")]
     pub suggestions: bool,
+    /// A tap on a reply's own suggestion sends it at once. Off, it goes in
+    /// the box to edit first.
+    #[serde(default)]
+    pub send_reply_chips: bool,
     /// Quiet hours for automations, as `HH:MM`. Both empty is none.
     pub quiet_start: String,
     pub quiet_end: String,
@@ -313,6 +345,7 @@ impl Default for Behavior {
             autocomplete: false,
             composer_glow: false,
             suggestions: true,
+            send_reply_chips: false,
             quiet_start: String::new(),
             quiet_end: String::new(),
             lane: Lane::Coding,
@@ -371,6 +404,7 @@ fn lenient_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<Behavior, D::Erro
             .get("suggestions")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        send_reply_chips: flag("sendReplyChips"),
         quiet_start,
         quiet_end,
         lane: Lane::read(text("lane")),
@@ -403,6 +437,14 @@ impl Default for ShellSettings {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            dnd: false,
+            notify_replies: true,
+            notify_print_lab: true,
+            notify_automations: true,
+            notify_updates: true,
+            notify_proactive: true,
+            print_critical_alerts: true,
+            alert_chime: false,
             code_ship: crate::code_ship::CodeShip::default(),
             desktop_nyx: false,
             desktop_nyx_undocked: false,
@@ -538,6 +580,15 @@ pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Unified "Forget learned patterns" entry point for the Settings UI.
+pub(crate) fn forget_learned_patterns(
+    config_dir: &Path,
+) -> Result<nyx_core::learn::hub::ForgetReport, String> {
+    #[cfg(desktop)]
+    crate::situational::bump_generation();
+    nyx_core::learn::hub::forget_learned_patterns_in(config_dir, nyx_core::now_ms())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +633,29 @@ mod tests {
     }
 
     #[test]
+    fn old_shell_json_without_notify_categories_loads_defaults() {
+        let dir = temp_dir("notify-migrate");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{"notifications":true,"notifyImportant":true,"printCriticalAlerts":false}"#,
+        )
+        .expect("write");
+        let loaded = load(&dir);
+        assert!(loaded.notifications);
+        assert!(loaded.notify_important);
+        assert!(!loaded.dnd);
+        assert!(loaded.notify_replies);
+        assert!(loaded.notify_print_lab);
+        assert!(loaded.notify_automations);
+        assert!(loaded.notify_updates);
+        assert!(loaded.notify_proactive);
+        assert!(!loaded.print_critical_alerts);
+        assert!(!loaded.alert_chime);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let dir = temp_dir("missing");
         assert_eq!(
@@ -610,6 +684,14 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,
@@ -669,6 +751,7 @@ mod tests {
                 composer_glow: true,
                 // Off round-trips, though a missing value reads as on.
                 suggestions: false,
+                send_reply_chips: true,
                 quiet_start: "22:00".into(),
                 quiet_end: "07:00".into(),
                 lane: Lane::Life,
@@ -678,6 +761,14 @@ mod tests {
             text_size: 100,
             reduce_motion: false,
             notify_important: false,
+            dnd: false,
+            notify_replies: true,
+            notify_print_lab: true,
+            notify_automations: true,
+            notify_updates: true,
+            notify_proactive: true,
+            print_critical_alerts: false,
+            alert_chime: true,
             code_ship: crate::code_ship::CodeShip::default(),
             desktop_nyx: true,
             desktop_nyx_undocked: true,
@@ -816,6 +907,14 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,
@@ -929,6 +1028,14 @@ mod tests {
                 text_size: 100,
                 reduce_motion: false,
                 notify_important: false,
+                dnd: false,
+                notify_replies: true,
+                notify_print_lab: true,
+                notify_automations: true,
+                notify_updates: true,
+                notify_proactive: true,
+                print_critical_alerts: true,
+                alert_chime: false,
                 code_ship: crate::code_ship::CodeShip::default(),
                 desktop_nyx: false,
                 desktop_nyx_undocked: false,
@@ -1005,7 +1112,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(
             path(&dir),
-            r#"{"model":"grok-5","behavior":{"autocomplete":"yes","composerGlow":"on","suggestions":"nope","quietStart":"bedtime","quietEnd":"07:00","dailyTokenBudget":123,"pauseOverBudget":1,"lane":"travel"}}"#,
+            r#"{"model":"grok-5","behavior":{"autocomplete":"yes","composerGlow":"on","suggestions":"nope","sendReplyChips":"yes","quietStart":"bedtime","quietEnd":"07:00","dailyTokenBudget":123,"pauseOverBudget":1,"lane":"travel"}}"#,
         )
         .expect("write");
         assert_eq!(
@@ -1014,6 +1121,7 @@ mod tests {
                 autocomplete: false,
                 composer_glow: false,
                 suggestions: true,
+                send_reply_chips: false,
                 quiet_start: String::new(),
                 quiet_end: String::new(),
                 lane: Lane::Coding,
@@ -1024,7 +1132,7 @@ mod tests {
         // One bad field leaves the good ones alone, and legacy pauseOverBudget is ignored.
         std::fs::write(
             path(&dir),
-            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","pauseOverBudget":true,"lane":" Life "}}"#,
+            r#"{"behavior":{"autocomplete":true,"composerGlow":true,"suggestions":false,"sendReplyChips":true,"quietStart":"23:00","quietEnd":"6:30","dailyTokenBudget":"lots","pauseOverBudget":true,"lane":" Life "}}"#,
         )
         .expect("write");
         assert_eq!(
@@ -1033,6 +1141,7 @@ mod tests {
                 autocomplete: true,
                 composer_glow: true,
                 suggestions: false,
+                send_reply_chips: true,
                 quiet_start: "23:00".into(),
                 quiet_end: "06:30".into(),
                 lane: Lane::Life,
@@ -1319,6 +1428,26 @@ mod tests {
                 focused: 0,
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_learned_patterns_clears_learned_stores_and_keeps_shell_settings() {
+        let dir = temp_dir("forget-patterns");
+        let shell = ShellSettings {
+            close_to_tray: false,
+            ..ShellSettings::default()
+        };
+        save(&dir, &shell).expect("save shell");
+        std::fs::write(nyx_core::autotune::store::path(&dir), "{}").expect("auto");
+        std::fs::write(dir.join(nyx_core::reactions::FILE_NAME), "{}").expect("reactions");
+        let _store = nyx_core::learn::events::EventStore::open(&dir).expect("events");
+
+        let report = forget_learned_patterns(&dir).expect("forget");
+        assert!(report.cleared_stores.contains(&"events".to_string()));
+        assert!(report.cleared_stores.contains(&"autotune".to_string()));
+        assert!(!nyx_core::autotune::store::path(&dir).exists());
+        assert!(!load(&dir).close_to_tray);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

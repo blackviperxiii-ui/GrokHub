@@ -31,6 +31,15 @@ const api = vi.hoisted(() => ({
   setAutostart: vi.fn<(on: boolean) => Promise<boolean>>(),
   setSummonHotkey: vi.fn<(on: boolean) => Promise<Shape>>(),
   setNotifications: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setPrintCriticalAlerts: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setAlertChime: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setDnd: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyImportant: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyReplies: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyPrintLab: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyAutomations: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyUpdates: vi.fn<(on: boolean) => Promise<Shape>>(),
+  setNotifyProactive: vi.fn<(on: boolean) => Promise<Shape>>(),
   setGrokCliProxy: vi.fn<(on: boolean) => Promise<Shape>>(),
   setRetryRefusedLocally: vi.fn<(on: boolean) => Promise<Shape>>(),
   getHaltKeys: vi.fn(() => Promise.resolve({ global: true })),
@@ -38,6 +47,7 @@ const api = vi.hoisted(() => ({
   codeProjects: vi.fn<() => Promise<CodeProjects>>(),
   getLibrary: vi.fn(() => Promise.resolve({ steamFound: true, games: [{ appId: 10101, name: "Rift Circuit", installed: true, lastPlayed: 0, playtimeMin: 10 }] })),
   getBattlenet: vi.fn(() => Promise.resolve({ found: false, games: [] })),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./api", () => api);
@@ -80,6 +90,10 @@ vi.mock("./features/pulse-weather/PulseWeather", () => ({
 }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
 vi.mock("./features/slicer-engines/SlicerEngines", () => ({ SlicerEngines: () => <p>Slicer engines panel</p> }));
+vi.mock("./features/print-lab/PlateQueueSettings", () => ({ PlateQueueSettings: () => <p>Plate queue settings panel</p> }));
+vi.mock("./features/print-lab/LowFilamentSettings", () => ({
+  LowFilamentSettings: () => <p>Low filament settings panel</p>,
+}));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
 vi.mock("./CodeSettings", () => ({ CodeSettings: () => <p>Code panel</p> }));
 vi.mock("./Learned", () => ({ Learned: () => <p>Learned panel</p> }));
@@ -143,7 +157,7 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
   KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
-  Privacy: ({ readOnly }: { readOnly?: boolean }) =>
+  Privacy: ({ readOnly, onOpenLocalAi }: { readOnly?: boolean; onOpenLocalAi?: () => void }) =>
     readOnly ? (
       <p>Privacy read-only</p>
     ) : (
@@ -151,6 +165,11 @@ vi.mock("./Privacy", () => ({
         <button type="button">Offline switch</button>
         <p>Privacy panel</p>
         <p>Encrypted memory: on</p>
+        {onOpenLocalAi && (
+          <button type="button" onClick={onOpenLocalAi}>
+            Set up Local AI
+          </button>
+        )}
       </section>
     ),
 }));
@@ -554,7 +573,7 @@ describe("Settings", () => {
     render(<Settings caps={BASICS} />);
 
     const hotkey = await screen.findByLabelText(/from anywhere with Ctrl\+Shift\+Space/);
-    const notify = screen.getByLabelText(/Notify me when the agent finishes or is blocked/);
+    const notify = screen.getByLabelText("Desktop notifications");
     expect(hotkey).not.toBeChecked();
     expect(notify).toBeChecked();
 
@@ -567,6 +586,49 @@ describe("Settings", () => {
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
+  it("category, DND and Print Lab switches are plain Yes/No with no confirmation", async () => {
+    api.setDnd.mockResolvedValue(shape({ dnd: true }));
+    api.setNotifyImportant.mockResolvedValue(shape({ dnd: true, notifyImportant: true }));
+    api.setNotifyProactive.mockResolvedValue(shape({ dnd: true, notifyImportant: true, notifyProactive: false }));
+    api.setPrintCriticalAlerts.mockResolvedValue(shape({ printCriticalAlerts: false }));
+    api.setAlertChime.mockResolvedValue(shape({ printCriticalAlerts: false, alertChime: true }));
+    render(<Settings caps={{ ...BASICS, printLab: true }} />);
+
+    const dnd = await screen.findByLabelText("Do Not Disturb");
+    const important = screen.getByLabelText("Important only");
+    const proactive = screen.getByLabelText("Pulse & proactive");
+    const bypass = screen.getByLabelText("Allow critical print alerts during Do Not Disturb");
+    const chime = screen.getByLabelText("Play alert chime for critical failures");
+    expect(dnd).not.toBeChecked();
+    expect(important).not.toBeChecked();
+    expect(proactive).toBeChecked();
+    expect(bypass).toBeChecked();
+    expect(chime).not.toBeChecked();
+
+    await userEvent.click(dnd);
+    expect(api.setDnd).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(dnd).toBeChecked());
+    await userEvent.click(important);
+    expect(api.setNotifyImportant).toHaveBeenCalledWith(true);
+    await userEvent.click(proactive);
+    expect(api.setNotifyProactive).toHaveBeenCalledWith(false);
+    await userEvent.click(bypass);
+    expect(api.setPrintCriticalAlerts).toHaveBeenCalledWith(false);
+    await userEvent.click(chime);
+    expect(api.setAlertChime).toHaveBeenCalledWith(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("without Print Lab the critical print switches are not offered", async () => {
+    render(<Settings caps={BASICS} />);
+    await screen.findByLabelText("Desktop notifications");
+    expect(screen.queryByLabelText(/critical print alerts/)).toBeNull();
+    expect(screen.queryByLabelText(/alert chime/)).toBeNull();
+    expect(screen.getByLabelText("Print Lab alerts")).toBeChecked();
+  });
+
   it("says why the hotkey couldn't be set and leaves it off", async () => {
     api.setSummonHotkey.mockRejectedValue("Couldn't set the hotkey: already registered");
     render(<Settings caps={BASICS} />);
@@ -577,7 +639,7 @@ describe("Settings", () => {
   });
 
   it("names no OK the agent waits for in its notify label or anywhere else on the page", () => {
-    expect(settingsSource).toContain("Notify me when the agent finishes or is blocked while");
+    expect(settingsSource).toContain("Desktop notifications");
     expect(settingsSource).not.toContain("needs an OK");
   });
 
@@ -585,7 +647,7 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, summonHotkey: false }} />);
     expect(await screen.findByLabelText("Start Nyx Agent when you sign in")).toBeInTheDocument();
     expect(screen.queryByLabelText(/from anywhere with/)).toBeNull();
-    expect(screen.getByLabelText(/Notify me when the agent finishes or is blocked/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Desktop notifications")).toBeInTheDocument();
   });
 
   it("shows a keychain error instead of hanging", async () => {
@@ -1267,5 +1329,22 @@ describe("Settings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Open Diagnostics" }));
     expect(screen.getByText("Labs panel")).toBeInTheDocument();
     expect(screen.queryByText("Error reports panel")).toBeNull();
+  });
+
+  it("jumps from Privacy Set up Local AI link to Local AI when localAi capability is enabled", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Privacy & data");
+    expect(screen.getByText("Privacy panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set up Local AI" }));
+    expect(screen.getByText("Local AI panel")).toBeInTheDocument();
+    expect(screen.queryByText("Privacy panel")).toBeNull();
+    unmount();
+
+    render(<Settings caps={{ ...DESKTOP, localAi: false }} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Privacy & data");
+    expect(screen.queryByRole("button", { name: "Set up Local AI" })).toBeNull();
   });
 });

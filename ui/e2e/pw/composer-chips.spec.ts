@@ -17,6 +17,8 @@ type Setup = {
   /** Close the side column. */
   wide?: boolean;
   theme?: string;
+  /** Turn Settings → Behavior → Sentence autocomplete on. */
+  autocomplete?: boolean;
 };
 
 const THREE: Chip[] = [
@@ -37,6 +39,8 @@ async function open(page: Page, setup: Setup) {
   await page.addInitScript((given) => {
     // Runs before the stub is there: wrap it when the page's own code asks.
     let stub: Window["__TAURI_INTERNALS__"];
+    const ghostSuggestCalls: string[] = [];
+    (window as unknown as { __ghostSuggestCalls?: string[] }).__ghostSuggestCalls = ghostSuggestCalls;
     Object.defineProperty(window, "__TAURI_INTERNALS__", {
       configurable: true,
       get: () => stub,
@@ -44,9 +48,13 @@ async function open(page: Page, setup: Setup) {
         const real = next.invoke.bind(next);
         const gone = new Set<string>();
         next.invoke = async (cmd, args) => {
-          const a = (args ?? {}) as { id?: string; picked?: boolean };
+          const a = (args ?? {}) as { id?: string; picked?: boolean; answer?: string; draft?: string };
           if (cmd === "chip_outcome") {
             if (a.picked === false) gone.add(a.id ?? "");
+            return true;
+          }
+          if (cmd === "settle_hidden_chip") {
+            if (a.answer === "undo") gone.delete(a.id ?? "");
             return true;
           }
           if (cmd === "quick_chips") {
@@ -70,17 +78,38 @@ async function open(page: Page, setup: Setup) {
             const models = (await real(cmd, args)) as { openrouter: object };
             return { ...models, openrouter: { ...models.openrouter, connection: "connected" } };
           }
+          if (cmd === "get_behavior" && given.autocomplete) {
+            const behavior = (await real(cmd, args)) as {
+              closeToTray: boolean;
+              behavior: Record<string, unknown>;
+            };
+            return {
+              ...behavior,
+              behavior: { ...behavior.behavior, autocomplete: true },
+            };
+          }
+          if (cmd === "composer_ghost_suggest") {
+            ghostSuggestCalls.push(typeof a.draft === "string" ? a.draft : "");
+            return " world";
+          }
           if (cmd === "send_chat" && given.streaming) return new Promise(() => {});
           return real(cmd, args);
         };
         stub = next;
       },
     });
-  }, { chips: setup.chips ?? THREE, project: setup.project, shot: setup.shot, models: setup.models, streaming: setup.streaming });
+  }, {
+    chips: setup.chips ?? THREE,
+    project: setup.project,
+    shot: setup.shot,
+    models: setup.models,
+    streaming: setup.streaming,
+    autocomplete: setup.autocomplete ?? false,
+  });
   await bootShell(page, setup.theme);
   await openView(page, "Chat");
   if (setup.wide) await page.addStyleTag({ content: ".chat-side { display: none !important; }" });
-  await expect(page.getByRole("group", { name: "Suggestions" })).toBeVisible();
+  await expect(page.getByRole("toolbar", { name: "Suggestions" })).toBeVisible();
   if (setup.streaming) {
     await box(page).fill("the build failed");
     await box(page).press("Enter");
@@ -194,10 +223,16 @@ for (const [width, height] of SCREENS) {
     expect(row.chips.length + hidden).toBe(6);
   });
 
-  test(`${width}x${height}: a running reply keeps Stop and Send clear of the chips`, async ({ page }) => {
+  test(`${width}x${height}: a running reply hides suggestions and keeps Stop clear`, async ({ page }) => {
     await open(page, { width, height, streaming: true });
-    checkRow(await readRow(page));
-    await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeDisabled();
+    await expect(page.getByRole("group", { name: "Suggestions" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Continue", exact: true })).toHaveCount(0);
+    const scrolls = await page.evaluate(() => {
+      const form = document.querySelector("form.composer")!;
+      const chat = form.closest(".chat")!;
+      return [document.documentElement, chat, form].map((el) => el.scrollWidth - el.clientWidth);
+    });
+    expect(scrolls).toEqual([0, 0, 0]);
     await page.locator("form.composer").getByRole("button", { name: "Stop" }).click({ trial: true });
   });
 }
@@ -246,8 +281,54 @@ test("dismissing every chip never moves the composer, and the rest center again"
     expect(row.form).toEqual(before);
   }
   await page.getByRole("button", { name: "Hide Roast my build" }).click();
-  await expect(page.getByRole("group", { name: "Suggestions" })).toHaveCount(0);
+  await expect(page.getByRole("toolbar", { name: "Suggestions" })).toHaveCount(0);
   expect((await readRow(page)).form).toEqual(before);
+});
+
+for (const [width, height] of [
+  [1280, 800],
+  [1920, 1080],
+  [2560, 1440],
+  [3440, 1440],
+  [600, 800],
+] as const) {
+  test(`${width}x${height}: the Undo note floats over the chat, whole, and moves nothing`, async ({ page }) => {
+    await open(page, { width, height });
+    const before = (await readRow(page)).form;
+    await page.getByRole("button", { name: "Hide Continue" }).click();
+    const note = page.getByRole("group", { name: "Hidden suggestion" });
+    await expect(note).toBeVisible();
+    await page.waitForTimeout(300);
+    const row = await readRow(page);
+    checkRow(row);
+    expect(row.form).toEqual(before);
+    const at = (await note.boundingBox())!;
+    expect(at.x).toBeGreaterThanOrEqual(before.left);
+    expect(at.x + at.width).toBeLessThanOrEqual(before.right);
+    expect(at.y + at.height).toBeLessThanOrEqual(before.top);
+    expect(Math.abs(at.x + at.width / 2 - (before.left + before.right) / 2)).toBeLessThanOrEqual(1);
+    await expect(box(page)).toBeFocused();
+    await note.getByRole("button", { name: "Don't suggest again" }).click({ trial: true });
+    await note.getByRole("button", { name: "Undo" }).click();
+    await expect(note).toHaveCount(0);
+    // Back where it was: first, or under +N where only that much fits.
+    await expect(page.locator(".quick-chips-items .quick-chip-label").first()).toHaveText("Continue");
+    expect((await readRow(page)).form).toEqual(before);
+  });
+}
+
+test("Shift+click and Shift+Enter put a chip in the box and send nothing", async ({ page }) => {
+  await open(page, { width: 1920, height: 1080 });
+  // The stubbed chat already holds a message.
+  const said = await page.locator('[data-role="user"]').allTextContents();
+  await page.getByRole("button", { name: "Continue", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(box(page)).toHaveValue("Continue");
+  await expect(box(page)).toBeFocused();
+  await box(page).fill("");
+  await page.getByRole("button", { name: "Roast my build", exact: true }).focus();
+  await page.keyboard.press("Shift+Enter");
+  await expect(box(page)).toHaveValue("Roast my build");
+  expect(await page.locator('[data-role="user"]').allTextContents()).toEqual(said);
 });
 
 test("chips that lose their room open from +N, on screen, and come back when it widens", async ({ page }) => {
@@ -290,3 +371,30 @@ test("every composer menu still opens in full, clear of the chips", async ({ pag
   await box(page).fill("see @file:src/C");
   await page.getByRole("option", { name: "src/Chat.tsx" }).click({ trial: true });
 });
+
+for (const [width, height] of [
+  [1280, 720],
+  [1920, 1080],
+  [2560, 1440],
+  [3440, 1440],
+] as const) {
+  test(`AC-6 ${width}x${height}: empty composer shows only the placeholder (no ghost)`, async ({
+    page,
+  }, testInfo) => {
+    await open(page, { width, height, autocomplete: true });
+    const input = box(page);
+    await input.focus();
+    await page.waitForTimeout(500);
+    await expect(input).toHaveValue("");
+    await expect(input).toHaveAttribute("placeholder", /Message/);
+    await expect(page.locator(".composer-ghost")).toHaveCount(0);
+    const calls = await page.evaluate(
+      () => (window as unknown as { __ghostSuggestCalls?: string[] }).__ghostSuggestCalls ?? [],
+    );
+    expect(calls).toEqual([]);
+    await page.locator("form.composer").screenshot({
+      path: testInfo.outputPath(`empty-composer-ghost-${width}x${height}.png`),
+    });
+    checkRow(await readRow(page));
+  });
+}

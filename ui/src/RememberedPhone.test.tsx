@@ -52,6 +52,12 @@ vi.mock("./api", async (importOriginal) => {
     getHubJoin: vi.fn().mockResolvedValue({ joined: false, address: "", computer: "" }),
     getRemoteFleetStatus: vi.fn().mockResolvedValue({ connected: false, url: "" }),
     getFleetLinks: vi.fn().mockResolvedValue([]),
+    getSyncRecoveryStatus: vi.fn().mockResolvedValue({
+      phase: "healthy",
+      records: [],
+      rebuildFailures: 0,
+      outboundPaused: false,
+    }),
   };
 });
 

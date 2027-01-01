@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import * as plateQueueApi from "./plateQueueApi";
 import * as sendApi from "./sendApi";
 import { SendPanel, type SendHandle } from "./SendPanel";
 
@@ -27,6 +28,10 @@ vi.mock("./sendApi", async () => {
     sendDiscardCard: vi.fn(),
   };
 });
+
+vi.mock("./plateQueueApi", () => ({
+  queueAdd: vi.fn(),
+}));
 
 const INSPECT: sendApi.SendInspect = {
   file: "bird.gcode.3mf",
@@ -270,8 +275,8 @@ describe("SendPanel", () => {
     await user.click(btn);
 
     const group = await screen.findByRole("group", { name: "Approve print start" });
-    expect(within(group).getByText("Filament 1 → Slot A1")).toBeVisible();
-    expect(within(group).getByText("Filament 2 → Slot A2")).toBeVisible();
+    expect(within(group).getByText("Filament 1 (T0) → Slot A1")).toBeVisible();
+    expect(within(group).getByText("Filament 2 (T1) → Slot A2")).toBeVisible();
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
 
     vi.mocked(sendApi.sendApprovePrint).mockRejectedValueOnce(
@@ -282,6 +287,24 @@ describe("SendPanel", () => {
     expect(sendApi.sendApprovePrint).toHaveBeenCalledWith(7);
     expect(await screen.findByRole("alert")).toHaveTextContent("Moonraker box.map did not match");
     expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
+  });
+
+  it("names the tools a file really uses on the approval card", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendPreparePrint).mockResolvedValueOnce({
+      ...CARD,
+      mappings: [
+        { tool: 1, toolId: "T1B", slotLabel: "A2", tCode: "T1B" },
+        { tool: 3, toolId: "T1D", slotLabel: "A4", tCode: "T1D" },
+      ],
+    });
+    render(<SendPanel file="sparse.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    const btn = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    await user.click(btn);
+    const group = await screen.findByRole("group", { name: "Approve print start" });
+    expect(within(group).getByText("Filament 2 (T1) → Slot A2")).toBeVisible();
+    expect(within(group).getByText("Filament 4 (T3) → Slot A4")).toBeVisible();
   });
 
   it("discards an open approval card when the panel goes to another file", async () => {
@@ -781,5 +804,55 @@ describe("SendPanel", () => {
     await user.click(findAfterSecond);
     expect(await screen.findByText("K2 Plus")).toBeVisible();
     expect(api.printLabDiscoverPrinters).toHaveBeenCalledTimes(3);
+  });
+
+  it("Add to queue preserves K2 CFS mappings even while the printer is busy", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({
+      printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }],
+    });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({
+      ...INSPECT,
+      printerBusy: "printing",
+    });
+    vi.mocked(plateQueueApi.queueAdd).mockResolvedValue({
+      printer: "K2 Plus",
+      phase: "queued",
+      statusLine: "1 plate queued — click Review and start when ready.",
+      nextItemId: "pq-1",
+      offline: false,
+      bedTempC: 60,
+      awaitingCooldown: false,
+      bedCooled: false,
+      cooledAtTempC: null,
+      approvingItemId: null,
+      items: [],
+    });
+
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={() => undefined}
+      />,
+    );
+
+    const addBtn = await screen.findByRole("button", { name: "Add to queue" });
+    await waitFor(() => expect(addBtn).toBeEnabled());
+    await user.click(addBtn);
+
+    await waitFor(() =>
+      expect(plateQueueApi.queueAdd).toHaveBeenCalledWith(
+        expect.objectContaining({
+          printer: "K2 Plus",
+          file: "bird.gcode.3mf",
+          skipSelfTest: false,
+          mappings: expect.arrayContaining([
+            expect.objectContaining({ tool: 0, boxId: 1, slotId: 0 }),
+          ]),
+        }),
+      ),
+    );
+    expect(await screen.findByText("Queued bird.gcode.3mf for K2 Plus.")).toBeVisible();
   });
 });
