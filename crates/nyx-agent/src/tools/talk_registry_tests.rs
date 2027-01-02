@@ -295,6 +295,7 @@ fn print_lab_chat_offers_its_tools_up_front_and_other_chats_do_not() {
 #[test]
 fn main_chat_3d_model_ask_loads_cad_and_prep_tools_up_front() {
     let s = "shell-main-chat-3d-ask";
+    let comfy = crate::tools::cad::offer_gen3d_for_tests();
     let before = turn(s, &chat(), ON);
     for name in [
         "cad_status",
@@ -325,6 +326,18 @@ fn main_chat_3d_model_ask_loads_cad_and_prep_tools_up_front() {
         );
     }
     assert!(wire(&after).starts_with(wire(&before).trim_end_matches(']')));
+
+    // Without a ComfyUI backend only cad_gen3d drops out.
+    drop(comfy);
+    let no_gen3d = names(&turn(s, &chat(), ON));
+    for name in PRINTABLE_3D_TOOLS {
+        assert_eq!(
+            no_gen3d.iter().any(|n| n == name),
+            *name != "cad_gen3d",
+            "{name}: {no_gen3d:?}"
+        );
+    }
+    let _comfy = crate::tools::cad::offer_gen3d_for_tests();
 
     // Read-only chat excludes write CAD/print3d tools while keeping cad_status.
     let ro = "shell-main-chat-3d-ask-ro";

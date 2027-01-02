@@ -434,7 +434,8 @@ pub const IMAGE_GENERATE: &str = "image_generate";
 /// The short-video tool.
 pub const VIDEO_GENERATE: &str = "video_generate";
 /// CAD and model-prep Print Lab tools loaded up front for printable 3D model
-/// asks in main chat (excludes printer-control actions).
+/// asks in main chat (excludes printer-control actions). Each tool's own
+/// visibility still applies, so `cad_gen3d` shows only with a backend.
 pub const PRINTABLE_3D_TOOLS: &[&str] = &[
     "cad_status",
     "cad_compile",

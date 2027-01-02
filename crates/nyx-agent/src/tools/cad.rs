@@ -215,6 +215,12 @@ impl ForceComfy {
     }
 }
 
+/// Tests only: offers `cad_gen3d` on this thread while the guard lives.
+#[cfg(test)]
+pub(crate) fn offer_gen3d_for_tests() -> impl Drop {
+    ForceComfy::set(&tests::spawn_fake_comfyui(tests::ALL_NODES))
+}
+
 #[cfg(test)]
 impl Drop for ForceComfy {
     fn drop(&mut self) {
