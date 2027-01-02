@@ -1,0 +1,1 @@
+- Connectors and web tools: a connector call, web search, page fetch or mod search that repeats a remembered note now goes through and is logged as memory. Offline only and the grants for AI providers and hub hand-offs still apply, and `/privacy` describes this correctly.
