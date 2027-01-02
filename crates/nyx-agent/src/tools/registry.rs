@@ -259,6 +259,11 @@ pub(crate) fn bound_chat_only() -> bool {
     current_session().is_some_and(|s| crate::code_guard::is_chat_only(&s))
 }
 
+/// Whether the chat bound to this thread has a project attached.
+pub(crate) fn bound_project_chat() -> bool {
+    current_session().is_some_and(|s| crate::code_guard::is_project_chat(&s))
+}
+
 fn current_session() -> Option<String> {
     SESSION.with(|cell| cell.borrow().clone())
 }

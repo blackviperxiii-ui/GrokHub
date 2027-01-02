@@ -25,6 +25,7 @@ pub const PLAN_SIDECAR_VERSION: u32 = 2;
 /// Keep at most this many retired/dismissed plans per session.
 const RETAINED_FINISHED_PLANS: usize = 10;
 
+pub(crate) mod code_evidence;
 pub(crate) mod self_update;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -72,7 +73,7 @@ pub struct SessionCall<'a> {
 }
 
 pub fn schemas() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "type": "function",
             "name": "todo_write",
@@ -178,7 +179,12 @@ pub fn schemas() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    if crate::tools::registry::bound_project_chat() {
+        tools[0]["parameters"]["properties"]["todos"]["items"]["properties"]["kind"] =
+            code_evidence::kind_schema();
+    }
+    tools
 }
 
 pub fn try_run(call: SessionCall<'_>) -> Option<(ToolOutput, Usage)> {
@@ -750,6 +756,7 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         let ev = map.entry(session.to_string()).or_default();
+        ev.project = code_evidence::scoped(session);
         match apply_todos_validated(&mut current, &value, ev, false) {
             Ok(rejected) => rejected,
             Err(err) => return ToolOutput::err(err),
@@ -987,6 +994,9 @@ struct RunEvidence {
     next_seq: u64,
     latest_write_seq: u64,
     records: Vec<EvidenceRecord>,
+    /// A project chat's rules apply ([`code_evidence`]).
+    project: bool,
+    batch: code_evidence::Batch,
 }
 
 impl RunEvidence {
@@ -1482,7 +1492,7 @@ fn validate_completion(
     {
         return Ok("helper:pass".into());
     }
-    let required = infer_required_kind(candidate);
+    let required = code_evidence::required(candidate, evidence.project);
     if required == EvidenceKind::TextOnly {
         let has_output = allow_text_delivery
             || !candidate.findings.is_empty()
@@ -1518,47 +1528,60 @@ fn validate_completion(
             EvidenceKind::Other => true,
         }
     };
-    let pick = evidence
-        .records
-        .iter()
-        .position(|r| {
-            r.step_id.as_deref() == Some(step_id)
-                && matches_kind(r)
-                && evidence_matches_step(r, candidate)
-        })
-        .or_else(|| {
-            evidence
-                .records
-                .iter()
-                .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
-        })
-        .or_else(|| {
-            evidence.records.iter().position(|r| {
-                if r.step_id.is_some() || !matches_kind(r) {
-                    return false;
-                }
-                if r.kind == EvidenceKind::ReadSearch || required == EvidenceKind::ReadSearch {
-                    if r.seq < evidence.latest_write_seq {
-                        return false;
-                    }
-                    if is_new_plan {
-                        return required != EvidenceKind::ReadSearch
-                            || evidence_matches_step(r, candidate);
-                    }
-                    return prior.is_some_and(|p| p.status == "in_progress")
-                        && evidence_matches_step(r, candidate);
-                }
-                true
-            })
-        })
-        .or_else(|| {
-            evidence.records.iter().position(|r| {
-                r.step_id.is_some()
-                    && r.consumed_by.is_none()
+    let ordered = evidence.project && single_use;
+    let pick = if ordered {
+        let pick = code_evidence::pick(evidence, required, matches_kind);
+        let seq = pick.map(|i| evidence.records[i].seq);
+        evidence.batch.closed(required, seq);
+        pick
+    } else {
+        None
+    };
+    let pick = if ordered {
+        pick
+    } else {
+        evidence
+            .records
+            .iter()
+            .position(|r| {
+                r.step_id.as_deref() == Some(step_id)
                     && matches_kind(r)
                     && evidence_matches_step(r, candidate)
             })
-        });
+            .or_else(|| {
+                evidence
+                    .records
+                    .iter()
+                    .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
+            })
+            .or_else(|| {
+                evidence.records.iter().position(|r| {
+                    if r.step_id.is_some() || !matches_kind(r) {
+                        return false;
+                    }
+                    if r.kind == EvidenceKind::ReadSearch || required == EvidenceKind::ReadSearch {
+                        if r.seq < evidence.latest_write_seq {
+                            return false;
+                        }
+                        if is_new_plan {
+                            return required != EvidenceKind::ReadSearch
+                                || evidence_matches_step(r, candidate);
+                        }
+                        return prior.is_some_and(|p| p.status == "in_progress")
+                            && evidence_matches_step(r, candidate);
+                    }
+                    true
+                })
+            })
+            .or_else(|| {
+                evidence.records.iter().position(|r| {
+                    r.step_id.is_some()
+                        && r.consumed_by.is_none()
+                        && matches_kind(r)
+                        && evidence_matches_step(r, candidate)
+                })
+            })
+    };
     if let Some(idx) = pick {
         let rec = &mut evidence.records[idx];
         if single_use
@@ -1679,7 +1702,7 @@ pub(crate) fn reopen_steps_for_steer(session: &str, steer_text: &str) -> bool {
         if row.status != "completed" {
             continue;
         }
-        let kind = infer_required_kind(row);
+        let kind = code_evidence::required(row, code_evidence::scoped(session));
         if kind == EvidenceKind::ReadSearch {
             continue;
         }
@@ -2086,7 +2109,11 @@ fn apply_todos_validated(
     let is_new_plan = !merge && before.is_empty();
     apply_todos(todos, value)?;
     let mut rejected = Vec::new();
-    for row in todos.iter_mut() {
+    if evidence.project {
+        evidence.batch = code_evidence::Batch::of(todos, &before);
+    }
+    for at in code_evidence::order(todos, evidence.project) {
+        let row = &mut todos[at];
         if row.status != "completed" {
             if row.status != "in_progress" {
                 row.evidence = None;
@@ -2113,6 +2140,7 @@ fn apply_todos_validated(
             }
         }
     }
+    evidence.batch = code_evidence::Batch::default();
     if !rejected.is_empty() && !todos.iter().any(|r| r.status == "in_progress") {
         if let Some(row) = todos.iter_mut().find(|r| r.status == "pending") {
             row.status = "in_progress".to_string();
@@ -4761,3 +4789,6 @@ mod project_navigation_tests {
             .join("\n")
     }
 }
+
+#[cfg(test)]
+mod code_evidence_tests;

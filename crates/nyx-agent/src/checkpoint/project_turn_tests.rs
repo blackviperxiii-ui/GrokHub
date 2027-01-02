@@ -50,6 +50,7 @@ pub(crate) struct Script {
     steps: Mutex<VecDeque<Step>>,
     reply: Mutex<String>,
     seen: Mutex<Vec<Vec<InputItem>>>,
+    tools: Mutex<Vec<Value>>,
 }
 
 impl Script {
@@ -62,6 +63,9 @@ impl Script {
         }
         let mut seen = self.seen.lock().unwrap();
         seen.push(req.input.clone());
+        if seen.len() == 1 {
+            *self.tools.lock().unwrap() = req.tools.clone();
+        }
         match self.steps.lock().unwrap().pop_front() {
             Some((name, args)) => TurnOutput {
                 calls: vec![FunctionCall {
@@ -221,6 +225,17 @@ impl Chat {
             _online: online,
             _local: forced,
         }
+    }
+
+    /// The schema of tool `name` the last turn offered.
+    pub(crate) fn offered(&self, name: &str) -> Value {
+        let tools = self.script.tools.lock().unwrap();
+        tools
+            .iter()
+            .map(|t| t.get("function").unwrap_or(t))
+            .find(|t| t["name"] == name)
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     pub(crate) fn turn(&mut self, ask: &str, steps: Vec<Step>) -> Turn {

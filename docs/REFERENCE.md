@@ -181,6 +181,8 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 
 The names are `cargo`, `clippy`, `npm`, `tsc`, `eslint`, `pytest`, `ruff`, `go`, `e2e` and `rustc`. `default` covers each one not listed.
 
+Todos closed together in a project chat take their evidence in the order the work happened, so an edit and the passing tests after it close both. `todo_write` offers the kind `connector` there, and the older `update` counts as a file edit unless the step names an outside service.
+
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
 - A reply is running, helper work is open, or the project is in the middle of a merge.
