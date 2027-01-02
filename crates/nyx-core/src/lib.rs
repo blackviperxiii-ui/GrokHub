@@ -451,10 +451,9 @@ pub use chat::{
     model_for_mode, needs_auth_banner, paint_connect_banner, parse_chat_content,
     parse_chat_reasoning, parse_model_reasoning, parse_model_text, parse_reasoning_effort,
     parse_responses_reasoning, parse_responses_text, quick_effort, reasoning_effort_for,
-    reasoning_effort_for_mode,
-    responses_request_body, responses_request_body_images, responses_url, should_failover_status,
-    BACKGROUND_EFFORT, CABIN_FAST_FALLBACK, CABIN_FAST_MODEL, DEFAULT_MODEL, REASONING_EFFORTS,
-    XAI_BASE,
+    reasoning_effort_for_mode, responses_request_body, responses_request_body_images,
+    responses_url, should_failover_status, BACKGROUND_EFFORT, CABIN_FAST_FALLBACK,
+    CABIN_FAST_MODEL, DEFAULT_MODEL, REASONING_EFFORTS, XAI_BASE,
 };
 pub use chat_job::{
     apply_job_error, apply_stream_snapshot, chat_run_action, chat_run_dot_alpha, chat_run_hint,
