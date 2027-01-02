@@ -216,6 +216,78 @@ describe("pairing completion", () => {
     expect(onPaired).toHaveBeenCalledTimes(1);
   });
 
+  async function confirmInFlight() {
+    const onPaired = vi.fn();
+    const answer = deferred<PendingPairView | null>();
+    api.getSharePendingPair.mockResolvedValue(pending({ remoteConfirmed: true }));
+    api.confirmSharePair.mockReturnValue(answer.promise);
+    const view = render(<ShareHost onPaired={onPaired} />);
+    await advance();
+    fireEvent.click(button("Codes match"));
+    expect(api.confirmSharePair).toHaveBeenCalledWith("s1", true);
+    const poll = async (next: PendingPairView | null) => {
+      api.getSharePendingPair.mockResolvedValue(next);
+      await advance(1500);
+    };
+    const finish = async (state: PairSessionState = "paired") => {
+      answer.resolve(pending({ state, localConfirmed: true, remoteConfirmed: true }));
+      await advance();
+    };
+    return { onPaired, view, poll, finish };
+  }
+
+  const newer = pending({ sessionId: "s2", peerName: "Tablet" });
+
+  it("notifies once when a poll clears the session before the confirmation returns paired", async () => {
+    const { onPaired, poll, finish } = await confirmInFlight();
+    await poll(null);
+    expect(screen.queryByRole("region")).toBeNull();
+    expect(onPaired).not.toHaveBeenCalled();
+
+    await finish();
+    expect(onPaired).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("region")).toBeNull();
+
+    await poll(pending({ state: "paired" }));
+    await poll(null);
+    expect(onPaired).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a cleared session hidden when the confirmation is still waiting", async () => {
+    const { onPaired, poll, finish } = await confirmInFlight();
+    await poll(null);
+    await finish("verifying");
+    expect(screen.queryByRole("region")).toBeNull();
+    expect(onPaired).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (PendingPairView | null)[]]>([
+    ["replaces it", [newer]],
+    ["replaces it and is then cleared", [newer, null]],
+    ["follows an empty poll", [null, newer]],
+  ])("drops an older confirmation when a newer session %s", async (_name, polls) => {
+    const { onPaired, poll, finish } = await confirmInFlight();
+    for (const next of polls) await poll(next);
+    await finish();
+    expect(onPaired).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Confirm pairing with Laptop" })).toBeNull();
+    if (polls.at(-1)) expect(button("Codes match")).toBeEnabled();
+
+    await poll({ ...newer, state: "paired" });
+    expect(onPaired).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, PendingPairView | null]>([
+    ["shown", pending({ remoteConfirmed: true })],
+    ["cleared", null],
+  ])("drops a confirmation for a %s session after unmount", async (_name, last) => {
+    const { onPaired, view, poll, finish } = await confirmInFlight();
+    await poll(last);
+    view.unmount();
+    await finish();
+    expect(onPaired).not.toHaveBeenCalled();
+  });
+
   it("finishes a join once when a poll and a decision overlap", async () => {
     const onDone = vi.fn();
     const onUpdated = vi.fn();

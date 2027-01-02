@@ -288,6 +288,12 @@ function useDecision(sessionId: string | null) {
   return { busy, error: failure && failure.sessionId === sessionId ? failure.message : null, run };
 }
 
+interface LatestSession {
+  session: PendingPairView;
+  /** A poll found no session. The hub removes one as soon as pairing is finalized. */
+  cleared: boolean;
+}
+
 /** Locally rendered QR code + incoming mutual verification card on Share side. */
 export function ShareQrPanel({
   shareOn,
@@ -302,9 +308,17 @@ export function ShareQrPanel({
 }) {
   const [qr, setQr] = useState<ShareQrView | null>(null);
   const [pending, setPending] = useState<PendingPairView | null>(null);
-  const pendingRef = useRef<PendingPairView | null>(null);
+  const latestRef = useRef<LatestSession | null>(null);
+  const mountedRef = useRef(false);
   const notifyPaired = useOncePerSession(onPaired);
   const decision = useDecision(pending?.sessionId ?? null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!shown || !shareOn || !shareCode) return;
@@ -327,7 +341,8 @@ export function ShareQrPanel({
   const activeQr = shown && shareOn && shareCode && qr?.code === shareCode ? qr : null;
 
   function show(next: PendingPairView | null) {
-    pendingRef.current = next;
+    if (next) latestRef.current = { session: next, cleared: false };
+    else if (latestRef.current) latestRef.current.cleared = true;
     setPending(next);
     if (next?.state === "paired") notifyPaired(next.sessionId);
   }
@@ -345,8 +360,14 @@ export function ShareQrPanel({
       choice,
       () => confirmSharePair(sessionId, choice === "confirm"),
       (next) => {
-        const current = pendingRef.current;
-        if (current?.sessionId !== sessionId || isTerminal(current.state)) return;
+        const latest = latestRef.current;
+        if (!mountedRef.current || latest?.session.sessionId !== sessionId) return;
+        if (isTerminal(latest.session.state)) return;
+        if (latest.cleared) {
+          // Keep the card closed and leave any newer poll alone.
+          if (next?.state === "paired") notifyPaired(sessionId);
+          return;
+        }
         dropStalePoll();
         show(next);
       },
