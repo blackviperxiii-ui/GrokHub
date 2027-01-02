@@ -2136,7 +2136,7 @@ fn draft_prediction_chips(draft_raw: &str) -> Vec<QuickChip> {
     if draft.len() >= 8 && draft.len() <= 60 && out.len() < 2 {
         out.push(chip(
             "pred-expand-draft",
-            "Expand & send",
+            "Expand this",
             &format!("{draft}. Be concrete and complete the goal. Use your tools if you need machine data."),
             ChipKind::Chat,
             100.0,
@@ -6924,5 +6924,13 @@ mod tests {
         );
         remember_chip_dismiss(&mut mem, &late, 9_000, 9);
         assert!(chip_dismissed_for_good(&mem, &late));
+    }
+
+    #[test]
+    fn the_draft_expansion_chip_offers_to_expand_only() {
+        let row = draft_prediction_chips("plan a trip");
+        assert_eq!(ids(&row), ["pred-expand-draft"]);
+        assert_eq!(row[0].label, "Expand this");
+        assert!(row[0].value.starts_with("plan a trip. "));
     }
 }
