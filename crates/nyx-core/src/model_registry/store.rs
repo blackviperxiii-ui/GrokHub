@@ -119,6 +119,7 @@ pub fn load_registry(config_dir: &Path) -> Registry {
     super::builtin::install_overrides(config_dir);
     let mut reg: Registry = read_json(&registry_path(config_dir)).unwrap_or_default();
     reg.retire_catalog_rows(crate::now_ms(), &mut Vec::new());
+    super::grok5::remember(&reg);
     reg
 }
 
@@ -132,6 +133,7 @@ pub fn save_quota(config_dir: &Path, quota: &super::quota::QuotaLedger) -> Resul
 }
 
 pub fn save_registry(config_dir: &Path, reg: &Registry) -> Result<(), String> {
+    super::grok5::remember(reg);
     write_json(&registry_path(config_dir), reg)
 }
 

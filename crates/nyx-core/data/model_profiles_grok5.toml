@@ -1,0 +1,42 @@
+# The Grok 5 beta profile, loaded after data/model_profiles.toml with the
+# same schema. Prices are list prices in USD cents per 100M tokens
+# ($1 per 1M = 10_000). No alias is published: aliases come only from the
+# account's own /v1/language-models listing.
+
+schema = 1
+updated = "2027-01-02"
+
+[[model]]
+key = "grok-5-beta"
+name = "Grok 5 (beta)"
+provider = "xai"
+tier = "frontier"
+roles = ["long", "agentic"]
+caps = { chat = 95, code = 97, tools = 96, reasoning = 98, long_context = 92, vision = 90 }
+lane = { reasoning = 97, code = 84, long_context = 87, tools = 92 }
+best_for = ["reasoning", "hard_code", "agentic", "long_context", "tools"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 40
+tool_reliability = 95
+why = "xAI frontier beta for hard reasoning, hard code, agentic and long-context work; not casual chat."
+prompt = 20_000
+cached = 2_000
+completion = 60_000
+prompt_long = 40_000
+completion_long = 120_000
+long_threshold = 256_000
+context = 576_000
+max_output = 128_000
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+efforts = ["low", "medium", "high", "max"]
+default_effort = "medium"
+thinking_off = false
+source = "docs.x.ai (grok-5-beta model page, pricing, reasoning guide)"
+verified = "2027-01-02"
+estimate = ["caps", "lane", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+note = "Beta price is 50% off list: $1.00 input, $0.10 cached, $3.00 output per 1M tokens under 256k prompt tokens; $2.00, $0.20, $6.00 at 256k or more. List prices are stored. API access is limited to selected enterprise teams. Sources: https://docs.x.ai/developers/models/grok-5-beta https://docs.x.ai/developers/pricing https://docs.x.ai/developers/model-capabilities/text/reasoning"

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nyx_core::model_registry::grok5;
 use nyx_core::wire::{Thought, ThoughtSource};
 use serde_json::{json, Value};
 
@@ -1187,11 +1188,13 @@ pub fn responses_body(req: &ResponsesRequest) -> Value {
         body["max_turns"] = json!(turns);
     }
     // Normalize here too, so a saved legacy level (e.g. `minimal`) never reaches the wire.
-    let effort = req
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .map(|e| nyx_core::parse_reasoning_effort(e).unwrap_or(e));
+    let effort = req.effort.as_deref().map(str::trim);
+    let effort = if grok5::is_grok5(model) {
+        // Grok 5 takes only its own menu: `max` stays, `xhigh` is `max`.
+        effort.and_then(|e| nyx_core::reasoning_effort_for(model, e))
+    } else {
+        effort.map(|e| nyx_core::reasoning_effort_for(model, e).unwrap_or(e))
+    };
     // Only a model that takes an effort gets one: the rest answer HTTP 400 (2.10.97).
     // A non-grok id isn't ours to judge.
     let takes_effort = nyx_core::accepts_reasoning_effort(model)
@@ -1254,7 +1257,37 @@ pub(crate) fn rides_chat_socket(req: &ResponsesRequest) -> bool {
 
 /// An xAI Grok id as the Responses API takes it (not an OpenRouter slug).
 pub fn is_grok_model(model: &str) -> bool {
-    model.trim().to_ascii_lowercase().starts_with("grok-")
+    model.trim().to_ascii_lowercase().starts_with("grok-") || grok5::is_grok5(model)
+}
+
+/// xAI refused Grok 5 to this account: take it out of routing until the
+/// next catalog refresh and hand the turn to failover. It goes out as a
+/// 404, so it neither reads as a refused key nor cools the other Grok models.
+fn grok5_denied(model: &str, err: ClientError) -> ClientError {
+    if !grok5::is_grok5(model) {
+        return err;
+    }
+    let denied = match &err {
+        ClientError::KeyOffer { status, message } | ClientError::Auth { status, message } => {
+            !crate::plan_room::plan_refusal(*status, message)
+                && grok5::access_denied(*status, message)
+        }
+        ClientError::Protocol(m) => m
+            .strip_prefix("HTTP ")
+            .and_then(|r| r.split_once(':'))
+            .and_then(|(n, text)| Some((n.trim().parse().ok()?, text)))
+            .is_some_and(|(status, text)| grok5::access_denied(status, text)),
+        _ => false,
+    };
+    if !denied {
+        return err;
+    }
+    grok5::deny_saved(&crate::perm::app_config_dir());
+    ClientError::Server {
+        status: 404,
+        message: grok5::NO_ACCESS.into(),
+        retry_after_secs: None,
+    }
 }
 
 /// A Grok reasoning model: xAI returns its reasoning as an encrypted item that
@@ -1965,7 +1998,7 @@ impl ModelClient for XaiClient {
                 crate::circuit_breaker::global().release_probe(&cb_key);
             }
         }
-        out
+        out.map_err(|err| grok5_denied(&req.model, err))
     }
 
     fn compacts_server_side(&self) -> bool {
@@ -2201,12 +2234,12 @@ pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
 /// How often a stream that is waiting on xAI checks for Stop.
 const READ_POLL: Duration = Duration::from_millis(250);
 
-/// How long a stream may go quiet before it counts as stalled. High and
-/// xhigh effort can think in silence for minutes, so they get two and a half
-/// times the base (120 s becomes 300 s).
+/// How long a stream may go quiet before it counts as stalled. High, xhigh
+/// and max effort can think in silence for minutes, so they get two and a
+/// half times the base (120 s becomes 300 s).
 pub(crate) fn idle_for(effort: Option<&str>, base: Duration) -> Duration {
     match effort.map(str::trim) {
-        Some("high" | "xhigh") => base.saturating_mul(5) / 2,
+        Some("high" | "xhigh" | "max") => base.saturating_mul(5) / 2,
         _ => base,
     }
 }
@@ -2975,6 +3008,7 @@ mod tests {
         assert_eq!(idle_for(Some("medium"), base), base);
         assert_eq!(idle_for(Some("high"), base), Duration::from_secs(300));
         assert_eq!(idle_for(Some("xhigh"), base), Duration::from_secs(300));
+        assert_eq!(idle_for(Some("max"), base), Duration::from_secs(300));
         assert!(socket_read_timeout(base) > Duration::from_secs(300));
     }
 
@@ -3740,6 +3774,124 @@ mod tests {
         );
         assert_eq!(calls, 0);
         assert_eq!(out.unwrap_err(), ClientError::IdleTimeout);
+    }
+
+    #[test]
+    fn grok5_requests_carry_only_grok5_efforts() {
+        let sent = |model: &str, effort: Option<&str>| {
+            responses_body(&grok_req(model, effort))
+                .get("reasoning")
+                .cloned()
+        };
+        for (asked, want) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("max", "max"),
+            ("xhigh", "max"),
+        ] {
+            assert_eq!(
+                sent("grok-5-beta", Some(asked)),
+                Some(json!({"effort": want})),
+                "{asked}"
+            );
+        }
+        for asked in [Some("none"), Some("off"), Some("turbo"), None] {
+            assert_eq!(sent("grok-5-beta", asked), None, "{asked:?}");
+        }
+        assert_eq!(
+            sent("grok-4.7", Some("max")),
+            Some(json!({"effort": "xhigh"}))
+        );
+        assert_eq!(
+            sent("grok-4.3", Some("none")),
+            Some(json!({"effort": "none"}))
+        );
+        let body = responses_body(&grok_req("grok-5-beta", Some("high")));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn a_refused_grok5_call_leaves_routing_and_fails_over_without_retrying() {
+        use nyx_core::model_registry::store::{load_registry, save_registry};
+        use nyx_core::model_registry::{Listing, ModelMeta, ModelState, Registry, SourceKind};
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        let dir = crate::harness::test_dir("grok5-denied");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let row = |id: &str| ModelMeta {
+            context_length: Some(500_000),
+            ..ModelMeta::bare(id)
+        };
+        let mut reg = Registry::default();
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::XaiApi,
+                vec![row("grok-4.7"), row("grok-5-beta")],
+            )],
+            &[],
+            1,
+        );
+        save_registry(&dir, &reg).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/v1/responses",
+            listener.local_addr().unwrap().port()
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"code":"The caller does not have permission to execute the specified operation","error":"Your team does not have access to the model grok-5-beta."}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let client = XaiClient::new(
+            "sk-abcdefghijklmnopqrstuv",
+            AuthKind::ApiKey,
+            Duration::from_secs(5),
+        )
+        .with_loopback_url(&url)
+        .unwrap();
+        let call = |model: &str| {
+            ModelClient::stream(
+                &client,
+                &grok_req(model, None),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap_err()
+        };
+        let err = call("grok-5-beta");
+        assert_eq!(
+            err,
+            ClientError::Server {
+                status: 404,
+                message: "Grok 5 beta isn't available on this account.".into(),
+                retry_after_secs: None,
+            }
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(crate::route::live::xai_cant_answer(&err));
+        let after = load_registry(&dir);
+        assert_eq!(
+            after.get("grok-5-beta").unwrap().state,
+            ModelState::NotInPlan
+        );
+        assert_eq!(after.get("grok-4.7").unwrap().state, ModelState::Live);
+        // The same answer for another model is still a refused key.
+        assert!(matches!(
+            call("grok-4.7"),
+            ClientError::Auth { status: 403, .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

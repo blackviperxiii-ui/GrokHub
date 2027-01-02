@@ -677,7 +677,32 @@ const EMPTY_LEARNED = {
     decisions: [],
   },
 };
+const cloudRates = (input, cached, output) => ({ input, cached, output });
+const cloudPrices = (input, cached, output, longThreshold) => ({
+  rates: cloudRates(input, cached, output),
+  longRates: longThreshold ? cloudRates(input * 2, cached * 2, output * 2) : null,
+  longThreshold,
+});
+const cloudModel = (id, name, context, efforts, prices, over = {}) => ({
+  id, name, state: "available", reason: "", context, efforts, prices,
+  priceSource: "account", betaPrices: null, ...over,
+});
+const GROK4_EFFORTS = ["low", "medium", "high", "xhigh"];
+const CLOUD_MODELS = [
+  cloudModel("grok-5-beta", "Grok 5 (beta)", 576000, ["low", "medium", "high", "max"], cloudPrices(2, 0.2, 6, 256000), {
+    state: "unavailable",
+    reason: "Grok 5 beta isn't available on this account.",
+    priceSource: "list",
+    betaPrices: cloudPrices(1, 0.1, 3, 256000),
+  }),
+  cloudModel("grok-4.7", "Grok 4.7", 500000, GROK4_EFFORTS, cloudPrices(2, 0.5, 6, 200000)),
+  cloudModel("grok-4.6", "Grok 4.6", 500000, GROK4_EFFORTS, cloudPrices(2, 0.5, 6, 200000)),
+  cloudModel("grok-4.3", "Grok 4.3", 1000000, ["none", ...GROK4_EFFORTS], cloudPrices(1.25, 0.2, 2.5, 200000)),
+  cloudModel("grok-4.20-0309-non-reasoning", "Grok 4.20 (non-reasoning)", 1000000, [], cloudPrices(1.25, 0.2, 2.5, 200000)),
+  cloudModel("grok-code-fast-1", "Grok Code Fast 1", 256000, [], cloudPrices(1, 0.2, 2, null)),
+];
 const EMPTY_AI_MODELS = {
+  cloudModels: CLOUD_MODELS,
   providers: [],
   benched: [],
   table: [],
@@ -1221,6 +1246,11 @@ export function initScript(theme = "ops-dark") {
         case "ask_free_cloud":
           return window.__GROKHUB_FREE_CLOUD_ASK__ || "never";
         case "get_ai_models":
+          if (window.__GROKHUB_GROK5__) {
+            const [first, ...rest] = fix.aiModels.cloudModels;
+            return { ...fix.aiModels, cloudModels: [{ ...first, ...window.__GROKHUB_GROK5__ }, ...rest] };
+          }
+          return fix.aiModels;
         case "add_ai_provider":
         case "allow_ai_provider":
         case "remove_ai_provider":
