@@ -70,7 +70,6 @@ pub struct Chip {
 pub fn shell_view(nav: &str) -> Option<&'static str> {
     Some(match nav {
         "settings" => "settings",
-        "imagine" => "imagine",
         "history" => "history",
         "workboard" => "workboard",
         "pulse" => "pulse",
@@ -319,7 +318,6 @@ pub struct RowAsk<'a> {
 
 /// What a row keeps in this process between showing it and the tap: the
 /// ranker's notes (never saved) and the chips the page was given.
-#[derive(Default)]
 pub struct Rows {
     ranked: Vec<nyx_core::chip_rank::RankedChip>,
     shown: HashMap<String, Vec<QuickChip>>,
@@ -327,6 +325,32 @@ pub struct Rows {
     /// Kept after an Undo: the page shows it again before the next row.
     hidden: HashMap<String, QuickChip>,
     habits: Option<RowHabits>,
+    /// Rows draw by the date and this install's salt.
+    daily: bool,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self {
+            ranked: Vec::new(),
+            shown: HashMap::new(),
+            hidden: HashMap::new(),
+            habits: None,
+            // Unit tests expect the same rows on every run.
+            daily: !cfg!(test),
+        }
+    }
+}
+
+impl Rows {
+    /// Rows that draw the same on every day and install, for tests.
+    #[doc(hidden)]
+    pub fn fixed_seeds() -> Self {
+        Self {
+            daily: false,
+            ..Self::default()
+        }
+    }
 }
 
 /// What the person chose for a chip they had just hidden.
@@ -372,7 +396,11 @@ pub fn row(dir: &Path, rows: &Mutex<Rows>, ask: RowAsk<'_>) -> Vec<Chip> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (ask.surface, ask.chat.len(), ask.hour, ask.follow_ups.len()).hash(&mut h);
-        h.finish()
+        if held.daily {
+            nyx_core::chip_health::daily_seed(&mut mem, h.finish(), ask.now_ms, ask.hour)
+        } else {
+            h.finish()
+        }
     };
     let ctx = RankCtx {
         surface: ask.surface,
@@ -617,6 +645,16 @@ pub fn next_step(dir: &Path, rows: &Mutex<Rows>, surface: &str, now: u64) {
         return;
     }
     mem.ranker.last = held.ranked.clone();
+    // A project chat's composer is the `code` surface. The newest row of
+    // the two is the one that was up.
+    let in_project = surface == COMPOSER
+        && mem
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.client == ChipClient::App && matches!(e.surface.as_str(), COMPOSER | CODE))
+            .is_some_and(|e| e.surface == CODE);
+    let surface = if in_project { CODE } else { surface };
     nyx_core::log_chip_next_action(&mut mem, surface, ChipClient::App, now);
     // Saved under the lock: a tap and a row never write over each other.
     let _ = nyx_core::save_chip_memory(dir, &mem);
@@ -2020,6 +2058,157 @@ mod tests {
         // The same message asked again, and it worked.
         keep_turn(&dir, "shell-a", ups(LastTurn::default()));
         assert_eq!(follow_ups(&dir, "shell-a", 1), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn empty_ask(surface: &'static str, skill_count: u32, now_ms: u64) -> RowAsk<'static> {
+        RowAsk {
+            surface,
+            chat: &[],
+            draft: "",
+            follow_ups: &[],
+            last: LastTurn::default(),
+            skill_count,
+            last_project: "",
+            mode: "chat",
+            ai_ready: true,
+            first_run: false,
+            hour: 10,
+            weekday: 2,
+            quiet_hours: false,
+            now_ms,
+            extra: &[],
+            skills: &[],
+            lane: Lane::default(),
+            remote: false,
+        }
+    }
+
+    #[test]
+    fn a_pinned_chip_leads_every_empty_row() {
+        for skills in [0, 1, 2] {
+            let dir = temp_dir(&format!("pinned-{skills}"));
+            let rows = Mutex::new(Rows::default());
+            let mut mem = ChipMemory::default();
+            nyx_core::set_custom_chips(
+                &mut mem,
+                vec![nyx_core::UserChip {
+                    id: "c1".into(),
+                    label: "Standup".into(),
+                    value: "Write my standup notes for today.".into(),
+                    pinned: true,
+                }],
+            );
+            nyx_core::save_chip_memory(&dir, &mem).unwrap();
+            for n in 0..8 {
+                let surface = if n % 2 == 0 { COMPOSER } else { HOME };
+                let shown = row(&dir, &rows, empty_ask(surface, skills, 1_000 + n));
+                assert_eq!(
+                    shown.first().map(|c| c.id.as_str()),
+                    Some("custom:c1"),
+                    "{skills} skills, row {n}: {shown:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn every_page_a_chip_opens_exists() {
+        assert_eq!(
+            wire(
+                &chip("empty-imagine", "__nav:imagine", ChipKind::Nav),
+                "chat"
+            ),
+            None
+        );
+        let registry = include_str!("../../ui/src/features/views/viewRegistry.ts");
+        let exists = |view: &str| {
+            registry.contains(&format!("\n  {view}: {{ label:"))
+                || registry.contains(&format!("\n  \"{view}\": {{ label:"))
+        };
+        let dir = temp_dir("views");
+        let rows = Mutex::new(Rows::default());
+        let shown = row(&dir, &rows, empty_ask(HOME, 1, 1_000));
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown.iter().any(|c| c.view == Some("skills")), "{shown:?}");
+        for view in shown.iter().filter_map(|c| c.view) {
+            assert!(exists(view), "{view}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Each page the model is told to offer.
+        let offered = nyx_core::CHIP_TRAILER_RULE
+            .split_once("is one of: ")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .unwrap()
+            .0;
+        assert_eq!(offered.split(", ").count(), 7, "{offered}");
+        for target in offered.split(", ") {
+            let c = chip("reply-0", &format!("__nav:{target}"), ChipKind::Nav);
+            let view = wire(&c, "chat").and_then(|c| c.view);
+            assert!(view.is_some_and(exists), "{target}: {view:?}");
+        }
+    }
+
+    #[test]
+    fn held_back_hours_change_from_day_to_day() {
+        let dir = temp_dir("holdout-days");
+        let rows = Mutex::new(Rows {
+            daily: true,
+            ..Rows::default()
+        });
+        let mem = ChipMemory {
+            seed_salt: 42,
+            ..ChipMemory::default()
+        };
+        nyx_core::save_chip_memory(&dir, &mem).unwrap();
+        let mut days = Vec::new();
+        for day in 0..6u64 {
+            let mut held = Vec::new();
+            for hour in 0..24u8 {
+                let now = (20_000 + day) * 86_400_000 + u64::from(hour) * 3_600_000;
+                let ask = || RowAsk {
+                    hour,
+                    ..empty_ask(HOME, 1, now)
+                };
+                let empty = row(&dir, &rows, ask()).is_empty();
+                // The same boundary draws the same way.
+                assert_eq!(row(&dir, &rows, ask()).is_empty(), empty);
+                if empty {
+                    held.push(hour);
+                }
+                // Keep the salt, drop the log so no chip tires.
+                let mut mem = nyx_core::load_chip_memory(&dir);
+                assert_eq!(mem.seed_salt, 42);
+                mem.events.clear();
+                nyx_core::save_chip_memory(&dir, &mem).unwrap();
+            }
+            days.push(held);
+        }
+        assert!(days.iter().any(|d| d != &days[0]), "{days:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sending_in_a_project_chat_marks_its_row_ignored() {
+        let dir = temp_dir("code-step");
+        let rows = Mutex::new(Rows::default());
+        assert_eq!(row(&dir, &rows, empty_ask(CODE, 1, 1_000)).len(), 3);
+        next_step(&dir, &rows, COMPOSER, 2_000);
+        let mem = nyx_core::load_chip_memory(&dir);
+        let e = mem.events.last().unwrap();
+        assert_eq!(
+            (e.surface.as_str(), e.next_at, e.ignored),
+            (CODE, Some(2_000), true)
+        );
+        assert_eq!(mem.ranker.rows, 1);
+        // Only the row that was up last is closed.
+        row(&dir, &rows, empty_ask(COMPOSER, 1, 3_000));
+        row(&dir, &rows, empty_ask(CODE, 1, 4_000));
+        next_step(&dir, &rows, COMPOSER, 5_000);
+        let mem = nyx_core::load_chip_memory(&dir);
+        let steps: Vec<_> = mem.events.iter().map(|e| e.next_at).collect();
+        assert_eq!(steps, [Some(2_000), None, Some(5_000)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

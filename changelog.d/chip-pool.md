@@ -1,0 +1,4 @@
+- Pinned custom chips now always lead the suggestion row, on Home and in new chats too.
+- The "Open Imagine" suggestion, which pointed at a removed page, is gone.
+- Removed custom chips, earlier projects and mid-chat suggestions no longer come back as learned suggestions.
+- "Don't suggest again" is remembered after many other suggestions are used, and the hours without suggestions now change from day to day.
