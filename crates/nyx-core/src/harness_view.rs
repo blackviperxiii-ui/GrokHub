@@ -518,10 +518,9 @@ mod tests {
 
     #[test]
     fn tool_id_filter_leaves_code_alone() {
-        let cases: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../ui/src/features/chat/fixtures/replyFilters.json"
-        ))
-        .expect("shared cases");
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/visible_reply/reply_filters.json"))
+                .expect("shared cases");
         let cases = cases["toolIds"].as_array().expect("tool id cases");
         assert!(!cases.is_empty());
         for case in cases {

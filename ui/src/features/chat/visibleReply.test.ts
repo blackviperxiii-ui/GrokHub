@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import cases from "./fixtures/replyFilters.json";
+import cases from "../../../../crates/nyx-core/testdata/visible_reply/reply_filters.json";
 import FIXTURE from "./fixtures/reported_tuneup_monologue.txt?raw";
 import {
   classifyVisibleReply,

@@ -1022,10 +1022,9 @@ mod tests {
 
     #[test]
     fn shared_cases_keep_counts_and_catch_leaks() {
-        let cases: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../ui/src/features/chat/fixtures/replyFilters.json"
-        ))
-        .expect("shared cases");
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/visible_reply/reply_filters.json"))
+                .expect("shared cases");
         let cases = cases["leaks"].as_array().expect("leak cases");
         assert!(!cases.is_empty());
         for case in cases {
