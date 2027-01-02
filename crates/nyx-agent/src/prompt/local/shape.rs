@@ -258,6 +258,27 @@ pub(super) fn constrained_history(messages: &mut Vec<Value>) {
     *messages = out;
 }
 
+/// Run `trim` with the results of a constrained history marked as tool
+/// results, so they are shortened and dropped like any others and the
+/// question before them stays.
+pub(crate) fn trim_constrained(body: &mut Value, trim: impl FnOnce(&mut Value) -> bool) -> bool {
+    let mark = |body: &mut Value, from: &str, to: &str| {
+        for message in body["messages"].as_array_mut().into_iter().flatten() {
+            if message["role"] == from
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("<tool_response>"))
+            {
+                message["role"] = json!(to);
+            }
+        }
+    };
+    mark(body, "user", "tool");
+    let trimmed = trim(body);
+    mark(body, "tool", "user");
+    trimmed
+}
+
 /// Write `thinking` into the content, for templates that read it only there.
 pub(super) fn inline_thinking(message: &mut Value, thinking: &str) {
     let words = content_text(&message["content"]);

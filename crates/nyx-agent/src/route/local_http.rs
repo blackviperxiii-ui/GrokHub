@@ -1452,8 +1452,17 @@ impl HttpLocalRuntime {
                 let real_ctx = parsed_ctx
                     .or_else(|| self.context_tokens())
                     .unwrap_or(4_096);
-                let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
-                    || trim_body_for_ctx(body, real_ctx);
+                let trim = |body: &mut Value| {
+                    (budget > 0 && compact_old_tool_results(body, budget / 2))
+                        || trim_body_for_ctx(body, real_ctx)
+                };
+                let constrained =
+                    local_prompt_state().is_some_and(|s| s.prepared.mode == lp::Mode::Constrained);
+                let trimmed = if constrained {
+                    lp::trim_constrained(body, trim)
+                } else {
+                    trim(body)
+                };
                 if trimmed && let Some(state) = local_prompt_state() {
                     crate::prompt::local::update_tool_results(body, &state.prepared);
                 }

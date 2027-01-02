@@ -1584,3 +1584,47 @@ fn joined_context_leaves_the_cached_prompt_unchanged_across_steps() {
     assert_eq!(next["messages"][3]["content"], "fn main() {}");
     assert_eq!(next["messages"].as_array().unwrap().len(), 4);
 }
+
+#[test]
+fn a_constrained_overflow_keeps_the_question() {
+    let fixture = fixture();
+    let template = fixture["profiles"]["qwen2.5-coder"]["template"]
+        .as_str()
+        .unwrap();
+    let model = "qwen2.5-coder-3b-instruct-q4_k_m";
+    let mut req = tool_step(model);
+    for i in 0..12 {
+        req.input.push(InputItem::FunctionCall {
+            call_id: format!("d{i}"),
+            name: "edit_file".into(),
+            arguments: json!({"path": "a.rs", "content": "word ".repeat(60), "line": i})
+                .to_string(),
+        });
+        req.input.push(InputItem::FunctionCallOutput {
+            call_id: format!("d{i}"),
+            output: format!("result {i}"),
+        });
+    }
+    let (out, seen) = run_model(
+        model,
+        &req,
+        vec![
+            engine(32_768, template),
+            json_reply(
+                400,
+                json!({"error": {"message": "request (9000 tokens) exceeds the available context size (1024 tokens)"}}),
+            ),
+            stream_reply(vec![json!({"content": r#"{"reply": "Done."}"#})]),
+        ],
+    );
+    assert_eq!(out[0].as_ref().unwrap().text, "Done.");
+    let sent = seen[1].1["messages"].as_array().unwrap();
+    let again = seen[2].1["messages"].as_array().unwrap();
+    assert!(again.len() < sent.len(), "{}", again.len());
+    assert_eq!(again[1], sent[1]);
+    assert_eq!(
+        again[again.len() - 1],
+        json!({"role": "user", "content": "<tool_response>\nresult 11\n</tool_response>"})
+    );
+    assert!(again.iter().all(|m| m["role"] != "tool"));
+}

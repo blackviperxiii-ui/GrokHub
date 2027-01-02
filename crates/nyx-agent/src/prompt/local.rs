@@ -15,7 +15,7 @@ use crate::lru_map::LruMap;
 mod family;
 pub(crate) use family::{CallSyntax, Family};
 mod shape;
-pub(crate) use shape::{Constrain, Shape};
+pub(crate) use shape::{trim_constrained, Constrain, Shape};
 
 const CACHE_CAP: usize = 256;
 

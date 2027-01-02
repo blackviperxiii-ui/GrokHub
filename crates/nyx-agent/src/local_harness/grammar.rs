@@ -83,7 +83,7 @@ struct Down<'a>(&'a Value, &'static [&'static str]);
 impl Serialize for NameFirst<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let path = if self.0.get("json_schema").is_some() {
-            &TO_CALL[1..]
+            &TO_CALL[3..]
         } else {
             TO_CALL
         };
