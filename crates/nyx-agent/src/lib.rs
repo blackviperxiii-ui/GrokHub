@@ -177,6 +177,7 @@ pub use eval::regression_fixture::{
     CaseSpan, RegressionCase, RegressionReport, EXPECT_ABSENT, EXPECT_PRESENT, FIXTURE_ACTION_LOOP,
     REGRESSIONS_DIR,
 };
+pub use eval::repo_coding as repo_eval;
 pub use eval::skills::{
     fixtures as skill_ablation_fixtures, render_report as render_skill_ablation,
     run_skill_ablation, run_skill_ablation_with, write_results as write_skill_ablation_results,

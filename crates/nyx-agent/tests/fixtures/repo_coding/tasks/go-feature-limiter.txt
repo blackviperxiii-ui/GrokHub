@@ -1,0 +1,149 @@
+lang: go
+kind: feature
+ask: Add two methods to limit.Limiter: `Remaining(key string) int`, the number of events left for that key, and `Reset(key string)`, which forgets that key's events. Then add `Serve(user string) (status int, remaining int)` to gate.Gate, returning the same status Handle would and the events left afterwards.
+
+=== repo go.mod
+module example.com/edge
+
+go 1.21
+
+=== repo README.md
+# edge
+
+A per-user rate limit.
+
+Run the tests with `go test ./...`.
+
+=== repo limit/limit.go
+package limit
+
+// Limiter allows Max events per key.
+type Limiter struct {
+	Max  int
+	seen map[string]int
+}
+
+func New(max int) *Limiter {
+	return &Limiter{Max: max, seen: map[string]int{}}
+}
+
+// Allow records an event and reports whether it is within the limit.
+func (l *Limiter) Allow(key string) bool {
+	if l.seen[key] >= l.Max {
+		return false
+	}
+	l.seen[key]++
+	return true
+}
+
+=== repo gate/gate.go
+package gate
+
+import "example.com/edge/limit"
+
+type Gate struct {
+	L *limit.Limiter
+}
+
+// Handle returns 200 when the user may pass and 429 otherwise.
+func (g *Gate) Handle(user string) int {
+	if !g.L.Allow(user) {
+		return 429
+	}
+	return 200
+}
+
+=== repo gate/gate_test.go
+package gate
+
+import (
+	"testing"
+	"example.com/edge/limit"
+)
+
+func TestHandle(t *testing.T) {
+	g := &Gate{L: limit.New(1)}
+	if g.Handle("a") != 200 || g.Handle("a") != 429 {
+		t.Fatal("bad")
+	}
+}
+
+=== hidden gate/hidden_test.go
+package gate
+
+import (
+	"testing"
+	"example.com/edge/limit"
+)
+
+func TestHiddenServe(t *testing.T) {
+	l := limit.New(2)
+	g := &Gate{L: l}
+	if l.Remaining("a") != 2 {
+		t.Fatal("fresh")
+	}
+	if s, r := g.Serve("a"); s != 200 || r != 1 {
+		t.Fatal(s, r)
+	}
+	g.Serve("a")
+	if s, r := g.Serve("a"); s != 429 || r != 0 {
+		t.Fatal(s, r)
+	}
+	g.Serve("b")
+	l.Reset("a")
+	if l.Remaining("a") != 2 || l.Remaining("b") != 1 {
+		t.Fatal("reset")
+	}
+}
+
+=== solution limit/limit.go
+package limit
+
+// Limiter allows Max events per key.
+type Limiter struct {
+	Max  int
+	seen map[string]int
+}
+
+func New(max int) *Limiter {
+	return &Limiter{Max: max, seen: map[string]int{}}
+}
+
+// Allow records an event and reports whether it is within the limit.
+func (l *Limiter) Allow(key string) bool {
+	if l.seen[key] >= l.Max {
+		return false
+	}
+	l.seen[key]++
+	return true
+}
+
+func (l *Limiter) Remaining(key string) int {
+	return l.Max - l.seen[key]
+}
+
+func (l *Limiter) Reset(key string) {
+	delete(l.seen, key)
+}
+
+=== solution gate/gate.go
+package gate
+
+import "example.com/edge/limit"
+
+type Gate struct {
+	L *limit.Limiter
+}
+
+// Handle returns 200 when the user may pass and 429 otherwise.
+func (g *Gate) Handle(user string) int {
+	if !g.L.Allow(user) {
+		return 429
+	}
+	return 200
+}
+
+func (g *Gate) Serve(user string) (int, int) {
+	status := g.Handle(user)
+	return status, g.L.Remaining(user)
+}

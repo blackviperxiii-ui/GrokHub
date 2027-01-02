@@ -1,0 +1,60 @@
+lang: python
+kind: review
+ask: Review the uncommitted change in this repository. Name the function that has a bug and explain what goes wrong. Do not edit any files.
+finds: (?i)\bpag(e|ing)\b
+finds: (?i)off.by.one|skip|first page|number - 1|number-1|zero.based|0.based|one.based|1.based|1-index|one-index|second page|subtract|minus|page 1|next page|offset
+
+=== repo pyproject.toml
+[project]
+name = "feed"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+=== repo README.md
+# feed
+
+A paged feed.
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+=== repo feed/__init__.py
+"""Feed."""
+
+=== repo feed/paging.py
+def page(items, number, size):
+    """Return page `number` (starting at 1) of `items`."""
+    start = (number - 1) * size
+    return items[start:start + size]
+
+=== repo feed/api.py
+from feed.paging import page
+
+
+def list_posts(posts, query):
+    return {"posts": page(posts, int(query.get("page", 1)), 10)}
+
+=== repo tests/test_feed.py
+import unittest
+from feed.api import list_posts
+
+
+class Check(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(list_posts([], {})["posts"], [])
+
+=== change feed/paging.py
+def page(items, number, size):
+    """Return page `number` (starting at 1) of `items`."""
+    start = number * size
+    return items[start:start + size]
+
+=== change feed/api.py
+from feed.paging import page
+
+
+def list_posts(posts, query):
+    number = int(query.get("page", 1))
+    return {"posts": page(posts, number, 10), "page": number}
+
+=== answer
+`page` in feed/paging.py no longer subtracts 1, so the first page is skipped.

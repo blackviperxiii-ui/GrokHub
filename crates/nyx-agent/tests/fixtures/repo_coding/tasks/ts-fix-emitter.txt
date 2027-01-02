@@ -1,0 +1,125 @@
+lang: typescript
+kind: fix
+ask: Fix the event emitter. Stopping a Counter does not stop it counting, and a handler registered during an emit runs in that same emit, which contradicts the comment on emit.
+
+=== repo package.json
+{
+  "name": "events",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
+
+=== repo README.md
+# events
+
+A small event emitter.
+
+Node runs the TypeScript directly. Import files with their `.ts` extension and run the tests with `npm test`.
+
+=== repo src/emitter.ts
+export type Handler = (value: number) => void;
+
+export class Emitter {
+  handlers = new Map<string, Handler[]>();
+
+  on(name: string, h: Handler): void {
+    const list = this.handlers.get(name) ?? [];
+    list.push(h);
+    this.handlers.set(name, list);
+  }
+
+  // Removes this handler only.
+  off(name: string, h: Handler): void {
+    const list = this.handlers.get(name) ?? [];
+    this.handlers.set(name, list.filter((x) => x === h));
+  }
+
+  // Calls each handler once. A handler added during emit waits for the next one.
+  emit(name: string, value: number): void {
+    for (const h of this.handlers.get(name) ?? []) h(value);
+  }
+}
+
+=== repo src/counter.ts
+import { Emitter } from "./emitter.ts";
+
+export class Counter {
+  total = 0;
+  private add = (v: number) => { this.total += v; };
+  private bus: Emitter;
+  constructor(bus: Emitter) {
+    this.bus = bus;
+    bus.on("tick", this.add);
+  }
+  stop(): void {
+    this.bus.off("tick", this.add);
+  }
+}
+
+=== repo test/counter.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Emitter } from "../src/emitter.ts";
+import { Counter } from "../src/counter.ts";
+
+test("counts", () => {
+  const bus = new Emitter();
+  const c = new Counter(bus);
+  bus.emit("tick", 2);
+  assert.equal(c.total, 2);
+});
+
+=== hidden test/hidden.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Emitter } from "../src/emitter.ts";
+import { Counter } from "../src/counter.ts";
+
+test("stop", () => {
+  const bus = new Emitter();
+  const a = new Counter(bus);
+  const b = new Counter(bus);
+  a.stop();
+  bus.emit("tick", 3);
+  assert.deepEqual([a.total, b.total], [0, 3]);
+});
+test("late", () => {
+  const bus = new Emitter();
+  let late = 0;
+  let added = false;
+  bus.on("e", () => {
+    if (!added) { added = true; bus.on("e", () => { late++; }); }
+  });
+  bus.emit("e", 1);
+  assert.equal(late, 0);
+  bus.emit("e", 1);
+  assert.equal(late, 1);
+});
+
+=== solution src/emitter.ts
+export type Handler = (value: number) => void;
+
+export class Emitter {
+  handlers = new Map<string, Handler[]>();
+
+  on(name: string, h: Handler): void {
+    const list = this.handlers.get(name) ?? [];
+    list.push(h);
+    this.handlers.set(name, list);
+  }
+
+  // Removes this handler only.
+  off(name: string, h: Handler): void {
+    const list = this.handlers.get(name) ?? [];
+    this.handlers.set(name, list.filter((x) => x !== h));
+  }
+
+  // Calls each handler once. A handler added during emit waits for the next one.
+  emit(name: string, value: number): void {
+    for (const h of [...(this.handlers.get(name) ?? [])]) h(value);
+  }
+}

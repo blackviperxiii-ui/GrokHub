@@ -1,0 +1,1 @@
+- Evals: a live coding eval grades a real model on 20 multi-file tasks in Rust, TypeScript, Python and Go.

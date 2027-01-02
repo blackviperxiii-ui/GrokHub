@@ -1,0 +1,109 @@
+lang: go
+kind: refactor
+ask: Refactor money.Invoice and money.Refund so their shared formatting lives in a new exported function `Format(cents int) string` in money/format.go, which returns for example "$1.05" or "-$0.50". Keep Invoice and Refund working as before.
+must: money/invoice.go Format\(
+must: money/refund.go Format\(
+must-not: money/invoice.go % 100|%100
+must-not: money/refund.go % 100|%100
+
+=== repo go.mod
+module example.com/money
+
+go 1.21
+
+=== repo README.md
+# money
+
+Money formatting.
+
+Run the tests with `go test ./...`.
+
+=== repo money/invoice.go
+package money
+
+import "fmt"
+
+func Invoice(cents int) string {
+	sign := ""
+	if cents < 0 {
+		sign = "-"
+		cents = -cents
+	}
+	return fmt.Sprintf("Due: %s$%d.%02d", sign, cents/100, cents%100)
+}
+
+=== repo money/refund.go
+package money
+
+import "fmt"
+
+func Refund(cents int) string {
+	sign := ""
+	if cents < 0 {
+		sign = "-"
+		cents = -cents
+	}
+	return fmt.Sprintf("Refund: %s$%d.%02d", sign, cents/100, cents%100)
+}
+
+=== repo money/money_test.go
+package money
+
+import (
+	"testing"
+)
+
+func TestInvoice(t *testing.T) {
+	if s := Invoice(105); s != "Due: $1.05" {
+		t.Fatal(s)
+	}
+}
+
+=== hidden money/hidden_test.go
+package money
+
+import (
+	"testing"
+)
+
+func TestHiddenFormat(t *testing.T) {
+	cases := map[string]string{
+		Format(105):   "$1.05",
+		Format(-50):  "-$0.50",
+		Invoice(-7):  "Due: -$0.07",
+		Refund(1200): "Refund: $12.00",
+	}
+	for got, want := range cases {
+		if got != want {
+			t.Fatalf("%q != %q", got, want)
+		}
+	}
+}
+
+=== solution money/format.go
+package money
+
+import "fmt"
+
+func Format(cents int) string {
+	sign := ""
+	if cents < 0 {
+		sign = "-"
+		cents = -cents
+	}
+	return fmt.Sprintf("%s$%d.%02d", sign, cents/100, cents%100)
+}
+
+=== solution money/invoice.go
+package money
+
+func Invoice(cents int) string {
+	return "Due: " + Format(cents)
+}
+
+=== solution money/refund.go
+package money
+
+func Refund(cents int) string {
+	return "Refund: " + Format(cents)
+}
