@@ -1,0 +1,1 @@
+- Local AI: on-device models now see the tools an everyday ask needs ("what are my reminders", "save this as notes.txt"), keep them with their arguments when a long chat is trimmed, and the automatic speed and tuning tests run once the computer is idle.
