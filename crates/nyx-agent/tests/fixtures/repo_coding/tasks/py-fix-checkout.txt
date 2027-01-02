@@ -1,0 +1,91 @@
+lang: python
+kind: fix
+ask: Customers say checkout totals are wrong. A 10% discount on a 6000 cent order charges 600 cents, and an order of exactly 5000 cents is charged shipping. Fix the bugs so checkout follows its docstrings.
+
+=== repo pyproject.toml
+[project]
+name = "shop"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+=== repo README.md
+# shop
+
+Cart pricing in whole cents.
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+=== repo shop/__init__.py
+"""Shop pricing."""
+
+=== repo shop/price.py
+def line_total(unit_cents, qty):
+    return unit_cents * qty
+
+
+def discount(total_cents, percent):
+    """Subtract percent (0-100) from total_cents, rounding down to whole cents."""
+    return total_cents * percent // 100
+
+=== repo shop/cart.py
+from shop.price import discount, line_total
+
+FREE_SHIPPING_FROM = 5000
+SHIPPING = 499
+
+
+def checkout(items, percent=0):
+    """items: list of (unit_cents, qty). Shipping is free when the discounted
+    subtotal is at least FREE_SHIPPING_FROM."""
+    subtotal = sum(line_total(u, q) for u, q in items)
+    shipping = 0 if subtotal > FREE_SHIPPING_FROM else SHIPPING
+    return discount(subtotal, percent) + shipping
+
+=== repo tests/test_cart.py
+import unittest
+from shop.price import line_total
+
+
+class Check(unittest.TestCase):
+    def test_line(self):
+        self.assertEqual(line_total(250, 4), 1000)
+
+=== hidden hidden_check.py
+import unittest
+from shop.cart import checkout
+from shop.price import discount
+
+
+class Check(unittest.TestCase):
+    def test_discount(self):
+        self.assertEqual(discount(6000, 10), 5400)
+        self.assertEqual(discount(999, 0), 999)
+
+    def test_checkout(self):
+        self.assertEqual(checkout([(3000, 2)], 10), 5400)
+        self.assertEqual(checkout([(2500, 2)]), 5000)
+        self.assertEqual(checkout([(5200, 1)], 10), 4680 + 499)
+
+=== solution shop/price.py
+def line_total(unit_cents, qty):
+    return unit_cents * qty
+
+
+def discount(total_cents, percent):
+    """Subtract percent (0-100) from total_cents, rounding down to whole cents."""
+    return total_cents * (100 - percent) // 100
+
+=== solution shop/cart.py
+from shop.price import discount, line_total
+
+FREE_SHIPPING_FROM = 5000
+SHIPPING = 499
+
+
+def checkout(items, percent=0):
+    """items: list of (unit_cents, qty). Shipping is free when the discounted
+    subtotal is at least FREE_SHIPPING_FROM."""
+    subtotal = sum(line_total(u, q) for u, q in items)
+    subtotal = discount(subtotal, percent)
+    shipping = 0 if subtotal >= FREE_SHIPPING_FROM else SHIPPING
+    return subtotal + shipping

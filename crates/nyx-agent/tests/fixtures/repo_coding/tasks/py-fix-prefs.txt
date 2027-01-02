@@ -1,0 +1,93 @@
+lang: python
+kind: fix
+ask: Opening a session for one user changes the preferences of every other user, and later sessions inherit earlier overrides. Fix this so each session has its own independent config.
+
+=== repo pyproject.toml
+[project]
+name = "prefs"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+=== repo README.md
+# prefs
+
+Per-user session preferences.
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+=== repo prefs/__init__.py
+"""Preferences."""
+
+=== repo prefs/store.py
+class Store:
+    def __init__(self):
+        self.items = {}
+
+    def put(self, key, value):
+        self.items[key] = value
+
+    def get(self, key, default=None):
+        return self.items.get(key, default)
+
+=== repo prefs/conf.py
+DEFAULTS = {"theme": "light", "font": 12}
+
+
+def load(overrides):
+    config = DEFAULTS
+    config.update(overrides)
+    return config
+
+=== repo prefs/sessions.py
+from prefs.conf import load
+from prefs.store import Store
+
+
+class Sessions:
+    def __init__(self):
+        self.store = Store()
+
+    def open(self, user, overrides):
+        self.store.put(user, load(overrides))
+        return self.store.get(user)
+
+    def theme(self, user):
+        return self.store.get(user, {})["theme"] if self.store.get(user) else "light"
+
+=== repo tests/test_prefs.py
+import unittest
+from prefs.conf import load
+
+
+class Check(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(load({})["font"], 12)
+
+=== hidden hidden_check.py
+import unittest
+from prefs.conf import load, DEFAULTS
+from prefs.sessions import Sessions
+
+
+class Check(unittest.TestCase):
+    def test_independent(self):
+        s = Sessions()
+        s.open("a", {"theme": "dark"})
+        s.open("b", {"font": 20})
+        self.assertEqual(s.theme("a"), "dark")
+        self.assertEqual(s.theme("b"), "light")
+        self.assertEqual(s.store.get("a")["font"], 12)
+
+    def test_defaults(self):
+        load({"font": 99})
+        self.assertEqual(DEFAULTS["font"], 12)
+        self.assertIsNot(load({}), load({}))
+
+=== solution prefs/conf.py
+DEFAULTS = {"theme": "light", "font": 12}
+
+
+def load(overrides):
+    config = dict(DEFAULTS)
+    config.update(overrides)
+    return config

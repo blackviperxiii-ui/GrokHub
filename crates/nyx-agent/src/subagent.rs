@@ -144,7 +144,7 @@ pub fn spawn_schema() -> Value {
                 "run_in_background": {"type": "boolean"},
                 "isolation": {"type": "string"},
                 "redo": {"type": "string"},
-                "work_order": if crate::tools::registry::bound_project() {
+                "work_order": if crate::tools::registry::bound_project_chat() {
                     crate::work_order::code_schema()
                 } else {
                     crate::work_order::schema()

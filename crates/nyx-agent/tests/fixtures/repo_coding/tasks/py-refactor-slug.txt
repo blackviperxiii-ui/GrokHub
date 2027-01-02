@@ -1,0 +1,73 @@
+lang: python
+kind: refactor
+ask: Refactor the duplicated slug code in blog/posts.py and blog/tags.py into a new function `slugify(text)` in a new module blog/slug.py, and make both modules call it. Behavior must stay the same.
+must: blog/posts.py slugify
+must: blog/tags.py slugify
+must-not: blog/posts.py \.split\(
+must-not: blog/tags.py \.split\(
+
+=== repo pyproject.toml
+[project]
+name = "blog"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+=== repo README.md
+# blog
+
+URL helpers for a blog.
+
+Run the tests with `python3 -m unittest discover -s tests`.
+
+=== repo blog/__init__.py
+"""Blog."""
+
+=== repo blog/posts.py
+def post_url(title):
+    slug = "-".join(title.strip().lower().split())
+    return "/posts/" + slug
+
+=== repo blog/tags.py
+def tag_url(name):
+    slug = "-".join(name.strip().lower().split())
+    return "/tags/" + slug
+
+=== repo tests/test_blog.py
+import unittest
+from blog.posts import post_url
+
+
+class Check(unittest.TestCase):
+    def test_url(self):
+        self.assertEqual(post_url("Hello World"), "/posts/hello-world")
+
+=== hidden hidden_check.py
+import unittest
+from blog.slug import slugify
+from blog.posts import post_url
+from blog.tags import tag_url
+
+
+class Check(unittest.TestCase):
+    def test_all(self):
+        self.assertEqual(slugify("  A  Big Day "), "a-big-day")
+        self.assertEqual(post_url("Hello World"), "/posts/hello-world")
+        self.assertEqual(tag_url(" Open Source "), "/tags/open-source")
+
+=== solution blog/slug.py
+def slugify(text):
+    return "-".join(text.strip().lower().split())
+
+=== solution blog/posts.py
+from blog.slug import slugify
+
+
+def post_url(title):
+    return "/posts/" + slugify(title)
+
+=== solution blog/tags.py
+from blog.slug import slugify
+
+
+def tag_url(name):
+    return "/tags/" + slugify(name)

@@ -8,8 +8,6 @@ use nyx_core::local_skills::record::valid_speed;
 use super::select::{held, holds, is_loaded, prefer};
 use super::{Candidate, Outcomes, Turn, World};
 
-/// Points under the requirement past which heavy work is beyond local.
-pub const BEYOND_GAP: u8 = 10;
 /// Comparable turns needed before a model's record counts against it.
 pub const MIN_TRIES: u32 = 10;
 /// Longest uncached prefill worth waiting for.
@@ -93,8 +91,8 @@ fn failing(o: Outcomes) -> bool {
     o.tries >= MIN_TRIES && u64::from(o.passed) * 2 < u64::from(o.tries)
 }
 
-/// F2: heavy work no installed model is close to, or that the best one
-/// usually fails.
+/// F2: extreme work far beyond every installed model, or heavy work the
+/// best one usually fails. Other heavy work tries that model first.
 pub(super) fn beyond(models: &[&Candidate], turn: &Turn, world: &World) -> bool {
     let p = &turn.profile;
     if p.level < Level::Heavy {
@@ -110,7 +108,8 @@ pub(super) fn beyond(models: &[&Candidate], turn: &Turn, world: &World) -> bool 
         .thresholds
         .required(p.level)
         .saturating_sub(top.skill(p.domain));
-    short > BEYOND_GAP || top.outcomes.get(&p.domain).is_some_and(|o| failing(*o))
+    let far = p.level == Level::Extreme && short > world.thresholds.beyond_gap;
+    far || top.outcomes.get(&p.domain).is_some_and(|o| failing(*o))
 }
 
 /// Narrow `models` to those that meet the turn's hard needs, or name the

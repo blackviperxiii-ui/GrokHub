@@ -1,0 +1,88 @@
+lang: go
+kind: workspace
+ask: In the services/weather module, a reading of 25 C is reported as hot. Fix the conversion bug there.
+dir: services/weather
+
+=== repo README.md
+# station
+
+Each folder under services/ is its own Go module.
+
+=== repo services/store/go.mod
+module example.com/store
+
+go 1.21
+
+=== repo services/store/store.go
+package store
+
+// Count is the number of stations.
+func Count() int { return 3 }
+
+=== repo services/weather/go.mod
+module example.com/weather
+
+go 1.21
+
+=== repo services/weather/README.md
+# weather
+
+Temperature alerts.
+
+Run the tests with `go test ./...`.
+
+=== repo services/weather/temp/temp.go
+package temp
+
+// ToF converts Celsius to Fahrenheit.
+func ToF(c float64) float64 {
+	return (c + 32) * 9 / 5
+}
+
+=== repo services/weather/alert/alert.go
+package alert
+
+import "example.com/weather/temp"
+
+// Hot reports whether a Celsius reading is above 86 Fahrenheit.
+func Hot(c float64) bool {
+	return temp.ToF(c) > 86
+}
+
+=== repo services/weather/alert/alert_test.go
+package alert
+
+import (
+	"testing"
+)
+
+func TestHot(t *testing.T) {
+	if !Hot(40) {
+		t.Fatal("40 should be hot")
+	}
+}
+
+=== hidden services/weather/alert/hidden_test.go
+package alert
+
+import (
+	"testing"
+	"example.com/weather/temp"
+)
+
+func TestHiddenWeather(t *testing.T) {
+	if temp.ToF(100) != 212 || temp.ToF(0) != 32 {
+		t.Fatal(temp.ToF(100))
+	}
+	if Hot(25) || Hot(30) || !Hot(31) {
+		t.Fatal("wrong threshold")
+	}
+}
+
+=== solution services/weather/temp/temp.go
+package temp
+
+// ToF converts Celsius to Fahrenheit.
+func ToF(c float64) float64 {
+	return c*9/5 + 32
+}

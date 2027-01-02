@@ -1,0 +1,133 @@
+lang: go
+kind: fix
+ask: Fix the schedule totals: "2h" is counted as 200 minutes, and sched.Total silently ignores invalid durations when it should return the error.
+
+=== repo go.mod
+module example.com/planner
+
+go 1.21
+
+=== repo README.md
+# planner
+
+Sums task durations.
+
+Run the tests with `go test ./...`.
+
+=== repo units/units.go
+package units
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// ParseMinutes reads durations such as "90m" or "2h" and returns minutes.
+func ParseMinutes(s string) (int, error) {
+	if len(s) < 2 {
+		return 0, fmt.Errorf("bad duration %q", s)
+	}
+	n, err := strconv.Atoi(s[:len(s)-1])
+	if err != nil {
+		return 0, err
+	}
+	switch s[len(s)-1] {
+	case 'm':
+		return n, nil
+	case 'h':
+		return n * 100, nil
+	}
+	return 0, fmt.Errorf("bad unit in %q", s)
+}
+
+=== repo sched/sched.go
+package sched
+
+import "example.com/planner/units"
+
+// Total sums the durations. An invalid duration returns an error.
+func Total(durations []string) (int, error) {
+	total := 0
+	for _, d := range durations {
+		m, _ := units.ParseMinutes(d)
+		total += m
+	}
+	return total, nil
+}
+
+=== repo sched/sched_test.go
+package sched
+
+import (
+	"testing"
+)
+
+func TestTotal(t *testing.T) {
+	if n, _ := Total([]string{"5m", "10m"}); n != 15 {
+		t.Fatal(n)
+	}
+}
+
+=== hidden sched/hidden_test.go
+package sched
+
+import (
+	"testing"
+	"example.com/planner/units"
+)
+
+func TestHiddenTotal(t *testing.T) {
+	if n, err := units.ParseMinutes("2h"); err != nil || n != 120 {
+		t.Fatalf("2h = %d, %v", n, err)
+	}
+	if n, err := Total([]string{"1h", "30m"}); err != nil || n != 90 {
+		t.Fatalf("total = %d, %v", n, err)
+	}
+	if _, err := Total([]string{"1h", "soon"}); err == nil {
+		t.Fatal("want an error")
+	}
+}
+
+=== solution units/units.go
+package units
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// ParseMinutes reads durations such as "90m" or "2h" and returns minutes.
+func ParseMinutes(s string) (int, error) {
+	if len(s) < 2 {
+		return 0, fmt.Errorf("bad duration %q", s)
+	}
+	n, err := strconv.Atoi(s[:len(s)-1])
+	if err != nil {
+		return 0, err
+	}
+	switch s[len(s)-1] {
+	case 'm':
+		return n, nil
+	case 'h':
+		return n * 60, nil
+	}
+	return 0, fmt.Errorf("bad unit in %q", s)
+}
+
+=== solution sched/sched.go
+package sched
+
+import "example.com/planner/units"
+
+// Total sums the durations. An invalid duration returns an error.
+func Total(durations []string) (int, error) {
+	total := 0
+	for _, d := range durations {
+		m, err := units.ParseMinutes(d)
+		if err != nil {
+			return 0, err
+		}
+		total += m
+	}
+	return total, nil
+}

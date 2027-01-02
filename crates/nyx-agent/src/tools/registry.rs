@@ -260,7 +260,7 @@ pub(crate) fn bound_chat_only() -> bool {
 }
 
 /// Whether the chat bound to this thread has a project attached.
-pub(crate) fn bound_project() -> bool {
+pub(crate) fn bound_project_chat() -> bool {
     current_session().is_some_and(|s| crate::code_guard::is_project_chat(&s))
 }
 
@@ -519,11 +519,7 @@ pub(crate) fn pinned_tools(session: &str) -> Vec<&'static str> {
             .filter(|name| toolset_for(name).is_some_and(|set| PRINT_LAB_TOOLSETS.contains(&set)))
             .collect();
     }
-    if printable_3d_sessions()
-        .get(session)
-        .copied()
-        .unwrap_or(false)
-    {
+    if printable_3d_sessions().get(session).copied().unwrap_or(false) {
         return PRINTABLE_3D_TOOLS.to_vec();
     }
     Vec::new()
