@@ -222,14 +222,13 @@ A press that is refused shows the reason on its row and changes nothing. One mer
 
 ## Always-on hub
 
-Nyx Agent embeds the hub when you start share. For a headless box:
+Nyx Agent embeds the hub when you start share. To keep paired computers connected while the app is closed, pair them in the app and then run:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp packaging/systemd/nyx-hub.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now nyx-hub.service
+nyx-agent --install-fleet-service
 ```
+
+The service gives port 18766 back while the app is open. `nyx-agent --remove-fleet-service` turns it off. The old standalone `nyx-hub.service` blocks sharing in the app, so `scripts/install.sh --from-source` stops and disables it.
 
 ## Devices (other computers)
 
