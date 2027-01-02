@@ -128,6 +128,11 @@ pub(super) fn handle_empty_reply(
         let untested = state.edit_verify.untested();
         state
             .edit_verify
+            .await_pending(workspace_buf.as_path(), input.tasks.as_deref(), &|| {
+                input.cancel.is_cancelled() || stop_for_halt(input)
+            });
+        state
+            .edit_verify
             .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
         if untested {
             credit_auto_check(input.conversation_id, state, &mut kept.fresh);

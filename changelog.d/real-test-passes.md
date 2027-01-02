@@ -1,0 +1,1 @@
+- Coding: in project chats, a test run the model starts counts as a pass only when tests really ran and passed. Piped or masked failures, builds alone, runs of no tests and unfinished background runs no longer end the turn as verified, and commands wrapped in `timeout`, `env` or `time` are recognized.
