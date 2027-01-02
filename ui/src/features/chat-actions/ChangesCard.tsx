@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import type { CodeDiff, CodeRangeChanges } from "../../api";
 import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
@@ -177,9 +177,9 @@ function withReason(what: string, err: unknown): string {
   return `${what} ${errorText(err, "")}`.trim();
 }
 
-function LoadFailed({ message, onRetry }: { message: string; onRetry: () => void }) {
+function LoadFailed({ message, onRetry, ref }: { message: string; onRetry: () => void; ref?: Ref<HTMLDivElement> }) {
   return (
-    <div className="changes-failed">
+    <div ref={ref} className="changes-failed">
       <p className="card-detail-line plain" role="alert">
         {message}
       </p>
@@ -542,6 +542,7 @@ function RewindSteps({
   const [working, setWorking] = useState(false);
   const [reads, setReads] = useState(0);
   const row = useRef<HTMLLIElement>(null);
+  const failed = useRef<HTMLDivElement>(null);
   const focusStep = jump?.step;
 
   useEffect(() => {
@@ -560,13 +561,22 @@ function RewindSteps({
   }, [conversationId, reads]);
 
   useEffect(() => {
-    if (!jump || jump.done || !steps) return;
+    if (!jump || jump.done) return;
+    const view: ScrollIntoViewOptions = { block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" };
+    if (!steps) {
+      // The jump stays pending, so it finishes once Try again loads the steps.
+      if (error && failed.current) {
+        revealInLog(failed.current, view);
+        failed.current.querySelector("button")?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (row.current) {
-      revealInLog(row.current, { block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+      revealInLog(row.current, view);
       row.current.focus({ preventScroll: true });
     }
     onJumped();
-  }, [jump, steps, onJumped]);
+  }, [jump, steps, error, onJumped]);
 
   async function restore(step: number) {
     setWorking(true);
@@ -586,6 +596,7 @@ function RewindSteps({
     <>
       {error && !steps && (
         <LoadFailed
+          ref={failed}
           message={withReason("Couldn't read the saved steps.", error)}
           onRetry={() => {
             setError(null);

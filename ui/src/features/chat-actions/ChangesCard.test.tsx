@@ -498,6 +498,18 @@ describe("jumping to a rewind step", () => {
     expect(document.activeElement).toBe(button("Rewind steps"));
   });
 
+  it("moves to Try again when the steps fail, then finishes the jump", async () => {
+    vi.mocked(api.chatRewindSteps).mockRejectedValueOnce(new Error("Disk is busy."));
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "View rewind step 1 for a.txt" }));
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(document.activeElement).toBe(retry);
+    expect(scroll.mock.contexts[0]).toContainElement(retry);
+    await userEvent.keyboard("{Enter}");
+    await screen.findByRole("list", { name: "Rewind steps" });
+    expect(document.activeElement).toBe(stepRow(1));
+  });
+
   it("skips smooth scrolling under reduced motion", async () => {
     document.documentElement.dataset.reduceMotion = "true";
     render(<ChangesCard conversationId={CHAT} busy={false} />);
