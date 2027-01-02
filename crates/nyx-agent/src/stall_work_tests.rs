@@ -197,7 +197,7 @@ fn a_repair_ask_gets_no_mood_cue_and_is_told_to_fix_forward() {
     assert!(!text.contains("they sound stressed"), "{text}");
     assert!(
         text.contains(
-            "Undo: If a change breaks the build or tests, read the error and fix it forward first."
+            "Undo: Fix forward first when a change breaks the build or tests;"
         ),
         "{text}"
     );

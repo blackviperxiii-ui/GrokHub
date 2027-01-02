@@ -15,7 +15,7 @@ summary = "Reproduce first, make the smallest change, prove it with tests, then 
 checklist = ["reproduced", "smallest change", "tests pass", "summary given"]
 backup = "Check the working tree is committed or note what was already changed (git status) before the first edit, so each change can be undone on its own."
 verify = "After each change, build and run the tests that cover it; a change is done only when they pass and a short summary is ready."
-rollback = "If a change breaks the build or tests, read the error and fix it forward first. Undo the change (restore the file from git or the kept copy) and say what failed only when that approach is wrong or fixing it keeps failing."
+rollback = "Fix forward first when a change breaks the build or tests; undo it (git or kept copy) only if that keeps failing."
 give_up = [
   "a hard step was refused",
   "hardware, access or a sign-in is missing",

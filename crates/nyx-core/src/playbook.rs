@@ -647,7 +647,7 @@ mod tests {
              Bigger changes (risky, may be refused): Delete files or folders the change no longer needs; Before ship or release: load qa-walkthrough (and av-qa-walkthrough when audio, video, capture or streaming changed); before done run a verification step; multi-step work keeps follow-through; Push, publish or deploy the change.\n\
              Back up: Check the working tree is committed or note what was already changed (git status) before the first edit, so each change can be undone on its own.\n\
              Check: After each change, build and run the tests that cover it; a change is done only when they pass and a short summary is ready.\n\
-             Undo: If a change breaks the build or tests, read the error and fix it forward first. Undo the change (restore the file from git or the kept copy) and say what failed only when that approach is wrong or fixing it keeps failing.\n\
+             Undo: Fix forward first when a change breaks the build or tests; undo it (git or kept copy) only if that keeps failing.\n\
              Stop only when a hard step was refused, or hardware, access or a sign-in is missing, or every approach here failed and was checked.\n\
              These steps order the work; the person's latest ask outranks them, a hard-class action runs on its rail or is refused with the reason, and the safety rules win."
         );
