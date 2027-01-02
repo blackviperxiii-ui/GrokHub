@@ -22,6 +22,7 @@ use std::time::Duration;
 use nyx_agent::check_decide::Decision;
 use nyx_agent::ModelClient;
 use nyx_core::automation_check::{check_step, CheckStep};
+use nyx_core::automation_preflight::{check_failure, missing_command};
 use nyx_core::automation_wait::{wait_prompt, wait_step, WaitStep};
 use nyx_core::scheduler_lease::{
     headless_may_fire, keep_fresh, read_lease, shell_may_fire, write_lease, LeaseOwner, RunLock,
@@ -35,7 +36,7 @@ use crate::automations::{self, Clock, RunResult};
 /// The event the UI hears when a scheduled run ends.
 pub const RAN_EVENT: &str = "automations://ran";
 /// The stop reason of a run that was the check's output alone ("without AI").
-pub const SCRIPT_ONLY: &str = "script_only";
+pub const SCRIPT_ONLY: &str = automations::SCRIPT_ONLY;
 /// The stop reason of a run the decision step ended: the change didn't call
 /// for action.
 pub const DECIDED_NO: &str = "decided_no";
@@ -257,7 +258,13 @@ pub fn tick_as(
             WaitStep::None => {}
         }
         if let Some(cmd) = nyx_core::night_check_command(&pending.check_command) {
-            if let Some(why) = check_command_block(config_dir, &pending, cmd) {
+            let mut receipt = String::new();
+            let mut refused = automations::check_command_block(config_dir, &pending, cmd);
+            if refused.is_none() {
+                receipt = check(cmd);
+                refused = missing_command(&receipt).map(|b| b.line());
+            }
+            if let Some(why) = refused {
                 automations::settle_preflight(config_dir, &pending.id, &why, now)?;
                 seen.insert(pending.id.clone());
                 fired.push(Fired {
@@ -272,9 +279,10 @@ pub fn tick_as(
                 });
                 continue;
             }
-            let next = check_step(&pending.gate, &check(cmd));
+            let next = check_step(&pending.gate, &receipt);
             if next.waits() {
-                automations::settle_skip(config_dir, &pending.id, now)?;
+                let why = check_failure(&receipt);
+                automations::settle_skip(config_dir, &pending.id, now, why.as_deref())?;
                 seen.insert(pending.id);
                 continue;
             }
@@ -317,12 +325,7 @@ pub fn tick_as(
         };
         let result = match automations::Running::claim(&job.id) {
             Ok(_held) => match &step {
-                Some(CheckStep::ScriptOnly { output }) => RunResult {
-                    text: output.clone(),
-                    error: String::new(),
-                    stop: SCRIPT_ONLY.into(),
-                    delivery: nyx_core::Delivery::NoDestination,
-                },
+                Some(CheckStep::ScriptOnly { output }) => RunResult::script_only(output),
                 Some(CheckStep::Ask { shown, .. }) => {
                     let decision = if job.gate.on_change {
                         decide(&job, shown)
@@ -475,6 +478,7 @@ fn tick_headless(
     } else {
         // The open app drives the Matter controller now.
         crate::home_matter::unregister();
+        crate::bot_screen::release();
     }
     tick_live(LeaseOwner::Headless, config_dir, os_offset(), &|| {
         set_up_headless(config_dir);
@@ -483,7 +487,9 @@ fn tick_headless(
 }
 
 fn set_up_headless(config_dir: &Path) {
-    automations::apply_run_settings(&crate::settings::load(config_dir));
+    let settings = crate::settings::load(config_dir);
+    automations::apply_run_settings(&settings);
+    crate::bot_screen::follow(config_dir, settings.bot_desktop);
     automations::wire_home_tools(config_dir);
 }
 
@@ -550,6 +556,9 @@ fn live_preflight_block(
     script_only: bool,
     route: &dyn Fn() -> Result<Route, String>,
 ) -> Option<String> {
+    if !nyx_core::needs_model_route(&job.gate, script_only) {
+        return None;
+    }
     let (route_ready, route_error, workspace) = match route() {
         Ok((_, _, workspace, _)) => (true, String::new(), workspace),
         Err(e) => (false, e, config_dir.to_path_buf()),
@@ -565,46 +574,14 @@ fn live_preflight_block(
             None => ready.push(row.name.clone()),
         }
     }
-    let home = nyx_core::user_home()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let ctx = nyx_core::PreflightCtx {
         route_ready,
         route_error: &route_error,
         ready_connectors: &ready,
         blocked_connectors: &blocked,
         configured_connectors: &configured,
-        path_env: None,
-        home: &home,
     };
     nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
-}
-
-/// Gate an automation `check_command` before running it unattended: refuse
-/// checks saved from a paired browser and any command classified as hard-class
-/// by `nyx_agent::harness::classify`.
-fn check_command_block(config_dir: &Path, job: &Automation, cmd: &str) -> Option<String> {
-    let origin = nyx_agent::web_origin::job_origin(
-        config_dir,
-        &job.id,
-        &nyx_agent::web_origin::JobWords::of(job),
-    );
-    if origin == nyx_agent::web_origin::RunOrigin::Browser {
-        return Some(
-            "Blocked check command: automations saved from a paired browser cannot run check commands unattended until saved on this computer.".into(),
-        );
-    }
-    let _cfg = nyx_agent::perm::ConfigGuard::set(config_dir);
-    let args = serde_json::json!({ "command": cmd }).to_string();
-    if let nyx_agent::harness::HardHit::Class(class) =
-        nyx_agent::harness::classify("run_terminal_command", &args)
-    {
-        return Some(format!(
-            "Blocked check command ({}): hard-class commands cannot run unattended.",
-            class.label()
-        ));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1875,5 +1852,152 @@ mod tests {
 
         crate::home_assistant::set_token(&dir, String::new()).expect("clear");
         refusal_retry::set_enabled(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_headless_service_keeps_desktop_steps_on_the_bot_desktop() {
+        use nyx_desktop::bot_desktop;
+        // Short, so the screen's socket path fits.
+        let dir = std::env::temp_dir().join(format!("hb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut settings = crate::settings::load(&dir);
+        settings.bot_desktop = true;
+        crate::settings::save(&dir, &settings).expect("save");
+        let no_route = || Err("no key".to_string());
+
+        // A file where the screen's folder goes: the step fails closed.
+        let own = crate::bot_screen::dir(&dir).join("service");
+        std::fs::create_dir_all(crate::bot_screen::dir(&dir)).expect("dir");
+        std::fs::write(&own, "").expect("block");
+        tick_headless(&dir, &no_route).expect("tick");
+        let step =
+            crate::agent::native_desktop().call("move", &serde_json::json!({"x": 5, "y": 5}));
+        assert!(step.failed);
+        assert!(
+            step.text.contains("Bot Desktop isn't running"),
+            "{}",
+            step.text
+        );
+        std::fs::remove_file(&own).expect("unblock");
+
+        if bot_desktop::Server::installed().is_some() {
+            settings.bot_desktop = false;
+            crate::settings::save(&dir, &settings).expect("save");
+            tick_headless(&dir, &no_route).expect("tick");
+            assert_eq!(bot_desktop::wanted_shared().map(|d| d.is_some()), Ok(false));
+            // Turned on since: the next run reads it.
+            settings.bot_desktop = true;
+            crate::settings::save(&dir, &settings).expect("save");
+            let earlier = local_clock(nyx_core::now_ms() - 2 * HOUR, os_offset());
+            automations::add(&dir, "heartbeat every 30 min check the build", earlier).expect("add");
+            let seen = RefCell::new(Vec::new());
+            tick_headless(&dir, &|| {
+                seen.borrow_mut()
+                    .push(bot_desktop::wanted_shared().map(|d| d.is_some()));
+                Err("no key".to_string())
+            })
+            .expect("tick");
+            assert_eq!(seen.borrow().first(), Some(&Ok(true)));
+            let desk = bot_desktop::shared().expect("running");
+            assert!(desk.xauthority().starts_with(&own));
+            assert!(!crate::bot_screen::dir(&dir)
+                .join(bot_desktop::CURRENT)
+                .exists());
+
+            // An open app takes over: the service's screen stops.
+            let app = SchedulerLease {
+                owner: LeaseOwner::Shell,
+                pid: std::process::id() + 1,
+                beat_ms: nyx_core::now_ms(),
+            };
+            write_lease(&dir, &app).expect("lease");
+            tick_headless(&dir, &no_route).expect("tick");
+            assert!(bot_desktop::shared().is_none());
+            assert!(!desk.xauthority().exists());
+        }
+        bot_desktop::stop_shared();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn live_job(name: &str, words: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        let earlier = local_clock(nyx_core::now_ms() - 2 * DAY, 0);
+        automations::add(&dir, words, earlier).expect("add");
+        dir
+    }
+
+    #[test]
+    fn shell_syntax_runs_and_only_a_missing_command_blocks() {
+        let no_route = || Err("no key".to_string());
+        let cmd = if cfg!(windows) {
+            "Set-Location $env:TEMP; Write-Output from-shell"
+        } else {
+            "cd /tmp && echo from-shell"
+        };
+        let dir = live_job(
+            "shell-syntax",
+            &format!("heartbeat every 30 min run `{cmd}` without AI"),
+        );
+        let fired = tick_live(LeaseOwner::Shell, &dir, 0, &no_route).expect("tick");
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].result.text, "from-shell", "{fired:?}");
+
+        let dir = live_job(
+            "no-command",
+            "heartbeat every 30 min run `echo hi | definitely-not-a-real-bin-961` without AI",
+        );
+        let fired = tick_live(LeaseOwner::Shell, &dir, 0, &no_route).expect("tick");
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].result.stop, PREFLIGHT);
+        assert!(
+            fired[0]
+                .result
+                .error
+                .starts_with("Preflight: command not found: ")
+                && fired[0]
+                    .result
+                    .error
+                    .contains("definitely-not-a-real-bin-961"),
+            "{fired:?}"
+        );
+        let row = &automations::load(&dir).expect("load")[0];
+        assert_eq!(row.run_count, 0);
+        assert!(row.health.failing());
+    }
+
+    #[test]
+    fn a_failed_check_shows_on_the_row_until_one_passes() {
+        let (dir, nine) = gated_job("check-error", "{}");
+        let tick_on = |day: u64, receipt: &str| {
+            tick_with_check(
+                &dir,
+                &at(nine + day * DAY),
+                PID,
+                &mut |_, _| ok("done"),
+                &mut |_| receipt.to_string(),
+            )
+            .expect("tick")
+        };
+        let health = || {
+            let list = automations::load(&dir).expect("load");
+            automations::rows(&list, local_clock(nine, 0))[0]
+                .health
+                .clone()
+        };
+        let failed = "$ df -h\nexit 128 · 4ms\n[stderr]\nfatal: not a git repository\n";
+        assert_eq!(tick_on(0, failed), vec![]);
+        assert_eq!(
+            health().as_deref(),
+            Some("Last check failed — exit 128: fatal: not a git repository")
+        );
+        // A check that exits non-zero and says nothing is a plain "not now".
+        assert_eq!(tick_on(1, "$ df -h\nexit 1 · 4ms\n"), vec![]);
+        assert_eq!(health(), None);
+        tick_on(2, failed);
+        assert!(health().is_some());
+        tick_on(3, "$ df -h\nexit 0 · 4ms\n");
+        assert_eq!(health(), None);
     }
 }

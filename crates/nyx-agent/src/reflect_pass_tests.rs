@@ -472,6 +472,7 @@ fn fallback_never_dumps_raw_chat_or_noise_and_reports_uninspected_when_model_nee
     for model in [
         Scripted::down(),
         Scripted::new("I could not find any facts."),
+        Scripted::new(r#"{"label":"routine","score":0.9}"#),
     ] {
         let dir = crate::harness::test_dir("reflect-model-down");
         let _config = crate::perm::ConfigGuard::set(&dir);
@@ -537,7 +538,7 @@ fn overflow_past_chat_budget_does_not_dump_raw_turns_into_cards() {
     store.init().unwrap();
 
     // Fill ~15 KB per older chat (each turn capped at TURN_CHAR_CAP) so the
-    // second and third chats exceed CHAT_BUDGET (24 KB).
+    // oldest chat exceeds CHAT_BUDGET (24 KB).
     let filler = "word ".repeat(90);
     for (idx, id) in ["shell-a", "shell-b"].iter().enumerate() {
         let mut items = Vec::new();
@@ -578,9 +579,11 @@ fn overflow_past_chat_budget_does_not_dump_raw_turns_into_cards() {
     let pass = reflect_sessions(&store, &newest_first(), NOW, online(&model, &cancel)).unwrap();
 
     assert_eq!(live(&store), Vec::<String>::new());
-    assert_eq!(pass.uninspected, 2, "{pass:?}");
-    assert!(pass.needs_model);
-    assert!(!model.prompt().contains("benchmarks"));
+    assert_eq!(pass.overflow, 1, "{pass:?}");
+    assert_eq!(pass.uninspected, 0, "{pass:?}");
+    assert!(!pass.needs_model);
+    assert!(model.prompt().contains("benchmarks"));
+    assert!(!model.prompt().contains("Topic 0-0 "));
 }
 
 #[test]
@@ -808,5 +811,143 @@ fn model_fact_rejects_transient_third_person_echo_and_tier_a_b_sources() {
             .iter()
             .any(|line| line.to_lowercase().contains("overwhelmed")),
         "{after:?}"
+    );
+}
+
+fn one_fact(turn: u32, summary: &str) -> Scripted {
+    Scripted::new(&format!(
+        r#"{{"facts":[{{"chat":1,"turn":{turn},"summary":"{summary}","category":"preferences"}}]}}"#
+    ))
+}
+
+#[test]
+fn reflect_after_a_wipe_learns_only_from_later_turns() {
+    let dir = crate::harness::test_dir("reflect-after-wipe");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    chat("shell-b", "these days my browser is Zen");
+    let cancel = CancelToken::new();
+    let model = one_fact(1, "Uses Zen as primary browser");
+    reflect_sessions(&store, &list_sessions(), NOW, online(&model, &cancel)).unwrap();
+    assert_eq!(live(&store), ["Uses Zen as primary browser"]);
+
+    nyx_core::amr::wipe_user_model(&store, nyx_core::amr::UserForget::from_click()).unwrap();
+    crate::temporal_memory::wipe(&dir).unwrap();
+
+    let again = one_fact(1, "Uses Zen as primary browser");
+    let pass =
+        reflect_sessions(&store, &list_sessions(), NOW + 1, online(&again, &cancel)).unwrap();
+    assert_eq!(live(&store), Vec::<String>::new());
+    assert_eq!(pass.status(), "Reflect: checked 1 chat, nothing new");
+    assert_eq!(again.models(), Vec::<String>::new());
+
+    chat("shell-b", "I play chess every evening");
+    let later = Scripted::new(
+        r#"{"facts":[
+            {"chat":1,"turn":1,"summary":"Uses Zen as primary browser"},
+            {"chat":1,"turn":2,"summary":"Plays chess every evening","category":"games"}
+        ]}"#,
+    );
+    reflect_sessions(&store, &list_sessions(), NOW + 2, online(&later, &cancel)).unwrap();
+    let prompt = later.prompt();
+    assert!(!prompt.contains("my browser is Zen"), "{prompt}");
+    assert!(
+        prompt.contains("turn 2: I play chess every evening"),
+        "{prompt}"
+    );
+    assert_eq!(live(&store), ["Plays chess every evening"]);
+}
+
+#[test]
+fn a_reworded_fact_from_a_forgotten_turn_stays_forgotten_until_undo() {
+    use nyx_core::amr::{forget_node, line_id, undo_forget_node, UserForget};
+    let dir = crate::harness::test_dir("reflect-forgotten-turn");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    chat("shell-b", "these days my browser is Zen");
+    let cancel = CancelToken::new();
+    let first = one_fact(1, "Uses Zen as primary browser");
+    reflect_sessions(&store, &list_sessions(), NOW, online(&first, &cancel)).unwrap();
+    assert_eq!(live(&store), ["Uses Zen as primary browser"]);
+
+    let id = line_id("Uses Zen as primary browser");
+    forget_node(&store, &id, UserForget::from_click(), NOW + 1).unwrap();
+    chat("shell-b", "I play chess every evening");
+    let second = Scripted::new(
+        r#"{"facts":[
+            {"chat":1,"turn":1,"summary":"Browses the web mainly with Zen","category":"preferences"},
+            {"chat":1,"turn":2,"summary":"Plays chess every evening","category":"games"}
+        ]}"#,
+    );
+    let pass =
+        reflect_sessions(&store, &list_sessions(), NOW + 2, online(&second, &cancel)).unwrap();
+    assert_eq!(pass.facts, ["Plays chess every evening"]);
+    assert_eq!(live(&store), ["Plays chess every evening"]);
+
+    undo_forget_node(&store, &id).unwrap();
+    let third =
+        reflect_sessions(&store, &list_sessions(), NOW + 3, online(&second, &cancel)).unwrap();
+    assert_eq!(
+        third.facts,
+        [
+            "Browses the web mainly with Zen",
+            "Plays chess every evening"
+        ]
+    );
+}
+
+#[test]
+fn reflect_gives_the_model_the_newest_chats_in_reading_order() {
+    let dir = crate::harness::test_dir("reflect-newest");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let store = crate::memory::amr_store_at(&dir);
+    store.init().unwrap();
+    for id in ["shell-a", "shell-b"] {
+        let mut items = vec![said(
+            "user",
+            "Switching SQLite to WAL mode fixed the concurrency lock errors",
+        )];
+        items.push(said("assistant", "Noted."));
+        let filler = "word ".repeat(90);
+        for t in 0..35 {
+            items.push(said("user", &format!("Topic {id}-{t} context {filler}")));
+            items.push(said("assistant", "Understood."));
+        }
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &items,
+            &Usage::default(),
+            "pool",
+            "budget",
+        )
+        .unwrap();
+    }
+    chat("shell-c", "these days my browser is Zen");
+    let model =
+        Scripted::new(r#"{"facts":[{"chat":2,"turn":1,"summary":"Uses Zen as primary browser"}]}"#);
+    let cancel = CancelToken::new();
+
+    let pass = reflect_sessions(&store, &newest_first(), NOW, online(&model, &cancel)).unwrap();
+
+    let prompt = model.prompt();
+    assert!(!prompt.contains("shell-a-0"), "{prompt}");
+    let older = prompt.find("Chat 1:\n  turn 1: Switching SQLite").unwrap();
+    let newer = prompt
+        .find("Chat 2:\n  turn 1: these days my browser is Zen")
+        .unwrap();
+    assert!(older < newer);
+    assert_eq!(
+        store.recallable().0[0].source,
+        "chat:shell-c#1",
+        "chat numbers follow the selection"
+    );
+    assert!(!pass.needs_model);
+    assert_eq!(
+        pass.status(),
+        "Reflect (grok-4.3): checked 3 chats, added 1 (1 older chat left out to fit one pass)"
     );
 }

@@ -115,7 +115,7 @@ pub(crate) fn govern_in(
         if let Some(command) = command_arg(arguments) {
             let facts = split::analyze(&command);
             let texts = bash_texts(&command, &facts);
-            if rule_hit(policy, Action::Deny, Tool::Bash, &texts) {
+            if bash_denied(policy, arguments, &command, &texts) {
                 return Decision::Refuse(gate::unattended_deny(name));
             }
         }
@@ -151,7 +151,7 @@ pub(crate) fn govern_in(
         let command = command_arg(arguments).unwrap_or_default();
         let facts = split::analyze(&command);
         let texts = bash_texts(&command, &facts);
-        if rule_hit(policy, Action::Deny, kind, &texts) {
+        if bash_denied(policy, arguments, &command, &texts) {
             return Decision::Refuse(gate::unattended_deny(name));
         }
         if facts.segments.is_none()
@@ -517,6 +517,30 @@ fn bash_texts(raw: &str, facts: &Facts) -> Vec<String> {
         push_unique(&mut texts, probe.clone());
     }
     texts
+}
+
+/// Whether a deny rule reaches any command of a shell call. Besides
+/// `texts` it reads the call loosely, so a line the splitter gives up on
+/// still shows each of its commands.
+fn bash_denied(policy: &Policy, arguments: &str, command: &str, texts: &[String]) -> bool {
+    let any = policy
+        .rules
+        .iter()
+        .any(|rule| rule.action == Action::Deny && matchers::tool_reaches(rule.tool, Tool::Bash));
+    if !any {
+        return false;
+    }
+    if rule_hit(policy, Action::Deny, Tool::Bash, texts) {
+        return true;
+    }
+    let mut loose = split::deny_probes(command);
+    // The command without the `cd` that `working_directory` puts before it.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
+        if let Some(bare) = value.get("command").and_then(|item| item.as_str()) {
+            loose.push(bare.trim().to_string());
+        }
+    }
+    rule_hit(policy, Action::Deny, Tool::Bash, &loose)
 }
 
 fn push_unique(texts: &mut Vec<String>, text: String) {

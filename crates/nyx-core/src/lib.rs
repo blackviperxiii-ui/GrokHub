@@ -394,8 +394,8 @@ pub use automation::{
     watch_once_keeps_running, AutoHealth, AutoOutcome, Automation, AutomationAlert, ScheduleRoute,
 };
 pub use automation_preflight::{
-    check_binary, mark_automation_preflight_failed, mentioned_connectors, needs_model_route,
-    preflight, PreflightBlock, PreflightCtx, PREFLIGHT_STOP, WELL_KNOWN_CONNECTORS,
+    mark_automation_preflight_failed, mentioned_connectors, needs_model_route, preflight,
+    PreflightBlock, PreflightCtx, PREFLIGHT_STOP,
 };
 pub use automation_wait::{
     append_stream_event, eval_condition, lifecycle_line, mark_automation_waiting, stream_path,

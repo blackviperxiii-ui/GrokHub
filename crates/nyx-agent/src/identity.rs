@@ -2,8 +2,8 @@
 //!
 //! The stable cabin rules stay byte-stable for the prefix cache. These blocks
 //! sit after voice and notes and before the safety closer. USER is the best
-//! active user-model rows per category when AMR is on, otherwise a manual
-//! USER.md. Generated USER.md is only a display copy, never a recall fallback.
+//! active user-model rows per category when AMR is on, counting the lines of
+//! a manual USER.md that are not imported yet, otherwise the manual USER.md. Generated USER.md is only a display copy, never a recall fallback.
 //! Proposed, paused and superseded rows stay out. Every byte is redacted before the cap.
 
 use std::collections::BTreeSet;
@@ -45,14 +45,14 @@ fn soul_block(config_dir: &Path) -> String {
 }
 
 fn user_block(config_dir: &Path) -> String {
+    let path = config_dir.join("memory").join("USER.md");
+    let raw = read_capped(&path, USER_BYTE_CAP.saturating_mul(4));
     if crate::memory::amr_enabled_at(config_dir) {
-        let lines = active_user_lines(config_dir);
+        let lines = active_user_lines(config_dir, &raw);
         if !lines.is_empty() {
             return prepare(&lines.join("\n"), USER_BYTE_CAP);
         }
     }
-    let path = config_dir.join("memory").join("USER.md");
-    let raw = read_capped(&path, USER_BYTE_CAP.saturating_mul(4));
     // The generated file may lag the live store (including while Personal is
     // closed). If the last usable row was paused or forgotten, there are no
     // current lines; a stale display copy must not put that fact back in Chat.
@@ -65,10 +65,29 @@ fn user_block(config_dir: &Path) -> String {
 /// The best facts per category ([`best_per_category`]: confidence ×
 /// recency, at most [`USER_PER_CATEGORY`] each, round robin), whole lines
 /// only, until the next would pass [`USER_BYTE_CAP`], then listed under
-/// their Personal group headings. Not every row.
-fn active_user_lines(config_dir: &Path) -> Vec<String> {
+/// their Personal group headings. Not every row. Lines of a hand-written
+/// `user_md` count as if [`write_user_md`] had imported them, so they reach
+/// Chat before that import and while memory writes are off.
+fn active_user_lines(config_dir: &Path, user_md: &str) -> Vec<String> {
     let store = user_store(config_dir);
-    let (rows, _) = memory_rows(&store);
+    let (mut rows, _) = memory_rows(&store);
+    let path = config_dir.join("memory").join("USER.md");
+    if !user_md.trim().is_empty()
+        && !user_md.starts_with(USER_MD_HEAD)
+        && rows.iter().any(|r| r.in_use() && !r.sensitivity.sealed())
+        && !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let notes = crate::onboard::readable_notes(&path.with_file_name("MEMORY.md"));
+        let pending = import_user_lines(
+            &store,
+            &user_lines(user_md),
+            notes.as_deref().unwrap_or_default(),
+            &[],
+            nyx_core::now_ms(),
+            true,
+        );
+        rows.extend(pending.map(|p| p.pending).unwrap_or_default());
+    }
     let best = best_per_category(
         rows,
         nyx_core::now_ms(),
@@ -199,6 +218,8 @@ pub(crate) struct Adopted {
     pub notes: Vec<String>,
     /// Memory writes are off and some line would have become a fact.
     pub waiting: bool,
+    /// The rows a preview found that an import would add.
+    pending: Vec<nyx_core::amr::MemoryRow>,
 }
 
 fn unbullet(line: &str) -> &str {
@@ -355,6 +376,19 @@ pub(crate) fn adopt_user_lines(
     declined: &[String],
     now_ms: u64,
 ) -> Result<Adopted, String> {
+    import_user_lines(store, lines, memory, declined, now_ms, false)
+}
+
+/// [`adopt_user_lines`], or with `preview` the rows it would add, written
+/// nowhere and whatever the memory writes switch says.
+fn import_user_lines(
+    store: &AmrStore,
+    lines: &[UserLine],
+    memory: &str,
+    declined: &[String],
+    now_ms: u64,
+    preview: bool,
+) -> Result<Adopted, String> {
     let mut out = Adopted::default();
     if lines.is_empty() {
         return Ok(out);
@@ -416,7 +450,7 @@ pub(crate) fn adopt_user_lines(
             if same_fact_key(text).is_some_and(|k| alike.contains(&k)) {
                 continue;
             }
-            if !store.memory_writes() {
+            if !preview && !store.memory_writes() {
                 out.waiting = true;
                 continue;
             }
@@ -439,6 +473,16 @@ pub(crate) fn adopt_user_lines(
                     sensitivity: nyx_core::amr::sensitivity_for(text),
                     consent_ref: String::new(),
                 };
+                if preview {
+                    if let Some(row) = store.preview_row(&draft) {
+                        out.rows += 1;
+                        out.pending.push(row);
+                        continue;
+                    }
+                    known.insert(line_id(&note));
+                    out.notes.push(note);
+                    continue;
+                }
                 match store.remember(&draft) {
                     Ok(_) => {
                         out.rows += 1;
@@ -566,12 +610,12 @@ mod tests {
     }
 
     #[test]
-    fn proposed_and_superseded_rows_stay_out_and_amr_beats_user_md() {
+    fn proposed_and_superseded_rows_stay_out_and_hand_written_lines_join_amr() {
         let (dir, _guard) = temp_cfg("rows");
         fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
         fs::write(
             dir.join("memory").join("USER.md"),
-            "from the markdown file only\n",
+            "from the markdown file only\n- keeps a paper notebook\n",
         )
         .unwrap();
         fs::write(
@@ -590,7 +634,7 @@ mod tests {
         assert!(block.contains("keeps a slate board"), "{block}");
         assert!(!block.contains("paper notebook"), "{block}");
         assert!(!block.contains("secret triangles"), "{block}");
-        assert!(!block.contains("from the markdown file only"), "{block}");
+        assert!(block.contains("from the markdown file only"), "{block}");
         assert!(!block.contains("a guess, not used"), "{block}");
         // A line paused on Personal leaves the block until it is used again.
         let paused = remember_line(&store, &line("rides a blue bike"), 3).unwrap();
@@ -657,7 +701,7 @@ mod tests {
         let block = identity_blocks(&dir);
         assert!(block.contains("keeps a slate board"), "{block}");
         assert!(!block.contains("secret triangles"), "{block}");
-        assert!(!block.contains("paper chart"), "{block}");
+        assert!(block.contains("paper chart"), "{block}");
     }
 
     #[test]
@@ -1056,6 +1100,36 @@ mod tests {
             row_texts(&dir),
             ["Keeps a slate board", "Rides a blue bike"]
         );
+    }
+
+    #[test]
+    fn hand_written_user_lines_reach_chat_before_they_are_imported() {
+        let (dir, _guard) = temp_cfg("pending-user");
+        let user_md = dir.join("memory").join("USER.md");
+        let store = user_store(&dir);
+        store.init().unwrap();
+        let now = nyx_core::now_ms();
+        remember_line(&store, &line("Keeps a slate board"), now).unwrap();
+        let gone = remember_line(&store, &line("Collects brass compasses"), now).unwrap();
+        store.forget(gone.id()).unwrap();
+        let hand = "# User\n\n- Restores vintage radios on weekends\n- Keeps a slate board\n\
+                    - Collects brass compasses\n- Takes insulin for diabetes daily\n";
+        fs::write(&user_md, hand).unwrap();
+
+        let block = identity_blocks(&dir);
+        assert_eq!(
+            block,
+            "<user>\nAbout you:\n- Restores vintage radios on weekends\n- Keeps a slate board\n</user>"
+        );
+        assert_eq!(fs::read_to_string(&user_md).unwrap(), hand);
+        assert_eq!(row_texts(&dir), ["Keeps a slate board"]);
+
+        crate::memory::set_memory_writes(false).unwrap();
+        assert_eq!(identity_blocks(&dir), block);
+        crate::memory::set_memory_writes(true).unwrap();
+
+        assert_eq!(write_user_md(&dir), Ok(true));
+        assert_eq!(identity_blocks(&dir), block, "the import changes nothing");
     }
 
     #[test]

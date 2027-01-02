@@ -1,0 +1,3 @@
+- Workflows: the reviewer now reads what was written for the step and the files it changed, and a check that waits for your answer no longer fails after five minutes.
+- Pulse: a follow-up without a date opens one chat, reminder notifications reach cards posted hours early, and Settings has a switch for the watchers. The crash check switch also starts watching for crashes.
+- Automations: runs while the app is closed keep desktop steps on Bot Desktop when it is on.

@@ -2371,3 +2371,244 @@ fn a_deny_rule_reaches_a_path_outside_the_workspace() {
         "/home/user/public/notes.txt"
     ));
 }
+
+fn attended(policy: &Policy, workspace: &Path, name: &str, arguments: &str) -> Decision {
+    gate::decide_with(
+        &gate(PermMode::Auto, true),
+        name,
+        arguments,
+        false,
+        None,
+        workspace,
+        Some(policy),
+    )
+}
+
+fn read_args(target: &str) -> String {
+    serde_json::json!({ "target_file": target }).to_string()
+}
+
+fn refused(name: &str) -> Decision {
+    Decision::Refuse(gate::unattended_deny(name))
+}
+
+#[test]
+fn a_bash_deny_rule_holds_inside_lines_the_splitter_gives_up_on() {
+    let in_dir = |command: &str| {
+        serde_json::json!({ "command": command, "working_directory": "pkg" }).to_string()
+    };
+    let publish = "Bash(npm publish *)";
+    let rows = [
+        (publish, shell("cd pkg && npm publish --tag $TAG")),
+        (publish, shell("cd pkg\n\nnpm publish --tag next")),
+        (publish, shell("TAG=next; npm publish --tag next")),
+        (
+            publish,
+            shell("cd pkg && npm publish --tag next > out.log 2>&1"),
+        ),
+        (publish, in_dir("npm publish --tag $TAG")),
+        (publish, in_dir("npm publish --tag next | tee $LOG")),
+        (publish, shell("(cd pkg; npm publish --tag next)")),
+        (publish, shell("out=$(npm publish --tag next)")),
+        (publish, shell("timeout 60 npm publish --tag ${TAG}")),
+        (
+            "Bash(git commit *)",
+            shell("git add . && git commit -m \"$(cat <<'EOF'\nDon't drop the cache\nEOF\n)\""),
+        ),
+        (
+            "Bash(git commit *)",
+            shell("cat <<'EOF' > notes.md\nIt's ready\nEOF\ngit commit -m done"),
+        ),
+        ("Bash(curl *)", shell("cd out && curl -s \"$URL\" -o a")),
+        ("Bash(curl *)", shell("cd out && curl -s $URL &")),
+    ];
+    // The user asked for this work, so only a deny rule can stop it.
+    let _ask = crate::harness::provenance::ask_for_test("Push and publish it");
+    for powershell in [false, true] {
+        split::TEST_POWERSHELL.set(Some(powershell));
+        for (rule, args) in &rows {
+            let ws = Path::new("/work");
+            let deny = policy_of(&[(rule, Action::Deny)], &[]);
+            assert_eq!(
+                attended(&deny, ws, "run_terminal_command", args),
+                refused("run_terminal_command"),
+                "{args} powershell={powershell}"
+            );
+            assert_eq!(
+                attended(&Policy::empty(), ws, "run_terminal_command", args),
+                Decision::Run,
+                "{args} powershell={powershell}"
+            );
+        }
+        let deny = policy_of(&[("Bash(curl *)", Action::Deny)], &[]);
+        for command in [
+            "cd out && printf '%s' \"skip; curl $URL\"",
+            "cd out && ls $DIR > curl.log",
+        ] {
+            assert_eq!(
+                attended(
+                    &deny,
+                    Path::new("/work"),
+                    "run_terminal_command",
+                    &shell(command)
+                ),
+                Decision::Run,
+                "{command} powershell={powershell}"
+            );
+        }
+    }
+    let deny = policy_of(&[("Bash(curl *)", Action::Deny)], &[]);
+    for (powershell, command) in [
+        (false, "for u in a b; do curl -s $u; done"),
+        (false, "if true; then sudo -E curl -s $URL; fi"),
+        (false, "cd out && bash -c \"curl -s $URL\""),
+        (true, "$page = curl -s $URL"),
+        (true, "if ($ok) { & curl -s $URL }"),
+        (true, "Get-ChildItem | ForEach-Object { curl -s $_ }"),
+    ] {
+        split::TEST_POWERSHELL.set(Some(powershell));
+        assert_eq!(
+            attended(
+                &deny,
+                Path::new("/work"),
+                "run_terminal_command",
+                &shell(command)
+            ),
+            refused("run_terminal_command"),
+            "{command}"
+        );
+    }
+    split::TEST_POWERSHELL.set(None);
+}
+
+#[test]
+fn a_path_deny_rule_holds_however_the_path_is_spelled() {
+    let home = nyx_core::user_home().expect("a home folder");
+    let home = home.to_string_lossy().replace('\\', "/");
+    let ws = PathBuf::from(format!("{home}/NyxAgent-Work"));
+    let rows = [
+        (
+            "Read(~/private/**)",
+            vec![
+                "~/private/a.txt".to_string(),
+                format!("{home}/private/a.txt"),
+                "../private/a.txt".to_string(),
+            ],
+        ),
+        (
+            "Read(secrets/**)",
+            vec![
+                "secrets/a".to_string(),
+                "~/NyxAgent-Work/secrets/a".to_string(),
+                format!("{home}/NyxAgent-Work/secrets/a"),
+                "../NyxAgent-Work/secrets/a".to_string(),
+            ],
+        ),
+        (
+            "Read(~/NyxAgent-Work/secrets/**)",
+            vec!["secrets/a".to_string(), "./secrets/a".to_string()],
+        ),
+    ];
+    for (rule, targets) in rows {
+        let deny = policy_of(&[(rule, Action::Deny)], &[]);
+        for target in targets {
+            assert_eq!(
+                attended(&deny, &ws, "read_file", &read_args(&target)),
+                refused("read_file"),
+                "{rule} {target}"
+            );
+        }
+        assert_eq!(
+            attended(&deny, &ws, "read_file", &read_args("~/public/a.txt")),
+            Decision::Run,
+            "{rule}"
+        );
+    }
+    let deny = policy_of(&[("Edit(~/Documents/**)", Action::Deny)], &[]);
+    let write = serde_json::json!({ "path": "~/Documents/a.txt", "content": "x" }).to_string();
+    assert_eq!(attended(&deny, &ws, "write", &write), refused("write"));
+
+    let ws = Path::new(r"C:\Users\user\NyxAgent-Work");
+    for rule in [
+        r"Read(C:\Users\user\secrets\**)",
+        "Read(C:/Users/user/secrets/**)",
+    ] {
+        let deny = policy_of(&[(rule, Action::Deny)], &[]);
+        for target in [
+            r"C:\Users\user\secrets\a",
+            r"c:\users\user\secrets\a",
+            r"..\Secrets\a",
+        ] {
+            assert_eq!(
+                attended(&deny, ws, "read_file", &read_args(target)),
+                refused("read_file"),
+                "{rule} {target}"
+            );
+        }
+        assert_eq!(
+            attended(
+                &deny,
+                ws,
+                "read_file",
+                &read_args(r"C:\Users\user\public\a")
+            ),
+            Decision::Run
+        );
+    }
+    let deny = policy_of(&[(r"Read(Secrets\**)", Action::Deny)], &[]);
+    assert_eq!(
+        attended(&deny, ws, "read_file", &read_args("secrets/a")),
+        refused("read_file")
+    );
+}
+
+#[test]
+fn imported_claude_path_rules_keep_their_meaning() {
+    let root = ws_file("claude-paths");
+    let project = root.join("proj");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let settings = serde_json::json!({ "permissions": { "deny": [
+        "Read(//srv/vault/**)",
+        "Read(/secrets/**)",
+        "Read(.env)",
+        "Read(keys/**)",
+        "Read(./config/prod.toml)",
+    ] } });
+    std::fs::write(project.join(".claude/settings.json"), settings.to_string()).unwrap();
+    let policy = Policy {
+        rules: load_claude_project(&project).unwrap(),
+        grants: Vec::new(),
+    };
+    assert_eq!(policy.rules.len(), 5);
+    assert_eq!(policy.rules[0].source, "Read(//srv/vault/**)");
+    for target in [
+        "/srv/vault/a",
+        "secrets/a",
+        ".env",
+        "app/.env",
+        "keys/a",
+        "app/keys/a",
+        "config/prod.toml",
+    ] {
+        assert_eq!(
+            attended(&policy, &project, "read_file", &read_args(target)),
+            refused("read_file"),
+            "{target}"
+        );
+    }
+    for target in ["app/secrets/a", "app/prod.toml", "app/env.md"] {
+        assert_eq!(
+            attended(&policy, &project, "read_file", &read_args(target)),
+            Decision::Run,
+            "{target}"
+        );
+    }
+    assert_eq!(
+        claude::absolute("c/Users/user/**", true),
+        "c:/Users/user/**"
+    );
+    assert_eq!(claude::absolute("**/.env", true), "**/.env");
+    let allow = import_claude_json(r#"{"permissions":{"allow":["Edit(src/**)"]}}"#);
+    assert_eq!(allow[0].pattern.as_deref(), Some("src/**"));
+    let _ = std::fs::remove_dir_all(&root);
+}

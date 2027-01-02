@@ -1,6 +1,6 @@
 import type { Object3D } from "three";
 import type { ModelFormat } from "./decode";
-import { hasOwnFilaments, isPainted, loadMesh } from "./loadMesh";
+import { extract3mfThumbnail, hasOwnFilaments, isPainted, isPreviewTooLargeError, loadMesh, PreviewTooLargeError } from "./loadMesh";
 import type { MeshJob, MeshReply } from "./mesh.worker";
 import { unpackMesh } from "./meshTransfer";
 
@@ -102,8 +102,16 @@ export async function openModel(format: ModelFormat, bytes: ArrayBuffer, signal?
     switch (reply.kind) {
       case "parsed":
         return { object: unpackMesh(reply.packed), source: reply.bytes, ownFilaments: reply.ownFilaments, painted: reply.painted };
+      case "skipped":
+        throw new PreviewTooLargeError({
+          thumbnail: reply.thumbnail,
+          ownFilaments: reply.ownFilaments,
+          source: reply.bytes,
+        });
       case "failed":
         throw new Error(reply.text);
+      case "measured":
+        throw new Error("Unexpected worker reply.");
       case "page":
         source = reply.bytes;
         break;
@@ -113,7 +121,17 @@ export async function openModel(format: ModelFormat, bytes: ArrayBuffer, signal?
       }
     }
   }
-  const object = await loadMesh(format, source);
+  let object: Object3D;
+  try {
+    object = await loadMesh(format, source);
+  } catch (error) {
+    if (format === "3mf" && isPreviewTooLargeError(error)) {
+      const thumbnail = error.thumbnail ?? extract3mfThumbnail(source);
+      const ownFilaments = error.ownFilaments || hasOwnFilaments(source);
+      throw new PreviewTooLargeError({ thumbnail, ownFilaments, source });
+    }
+    throw error;
+  }
   const ownFilaments = format === "3mf" && hasOwnFilaments(source);
   return { object, source, ownFilaments, painted: format === "3mf" && !ownFilaments && isPainted(source) };
 }

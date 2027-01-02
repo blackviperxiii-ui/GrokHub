@@ -141,6 +141,7 @@ pub mod memory;
 mod mission;
 pub mod model_library;
 pub mod model_wait;
+pub mod mod_keys;
 pub mod mods;
 pub mod mods_agent;
 pub mod mods_art;
@@ -3277,6 +3278,9 @@ async fn run_automation_now(
     let settings = current(&state);
     let config_dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ran) = automations::run_now_without_model(&config_dir, &id) {
+            return ran;
+        }
         let (route, gate) = run_now_route(&settings, by, &config_dir)?;
         automations::run_now(
             &config_dir,
@@ -6789,6 +6793,9 @@ pub fn run() {
             commands::games::mods_not_for_me,
             commands::games::mods_hide_game,
             mods_art::mods_icon,
+            mod_keys::mods_keys,
+            mod_keys::mods_save_key,
+            mod_keys::mods_forget_key,
             mods_install::mods_files,
             mods_install::mods_requested,
             mods_install::mods_drop_request,

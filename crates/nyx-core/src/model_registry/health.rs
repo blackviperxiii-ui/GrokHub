@@ -5,7 +5,7 @@
 //! R2a adds the breaker ([`breaker_observe`]): 3 hard failures in a row (5xx
 //! or a timeout) or a ghost strike quarantine a model. It stays out of routing
 //! for its open backoff ([`BREAKER_BACKOFF_MS`], full jitter), then goes
-//! half-open: with a plan sign-in one probe decides whether it closes or opens
+//! half-open: with a plan sign-in one check decides whether it closes or opens
 //! again on the next step; with an API key ([`start_trial`]) it routes again and
 //! its next real call decides, so the key never pays for a check.
 
@@ -19,6 +19,9 @@ pub const WINDOW_CALLS: usize = 10;
 pub const DEGRADED_ERROR_PCT: usize = 20;
 /// The window needs this many calls before the error rule can fire.
 pub const DEGRADED_MIN_CALLS: usize = 5;
+/// The degraded rule reads calls from this recent span only. The router keeps
+/// traffic off a degraded model, so time alone has to be able to clear it.
+pub const DEGRADED_WINDOW_MS: u64 = 30 * 60 * 1000;
 /// 429/503 answers in the window that count as a burst.
 pub const PRESSURE_BURST: usize = 3;
 /// Latency baseline span.
@@ -125,7 +128,12 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
 
 /// The degraded rule on a record's window, as of `now_ms`.
 pub fn degraded_reason(rec: &ModelRecord, now_ms: u64) -> Option<&'static str> {
-    let recent = &rec.health.recent;
+    let recent: Vec<&CallMark> = rec
+        .health
+        .recent
+        .iter()
+        .filter(|c| now_ms.saturating_sub(c.ts_ms) <= DEGRADED_WINDOW_MS)
+        .collect();
     let errors = recent.iter().filter(|c| !c.ok).count();
     if recent.len() >= DEGRADED_MIN_CALLS && errors * 100 > recent.len() * DEGRADED_ERROR_PCT {
         return Some("More than 1 in 5 of its last calls failed.");
@@ -138,7 +146,7 @@ pub fn degraded_reason(rec: &ModelRecord, now_ms: u64) -> Option<&'static str> {
         .filter(|c| c.ok && c.latency_ms > 0)
         .map(|c| c.latency_ms)
         .collect();
-    let window_start = recent.front().map(|c| c.ts_ms).unwrap_or(now_ms);
+    let window_start = recent.first().map(|c| c.ts_ms).unwrap_or(now_ms);
     let mut base: Vec<u64> = rec
         .health
         .latencies
@@ -155,6 +163,17 @@ pub fn degraded_reason(rec: &ModelRecord, now_ms: u64) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// A degraded model whose calls in the window no longer say so is live
+/// again. Returns true when it recovered.
+pub fn expire_degraded(rec: &mut ModelRecord, now_ms: u64) -> bool {
+    if rec.state != ModelState::Degraded || degraded_reason(rec, now_ms).is_some() {
+        return false;
+    }
+    rec.state = ModelState::Live;
+    rec.reason = "Healthy again.".into();
+    true
 }
 
 /// Fold one call into the record. `listed` is "in your own fresh list".
@@ -288,9 +307,11 @@ fn open_breaker(rec: &mut ModelRecord, now_ms: u64, why: &str) {
     rec.reason = why.to_string();
 }
 
-/// Close the breaker: the model answers again.
+/// Close the breaker: the model answers again, and the outage's failures
+/// are forgotten.
 pub fn close_breaker(rec: &mut ModelRecord) {
     rec.breaker = super::record::Breaker::default();
+    rec.health.recent.retain(|c| c.ok);
     rec.state = ModelState::Live;
     rec.reason = "Answering again.".into();
 }
@@ -369,7 +390,8 @@ pub fn start_trial(rec: &mut ModelRecord, now_ms: u64) -> bool {
         return false;
     }
     rec.breaker.half_open = true;
-    rec.state = ModelState::Degraded;
+    rec.health.recent.retain(|c| c.ok);
+    rec.state = ModelState::Live;
     rec.reason = "Its rest is over, so its next call decides whether it stays.".into();
     true
 }
@@ -1013,5 +1035,44 @@ mod tests {
         observe(&mut r, true, &obs(CallStatus::Ok, 3));
         assert_eq!(r.state, ModelState::Live);
         assert!(r.not_found.is_empty());
+    }
+
+    #[test]
+    fn calls_older_than_half_an_hour_no_longer_degrade() {
+        let mut r = rec();
+        for t in 0..3 {
+            observe(&mut r, true, &obs(CallStatus::Pressure, 1_000 + t));
+        }
+        assert_eq!(r.state, ModelState::Degraded);
+        assert!(degraded_reason(&r, 1_000 + 29 * 60_000).is_some());
+        assert_eq!(degraded_reason(&r, 1_000 + 31 * 60_000), None);
+        observe(
+            &mut r,
+            true,
+            &obs(CallStatus::Pressure, 1_000 + 31 * 60_000),
+        );
+        assert_eq!(r.state, ModelState::Live);
+    }
+
+    #[test]
+    fn a_model_back_from_its_rest_is_live_and_stays_live_on_good_calls() {
+        let mut checked = rec();
+        for t in 0..3 {
+            both(&mut checked, &hard(t));
+        }
+        let until = checked.breaker.open_until_ms;
+        let mut tried = checked.clone();
+        assert!(start_trial(&mut tried, until));
+        assert_eq!(
+            (tried.state, tried.breaker.half_open),
+            (ModelState::Live, true)
+        );
+        assert!(half_open_result(&mut checked, true, until));
+        for r in [&mut checked, &mut tried] {
+            both(r, &obs(CallStatus::Ok, until + 1));
+            both(r, &obs(CallStatus::Ok, until + 2));
+            assert_eq!((r.state, r.breaker.opens), (ModelState::Live, 0));
+            assert_eq!(r.health.recent.len(), 2, "the good calls are kept");
+        }
     }
 }

@@ -21,14 +21,35 @@ post_upgrade() {
   post_install
 }
 
-# Wipe while package files still exist (post_remove runs after they are gone).
+# Removing the package keeps user data unless the user opts in with
+# `sudo NYX_WIPE_DATA=1 pacman -R grokhub` or a wipe-on-uninstall file in
+# ~/.config/NyxAgent. Wipe while package files still exist (post_remove runs
+# after they are gone).
 pre_remove() {
   local wipe="/usr/lib/nyx-agent/uninstall-userdata.sh"
   [[ -f "$wipe" ]] || return 0
+  local entry="" uid="" home=""
   if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
-    runuser -u "$SUDO_USER" -- bash "$wipe" 2>/dev/null || \
-      su -s /bin/bash "$SUDO_USER" -c "bash '$wipe'" 2>/dev/null || true
+    entry="$(getent passwd "$SUDO_USER" || true)"
+    IFS=: read -r _ _ uid _ _ home _ <<<"$entry"
   fi
+  if [[ "${NYX_WIPE_DATA:-}" != 1 && ! ( -n "$home" && -e "$home/.config/NyxAgent/wipe-on-uninstall" ) ]]; then
+    echo "Nyx Agent: your data stays in ~/.config/NyxAgent. To delete data on removal, use 'sudo NYX_WIPE_DATA=1 pacman -R grokhub'."
+    return 0
+  fi
+  if [[ -z "$home" ]]; then
+    echo "Nyx Agent: no sudo user to wipe data for; remove it as that user."
+    return 0
+  fi
+  local -a vars=(
+    HOME="$home"
+    XDG_RUNTIME_DIR="/run/user/$uid"
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+    NYX_KEEP_MODELS="${NYX_KEEP_MODELS:-}"
+    NYX_KEEP_PROJECTS="${NYX_KEEP_PROJECTS:-}"
+  )
+  runuser -u "$SUDO_USER" -- env "${vars[@]}" bash "$wipe" 2>/dev/null || \
+    su -s /bin/bash "$SUDO_USER" -c "env $(printf '%q ' "${vars[@]}") bash '$wipe'" 2>/dev/null || true
 }
 
 post_remove() {

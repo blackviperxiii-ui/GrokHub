@@ -1,0 +1,2 @@
+- Auto model choice: a model set aside after errors comes back within a minute of its rest ending, and one set aside after busy answers comes back after 30 minutes. A chat waiting on an API-key model resumes when that rest ends.
+- Auto model choice: a failed xAI model list is retried within minutes, account quota is re-read every ten minutes, and Anthropic's monthly spend cap is recognized.

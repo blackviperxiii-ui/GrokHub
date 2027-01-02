@@ -121,7 +121,6 @@ import {
   COMPANION_REFRESH_MS,
   companionLine,
   COMPANIONS_OFF,
-  NO_OFFERS,
   pairCommand,
   Devices,
   JOIN_OFF,
@@ -222,9 +221,9 @@ const PIXEL_YES = { ...PIXEL_PENDING, approved: true, allowed: ["camera"] };
 
 describe("companions", () => {
   it("says the command to pair and each companion's state", () => {
-    expect(pairCommand(COMPANIONS_ON)).toBe("nyx-hub node pair 192.168.1.20 ABC-123");
+    expect(pairCommand(COMPANIONS_ON)).toBe("nyx-agent node pair 192.168.1.20 ABC-123");
     expect(pairCommand({ ...COMPANIONS_ON, address: "" })).toBe(
-      "nyx-hub node pair <this computer's address> ABC-123",
+      "nyx-agent node pair <this computer's address> ABC-123",
     );
     expect(companionLine(PIXEL_PENDING, NOW)).toBe("Android · Waiting for your yes · Paired 5 min ago");
     expect(companionLine(PIXEL_YES, NOW)).toBe("Android · Online · Paired 5 min ago");
@@ -337,7 +336,7 @@ describe("Devices", () => {
 
     const shareSection = await screen.findByRole("region", { name: "Share with another computer" });
     const joinSection = screen.getByRole("region", { name: "Join another computer" });
-    const syncSection = screen.getByRole("region", { name: "What syncs" });
+    const [syncSection] = screen.getAllByRole("region", { name: "What syncs" });
     const moreDetails = screen.getByLabelText("Background service details");
 
     expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -386,8 +385,52 @@ describe("Devices", () => {
     await userEvent.click(within(card).getByRole("button", { name: "Start companions" }));
     expect(api.startCompanions).toHaveBeenCalledTimes(1);
     expect(within(card).getByLabelText("Companion pairing code")).toHaveTextContent("ABC-123");
-    expect(within(card).getByText("nyx-hub node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
+    expect(within(card).getByText("nyx-agent node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "Stop companions" })).toBeEnabled();
+  });
+
+  it("describes pairing another computer", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("Background service details"));
+    const section = screen.getByRole("region", { name: "Companions section" });
+    const card = within(section).getByRole("generic", { name: "Companions" });
+    expect(await within(card).findByText("Off. Start companions to pair another computer.")).toBeInTheDocument();
+    expect(section).toHaveTextContent("A companion is another computer that lends this app what it has");
+    expect(section).not.toHaveTextContent(/phone|location|text messages/i);
+  });
+
+  it("switches the pairing command to the other computer's system", async () => {
+    const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    api.getDevices.mockResolvedValue(OFF);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("Background service details"));
+    const card = within(await screen.findByRole("generic", { name: "Companions" }));
+    expect(
+      await card.findByText('"/Applications/Nyx Agent.app/Contents/MacOS/nyx-agent" node pair 192.168.1.20 ABC-123'),
+    ).toBeInTheDocument();
+    agent.mockRestore();
+    await userEvent.click(card.getByRole("button", { name: "Windows" }));
+    expect(card.getByRole("button", { name: "Windows" })).toHaveAttribute("aria-pressed", "true");
+    expect(card.getByText('& "$env:LOCALAPPDATA\\Nyx Agent\\nyx-hub.exe" node pair 192.168.1.20 ABC-123')).toBeInTheDocument();
+    await userEvent.click(card.getByRole("button", { name: "Linux" }));
+    expect(card.getByText("nyx-agent node pair 192.168.1.20 ABC-123")).toBeInTheDocument();
+  });
+
+  it("suggests what a computer can lend when it offers nothing", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getCompanions.mockResolvedValue({
+      ...COMPANIONS_ON,
+      code: "",
+      companions: [{ ...PIXEL_PENDING, id: "box", name: "Box", platform: "linux", offers: [] }],
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("Background service details"));
+    const row = await screen.findByRole("listitem", { name: "Box" });
+    expect(
+      within(row).getByText("It offers nothing yet. On the companion, run nyx-agent node offer screen,skills (or what it should lend)."),
+    ).toBeInTheDocument();
   });
 
   it("allows only what is ticked for a waiting companion, then removes it", async () => {
@@ -403,7 +446,7 @@ describe("Devices", () => {
     await userEvent.click(screen.getByText("Background service details"));
     const row = await screen.findByRole("listitem", { name: "Pixel" });
     expect(within(row).getByText("Android · Waiting for your yes · Paired 5 min ago")).toBeInTheDocument();
-    expect(within(screen.getByRole("listitem", { name: "Box" })).getByText(NO_OFFERS)).toBeInTheDocument();
+    expect(within(screen.getByRole("listitem", { name: "Box" })).getByText("It offers nothing yet. On the companion, run nyx-hub node offer camera,location (or what it should lend).")).toBeInTheDocument();
     const camera = within(row).getByRole("checkbox", { name: "Camera" });
     expect(camera).not.toBeChecked();
     expect(within(row).getByRole("checkbox", { name: "Text messages" })).not.toBeChecked();
@@ -529,7 +572,7 @@ describe("Devices", () => {
   it("shows why the list couldn't be read", async () => {
     api.getDevices.mockRejectedValue("Not on this platform.");
     render(<Devices onOpenWebAccess={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent("Not on this platform.");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Not on this platform."));
   });
 
   it("starts share, shows the code and address, then stops", async () => {
@@ -864,7 +907,7 @@ describe("Devices", () => {
     api.getDevices.mockRejectedValueOnce("Cannot reach devices").mockResolvedValueOnce(ON);
     api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
     render(<Devices onOpenWebAccess={() => {}} />);
-    expect(await screen.findByRole("status")).toHaveTextContent("Cannot reach devices");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Cannot reach devices"));
     expect(screen.getByLabelText("Web access")).toHaveTextContent("Couldn't load");
 
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -909,7 +952,7 @@ describe("Devices", () => {
     expect(writeText).toHaveBeenLastCalledWith("ABC-123");
 
     await userEvent.click(within(companionsCard).getByRole("button", { name: "Copy pairing command" }));
-    expect(writeText).toHaveBeenLastCalledWith("nyx-hub node pair 192.168.1.20 ABC-123");
+    expect(writeText).toHaveBeenLastCalledWith("nyx-agent node pair 192.168.1.20 ABC-123");
 
     // Fallback: when navigator.clipboard.writeText rejects, execCommand("copy") succeeds.
     writeText.mockRejectedValue(new Error("blocked"));

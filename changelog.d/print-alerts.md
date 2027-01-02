@@ -1,0 +1,3 @@
+- Print Lab: printers saved in Print Lab now alert when a print finishes, fails, pauses or runs out of filament, controlled by the Print Lab alerts switch.
+- PC helpers: OctoPrint alerts now work, and printers that require an API key can be added with one.
+- Downloads cleanup on macOS now recognizes installers for apps that are already installed.

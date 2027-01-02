@@ -245,8 +245,12 @@ pub fn validate_loopback_base_url(base_url: &str) -> Result<String, Gen3dError> 
 }
 
 fn comfy_agent(timeout: Duration) -> Agent {
+    comfy_agent_within(Duration::from_secs(5), timeout)
+}
+
+fn comfy_agent_within(connect: Duration, timeout: Duration) -> Agent {
     http::agent(Opts {
-        connect: Duration::from_secs(5),
+        connect,
         read: Some(timeout),
         redirects: 0,
         resolve: Some(http::loopback_only_resolve),
@@ -294,6 +298,51 @@ pub fn probe_comfyui(base_url: &str, timeout: Duration) -> Result<ComfyUiStatus,
     })
 }
 
+const SAVE_NODE: &str = "SaveMeshSTL";
+const MAX_OBJECT_INFO_BYTES: u64 = 64 * 1024 * 1024;
+
+fn node_classes(model: &Gen3dModel) -> (String, String) {
+    (
+        format!("{}ModelLoader", model.node_family),
+        format!("{}GenerateMesh", model.node_family),
+    )
+}
+
+/// The catalog models whose every node the ComfyUI server lists in
+/// `GET /object_info`.
+pub fn supported_models(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<Vec<&'static Gen3dModel>, Gen3dError> {
+    let base = validate_loopback_base_url(base_url)?;
+    // Tool lists wait on this, and Windows takes seconds to refuse a closed port.
+    let agent = comfy_agent_within(timeout.min(Duration::from_millis(300)), timeout);
+    let resp = agent
+        .get(&format!("{base}/object_info"))
+        .call()
+        .map_err(|e| Gen3dError::Http(e.to_string()))?;
+    if resp.status() != 200 {
+        return Err(Gen3dError::Http(format!(
+            "/object_info returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let nodes: std::collections::HashMap<String, serde::de::IgnoredAny> = serde_json::from_reader(
+        std::io::BufReader::new(resp.into_reader().take(MAX_OBJECT_INFO_BYTES)),
+    )
+    .map_err(|e| Gen3dError::Protocol(format!("invalid /object_info JSON: {e}")))?;
+    if !nodes.contains_key(SAVE_NODE) {
+        return Ok(Vec::new());
+    }
+    Ok(GEN3D_MODELS
+        .iter()
+        .filter(|m| {
+            let (loader, generate) = node_classes(m);
+            nodes.contains_key(&loader) && nodes.contains_key(&generate)
+        })
+        .collect())
+}
+
 /// Build a ComfyUI API workflow graph targeting the selected local Gen3D model.
 pub fn build_comfy_workflow(
     model: &Gen3dModel,
@@ -301,8 +350,7 @@ pub fn build_comfy_workflow(
     image_path: Option<&Path>,
     seed: u64,
 ) -> Value {
-    let loader_class = format!("{}ModelLoader", model.node_family);
-    let gen_class = format!("{}GenerateMesh", model.node_family);
+    let (loader_class, gen_class) = node_classes(model);
     let mut inputs = json!({
         "model": ["1", 0],
         "prompt": prompt,
@@ -321,7 +369,7 @@ pub fn build_comfy_workflow(
             "inputs": inputs
         },
         "3": {
-            "class_type": "SaveMeshSTL",
+            "class_type": SAVE_NODE,
             "inputs": {
                 "mesh": ["2", 0],
                 "filename_prefix": format!("nyx_{}", model.id)

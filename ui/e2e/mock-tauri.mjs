@@ -809,6 +809,12 @@ const EMPTY_LOCAL_AI = {
 
 const EMPTY_PULSE_AUTO = {
   fixes: [],
+  watchers: {
+    id: "nudgeWatchers",
+    label: "Watch for things worth a heads-up",
+    note: "Read only. Posts a Pulse card about low disk space and news for your Steam games. Nothing is installed or deleted.",
+    on: false,
+  },
   reminders: false,
   pause: {
     on: false,
@@ -1452,8 +1458,12 @@ export function initScript(theme = "ops-dark") {
           }
           return state;
         }
-        case "get_pulse_auto":
         case "set_pulse_auto_fix":
+          if (args?.id === fix.pulseAuto.watchers?.id) {
+            fix.pulseAuto = { ...fix.pulseAuto, watchers: { ...fix.pulseAuto.watchers, on: Boolean(args.on) } };
+          }
+          return fix.pulseAuto;
+        case "get_pulse_auto":
         case "set_proactive_reminders":
         case "set_pulse_auto_pause":
           return fix.pulseAuto;

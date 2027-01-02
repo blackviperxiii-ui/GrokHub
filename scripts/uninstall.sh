@@ -12,7 +12,7 @@
 # default). A custom files folder from Settings → Storage is left alone.
 # Override dirs via NYX_CONFIG / GROKHUB_CONFIG are wiped when they still live
 # under the default ~/.config/NyxAgent tree; a custom env path outside that
-# tree is left alone (say so if you used one).
+# tree is left alone. scripts/install.sh carries a copy of this file.
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]:-}"
@@ -30,7 +30,7 @@ for arg in "$@"; do
       USERDATA_ARGS+=("$arg")
       ;;
     -h|--help)
-      sed -n '2,16p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *)
@@ -40,6 +40,12 @@ for arg in "$@"; do
   esac
 done
 
+HOME_DIR="${HOME:-/home/user}"
+PREFIX="${PREFIX:-$HOME_DIR/.local}"
+export PREFIX
+
+# scripts/install.sh replaces this lookup with a bundled copy.
+# BEGIN userdata lookup
 USERDATA=""
 for candidate in \
   ${ROOT:+"$ROOT/scripts/uninstall-userdata.sh"} \
@@ -55,15 +61,13 @@ if [[ -z "$USERDATA" ]]; then
   echo "error: uninstall-userdata.sh not found (tried repo, /usr/lib/nyx-agent, beside this script)" >&2
   exit 1
 fi
-bash "$USERDATA" "${USERDATA_ARGS[@]}"
+bash "$USERDATA" ${USERDATA_ARGS[@]+"${USERDATA_ARGS[@]}"}
+# END userdata lookup
 
 if [[ "$DATA_ONLY" -eq 1 ]]; then
   echo "Nyx Agent user data removed."
   exit 0
 fi
-
-HOME_DIR="${HOME:-/home/user}"
-PREFIX="${PREFIX:-$HOME_DIR/.local}"
 
 rm_f() {
   [[ -e "$1" || -L "$1" ]] && rm -f -- "$1" || true
@@ -78,6 +82,7 @@ rm_f "$PREFIX/bin/nyx-agent"
 rm_f "$PREFIX/bin/nyx-hub"
 rm_f "$PREFIX/bin/grokhub"
 rm_f "$PREFIX/bin/nyx-agent-uninstall"
+rm_f "$PREFIX/share/applications/nyx-agent.desktop"
 
 case "$(uname -s)" in
   Darwin)
@@ -103,3 +108,5 @@ esac
 
 echo "Nyx Agent removed for this user (app files + data)."
 echo "Package installs: use your package manager (apt remove/purge / pacman -R) instead."
+# Bash reads scripts as it goes; stop here now that this file may be gone.
+exit 0

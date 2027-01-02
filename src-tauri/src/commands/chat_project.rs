@@ -97,6 +97,7 @@ fn detach_folder(state: &ShellState, conversation_id: &str) -> Result<(), String
     chat::detach(&state.config_dir, conversation_id);
     // The next message starts a worker with the Chat rules again.
     drop_worker(state, conversation_id);
+    nyx_agent::clear_live_project_folder(conversation_id);
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
     Ok(())
@@ -229,6 +230,7 @@ pub(crate) fn attach_folder(
     let folder = chat::attach(&state.config_dir, conversation_id, folder)?;
     // The next message starts a worker with the coding rules and the folder.
     drop_worker(state, conversation_id);
+    nyx_agent::clear_live_project_folder(conversation_id);
     code_agent::bind_project(&state.config_dir, conversation_id);
     Ok(chat::status(&folder))
 }

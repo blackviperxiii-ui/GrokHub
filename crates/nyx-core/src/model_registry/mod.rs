@@ -664,6 +664,22 @@ impl Registry {
         events
     }
 
+    /// Degraded models whose bad calls aged out are live again
+    /// ([`health::expire_degraded`]). The state events.
+    pub fn expire_degraded(&mut self, now_ms: u64) -> Vec<RegistryEvent> {
+        self.models
+            .iter_mut()
+            .filter_map(|(id, rec)| {
+                health::expire_degraded(rec, now_ms).then(|| RegistryEvent::State {
+                    id: id.clone(),
+                    from: ModelState::Degraded,
+                    to: rec.state,
+                    reason: rec.reason.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Quarantined models whose open backoff ran out: each gets one check.
     pub fn half_open_due(&self, now_ms: u64) -> Vec<String> {
         self.models

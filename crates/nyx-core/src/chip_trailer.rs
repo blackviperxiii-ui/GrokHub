@@ -26,7 +26,7 @@ talk, feelings or hanging out.
 kind|target|label
 </chips>
 kind is ask (target is the whole next message the person would send) or open (target \
-is one of: settings, imagine, history, workboard, pulse, skills, automations, printlab). label \
+is one of: settings, history, workboard, pulse, skills, automations, printlab). label \
 is 2 to 5 plain words. Each line is a different concrete next step. Never restate the \
 user's message or your reply, never narrate the user in third person, name only things \
 already in this chat, never offer to send, delete, pay or buy, and write nothing after \
@@ -169,7 +169,8 @@ pub fn parse_chip_trailer(block: &str) -> Vec<QuickChip> {
             "ask" => (target.chars().take(400).collect::<String>(), ChipKind::Chat),
             "open" => {
                 let value = format!("__nav:{}", target.to_ascii_lowercase());
-                if nav_from_chip_value(&value).is_none() {
+                // The Imagine page is gone.
+                if matches!(nav_from_chip_value(&value), None | Some("imagine")) {
                     continue;
                 }
                 (value, ChipKind::Nav)
@@ -448,6 +449,7 @@ mod tests {
 
     #[test]
     fn print_lab_is_a_page_a_reply_can_open() {
+        assert!(parse_chip_trailer("open|imagine|Open Imagine").is_empty());
         let chips = parse_chip_trailer("open|printlab|Open Print Lab");
         assert_eq!(chips.len(), 1);
         assert_eq!(chips[0].value, "__nav:printlab");

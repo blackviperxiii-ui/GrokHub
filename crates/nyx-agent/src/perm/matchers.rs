@@ -7,7 +7,7 @@ use std::path::Path;
 
 use globset::GlobBuilder;
 
-use crate::perm::rules::{PatMode, Rule, Tool};
+use crate::perm::rules::{Action, PatMode, Rule, Tool};
 
 pub fn normalize_domain(raw: &str) -> String {
     let s = raw.trim().trim_end_matches('/').trim_end_matches('.');
@@ -469,39 +469,96 @@ pub fn path_rule_matches(rule: &Rule, workspace: &Path, raw: &str) -> bool {
     if pattern.is_empty() || pattern == "*" {
         return true;
     }
-    // A path outside the workspace is matched by its full form, so the
-    // user's own deny and ask rules still reach it.
-    let Some(forms) = path_forms(workspace, raw).or_else(|| outside_form(workspace, raw)) else {
-        return false;
-    };
     if rule.mode == PatMode::Domain {
         return false;
     }
-    forms.iter().any(|form| glob_match(pattern, form, true))
+    // A path outside the workspace is matched by its full form, so the
+    // user's own deny and ask rules still reach it.
+    let Some(forms) = path_forms(workspace, raw).or_else(|| outside_forms(workspace, raw)) else {
+        return false;
+    };
+    if forms.iter().any(|form| glob_match(pattern, form, true)) {
+        return true;
+    }
+    if rule.action == Action::Allow {
+        return false;
+    }
+    let fold_case = has_drive_prefix(&forms[0]);
+    let Ok(glob) = GlobBuilder::new(&pattern_form(workspace, pattern))
+        .literal_separator(true)
+        .backslash_escape(true)
+        .case_insensitive(fold_case)
+        .build()
+    else {
+        return false;
+    };
+    let matcher = glob.compile_matcher();
+    forms.iter().any(|form| matcher.is_match(form))
 }
 
-/// The full form of a path outside the workspace: `~` read as the home
-/// folder, a relative path read from the workspace.
-fn outside_form(workspace: &Path, raw: &str) -> Option<Vec<String>> {
-    let raw = strip_verbatim(&raw.trim().replace('\\', "/"));
-    let full = if let Some(rest) = raw.strip_prefix('~') {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| h.to_string_lossy().replace('\\', "/"))?;
-        format!(
-            "{}/{}",
-            home.trim_end_matches('/'),
-            rest.trim_start_matches('/')
-        )
+/// A rule's pattern spelled the way call paths are: `/` between parts, `~`
+/// read as the home folder, `.` and `..` collapsed.
+fn pattern_form(workspace: &Path, pattern: &str) -> String {
+    let pattern = slashed(pattern);
+    let full = match home_rest(&pattern) {
+        Some(rest) => match home_string() {
+            Some(home) => format!("{}/{rest}", globset::escape(&home)),
+            None => return pattern,
+        },
+        None if is_absolute(&pattern) => pattern,
+        None => {
+            let climbs = pattern.split('/').any(|part| part == "..");
+            if climbs {
+                format!(
+                    "{}/{pattern}",
+                    globset::escape(workspace_string(workspace).trim_end_matches('/'))
+                )
+            } else {
+                let parts: Vec<&str> = pattern
+                    .split('/')
+                    .filter(|part| !part.is_empty() && *part != ".")
+                    .collect();
+                return parts.join("/");
+            }
+        }
+    };
+    lexical_absolute(&full).unwrap_or(full)
+}
+
+fn slashed(raw: &str) -> String {
+    let raw = crate::harness::backup::normalize_windows_drive_path(raw);
+    strip_verbatim(&raw.replace('\\', "/"))
+}
+
+/// What follows a leading `~` that names the home folder.
+fn home_rest(path: &str) -> Option<&str> {
+    match path.strip_prefix('~')? {
+        "" => Some(""),
+        rest => rest.strip_prefix('/'),
+    }
+}
+
+fn home_string() -> Option<String> {
+    let home = workspace_string(&nyx_core::user_home()?);
+    Some(home.trim_end_matches('/').to_string())
+}
+
+/// The forms of a path [`path_forms`] turns away: `~` read as the home
+/// folder, a relative path read from the workspace. One that lands back
+/// inside the workspace gets its relative forms too.
+fn outside_forms(workspace: &Path, raw: &str) -> Option<Vec<String>> {
+    let raw = slashed(raw);
+    let ws = workspace_string(workspace);
+    let full = if let Some(rest) = home_rest(&raw) {
+        format!("{}/{rest}", home_string()?)
     } else if is_absolute(&raw) {
         raw
     } else {
-        format!(
-            "{}/{raw}",
-            workspace_string(workspace).trim_end_matches('/')
-        )
+        format!("{}/{raw}", ws.trim_end_matches('/'))
     };
-    lexical_absolute(&full).map(|abs| vec![abs])
+    let abs = lexical_absolute(&full)?;
+    let inside = lexical_absolute(&ws).and_then(|ws| forms_if_inside(&ws, &abs));
+    Some(inside.unwrap_or_else(|| vec![abs]))
 }
 
 pub fn tool_reaches(rule_tool: Tool, kind: Tool) -> bool {
@@ -567,11 +624,7 @@ fn split_root(path: &str) -> (Option<String>, &str, bool) {
         return (Some(drive), rest, true);
     }
     // `/C:/x` after a missed normalize still has a drive behind the slash.
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         let drive = path[1..3].to_string();
         let rest = path[3..].trim_start_matches('/');
         return (Some(drive), rest, true);

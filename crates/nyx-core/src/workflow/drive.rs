@@ -110,9 +110,22 @@ pub fn work_order(card: &BoardCard) -> Option<String> {
     }
     out.push_str(
         "\n\nWork only on this step. A separate check runs when you finish and decides if it is done. \
-         When it is done, say so in one line.",
+         Write the plan or the result in your reply, with the files you changed.",
     );
     Some(out)
+}
+
+/// The step a [`work_order`] is for, or `None` for any other message.
+pub fn order_step(message: &str) -> Option<usize> {
+    let rest = message
+        .trim_start()
+        .strip_prefix("Work on this workboard card: ")?;
+    let (_, rest) = rest.split_once(" workflow. Step ")?;
+    let (n, rest) = rest.split_once(" of ")?;
+    let total: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    rest[total.len()..].strip_prefix(": ")?;
+    total.parse::<usize>().ok()?;
+    n.parse::<usize>().ok()?.checked_sub(1)
 }
 
 #[cfg(test)]

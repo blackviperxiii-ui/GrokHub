@@ -716,13 +716,27 @@ pub fn reflect_session(
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Paused));
     }
     let temporal_generation = crate::temporal_memory::wipe_generation(config_dir);
-    let (exchanges, _unsafe_count) = extract_redacted_exchanges(info);
+    let (mut exchanges, _unsafe_count) = extract_redacted_exchanges(info);
+    // Turns from before a wipe, or behind a forgotten memory, are not read
+    // again. When that record can't be read, no memory is learned.
+    let temporal_generation = temporal_generation.and_then(|generation| {
+        crate::temporal_memory::drop_forgotten_turns(
+            config_dir,
+            &mut [(info.id.as_str(), &mut exchanges)],
+        )
+        .map(|()| generation)
+    });
     if is_trivial_chat(&exchanges, trigger) {
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Trivial));
     }
     let store = load_store(config_dir);
-    let prompt_body = format_session_for_budget(&exchanges, &store.active_rules, CHAT_BUDGET);
     let class = trigger.route_class();
+    let mut prompt_body = format_session_for_budget(&exchanges, &store.active_rules, CHAT_BUDGET);
+    let bytes = SYSTEM_PROMPT.len() + prompt_body.len();
+    if let Some(room) = crate::route::local::whole_prompt_budget(class, model, bytes) {
+        let budget = room.saturating_sub(SYSTEM_PROMPT.len());
+        prompt_body = format_session_for_budget(&exchanges, &store.active_rules, budget);
+    }
     let input = vec![
         InputItem::Message {
             role: "system".into(),
@@ -744,7 +758,26 @@ pub fn reflect_session(
     .with_text_format(DIALOGUE_REFLECT_FORMAT);
     let routed = call_model(client, &call, cancel).map_err(|e| e.to_string())?;
     let mut total_tokens = routed.tokens;
-    let raw_output = parse_output(&routed.out.text)?;
+    let raw_output = match parse_output(&routed.out.text) {
+        Ok(output) => output,
+        Err(err) => {
+            // No usable answer: the rules still read the chat, as with no model.
+            if let Ok(generation) = &temporal_generation
+                && !cancel.is_cancelled()
+                && let Err(e) = crate::temporal_memory::reflect_since(
+                    config_dir,
+                    &info.id,
+                    &exchanges,
+                    &DialogueReflectOutput::default(),
+                    now_ms,
+                    generation,
+                )
+            {
+                eprintln!("temporal memory: {e}");
+            }
+            return Err(err);
+        }
+    };
     let source_user_turns: Vec<&str> = exchanges
         .iter()
         .filter(|ex| ex.safe && !ex.user.trim().is_empty())
@@ -919,8 +952,22 @@ approvals, honesty, privacy, or consent. Omit secrets and raw quotes. Return emp
 
 fn parse_output(raw: &str) -> Result<DialogueReflectOutput, String> {
     let stripped = crate::dream_model::strip_fence(raw);
-    serde_json::from_str::<DialogueReflectOutput>(stripped)
-        .map_err(|e| format!("dialogue_reflect reply was not valid JSON: {e}"))
+    let invalid = |e: serde_json::Error| format!("dialogue_reflect reply was not valid JSON: {e}");
+    let output = serde_json::from_str::<DialogueReflectOutput>(stripped).map_err(invalid)?;
+    // Every field has a default, so any JSON object parses. One with none of
+    // the expected keys answers some other question.
+    let reply: serde_json::Value = serde_json::from_str(stripped).map_err(invalid)?;
+    let schema: serde_json::Value =
+        serde_json::from_str(DIALOGUE_REFLECT_FORMAT.schema).map_err(invalid)?;
+    let expected = schema["properties"].as_object();
+    let known = reply.as_object().is_some_and(|o| {
+        o.keys()
+            .any(|k| expected.is_some_and(|e| e.contains_key(k)))
+    });
+    if !known {
+        return Err("dialogue_reflect reply had none of the expected fields".into());
+    }
+    Ok(output)
 }
 
 fn clean_non_sensitive_meta(raw: &str) -> Option<String> {

@@ -264,7 +264,7 @@ pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, ensure_background_chat,
     export_markdown, finalize_interrupted_turn, forget_message, fork_session, format_cost_ticks,
-    history_generation, list_session_heads, list_sessions, load_session, local_title,
+    history_generation, list_session_heads, list_sessions, live_session_ids, load_session, local_title,
     media_dir as session_media_dir, merge_history, message_pairs, memory_docs_generation, notify_history_changed,
     notify_memory_docs_changed,
     reaction_rows, record_background_result, record_compacted_turn, record_compaction, record_turn,
@@ -332,6 +332,11 @@ pub use tools::print3d::prepare::{
     SliceProblem as PrintLabSliceProblem, SliceReport as PrintLabSliceReport,
 };
 pub use tools::print3d::set_change_observer as set_print_lab_change_observer;
+pub use tools::project_folder::clear_live as clear_live_project_folder;
+#[doc(hidden)]
+pub use tools::project_folder::{
+    live_workspace as live_project_folder, set_live_for_test as set_live_project_folder_for_test,
+};
 pub use tools::shell::command_with_dir;
 pub use tools::{
     brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,

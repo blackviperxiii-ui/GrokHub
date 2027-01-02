@@ -10,6 +10,9 @@
 //! fit the platform limit stay as one entry and clear any leftover chunks;
 //! larger values replace the single entry with chunks.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 /// Windows Credential Manager `CRED_MAX_CREDENTIAL_BLOB_SIZE` is 2560 **bytes**.
 /// Passwords are stored as UTF-16LE (2 bytes per unit), so the usable limit is
 /// 1280 UTF-16 units. `keyring` still reports the byte cap as "2560 chars".
@@ -121,6 +124,71 @@ pub fn ensure_android_store() -> Result<(), String> {
 #[cfg(not(target_os = "android"))]
 pub fn ensure_android_store() -> Result<(), String> {
     Ok(())
+}
+
+/// Every keychain service this app, or a build from before the rename, saves
+/// credentials under.
+const APP_SERVICES: [&str; 4] = [
+    nyx_core::brand::NEW_INTERNAL_ID,
+    nyx_core::brand::LEGACY_INTERNAL_ID,
+    nyx_core::brand::NEW_KEY_SERVICE_PROVIDERS,
+    nyx_core::brand::LEGACY_KEY_SERVICE_PROVIDERS,
+];
+
+/// Delete every credential this app saved in the OS keychain, whatever its
+/// account name. Returns how many entries went.
+#[cfg(not(target_os = "android"))]
+pub fn wipe_app_credentials() -> Result<usize, String> {
+    if let Err(err) = keyring::Entry::store_status() {
+        return Err(format!("keychain unavailable: {err}"));
+    }
+    let store = keyring_core::get_default_store().ok_or("keychain unavailable")?;
+    wipe_services(&store, &APP_SERVICES)
+}
+
+/// Delete every entry stored under exactly one of `services`.
+#[cfg(any(test, not(target_os = "android")))]
+fn wipe_services(
+    store: &Arc<keyring_core::CredentialStore>,
+    services: &[&str],
+) -> Result<usize, String> {
+    let mut removed = 0;
+    let mut failed = None;
+    for service in services {
+        // Credential Manager only searches by a pattern over "<user>.<service>".
+        #[cfg(windows)]
+        let pattern = format!(r"\.{service}$");
+        #[cfg(windows)]
+        let spec = HashMap::from([("pattern", pattern.as_str())]);
+        #[cfg(not(windows))]
+        let spec = HashMap::from([("service", *service)]);
+        let entries = match keyring_core::Entry::search_in_store(store, &spec) {
+            Ok(entries) => entries,
+            Err(keyring_core::Error::NoEntry) => continue,
+            Err(err) => {
+                failed = Some(err.to_string());
+                continue;
+            }
+        };
+        for entry in entries {
+            // Some stores match loosely; only an exact service is ours.
+            if !entry
+                .get_specifiers()
+                .is_some_and(|(found, _)| found == *service)
+            {
+                continue;
+            }
+            match entry.delete_credential() {
+                Ok(()) => removed += 1,
+                Err(keyring_core::Error::NoEntry) => {}
+                Err(err) => failed = Some(err.to_string()),
+            }
+        }
+    }
+    match failed {
+        Some(err) => Err(format!("some keychain entries stayed: {err}")),
+        None => Ok(removed),
+    }
 }
 
 fn count_account(base: &str) -> String {
@@ -350,6 +418,42 @@ mod tests {
         );
         delete(&store, "shell-console-key").unwrap();
         assert!(get(&store, "shell-console-key").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_uninstall_wipe_removes_every_app_credential_and_nothing_else() {
+        let store: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let entry = |service: &str, user: &str| {
+            keyring_core::Entry::new_in_store(&store, service, user).unwrap()
+        };
+        let ours = [
+            ("NyxAgent provider keys", "openrouter"),
+            ("NyxAgent", "chatgpt-plan"),
+            ("NyxAgent", "fleet-sync-root:x"),
+            ("NyxAgent", "shell-xai-oauth.0"),
+            ("GrokHub", "xai-oauth"),
+            ("GrokHub provider keys", "openrouter"),
+        ];
+        let theirs = [("my-app", "openrouter"), ("NyxAgentFan", "chatgpt-plan")];
+        for (service, user) in ours.iter().chain(&theirs) {
+            entry(service, user)
+                .set_password("sk-abcdefghijklmnopqrstuv")
+                .unwrap();
+        }
+
+        assert_eq!(wipe_services(&store, &APP_SERVICES), Ok(6));
+
+        let left: Vec<(&str, &str)> = ours
+            .iter()
+            .chain(&theirs)
+            .copied()
+            .filter(|(service, user)| entry(service, user).get_password().is_ok())
+            .collect();
+        assert_eq!(
+            left,
+            [("my-app", "openrouter"), ("NyxAgentFan", "chatgpt-plan")]
+        );
+        assert_eq!(wipe_services(&store, &APP_SERVICES), Ok(0));
     }
 
     #[test]

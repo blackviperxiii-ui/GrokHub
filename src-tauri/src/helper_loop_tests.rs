@@ -54,7 +54,7 @@ fn rhythm_off(d: &Path) {
 }
 
 fn run(d: &Path, now: u64, focused: bool, m: Machine, slept: &Cell<u32>) -> Did {
-    tick(d, 7, now, 0, focused, &|| m, &|| {
+    tick(d, 7, now, 0, focused, &|| m, &|| None, &|| {
         slept.set(slept.get() + 1);
         Ok(())
     })
@@ -67,7 +67,7 @@ fn a_fresh_cabin_beat_means_the_tick_does_nothing() {
     wind_on(&d, Some(30));
     cabin_beat(&d, NOW - 10_000);
     let never = || -> Machine { panic!("read while the cabin runs") };
-    let did = tick(&d, 7, NOW, 0, true, &never, &|| panic!("slept")).unwrap();
+    let did = tick(&d, 7, NOW, 0, true, &never, &|| None, &|| panic!("slept")).unwrap();
     assert_eq!(did, Did::default());
     assert_eq!(wind_down::load(&d).last_sleep_ms, None);
     let _ = std::fs::remove_dir_all(&d);
@@ -79,7 +79,7 @@ fn with_both_helpers_off_nothing_is_read() {
     rhythm_off(&d);
     cabin_beat(&d, NOW - 200_000);
     let never = || -> Machine { panic!("read with everything off") };
-    let did = tick(&d, 7, NOW, 0, true, &never, &|| panic!("slept")).unwrap();
+    let did = tick(&d, 7, NOW, 0, true, &never, &|| None, &|| panic!("slept")).unwrap();
     assert_eq!(did, Did::default());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -179,5 +179,76 @@ fn the_rhythm_counts_a_minute_only_while_the_user_is_at_this_window() {
     assert!(!run(&d, NOW + 20_000, true, clear(10), &slept).counted_minute);
     assert!(run(&d, NOW + 60_000, true, clear(10), &slept).counted_minute);
     assert_eq!(rhythm::load(&path).total_minutes(), 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_task_or_download_holds_off_sleep_until_it_ends() {
+    let d = dir("app-busy");
+    wind_on(&d, Some(30));
+    rhythm_off(&d);
+    let slept = Cell::new(0);
+    let tick_at = |now: u64| {
+        tick(
+            &d,
+            7,
+            now,
+            0,
+            false,
+            &|| clear(40 * 60),
+            &|| app_busy(false),
+            &|| {
+                slept.set(slept.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(app_busy(true), Some(Busy::Task));
+
+    let run = nyx_agent::attach_run("helper-loop-run", nyx_agent::CancelToken::new());
+    assert_eq!(app_busy(false), Some(Busy::Task));
+    assert!(!tick_at(NOW).slept);
+    drop(run);
+
+    let download = crate::local_engine::Busy::claim(&crate::local_engine::DRAFTER_BUSY).unwrap();
+    assert_eq!(app_busy(false), Some(Busy::Download));
+    assert!(!tick_at(NOW + 60_000).slept);
+    assert_eq!(slept.get(), 0);
+    assert_eq!(wind_down::load(&d).last_sleep_ms, None);
+    drop(download);
+
+    assert!(tick_at(NOW + 120_000).slept);
+    assert_eq!(slept.get(), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn last_played_times_count_once_when_opted_in() {
+    let d = dir("played");
+    let path = d.join(rhythm::FILE_NAME);
+    let game = |app_id, last_played| nyx_core::steam::SteamGame {
+        app_id,
+        name: "A game".into(),
+        last_played,
+        playtime_min: 60,
+    };
+    let library = || vec![game(730, NOW / 1000), game(570, 0)];
+    let mut last = None;
+    let never = || -> Vec<nyx_core::steam::SteamGame> { panic!("read without opting in") };
+    assert!(!count_played(&d, NOW, 0, &mut last, &never).unwrap());
+
+    let r = rhythm::Rhythm {
+        games_on: true,
+        ..Default::default()
+    };
+    rhythm::save(&path, &r).unwrap();
+    assert!(count_played(&d, NOW, 0, &mut last, &library).unwrap());
+    assert_eq!(rhythm::load(&path).at(5, 2), 30);
+    assert!(!count_played(&d, NOW + 60_000, 0, &mut last, &never).unwrap());
+    // The same play time again adds nothing.
+    let later = NOW + rhythm::SITTING_GAP_MS;
+    assert!(!count_played(&d, later, 0, &mut last, &library).unwrap());
+    assert_eq!(rhythm::load(&path).total_minutes(), 30);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -84,6 +84,27 @@ mod imp {
         });
     }
 
+    /// Follows the saved switch in the background service, which runs
+    /// automations while the app is closed. Its screen starts with the first
+    /// desktop step and keeps its files apart from the app's.
+    #[cfg(desktop)]
+    pub fn follow(config_dir: &Path, on: bool) {
+        if on {
+            bot_desktop::want_shared(&dir(config_dir).join("service"));
+        } else {
+            bot_desktop::stop_shared();
+        }
+    }
+
+    /// Stops the service's screen while the app is open. It stays wanted, so
+    /// a late step never reaches the user's screen.
+    #[cfg(desktop)]
+    pub fn release() {
+        if let Some(desk) = bot_desktop::shared() {
+            desk.stop();
+        }
+    }
+
     pub fn stop() {
         bot_desktop::close_shared();
     }
@@ -119,6 +140,12 @@ mod imp {
 
     pub fn resume(_config_dir: &Path) {}
 
+    #[cfg(desktop)]
+    pub fn follow(_config_dir: &Path, _on: bool) {}
+
+    #[cfg(desktop)]
+    pub fn release() {}
+
     pub fn stop() {}
 
     pub fn frame() -> Option<String> {
@@ -127,6 +154,8 @@ mod imp {
 }
 
 pub use imp::{apply, frame, resume, stop, view};
+#[cfg(desktop)]
+pub use imp::{follow, release};
 
 /// How wide the preview is drawn.
 pub const PREVIEW_WIDTH: u32 = 640;

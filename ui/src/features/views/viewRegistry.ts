@@ -99,9 +99,10 @@ export function pageViews(caps: Capabilities): View[] {
   return VIEW_ORDER.filter((view) => VIEW_SPECS[view].visible(caps));
 }
 
-/** Whether this app has `view` to open. */
+/** Whether this app has `view` to open. An id from outside the registry,
+ * such as a chip's for a removed page, has none. */
 export function hasPage(caps: Capabilities, view: View): boolean {
-  return VIEW_SPECS[view].visible(caps);
+  return Object.prototype.hasOwnProperty.call(VIEW_SPECS, view) && VIEW_SPECS[view].visible(caps);
 }
 
 /** Dockable pages available for the given platform capabilities. */

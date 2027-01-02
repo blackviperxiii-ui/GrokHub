@@ -40,12 +40,32 @@ export function modelThumbnail(model: ModelFile, cancelled: () => boolean): Prom
     let renderer: THREE.WebGLRenderer | null = null;
     let gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
     try {
-      gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
-      if (!gl) return null;
+      if (format !== "3mf") {
+        gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
+        if (!gl) return null;
+      }
       const [loader, opener, THREE] = await Promise.all([import("./loadMesh"), import("./openModel"), import("three")]);
-      const { object } = await opener.openModel(format, await printLabPreview(model.name));
+      let object: THREE.Object3D;
+      try {
+        ({ object } = await opener.openModel(format, await printLabPreview(model.name)));
+      } catch (error) {
+        if (loader.isPreviewTooLargeError(error)) {
+          const image = safePrintThumbnail(error.thumbnail);
+          if (image && started === generation) {
+            if (cache.size >= 100) {
+              const oldest = cache.keys().next().value;
+              if (oldest !== undefined) cache.delete(oldest);
+            }
+            cache.set(key, image);
+          }
+          return image;
+        }
+        return null;
+      }
       try {
         if (cancelled()) return null;
+        gl ??= canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
+        if (!gl) return null;
         renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true, preserveDrawingBuffer: true });
         renderer.setSize(SIZE, SIZE, false);
         renderer.setClearColor(0x121417, 1);

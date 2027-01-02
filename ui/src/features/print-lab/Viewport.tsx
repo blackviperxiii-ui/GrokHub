@@ -25,6 +25,7 @@ import { PlateTools } from "./PlateTools";
 import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { SkippedPreview } from "./SkippedPreview";
 import { sliceable, type PlateStart } from "./SliceForm";
 import { useMeshRepair } from "./useMeshRepair";
 import { DEFAULT_BUILD_VOLUME, formatSize, type BuildVolume } from "./volume";
@@ -71,6 +72,7 @@ interface History {
 type Load =
   | { kind: "loading" }
   | { kind: "ready"; object: Object3D; scene: typeof import("./ViewportScene"); format: ModelFormat; source: ArrayBuffer }
+  | { kind: "skipped"; thumbnail: string | null; format: ModelFormat }
   | { kind: "failed"; text: string };
 
 type SplitState =
@@ -148,15 +150,25 @@ function PickedModel({
         if (!live) return;
         const format = model ? modelFormatOf(model) : "stl";
         if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
-        const { object, source } = await opener.openModel(format, bytes, closed.signal);
-        dispose = () => loader.disposeMesh(object);
-        if (!live) {
-          dispose();
-          return;
+        try {
+          const { object, source } = await opener.openModel(format, bytes, closed.signal);
+          dispose = () => loader.disposeMesh(object);
+          if (!live) {
+            dispose();
+            return;
+          }
+          const info = plateInfo(object.userData.plate);
+          setCopyPrinter(info?.printer ?? null);
+          setLoad({ kind: "ready", object, scene, format, source });
+        } catch (err) {
+          if (!live) return;
+          if (loader.isPreviewTooLargeError(err)) {
+            setCopyPrinter(null);
+            setLoad({ kind: "skipped", thumbnail: err.thumbnail, format });
+          } else {
+            setLoad({ kind: "failed", text: errorText(err) });
+          }
         }
-        const info = plateInfo(object.userData.plate);
-        setCopyPrinter(info?.printer ?? null);
-        setLoad({ kind: "ready", object, scene, format, source });
       })
       .catch((err) => {
         if (live) setLoad({ kind: "failed", text: errorText(err) });
@@ -238,6 +250,7 @@ function PickedModel({
     return () => setPrintLabGeometry(model, null);
   }, [model, fit, pose]);
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
+  const canSliceSkipped = load.kind === "skipped" && Boolean(onSlice && model && sliceable({ name: model, format: load.format }));
 
   return (
     <div className="print-lab-workbench">
@@ -246,6 +259,26 @@ function PickedModel({
           <PreviewBoundary hint="The size and fit check still work.">
             <load.scene.ViewportScene object={load.object} highlight={picker?.highlight} pose={previewPose ?? pose} volume={volume} onFace={picker?.select ?? (picking && !plateBusy ? face : undefined)} />
           </PreviewBoundary>
+        </div>
+      )}
+      {load.kind === "skipped" && (
+        <div className="print-lab-skipped-panel">
+          <SkippedPreview
+            model={model}
+            thumbnail={load.thumbnail}
+            variant="viewport"
+            actions={
+              canSliceSkipped && onSlice ? (
+                <button
+                  type="button"
+                  disabled={disabled || plateBusy}
+                  onClick={() => onSlice({ model, pose: ZERO, machine: volume.machine })}
+                >
+                  Lay out and slice
+                </button>
+              ) : undefined
+            }
+          />
         </div>
       )}
       <div className="print-lab-workbench-tools">

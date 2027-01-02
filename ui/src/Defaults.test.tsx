@@ -74,13 +74,13 @@ describe("Defaults", () => {
     expect(screen.queryByText("Ask me first")).toBeNull();
     expect(
       screen.getByText(
-        "Files change and commands run without asking. The rails still hold: payment limits, refusals, Undo and backups.",
+        "Files change and commands run without asking, in chats and in background runs. Your deny rules, safety refusals, Undo and backups still apply.",
       ),
     ).toHaveClass("warn");
     await userEvent.selectOptions(pick, "auto");
     expect(api.saveDefaults).toHaveBeenCalledWith("", "auto", false, false);
     expect(
-      screen.getByText("A quick check runs routine steps and refuses risky ones. Nothing waits for you."),
+      screen.getByText("In scheduled and background runs, a quick check runs routine steps and refuses risky ones. Chats you're in skip this check."),
     ).not.toHaveClass("warn");
     await userEvent.type(screen.getByLabelText("Work folder"), " /work {Enter}");
 

@@ -516,6 +516,27 @@ describe("Sign in with Grok", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Offline only is on");
   });
 
+  it("an expired sign-in offers Sign in again and recovers through the code", async () => {
+    const who = { name: "user", email: "user@example.com" };
+    api.pollGrokSignIn.mockResolvedValue({ status: "ready", signedIn: who });
+    const after = { ...SETTINGS, signedIn: who };
+    api.getSettings.mockResolvedValue(after);
+    const onChange = vi.fn();
+    const { rerender } = render(<GrokSignIn signedIn={{ ...who, expired: true }} onChange={onChange} />);
+    expect(screen.getByText("Your Grok sign-in for user (user@example.com) ended.")).toBeInTheDocument();
+    expect(screen.queryByText(/Signed in as/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith(after));
+    rerender(<GrokSignIn signedIn={who} onChange={onChange} />);
+    expect(screen.getAllByText("Signed in as user (user@example.com).")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Sign in again" })).not.toBeInTheDocument();
+  });
+
   it("signed in shows the account and Sign out", async () => {
     api.grokSignOut.mockResolvedValue(SETTINGS);
     const onChange = vi.fn();

@@ -70,7 +70,11 @@ pub struct EffortTiming {
     pub tokens_per_sec: Option<u64>,
 }
 
-/// What the capability probe found. `status` is `queued`, `ok`, `failed`, or `not_run: <why>`.
+/// The status of a probe cut short by passing trouble. Its profile is usable.
+pub const PROBE_RETRY: &str = "retry";
+
+/// What the capability probe found. `status` is `queued`, `ok`, `failed`,
+/// [`PROBE_RETRY`], or `not_run: <why>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub status: String,
@@ -94,6 +98,9 @@ pub struct ProbeResult {
     /// The plain reason a failed probe makes the model unusable.
     #[serde(default)]
     pub failure: Option<String>,
+    /// Why a [`PROBE_RETRY`] probe stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<String>,
 }
 
 impl ProbeResult {

@@ -4,7 +4,8 @@
 //! A small share of boundaries (5%) show no chips at all, chosen by the
 //! boundary's seed so the row stays empty while the person types. Those rows
 //! are logged too, and the time from a row to the person's next step tells
-//! whether chips make them faster. The first-run guide is never held back.
+//! whether chips make them faster. The first-run guide is never held back,
+//! and chips the person pinned still show.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,27 @@ pub fn in_holdout(seed: u64) -> bool {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     (z ^ (z >> 31)) % 100 < HOLDOUT_PERCENT
+}
+
+/// `seed` mixed with the local date and this install's own salt, made on
+/// first use. The same boundary draws the same all hour, and the hours held
+/// back change from day to day and differ between installs.
+pub fn daily_seed(mem: &mut ChipMemory, seed: u64, now_ms: u64, hour: u8) -> u64 {
+    const HOUR_MS: i64 = 3_600_000;
+    if mem.seed_salt == 0 {
+        let mut bytes = [0u8; 8];
+        if getrandom::fill(&mut bytes).is_err() {
+            bytes = (now_ms ^ u64::from(std::process::id())).to_le_bytes();
+        }
+        mem.seed_salt = u64::from_le_bytes(bytes).max(1);
+    }
+    // Local midnight in UTC ms, rounded to the nearest day so it holds
+    // still through the hour.
+    let midnight = now_ms as i64 - i64::from(hour) * HOUR_MS;
+    let day = (midnight + 12 * HOUR_MS).div_euclid(24 * HOUR_MS) as u64;
+    let mut z = seed ^ mem.seed_salt ^ day.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z ^ (z >> 27)
 }
 
 /// A pool the holdout may empty: the first-run guide always shows.
@@ -404,5 +426,30 @@ mod tests {
             !back.contains("holdout") && !back.contains("nextAt"),
             "{back}"
         );
+    }
+
+    #[test]
+    fn the_daily_seed_holds_for_the_hour_and_differs_by_day_and_install() {
+        const HOUR: u64 = 3_600_000;
+        let mut mem = ChipMemory::default();
+        daily_seed(&mut mem, 7, 20_000 * 24 * HOUR, 0);
+        assert_ne!(mem.seed_salt, 0, "the first row makes a salt");
+        let saved: ChipMemory =
+            serde_json::from_str(&serde_json::to_string(&mem).unwrap()).unwrap();
+        assert_eq!(saved.seed_salt, mem.seed_salt);
+
+        let mut mem = ChipMemory {
+            seed_salt: 42,
+            ..ChipMemory::default()
+        };
+        // Six hours behind UTC: local midnight is 06:00 UTC.
+        let midnight = 20_000 * 24 * HOUR + 6 * HOUR;
+        let at = midnight + 10 * HOUR;
+        let seed = daily_seed(&mut mem, 7, at, 10);
+        assert_eq!(daily_seed(&mut mem, 7, at + HOUR - 1, 10), seed);
+        assert_eq!(daily_seed(&mut mem, 7, midnight + 23 * HOUR, 23), seed);
+        assert_ne!(daily_seed(&mut mem, 7, at + 24 * HOUR, 10), seed);
+        mem.seed_salt = 43;
+        assert_ne!(daily_seed(&mut mem, 7, at, 10), seed);
     }
 }

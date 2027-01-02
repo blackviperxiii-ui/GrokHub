@@ -5,7 +5,7 @@
 //! is built from the rate-limit headers on real replies plus a local
 //! spend ledger priced from the registry's own price table.
 //!
-//! Detection runs on the registry refresh's cadence, at most every
+//! Detection runs from the registry upkeep's minute tick, at most every
 //! [`QUOTA_POLL_MS`] per route, and again right after a 402, 403 or 429
 //! on that route (the error paths stamp `recheck_at_ms`). Nothing here
 //! routes anything: the scorer reads this ledger in a later step. Pure
@@ -461,8 +461,9 @@ pub fn classify_anthropic_bench(
 ) -> Option<(AnthropicBench, u64)> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let err = &v["error"];
-    let code = err["error_code"]
+    let code = err["details"]["error_code"]
         .as_str()
+        .or_else(|| err["error_code"].as_str())
         .or_else(|| err["code"].as_str())
         .or_else(|| v["error_code"].as_str())
         .unwrap_or("");
@@ -875,6 +876,18 @@ mod tests {
         assert_eq!(r.requests.reset.as_deref(), Some("2026-11-07T12:01:00Z"));
         assert_eq!(r.tokens.remaining, Some(400_000));
         assert_eq!(r.tokens.limit, None);
+    }
+
+    #[test]
+    fn anthropics_documented_spend_cap_body_benches_the_route() {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold, set based on your organization's API tier. You will regain access on 2026-09-01 at 00:00 UTC.","details":{"error_code":"enforced_spend_limit_reached"}},"request_id":"req_test"}"#;
+        let mut ledger = QuotaLedger::default();
+        ledger.note_anthropic_error(429, body, None, NOON);
+        assert_eq!(
+            (ledger.anthropic.bench, ledger.anthropic.benched_until_ms),
+            (AnthropicBench::SpendLimit, 1_796_083_200_000)
+        );
+        assert!(ledger.anthropic_benched(NOON + 1));
     }
 
     #[test]

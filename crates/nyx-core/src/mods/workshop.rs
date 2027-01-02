@@ -54,7 +54,7 @@ pub fn search_request(game: GameKey, q: &Query, key: Option<&str>) -> Result<Req
     let app = app(game)?;
     let Some(key) = key else {
         return Err(SourceError::Unsupported(format!(
-            "Workshop search needs a Steam Web API key in Settings. Until then, open the Workshop in Steam: {}",
+            "Workshop search needs a Steam Web API key, saved on the Mods page. Until then, open the Workshop in Steam: {}",
             workshop_url(app)
         )));
     };
@@ -227,7 +227,7 @@ mod tests {
         let err = search_request(RIM, &Query::search("hugslib"), None).unwrap_err();
         assert_eq!(
             err.line(),
-            "Workshop search needs a Steam Web API key in Settings. Until then, open the Workshop in Steam: steam://url/SteamWorkshopPage/294100"
+            "Workshop search needs a Steam Web API key, saved on the Mods page. Until then, open the Workshop in Steam: steam://url/SteamWorkshopPage/294100"
         );
         let r = search_request(RIM, &Query::search("hugs lib"), Some("KEY")).unwrap();
         assert!(r.url.starts_with("https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?key=KEY&appid=294100&query_type=12&page=1"), "{}", r.url);

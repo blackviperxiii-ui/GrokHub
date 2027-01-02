@@ -1,0 +1,3 @@
+- Memory: Forgetting, pausing, or editing a Personal card now applies to its copy in chat memory, and `/recall`, `/forget`, and export include facts saved from chat.
+- Memory: Reflect no longer relearns from chats before a wipe or from the turn behind a forgotten card, and it reads the newest chats first.
+- Memory: Lines you wrote in USER.md reach chat right away.
