@@ -562,3 +562,71 @@ fn tier_a_rejected_even_explicit_and_tier_b_tagged_private_and_excluded_from_amb
     let kept = store.remember(auto, (now + 1000) as i64).unwrap().unwrap();
     assert_eq!(kept.content, "Uses K2 Plus calibration except for TPU");
 }
+
+/// A Personal card and its temporal copy, written the way reflection does.
+fn mirrored_card(dir: &Path, now: u64) -> (nyx_core::amr::AmrStore, String) {
+    let exchanges = vec![Exchange {
+        turn: 1,
+        user: "Actually, give me direct answers first, before the tradeoffs.".into(),
+        assistant: String::new(),
+        outcomes: vec![],
+        safe: true,
+    }];
+    let mut output = crate::dialogue_reflect::DialogueReflectOutput::default();
+    output
+        .personal_updates
+        .push(crate::dialogue_reflect::PersonalUpdate {
+            group: "Likes".into(),
+            slot_key: "answer_style".into(),
+            summary: "Prefers direct answers first.".into(),
+            confidence: 0.85,
+        });
+    reflect(dir, "mirror-chat", &exchanges, &output, now).unwrap();
+    let applied = crate::personal_evolve::apply_personal_updates(
+        dir,
+        "mirror-chat",
+        &output.personal_updates,
+        now,
+    )
+    .unwrap();
+    assert_eq!(applied.applied.len(), 1);
+    (crate::memory::amr_store_at(dir), applied.applied[0].clone())
+}
+
+#[test]
+fn a_forgotten_or_paused_card_hides_its_temporal_copy_until_restored() {
+    use nyx_core::amr::{forget_node, pause_node, undo_forget_node, UserForget};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    let now = nyx_core::now_ms() - 60_000;
+    let (amr, id) = mirrored_card(dir, now);
+    let store = Store::at(dir);
+    let copy = store
+        .query(&Query::default(), now as i64)
+        .unwrap()
+        .remove(0);
+    let mut other = Draft::new("The user grows orchids", vec!["chat:mirror-chat#2".into()]);
+    other.aspect = Some(copy.aspect_type);
+    store.remember(other, now as i64).unwrap();
+    assert_eq!(Store::at(dir).consolidate(now as i64).unwrap(), 1);
+    let shown = || {
+        let injected =
+            crate::memory::first_turn_injection(dir, "direct answers").unwrap_or_default();
+        let recalled = ok(dir, "recall_memory", json!({"query": "direct answers"}));
+        let history = ok(dir, "recall_memory", json!({"include_history": true}));
+        assert!(history.contains("The user grows orchids"), "{history}");
+        [injected, recalled, history].map(|text| text.contains("Prefers direct answers first"))
+    };
+    assert_eq!(shown(), [true; 3]);
+
+    forget_node(&amr, &id, UserForget::from_click(), now).unwrap();
+    assert_eq!(shown(), [false; 3]);
+    undo_forget_node(&amr, &id).unwrap();
+    assert_eq!(shown(), [true; 3]);
+
+    pause_node(&amr, &id, true).unwrap();
+    assert_eq!(shown(), [false; 3]);
+    pause_node(&amr, &id, false).unwrap();
+    assert_eq!(shown(), [true; 3]);
+}
