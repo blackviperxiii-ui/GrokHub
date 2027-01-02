@@ -2,7 +2,8 @@
 //! to a workspace file would come back as trusted on a later read. A file
 //! written in a run that has read fenced text keeps a mark here, and reading
 //! it back is fenced again. Rewriting the whole file in a clean run clears
-//! the mark. Spooled tool outputs and subagent results are always marked.
+//! the mark. A spooled tool output is marked when it held outside text;
+//! spools older builds left in the workspace are always marked.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,9 @@ pub(super) fn after_move(workspace: &Path, from: &Path, to: &Path) {
 
 /// Whether a read of `path` should be fenced as stored outside text.
 pub fn is_tainted(workspace: &Path, path: &Path) -> bool {
+    if super::spool::holds_outside(path) {
+        return true;
+    }
     let Some(key) = key(workspace, path) else {
         return false;
     };
@@ -161,6 +165,39 @@ mod tests {
             "spooled outputs are outside text"
         );
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_spooled_output_is_marked_only_when_it_held_outside_text() {
+        let root = crate::harness::test_dir("taint-spool");
+        let _cfg = crate::perm::ConfigGuard::set(root.join("cfg"));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let save = |key: &str, outside: bool| {
+            let keep = super::super::spool::Keep {
+                workspace: &ws,
+                session: None,
+                outside,
+            };
+            super::super::spool::save_kept(&keep, key, "needle here").unwrap()
+        };
+        let grep = |path: &str| {
+            super::super::grep::run(&ws, &serde_json::json!({"pattern": "needle", "path": path}))
+                .text
+        };
+        let plain = save("s.to-a", false);
+        let outside = save("s.to-b", true);
+        assert!(!is_tainted(&ws, Path::new(&plain)));
+        assert!(is_tainted(&ws, Path::new(&outside)));
+        assert!(
+            grep(&plain).ends_with(".txt:1:needle here"),
+            "{}",
+            grep(&plain)
+        );
+        assert!(!fence::looks_fenced(&grep(&plain)));
+        assert!(fence::holds_outside(&grep(&outside)), "{}", grep(&outside));
+        fence::reset_run_nonce_for_tests();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
