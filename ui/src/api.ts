@@ -3845,8 +3845,9 @@ export function rescanLocalAi(): Promise<LocalAiView> {
   return invoke<LocalAiView>("rescan_local_ai");
 }
 
-export function saveLocalAi(config: LocalAiConfig): Promise<LocalAiView> {
-  return invoke<LocalAiView>("save_local_ai", { config });
+/** `reload` also restarts the local model with the saved settings. */
+export function saveLocalAi(config: LocalAiConfig, reload?: boolean): Promise<LocalAiView> {
+  return invoke<LocalAiView>("save_local_ai", reload ? { config, reload } : { config });
 }
 
 export function resetLocalAi(): Promise<LocalAiView> {
@@ -4072,8 +4073,11 @@ export function compareLocalEngines(): Promise<string> {
   return invoke<string>("compare_local_engines");
 }
 
-export function startLocalEngineDownload(): Promise<LocalEngineInfo> {
-  return invoke<LocalEngineInfo>("start_local_engine_download");
+/** `standard` replaces the installed CUDA or ROCm engine with the standard one. */
+export function startLocalEngineDownload(standard?: boolean): Promise<LocalEngineInfo> {
+  return standard
+    ? invoke<LocalEngineInfo>("start_local_engine_download", { standard })
+    : invoke<LocalEngineInfo>("start_local_engine_download");
 }
 
 export function cancelLocalEngineDownload(): Promise<void> {

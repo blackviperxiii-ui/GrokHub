@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nyx_agent::route::local_sidecar;
 use nyx_core::local_draft as ld;
@@ -214,6 +214,12 @@ pub fn draft_offers(config_dir: &Path) -> Vec<DraftOffer> {
         .collect()
 }
 
+/// The GPUs engine selection reads: the cached profile when there is one,
+/// since a live read runs `nvidia-smi` or PowerShell.
+fn engine_gpus(config_dir: &Path) -> Vec<nyx_core::local_profile::Gpu> {
+    crate::local_ai::cached_gpus(config_dir).unwrap_or_else(|| crate::local_ai::read_gpus().0)
+}
+
 fn host_manifest(config_dir: &Path) -> (Option<Manifest>, Option<&'static str>) {
     let Some(key) = rd::platform_key() else {
         return (None, None);
@@ -221,20 +227,37 @@ fn host_manifest(config_dir: &Path) -> (Option<Manifest>, Option<&'static str>) 
     let has_variants = ["cuda", "rocm"]
         .iter()
         .any(|backend| rd::variant_for_key(key, backend).is_some());
-    let gpus = if has_variants {
-        crate::local_ai::read_gpus().0
-    } else {
-        Vec::new()
+    let cached = has_variants
+        .then(|| crate::local_ai::cached_gpus(config_dir))
+        .flatten();
+    let from_cache = cached.is_some();
+    let gpus = match cached {
+        Some(gpus) => gpus,
+        None if has_variants => crate::local_ai::read_gpus().0,
+        None => Vec::new(),
     };
     if keep_fallback_engine(config_dir, nyx_core::now_ms())
         && let Some(standard) = rd::manifest_for_host()
     {
         return (Some(standard), None);
     }
-    rd::selected_manifest_for_host(&gpus)
-        .map(|selected| rd::replacement_manifest(config_dir, selected))
-        .map(|(m, n)| (Some(m), n))
-        .unwrap_or((None, None))
+    let select = |gpus: &[nyx_core::local_profile::Gpu]| {
+        rd::selected_manifest_for_host(gpus)
+            .map(|selected| rd::replacement_manifest(config_dir, selected))
+            .map(|(m, n)| (Some(m), n))
+            .unwrap_or((None, None))
+    };
+    let picked = select(&gpus);
+    // Swapping the installed backend is decided on a live read.
+    if from_cache
+        && picked
+            .0
+            .as_ref()
+            .is_some_and(|m| rd::own_engine_variant_mismatch(config_dir, m))
+    {
+        return select(&crate::local_ai::read_gpus().0);
+    }
+    picked
 }
 
 const FALLBACK_ENGINE_MARK: &str = "local-fallback-engine";
@@ -257,6 +280,11 @@ fn fallback_engine(config_dir: &Path) -> Option<Manifest> {
     if !local_sidecar::gpu_notice().is_some_and(|n| n.get_engine) {
         return None;
     }
+    standard_engine(config_dir)
+}
+
+/// The standard engine when a managed CUDA or ROCm engine is the one in use.
+pub(crate) fn standard_engine(config_dir: &Path) -> Option<Manifest> {
     rd::installed_variant(config_dir)?;
     if rd::find_engine(config_dir).as_deref() != Some(rd::server_path(config_dir).as_path()) {
         return None;
@@ -393,7 +421,7 @@ fn engine_info_for(
             manifest.platform_key.as_str(),
             "linux-x86_64" | "linux-aarch64" | "windows-x86_64" | "windows-aarch64"
         ) {
-        let gpus = crate::local_ai::read_gpus().0;
+        let gpus = engine_gpus(config_dir);
         let vk = rd::probe_vulkan(&gpus);
         rd::vulkan_missing_message(&vk)
             .map(|msg| format!(" · {msg}"))
@@ -768,8 +796,46 @@ fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
         || !rd::missing_engine_libs(config_dir).is_empty()
 }
 
-pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, String> {
-    let fallback = fallback_engine(&config_dir);
+/// Lets a download's byte counts through at most every 250 ms; a change of
+/// phase and the last byte always pass.
+#[derive(Default)]
+struct Throttle(Option<Instant>);
+
+impl Throttle {
+    fn pass(&mut self, p: &Progress, now: Instant) -> bool {
+        match *p {
+            Progress::Bytes { done, total } if total != Some(done) => {
+                if self
+                    .0
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
+                {
+                    return false;
+                }
+                self.0 = Some(now);
+            }
+            _ => self.0 = None,
+        }
+        true
+    }
+}
+
+/// The standard engine this download installs in place of the current one.
+/// `standard` asks for it outright, as the crash card does.
+fn replacement(config_dir: &Path, standard: bool) -> Result<Option<Manifest>, String> {
+    if !standard {
+        return Ok(fallback_engine(config_dir));
+    }
+    standard_engine(config_dir)
+        .map(Some)
+        .ok_or_else(|| "The standard engine is already installed or isn't available here.".into())
+}
+
+pub fn start_engine(
+    app: AppHandle,
+    config_dir: PathBuf,
+    standard: bool,
+) -> Result<EngineInfo, String> {
+    let fallback = replacement(&config_dir, standard)?;
     let replacing = fallback.is_some();
     let (manifest_opt, note) = match fallback {
         Some(m) => (Some(m), None),
@@ -787,6 +853,9 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
         "There's no llama.cpp build for this computer. Install llama-server and put it on PATH, or set GROKHUB_LLAMA_SERVER to its path.".to_string()
     })?;
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
+        if standard {
+            return Err("Another engine download is running. Try again when it ends.".into());
+        }
         return Ok(engine_info_for(&config_dir, (Some(manifest), note)));
     };
     // L20: hold the global engine lock immediately for a fresh install so any
@@ -826,6 +895,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let cfg = config_dir.clone();
     let app2 = app.clone();
     std::thread::spawn(move || {
+        let mut throttle = Throttle::default();
         let out = rd::download_engine(&cfg, &man, &fetch, &ctl, &mut |p| {
             let verifying = p == Progress::Verifying;
             if let Ok(mut s) = state().lock() {
@@ -851,6 +921,9 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                     install_lock = Some(local_sidecar::begin_engine_install());
                 }
                 local_sidecar::stop_global();
+            }
+            if !throttle.pass(&p, Instant::now()) {
+                return;
             }
             let progress = state().lock().ok().and_then(|s| {
                 s.engine.as_ref().map(|j| EngineProgress {
@@ -997,6 +1070,7 @@ pub fn start_drafter(
     let app2 = app.clone();
     let target = target_id.clone();
     std::thread::spawn(move || {
+        let mut throttle = Throttle::default();
         let out = md::download(&dir, model, &HfFetch, &ctl, &mut |p| {
             if let Ok(mut s) = state().lock() {
                 if let Some(j) = s.drafter.as_mut() {
@@ -1012,6 +1086,9 @@ pub fn start_drafter(
                         Progress::Part { index, count } => j.part = Some((index, count)),
                     }
                 }
+            }
+            if !throttle.pass(&p, Instant::now()) {
+                return;
             }
             let _ = app2.emit(
                 DRAFTER_EVENT,
@@ -1244,6 +1321,56 @@ mod tests {
         let info = engine_info(&dir);
         assert_eq!(info.state, "ready");
         assert!(info.button.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_progress_is_sent_at_most_four_times_a_second() {
+        let mut throttle = Throttle::default();
+        let start = Instant::now();
+        let total = Some(1_000 * MIB);
+        // 1,000 chunks, one a millisecond.
+        let sent: Vec<u64> = (1..=1_000)
+            .filter(|&ms| {
+                let p = Progress::Bytes {
+                    done: ms * 1_024,
+                    total,
+                };
+                throttle.pass(&p, start + Duration::from_millis(ms))
+            })
+            .collect();
+        assert_eq!(sent, [1, 251, 501, 751]);
+        let now = start + Duration::from_millis(1_000);
+        let last = Progress::Bytes {
+            done: 1_000 * MIB,
+            total,
+        };
+        assert!(throttle.pass(&last, now));
+        assert!(throttle.pass(&Progress::Verifying, now));
+        assert!(throttle.pass(&Progress::Bytes { done: 1, total }, now));
+        assert!(!throttle.pass(&Progress::Bytes { done: 2, total }, now));
+    }
+
+    #[test]
+    fn the_crash_card_gets_the_standard_engine_only_over_cuda_or_rocm() {
+        let dir = std::env::temp_dir().join(format!("gh-shell-standard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = rd::bin_dir(&dir);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(rd::server_path(&dir), b"fake").unwrap();
+        std::fs::write(bin.join("engine.json"), r#"{"version":"b13695"}"#).unwrap();
+        assert!(replacement(&dir, true).is_err());
+
+        std::fs::write(
+            bin.join("engine.json"),
+            r#"{"version":"b13695","variant":"cuda"}"#,
+        )
+        .unwrap();
+        // No GPU notice: only the explicit request replaces it.
+        assert_eq!(replacement(&dir, false).unwrap(), None);
+        let asked = replacement(&dir, true).unwrap().expect("standard engine");
+        assert_eq!(asked.variant, None);
+        assert_eq!(Some(asked), rd::manifest_for_host());
         let _ = std::fs::remove_dir_all(dir);
     }
 

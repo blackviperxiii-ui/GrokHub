@@ -519,6 +519,52 @@ fn one_bounded_redacted_call_parses_all_nine_fields_and_respects_budget() {
 }
 
 #[test]
+fn reflection_adds_no_personal_rows_while_learning_is_off() {
+    let dir = crate::harness::test_dir("dr-writes-off");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    fs::write(dir.join("app.json"), r#"{"memory_backend":"amr"}"#).unwrap();
+    let client = ScriptedClient::new(
+        r#"{"personal_updates":[{"group":"Likes","slot_key":"answer_style","summary":"Prefers direct answers first.","confidence":0.85}]}"#,
+    );
+    let reflect = |id: &str, at: u64| {
+        let info = seed_chat(
+            id,
+            &[(
+                "Actually, lead with the short answer before tradeoffs.",
+                "Got it, short answer first.",
+            )],
+        );
+        let out = reflect_session(
+            &dir,
+            &info,
+            ReflectTrigger::Correction,
+            &client,
+            "grok-4.7",
+            &CancelToken::new(),
+            at,
+        )
+        .unwrap();
+        let DialogueReflectOutcome::Completed(report) = out else {
+            panic!("expected Completed, got {out:?}");
+        };
+        assert_eq!(report.output.personal_updates.len(), 1);
+        nyx_core::amr::memory_rows(&crate::memory::amr_store_at(&dir))
+            .0
+            .into_iter()
+            .map(|r| r.text)
+            .collect::<Vec<_>>()
+    };
+
+    crate::memory::set_memory_writes(false).unwrap();
+    assert_eq!(reflect("chat-writes-off", T0), Vec::<String>::new());
+    crate::memory::set_memory_writes(true).unwrap();
+    assert_eq!(
+        reflect("chat-writes-on", T0 + 60_000),
+        ["Prefers direct answers first."]
+    );
+}
+
+#[test]
 fn staged_observed_candidate_promotes_only_after_two_sessions_while_correction_is_immediate() {
     let dir = crate::harness::test_dir("dr-promote-proof");
     let rule = "Format tables in compact Markdown.";
