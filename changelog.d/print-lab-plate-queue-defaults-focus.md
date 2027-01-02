@@ -1,0 +1,1 @@
+- Print Lab: enabling the plate queue cool-down alert now defaults to 30 °C when no threshold is saved (preserving any existing value), failed queue loads show a retryable error instead of an empty queue, removing, skipping, or moving plates keeps keyboard focus in place, and an empty sliced-files picker offers a button to open the Slicer tab.
