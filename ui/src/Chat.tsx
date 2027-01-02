@@ -259,7 +259,11 @@ import {
   visibleReplyText,
 } from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
+import { applyDoneReply } from "./features/chat/doneReply";
+import { loadPrefillHistory, mayHaveHistory, withHistory } from "./features/chat/prefillHistory";
+import { resendFor, withHint } from "./features/chat/resend";
 import {
+  appendComposerDraft,
   clearComposerDrafts,
   readComposerDraft,
   takeUnsentDraft,
@@ -268,6 +272,7 @@ import {
 } from "./features/chat/composerDrafts";
 
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+export { applyDoneReply };
 export { scrollLogToBottom } from "./features/chat/VirtualizedTranscript";
 
 export { sentPictureAlt, type SentPicture } from "./features/chat/MessageBubble";
@@ -281,6 +286,8 @@ export type Item =
       sent?: string;
       /** The words sent with attached files, whose chips the bubble adds. */
       typed?: string;
+      /** Those files, for sending the message again. */
+      files?: Staged[];
       steered?: boolean;
       localOnly?: true;
       msgId?: string;
@@ -741,95 +748,6 @@ function sameTurnReply(items: Item[], text: string): boolean {
 /** Every reply shows its Local / Cloud pill. */
 export function modelBadgeShows(_items: Item[], _model: string | undefined): boolean {
   return true;
-}
-
-/** True when this turn already moved a Finished block into a recap card. */
-function turnHasRecap(rest: Item[]): boolean {
-  return rest.some((item) => item.kind === "recap");
-}
-
-/** Drop a trailing Finished block that a recap card already owns. */
-function withoutFinishedBlock(text: string): string {
-  const lines = text.split("\n");
-  let at = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const t = lines[i].trim().replace(/^#+\s*/, "").replace(/:\s*$/, "");
-    if (/^\*{0,2}Finished\*{0,2}$/i.test(t)) {
-      at = i;
-      break;
-    }
-  }
-  if (at < 0) return text;
-  return lines.slice(0, at).join("\n").trimEnd();
-}
-
-/**
- * Replace this turn's assistant bubbles with the canonical Done reply.
- * Segments map 1:1 onto assistant bubbles so tool cards between them stay put.
- * When a recap card is already present, Finished is not written back into text.
- */
-export function applyDoneReply(items: Item[], reply: string[]): Item[] {
-  let segs = reply.filter((part) => part.length > 0);
-  if (segs.length === 0) return items;
-  let lastUser = -1;
-  for (let i = items.length - 1; i >= 0; i--) {
-    if (items[i].kind === "user") {
-      lastUser = i;
-      break;
-    }
-  }
-  const prefix = items.slice(0, lastUser + 1);
-  const rest = items.slice(lastUser + 1);
-  if (turnHasRecap(rest) && segs.length > 0) {
-    const last = segs.length - 1;
-    segs = segs.map((text, i) => (i === last ? withoutFinishedBlock(text) : text));
-    segs = segs.filter((part) => part.length > 0);
-    if (segs.length === 0) {
-      // Recap already holds the whole reply; leave bubbles as the recap left them.
-      return items.map((item) =>
-        item.kind === "assistant" && item.streaming ? { ...item, streaming: false } : item,
-      );
-    }
-  }
-  const assistantAt: number[] = [];
-  rest.forEach((item, i) => {
-    if (item.kind === "assistant") assistantAt.push(i);
-  });
-  if (assistantAt.length === 0) {
-    return [
-      ...prefix,
-      ...rest,
-      ...segs.map((text) => ({ kind: "assistant" as const, text, streaming: false })),
-    ];
-  }
-  const toolBetween =
-    assistantAt.length >= 2 &&
-    rest
-      .slice(assistantAt[0], assistantAt[assistantAt.length - 1] + 1)
-      .some((item) => item.kind === "tool");
-  // When Done carries a different segment count than the live bubbles around
-  // tool cards, keep the live texts so narration stays above its tool card.
-  if (toolBetween && segs.length !== assistantAt.length) {
-    return [...prefix, ...rest.map((item) => (item.kind === "assistant" ? { ...item, streaming: false } : item))];
-  }
-  const extras = new Set(assistantAt.slice(segs.length));
-  let seg = 0;
-  const next: Item[] = [];
-  rest.forEach((item, i) => {
-    if (item.kind !== "assistant") {
-      next.push(item);
-      return;
-    }
-    if (extras.has(i)) return;
-    const text = segs[seg] ?? item.text;
-    seg += 1;
-    next.push({ ...item, text, streaming: false });
-  });
-  while (seg < segs.length) {
-    next.push({ kind: "assistant", text: segs[seg], streaming: false });
-    seg += 1;
-  }
-  return [...prefix, ...next];
 }
 
 function eventIdentity(meta: EventMeta | undefined): string | null {
@@ -1833,8 +1751,10 @@ function ChatInner({
   /** Auto setup's latest reply. A new one may have changed settings (Yes on
    * an offer, the first-run summary), so the chat reads them again. */
   tuned?: object | null;
-  /** The conversation on screen, at the start and each time it changes. */
-  onConversation?: (conversationId: string) => void;
+  /** The conversation on screen, at the start and each time it changes.
+   * `launch` is "loading" while the start chat is on its way and "start"
+   * while that start chat is still the one open. */
+  onConversation?: (conversationId: string, launch?: "loading" | "start") => void;
   /** A reply started or ended. */
   onBusy?: (busy: boolean) => void;
   /** A slash command ran here: it may have moved the app to another folder. */
@@ -2026,6 +1946,8 @@ function ChatInner({
   const askBack = useRef<AskResend | null>(null);
   /** Each chat's last message as it went, for sending it again after OpenRouter's free models stopped. */
   const lastSent = useRef(new Map<string, AskResend>());
+  /** Each chat's last send that carried files, which the app keeps for sending again. */
+  const keptFiles = useRef(new Map<string, { text: string; files: Staged[] }>());
   /** What of a line held for after the reply the person didn't give the
    * window (a resume block that came while a reply ran, a told side answer),
    * by line, for when Stop puts it back in the box. */
@@ -2489,8 +2411,17 @@ function ChatInner({
   /** Held `lines` go back in the box: what the window put in them stays
    * untyped there. */
   function untypedBack(lines: readonly string[]) {
-    const back = lines.flatMap((line) => untypedOf.current.get(line) ?? backUntyped.current.get(line) ?? []);
-    boxUntyped.current = [...boxUntyped.current, ...back];
+    boxUntyped.current = [...boxUntyped.current, ...untypedIn(lines)];
+  }
+
+  function untypedIn(lines: readonly string[]): string[] {
+    return lines.flatMap((line) => untypedOf.current.get(line) ?? backUntyped.current.get(line) ?? []);
+  }
+
+  /** Held `lines` of a chat off screen wait in its box for when it opens. */
+  function heldBackTo(id: string, lines: string[]) {
+    persistHeld(id, []);
+    parked.current.set(id, appendComposerDraft(id, lines, untypedIn(lines), parked.current.get(id)));
   }
 
   function persistHeld(id: string, lines: string[]) {
@@ -2602,6 +2533,7 @@ function ChatInner({
 
   function parkOpenChat() {
     const id = convNow.current;
+    if (historyLoad.current) historyLoad.current.left = true;
     if (!runningChats.current.has(id) && afterReply.current.length === 0) {
       parkedRuns.current.delete(id);
       return;
@@ -2682,7 +2614,14 @@ function ChatInner({
     noteRunning(id, false, continuing);
     const parked = parkedRuns.current.get(id);
     if (parked) parked.busy = false;
-    if (!continuing) return;
+    if (!continuing) {
+      if (parked && parked.held.length > 0 && openNow.current !== id) {
+        const back = parked.held;
+        parked.held = [];
+        heldBackTo(id, back);
+      }
+      return;
+    }
     const [first, ...rest] = waiting;
     setHeld(id, rest);
     void (async () => {
@@ -2776,6 +2715,7 @@ function ChatInner({
   /** `keepBox`: the chat open at the last close coming back on mount keeps
    * whatever is already in the box. */
   function show(transcript: Transcript, keepBox = false) {
+    if (historyLoad.current) historyLoad.current.left = true;
     openNow.current = transcript.id;
     nextAs.current = undefined;
     setAskDelete(null);
@@ -2864,8 +2804,12 @@ function ChatInner({
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
+  /** Undefined while the start chat loads, then its id ("" for none). */
+  const [launchChat, setLaunchChat] = useState<string>();
   const restoreLast = useEffectEvent((last: Transcript | null) => {
-    if (last && !touched.current) show(last, true);
+    const restored = last && !touched.current ? last : null;
+    if (restored) show(restored, true);
+    setLaunchChat(restored?.id ?? "");
   });
 
   // The web app starts in a new chat, so only words with no chat come back.
@@ -2876,13 +2820,14 @@ function ChatInner({
     if (remote || embedded) return;
     getStartChat().then(
       (start) => restoreLast(start),
-      () => {},
+      () => setLaunchChat(""),
     );
   }, [remote, embedded]);
 
+  const launch = remote || embedded ? undefined : launchChat === undefined ? "loading" : launchChat === conversationId ? "start" : undefined;
   useEffect(() => {
-    onConversation?.(conversationId);
-  }, [conversationId, onConversation]);
+    onConversation?.(conversationId, launch);
+  }, [conversationId, onConversation, launch]);
   useEffect(() => {
     onBusy?.(busy);
   }, [busy, onBusy]);
@@ -3019,6 +2964,64 @@ function ChatInner({
     box.setSelectionRange(box.value.length, box.value.length);
     box.scrollTop = box.scrollHeight;
   }, [caretToEnd]);
+  /** Saved messages still loading for the chat a prefill opened, and the
+   * sends that wait for them. */
+  const historyLoad = useRef<{ id: string; sends: Prefill[]; left: boolean } | null>(null);
+
+  function sendPrefill(next: Prefill) {
+    if (runningChats.current.has(openNow.current)) {
+      void steerIn(next.text, next.shown);
+      return;
+    }
+    // The Command page's line shows as typed, as `/sh` does.
+    const shown = next.shown ?? displayPromptText(next.text);
+    setNextUp((now) => ({
+      text: next.text,
+      n: (now?.n ?? 0) + 1,
+      as: "chat",
+      shown: shown === next.text ? undefined : shown,
+      planOrigin: next.planOrigin,
+      planTrigger: next.planTrigger,
+    }));
+  }
+
+  function loadHistoryFor(id: string) {
+    const load = { id, sends: [] as Prefill[], left: false };
+    historyLoad.current = load;
+    void loadPrefillHistory(id).then((saved) => {
+      const current = historyLoad.current === load;
+      if (current) historyLoad.current = null;
+      const lines = saved ? itemsFrom(saved) : [];
+      if (current && !load.left && openNow.current === id) {
+        if (saved) {
+          setItems((now) => withHistory(lines, now));
+          setEarlier(saved.earlier);
+        }
+        loadHeldFor(id);
+        const [first, ...more] = load.sends;
+        if (first) sendPrefill(first);
+        if (more.length) setHeld(id, [...heldLines(id), ...more.map((next) => next.text)]);
+        return;
+      }
+      // The person moved on: the turn still runs in its own chat.
+      const [first, ...more] = load.sends;
+      if (openNow.current === id) {
+        if (first) sendPrefill(first);
+        return;
+      }
+      if (lines.length && (first || parkedRuns.current.has(id))) {
+        applyToChat(id, (now) => withHistory(lines, now));
+      }
+      if (!first) return;
+      if (more.length) setHeld(id, [...heldLines(id), ...more.map((next) => next.text)]);
+      const planCtx =
+        first.planOrigin || first.planTrigger
+          ? { planOrigin: first.planOrigin ?? "user", planTrigger: first.planTrigger ?? "composer" }
+          : undefined;
+      void deliver(first.text, [], false, "chat", false, first.shown, null, id, planCtx);
+    });
+  }
+
   // Only a new prefill acts; switching conversations must not re-run it, so the
   // conversation it reads is the latest, not a dependency.
   const applyPrefill = useEffectEvent((next: Prefill) => {
@@ -3043,7 +3046,8 @@ function ChatInner({
         busyRef.current = false;
         setBusy(false);
         setRunIn(undefined);
-        loadHeldFor(to);
+        if (mayHaveHistory(to, remote)) loadHistoryFor(to);
+        else loadHeldFor(to);
         loadBusyModeFor(to);
         setQueued([]);
       } else {
@@ -3061,20 +3065,9 @@ function ChatInner({
         backUntyped.current.delete(next.text);
         noteUntyped(next.text, []);
       }
-      if (runningChats.current.has(openNow.current)) {
-        void steerIn(next.text, next.shown);
-      } else {
-        // The Command page's line shows as typed, as `/sh` does.
-        const shown = next.shown ?? displayPromptText(next.text);
-        setNextUp((now) => ({
-          text: next.text,
-          n: (now?.n ?? 0) + 1,
-          as: "chat",
-          shown: shown === next.text ? undefined : shown,
-          planOrigin: next.planOrigin,
-          planTrigger: next.planTrigger,
-        }));
-      }
+      const load = historyLoad.current;
+      if (load && !load.left && load.id === openNow.current) load.sends.push(next);
+      else sendPrefill(next);
       return;
     }
     // Text a page puts in the box (a Pulse card's offer, a card's work
@@ -3579,7 +3572,7 @@ function ChatInner({
     );
     if (again) applyToChat(from, (now) => restartClock(now, Date.now()));
     else {
-      const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}), ...(files.length ? { typed: text } : {}) };
+      const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}), ...(files.length ? { typed: text, files } : {}) };
       applyToChat(from, (now) => [
         ...now,
         label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
@@ -3604,6 +3597,7 @@ function ChatInner({
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
     lastSent.current.set(from, { text, files, as: runs, quote: activeReply });
+    if (files.length) keptFiles.current.set(from, { text, files });
     let stop = "";
     try {
       const paths = files.map((f) => f.path);
@@ -3662,7 +3656,7 @@ function ChatInner({
         setHeld(from, waiting.slice(1));
         await handoffQueued(from, waiting[0]);
         void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
-      } else persistHeld(from, waiting);
+      } else heldBackTo(from, waiting);
       return;
     }
     if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
@@ -3811,18 +3805,10 @@ function ChatInner({
       replyText: text,
       direction,
     }).catch(() => {});
-    const last = [...items].reverse().find((it) => it.kind === "user");
-    if (!last || last.kind !== "user") return;
-    const base = last.sent ?? last.text;
-    const ask = direction ? `${base}\n\n(${REGEN_HINT[direction]})` : base;
-    await deliver(
-      ask,
-      [],
-      false,
-      undefined,
-      false,
-      direction ? `${base} · ${REGEN_HINT[direction]}` : undefined,
-    );
+    const found = resendFor(items, msgId ? rowMsgIds.indexOf(msgId) : -1, keptFiles.current.get(conversationId));
+    if (!found) return;
+    const ask = direction ? withHint(found, REGEN_HINT[direction]) : found;
+    await deliver(ask.chips ?? ask.text, ask.files, false, undefined, false, ask.shown);
   }
 
   async function retryFrontier() {
@@ -4198,12 +4184,13 @@ function ChatInner({
         break;
       case "retry": {
         const last = [...items].reverse().find((it) => it.kind === "user");
+        const ask = resendFor(items, -1, keptFiles.current.get(conversationId));
         // A shell line goes again as it was sent; one from a reopened chat
         // (shown as `$ <line>`) takes the checks again.
-        if (last?.kind === "user" && last.sent) void deliver(last.sent, [], false, undefined, false, last.text);
+        if (last?.kind === "user" && last.sent && ask) void deliver(ask.text, ask.files, false, undefined, false, ask.shown);
         else if (last?.kind === "user" && isShellLine(last.text, remote))
           setCheckAgain((now) => ({ line: last.text, n: (now?.n ?? 0) + 1 }));
-        else if (last?.kind === "user") void deliver(last.text, [], false);
+        else if (ask) void deliver(ask.chips ?? ask.text, ask.files, false);
         else setItems((now) => [...now, { kind: "slash", command, text: "Nothing to retry" }]);
         break;
       }

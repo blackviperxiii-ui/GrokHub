@@ -328,7 +328,8 @@ struct SlotInner {
     conn: Option<SharedConn>,
     /// When `raw` was last listed, for the server's `ttlMs`.
     listed_at: Option<std::time::Instant>,
-    /// When the last connect attempt failed, for [`RELIST_WAIT`] retry backoff.
+    /// When the last connect failed or the connection was lost, for
+    /// [`RELIST_WAIT`] retry backoff.
     failed_at: Option<std::time::Instant>,
 }
 
@@ -363,17 +364,29 @@ impl SlotInner {
     }
 
     /// Drop `conn` with `err` as the server's error, unless a restart has
-    /// replaced it since. `sign_in_again`: the next use reconnects.
-    fn forget_conn(&mut self, conn: &SharedConn, err: &str, sign_in_again: bool) {
+    /// replaced it since. `retry` says when the next connect may run.
+    fn forget_conn(&mut self, conn: &SharedConn, err: &str, retry: Retry) {
         if !self.conn.as_ref().is_some_and(|now| Arc::ptr_eq(now, conn)) {
             return;
         }
         self.conn = None;
         self.last_error = Some(clip_err(err));
-        if sign_in_again {
-            self.tried = false;
+        match retry {
+            Retry::Now => self.tried = false,
+            Retry::Later => self.failed_at = Some(std::time::Instant::now()),
+            Retry::Never => {}
         }
     }
+}
+
+/// When a server whose connection was dropped connects again.
+enum Retry {
+    /// On the next use.
+    Now,
+    /// On the first use after [`RELIST_WAIT`].
+    Later,
+    /// Only on a manual reconnect.
+    Never,
 }
 
 type SharedConn = Arc<Mutex<Conn>>;
@@ -411,6 +424,15 @@ impl Conn {
         match self {
             Conn::Stdio(conn) => conn.call(name, args, key, timeout, stop),
             Conn::Http(conn) => conn.call(name, args, key, timeout, stop, retry_safe),
+        }
+    }
+
+    /// The last call failed on the server's own replies, so the connection
+    /// is still good.
+    fn survived(&self) -> bool {
+        match self {
+            Conn::Stdio(conn) => !conn.lost,
+            Conn::Http(conn) => !conn.lost,
         }
     }
 
@@ -749,7 +771,7 @@ pub fn doctor() -> Vec<DoctorRow> {
                 drop(held);
                 inner = lock_slot(&slot);
                 if let Err(err) = pinged {
-                    inner.forget_conn(&conn, &err, false);
+                    inner.forget_conn(&conn, &err, Retry::Later);
                 }
             }
         }
@@ -2206,7 +2228,7 @@ fn call_qualified_inner(
         let text = browser::page_refusal(&rec.server, &rec.raw, args, &text, true)
             .map_or_else(|why| why, rpc::clip);
         drop(conn);
-        lock_slot(&slot).forget_conn(&shared, &text, false);
+        lock_slot(&slot).forget_conn(&shared, &text, Retry::Never);
         if allow_relaunch && browser::isolate(&rec.server) && restart(&rec.server).is_ok() {
             return call_qualified_inner(rec, args, stop, false);
         }
@@ -2254,11 +2276,23 @@ fn call_qualified_inner(
             out
         }
         Err(err) => {
-            crate::circuit_breaker::global().record_failure(&cb_key);
-            drop(conn);
             // An expired sign-in: the next use reconnects, refreshing the token.
             // Checked on the raw text, before it is fenced.
-            lock_slot(&slot).forget_conn(&shared, &err, http::is_unauthorized(&err));
+            let sign_in_again = http::is_unauthorized(&err);
+            let stopped = stop();
+            if !stopped {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+            }
+            let keep = conn.survived() && !sign_in_again;
+            drop(conn);
+            if !keep {
+                let retry = if sign_in_again || stopped {
+                    Retry::Now
+                } else {
+                    Retry::Later
+                };
+                lock_slot(&slot).forget_conn(&shared, &err, retry);
+            }
             let mut out = fenced_error(&err);
             if keyed.is_some() && idem::maybe_ran(&err) {
                 out.text.push_str(idem::MAYBE_RAN);
@@ -5002,6 +5036,212 @@ mod tests {
             ]
         );
         shutdown_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A mock server whose `act` tool does what `arguments.do` says. Each
+    /// good answer names the connection it came over.
+    fn flaky_server(stateless: bool) -> String {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/mcp",
+            listener.local_addr().unwrap().port()
+        );
+        let opened = std::sync::Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let opened = opened.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(sock.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let line = line.trim_end().to_ascii_lowercase();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body);
+                    let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let id = msg.get("id").cloned().unwrap_or_default();
+                    let ok = |result| json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let bad = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "bad args"}});
+                    let mut status = "200 OK";
+                    let reply = match msg["method"].as_str().unwrap_or("") {
+                        "server/discover" if stateless => {
+                            ok(json!({"supportedVersions": [super::rpc::STATELESS]}))
+                        }
+                        "initialize" => ok(json!({"protocolVersion": super::rpc::LATEST})),
+                        "tools/list" => {
+                            opened.fetch_add(1, Ordering::SeqCst);
+                            ok(
+                                json!({"tools": [{"name": "act", "inputSchema": {"type": "object"}}]}),
+                            )
+                        }
+                        "tools/call" => match msg["params"]["arguments"]["do"].as_str() {
+                            Some("bad") => bad,
+                            Some("bad400") => {
+                                status = "400 Bad Request";
+                                bad
+                            }
+                            Some("drop") => return,
+                            Some("hang") => {
+                                let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: wait\n\n");
+                                let _ = reader.read(&mut [0u8; 1]);
+                                return;
+                            }
+                            _ => {
+                                let text = format!("conn {}", opened.load(Ordering::SeqCst));
+                                ok(json!({"content": [{"type": "text", "text": text}]}))
+                            }
+                        },
+                        _ => ok(json!({})),
+                    };
+                    let out = if id.is_null() {
+                        status = "202 Accepted";
+                        String::new()
+                    } else {
+                        reply.to_string()
+                    };
+                    let _ = write!(
+                        sock,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                        out.len()
+                    );
+                });
+            }
+        });
+        url
+    }
+
+    /// The text inside the fence of one `act` call, and whether it failed.
+    fn act(server: &str, what: &str) -> (bool, String) {
+        let started = std::time::Instant::now();
+        let stop = || what == "hang" && started.elapsed() > std::time::Duration::from_millis(400);
+        let out = try_dispatch(&format!("{server}__act"), &json!({"do": what}), &stop)
+            .expect("tool is listed");
+        let inner = out
+            .text
+            .split_once(">>>\n")
+            .and_then(|(_, rest)| rest.split_once("\n<<<END"))
+            .map_or(out.text.as_str(), |(inner, _)| inner);
+        (out.failed, inner.to_string())
+    }
+
+    /// Run `check` against a fresh connector named `label`.
+    fn with_flaky(label: &str, entry: serde_json::Value, check: impl FnOnce(&str)) {
+        let dir = crate::harness::test_dir(label);
+        let _guard = ConfigGuard::set(&dir);
+        let doc = json!({"mcpServers": {label: entry}});
+        std::fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
+        invalidate();
+        assert_eq!(act(label, "ok"), good(1));
+        check(label);
+        shutdown_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn good(n: u32) -> (bool, String) {
+        (false, format!("conn {n}"))
+    }
+
+    fn status(label: &str) -> String {
+        super::slot_status(label).unwrap().status
+    }
+
+    fn error_reply_keeps_the_connection(label: &str) {
+        assert_eq!(act(label, "bad"), (true, "bad args (-32602)".to_string()));
+        assert_eq!(status(label), "connected");
+        assert_eq!(act(label, "ok"), good(1));
+    }
+
+    fn stop_reconnects_at_once(label: &str) {
+        assert!(act(label, "hang").0);
+        assert_eq!(act(label, "ok"), good(2));
+    }
+
+    fn drop_reconnects_after_backoff(label: &str) {
+        assert!(act(label, "drop").0);
+        assert_eq!(status(label), "error");
+        assert!(act(label, "ok").0, "waits out the backoff");
+        super::expire_failed_backoff_for_test();
+        assert_eq!(act(label, "ok"), good(2));
+    }
+
+    fn flaky_http(stateless: bool) -> serde_json::Value {
+        json!({"url": flaky_server(stateless), "type": "http"})
+    }
+
+    #[test]
+    fn an_error_reply_fails_only_that_call() {
+        with_flaky(
+            "flaky-a",
+            flaky_http(false),
+            error_reply_keeps_the_connection,
+        );
+        with_flaky("flaky-b", flaky_http(true), |label| {
+            error_reply_keeps_the_connection(label);
+            let (failed, text) = act(label, "bad400");
+            assert!(failed && text.contains("bad args"), "{text}");
+            assert_eq!(act(label, "ok"), good(1));
+        });
+    }
+
+    #[test]
+    fn the_call_after_a_stop_reconnects() {
+        with_flaky("flaky-c", flaky_http(false), stop_reconnects_at_once);
+        with_flaky("flaky-d", flaky_http(true), stop_reconnects_at_once);
+    }
+
+    #[test]
+    fn a_dropped_connection_comes_back_after_the_backoff() {
+        with_flaky("flaky-e", flaky_http(false), drop_reconnects_after_backoff);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stdio_connector_survives_failed_calls() {
+        let dir = crate::harness::test_dir("flaky-stdio-log");
+        let log = dir.join("starts");
+        let script = format!(
+            r#"echo x >> '{log}'
+n=$(wc -l < '{log}' | tr -d ' ')
+while IFS= read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*) r='"result":{{"protocolVersion":"2025-11-25"}}' ;;
+    *'"tools/list"'*) r='"result":{{"tools":[{{"name":"act","inputSchema":{{"type":"object"}}}}]}}' ;;
+    *'"do":"bad"'*) r='"error":{{"code":-32602,"message":"bad args"}}' ;;
+    *'"do":"drop"'*) exit 1 ;;
+    *'"do":"hang"'*) continue ;;
+    *'"tools/call"'*) r='"result":{{"content":[{{"type":"text","text":"conn '$n'"}}]}}' ;;
+    *) r='"result":{{}}' ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,%s}}\n' "$id" "$r"
+done"#,
+            log = log.display()
+        );
+        let entry = json!({"command": "/bin/sh", "args": ["-c", script], "cwd": dir});
+        let checks: [fn(&str); 3] = [
+            error_reply_keeps_the_connection,
+            stop_reconnects_at_once,
+            drop_reconnects_after_backoff,
+        ];
+        for check in checks {
+            let _ = std::fs::remove_file(&log);
+            with_flaky("flaky-f", entry.clone(), check);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
