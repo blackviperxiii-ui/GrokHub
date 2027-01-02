@@ -524,9 +524,13 @@ pub(crate) async fn clear_sync_activity(state: State<'_, ShellState>) -> Result<
 #[tauri::command]
 pub(crate) async fn get_sync_conflicts(
     state: State<'_, ShellState>,
-) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+) -> Result<Vec<nyx_core::sync_conflicts::SyncConflictView>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || nyx_core::sync_conflicts::list_unresolved_conflicts(&dir)).await
+    off_main(move || {
+        let store = nyx_core::amr::AmrStore::at(dir.join("amr"));
+        nyx_core::sync_conflicts::list_unresolved_conflicts_with_current(&dir, &store)
+    })
+    .await
 }
 
 #[cfg(desktop)]
@@ -536,7 +540,7 @@ pub(crate) async fn resolve_sync_conflict(
     share: State<'_, Arc<hub_share::HubShare>>,
     conflict_id: String,
     choice: String,
-) -> Result<Vec<nyx_core::hub_sync::SyncConflictCopy>, String> {
+) -> Result<Vec<nyx_core::sync_conflicts::SyncConflictView>, String> {
     let dir = state.config_dir.clone();
     let local_id = share.fleet().0;
     off_main(move || {
@@ -553,7 +557,7 @@ pub(crate) async fn resolve_sync_conflict(
         )?;
         hub_join::notify_wake();
         hub_join::emit_sync_status(&dir, true);
-        Ok(nyx_core::sync_conflicts::list_unresolved_conflicts(&dir))
+        Ok(nyx_core::sync_conflicts::list_unresolved_conflicts_with_current(&dir, &store))
     })
     .await?
 }
