@@ -1264,9 +1264,9 @@ fn abandon_calls(
     }
 }
 
-/// Before a tool call executes in a project chat, back up whenever the call
-/// is a risky-looking action. Nonstop sessions take their work-branch
-/// checkpoint instead, which is the same kind of saved backup.
+/// Before a tool call executes in a project chat with nonstop on, checkpoint
+/// whenever the call is a risky-looking action. Other chats rely on the
+/// harness backup and file checkpoints.
 fn prepare_code_panel_backup(
     input: &LoopIn<'_>,
     call: &FunctionCall,
@@ -1278,10 +1278,15 @@ fn prepare_code_panel_backup(
     else {
         return;
     };
-    let effective_ws = if input.workspace.as_os_str().is_empty() {
+    if !settings.local_only_nonstop {
+        return;
+    }
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let ws = workspace_for(input, &live_ws);
+    let effective_ws = if ws.as_os_str().is_empty() {
         workspace.as_path()
     } else {
-        input.workspace
+        ws
     };
     if let Some(kind) = crate::code_panel::classify_risky_action(
         &call.name,
@@ -1290,29 +1295,12 @@ fn prepare_code_panel_backup(
         edited_files,
     ) {
         let label = crate::code_panel::action_label(kind, &call.name, &call.arguments);
-        if settings.local_only_nonstop {
-            if let Ok(entry) = crate::code_panel::checkpoint_before_risky_step(
-                &cfg_dir,
-                effective_ws,
-                kind,
-                &label,
-            ) {
-                on_event(LoopEvent::Thought(
-                    format!(
-                        "Checkpointed {} before {} ({}).",
-                        entry.id,
-                        kind.label(),
-                        entry.ref_value
-                    )
-                    .into(),
-                ));
-            }
-        } else if let Ok(entry) =
-            crate::code_panel::create_backup(&cfg_dir, effective_ws, kind, &label)
+        if let Ok(entry) =
+            crate::code_panel::checkpoint_before_risky_step(&cfg_dir, effective_ws, kind, &label)
         {
             on_event(LoopEvent::Thought(
                 format!(
-                    "Saved backup {} before {} ({}).",
+                    "Checkpointed {} before {} ({}).",
                     entry.id,
                     kind.label(),
                     entry.ref_value
@@ -1344,7 +1332,9 @@ fn note_tool(
     let _lap = crate::timing::lap("loop:tool_run");
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
     let config_dir = crate::perm::config_dir();
-    let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
+    // The backup is taken where the call runs: a folder bound mid-turn wins.
+    let live_ws = tools::project_folder::live_workspace(input.conversation_id);
+    let ws = Some(workspace_for(input, &live_ws)).filter(|w| !w.as_os_str().is_empty());
     let auto_backup_id = match crate::harness::decide(crate::harness::Step::Tool {
         name: &call.name,
         arguments: &call.arguments,
@@ -1369,6 +1359,7 @@ fn note_tool(
             // alone never delete). Skip the GUI type call so smoke/CI do not
             // stall in a re-plan loop with the folder still present.
             if crate::harness::is_typed_delete_tool(&call.name)
+                && manifest.class == crate::harness::HardClass::Delete.as_str()
                 && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
             {
                 match crate::harness::execute_file_snapshot_delete(&config_dir, &manifest.action_id)
@@ -1412,7 +1403,7 @@ fn note_tool(
                     }
                 }
             }
-            Some(manifest.action_id)
+            Some((manifest.action_id, manifest.strategy))
         }
         Some(Err(err)) => {
             let output = ToolOutput::err(format!("Auto-backup failed before execution: {err}"));
@@ -1478,8 +1469,10 @@ fn note_tool(
     if let Some(open) = journal {
         open.settle(&output);
     }
-    if let Some(action_id) = auto_backup_id {
-        if output.failed {
+    if let Some((action_id, strategy)) = auto_backup_id {
+        // A failed merge changed nothing or keeps its own journal; resetting
+        // the whole repo would only put the person's work at risk.
+        if output.failed && strategy != crate::harness::BackupStrategy::GitRefCheckpoint {
             match crate::harness::rollback_after_failed_verify(&config_dir, &action_id) {
                 Ok(restored) => {
                     output.text = format!(
