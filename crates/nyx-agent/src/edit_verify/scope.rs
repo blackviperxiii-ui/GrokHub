@@ -254,6 +254,11 @@ fn packages(workspace: &Path) -> Option<Vec<Package>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The folders of the packages Cargo builds from here.
+pub(super) fn package_dirs(workspace: &Path) -> Option<Vec<String>> {
+    Some(packages(workspace)?.into_iter().map(|p| p.dir).collect())
+}
+
 /// True when Cargo builds a single package here, so its tests are the suite.
 pub(super) fn is_only_package(workspace: &Path) -> bool {
     packages(workspace).is_some_and(|all| all.len() == 1)

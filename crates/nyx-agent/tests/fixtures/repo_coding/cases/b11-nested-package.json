@@ -3,7 +3,7 @@
   "area": "scope",
   "finding": "B11",
   "fix": "F6",
-  "recorded": "fail",
+  "recorded": "pass",
   "files": {
     "frontend/package.json": "{\"name\": \"app\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\"}}\n",
     "frontend/a.js": "exports.add = (a, b) => a - b;\n"

@@ -805,18 +805,11 @@ pub(super) fn handle_empty_reply(
             .edit_verify
             .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
         let mut banners = Vec::new();
-        let is_code = |p: &String| crate::edit_verify::is_code_path(p);
-        let paths = if kept.modified_paths.iter().any(is_code) {
-            &kept.modified_paths[..]
-        } else {
-            state.edit_verify.edited_paths()
-        };
-        if state.edit_verify.untested()
-            && paths.iter().any(is_code)
-            && crate::edit_verify::detect_command(workspace_buf.as_path(), paths).is_none()
-        {
-            banners.push(crate::edit_verify::no_detector_banner(paths));
-        }
+        banners.extend(
+            state
+                .edit_verify
+                .unchecked_banner(workspace_buf.as_path(), &kept.modified_paths),
+        );
         banners.extend(state.edit_verify.lint_banner());
         if !banners.is_empty() {
             prepend_banner(
@@ -1044,7 +1037,7 @@ fn run_edit_verification(
     // Owned copy so edit_verify can mutably borrow `state` while checks run.
     let workspace_buf = state.workspace(input.workspace).to_path_buf();
     let workspace = workspace_buf.as_path();
-    if let Some(lint) = crate::edit_verify::detect_lint(workspace, modified_paths) {
+    if let Some(lint) = state.edit_verify.plan_lint(workspace, modified_paths) {
         let out = match run_check(input, state, "edit_lint", &lint, on_event) {
             Ok(out) => out,
             Err(stop) => return VerifyStep::Stop(stop),
@@ -1077,7 +1070,7 @@ fn run_edit_verification(
         state.edit_verify.clear_lint();
         if modified_paths
             .iter()
-            .any(|p| crate::edit_verify::is_code_path(p))
+            .any(|p| state.edit_verify.checks_path(workspace, p))
         {
             on_event(LoopEvent::Thought(
                 crate::edit_verify::LINT_SKIP_NOTE.into(),
@@ -1089,7 +1082,7 @@ fn run_edit_verification(
     }
 
     let mut passed: Option<String> = None;
-    for check in crate::edit_verify::plan_edit_checks(workspace, modified_paths) {
+    for check in state.edit_verify.plan_checks(workspace, modified_paths) {
         let mut cmd = check.command;
         let mut out = match run_check(input, state, "edit_verify", &cmd, on_event) {
             Ok(out) => out,

@@ -418,3 +418,41 @@ impl FakeBin {
         self.0.runs()
     }
 }
+
+pub(crate) fn edit(path: &str, old: &str, new: &str) -> Step {
+    (
+        "search_replace",
+        json!({ "file_path": path, "old_string": old, "new_string": new }),
+    )
+}
+
+/// Answers automatic checks on this thread and records their commands.
+pub(crate) struct Checks {
+    seen: Arc<Mutex<Vec<String>>>,
+    _guard: crate::edit_verify::TestRunnerGuard,
+}
+
+impl Checks {
+    pub(crate) fn answer(
+        mut f: impl FnMut(&str) -> crate::tools::ToolOutput + Send + 'static,
+    ) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let guard = crate::edit_verify::TestRunnerGuard::set(move |_, cmd| {
+            log.lock().unwrap().push(cmd.command.clone());
+            f(&cmd.command)
+        });
+        Self {
+            seen,
+            _guard: guard,
+        }
+    }
+
+    pub(crate) fn pass() -> Self {
+        Self::answer(|_| crate::tools::ToolOutput::ok("exit 0\n1 passed"))
+    }
+
+    pub(crate) fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
