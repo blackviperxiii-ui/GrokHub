@@ -1,6 +1,7 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodeDiff, CodeRangeChanges } from "../../api";
 import * as api from "./api";
 import { ChangesCard, NO_CHANGES, NO_STEPS } from "./ChangesCard";
 
@@ -54,7 +55,7 @@ beforeEach(() => {
 
 async function open(path: string) {
   const row = (await screen.findByText(path)).closest("li")!;
-  await userEvent.click(within(row).getByRole("button", { name: "Show" }));
+  await userEvent.click(within(row).getByRole("button", { name: `Show changes to ${path}` }));
   return screen.findByRole("region", { name: `Diff of ${path}` });
 }
 
@@ -169,12 +170,12 @@ describe("views", () => {
     const first = render(<ChangesCard conversationId={CHAT} busy={false} />);
     const diff = await open("b.txt");
     expect(within(diff).getAllByRole("columnheader")).toHaveLength(3);
-    await userEvent.click(screen.getByRole("button", { name: "Split" }));
+    await userEvent.click(screen.getByRole("button", { name: "Side by side" }));
     expect(within(diff).getAllByRole("columnheader")).toHaveLength(4);
     expect(screen.getByRole("status")).toHaveTextContent("Diffs show side by side.");
     first.unmount();
     render(<ChangesCard conversationId={CHAT} busy={false} />);
-    expect(screen.getByRole("button", { name: "Split" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Side by side" })).toHaveAttribute("aria-pressed", "true");
     expect(within(await open("b.txt")).getAllByRole("columnheader")).toHaveLength(4);
   });
 
@@ -185,7 +186,7 @@ describe("views", () => {
     const diff = await open("a.txt");
     expect(api.chatRangeDiff).toHaveBeenCalledWith(CHAT, "a.txt", "branch");
     expect(within(diff).queryByRole("button")).toBeNull();
-    for (const name of ["Keep", "Undo", "Keep all", "Undo all"]) {
+    for (const name of ["Keep changes to a.txt", "Undo changes to a.txt", "Keep all", "Undo all"]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
   });
@@ -256,10 +257,266 @@ describe("rewind steps", () => {
     expect(focused).toHaveAttribute("aria-current", "step");
 
     // Undoing a.txt mentions /rewind step 1 and refreshes Rewind steps to show the new undo step.
-    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await userEvent.click(screen.getByRole("button", { name: "Undo changes to a.txt" }));
     expect(screen.getByText(/linked to \/rewind step 1/)).toBeInTheDocument();
-    await userEvent.click(screen.getAllByRole("button", { name: "Undo" }).at(-1)!);
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(api.chatTurnUndo).toHaveBeenCalledWith(CHAT, "a.txt"));
     await waitFor(() => expect(screen.getByText("Step 3")).toBeInTheDocument());
+  });
+});
+
+function later<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+const STEPS: api.RewindStep[] = [
+  { step: 1, createdAt: 1000, files: ["a.txt"], partial: null },
+  { step: 2, createdAt: 2000, files: ["b.txt"], partial: null },
+];
+const LINKED: CodeRangeChanges = {
+  files: [
+    { path: "a.txt", status: "modified", staged: false, rewindStep: 1 },
+    { path: "b.txt", status: "modified", staged: false, rewindStep: 2 },
+  ],
+  more: false,
+  base: null,
+};
+
+describe("failed loads", () => {
+  it("retries only the file list and shows it is reading again", async () => {
+    const again = later<CodeRangeChanges>();
+    vi.mocked(api.chatRangeChanges).mockRejectedValueOnce(new Error("Git is busy.")).mockReturnValueOnce(again.promise);
+    vi.mocked(api.chatRewindSteps).mockResolvedValue(STEPS);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't read the changes. Git is busy.");
+    await userEvent.click(button("Rewind steps"));
+    await screen.findByRole("list", { name: "Rewind steps" });
+
+    await userEvent.click(button("Try again"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Reading the changes…")).toBeInTheDocument();
+    await act(async () => again.resolve(LINKED));
+    expect(button("Show changes to b.txt")).toBeInTheDocument();
+    expect(api.chatRangeChanges).toHaveBeenCalledTimes(2);
+    expect(api.chatRewindSteps).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries only the rewind steps and shows it is reading again", async () => {
+    const again = later<api.RewindStep[]>();
+    vi.mocked(api.chatRewindSteps).mockRejectedValueOnce(new Error("Disk is busy.")).mockReturnValueOnce(again.promise);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await screen.findByText("a.txt");
+    await userEvent.click(button("Rewind steps"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't read the saved steps. Disk is busy.");
+
+    await userEvent.click(button("Try again"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Reading the saved steps…")).toBeInTheDocument();
+    await act(async () => again.resolve(STEPS));
+    expect(button("Restore step 2")).toBeInTheDocument();
+    expect(api.chatRewindSteps).toHaveBeenCalledTimes(2);
+    expect(api.chatRangeChanges).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("file actions", () => {
+  it("names each file's full path and reports whether its diff is open", async () => {
+    files = { "web/index.ts": [HUNKS[0]], "api/index.ts": [HUNKS[1]] };
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await screen.findByText("web/index.ts");
+    for (const path of ["web/index.ts", "api/index.ts"]) {
+      expect(button(`Show changes to ${path}`)).toHaveTextContent(/^Show$/);
+      expect(button(`Show changes to ${path}`)).toHaveAttribute("aria-expanded", "false");
+      expect(button(`Keep changes to ${path}`)).toHaveTextContent(/^Keep$/);
+      expect(button(`Undo changes to ${path}`)).toHaveTextContent(/^Undo$/);
+    }
+
+    const diff = await open("api/index.ts");
+    const hide = button("Hide changes to api/index.ts");
+    expect(hide).toHaveTextContent(/^Hide$/);
+    expect(hide).toHaveAttribute("aria-expanded", "true");
+    expect(document.getElementById(hide.getAttribute("aria-controls")!)).toContainElement(diff);
+    expect(button("Show changes to web/index.ts")).toHaveAttribute("aria-expanded", "false");
+
+    await userEvent.click(hide);
+    expect(button("Show changes to api/index.ts")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Diff of api/index.ts" })).toBeNull();
+  });
+});
+
+describe("reading a diff", () => {
+  const late: CodeDiff = { path: "a.txt", text: "@@ -1 +1 @@\n-late old\n+late new\n", cut: false };
+
+  it("says it is reading under that file and reads it once", async () => {
+    const read = later<CodeDiff>();
+    vi.mocked(api.chatRangeDiff).mockReturnValueOnce(read.promise);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const row = within((await screen.findByText("a.txt")).closest("li")!);
+    await userEvent.click(row.getByRole("button", { name: "Show changes to a.txt" }));
+    expect(row.getByRole("status")).toHaveTextContent("Reading…");
+    await userEvent.click(row.getByRole("button", { expanded: true }));
+    expect(api.chatRangeDiff).toHaveBeenCalledTimes(1);
+    await act(async () => read.resolve(late));
+    expect(row.queryByRole("status")).toBeNull();
+    expect(row.getByText("late new")).toBeInTheDocument();
+  });
+
+  it("shows a failed first read under that file and retries it", async () => {
+    vi.mocked(api.chatRangeDiff).mockRejectedValueOnce(new Error("File is locked."));
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const row = within((await screen.findByText("b.txt")).closest("li")!);
+    await userEvent.click(row.getByRole("button", { name: "Show changes to b.txt" }));
+    expect(await row.findByRole("alert")).toHaveTextContent("Couldn't read the changes to b.txt. File is locked.");
+    await userEvent.click(row.getByRole("button", { name: "Try again" }));
+    expect(await row.findByText("b new")).toBeInTheDocument();
+    expect(row.queryByRole("alert")).toBeNull();
+  });
+
+  it("drops a read that lands after Keep", async () => {
+    const read = later<CodeDiff>();
+    vi.mocked(api.chatRangeDiff).mockReturnValueOnce(read.promise);
+    vi.mocked(api.chatTurnKeep).mockResolvedValue();
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Show changes to a.txt" }));
+    await userEvent.click(button("Keep changes to a.txt"));
+    await act(async () => read.resolve(late));
+    expect(button("Show changes to a.txt")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("late new")).toBeNull();
+  });
+
+  it("ignores a read for a conversation or range no longer shown", async () => {
+    const first = later<CodeDiff>();
+    const second = later<CodeDiff>();
+    vi.mocked(api.chatRangeDiff).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { rerender } = render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Show changes to a.txt" }));
+    rerender(<ChangesCard conversationId="chat-2" busy={false} />);
+    await act(async () => first.resolve(late));
+    expect(await screen.findByRole("button", { name: "Show changes to a.txt" })).toBeInTheDocument();
+    expect(screen.queryByText("late new")).toBeNull();
+
+    await userEvent.click(button("Show changes to a.txt"));
+    await userEvent.click(button("Branch vs base"));
+    await act(async () => second.reject(new Error("Too late.")));
+    expect(await screen.findByText("Compared with origin/main.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button("Show changes to a.txt")).toBeInTheDocument();
+  });
+
+  it("keeps the file open when the reread after a hunk fails, and retry only reads", async () => {
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const diff = await open("a.txt");
+    vi.mocked(api.chatRangeDiff).mockRejectedValueOnce(new Error("File is locked."));
+    await userEvent.click(within(diff).getByRole("button", { name: "Reject change 2 of 3" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't reload the changes to a.txt.");
+    expect(button("Hide changes to a.txt")).toHaveAttribute("aria-expanded", "true");
+
+    await userEvent.click(button("Try again"));
+    const fresh = await screen.findByRole("region", { name: "Diff of a.txt" });
+    expect(within(fresh).getByRole("button", { name: "Reject change 2 of 2" })).toBeInTheDocument();
+    expect(api.chatRangeDiff).toHaveBeenCalledTimes(3);
+    expect(api.chatTurnHunk).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the hunk's own error beside the reload error", async () => {
+    vi.mocked(api.chatTurnHunk).mockRejectedValueOnce(new Error("This change moved."));
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const diff = await open("a.txt");
+    vi.mocked(api.chatRangeDiff).mockRejectedValueOnce(new Error("File is locked."));
+    await userEvent.click(within(diff).getByRole("button", { name: "Accept change 1 of 3" }));
+    expect(await screen.findByText("Couldn't reload the changes to a.txt.")).toHaveAttribute("role", "alert");
+    expect(screen.getByText("This change moved.")).toHaveAttribute("role", "alert");
+    await userEvent.click(button("Try again"));
+    await screen.findByRole("region", { name: "Diff of a.txt" });
+    expect(screen.getByRole("alert")).toHaveTextContent("This change moved.");
+    expect(api.chatTurnHunk).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the diff when a reread finds nothing left", async () => {
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    const diff = await open("a.txt");
+    vi.mocked(api.chatRangeDiff).mockResolvedValueOnce({ path: "a.txt", text: "", cut: false });
+    await userEvent.click(within(diff).getByRole("button", { name: "Accept change 1 of 3" }));
+    expect(await screen.findByRole("button", { name: "Show changes to a.txt" })).toHaveAttribute("aria-expanded", "false");
+  });
+});
+
+describe("jumping to a rewind step", () => {
+  const scroll = vi.fn();
+  const stepRow = (n: number) =>
+    within(screen.getByRole("list", { name: "Rewind steps" })).getByText(`Step ${n}`).closest("li")!;
+
+  beforeEach(() => {
+    scroll.mockClear();
+    Element.prototype.scrollIntoView = scroll;
+    vi.mocked(api.chatRangeChanges).mockResolvedValue(LINKED);
+    vi.mocked(api.chatRewindSteps).mockResolvedValue(STEPS);
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    delete document.documentElement.dataset.reduceMotion;
+  });
+
+  it("waits for the steps, then scrolls to the step and focuses it", async () => {
+    const read = later<api.RewindStep[]>();
+    vi.mocked(api.chatRewindSteps).mockReturnValueOnce(read.promise);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "View rewind step 1 for a.txt" }));
+    expect(button("Rewind steps")).toHaveAttribute("aria-expanded", "true");
+    expect(scroll).not.toHaveBeenCalled();
+
+    await act(async () => read.resolve(STEPS));
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: "nearest", behavior: "smooth" });
+    expect(scroll.mock.contexts[0]).toBe(stepRow(1));
+    expect(document.activeElement).toBe(stepRow(1));
+    await userEvent.keyboard("{Enter}");
+    expect(screen.queryByRole("group", { name: /Put the files back/ })).toBeNull();
+    expect(api.chatRewindRestore).not.toHaveBeenCalled();
+  });
+
+  it("jumps within an open list, again on each click, and not when the list is reopened", async () => {
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(button("Rewind steps"));
+    await screen.findByRole("list", { name: "Rewind steps" });
+    for (const n of [1, 2]) {
+      await userEvent.click(button("View rewind step 2 for b.txt"));
+      expect(scroll).toHaveBeenCalledTimes(n);
+      expect(scroll.mock.contexts[n - 1]).toBe(stepRow(2));
+      expect(document.activeElement).toBe(stepRow(2));
+    }
+    await userEvent.click(button("Rewind steps"));
+    await userEvent.click(button("Rewind steps"));
+    await screen.findByRole("list", { name: "Rewind steps" });
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(button("Rewind steps"));
+  });
+
+  it("skips smooth scrolling under reduced motion", async () => {
+    document.documentElement.dataset.reduceMotion = "true";
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "View rewind step 1 for a.txt" }));
+    await screen.findByRole("list", { name: "Rewind steps" });
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: "nearest", behavior: "auto" });
+  });
+});
+
+describe("saved diff layout", () => {
+  it.each([
+    ["unified", "One column", 3, "Side by side", "split"],
+    ["split", "Side by side", 4, "One column", "unified"],
+  ])("loads a saved %s preference", async (saved, label, columns, other, stored) => {
+    localStorage.setItem("code.diffLayout", saved);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    expect(button(label)).toHaveAttribute("aria-pressed", "true");
+    expect(within(await open("b.txt")).getAllByRole("columnheader")).toHaveLength(columns);
+    await userEvent.click(button(other));
+    expect(localStorage.getItem("code.diffLayout")).toBe(stored);
   });
 });
