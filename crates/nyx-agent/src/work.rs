@@ -3790,8 +3790,8 @@ pub(crate) fn result_line(work: &Work) -> String {
         WorkState::Empty => "no changes".into(),
         WorkState::Ready => format!(
             "ready to merge: {files} ({} new, {} changed, {} deleted). work: {key}. The \
-             person merges it from the Tasks panel, or call merge_subagent_work with work {key}; \
-             they will be asked.",
+             person merges it from the Tasks panel, or call merge_subagent_work with work {key} \
+             to merge it directly, behind a restore point the person can undo.",
             counts.added, counts.changed, counts.deleted
         ),
         WorkState::Held { why: Held::Partial } => format!(
@@ -6155,7 +6155,8 @@ mod tests {
                         format!(
                             "ready to merge: 1 file (0 new, 1 changed, 0 deleted). work: {key}. \
                              The person merges it from the Tasks panel, or call \
-                             merge_subagent_work with work {key}; they will be asked."
+                             merge_subagent_work with work {key} to merge it directly, behind \
+                             a restore point the person can undo."
                         )
                     );
                 }
@@ -6745,8 +6746,8 @@ mod tests {
         assert_eq!(
             line(WorkState::Ready, Some(Ended::Done)),
             "ready to merge: 3 files (1 new, 2 changed, 0 deleted). work: k1. The person \
-             merges it from the Tasks panel, or call merge_subagent_work with work k1; they will \
-             be asked."
+             merges it from the Tasks panel, or call merge_subagent_work with work k1 to merge it \
+             directly, behind a restore point the person can undo."
         );
         assert_eq!(
             line(held(Held::Partial), Some(Ended::StepLimit)),
