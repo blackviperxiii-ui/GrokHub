@@ -1,0 +1,1 @@
+- Router: try bigger capable installed local models before escalating stalled online turns to the cloud, while keeping gaming/contention cloud overrides and casual-chat local protections intact.
