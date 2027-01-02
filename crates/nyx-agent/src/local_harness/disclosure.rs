@@ -17,6 +17,10 @@ pub(crate) struct Shown {
     /// Tools held back from the current step, which a model can load.
     held: Vec<Value>,
     revealed: Vec<String>,
+    /// How many of `revealed` were loaded in the current turn (its tail).
+    fresh: usize,
+    /// The tools the current ask and recent calls want, best first.
+    ranked: Vec<String>,
     search: Option<String>,
 }
 
@@ -31,6 +35,7 @@ const GROUPS: &[(&[&str], &[&str])] = &[
             "file",
             "folder",
             "directory",
+            "directories",
             "read",
             "path",
             "/",
@@ -102,17 +107,51 @@ const GROUPS: &[(&[&str], &[&str])] = &[
         ],
     ),
     (
+        &["save", "add", "append", "insert", "store", "put"],
+        &["write", "search_replace", "read_file"],
+    ),
+    (
+        &["replace", "modify", "swap", "remove", "delete"],
+        &["search_replace", "write", "read_file"],
+    ),
+    (
+        &["http", "www.", "url", "webpage", "web page", "fetch"],
+        &["web_fetch", "web_search"],
+    ),
+    (
         &[
-            "search", "web", "online", "news", "latest", "http", "www.", "price", "weather",
-            "look up", "website",
+            "search", "web", "online", "news", "latest", "price", "weather", "look up", "website",
         ],
         &["web_search", "web_fetch"],
     ),
     (
         &[
-            "remember", "forget", "recall", "memory", "memories", "know me", "about me",
+            "remember",
+            "forget",
+            "recall",
+            "memory",
+            "memories",
+            "know me",
+            "about me",
+            "i told you",
+            "did i tell you",
+            "what do you know about my",
         ],
         &["recall_memory", "remember", "forget", "know_me_tags"],
+    ),
+    (
+        &[
+            "keep in mind",
+            "bear in mind",
+            "make a note",
+            "take note",
+            "note that i",
+            "don't forget",
+            "dont forget",
+            "memorize",
+            "for future reference",
+        ],
+        &["remember", "recall_memory"],
     ),
     (
         &[
@@ -127,7 +166,18 @@ const GROUPS: &[(&[&str], &[&str])] = &[
         &["diagnose", "run_terminal_command"],
     ),
     (
-        &["screen", "window", "desktop", "click", "screenshot"],
+        &[
+            "screen",
+            "window",
+            "desktop",
+            "click",
+            "screenshot",
+            "my monitor",
+            "the monitor",
+            "on monitor",
+            "my display",
+            "what am i looking at",
+        ],
         &["look_at_screen"],
     ),
     (
@@ -136,21 +186,43 @@ const GROUPS: &[(&[&str], &[&str])] = &[
     ),
     (&["pulse", "digest", "feed"], &["pulse_read"]),
     (
-        &["remind", "later", "follow up", "follow-up"],
+        &[
+            "remind",
+            "later",
+            "follow up",
+            "follow-up",
+            "nudge me",
+            "ping me",
+            "check back",
+        ],
         &["follow_up"],
     ),
     (
         &[
             "automation",
+            "automate",
             "routine",
             "schedule",
+            "recurring",
+            "cron",
             "every day",
             "every morning",
+            "every evening",
+            "every night",
+            "every week",
+            "each morning",
         ],
         &["automation_list"],
     ),
     (
-        &["connect", "mcp", "integration", "server"],
+        &[
+            "connect",
+            "connection",
+            "connector",
+            "mcp",
+            "integration",
+            "server",
+        ],
         &["connection_list", "connection_find", "connection_reload"],
     ),
     (&["skill"], &["skill", "skill_list"]),
@@ -172,6 +244,175 @@ const GROUPS: &[(&[&str], &[&str])] = &[
     ),
 ];
 
+/// Print, CAD and Blender tools an ask wants. They only rank tools a chat
+/// was offered (Print Lab pins them) and never hide one.
+const MAKING: &[(&[&str], &[&str])] = &[
+    (
+        &["slice", "reslice", "gcode", "g-code"],
+        &["print3d_slice", "print3d_profiles", "print3d_inspect"],
+    ),
+    (
+        &[
+            "tune",
+            "infill",
+            "layer height",
+            "wall",
+            "support",
+            "setting",
+            "brim",
+            "speed",
+        ],
+        &["print3d_tune", "print3d_slice"],
+    ),
+    (
+        &["profile", "preset", "nozzle"],
+        &["print3d_profiles", "print3d_slice"],
+    ),
+    (
+        &[
+            "inspect",
+            "check",
+            "watertight",
+            "dimension",
+            "overhang",
+            "fit",
+            "measure",
+        ],
+        &["print3d_inspect", "blender_inspect_scene"],
+    ),
+    (
+        &["repair", "fix", "hole", "manifold", "export"],
+        &["print3d_repair", "cad_repair_export", "print3d_inspect"],
+    ),
+    (
+        &[
+            "list",
+            "library",
+            "my models",
+            "which models",
+            "what models",
+            "parts",
+        ],
+        &["print_lab_models"],
+    ),
+    (
+        &[
+            "status",
+            "progress",
+            "how long",
+            "time left",
+            "done",
+            "finished",
+            "temperature",
+        ],
+        &["print3d_status", "print3d_printers"],
+    ),
+    (
+        &["printer", "find", "discover"],
+        &["print3d_printers", "print3d_status"],
+    ),
+    (
+        &[
+            "add printer",
+            "add a printer",
+            "add my printer",
+            "connect",
+            "ip",
+        ],
+        &["print3d_add", "print3d_printers"],
+    ),
+    (
+        &[
+            "start",
+            "print it",
+            "print this",
+            "print the",
+            "print my",
+            "preflight",
+        ],
+        &["print3d_preflight", "print3d_start", "print3d_upload"],
+    ),
+    (
+        &["upload", "send"],
+        &["print3d_upload", "print3d_preflight"],
+    ),
+    (
+        &[
+            "pause", "resume", "stop", "cancel", "preheat", "heat", "home", "move",
+        ],
+        &["print3d_control", "print3d_status"],
+    ),
+    (
+        &[
+            "filament",
+            "spool",
+            "resin",
+            "stock",
+            "inventory",
+            "ledger",
+            "material",
+        ],
+        &["print3d_ledger_read", "print3d_ledger_write"],
+    ),
+    (
+        &[
+            "bought",
+            "restock",
+            "refill",
+            "clone",
+            "add a spool",
+            "new spool",
+        ],
+        &["print3d_ledger_write", "print3d_ledger_read"],
+    ),
+    (
+        &[
+            "history",
+            "past",
+            "previous",
+            "last print",
+            "failed",
+            "failure",
+        ],
+        &["print3d_history", "print3d_status"],
+    ),
+    (
+        &[
+            "design",
+            "cad",
+            "openscad",
+            "parametric",
+            "make",
+            "create",
+            "build",
+            "model a",
+            "model me",
+            "generate",
+        ],
+        &["cad_compile", "cad_status", "cad_gen3d"],
+    ),
+    (
+        &["generate", "organic", "figurine", "sculpt"],
+        &["cad_gen3d", "cad_compile"],
+    ),
+    (
+        &["blender", "bpy"],
+        &[
+            "blender_run_script",
+            "blender_inspect_scene",
+            "blender_render_preview",
+        ],
+    ),
+    (
+        &["render", "preview", "show me", "look like", "view"],
+        &["blender_render_preview", "blender_inspect_scene"],
+    ),
+    (&["bridge", "add-on", "addon"], &["blender_install_bridge"]),
+];
+
+/// What Print Lab's chat keeps when its ask names nothing in [`MAKING`].
+const MAKING_DEFAULT: &[&str] = &["print_lab_models", "print3d_inspect", "print3d_slice"];
+
 const BASE: &[&str] = &["read_file", "run_terminal_command", "web_search"];
 
 fn known(n: &str) -> bool {
@@ -181,48 +422,188 @@ fn known(n: &str) -> bool {
         || n == crate::tools::registry::VIDEO_GENERATE
 }
 
+/// `w` is key word `k` or a common inflection of it: "reminders",
+/// "scheduled", "writing", "planning".
+fn inflected(w: &str, k: &str) -> bool {
+    if w == k {
+        return true;
+    }
+    if let Some(end) = w.strip_prefix(k) {
+        if matches!(end, "s" | "es" | "ed" | "ing" | "er" | "ers") {
+            return true;
+        }
+        if k.ends_with('e') {
+            return matches!(end, "d" | "r" | "rs");
+        }
+        let last = k.chars().next_back().filter(|c| c.is_ascii_alphabetic());
+        return last
+            .filter(|c| !"aeiouwxy".contains(*c))
+            .and_then(|c| end.strip_prefix(c))
+            .is_some_and(|end| matches!(end, "ed" | "ing" | "er" | "ers"));
+    }
+    k.strip_suffix('e')
+        .and_then(|stem| w.strip_prefix(stem))
+        .is_some_and(|end| end == "ing")
+}
+
 /// `ask` (lowercased as `low`, split into `words`) uses key word `k`.
 fn hit(low: &str, words: &[&str], k: &str) -> bool {
     if k.chars().all(char::is_alphanumeric) {
-        words.iter().any(|w| {
-            *w == k
-                || (w.len() > k.len()
-                    && w.starts_with(k)
-                    && matches!(&w[k.len()..], "s" | "es" | "ed" | "ing" | "er"))
-        })
+        words.iter().any(|w| inflected(w, k))
     } else {
         low.contains(k)
     }
 }
 
-/// How well `tool` fits `ask`; 0 when it doesn't.
-pub(crate) fn relevance(tool: &str, ask: &str) -> u32 {
-    let low = ask.to_lowercase();
-    let words: Vec<&str> = low
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+/// Endings of the file names an everyday ask writes to.
+const FILE_ENDINGS: &[&str] = &[
+    "txt", "md", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml",
+    "html", "css", "log", "sh", "bat", "ps1", "env", "sql",
+];
+
+/// The ask names a file, by its name or as "file".
+fn names_file(low: &str, words: &[&str]) -> bool {
+    hit(low, words, "file")
+        || low.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+            !token.contains("://")
+                && token
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, end)| !stem.is_empty() && FILE_ENDINGS.contains(&end))
+        })
+}
+
+/// One ask, read once for every tool it is scored against.
+struct Ask<'a> {
+    text: &'a str,
+    low: String,
+    /// How many key words of each [`GROUPS`] row the ask uses.
+    hits: Vec<u32>,
+    /// The same for [`MAKING`].
+    making: Vec<u32>,
+}
+
+fn words(low: &str) -> Vec<&str> {
+    low.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
-        .collect();
-    let hit = |k: &str| hit(&low, &words, k);
-    if tool.contains('_') && hit(tool) {
-        return 1_000;
-    }
-    let mut score = 0;
-    for (keys, tools) in GROUPS {
-        let hits = keys.iter().filter(|k| hit(k)).count() as u32;
-        if hits == 0 {
-            continue;
+        .collect()
+}
+
+impl<'a> Ask<'a> {
+    fn new(text: &'a str) -> Self {
+        let low = text.to_lowercase().replace('’', "'");
+        let words = words(&low);
+        let count = |keys: &[&str]| keys.iter().filter(|k| hit(&low, &words, k)).count() as u32;
+        let file = names_file(&low, &words);
+        let hits = GROUPS
+            .iter()
+            .enumerate()
+            .map(|(row, (keys, _))| {
+                if FILE_WRITING.contains(&row) && !file {
+                    0
+                } else {
+                    count(keys)
+                }
+            })
+            .collect();
+        let making = MAKING.iter().map(|(keys, _)| count(keys)).collect();
+        Ask {
+            text,
+            low,
+            hits,
+            making,
         }
-        if let Some(at) = tools.iter().position(|t| *t == tool) {
-            score += hits * 10 + 10u32.saturating_sub(at as u32).max(1);
+    }
+
+    /// How well `tool` fits the ask; 0 when it doesn't.
+    fn score(&self, tool: &str) -> u32 {
+        if tool.contains('_') && words(&self.low).contains(&tool) {
+            return 1_000;
         }
+        let mut score = 0;
+        for ((_, tools), hits) in GROUPS
+            .iter()
+            .zip(&self.hits)
+            .chain(MAKING.iter().zip(&self.making))
+        {
+            if *hits == 0 {
+                continue;
+            }
+            if let Some(at) = tools.iter().position(|t| *t == tool) {
+                score += hits * 10 + 10u32.saturating_sub(at as u32).max(1);
+            }
+        }
+        if tool == crate::tools::registry::IMAGE_GENERATE && crate::brain::is_picture_ask(self.text)
+        {
+            score += 100;
+        }
+        if tool == crate::tools::registry::VIDEO_GENERATE && crate::brain::is_video_ask(self.text) {
+            score += 100;
+        }
+        score
     }
-    if tool == crate::tools::registry::IMAGE_GENERATE && crate::brain::is_picture_ask(ask) {
-        score += 100;
+
+    /// The ask is about code: it uses the coding group's words, and more of
+    /// them than of any group that is not about files or commands. One loose
+    /// word ("update me on the weather") does not give the code tools the list.
+    fn coding(&self) -> bool {
+        let other = self
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| {
+                *row != CODING && !BESIDE_CODING.contains(row) && !FILE_WRITING.contains(row)
+            })
+            .map(|(_, hits)| *hits)
+            .max()
+            .unwrap_or(0);
+        self.hits[CODING] > other
     }
-    if tool == crate::tools::registry::VIDEO_GENERATE && crate::brain::is_video_ask(ask) {
-        score += 100;
+
+    /// The deferred tool each matched group leads with. A small model spends
+    /// a round trip it may not make on loading one.
+    fn to_preload(&self, offered: &[Value]) -> Vec<&'static str> {
+        let has = |n: &str| offered.iter().any(|t| name(t) == n);
+        let mut out = Vec::new();
+        // A coding ask has its own fixed list.
+        if self.coding() {
+            return out;
+        }
+        for ((_, tools), hits) in GROUPS.iter().zip(&self.hits) {
+            if *hits == 0 {
+                continue;
+            }
+            // The group's own first tool, when it waits in the index. One
+            // that is neither offered nor indexed was left out on purpose.
+            let Some(top) = tools
+                .iter()
+                .copied()
+                .find(|n| has(n) || indexed(offered, n))
+            else {
+                continue;
+            };
+            // A local-only turn arrives with its web tools taken out.
+            let web = matches!(top, "web_search" | "web_fetch");
+            if !has(top) && (!web || has("web_search")) && !out.contains(&top) {
+                out.push(top);
+            }
+        }
+        out
     }
-    score
+}
+
+/// `tool` waits in the deferred index `tool_search` carries.
+fn indexed(offered: &[Value], tool: &str) -> bool {
+    offered
+        .iter()
+        .find(|t| name(t) == TOOL_SEARCH)
+        .and_then(|t| t["description"].as_str())
+        .and_then(|d| d.split_once(INDEX_AT))
+        .is_some_and(|(_, index)| {
+            index
+                .lines()
+                .any(|l| l.split(" — ").next().is_some_and(|n| n.trim() == tool))
+        })
 }
 
 fn used(input: &[InputItem]) -> Vec<&str> {
@@ -241,49 +622,31 @@ fn used(input: &[InputItem]) -> Vec<&str> {
 const CODING: usize = 1;
 /// The rows of the groups a coding ask also draws on: files and commands.
 const BESIDE_CODING: [usize; 2] = [0, 2];
+/// The rows whose verbs count only when the ask names a file.
+const FILE_WRITING: [usize; 2] = [3, 4];
 /// How many of the coding group's tools a coding ask is shown before any
 /// other, whatever else its words score (capped at the tier's budget: 8 on
 /// T0, all 9 including `apply_patch` from T1 up).
 const CODING_FIRST: usize = 9;
 
-/// The ask is about code: it uses the coding group's words, and more of
-/// them than of any group that is not about files or commands. One loose
-/// word ("update me on the weather") does not give the code tools the list.
+#[cfg(test)]
 fn coding_ask(ask: &str) -> bool {
-    let low = ask.to_lowercase();
-    let words: Vec<&str> = low
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let hits = |row: usize| {
-        GROUPS[row]
-            .0
-            .iter()
-            .filter(|k| hit(&low, &words, k))
-            .count()
-    };
-    let coding = hits(CODING);
-    let other = (0..GROUPS.len())
-        .filter(|row| *row != CODING && !BESIDE_CODING.contains(row))
-        .map(hits)
-        .max()
-        .unwrap_or(0);
-    coding > other
+    Ask::new(ask).coding()
 }
 
-/// Names worth showing for `ask` among `tools`, best first. A coding ask
-/// starts with the tools it reads, edits, runs and finds its way with, so
-/// they fit the smallest tier's budget whatever else the ask's words score.
-pub(crate) fn relevant(tools: &[Value], ask: &str, budget: usize) -> Vec<String> {
+/// The tools among `tools` that fit `ask`, best first. A coding ask starts
+/// with the tools it reads, edits, runs and finds its way with, so they fit
+/// the smallest tier's budget whatever else the ask's words score.
+fn ranked(tools: &[Value], ask: &Ask, budget: usize) -> Vec<String> {
     let mut scored: Vec<(u32, usize, &str)> = tools
         .iter()
         .map(name)
         .enumerate()
-        .map(|(i, n)| (relevance(n, ask), i, n))
+        .map(|(i, n)| (ask.score(n), i, n))
         .filter(|(s, _, _)| *s > 0)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let first: &[&str] = if coding_ask(ask) {
+    let first: &[&str] = if ask.coding() {
         &GROUPS[CODING].1[..CODING_FIRST.min(budget)]
     } else {
         &[]
@@ -298,7 +661,12 @@ pub(crate) fn relevant(tools: &[Value], ask: &str, budget: usize) -> Vec<String>
             out.push(n.to_string());
         }
     }
-    out.truncate(budget);
+    out
+}
+
+/// Names worth showing among `tools`: the [`ranked`] ones, then the base tools.
+fn relevant(tools: &[Value], ranked: &[String], budget: usize) -> Vec<String> {
+    let mut out: Vec<String> = ranked.iter().take(budget).cloned().collect();
     for base in BASE {
         if out.len() >= budget {
             break;
@@ -333,27 +701,43 @@ pub(crate) fn disclose(
     let pinned = registry::pinned_tools(&id);
     let in_use: Vec<String> = used(&req.input).into_iter().map(str::to_string).collect();
     let budget = tier.tool_budget();
+    // Print Lab's state rides along with every ask and names every printer word.
+    let typed = nyx_core::at_context::without_print_lab(ask);
+    let ask = Ask::new(&typed);
     let mut offered = std::mem::take(&mut req.tools);
-    if coding_ask(ask) {
-        // Some of a coding ask's tools wait behind `load_tool_schema` in a
-        // plain chat. A small model spends a round trip it may not make on
-        // loading one, so they join the end of the list here.
-        let waiting: Vec<&str> = GROUPS[CODING].1[..CODING_FIRST.min(budget)]
+    // Some tools wait behind `load_tool_schema` in a plain chat; the ones
+    // this ask leads with join the end of the list here.
+    let mut waiting: Vec<&str> = if ask.coding() {
+        GROUPS[CODING].1[..CODING_FIRST.min(budget)]
             .iter()
             .copied()
             .filter(|n| !offered.iter().any(|t| name(t) == *n))
-            .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for n in ask.to_preload(&offered) {
+        if !waiting.contains(&n) {
+            waiting.push(n);
+        }
+    }
+    if !waiting.is_empty() {
         offered.extend(registry::load_for_ask(&id, &waiting));
     }
-    let wanted = relevant(&offered, ask, budget);
+    let best = ranked(&offered, &ask, budget);
+    let wanted = relevant(&offered, &best, budget);
     req.tools = super::with_session(&id, |s| {
         let shown = s.tools.get_or_insert_with(Shown::default);
         let is_offered = |n: &str| offered.iter().any(|t| name(t) == n);
         let limit = budget + 4;
+        if new_turn {
+            shown.fresh = 0;
+        }
         if new_turn && shown.order.len() > limit {
             shown.order.clear();
-            let recent: Vec<String> = shown.revealed.iter().rev().take(2).cloned().collect();
-            shown.revealed = recent;
+            shown
+                .revealed
+                .drain(..shown.revealed.len().saturating_sub(2));
         }
         let mut next: Vec<String> = shown
             .order
@@ -386,6 +770,19 @@ pub(crate) fn disclose(
             }
         }
         shown.order = next;
+        let earlier = shown.revealed.len() - shown.fresh.min(shown.revealed.len());
+        let fallback: &[&str] = if pinned.is_empty() {
+            &[]
+        } else {
+            MAKING_DEFAULT
+        };
+        shown.ranked = best
+            .iter()
+            .chain(shown.revealed[..earlier].iter().rev())
+            .chain(in_use.iter().take(4))
+            .cloned()
+            .chain(fallback.iter().map(|n| (*n).to_string()))
+            .collect();
         shown.held = offered
             .iter()
             .filter(|t| !shown.order.iter().any(|n| n == name(t)))
@@ -455,6 +852,25 @@ pub(crate) fn held_lines(id: &str) -> Vec<String> {
         .collect()
 }
 
+impl Shown {
+    /// `tool` was just loaded: it leads the tools the window fit keeps.
+    fn load(&mut self, tool: &str) {
+        let earlier = self.revealed.len() - self.fresh.min(self.revealed.len());
+        if let Some(at) = self.revealed.iter().position(|n| n == tool) {
+            self.revealed.remove(at);
+            if at >= earlier {
+                self.fresh -= 1;
+            }
+        }
+        self.revealed.push(tool.to_string());
+        self.fresh += 1;
+    }
+
+    fn loaded_now(&self) -> impl Iterator<Item = &String> {
+        self.revealed.iter().rev().take(self.fresh)
+    }
+}
+
 /// The schema of a held tool, which the next step then shows.
 pub(crate) fn reveal(id: &str, tool: &str) -> Option<Value> {
     if id.is_empty() {
@@ -464,9 +880,7 @@ pub(crate) fn reveal(id: &str, tool: &str) -> Option<Value> {
     super::with_session(id, |s| {
         let shown = s.tools.as_mut()?;
         let schema = shown.held.iter().find(|t| name(t) == tool)?.clone();
-        if !shown.revealed.iter().any(|n| n == tool) {
-            shown.revealed.push(tool.to_string());
-        }
+        shown.load(tool);
         Some(schema)
     })
 }
@@ -475,23 +889,32 @@ pub(crate) fn reveal(id: &str, tool: &str) -> Option<Value> {
 pub(crate) fn note_loaded(id: &str, tool: &str) {
     if super::session(id).and_then(|s| s.tools).is_some() {
         super::with_session(id, |s| {
-            if let Some(shown) = s.tools.as_mut()
-                && !shown.revealed.iter().any(|n| n == tool)
-            {
-                shown.revealed.push(tool.to_string());
+            if let Some(shown) = s.tools.as_mut() {
+                shown.load(tool);
             }
         });
     }
 }
 
-/// Tools this chat disclosed that the window fit would otherwise drop.
+/// Tools the model loaded by name in this turn, newest first.
+pub(crate) fn loaded_now(id: &str) -> Vec<String> {
+    super::session(id)
+        .and_then(|s| s.tools)
+        .filter(|s| s.search.is_some())
+        .map(|s| s.loaded_now().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Tools this chat disclosed that the window fit would otherwise drop, most
+/// needed first: what the model loaded in this turn, then what the ask
+/// wants, then earlier loads and calls.
 pub(crate) fn kept_extras(id: &str, core: &dyn Fn(&str) -> bool) -> Vec<String> {
     super::session(id)
         .and_then(|s| s.tools)
         .filter(|s| s.search.is_some())
         .map(|s| {
             let mut out: Vec<String> = Vec::new();
-            for n in s.revealed.iter().rev().chain(s.order.iter()) {
+            for n in s.loaded_now().chain(s.ranked.iter()).chain(s.order.iter()) {
                 if out.len() == 3 {
                     break;
                 }
@@ -797,5 +1220,71 @@ mod tests {
         ));
         assert!(!coding_ask("search the web for the latest news"));
         assert!(!coding_ask("hi"));
+    }
+
+    #[test]
+    fn everyday_asks_show_the_tool_they_need() {
+        for (n, (ask, want)) in [
+            ("what are my reminders", "follow_up"),
+            ("keep in mind that I prefer metric units", "remember"),
+            ("what's on my monitor", "look_at_screen"),
+            ("help me with planning my week", "todo_write"),
+            ("save this as notes.txt", "write"),
+            ("append hello to notes.txt", "write"),
+            ("replace foo with bar in notes.txt", "search_replace"),
+            ("add a line to notes.txt", "write"),
+            ("add a line to that file", "write"),
+            ("show my scheduled tasks", "automation_list"),
+            ("open https://example.com", "web_fetch"),
+            ("I'm writing a poem", "write"),
+            ("list my connections", "connection_list"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("disclose-everyday-{n}");
+            let mut req = request(&id, chat_tools(&id, &gate(false)));
+            assert!(disclose(&mut req, ask, Tier::T0, &[], true));
+            let shown = names(&req.tools);
+            assert!(shown.contains(&want), "{ask}: {want} not in {shown:?}");
+
+            registry::bind_session(&id);
+            let mut again = request(&id, crate::tools::schemas_for(&gate(false)));
+            assert!(disclose(&mut again, ask, Tier::T0, &[], false));
+            assert_eq!(names(&again.tools), shown, "{ask}");
+        }
+    }
+
+    #[test]
+    fn plain_talk_and_stripped_web_tools_gain_nothing() {
+        for (n, ask) in [
+            "add two and three",
+            "replace the battery in my car",
+            "hi there",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("disclose-plain-{n}");
+            let mut req = request(&id, chat_tools(&id, &gate(false)));
+            assert!(disclose(&mut req, ask, Tier::T0, &[], true));
+            let shown = names(&req.tools);
+            for edit in ["write", "search_replace", "web_fetch"] {
+                assert!(!shown.contains(&edit), "{ask}: {shown:?}");
+            }
+        }
+        // A local-only turn arrives without its web tools.
+        let id = "disclose-no-web";
+        let mut tools = chat_tools(id, &gate(false));
+        tools.retain(|t| name(t) != "web_search");
+        let mut req = request(id, tools);
+        assert!(disclose(
+            &mut req,
+            "open https://example.com",
+            Tier::T0,
+            &[],
+            true
+        ));
+        assert!(!names(&req.tools).contains(&"web_fetch"));
     }
 }

@@ -262,8 +262,11 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let id = chat(cx)?;
             let _config = ConfigGuard::set(cx.config_dir);
             let steps = nyx_agent::list_steps(id);
-            // Newer steps that saved nothing can't be undone; say so.
-            let kept = steps.iter().rposition(|s| !s.files.is_empty());
+            // Newer steps that saved nothing can't be undone; say so. Steps
+            // that changed nothing are passed over.
+            let kept = nyx_agent::file_checkpoint::newest_changed_step(id)
+                .and_then(|n| steps.iter().position(|s| s.step == n))
+                .or_else(|| steps.iter().rposition(|s| !s.files.is_empty()));
             let newer = &steps[kept.map_or(0, |at| at + 1)..];
             let lost = newer
                 .iter()
@@ -775,6 +778,30 @@ mod tests {
             Ok(Effect::Notice { text }) => text,
             other => panic!("not a notice: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rewind_files_passes_over_a_step_that_changed_nothing() {
+        let h = home("rewind-noop");
+        let id = "shell-rewind-noop";
+        let file = h.ws.join("notes.txt");
+        std::fs::write(&file, "before").expect("seed");
+        nyx_agent::begin_step(id).expect("step");
+        nyx_agent::before_write(&file).expect("copy");
+        std::fs::write(&file, "after").expect("edit");
+        nyx_agent::begin_step(id).expect("step");
+        assert_eq!(nyx_agent::before_shell(&h.ws, "cargo test"), 1);
+        let bound = h.ws.display().to_string();
+        let cx = Ctx {
+            config_dir: &h.config,
+            conversation_id: Some(id),
+            bound: &bound,
+            owned: None,
+            code_session: true,
+        };
+        let done = text(run(Op::RewindFiles { yes: true }, &cx).map(|a| a.effect));
+        assert!(done.starts_with("Restored step 1 "), "{done}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "before");
     }
 
     #[test]

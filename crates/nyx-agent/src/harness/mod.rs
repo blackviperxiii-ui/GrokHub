@@ -88,7 +88,7 @@ mod trail;
 pub mod weekly_review;
 
 pub use access::{always_does_not_imply_full, AccessMode};
-pub(crate) use approval::is_missing_consent;
+pub(crate) use approval::{decide_in_run, is_missing_consent, os_refusal};
 pub use approval::{
     always_keeps_access, apply_access, decide, decide_harness, GateOutcome, Step, APPROVAL_TTL,
 };

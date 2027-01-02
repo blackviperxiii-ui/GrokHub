@@ -12,6 +12,7 @@ fn the_shells_readers_fill_game_power_heat_and_memory() {
         }),
         thermal: Thermal::Serious,
         free_ram_mb: Some(6_000),
+        idle_secs: Some(42),
     };
     let s = signals(Some(true), &slow, Some(32_000), false);
     assert_eq!(s.game, Some(true));
@@ -25,6 +26,7 @@ fn the_shells_readers_fill_game_power_heat_and_memory() {
         })
     );
     assert_eq!(s.fullscreen, None);
+    assert_eq!(s.idle_secs, Some(42));
     let unread = signals(None, &SlowRead::default(), None, true);
     assert_eq!(unread.memory, None);
     assert!(unread.needed);
@@ -116,6 +118,112 @@ fn sampler_applies_same_level_reason_change_between_battery_and_game() {
     assert_eq!(local_gov::level(), Level::Throttle);
     assert_eq!(local_gov::reason(), "a game is running");
     assert!(local_gov::restart_due());
+    local_gov::reset_for_test();
+}
+
+/// Samples `s` until the governor settles, ending on a slow tick.
+fn settle(sampler: &mut Sampler, dir: &Path, s: &Signals, from: &mut u64) -> bool {
+    for _ in 0..g::UP_SAMPLES + g::DOWN_SAMPLES {
+        *from += 2_000;
+        sampler.step_at(dir, s, None, *from);
+    }
+    while !sampler.slow() {
+        *from += 2_000;
+        sampler.step_at(dir, s, None, *from);
+    }
+    *from += 2_000;
+    sampler.step_at(dir, s, None, *from);
+    nyx_core::local_draft::auto_test_due(&sampler.last_quiet, 0, 1)
+}
+
+#[test]
+fn ten_calm_idle_minutes_make_the_speed_test_due() {
+    struct Warm;
+    impl crate::route::local::LocalRuntime for Warm {
+        fn classify(&self, _: &str, _: &[&str]) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Err("unused".into())
+        }
+    }
+    let _gov = local_gov::test_lock();
+    let _slot = local_sidecar::test_lock();
+    local_gov::reset_for_test();
+    local_sidecar::stop_global();
+    // Local AI on keeps the model warm, as it does in the app.
+    let _on = local::ForceOn::with(Some(std::sync::Arc::new(Warm)));
+    assert!(local::warm_wanted());
+    let dir = crate::harness::test_dir("sampler-idle-test");
+    let now = now_ms() / 1_000;
+    local_sidecar::plant_idle_for_test();
+    local_sidecar::set_idle_timestamps_for_test(now - 600);
+    let read = |idle: u64, power: PowerInfo| {
+        let slow = SlowRead {
+            power: Some(power),
+            thermal: Thermal::Nominal,
+            free_ram_mb: Some(20_000),
+            idle_secs: Some(idle),
+        };
+        signals(Some(false), &slow, Some(32_000), false)
+    };
+    let ac = PowerInfo::default();
+    let mut sampler = Sampler::new();
+    let mut at = 1_000_000;
+
+    assert!(!settle(&mut sampler, &dir, &read(5, ac), &mut at));
+    assert!(sampler.last_quiet.calm, "{:?}", sampler.last_quiet);
+    assert_eq!(sampler.last_quiet.user_idle_secs, Some(5));
+    assert_eq!(local_gov::level(), Level::Normal);
+
+    assert!(!settle(&mut sampler, &dir, &read(300, ac), &mut at));
+    assert_eq!(local_gov::level(), Level::RampUp);
+    assert_eq!(local_gov::reason(), "idle on AC power");
+
+    local_sidecar::set_idle_timestamps_for_test(now - 600);
+    assert!(
+        settle(&mut sampler, &dir, &read(600, ac), &mut at),
+        "{:?}",
+        sampler.last_quiet
+    );
+    assert_eq!(sampler.last_quiet.user_idle_secs, Some(600));
+
+    // The model answered a minute ago.
+    local_sidecar::set_idle_timestamps_for_test(now - 60);
+    assert!(!settle(&mut sampler, &dir, &read(600, ac), &mut at));
+    local_sidecar::set_idle_timestamps_for_test(now - 600);
+
+    // Offline the model is the only route, so it stays up.
+    {
+        let _off = crate::route::connectivity::ForceOffline::on();
+        assert!(!settle(&mut sampler, &dir, &read(600, ac), &mut at));
+        assert!(sampler.last_quiet.warm_wanted);
+    }
+
+    assert!(!settle(&mut sampler, &dir, &read(0, ac), &mut at));
+    assert_eq!(local_gov::level(), Level::Normal);
+
+    let battery = PowerInfo {
+        battery: true,
+        on_ac: false,
+        percent: Some(80),
+        power_saver: false,
+    };
+    assert!(!settle(&mut sampler, &dir, &read(600, battery), &mut at));
+    assert!(sampler.last_quiet.on_battery && !sampler.last_quiet.calm);
+
+    let game = Signals {
+        game: Some(true),
+        ..read(600, ac)
+    };
+    assert!(!settle(&mut sampler, &dir, &game, &mut at));
+    assert!(sampler.last_quiet.game && !sampler.last_quiet.calm);
+
+    local_sidecar::stop_global();
+    local_sidecar::set_idle_timestamps_for_test(0);
     local_gov::reset_for_test();
 }
 
