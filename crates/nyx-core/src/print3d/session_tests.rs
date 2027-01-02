@@ -499,6 +499,45 @@ fn an_untouched_session_follows_the_first_printer_the_person_saves() {
 }
 
 #[test]
+fn the_model_a_printer_reports_and_the_persons_choice_outlive_a_restart() {
+    const K2_PRO: &str = "Creality K2 Pro 0.4 nozzle";
+    let dir = Scratch::new().unwrap();
+    let restart = || {
+        sessions().as_mut().unwrap().remove(&dir.0);
+    };
+    let mut fleet = crate::creality::Fleet::default();
+    fleet.put(
+        serde_json::from_value(
+            json!({"name": "Shop printer", "link": {"lan": {"ip": "192.0.2.7"}}}),
+        )
+        .unwrap(),
+    );
+    fleet.save(&dir.0).unwrap();
+    let link = &fleet.printers[0].link;
+    assert_eq!(machine_in_use(&dir.0, &registry()), K2);
+    // Opening the page sends back the printer it was given.
+    let open = |session: &mut Session, registry: &ProfileRegistry| {
+        session.select(registry, session.selection.clone())
+    };
+    with(&dir.0, open).unwrap();
+    restart();
+
+    crate::print3d::profiles::remember_model(&dir.0, link, "F012").unwrap();
+    assert_eq!(machine_in_use(&dir.0, &registry()), K2_PRO);
+    let (_, opened) = with(&dir.0, open).unwrap();
+    assert_eq!(opened.selection.machine, K2_PRO);
+
+    with(&dir.0, |session, registry| {
+        session.select(registry, Session::new(registry, ENDER).selection)
+    })
+    .unwrap();
+    restart();
+    assert_eq!(machine_in_use(&dir.0, &registry()), ENDER);
+    let (_, reopened) = with(&dir.0, |_, _| Ok(())).unwrap();
+    assert_eq!(reopened.selection.machine, ENDER);
+}
+
+#[test]
 fn a_cold_bed_is_a_value_and_not_a_gap() {
     let mut session = Session::new(&registry(), K2);
     let reply = tune(

@@ -35,14 +35,19 @@ pub(crate) fn start(app: AppHandle) {
     });
 }
 
+/// The cards this tick looks at: none while the cabin is open or Halt holds.
+fn board(dir: &Path, now: u64) -> Option<Vec<nyx_core::BoardCard>> {
+    if workboard::cabin_open(dir, now) || crate::night::halted(dir, now) {
+        return None;
+    }
+    read_board(&workboard::path(dir)).ok()
+}
+
 fn tick(app: &AppHandle, not_before: &mut HashMap<String, u64>) {
     let state = app.state::<ShellState>();
     let dir = state.config_dir.clone();
     let now = nyx_core::now_ms();
-    if workboard::cabin_open(&dir, now) {
-        return;
-    }
-    let Ok(cards) = read_board(&workboard::path(&dir)) else {
+    let Some(cards) = board(&dir, now) else {
         return;
     };
     let live = |c: &nyx_core::BoardCard| c.thread_id.as_deref().is_some_and(card_chat::running);
@@ -111,6 +116,8 @@ fn may_start(state: &ShellState, dir: &Path) -> bool {
         foreground,
         bg_live: bg_runs::live_count() + run_resume::live_count(),
         game: nyx_core::work_chat::queue_game_wait(&nyx_desktop::game_guard::peek()),
+        // A check earlier in this tick may have taken a while.
+        halted: crate::night::halted(dir, nyx_core::now_ms()),
         agent_ready: chat_client(dir).is_ok(),
         ..Default::default()
     };
@@ -172,4 +179,38 @@ fn dispatch(app: &AppHandle, state: &ShellState, id: &str, now: u64) -> Result<(
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halt_holds_the_workflow_driver() {
+        let dir = std::env::temp_dir().join(format!("drive-halt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000_000;
+        workboard::add(&dir, "Fix the tray", "").unwrap();
+        let id = super::super::cards(&dir).unwrap()[0].id.clone();
+        let vars = [("test_command".to_string(), "cargo test".to_string())].into();
+        super::super::attach(&dir, &id, "default", &vars, now).unwrap();
+        workboard::change(&dir, |cards| {
+            cards[0].status = nyx_core::BoardStatus::InProgress;
+            Ok(())
+        })
+        .unwrap();
+        let next = |at| board(&dir, at).map(|cards| next_move(&cards[0], HOST_SHELL, false, at));
+        assert_eq!(next(now), Some(Move::Dispatch { step: 0 }));
+
+        std::fs::write(
+            dir.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+            now.to_string(),
+        )
+        .unwrap();
+        assert_eq!(next(now + 5_000), None);
+        crate::night::note_send(&dir, now + 6_000);
+        assert_eq!(next(now + 10_000), Some(Move::Dispatch { step: 0 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

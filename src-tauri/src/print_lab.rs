@@ -147,6 +147,7 @@ pub struct TelemetryView {
     pub name: String,
     pub reachable: bool,
     pub error: Option<String>,
+    /// The catalog model, or what the printer calls itself when unknown.
     pub model: Option<String>,
     pub bucket: Option<String>,
     pub state: Option<String>,
@@ -306,6 +307,12 @@ fn temp_view(temp: Option<nyx_core::creality::Temp>) -> Option<TempView> {
 fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
     let model = snap.fingerprint.model.clone();
     let k2_plus = is_k2_plus(model.as_deref(), name);
+    // The Slicer tab compares this with the catalog's models.
+    let model = model.map(|model| {
+        let catalog = nyx_core::print3d::ProfileRegistry::bundled().ok();
+        let known = catalog.as_ref().and_then(|c| c.model_of(&model));
+        known.map_or(model, str::to_string)
+    });
     let Telemetry {
         state,
         file,
@@ -428,6 +435,8 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
     match nyx_core::creality::snapshot(&target) {
         Ok(snap) => {
             let state = snap.telemetry.state;
+            let model = snap.fingerprint.model.as_deref().unwrap_or_default();
+            let _ = nyx_core::print3d::profiles::remember_model(config_dir, &target.link, model);
             // A fault can sit over a paused print, so it doesn't end one.
             if state.busy() || state.ready() {
                 ledger::saw(config_dir, &found, &target, state.busy());

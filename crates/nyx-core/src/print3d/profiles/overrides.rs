@@ -36,7 +36,8 @@ impl FromIterator<(SettingKey, SettingValue)> for Overrides {
 }
 
 /// The bed temperature of each kind of plate, `0` where it can't be used.
-const PLATES: [&str; 5] = ["hot", "textured", "cool", "eng", "textured_cool"];
+pub(in crate::print3d) const PLATES: [&str; 5] =
+    ["hot", "textured", "cool", "eng", "textured_cool"];
 
 /// Format an encoded value as a JSON value matching `shape`.
 fn typed_value(encoded: &str, shape: ValueShape) -> Value {

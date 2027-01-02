@@ -229,15 +229,19 @@ fn build_job_facts(loaded: &LoadedFile) -> Option<JobFacts> {
                 tools,
                 bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
                 manual_pa: false,
+                printer_model: None,
             })
         }
         // Footer-only / estimate-only files (no T changes, no paint summary):
         // use the comment slot list so CFS multicolor still gets every tool.
-        (None, None) => from_estimate.filter(|t| !t.is_empty()).map(|tools| JobFacts {
-            tools,
-            bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
-            manual_pa: false,
-        }),
+        (None, None) => from_estimate
+            .filter(|t| !t.is_empty())
+            .map(|tools| JobFacts {
+                tools,
+                bytes: loaded.gcode_bytes.as_ref().map(|b| b.len() as u64),
+                manual_pa: false,
+                printer_model: None,
+            }),
     }
 }
 
