@@ -1095,6 +1095,7 @@ impl Run<'_, '_> {
                             .into(),
                         ));
                         if crate::harness::is_typed_delete_tool(&call.name)
+                            && manifest.class == crate::harness::HardClass::Delete.as_str()
                             && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
                         {
                             match crate::harness::execute_file_snapshot_delete(

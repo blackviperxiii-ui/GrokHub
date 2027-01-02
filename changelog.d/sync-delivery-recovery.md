@@ -1,0 +1,1 @@
+- Device sync: catching up after a long time offline keeps shared skills, a transfer that drops midway is sent again on the next try, and turning on a sync category later brings in the items that were missed.

@@ -32,6 +32,9 @@ pub struct JobFacts {
     /// Sliced with a pressure advance the person measured. Calibration
     /// would replace it, so the print skips calibration.
     pub manual_pa: bool,
+    /// The printer model the file was sliced for, as the slicer names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub printer_model: Option<String>,
 }
 
 /// The filament note that marks a measured pressure advance in a sliced file.
@@ -45,6 +48,7 @@ struct Lists {
     grams: Vec<f32>,
     temps: Vec<f32>,
     notes: Vec<String>,
+    printer_model: Option<String>,
 }
 
 impl JobFacts {
@@ -144,6 +148,7 @@ impl JobFacts {
             }],
             bytes: None,
             manual_pa: false,
+            printer_model: None,
         })
     }
 }
@@ -221,6 +226,10 @@ impl Lists {
             "filament used [g]" => self.grams = numbers(),
             "nozzle_temperature" => self.temps = numbers(),
             "filament_notes" => self.notes = words(),
+            "printer_model" => {
+                let model = value.trim_matches('"').trim();
+                self.printer_model = (!model.is_empty()).then(|| model.to_string());
+            }
             // Creality Print 8.0 per-slot indexes: `0:8.11;1:7.81`.
             "filament_used_g_idx" if self.grams.is_empty() => {
                 self.grams = indexed_f32(value);
@@ -285,6 +294,7 @@ impl Lists {
             tools,
             bytes,
             manual_pa,
+            printer_model: self.printer_model,
         })
     }
 }

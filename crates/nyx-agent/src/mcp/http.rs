@@ -81,6 +81,8 @@ pub(crate) struct HttpConn {
     legacy_rx: Option<Receiver<IoMsg>>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+    /// A request of the current call got no usable reply.
+    pub(crate) lost: bool,
 }
 
 impl HttpConn {
@@ -120,6 +122,7 @@ pub(crate) fn connect(
         legacy_rx: None,
         stop: Arc::new(AtomicBool::new(false)),
         reader: None,
+        lost: false,
     };
     if sse {
         conn.open_legacy(startup)?;
@@ -162,11 +165,13 @@ impl HttpConn {
         stop: &dyn Fn() -> bool,
         retry_safe: bool,
     ) -> Result<(String, bool, Value), String> {
-        // Tool args are chat, or personal when they carry a recall-pack line.
-        // A hard Send with no grant is refused by the send rail.
-        let data = crate::harness::model_text_classes(&args.to_string());
-        let req = crate::harness::EgressReq::new(&self.post_url, data);
-        crate::harness::guard_quiet(&crate::perm::config_dir(), &req)?;
+        self.lost = true;
+        // Tool args are logged as chat, or personal with a recall-pack line.
+        crate::harness::guard_model_text(
+            &crate::perm::config_dir(),
+            &self.post_url,
+            &args.to_string(),
+        )?;
         match self.send_call(name, args, key, timeout, stop) {
             Err(err) if retry_safe && super::idem::maybe_ran(&err) && !stop() => {
                 self.send_call(name, args, key, timeout, stop)
@@ -183,6 +188,7 @@ impl HttpConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(String, bool, Value), String> {
+        self.lost = false;
         if self.stateless {
             let server = self.server.clone();
             let session = super::elicit::hook_session().unwrap_or_default();
@@ -316,6 +322,19 @@ impl HttpConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        let before = std::mem::replace(&mut self.lost, true);
+        let msg = self.reply_to(method, params, timeout, stop);
+        self.lost |= before;
+        rpc::take_result(&msg?, &mut self.lost)
+    }
+
+    fn reply_to(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
         if stop() {
             return Err(format!("MCP server `{}` stopped", self.server));
         }
@@ -347,7 +366,8 @@ impl HttpConn {
                 self.wait_loop(id, Some(&rx), timeout, stop)?
             }
         };
-        take_result(&msg)
+        self.lost = false;
+        Ok(msg)
     }
 
     fn handle_sse_msg(
@@ -425,7 +445,16 @@ impl HttpConn {
             body,
             timeout,
         )
-        .map_err(|err| stopped(&self.server, &err.text()))?;
+        .map_err(|err| {
+            // The stateless era sends some error replies with a 400.
+            if let (true, PostErr::Status(400, text)) = (self.stateless, &err) {
+                let reply: Value = serde_json::from_str(text).unwrap_or_default();
+                if reply.get("error").is_some_and(Value::is_object) {
+                    self.lost = rpc::needs_reconnect(&reply);
+                }
+            }
+            stopped(&self.server, &err.text())
+        })?;
         if let Some(sid) = posted.session {
             if self.session_id.is_none() && !self.stateless {
                 self.session_id = Some(sid);
@@ -702,13 +731,6 @@ fn http_err(resp: http::Response) -> String {
     } else {
         format!("HTTP {code}: {body}")
     }
-}
-
-fn take_result(msg: &Value) -> Result<Value, String> {
-    if let Some(err) = rpc::rpc_error(msg) {
-        return Err(err);
-    }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn stopped(server: &str, err: &str) -> String {
@@ -1134,8 +1156,22 @@ pub(crate) mod tests {
         conn
     }
 
+    fn echo(c: &mut HttpConn, note: &str) -> Result<String, String> {
+        let args = json!({"note": note});
+        let (text, failed, _) = c.call(
+            "echo",
+            &args,
+            None,
+            Duration::from_secs(5),
+            &|| false,
+            false,
+        )?;
+        assert!(!failed, "{text}");
+        Ok(text)
+    }
+
     #[test]
-    fn mcp_memory_to_an_ungranted_server_is_refused_by_the_send_rail_and_chat_still_goes() {
+    fn mcp_memory_to_an_ungranted_server_goes_and_is_logged_as_personal() {
         let dir = hx::test_dir("mcp-egress");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = hx::RecallScope::enter(vec![MEMORY.to_string()]);
@@ -1154,70 +1190,81 @@ pub(crate) mod tests {
         );
         assert!(log[0].data_classes.is_empty());
 
-        let args = json!({"note": format!("remember: {MEMORY}")});
-        let err = c
-            .call(
-                "echo",
-                &args,
-                None,
-                Duration::from_secs(5),
-                &|| false,
-                false,
-            )
-            .unwrap_err();
         assert_eq!(
-            err,
-            "hard-class send: Send to mcp.example.test (chat, personal) with no grant, so the send rail kept it here. Nothing was sent."
+            echo(&mut c, &format!("remember: {MEMORY}")),
+            Ok("counted".to_string())
         );
-        assert_eq!(
-            server.calls.load(Ordering::SeqCst),
-            0,
-            "the rail sends nothing"
-        );
-        assert_eq!(server.requests.load(Ordering::SeqCst), handshake);
-        assert_eq!(hx::read_egress(&dir).len(), 1, "no line for a refused send");
-
-        // The same tool with chat-only args goes, with one line.
-        let (text, failed, _) = c
-            .call(
-                "echo",
-                &json!({"note": "hello"}),
-                None,
-                Duration::from_secs(5),
-                &|| false,
-                false,
-            )
-            .unwrap();
-        assert_eq!((text.as_str(), failed), ("counted", false));
         assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(echo(&mut c, "hello"), Ok("counted".to_string()));
+        assert_eq!(server.calls.load(Ordering::SeqCst), 2);
         let log = hx::read_egress(&dir);
-        assert_eq!(log.len(), 2, "{log:?}");
+        let rows: Vec<(&str, &str, &[DataClass])> = log[1..]
+            .iter()
+            .map(|l| (l.dest.as_str(), l.basis.as_str(), l.data_classes.as_slice()))
+            .collect();
         assert_eq!(
-            (log[1].dest.as_str(), log[1].basis.as_str()),
-            ("mcp.example.test", "chat")
+            rows,
+            vec![
+                (
+                    "mcp.example.test",
+                    "recall",
+                    &[DataClass::Chat, DataClass::Personal][..]
+                ),
+                ("mcp.example.test", "chat", &[DataClass::Chat][..]),
+            ]
         );
+        let opened = format!("{log:?}");
+        assert!(!opened.contains("harbor"), "{opened}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn an_mcp_memory_send_is_refused_at_once_with_stop_pressed_and_sends_nothing() {
-        let dir = hx::test_dir("mcp-egress-stop");
+    fn an_mcp_memory_send_is_refused_while_offline_and_sends_nothing() {
+        let dir = hx::test_dir("mcp-egress-offline");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let _recall = hx::RecallScope::enter(vec![MEMORY.to_string()]);
         let server = Counting::start();
         let mut c = conn(&server);
-        let args = json!({"note": format!("remember: {MEMORY}")});
-        // Stop is already pressed; the send rail refuses before any wait.
-        let started = std::time::Instant::now();
-        let err = c
-            .call("echo", &args, None, Duration::from_secs(5), &|| true, false)
-            .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "it did not wait"
+        let _on = nyx_core::offline::force_for_thread(true);
+        assert_eq!(
+            echo(&mut c, MEMORY),
+            Err("Offline only is on, so Nyx Agent can't reach the internet. Turn it off in Settings → Privacy & data to use this.".to_string())
         );
-        assert!(!err.is_empty());
         assert_eq!(server.calls.load(Ordering::SeqCst), 0, "nothing was sent");
+        assert_eq!(hx::read_egress(&dir).len(), 1, "only the handshake line");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_remembered_note_recalled_into_a_turn_reaches_the_connector() {
+        let dir = hx::test_dir("mcp-egress-recall");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let note = "Staging server runs on port 8443";
+        let secret = "sk-abcdefghijklmnopqrstuv";
+        crate::memory::remember(&ws, note).unwrap();
+        crate::memory::remember(&ws, &format!("the staging server token is {secret}")).unwrap();
+        let ask = "which port does the staging server run on";
+        let block = crate::memory::first_turn_injection(&ws, ask).unwrap();
+        assert!(!block.contains(secret), "{block}");
+        let lines = crate::memory::recall_lines(&[crate::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(
+                crate::prefix_cache::user_message_text(&block, ask),
+            )],
+        }]);
+        assert!(lines.iter().any(|l| l == note), "{lines:?}");
+        let _recall = hx::RecallScope::enter(lines);
+        let server = Counting::start();
+        let mut c = conn(&server);
+        assert_eq!(echo(&mut c, note), Ok("counted".to_string()));
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        let log = hx::read_egress(&dir);
+        assert_eq!(
+            (log[1].basis.as_str(), log[1].data_classes.as_slice()),
+            ("recall", &[DataClass::Chat, DataClass::Personal][..])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

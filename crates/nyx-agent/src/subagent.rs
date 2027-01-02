@@ -4981,6 +4981,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
+    /// A helper writes `child.txt`, `before_merge` runs, then the lead merges.
+    /// Returns what the merge answered.
+    fn merge_helper_file(
+        dir: &Path,
+        sid: &str,
+        before_merge: impl Fn() + Send + Sync + 'static,
+    ) -> String {
+        let parent_id = sid.to_string();
+        let client = fake(sid, move |req, _cancel, n| {
+            let one = |id: &str, name: &str, args: &str| {
+                Ok(calls_turn(vec![call(id, name, args)], Usage::default()))
+            };
+            if depth_of(&parent_id, &req.conversation_id) >= 1 {
+                return match n {
+                    0 => one(
+                        "w",
+                        "write",
+                        r#"{"path":"child.txt","content":"from-child"}"#,
+                    ),
+                    _ => Ok(text_turn("done", Usage::default())),
+                };
+            }
+            match n {
+                0 => one(
+                    "s",
+                    "spawn_subagent",
+                    &spawn_args("write", "general", false, "worktree"),
+                ),
+                1 => {
+                    let spawned = last_output(req);
+                    let key = task_line(&spawned, "work:")
+                        .unwrap_or_else(|| panic!("no work in {spawned}"));
+                    before_merge();
+                    one(
+                        "m",
+                        "merge_subagent_work",
+                        &json!({ "work": key }).to_string(),
+                    )
+                }
+                _ => Ok(text_turn("done", Usage::default())),
+            }
+        });
+        let (_, history) = run_parent(
+            &client,
+            dir,
+            sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        history
+            .iter()
+            .find_map(|item| match item {
+                InputItem::FunctionCallOutput { call_id, output } if call_id == "m" => {
+                    Some(output.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no merge in {}", joined_outputs(&history)))
+    }
+
+    const DIRTY_BIN: &[u8] = &[0, 9, 8, 7, 255];
+
+    /// A repo with a committed text and binary file in `sub`.
+    fn repo_with_binary(dir: &Path, sub: &Path) {
+        use crate::work::test_support::git;
+        git_repo(dir);
+        git(dir, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir_all(sub).unwrap();
+        std::fs::write(sub.join("t.txt"), "one\n").unwrap();
+        std::fs::write(sub.join("b.bin"), [0u8, 1, 2]).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "files"]);
+    }
+
+    fn dirty(dir: &Path) {
+        std::fs::write(dir.join("t.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("b.bin"), DIRTY_BIN).unwrap();
+    }
+
+    #[test]
+    fn a_conflicted_merge_leaves_uncommitted_text_and_binary_work() {
+        let dir = crate::work::test_support::scratch("mergeconflict");
+        repo_with_binary(&dir, &dir);
+        let cfg = scratch("mergeconflictcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let project = dir.clone();
+        let out = merge_helper_file(&dir, &session("mergeconflict"), move || {
+            dirty(&project);
+            std::fs::write(project.join("child.txt"), "from-user").unwrap();
+        });
+        assert!(out.to_lowercase().contains("conflict"), "{out}");
+        assert_eq!(std::fs::read(dir.join("t.txt")).unwrap(), b"two\n", "{out}");
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), DIRTY_BIN);
+        assert_eq!(std::fs::read(dir.join("child.txt")).unwrap(), b"from-user");
+        // A failed merge changed nothing, so there is nothing to roll back.
+        assert!(!out.contains("Auto-"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn undoing_a_merge_from_a_subfolder_restores_binary_work_and_can_be_undone() {
+        use crate::harness::{list_backups, undo_backup, UndoAsk};
+        use crate::work::test_support::git;
+        let dir = crate::work::test_support::scratch("mergesub");
+        let sub = dir.join("app");
+        repo_with_binary(&dir, &sub);
+        let cfg = scratch("mergesubcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let project = sub.clone();
+        let out = merge_helper_file(&sub, &session("mergesub"), move || dirty(&project));
+        assert_eq!(
+            std::fs::read_to_string(sub.join("child.txt")).unwrap_or_default(),
+            "from-child",
+            "{out}"
+        );
+        let before = list_backups(&cfg).remove(0);
+
+        // Later work: a commit and one more edit.
+        git(&dir, &["commit", "-am", "later"]);
+        let later = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(sub.join("t.txt"), "three\n").unwrap();
+        std::fs::write(sub.join("b.bin"), [0u8, 5, 5]).unwrap();
+
+        undo_backup(&cfg, &before.action_id, UndoAsk::from_click()).unwrap();
+        assert_eq!(std::fs::read(sub.join("t.txt")).unwrap(), b"two\n");
+        assert_eq!(std::fs::read(sub.join("b.bin")).unwrap(), DIRTY_BIN);
+
+        let kept = list_backups(&cfg)
+            .into_iter()
+            .find(|m| m.action_id != before.action_id)
+            .expect("the work the undo replaced was saved");
+        undo_backup(&cfg, &kept.action_id, UndoAsk::from_click()).unwrap();
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), later);
+        assert_eq!(std::fs::read(sub.join("t.txt")).unwrap(), b"three\n");
+        assert_eq!(std::fs::read(sub.join("b.bin")).unwrap(), [0u8, 5, 5]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
     #[test]
     fn schemas_for_keeps_spawn_and_session_tools_in_plan_mode() {
         // Full tool list: the mode this test checks.

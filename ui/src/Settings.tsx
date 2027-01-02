@@ -38,6 +38,7 @@ import { Background } from "./Background";
 import { Behavior } from "./Behavior";
 import { BotDesktop } from "./BotDesktop";
 import { BrowserAttach } from "./BrowserAttach";
+import { isDesktopApp } from "./features/views/viewRegistry";
 import { CodeSettings } from "./CodeSettings";
 import { Defaults } from "./Defaults";
 import { GrokSignIn } from "./GrokSignIn";
@@ -770,9 +771,11 @@ export function Settings({
     const notifyGroup = notifications();
     const devGroup = developerGroup();
     if (!caps.desktopControl) {
-      if (!onThisComputer && !notifyGroup && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
+      const browser = isDesktopApp(caps) && <BrowserAttach />;
+      if (!browser && !onThisComputer && !notifyGroup && !devGroup) return <p className="note">{GENERAL_EMPTY}</p>;
       return (
         <div className="settings-cards">
+          {browser}
           {onThisComputer}
           {notifyGroup}
           {devGroup}

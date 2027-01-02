@@ -420,7 +420,7 @@ impl Default for ShellSettings {
             always_collapse_thoughts: false,
             show_thinking: true,
             show_thinking_migrated: true,
-            desktop_control: crate::capabilities::current().desktop_control,
+            desktop_control: crate::capabilities::current().desktop_app,
             desktop_control_migrated: true,
             bot_desktop: false,
             personality: String::new(),
@@ -534,7 +534,7 @@ pub fn load(config_dir: &Path) -> ShellSettings {
     // Desktop control became on by default: an older file has no record of a
     // choice, so it moves to the new default once. Nothing else is touched.
     if readable && !settings.desktop_control_migrated {
-        settings.desktop_control = crate::capabilities::current().desktop_control;
+        settings.desktop_control = crate::capabilities::current().desktop_app;
         settings.desktop_control_migrated = true;
         let _ = save(config_dir, &settings);
     }

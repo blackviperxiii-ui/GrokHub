@@ -1,0 +1,4 @@
+- Bot Desktop: when the private screen stops, it starts again, and if it can't, desktop steps fail with the reason and never reach your own screen.
+- Web access: remembered phones can be seen and signed out on the Devices page before web access is turned on, and the unused code-task endpoint is removed.
+- `nyx-hub code-task` is withdrawn until it has a real executor; it now exits with an error and leaves the repo alone.
+- macOS: the desktop control switch shows only when the Cua driver is turned on. Halt and the browser setting stay.

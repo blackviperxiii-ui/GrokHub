@@ -403,31 +403,21 @@ pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static,
     }
 }
 
-/// Install the pinned OrcaSlicer for the plate tools.
+/// Install OrcaSlicer for the plate tools the way Settings does, which covers
+/// macOS too.
 fn install_slicer(dir: &Path) -> Result<(), String> {
-    require_print_lab()?;
-    let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if orca(dir).is_some() {
-        return Ok(());
-    }
-    nyx_core::offline::refuse()?;
-    let key = nyx_core::runtime_download::platform_key()
-        .ok_or("OrcaSlicer has no build for this computer.")?;
-    use nyx_core::runtime_download::Outcome;
-    slicer::download(
-        dir,
-        key,
-        &crate::local_engine::HttpEngineFetch,
-        &nyx_core::model_download::Control::default(),
-        &mut |_| {},
-    )
-    .map(|_| ())
-    .map_err(|e| match e {
-        Outcome::Failed(message) => message,
-        Outcome::BadChecksum => "The OrcaSlicer download failed its checksum check.".into(),
-        Outcome::Cancelled | Outcome::Paused { .. } => "The OrcaSlicer download stopped.".into(),
-        Outcome::Done { .. } => "Couldn't install OrcaSlicer.".into(),
+    install_slicer_with(dir, |dir, id| {
+        crate::slicer_engines::ensure_installed(dir, id, &|| false, &mut |_| {})
     })
+}
+
+/// `install` takes [`SLICER_LOCK`] itself.
+fn install_slicer_with(
+    dir: &Path,
+    install: impl FnOnce(&Path, EngineId) -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    require_print_lab()?;
+    install(dir, EngineId::OrcaSlicer).map(|_| ())
 }
 
 #[cfg(test)]
@@ -552,6 +542,35 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn the_plate_tools_install_orcaslicer_through_the_engine_manager() {
+        let config = Scratch::new().unwrap();
+        let program = config.0.join("orca-slicer");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut asked = Vec::new();
+        let installed = install_slicer_with(&config.0, |dir, id| {
+            asked.push(id);
+            // The engine manager takes this lock itself.
+            let tries = std::cell::Cell::new(0);
+            let gave_up = || {
+                tries.set(tries.get() + 1);
+                tries.get() > 400
+            };
+            assert!(lock_slicer(&gave_up).is_some(), "the lock is still held");
+            let host = Host::current().unwrap();
+            engines::set_custom_path(dir, &host, id, program.to_str().unwrap())?;
+            Ok(program.clone())
+        });
+        assert_eq!(installed, Ok(()));
+        assert_eq!(asked, [EngineId::OrcaSlicer]);
+        assert_eq!(orca(&config.0), Some(program));
     }
 
     /// An OrcaSlicer the person picked in Settings runs the plate tools, with

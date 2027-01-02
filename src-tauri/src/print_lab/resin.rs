@@ -12,9 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use nyx_core::creality::HalotFile;
+use nyx_core::print3d::mesh_worker::HttpFetch;
 use nyx_core::print3d::uvtools::{
-    find_uvtools, inspect_resin_file, run_convert, run_extract_layers, IssueCheckOptions,
-    ResinInspection, ResinIssueItem, ResinIssueReport, ResinProperties, UVTOOLS_ENV,
+    ensure_uvtools, find_uvtools, inspect_resin_file, run_convert, run_extract_layers,
+    IssueCheckOptions, ResinInspection, ResinIssueItem, ResinIssueReport, ResinProperties,
     UVTOOLS_VERSION,
 };
 use serde::Serialize;
@@ -248,12 +249,15 @@ fn materialize_file(
     Ok((scratch_dir, input_path, hash))
 }
 
+/// UVtools for an action the person asked for, downloaded on first use.
 fn require_uvtools(config_dir: &Path) -> Result<nyx_core::print3d::uvtools::UvtoolsBinary, String> {
-    find_uvtools(config_dir).ok_or_else(|| {
-        format!(
-            "UVtoolsCmd isn't installed. Install UVtools {UVTOOLS_VERSION} or set {UVTOOLS_ENV} to inspect resin files."
-        )
-    })
+    let fetch = HttpFetch(|hop: &str| {
+        if cfg!(test) {
+            return Err("tests download nothing".into());
+        }
+        nyx_agent::harness::guard_quiet(config_dir, &nyx_agent::harness::EgressReq::new(hop, &[]))
+    });
+    ensure_uvtools(config_dir, &fetch)
 }
 
 fn resolve_halot_file(
@@ -321,8 +325,8 @@ pub fn uvtools_status(config_dir: &Path) -> UvtoolsStatusView {
 
 /// Run `UVtoolsCmd` `print-properties` and `print-issues` on a selected resin file.
 pub fn inspect_file(config_dir: &Path, file_id: &str) -> Result<ResinInspectionView, String> {
-    let bin = require_uvtools(config_dir)?;
     let file = resolve_halot_file(config_dir, file_id)?;
+    let bin = require_uvtools(config_dir)?;
     let (_, input_path, hash) = materialize_file(config_dir, file_id, &file)?;
     let inspection = inspect_resin_file(
         &bin,
@@ -365,8 +369,8 @@ pub fn inspect_file(config_dir: &Path, file_id: &str) -> Result<ResinInspectionV
 
 /// Extract layer PNG images using `UVtoolsCmd extract --content Layers`.
 pub fn extract_layers(config_dir: &Path, file_id: &str) -> Result<ResinLayersView, String> {
-    let bin = require_uvtools(config_dir)?;
     let file = resolve_halot_file(config_dir, file_id)?;
+    let bin = require_uvtools(config_dir)?;
     let (scratch_dir, input_path, hash) = materialize_file(config_dir, file_id, &file)?;
 
     // Reuse cached extracted layer list if unchanged and files still exist.
@@ -502,8 +506,8 @@ pub fn convert_file(
     if !SUPPORTED_RESIN_FORMATS.contains(&target.as_str()) {
         return Err("Choose cxdlp, cxdlpv4 or ctb as the target format.".into());
     }
-    let bin = require_uvtools(config_dir)?;
     let file = resolve_halot_file(config_dir, file_id)?;
+    let bin = require_uvtools(config_dir)?;
     let (scratch_dir, input_path, _) = materialize_file(config_dir, file_id, &file)?;
     let stem = Path::new(&safe_file_name(&file.name))
         .file_stem()
@@ -652,12 +656,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    fn install_fake_uvtools(config_dir: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = config_dir.join("bin").join("uvtools");
-        fs::create_dir_all(&dir).unwrap();
-        let script = r#"#!/bin/sh
+    const FAKE_UVTOOLS: &str = r#"#!/bin/sh
 cmd="$1"
 if [ "$cmd" = "--cmd" ]; then
   shift
@@ -685,8 +684,14 @@ case "$cmd" in
     ;;
 esac
 "#;
+
+    #[cfg(unix)]
+    fn install_fake_uvtools(config_dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = config_dir.join("bin").join("uvtools");
+        fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("UVtoolsCmd");
-        fs::write(&bin, script).unwrap();
+        fs::write(&bin, FAKE_UVTOOLS).unwrap();
         let mut perms = fs::metadata(&bin).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&bin, perms).unwrap();
@@ -764,5 +769,29 @@ esac
         assert_eq!(filled.layers, Some(2));
         assert_eq!(filled.issues.islands, Some(3));
         assert_eq!(filled.issues.suction_cups, Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_inspection_installs_uvtools_once() {
+        let dir = TestDir::new("first-use");
+        let url = "https://github.com/acme/uvtools";
+        let served = nyx_core::tool_engine::fake::Serve::program(url, FAKE_UVTOOLS.as_bytes());
+        assert!(!uvtools_status(dir.path()).available);
+        assert_eq!(
+            inspect_file(dir.path(), "gone").unwrap_err(),
+            "Choose the resin file again."
+        );
+        assert!(served.urls().is_empty());
+
+        let selected =
+            crate::halot::register_file(dir.path(), "benchy.ctb".into(), b"resin-bytes".to_vec())
+                .unwrap();
+        for _ in 0..2 {
+            let inspected = inspect_file(dir.path(), &selected.id).unwrap();
+            assert_eq!(inspected.properties.layer_count, Some(2));
+        }
+        assert_eq!(served.urls(), vec![url]);
+        assert!(uvtools_status(dir.path()).managed);
     }
 }

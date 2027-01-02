@@ -101,7 +101,7 @@ pub struct Prepared {
     pub gate: RunGate,
     /// The attempt this resume started, so a late end leaves a newer one alone.
     attempt: u32,
-    _running: Option<Running>,
+    _running: Running,
     /// Held from the claim on, so the card can't resume twice and a second
     /// resume sees the room this one takes.
     live: Live,
@@ -148,10 +148,7 @@ pub fn prepare(
     };
     let mut live = Live::claim(id, &card.title, others)?;
     live.config = Some(config_dir.to_path_buf());
-    let running = match &automation {
-        Some(job) => Some(Running::claim(&job.id)?),
-        None => None,
-    };
+    let running = Running::claim_in(config_dir, &res::run_lock_id(&card))?;
     let taken = wr::edit_board_file(&wr::board_path(config_dir), now, |cards| {
         let c = cards
             .iter_mut()
@@ -290,6 +287,8 @@ pub fn run(
         let desk = resume_desktop();
         let _ = DesktopOps::call(desk.as_ref(), "screenshot", &serde_json::json!({}));
     }
+    let watch =
+        crate::automations::HaltWatch::start(config_dir).cancel_on_halt(job.live.stop.clone());
     let done = unattended::run(unattended::Job {
         client,
         model: model.to_string(),
@@ -302,6 +301,7 @@ pub fn run(
         cancel: job.live.stop.clone(),
         resume: job.resume,
     });
+    drop(watch);
     let result = RunResult {
         text: done.text,
         error: done.error,
@@ -337,12 +337,12 @@ fn resume_desktop() -> Box<dyn DesktopOps> {
 /// How a resumed run ended: `/bg stop` or Halt stops it, so its card waits in
 /// Blocked rather than resuming on its own.
 fn end_of(done: &RunResult) -> RunEnd {
-    match done.stop.as_str() {
-        "cancelled" | "halted" => RunEnd::Stopped,
-        _ => match done.failure_reason() {
-            Some(reason) => RunEnd::Failed(reason.to_string()),
-            None => RunEnd::Done,
-        },
+    if done.stopped() {
+        return RunEnd::Stopped;
+    }
+    match done.failure_reason() {
+        Some(reason) => RunEnd::Failed(reason.to_string()),
+        None => RunEnd::Done,
     }
 }
 
@@ -383,11 +383,17 @@ fn settle(config_dir: &Path, id: &str, attempt: u32, end: &RunEnd, text: &str) {
 }
 
 /// The agent's own interrupted cards the tick looks at, with what to do.
+/// None while Halt holds, and none whose job another process runs now: their
+/// try stays unspent.
 pub fn auto_picks(config_dir: &Path, now: u64) -> Vec<(BoardCard, AutoResume)> {
+    if crate::automations::halt_holds(config_dir, now) {
+        return Vec::new();
+    }
     wr::read_board_file(&wr::board_path(config_dir))
         .unwrap_or_default()
         .into_iter()
         .filter_map(|c| res::auto_resume_decision(&c, now).map(|d| (c, d)))
+        .filter(|(c, _)| !nyx_core::scheduler_lease::run_held(config_dir, &res::run_lock_id(c)))
         .collect()
 }
 

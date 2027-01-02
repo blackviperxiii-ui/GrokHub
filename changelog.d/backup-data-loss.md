@@ -1,0 +1,5 @@
+- Backups and Undo keep your work safe: a conflicted helper merge no longer resets uncommitted changes, Undo restores binary files and saves what it replaces, and merges work from a repo subfolder.
+- A delete after the agent attaches a project folder can be undone, and switching or detaching the project takes effect on the next message.
+- Ordinary steps in a project chat no longer unstage changes or add git stashes. Nonstop checkpoints leave the branch and index untouched.
+- Undo restores files deleted through `../` or a linked folder, replaces read-only files, brings back links inside folders, and continues past a file it can't restore.
+- Text typed on the desktop deletes files only when it is one plain `rm`, `Remove-Item` or `del` command.

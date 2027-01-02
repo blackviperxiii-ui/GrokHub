@@ -1,6 +1,7 @@
 import { matchSorter, rankings } from "match-sorter";
 import type { Capabilities } from "../../api";
 import { PRODUCT_NAME } from "../../brand";
+import { isDesktopApp } from "../views/viewRegistry";
 import { SECTION_LABELS, sections, type Section, type SectionsOptions } from "../../sections";
 
 export interface SettingsSearchEntry {
@@ -54,7 +55,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     help: `${PRODUCT_NAME}'s browser tool can work in your own browser on allowed sites with Chrome or Edge remote debugging.`,
     keywords: ["browser", "chrome", "edge", "remote debugging", "9222"],
     targetText: "Your browser",
-    requires: (c) => c.desktopControl,
+    requires: isDesktopApp,
   },
   {
     id: "general-autostart",

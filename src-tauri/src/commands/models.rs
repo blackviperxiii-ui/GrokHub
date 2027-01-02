@@ -403,10 +403,18 @@ pub(crate) async fn rescan_local_ai(
 pub(crate) async fn save_local_ai(
     state: State<'_, ShellState>,
     config: local_ai::LocalAiConfig,
+    reload: Option<bool>,
 ) -> Result<local_ai::LocalAiView, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
-    off_main(move || local_ai::save_view(&dir, config)).await?
+    off_main(move || {
+        if reload == Some(true) {
+            local_ai::save_and_reload(&dir, config)
+        } else {
+            local_ai::save_view(&dir, config)
+        }
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -618,10 +626,11 @@ pub(crate) async fn compare_local_engines(state: State<'_, ShellState>) -> Resul
 pub(crate) async fn start_local_engine_download(
     app: AppHandle,
     state: State<'_, ShellState>,
+    standard: Option<bool>,
 ) -> Result<local_engine::EngineInfo, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
-    off_main(move || local_engine::start_engine(app, dir)).await?
+    off_main(move || local_engine::start_engine(app, dir, standard == Some(true))).await?
 }
 
 #[tauri::command]

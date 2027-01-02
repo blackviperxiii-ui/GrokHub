@@ -175,11 +175,7 @@ impl ModClient {
                 LIST_TTL_SECS,
                 source,
                 now_ms,
-                || {
-                    thunderstore::parse_list(&ok_body(
-                        self.net.send(&thunderstore::list_request(game)?)?,
-                    )?)
-                },
+                || thunderstore::fetch_list(self.net.as_ref(), game),
             )?;
             return Ok(Got {
                 value: thunderstore::search_list(&list.value, q),
@@ -332,10 +328,7 @@ mod tests {
 
     #[test]
     fn thunderstore_keeps_one_list_and_searches_it() {
-        let fake = Fake::new().on(
-            "/c/lethal-company/api/v1/package/",
-            fixture("thunderstore_list.json"),
-        );
+        let fake = thunderstore::tests::chunked_list(0);
         let sent = fake.log();
         let c = ModClient::new(Box::new(fake), &temp_config("ts"), Keys::default());
         let a = c
@@ -357,7 +350,7 @@ mod tests {
             .unwrap();
         assert_eq!(b.value.mods[0].id, "x753-More_Suits");
         assert!(!b.fresh);
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(sent.lock().unwrap().len(), 3, "the index and two chunks");
         assert!(c
             .cached_search(
                 "lethalcompany",
