@@ -496,12 +496,11 @@ impl Turn<'_> {
 
 /// The per-turn line for `turn`, plus a fix line when the last reply slipped.
 ///
-/// A project chat turn ([`Turn::code`]) whose mood is `frustrated` or `urgent` gets
-/// no talk line: the person is pushing a stalled agent, not asking to be
-/// soothed, so the work voice holds. It returns `None` unless a fix line is due.
+/// A project chat turn ([`Turn::code`]) gets no talk line, whatever its mood,
+/// care or length: "fix the bug" is no sign of stress and a short question
+/// about code can need a long answer. It returns `None` unless a fix line is due.
 pub fn cue(turn: &Turn, last: &[Tell]) -> Option<String> {
-    let work_voice_holds = turn.code && matches!(turn.mood, "frustrated" | "urgent");
-    let shape = if work_voice_holds {
+    let shape = if turn.code {
         None
     } else if matches!(turn.mood, "low" | "frustrated" | "urgent") || turn.care == "critical" {
         Some(STEADY)
@@ -727,8 +726,17 @@ mod tests {
         assert_eq!(chat, STEADY);
         assert!(chat.contains("stressed"), "{chat}");
         assert_eq!(cue(&turn(false, "urgent"), &[]).as_deref(), Some(STEADY));
-        // `low` is unchanged in a Code session.
-        assert_eq!(cue(&turn(true, "low"), &[]).as_deref(), Some(STEADY));
+        // No other mood, care or length gets a talk line in a Code session.
+        assert_eq!(cue(&turn(true, "low"), &[]), None);
+        assert_eq!(cue(&turn(true, "calm"), &[]), None);
+        let mut short = turn(true, "calm");
+        short.intent = "question";
+        short.care = "casual";
+        assert_eq!(cue(&short, &[]), None);
+        short.care = "critical";
+        assert_eq!(cue(&short, &[]), None);
+        short.code = false;
+        assert_eq!(cue(&short, &[]).as_deref(), Some(STEADY));
         // A slipped reply is still named.
         assert_eq!(
             cue(&turn(true, "frustrated"), &[Tell::StockOpener]).as_deref(),

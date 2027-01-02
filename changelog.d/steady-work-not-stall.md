@@ -1,0 +1,1 @@
+- Coding: long stretches of steady work under one open todo are no longer stopped as a stall, project chats keep all their tools and skip chat mood and length cues, and the code playbook says to fix forward before undoing. Asking `code_explore` again after an early answer reads the newer index.

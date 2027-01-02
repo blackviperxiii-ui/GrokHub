@@ -223,14 +223,13 @@ fn resume_note(conversation_id: &str, ask: &str) -> String {
 /// [`turn_block`]. Returns the note (empty for a background run). Every
 /// foreground chat gets the conversation core's cue, registered or not, so
 /// the core holds in both shells; a registered chat's voice lines come first.
-/// A project chat keeps its work voice when the person is frustrated or
-/// urgent: no steady cue. A go-on turn also
+/// A project chat keeps its work voice: no mood or length cue. A go-on turn also
 /// carries the earlier ask and the open to-do rows.
 pub fn step(conversation_id: &str, view: TurnView) -> String {
     let block = if view.background || conversation_id.is_empty() {
         String::new()
     } else {
-        let code = crate::code_guard::is_set(conversation_id);
+        let code = crate::compact::is_coding_session(conversation_id);
         let talk = conversation::Turn {
             text: view.text,
             intent: view.intent,
@@ -238,7 +237,8 @@ pub fn step(conversation_id: &str, view: TurnView) -> String {
             mood: view.mood,
             code,
         };
-        let (last, after_empty) = take_tells(conversation_id, talk.casual());
+        // A list is a fine answer to a short question about code.
+        let (last, after_empty) = take_tells(conversation_id, !code && talk.casual());
         let mut cue = conversation::cue(&talk, &last).unwrap_or_default();
         if after_empty {
             if !cue.is_empty() {
@@ -248,7 +248,7 @@ pub fn step(conversation_id: &str, view: TurnView) -> String {
         }
         let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         let voice = match all.iter_mut().find(|(id, _)| id == conversation_id) {
-            Some((_, s)) => s.step(view),
+            Some((_, s)) => s.step(view, code),
             None => String::new(),
         };
         let resume = view
@@ -283,7 +283,7 @@ pub fn turn_block(conversation_id: &str) -> Option<String> {
 }
 
 impl Session {
-    fn step(&mut self, view: TurnView) -> String {
+    fn step(&mut self, view: TurnView, code: bool) -> String {
         let hour = view
             .hour
             .unwrap_or_else(|| self.cfg.local_hour(nyx_core::now_ms()));
@@ -310,7 +310,8 @@ impl Session {
             // turn's note has the heat now. Heat alone never tags a chat 18+.
             lines.push(h.line().to_string());
         }
-        if low_mood {
+        // In a project chat "burned" or "tired" is often about the code.
+        if low_mood && !code {
             lines.push(voice_flow::LOW_MOOD_TONE.to_string());
         }
         lines.push(voice_flow::depth_note(voice));
