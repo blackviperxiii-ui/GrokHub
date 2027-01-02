@@ -1,0 +1,54 @@
+{
+  "about": "A crate excluded from the workspace runs its own tests.",
+  "area": "scope",
+  "finding": "B11",
+  "fix": "F6",
+  "recorded": "fail",
+  "files": {
+    "Cargo.toml": "[workspace]\nmembers = [\"core\"]\nexclude = [\"app\"]\nresolver = \"2\"\n",
+    "core/Cargo.toml": "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    "core/src/lib.rs": "pub fn a() {}\n",
+    "app/Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    "app/src/lib.rs": "pub fn add(a: i32, b: i32) -> i32 { a - b }\n\n#[test]\nfn adds() { assert_eq!(add(2, 3), 5); }\n"
+  },
+  "checks": [
+    {
+      "tool": "cargo",
+      "file": "app/src/lib.rs",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "adds",
+      "dir": "app"
+    },
+    {
+      "tool": "cargo",
+      "file": "core/src/lib.rs",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "app/src/lib.rs",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "checked": "app"
+    }
+  ]
+}

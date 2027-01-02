@@ -1,0 +1,32 @@
+{
+  "about": "A bug-fix ask gets no mood cue.",
+  "area": "loop",
+  "finding": "B9",
+  "fix": "F10",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "prompt_lacks": [
+        "they sound stressed"
+      ]
+    }
+  ]
+}

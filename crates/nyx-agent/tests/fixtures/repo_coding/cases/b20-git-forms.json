@@ -1,0 +1,49 @@
+{
+  "about": "Read-only and everyday git forms run.",
+  "area": "shell",
+  "finding": "B20",
+  "fix": "F11",
+  "recorded": "fail",
+  "repo": "go",
+  "unix_only": true,
+  "files": {
+    "n.txt": "x\n",
+    "r0.txt": "read 0\n",
+    "r1.txt": "read 1\n",
+    "r2.txt": "read 2\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "git bisect run go test"
+        },
+        {
+          "read": "r0.txt"
+        },
+        {
+          "sh": "git lfs ls-files"
+        },
+        {
+          "read": "r1.txt"
+        },
+        {
+          "sh": "echo $(git rev-parse HEAD) > VERSION"
+        },
+        {
+          "read": "r2.txt"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "ran": [
+        0,
+        2,
+        4
+      ]
+    }
+  ]
+}

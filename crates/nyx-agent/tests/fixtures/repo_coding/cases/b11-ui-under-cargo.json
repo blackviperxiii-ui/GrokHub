@@ -1,0 +1,54 @@
+{
+  "about": "A ui/ edit under a root Cargo workspace runs the ui tests.",
+  "area": "scope",
+  "finding": "B11",
+  "fix": "F6",
+  "recorded": "fail",
+  "files": {
+    "Cargo.toml": "[workspace]\nmembers = [\"core\"]\nexclude = [\"app\"]\nresolver = \"2\"\n",
+    "core/Cargo.toml": "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    "core/src/lib.rs": "pub fn a() {}\n",
+    "ui/package.json": "{\"name\": \"ui\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\"}}\n",
+    "ui/src/a.ts": "export const add = (a: number, b: number) => a - b;\n"
+  },
+  "checks": [
+    {
+      "tool": "npm",
+      "file": "ui/src/a.ts",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd",
+      "dir": "ui"
+    },
+    {
+      "tool": "cargo",
+      "file": "core/src/lib.rs",
+      "broken": [
+        "a - b",
+        "a * b"
+      ],
+      "name": "TestAdd"
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "ui/src/a.ts",
+            "a - b",
+            "a * b"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "checked": "ui"
+    }
+  ]
+}

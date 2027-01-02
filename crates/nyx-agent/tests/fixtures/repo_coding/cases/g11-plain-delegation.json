@@ -1,0 +1,51 @@
+{
+  "about": "A plain prompt starts a general helper.",
+  "area": "helpers",
+  "finding": "G11",
+  "fix": "C11",
+  "recorded": "fail",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "edit": [
+          "a.go",
+          "a - b",
+          "a + b"
+        ]
+      },
+      {
+        "sh": "go test ./..."
+      }
+    ],
+    "reply": "Add sums now."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "general",
+            "prompt": "Fix Add in a.go so it adds",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}

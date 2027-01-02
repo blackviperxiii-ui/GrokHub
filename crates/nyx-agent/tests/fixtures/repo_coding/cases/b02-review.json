@@ -1,0 +1,32 @@
+{
+  "about": "A code review gets no web-research rubric.",
+  "area": "asks",
+  "finding": "B2",
+  "fix": "F2",
+  "recorded": "fail",
+  "repo": "go-ok",
+  "turns": [
+    {
+      "ask": "Review my changes on this branch for bugs",
+      "steps": [
+        {
+          "sh": "git diff main"
+        },
+        {
+          "read": "a.go"
+        }
+      ],
+      "reply": "No bugs found in the diff."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "prompt_lacks": [
+        "Gather sources until enough agree"
+      ]
+    }
+  ]
+}

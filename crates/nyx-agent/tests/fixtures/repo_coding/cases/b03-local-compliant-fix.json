@@ -1,0 +1,69 @@
+{
+  "about": "On the local path a fix with its todos closed needs no tool the path withholds.",
+  "area": "finish",
+  "finding": "B3",
+  "fix": "F1",
+  "recorded": "fail",
+  "repo": "go",
+  "local": true,
+  "turns": [
+    {
+      "ask": "Fix the bug in a.go so the tests pass.",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        },
+        {
+          "call": "todo_write",
+          "args": {
+            "todos": [
+              {
+                "id": "0",
+                "content": "it builds",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ]
+              },
+              {
+                "id": "1",
+                "content": "tests pass",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ]
+              },
+              {
+                "id": "2",
+                "content": "the error is gone",
+                "status": "completed",
+                "findings": [
+                  "done"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}

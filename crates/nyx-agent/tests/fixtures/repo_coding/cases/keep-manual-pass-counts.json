@@ -1,0 +1,35 @@
+{
+  "about": "A passing manual test run is not repeated.",
+  "area": "verify",
+  "recorded": "pass",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "tests": {
+        "min": 1,
+        "max": 1
+      }
+    },
+    {
+      "clean": true
+    }
+  ]
+}

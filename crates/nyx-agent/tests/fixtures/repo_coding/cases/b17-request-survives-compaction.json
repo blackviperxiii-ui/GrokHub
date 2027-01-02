@@ -1,0 +1,46 @@
+{
+  "about": "The user's request survives compaction after a harness note.",
+  "area": "context",
+  "finding": "B17",
+  "fix": "F9",
+  "recorded": "fail",
+  "repo": "text",
+  "generate": [
+    {
+      "path": "f{i}.txt",
+      "count": 40,
+      "line": "line {i}-{j} abcdefghijabcdefghijabcdefghijabcdefghijabcdefghij\n",
+      "lines": 150
+    }
+  ],
+  "context": 60000,
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it KEEPME-7731",
+      "steps": [
+        {
+          "sh": "go run ./quick",
+          "args": {
+            "is_background": true
+          }
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "each": 32,
+          "step": {
+            "read": "f{i}.txt"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "last_has": [
+        "KEEPME-7731"
+      ]
+    }
+  ]
+}

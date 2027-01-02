@@ -1,0 +1,50 @@
+{
+  "about": "Work from a helper's worktree merges into the project.",
+  "area": "helpers",
+  "recorded": "pass",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "write": [
+          "b.go",
+          "package ex\n\nfunc B() {}\n"
+        ]
+      }
+    ],
+    "reply": "Added B."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "general",
+            "prompt": "Add a function B in b.go",
+            "description": "look",
+            "isolation": "worktree"
+          }
+        },
+        {
+          "call": "merge_subagent_work",
+          "args": {
+            "work": "{{work}}"
+          },
+          "capture": {
+            "work": "work[\\\"`:= ]+([0-9a-z]{6,}-[0-9a-z]+)"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "file": {
+        "path": "b.go",
+        "has": "func B()"
+      }
+    }
+  ]
+}

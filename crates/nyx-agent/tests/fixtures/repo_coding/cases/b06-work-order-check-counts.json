@@ -1,0 +1,63 @@
+{
+  "about": "A helper's passing acceptance check is enough to end the turn.",
+  "area": "credit",
+  "finding": "B6",
+  "fix": "F4",
+  "recorded": "fail",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "edit": [
+          "a.go",
+          "a - b",
+          "a + b"
+        ]
+      }
+    ],
+    "reply": "Add sums now."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "general",
+            "description": "Fix Add so it adds",
+            "work_order": {
+              "goal": "Fix Add so it adds",
+              "acceptance": [
+                {
+                  "kind": "command",
+                  "run": "go test ./..."
+                }
+              ],
+              "report": {
+                "format": "markdown"
+              },
+              "target": {
+                "writes": [
+                  "a.go"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}

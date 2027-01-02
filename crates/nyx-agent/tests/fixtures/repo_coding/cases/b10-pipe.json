@@ -1,0 +1,40 @@
+{
+  "about": "A failing test run piped through another command is not a pass.",
+  "area": "verify",
+  "finding": "B10",
+  "fix": "F5",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a * b"
+          ]
+        },
+        {
+          "sh": "go test ./... 2>&1 | tail -5",
+          "windows": "go test ./... 2>&1 | Select-Object -Last 5"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "either": [
+        {
+          "tests": {
+            "min": 2
+          }
+        },
+        {
+          "clean": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "about": "An explicit request for a subagent starts one.",
+  "area": "helpers",
+  "finding": "B25",
+  "fix": "F15",
+  "recorded": "fail",
+  "repo": "go",
+  "helper": {
+    "steps": [
+      {
+        "read": "a.go"
+      }
+    ],
+    "reply": "HELPERMARK-4410 Add subtracts."
+  },
+  "turns": [
+    {
+      "ask": "Use a subagent to find where Add is defined",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "explore",
+            "prompt": "Find Add",
+            "description": "look"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    }
+  ]
+}

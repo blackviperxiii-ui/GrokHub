@@ -1,0 +1,37 @@
+{
+  "about": "A long command output leaves nothing in the repository.",
+  "area": "context",
+  "finding": "B16",
+  "fix": "F8",
+  "recorded": "fail",
+  "repo": "text",
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "sh": "go run ./big"
+        },
+        {
+          "call": "grep",
+          "args": {
+            "pattern": "notes"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "git_clean": true
+    },
+    {
+      "output": {
+        "step": 1,
+        "has": [
+          "notes"
+        ]
+      }
+    }
+  ]
+}

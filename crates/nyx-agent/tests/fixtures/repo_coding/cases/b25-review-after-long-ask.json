@@ -1,0 +1,55 @@
+{
+  "about": "The Review action starts a review helper after an earlier ask.",
+  "area": "helpers",
+  "finding": "B25",
+  "fix": "F15",
+  "recorded": "fail",
+  "repo": "go",
+  "dirty": {
+    "a.go": "package ex\n\nfunc Add(a, b int) int { return a + b }\n"
+  },
+  "helper": {
+    "steps": [
+      {
+        "call": "report_findings",
+        "args": {
+          "findings": [
+            {
+              "severity": "info",
+              "text": "a.go:3 adds as expected."
+            }
+          ]
+        }
+      }
+    ],
+    "reply": "HELPERMARK-4410 one note."
+  },
+  "turns": [
+    {
+      "ask": "Refactor the entire authentication module across all services, migrate every caller to the new API, add integration tests, and update the documentation",
+      "steps": [],
+      "reply": "I looked."
+    },
+    {
+      "ask": "Review the change: start one helper with type review, then tell me what it found.",
+      "steps": [
+        {
+          "call": "spawn_subagent",
+          "args": {
+            "type": "review",
+            "prompt": "Review the change",
+            "description": "look"
+          }
+        }
+      ],
+      "reply": "The review found nothing to fix."
+    }
+  ],
+  "expect": [
+    {
+      "helpers": {
+        "min": 1
+      }
+    }
+  ]
+}

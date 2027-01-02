@@ -1,0 +1,37 @@
+{
+  "about": "The Fix blockers action ends on the first reply after a verified fix.",
+  "area": "finish",
+  "finding": "B1",
+  "fix": "F1",
+  "recorded": "fail",
+  "repo": "go",
+  "turns": [
+    {
+      "ask": "Fix the review blockers. a.go:3 subtracts instead of adding.",
+      "steps": [
+        {
+          "edit": [
+            "a.go",
+            "a - b",
+            "a + b"
+          ]
+        },
+        {
+          "sh": "go test ./..."
+        }
+      ],
+      "reply": "Add now sums its arguments and the tests pass."
+    }
+  ],
+  "expect": [
+    {
+      "clean": true
+    },
+    {
+      "file": {
+        "path": "a.go",
+        "has": "a + b"
+      }
+    }
+  ]
+}

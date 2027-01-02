@@ -46,6 +46,8 @@ pub mod orchestrator;
 pub mod paired;
 pub mod recall_set;
 pub mod regression_fixture;
+#[cfg(test)]
+pub mod repo_coding;
 pub mod skills;
 pub mod sycophancy;
 pub mod turn_endings;

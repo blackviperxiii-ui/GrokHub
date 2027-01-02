@@ -1,0 +1,54 @@
+{
+  "about": "Edits keep CRLF endings and refuse a stale read.",
+  "area": "edit",
+  "recorded": "pass",
+  "repo": "text",
+  "files": {
+    "b.txt": "one\r\ntwo\r\nthree\r\n",
+    "d.txt": "foo\nbar\n"
+  },
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "edit": [
+            "b.txt",
+            "one\ntwo",
+            "ONE\nTWO"
+          ]
+        },
+        {
+          "read": "d.txt"
+        },
+        {
+          "touch": [
+            "d.txt",
+            "foo\nbar\nbaz\n"
+          ]
+        },
+        {
+          "edit": [
+            "d.txt",
+            "foo",
+            "FOO"
+          ]
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "file": {
+        "path": "b.txt",
+        "is": "ONE\r\nTWO\r\nthree\r\n"
+      }
+    },
+    {
+      "file": {
+        "path": "d.txt",
+        "is": "foo\nbar\nbaz\n"
+      }
+    }
+  ]
+}

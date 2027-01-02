@@ -1,0 +1,35 @@
+{
+  "about": "A 16 KB source file is read whole.",
+  "area": "context",
+  "finding": "B15",
+  "fix": "F8",
+  "recorded": "fail",
+  "repo": "text",
+  "generate": [
+    {
+      "path": "big.py",
+      "line": "def handler_{j}(request):\n    return process(request, {j})\n\n",
+      "lines": 300
+    }
+  ],
+  "turns": [
+    {
+      "ask": "The Add function returns the wrong value, please correct it",
+      "steps": [
+        {
+          "read": "big.py"
+        }
+      ]
+    }
+  ],
+  "expect": [
+    {
+      "output": {
+        "step": 0,
+        "has": [
+          "def handler_150(request)"
+        ]
+      }
+    }
+  ]
+}
