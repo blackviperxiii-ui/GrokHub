@@ -3,7 +3,7 @@
   "area": "credit",
   "finding": "B6",
   "fix": "F4",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "helper": {
     "steps": [

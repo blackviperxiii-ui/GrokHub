@@ -3,7 +3,7 @@
   "area": "finish",
   "finding": "B1",
   "fix": "F1",
-  "recorded": "fail",
+  "recorded": "pass",
   "repo": "go",
   "turns": [
     {
