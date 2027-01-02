@@ -1,0 +1,72 @@
+.todo-plan-error,
+.todo-plan-unsent {
+  box-sizing: border-box;
+  align-self: stretch;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+
+.todo-plan-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger-text);
+}
+
+.todo-plan-unsent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-left-color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn-text) 8%, transparent);
+  color: var(--text);
+}
+
+.todo-plan-unsent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.todo-plan-unsent p {
+  margin: 0;
+}
+
+.todo-plan-unsent-note,
+.todo-plan-unsent-failed {
+  font-size: var(--font-caption);
+}
+
+.todo-plan-unsent-note {
+  color: var(--warn-text);
+}
+
+.todo-plan-unsent-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.todo-plan-unsent-failed {
+  color: var(--danger-text);
+}
+
+.todo-plan-unsent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-plan-unsent-actions button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
